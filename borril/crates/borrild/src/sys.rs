@@ -117,7 +117,7 @@ pub fn ensure_private_parent_dir(socket_path: &Path) -> io::Result<()> {
 pub fn bind_private_unix_listener(socket_path: &Path) -> io::Result<UnixListener> {
     let listener = {
         let _guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = unsafe { umask(0o177) };
+        let prev = unsafe { umask(0o077) };
         let res = UnixListener::bind(socket_path);
         unsafe {
             umask(prev);

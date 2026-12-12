@@ -3,7 +3,7 @@
 Borril is an embeddable agent core developers drop directly into their codebase — lightweight, durable, and transport-agnostic. Non-Rust hosts speak a single bidirectional length-prefixed JSON-RPC 2.0 protocol with `borrild` over either:
 
 - **`--stdio` child mode (default for embedded SDKs):** One host per child process, `stdout` reserved strictly for wire frames, diagnostics on `stderr`, clean drain on `stdin` EOF, and Linux `PR_SET_PDEATHSIG` parent-death cleanup. Zero socket permissions or multi-tenant routing surface.
-- **Private UDS daemon mode (`--socket PATH`):** Opt-in shared local Unix Domain Socket (`$BORRIL_SOCKET`, `$XDG_RUNTIME_DIR/borril.sock`, or `/run/user/$UID/borril.sock` — never `/tmp/borril.sock`). Parent directories are created `0o700`, sockets bind under restrictive `umask 0o177` + verified `chmod 0o600`, peers are checked via `SO_PEERCRED` (same UID by default), and both the socket and SQLite DB files hold exclusive `flock` locks.
+- **Private UDS daemon mode (`--socket PATH`).** The daemon supports `$BORRIL_SOCKET`, `$XDG_RUNTIME_DIR/borril.sock`, and `/run/user/$UID/borril.sock`. New parent directories are `0o700`. The bind mask `0o077` removes group and other access without stripping the owner's search bit from directories created concurrently. The daemon sets the socket to `0o600` before listening for clients, checks peer UID via `SO_PEERCRED`, and locks the socket path and SQLite database.
 
 End-user clients **never** connect to `borrild` — your host application is the sole peer.
 
