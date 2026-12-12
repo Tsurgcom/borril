@@ -4,11 +4,20 @@ Run these commands from the repository root after building the daemon with `carg
 
 ## Minimal agent
 
-One typed tool and a two-turn conversation in a single session: the agent checks the weekend weather in two cities, recommends the better one for a picnic, then answers a follow-up question using the session history. Its reasoning is printed before each answer. Start here.
+One typed tool and a two-turn conversation in a single session: the agent checks the weekend weather in two cities, recommends the better one for a picnic, then answers a follow-up question using the session history. `session.print(...)` streams each turn to the terminal, showing reasoning, tool calls and the answer. Start here.
 
 ```sh
 ANTHROPIC_API_KEY=... PYTHONPATH=borril/sdk/python python3 borril/sdk/python/examples/00_minimal_agent.py
 ```
+
+To chat with the same agent yourself, pass `--repl`, which calls `agent.repl()`. You can also open a REPL on any file that defines a module-level `Agent`, without changing the file:
+
+```sh
+ANTHROPIC_API_KEY=... PYTHONPATH=borril/sdk/python python3 borril/sdk/python/examples/00_minimal_agent.py --repl
+ANTHROPIC_API_KEY=... PYTHONPATH=borril/sdk/python python3 -m borril repl borril/sdk/python/examples/00_minimal_agent.py
+```
+
+Type `/help` in the REPL for its commands. Ctrl-C interrupts a turn, and Ctrl-D exits.
 
 ## Streaming with a typed tool
 
