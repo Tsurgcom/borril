@@ -1,6 +1,6 @@
 # Borril — Native Provider Trait, Adapters & Data-Driven Model Catalog
 
-Borril uses a thin, native Rust provider trait backed by **three HTTP/2 + SSE wire adapters** and a **fully data-driven [`ModelCatalog`](../borril/crates/borril-providers/src/catalog.rs)**:
+Borril uses a native Rust provider trait with three HTTP/2 and SSE adapters and a data-driven model catalog. [`ModelCatalog`](../../borril/crates/borril-providers/src/catalog.rs)
 
 1. **`AnthropicMessagesProvider`** (`/v1/messages`) — up to 4 explicit `cache_control` breakpoints (`5m` / `1h`), catalog-driven adaptive thinking (`thinking: { type: "adaptive", display: "summarized" }` + `output_config.effort`, or legacy `budget_tokens` strictly for pre-4.6 models), compliant mid-conversation `role: "system"` placement, native `output_config.format` JSON Schema, and multimodal images/PDFs.
 2. **`OpenAiResponsesProvider`** (`/v1/responses`) — stateful `previous_response_id` incremental continuation (always carrying per-turn `recalled_context` and automatically retrying once with full history if a server-side response expires), verbatim same-model encrypted reasoning replay, `function_call` item `id`/`status` replay, catalog-gated `reasoning` options, and strict `text.format` JSON Schema.

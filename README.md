@@ -4,4 +4,4 @@ Borril is a Rust and Python harness for developers building AI agents. It includ
 
 Start with the [Borril quickstart and specifications](docs/borril/README.md). See the [v1 release candidate notes](docs/borril/release-v1.md) for verification, deployment scope, and open release gates.
 
-Source snapshot from Superstudy commit `e400731dbd37dbe67c0e38db9d002158f1af41b2`.
+Source snapshot from Superstudy commit `ea144b5c769f20f0a2cc5f4a16d3a67242aceb21`.
