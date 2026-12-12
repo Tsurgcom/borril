@@ -571,6 +571,7 @@ pub enum FailureCode {
     Cancelled,
     TaintedMemoryWriteBlocked,
     PoisonMessage,
+    RecoveryRequired,
     TruncatedOutput,
 }
 

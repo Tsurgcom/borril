@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS mailbox (
     status          TEXT NOT NULL DEFAULT 'queued',
     attempts        INTEGER NOT NULL DEFAULT 0,
     max_attempts    INTEGER NOT NULL DEFAULT 5,
+    tool_intent_recorded INTEGER NOT NULL DEFAULT 0,
     created_at_ms   INTEGER NOT NULL
 );
 
@@ -264,13 +265,16 @@ impl SqliteStore {
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .map_err(map_sql_err)?;
-                let resolved_turn = if !existing_turn.is_empty() {
-                    existing_turn
-                } else {
-                    serde_json::from_str::<Envelope>(&existing_env)
-                        .map(|e| e.turn_id)
-                        .unwrap_or(turn_id)
-                };
+                let prior: Envelope = serde_json::from_str(&existing_env)?;
+                let retry: Envelope = serde_json::from_str(&env_json)?;
+                if prior.port_id != retry.port_id
+                    || prior.payload != retry.payload
+                    || prior.attachments != retry.attachments
+                    || prior.host_truth != retry.host_truth
+                {
+                    return Err(StoreError::IdempotencyConflict { instance_id: id_str });
+                }
+                let resolved_turn = if existing_turn.is_empty() { prior.turn_id } else { existing_turn };
                 (existing_id, resolved_turn, true)
             } else {
                 (tx.last_insert_rowid(), turn_id, false)
@@ -409,12 +413,93 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
 
     if current_version < 2 {
         add_column_if_missing(&tx, "instances", "tainted", "INTEGER NOT NULL DEFAULT 0")?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .map_err(map_sql_err)?;
     }
+
+    if current_version < 3 {
+        add_column_if_missing(
+            &tx,
+            "mailbox",
+            "tool_intent_recorded",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        tx.execute(
+            "UPDATE mailbox SET tool_intent_recorded = 1
+             WHERE status = 'claimed' OR (status = 'queued' AND attempts > 0)",
+            [],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_mailbox_recovery ON mailbox (instance_id)
+             WHERE status = 'queued'",
+            [],
+        )
+        .map_err(map_sql_err)?;
+    }
+
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(map_sql_err)?;
 
     tx.commit().map_err(map_sql_err)?;
     Ok(())
+}
+
+fn interrupted_tool_outcome() -> TurnOutcome {
+    TurnOutcome::Failed {
+        code: FailureCode::RecoveryRequired,
+        detail: "An interrupted turn may already have run tools. Verify external outcomes before retrying.".into(),
+        usage: TokenUsage::default(),
+    }
+}
+
+fn reconcile_queued_tool_intents(
+    tx: &rusqlite::Transaction<'_>,
+    id_str: &str,
+    mut next_event_seq: u64,
+) -> Result<(), StoreError> {
+    let mut stmt = tx
+        .prepare(
+            "UPDATE mailbox SET status = 'dead_letter'
+         WHERE instance_id = ?1 AND status = 'queued' AND tool_intent_recorded = 1
+         RETURNING id, turn_id, envelope_json",
+        )
+        .map_err(map_sql_err)?;
+    let rows = stmt
+        .query_map(params![id_str], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(map_sql_err)?;
+    let mut events = Vec::new();
+    for row in rows {
+        let (row_id, turn_id, envelope) = row.map_err(map_sql_err)?;
+        events.push(HostEvent::TurnFinished {
+            turn_id: resolve_mailbox_turn_id(row_id, turn_id, &envelope),
+            outcome: interrupted_tool_outcome(),
+        });
+    }
+    if !events.is_empty() {
+        let now_ms = crate::actor::now_epoch_ms();
+        insert_outbox_events(tx, id_str, &mut next_event_seq, &events, now_ms)?;
+        tx.execute(
+            "UPDATE instances SET next_event_seq = ?2 WHERE instance_id = ?1",
+            params![id_str, next_event_seq as i64],
+        )
+        .map_err(map_sql_err)?;
+    }
+    Ok(())
+}
+
+fn resolve_mailbox_turn_id(row_id: i64, turn_id: String, envelope: &str) -> String {
+    if turn_id.is_empty() {
+        serde_json::from_str::<Envelope>(envelope)
+            .map(|envelope| envelope.turn_id)
+            .unwrap_or_else(|_| format!("mailbox-{row_id}"))
+    } else {
+        turn_id
+    }
 }
 
 fn reconcile_claimed_mailbox_rows(
@@ -425,25 +510,34 @@ fn reconcile_claimed_mailbox_rows(
 ) -> Result<(), StoreError> {
     let mut mb_stmt = tx
         .prepare(
-            "SELECT id, turn_id, envelope_json, attempts, max_attempts
+            "SELECT id, turn_id, envelope_json, attempts, max_attempts, tool_intent_recorded
              FROM mailbox
              WHERE instance_id = ?1 AND status = 'claimed'
              ORDER BY id ASC",
         )
         .map_err(map_sql_err)?;
-    let claimed_rows: Vec<(i64, String, String, i64, i64)> = mb_stmt
-        .query_map(params![id_str], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    let claimed_rows = mb_stmt
+        .query_map(params![id_str], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, bool>(5)?,
+            ))
         })
         .map_err(map_sql_err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(map_sql_err)?;
     drop(mb_stmt);
 
-    for (row_id, turn_id, env_json, attempts_raw, max_attempts_raw) in claimed_rows {
+    for (row_id, turn_id, env_json, attempts_raw, max_attempts_raw, tool_intent_recorded) in
+        claimed_rows
+    {
         let attempts = (attempts_raw.max(0) as u32).saturating_add(1);
         let max_attempts = max_attempts_raw.max(1) as u32;
-        if attempts >= max_attempts {
+        if tool_intent_recorded || attempts >= max_attempts {
             tx.execute(
                 "UPDATE mailbox SET status = 'dead_letter', attempts = ?2
                  WHERE id = ?1",
@@ -451,22 +545,20 @@ fn reconcile_claimed_mailbox_rows(
             )
             .map_err(map_sql_err)?;
 
-            let resolved_turn_id = if !turn_id.is_empty() {
-                turn_id
+            let outcome = if tool_intent_recorded {
+                interrupted_tool_outcome()
             } else {
-                serde_json::from_str::<Envelope>(&env_json)
-                    .map(|e| e.turn_id)
-                    .unwrap_or_else(|_| format!("mailbox-{row_id}"))
-            };
-            let ev = HostEvent::TurnFinished {
-                turn_id: resolved_turn_id,
-                outcome: TurnOutcome::Failed {
+                TurnOutcome::Failed {
                     code: FailureCode::PoisonMessage,
                     detail: format!(
                         "Turn dead-lettered after {attempts} crash restarts (poison message protection)"
                     ),
                     usage: TokenUsage::default(),
-                },
+                }
+            };
+            let ev = HostEvent::TurnFinished {
+                turn_id: resolve_mailbox_turn_id(row_id, turn_id, &env_json),
+                outcome,
             };
             insert_outbox_events(tx, id_str, next_event_seq, &[ev], now_ms)?;
         } else {
@@ -924,7 +1016,8 @@ impl BorrilStore for SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
-            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
+            let (next_event_seq, _) = verify_active_fence(&tx, &id_str, expected_fence)?;
+            reconcile_queued_tool_intents(&tx, &id_str, next_event_seq)?;
 
             let next: Option<(i64, String, i64, i64)> = tx
                 .query_row(
@@ -938,6 +1031,7 @@ impl BorrilStore for SqliteStore {
                 .map_err(map_sql_err)?;
 
             let Some((row_id, env_json, attempts, max_attempts)) = next else {
+                tx.commit().map_err(map_sql_err)?;
                 return Ok(None);
             };
             tx.execute(
@@ -1026,6 +1120,14 @@ impl BorrilStore for SqliteStore {
                     ],
                 )
                 .map_err(map_sql_err)?;
+                if matches!(&entry.kind, FrameEntryKind::AssistantToolCalls { .. }) {
+                    tx.execute(
+                        "UPDATE mailbox SET tool_intent_recorded = 1
+                         WHERE instance_id = ?1 AND turn_id = ?2 AND status = 'claimed'",
+                        params![id_str, entry.turn_id],
+                    )
+                    .map_err(map_sql_err)?;
+                }
                 max_seq = max_seq.max(entry.seq);
                 history_version += 1;
             }
@@ -1362,9 +1464,10 @@ impl BorrilStore for SqliteStore {
 
     async fn reap_orphaned_leases(
         &self,
-        _current_boot_id: &str,
+        current_boot_id: &str,
         now_ms: u64,
     ) -> Result<Vec<String>, StoreError> {
+        let boot_id = current_boot_id.to_owned();
         self.run_blocking(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1373,11 +1476,12 @@ impl BorrilStore for SqliteStore {
                 .prepare(
                     "SELECT instance_id, suspended_state_json, next_event_seq FROM instances
                      WHERE lifecycle IN ('active', 'sealing')
-                       AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?1)",
+                       AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?1)
+                       AND (owner_boot_id IS NULL OR owner_boot_id != ?2)",
                 )
                 .map_err(map_sql_err)?;
             let orphaned: Vec<(String, Option<String>, i64)> = stmt
-                .query_map(params![now_ms as i64], |r| {
+                .query_map(params![now_ms as i64, boot_id], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })
                 .map_err(map_sql_err)?
@@ -1420,6 +1524,47 @@ impl BorrilStore for SqliteStore {
             }
             tx.commit().map_err(map_sql_err)?;
             Ok(reaped_ids)
+        })
+        .await
+    }
+
+    async fn list_recovery_queue_page(
+        &self,
+        now_ms: u64,
+        limit: usize,
+        after_instance: Option<&InstanceId>,
+    ) -> Result<Vec<InstanceId>, StoreError> {
+        let limit = limit.clamp(1, 1000) as i64;
+        let after = after_instance
+            .map(InstanceId::canonical)
+            .unwrap_or_default();
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT m.instance_id
+                 FROM mailbox m LEFT JOIN instances i ON i.instance_id = m.instance_id
+                 WHERE m.status = 'queued' AND m.instance_id > ?1
+                   AND (i.instance_id IS NULL OR (i.lifecycle = 'hibernated'
+                            AND (i.wake_at_ms IS NULL OR i.wake_at_ms <= ?2)))
+                 ORDER BY m.instance_id LIMIT ?3",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![after, now_ms as i64, limit], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(map_sql_err)?;
+            let mut page = Vec::new();
+            for row in rows {
+                let canonical = row.map_err(map_sql_err)?;
+                let (template, key) = canonical.split_once(':').ok_or_else(|| {
+                    StoreError::Db(format!(
+                        "invalid instance id in recovery queue: '{canonical}'"
+                    ))
+                })?;
+                page.push(InstanceId::new(template, key));
+            }
+            Ok(page)
         })
         .await
     }
@@ -2191,10 +2336,22 @@ impl BorrilStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
             let (mut next_event_seq, _) = verify_active_fence(&tx, &id_str, expected_fence)?;
-            reconcile_claimed_mailbox_rows(&tx, &id_str, &mut next_event_seq, now_ms)?;
+            let has_snapshot: bool = tx
+                .query_row(
+                    "SELECT suspended_state_json IS NOT NULL FROM instances WHERE instance_id = ?1",
+                    params![id_str],
+                    |row| row.get(0),
+                )
+                .map_err(map_sql_err)?;
+            let target = if has_snapshot {
+                "suspended"
+            } else {
+                reconcile_claimed_mailbox_rows(&tx, &id_str, &mut next_event_seq, now_ms)?;
+                "hibernated"
+            };
             tx.execute(
                 "UPDATE instances
-                 SET lifecycle = 'hibernated',
+                 SET lifecycle = ?5,
                      fence = fence + 1,
                      owner_pid = NULL,
                      owner_boot_id = NULL,
@@ -2206,7 +2363,8 @@ impl BorrilStore for SqliteStore {
                     id_str,
                     next_event_seq as i64,
                     now_ms as i64,
-                    expected_fence as i64
+                    expected_fence as i64,
+                    target,
                 ],
             )
             .map_err(map_sql_err)?;
@@ -2450,7 +2608,10 @@ impl BorrilStore for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use borril_kernel::SenderRef;
+    use borril_kernel::{
+        ContentPart, OnSteerPolicy, PendingInteraction, PendingToolCall, ResumePoint, SenderRef,
+        ToolCallSlot,
+    };
     use serde_json::json;
 
     fn sample_envelope(turn_id: &str, ts: u64) -> Envelope {
@@ -2463,6 +2624,305 @@ mod tests {
             host_truth: None,
             timestamp_ms: ts,
         }
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_requires_the_original_request_content() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("assistant", "idempotency");
+        let original = sample_envelope("first-turn", 1_000);
+        let first = store
+            .enqueue_mailbox(&id, &original, Some("request-1"))
+            .await
+            .unwrap();
+        assert!(!first.deduplicated);
+
+        store.run_blocking(|conn| {
+            conn.execute(
+                "UPDATE mailbox SET turn_id = '', envelope_json = json_remove(envelope_json, '$.attachments')",
+                [],
+            ).map_err(map_sql_err)?;
+            Ok(())
+        }).await.unwrap();
+
+        let retry = sample_envelope("new-proposed-id", 9_000);
+        let variants = [
+            Envelope {
+                port_id: "other".into(),
+                ..retry.clone()
+            },
+            Envelope {
+                payload: json!({"text": "changed"}),
+                ..retry.clone()
+            },
+            Envelope {
+                attachments: vec![ContentPart::Text {
+                    text: "changed".into(),
+                }],
+                ..retry.clone()
+            },
+            Envelope {
+                host_truth: Some(json!({"score": 1})),
+                ..retry.clone()
+            },
+        ];
+        for changed in variants {
+            assert!(
+                matches!(store.enqueue_mailbox(&id, &changed, Some("request-1")).await,
+                Err(StoreError::IdempotencyConflict { instance_id }) if instance_id == id.canonical())
+            );
+        }
+        let repeated = store
+            .enqueue_mailbox(&id, &retry, Some("request-1"))
+            .await
+            .unwrap();
+        assert!(repeated.deduplicated);
+        assert_eq!(repeated.row_id, first.row_id);
+        assert_eq!(repeated.turn_id, original.turn_id);
+        let claim = store
+            .claim_and_hydrate(&id, 10, "boot", 30_000, 9_001)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .pop_mailbox_fenced(&id, claim.fence)
+                .await
+                .unwrap()
+                .unwrap()
+                .envelope,
+            original
+        );
+        assert!(
+            store
+                .pop_mailbox_fenced(&id, claim.fence)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_with_persisted_tool_calls_requires_reconciliation() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("assistant", "interrupted-tool");
+        let turn_id = "turn-with-tool-intent";
+        store
+            .enqueue_mailbox(&id, &sample_envelope(turn_id, 1_000), Some("request-1"))
+            .await
+            .unwrap();
+        let hydrated = store
+            .claim_and_hydrate(&id, 10, "first-boot", 30_000, 1_000)
+            .await
+            .unwrap();
+        store
+            .pop_mailbox_fenced(&id, hydrated.fence)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .append_frame_fenced(
+                &id,
+                hydrated.fence,
+                &[FrameEntry {
+                    seq: 1,
+                    turn_id: turn_id.into(),
+                    kind: FrameEntryKind::AssistantToolCalls {
+                        text: None,
+                        calls: vec![PendingToolCall::new("call-1", "fixture_write", json!({}))],
+                        reasoning_blocks: Vec::new(),
+                    },
+                    metadata: EntryMetadata::default(),
+                }],
+                &[],
+                None,
+                30_000,
+                2_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .reap_orphaned_leases("second-boot", 33_000)
+                .await
+                .unwrap(),
+            [id.canonical()]
+        );
+        assert!(
+            store
+                .reap_orphaned_leases("second-boot", 34_000)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let inspection = store.inspect_instance(&id).await.unwrap().unwrap();
+        assert_eq!(inspection.mailbox_queued, 0);
+        assert_eq!(inspection.mailbox_claimed, 0);
+        assert_eq!(inspection.mailbox_dead_letter, 1);
+        let events = store.events_since(&id, 0, 10).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0].event, HostEvent::TurnFinished {
+            turn_id: ended,
+            outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. },
+        } if ended == turn_id));
+    }
+
+    #[tokio::test]
+    async fn legacy_retried_row_cannot_run_after_migration() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("assistant", "legacy-retried");
+        store
+            .enqueue_mailbox(&id, &sample_envelope("legacy-turn", 1_000), None)
+            .await
+            .unwrap();
+        store
+            .run_blocking(|conn| {
+                conn.execute_batch("PRAGMA user_version = 2; UPDATE mailbox SET attempts = 1;")
+                    .map_err(map_sql_err)?;
+                run_migrations(conn)
+            })
+            .await
+            .unwrap();
+        let claim = store
+            .claim_and_hydrate(&id, 10, "next-boot", 30_000, 1_100)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .pop_mailbox_fenced(&id, claim.fence)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .pop_mailbox_fenced(&id, claim.fence)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let events = store.events_since(&id, 0, 10).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0].event, HostEvent::TurnFinished {
+            turn_id, outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. },
+        } if turn_id == "legacy-turn"));
+    }
+
+    #[tokio::test]
+    async fn approval_snapshot_survives_interruption_until_cleared() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("assistant", "interrupted-approval");
+        let turn_id = "approval-turn";
+        store
+            .enqueue_mailbox(&id, &sample_envelope(turn_id, 1_000), None)
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_and_hydrate(&id, 10, "boot-1", 30_000, 1_000)
+            .await
+            .unwrap();
+        store
+            .pop_mailbox_fenced(&id, claimed.fence)
+            .await
+            .unwrap()
+            .unwrap();
+        let call = PendingToolCall::new("request-1", "fixture_write", json!({}));
+        store
+            .append_frame_fenced(
+                &id,
+                claimed.fence,
+                &[FrameEntry {
+                    seq: 1,
+                    turn_id: turn_id.into(),
+                    kind: FrameEntryKind::AssistantToolCalls {
+                        text: None,
+                        calls: vec![call.clone()],
+                        reasoning_blocks: Vec::new(),
+                    },
+                    metadata: EntryMetadata::default(),
+                }],
+                &[],
+                None,
+                30_000,
+                1_001,
+            )
+            .await
+            .unwrap();
+        let interaction = PendingInteraction {
+            interaction_id: "approve-1".into(),
+            kind: "tool_approval".into(),
+            prompt: "Allow fixture write?".into(),
+            payload: json!({}),
+            on_steer: OnSteerPolicy::Keep,
+        };
+        let snapshot = SuspendedSnapshot {
+            turn_id: turn_id.into(),
+            port_id: "chat".into(),
+            interaction: interaction.clone(),
+            resume_point: ResumePoint::ToolBatch {
+                batch_id: 1,
+                interaction_id: "approve-1".into(),
+                call_id: "request-1".into(),
+            },
+            batch_slots: vec![ToolCallSlot::AwaitingResume {
+                call,
+                interaction: interaction.clone(),
+            }],
+            step_index: 1,
+            tainted: false,
+            usage: TokenUsage::default(),
+            sender: SenderRef::Host,
+            guardrails: Default::default(),
+            using_fallback: false,
+            pending_profile_patches: Vec::new(),
+            pending_advisories: Vec::new(),
+            gate_retries: 0,
+            truncation_retries: 0,
+            compactions_this_turn: 0,
+            overflow_compacted_this_turn: false,
+            compaction_stalled: false,
+            stream_gen: 0,
+            pending_steers: Vec::new(),
+        };
+        store
+            .persist_suspension_fenced(&id, claimed.fence, &snapshot, &[], 1_002)
+            .await
+            .unwrap();
+        let before_approval = store
+            .claim_and_hydrate(&id, 10, "boot-1", 30_000, 1_003)
+            .await
+            .unwrap();
+        store
+            .release_lease_on_crash_fenced(&id, before_approval.fence, 1_004)
+            .await
+            .unwrap();
+        let still_pending = store.inspect_instance(&id).await.unwrap().unwrap();
+        assert_eq!(still_pending.lifecycle, "suspended");
+        assert_eq!(still_pending.suspended_interaction, Some(interaction));
+        assert_eq!(still_pending.mailbox_claimed, 1);
+        assert!(store.events_since(&id, 0, 10).await.unwrap().is_empty());
+
+        let after_approval = store
+            .claim_and_hydrate(&id, 10, "boot-1", 30_000, 1_005)
+            .await
+            .unwrap();
+        store
+            .clear_suspension_fenced(&id, after_approval.fence, 1_006)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.reap_orphaned_leases("boot-2", 32_000).await.unwrap(),
+            [id.canonical()]
+        );
+        let completed = store.inspect_instance(&id).await.unwrap().unwrap();
+        assert_eq!(completed.lifecycle, "hibernated");
+        assert!(completed.suspended_interaction.is_none());
+        assert_eq!(completed.mailbox_dead_letter, 1);
+        let events = store.events_since(&id, 0, 10).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0].event, HostEvent::TurnFinished {
+            turn_id: ended,
+            outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. },
+        } if ended == turn_id));
     }
 
     #[tokio::test]

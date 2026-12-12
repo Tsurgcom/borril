@@ -21,3 +21,5 @@ let worker = AgentDef::work("worker").model("anthropic/claude-sonnet-5");
 ```
 
 Personal continuity depends on a persistent runtime store and a stable `session` key assigned by the host. The work preset uses whichever session key and retention the host chooses. See the [developer preset roadmap](../../../docs/borril/agent-profiles.md).
+
+Discover file-based skills with `skills::FileSkillCatalog::discover`, then enable them with `file_skill`, `pinned_file_skill`, or `file_skills`. The runtime builder registers on-demand instructions and scoped resource reads for the selected agent. [File-based skills](../../../docs/borril/file-skills.md)

@@ -33,7 +33,7 @@ use borril_kernel::{
 use borril_providers::{
     ModelCatalog, ModelPricing, ModelProvider, PricingEntry, PricingRegistry, ProviderCapabilities,
 };
-use futures::stream::{FuturesOrdered, StreamExt};
+use futures::stream::{self, FuturesOrdered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -41,7 +41,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock, Semaphore, mpsc, oneshot};
+use tokio::sync::{
+    Mutex, Notify, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock, Semaphore, mpsc, oneshot,
+};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
@@ -142,6 +145,9 @@ pub(crate) struct RuntimeInner {
     hooks: Arc<RwLock<Option<Arc<dyn HookHandler>>>>,
     shutting_down: AtomicBool,
     tasks: TaskTracker,
+    recovery_cancel: CancellationToken,
+    recovery_notify: Arc<Notify>,
+    recovery_pass: Mutex<()>,
     providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
     tools: RwLock<HashMap<String, Arc<dyn ToolHandler>>>,
     tool_meta: RwLock<HashMap<String, ToolRegistrationMeta>>,
@@ -850,7 +856,7 @@ impl BorrilRuntime {
         telemetry: TelemetryExporter,
         pricing: PricingRegistry,
         config: RuntimeConfig,
-        spawn_boot_reaper: bool,
+        start_maintenance: bool,
     ) -> Self {
         let mut builtin_tools: HashMap<String, Arc<dyn ToolHandler>> = HashMap::new();
         builtin_tools.insert(
@@ -873,6 +879,9 @@ impl BorrilRuntime {
                 hooks: Arc::new(RwLock::new(None)),
                 shutting_down: AtomicBool::new(false),
                 tasks: TaskTracker::new(),
+                recovery_cancel: CancellationToken::new(),
+                recovery_notify: Arc::new(Notify::new()),
+                recovery_pass: Mutex::new(()),
                 providers: RwLock::new(HashMap::new()),
                 tools: RwLock::new(builtin_tools),
                 tool_meta: RwLock::new(HashMap::new()),
@@ -887,13 +896,36 @@ impl BorrilRuntime {
             }),
         };
 
-        if spawn_boot_reaper && tokio::runtime::Handle::try_current().is_ok() {
-            let boot_rt = rt.clone();
-            rt.inner.spawn_background_task(async move {
-                let _ = boot_rt.reap_and_wake().await;
-            });
+        if start_maintenance && tokio::runtime::Handle::try_current().is_ok() {
+            rt.start_recovery_maintenance();
         }
         rt
+    }
+
+    pub(crate) fn start_recovery_maintenance(&self) {
+        let weak = Arc::downgrade(&self.inner);
+        let notify = self.inner.recovery_notify.clone();
+        let cancel = self.inner.recovery_cancel.clone();
+        self.inner.spawn_background_task(async move {
+            let cadence = Duration::from_secs(1);
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    () = notify.notified() => {},
+                    _ = tick.tick() => {},
+                }
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let runtime = Self { inner };
+                if let Err(error) = runtime.reap_and_wake().await {
+                    tracing::warn!(%error, "mailbox recovery sweep failed");
+                }
+            }
+        });
     }
 
     pub fn session(&self, agent_id: impl Into<String>, key: impl Into<String>) -> Session {
@@ -994,11 +1026,16 @@ impl BorrilRuntime {
         let meta = adapter.meta();
         let name = spec.name.clone();
         self.inner
+            .tool_meta
+            .write()
+            .await
+            .insert(name.clone(), meta);
+        self.inner
             .tools
             .write()
             .await
-            .insert(name.clone(), Arc::new(adapter));
-        self.inner.tool_meta.write().await.insert(name, meta);
+            .insert(name, Arc::new(adapter));
+        self.inner.recovery_notify.notify_one();
         spec
     }
 
@@ -1103,6 +1140,7 @@ impl BorrilRuntime {
 
     pub async fn register_tool(&self, name: impl Into<String>, handler: Arc<dyn ToolHandler>) {
         self.inner.tools.write().await.insert(name.into(), handler);
+        self.inner.recovery_notify.notify_one();
     }
 
     pub async fn register_gate(
@@ -1115,15 +1153,44 @@ impl BorrilRuntime {
             .write()
             .await
             .insert(template_or_port_key.into(), handler);
+        self.inner.recovery_notify.notify_one();
     }
 
-    pub async fn register_template(&self, mut template: TemplateSpec) -> Result<(), RuntimeError> {
+    pub async fn register_template(&self, template: TemplateSpec) -> Result<(), RuntimeError> {
+        self.register_template_with_skill_resources(template, Default::default())
+            .await
+    }
+
+    pub(crate) async fn register_template_with_skill_resources(
+        &self,
+        mut template: TemplateSpec,
+        skill_resources: crate::skills::SkillResources,
+    ) -> Result<(), RuntimeError> {
         let provider_id = &template.model_policy.primary.provider;
         if !self.inner.providers.read().await.contains_key(provider_id) {
             return Err(RuntimeError::UnknownProvider(provider_id.clone()));
         }
 
         let mut builtins: HashMap<String, Arc<dyn ToolHandler>> = HashMap::new();
+
+        if !skill_resources.is_empty() {
+            use crate::skills::{RESOURCE_TOOL_NAME, SkillResourceHandler};
+            if template
+                .tools
+                .iter()
+                .any(|tool| tool.name == RESOURCE_TOOL_NAME)
+            {
+                return Err(RuntimeError::Validation(format!(
+                    "template '{}' conflicts with built-in tool '{RESOURCE_TOOL_NAME}'",
+                    template.id
+                )));
+            }
+            template.tools.push(SkillResourceHandler::spec());
+            builtins.insert(
+                RESOURCE_TOOL_NAME.into(),
+                Arc::new(SkillResourceHandler(skill_resources)),
+            );
+        }
 
         let deferred_specs: Vec<_> = template
             .tools
@@ -1183,6 +1250,7 @@ impl BorrilRuntime {
                 builtins,
             },
         );
+        self.inner.recovery_notify.notify_one();
         Ok(())
     }
 
@@ -1216,44 +1284,61 @@ impl BorrilRuntime {
     }
 
     pub async fn wake_queued_instances(&self) -> Result<usize, RuntimeError> {
-        if self.inner.is_shutting_down() {
+        const PAGE_SIZE: usize = 256;
+        let ready = self.ready_recovery_templates().await;
+        if ready.is_empty() {
             return Ok(0);
         }
-        let queued = self
-            .inner
-            .store
-            .list_instances_with_queued_mail(now_epoch_ms(), 256)
-            .await?;
-        let sem = Arc::new(Semaphore::new(8));
+        let mut cursor = None;
         let mut woken = 0usize;
-        let mut ordered = FuturesOrdered::new();
-        for id in queued {
-            let has_tpl = self
+        while !self.inner.is_shutting_down() {
+            let queued = self
                 .inner
-                .templates
-                .read()
-                .await
-                .contains_key(&id.template_id);
-            if !has_tpl {
-                continue;
+                .store
+                .list_recovery_queue_page(now_epoch_ms(), PAGE_SIZE, cursor.as_ref())
+                .await?;
+            let page_len = queued.len();
+            cursor = queued.last().cloned();
+            let mut wakes = stream::iter(queued)
+                .filter(|id| std::future::ready(ready.contains(&id.template_id)))
+                .map(|id| async move { self.inner.wake_instance(&id).await })
+                .buffer_unordered(8);
+            while let Some(result) = wakes.next().await {
+                if result.is_ok() {
+                    woken += 1;
+                }
             }
-            let sem = sem.clone();
-            let inner = self.inner.clone();
-            ordered.push_back(async move {
-                let _permit = sem.acquire_owned().await.ok()?;
-                inner.wake_instance(&id).await.ok()?;
-                Some(())
-            });
-        }
-        while let Some(res) = ordered.next().await {
-            if res.is_some() {
-                woken += 1;
+            if page_len < PAGE_SIZE {
+                break;
             }
         }
         Ok(woken)
     }
 
+    async fn ready_recovery_templates(&self) -> HashSet<String> {
+        let templates = self.inner.templates.read().await;
+        let tools = self.inner.tools.read().await;
+        let gates = self.inner.gates.read().await;
+        templates
+            .values()
+            .filter(|template| {
+                template.spec.tools.iter().all(|tool| {
+                    template.builtins.contains_key(&tool.name) || tools.contains_key(&tool.name)
+                }) && template.spec.ports.iter().all(|port| {
+                    !port.has_verifier_gate
+                        || gates.contains_key(&port.id)
+                        || gates.contains_key(&format!("{}:{}", template.spec.id, port.id))
+                })
+            })
+            .map(|template| template.spec.id.clone())
+            .collect()
+    }
+
     pub async fn reap_and_wake(&self) -> Result<(Vec<String>, usize), RuntimeError> {
+        let _pass = self.inner.recovery_pass.lock().await;
+        if self.inner.is_shutting_down() {
+            return Ok((Vec::new(), 0));
+        }
         let reaped = self.reap_orphans_on_boot().await?;
         let woken = self.wake_queued_instances().await?;
         Ok((reaped, woken))
@@ -2038,6 +2123,7 @@ impl BorrilRuntime {
     pub async fn shutdown_with_timeout(&self, drain_timeout: Duration) -> bool {
         let deadline = Instant::now() + drain_timeout;
         self.inner.shutting_down.store(true, Ordering::Release);
+        self.inner.recovery_cancel.cancel();
 
         let subagent_tokens: Vec<tokio_util::sync::CancellationToken> = {
             let guard = self

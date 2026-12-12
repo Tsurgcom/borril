@@ -1308,8 +1308,13 @@ async fn e2e_concurrent_cold_hydration_and_idempotent_dispatch_never_fail() {
                 } else {
                     None
                 };
+                let payload = if key.is_some() {
+                    json!({"i": 1})
+                } else {
+                    json!({"i": i})
+                };
                 let h = rt_c
-                    .dispatch_with_meta(&id_c, "ask", json!({"i": i}), None, key)
+                    .dispatch_with_meta(&id_c, "ask", payload, None, key)
                     .await
                     .unwrap();
                 Some((i, h.turn_id, h.deduplicated))
@@ -2867,4 +2872,76 @@ async fn e2e_otel_genai_spans_emitted_to_jsonl_for_chat_tool_recall_and_compact(
     );
     assert!(ops.contains("compact"), "missing compact span: {ops:?}");
     assert!(saw_tool_name, "missing gen_ai.tool.name attribute");
+}
+
+#[tokio::test]
+async fn e2e_failover_rejects_a_request_larger_than_the_fallback_window() {
+    use borril_providers::{
+        ModelProvider, ProviderCapabilities, ProviderError, ProviderSession, SessionConfig,
+    };
+
+    struct LimitedWindowProvider(ScriptedProvider);
+
+    #[async_trait]
+    impl ModelProvider for LimitedWindowProvider {
+        fn id(&self) -> &str {
+            self.0.id()
+        }
+
+        fn capabilities(&self, model: &str) -> ProviderCapabilities {
+            ProviderCapabilities {
+                max_context_tokens: 800,
+                ..self.0.capabilities(model)
+            }
+        }
+
+        async fn open_session(
+            &self,
+            config: SessionConfig,
+        ) -> Result<Box<dyn ProviderSession>, ProviderError> {
+            self.0.open_session(config).await
+        }
+    }
+
+    let primary = Arc::new(ScriptedProvider::new(
+        "primary",
+        vec![vec![ProviderEvent::Error(
+            ProviderError::TransientNetwork {
+                detail: "primary unavailable".into(),
+            },
+        )]],
+    ));
+    let fallback = Arc::new(LimitedWindowProvider(ScriptedProvider::new(
+        "fallback",
+        vec![],
+    )));
+    let budget = BudgetPolicy {
+        max_model_retries: 0,
+        compact_reserve_tokens: 150,
+        compact_keep_recent_tokens: 15,
+        ..BudgetPolicy::default()
+    };
+    let runtime = BorrilRuntime::builder()
+        .provider(primary.clone())
+        .provider(fallback.clone())
+        .agent(
+            AgentDef::new("turn")
+                .model("primary/large")
+                .fallback_model("fallback/small")
+                .budget_policy(budget),
+        )
+        .build()
+        .await
+        .unwrap();
+    let result = runtime
+        .session("turn", "oversized")
+        .run("recent input ".repeat(500))
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.outcome, TurnOutcome::Failed { code: FailureCode::ModelFatal, detail, .. } if detail.contains("fallback context exceeds its window"))
+    );
+    assert_eq!(primary.seen_requests().len(), 1);
+    assert_eq!(fallback.0.open_session_count(), 0);
+    runtime.shutdown().await;
 }

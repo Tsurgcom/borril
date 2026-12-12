@@ -71,13 +71,14 @@ CREATE TABLE IF NOT EXISTS mailbox (
     status          TEXT NOT NULL DEFAULT 'queued', -- 'queued' | 'claimed' | 'done' | 'failed'
     attempts        INTEGER NOT NULL DEFAULT 0,
     max_attempts    INTEGER NOT NULL DEFAULT 5,
+    tool_intent_recorded INTEGER NOT NULL DEFAULT 0,
     created_at_ms   INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_mailbox_fifo ON mailbox (instance_id, status, id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_idemp ON mailbox (instance_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 ```
-- **Atomic Idempotency:** Enqueue runs `INSERT OR IGNORE` inside an `IMMEDIATE` transaction so duplicate host retries with the same `idempotency_key` never double-enqueue or suffer TOCTOU races.
+- **Atomic idempotency.** An exact retry with the same instance and key returns its original turn ID while the mailbox record exists. Enqueue compares the saved port, payload, attachments, and host truth within the same transaction. Changed request data produces `IdempotencyConflict` and leaves the mailbox unchanged.
 - **Crash-Loop Dead-Lettering (`FailureCode::PoisonMessage`):** Every claim increments `attempts`. If a message crashes the daemon repeatedly until `attempts >= max_attempts` (default `5`, configurable via `SqliteStore::with_max_attempts` or `enqueue_mailbox_with_max_attempts`), the boot crash reaper marks the row `'failed'` and emits a durable terminal `TurnOutcome::Failed { code: FailureCode::PoisonMessage, .. }` outbox event instead of crash-looping forever.
 
 ### 1.4 `durable_events` (Transactional Event Outbox)
@@ -192,17 +193,15 @@ Every persist operation runs inside one `IMMEDIATE` SQL transaction asserting `W
 3. Update `instances` (`next_frame_seq`, `next_event_seq`, `history_version`, `checkpoint_seq`, `compaction_summary`, `core_profile_json`, `dirty_tokens`, `lifecycle`, `suspended_state_json`, `lease_expires_at_ms`).
 4. Commit.
 
-### 2.3 Boot Crash Reaper, Expired-Lease Takeover & Wake-on-Boot
-Runs automatically at runtime startup (`BorrilRuntime::builder().build().await` awaits `reap_and_wake()`, and `BorrilRuntime::new` schedules a startup sweep; explicit `reap_orphans_on_boot()` remains available):
-1. Query `instances WHERE lifecycle IN ('active', 'sealing') AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms < :now_ms)`.
-   - **Expired leases only:** A booting process NEVER steals a valid, unexpired lease held by another live process sharing the same WAL database.
-2. For each expired Instance:
-   - Transition `lifecycle = 'hibernated'` (or `'suspended'` if `suspended_state_json IS NOT NULL`), bump `fence += 1`, and clear `owner_pid`/`owner_boot_id`/`lease_expires_at_ms`.
-   - Inspect any `mailbox` rows still in `status = 'claimed'`:
-     - Increment `attempts`. If `attempts >= max_attempts`: mark `'dead_letter'` and append a durable `TurnOutcome::Failed { code: FailureCode::PoisonMessage }` event.
-     - Otherwise: reset to `'queued'` so the turn retries cleanly (with deterministic UUIDv5 repair closing any dangling `tool_calls` on next hydration).
-3. The same `'claimed'` reconciliation runs inside `claim_and_hydrate` when taking over an expired lease, and inside `release_lease_on_crash_fenced` when an actor panics in-process.
-4. **Wake-on-Boot (`wake_queued_instances`):** After reaping, the runtime queries instances with `'queued'` mailbox rows (excluding `'suspended'` instances and honoring `wake_at_ms IS NULL OR wake_at_ms <= :now_ms`) and hydrates/wakes them with bounded concurrency.
+### 2.3 Lease Recovery and Mailbox Reconciliation
+
+The async builder awaits one recovery pass before returning. The runtime scans once per second and when a template, tool, or gate is registered. The periodic task stops on shutdown and does not retain otherwise idle runtimes. The SQLite queue uses pages of 256 instance IDs and limits concurrent wake attempts to eight. A recovery pass skips work when its template, registered tools, or gate handlers are unavailable. Custom stores can implement `list_recovery_queue_page` for paginated wakeups.
+
+The SQLite reaper fences expired leases from older runtimes and clears their ownership. A still-present suspension snapshot returns to `suspended`. Approval handling clears the snapshot before starting the approved tool, so a crash before clearing leaves the approval resumable and a crash after clearing cannot replay the tool automatically. The same suspension boundary applies when the runtime takes over an expired lease or releases a panicked actor in-process.
+
+Persisting `AssistantToolCalls` marks the claimed mailbox row in the same transaction as the frame entry, before tool execution. This durable marker stays with the mailbox through frame compaction. Recovery records a `RecoveryRequired` terminal event for marked work and leaves its mailbox row in `dead_letter`. It protects all recorded tool intents because they may have executed before the interruption. Before retrying with a new request, inspect the external service and determine which actions already happened. SQLite v3 also marks legacy claims and previously retried queued rows at migration because their execution boundary is unknown. A marked row cannot enter execution even if an older runtime or a handoff had already returned it to the queue.
+
+Other interrupted claims return to `queued` until their retry limit is reached, at which point a `PoisonMessage` terminal event is stored. Use `events_since` or daemon event replay to inspect durable outcomes. Cross-provider effect receipts and operator reconciliation are planned.
 
 ---
 
@@ -219,6 +218,6 @@ PRAGMA cache_size = -4000;      -- ~4 MiB page cache
 PRAGMA mmap_size = 16777216;    -- 16 MiB mmap
 ```
 - **Serialized `IMMEDIATE` Writer & Transient Busy Classification:** All mutating transactions acquire `TransactionBehavior::Immediate` over a serialized connection (`Arc<Mutex<Connection>>`), honoring `busy_timeout = 5000` cleanly. `SQLITE_BUSY`/`SQLITE_LOCKED` map to `StoreError::Busy` (retried with exponential backoff by the runtime) rather than being conflated with `StoreError::FenceLost`.
-- **Versioned Migrations (`PRAGMA user_version`):** `SqliteStore` runs transactional, numbered migrations tracked by `PRAGMA user_version` (`SCHEMA_VERSION = 2`), inspecting `PRAGMA table_info(...)` before additive `ALTER TABLE` upgrades and propagating all genuine SQLite errors (`SQLITE_FULL`, `SQLITE_IOERR`, etc.).
+- **Versioned migrations.** `SqliteStore` uses transactional migrations tracked by `PRAGMA user_version`. SQLite schema v3 adds the mailbox tool-intent marker and recovery queue index. Additive upgrades inspect `PRAGMA table_info(...)` and propagate SQLite errors.
 - **Retention / Garbage Collection (`BorrilRuntime::gc`):** `RetentionPolicy` prunes old rows from `artifacts`, `traces`, `durable_events`, settled `mailbox` rows (`done`/`failed`/`dead_letter` — never `queued`/`claimed`), and optionally pre-checkpoint `frame_entries` (`seq < instances.checkpoint_seq`), returning deleted counts in `GcStats`.
 - **Clean Shutdown Checkpoint:** Graceful daemon shutdown runs `PRAGMA wal_checkpoint(TRUNCATE)` within the bounded shutdown deadline after draining active actors.

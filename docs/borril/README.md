@@ -6,11 +6,13 @@
 
 | Document | Scope | Status |
 | --- | --- | --- |
-| [`agent-spec.md`](agent-spec.md) | High-level philosophy, primitives (`Template`, `Instance`, `Subagent`, `Port`, `Skill`, `Tool`), fluent Rust embedder API (`BorrilRuntime::builder()`, typed `Tool`, `AgentDef`, `Session`), built-in tools, closed learning loop, taint gating, and supervised subagents *(native MCP pool: **Planned**)* | Active (`v0.2`) |
+| [`agent-spec.md`](agent-spec.md) | High-level philosophy, primitives (`Template`, `Instance`, `Subagent`, `Port`, `Skill`, `Tool`), fluent Rust embedder API (`BorrilRuntime::builder()`, typed `Tool`, `AgentDef`, `Session`), built-in tools, closed learning loop, taint gating, and supervised subagents | Active (`v0.2`) |
 | [`core-cycle.md`](core-cycle.md) | Pure synchronous `borril-kernel` state machine, typed `ProjectedBlock` + `ContextFragment` + `TurnAborted`, persistent taint & suspension invariants, randomized invariant fuzzing, failover/refusal, streaming & 4 interruption classes, and `borril-eval` regression gate (with wire validation & `pass^k`) | Active (`v0.2`) |
 | [`memory-spec.md`](memory-spec.md) | 3-lane memory (`HostTruth`, bounded `CoreProfile`, SQLite FTS5 `Vault`), Eve-style auto-recall outside history, Hermes-style background review `WarmFork`, and persistent cross-compaction taint *(vector hybrid search: **Planned**)* | Active (`v0.2`) |
 | [`protocol.md`](protocol.md) | Bidirectional UDS & `--stdio` wire protocol (`v0.2`), owner-scoped callback security, fail-closed hooks/gates, `instance.subscribe` + `stream.gap` recovery, `template.upsert`, OTel GenAI export, and high-level Python SDK (`Agent`, `@tool`, typed events) | Active (`v0.2`) |
 | [`python-sdk.md`](python-sdk.md) | Python agent sessions, tool registration, async streams, and typed events | Active |
+| [`mcp-stdio.md`](mcp-stdio.md) | Local MCP subprocesses, discovery, tool selection, approval, and Rust embedding | Active for Rust stdio embedding |
+| [`file-skills.md`](file-skills.md) | `SKILL.md` discovery, per-agent selection, on-demand instructions, and scoped resource snapshots | Active for Rust embedding |
 | [`storage.md`](storage.md) | Minimal 7-table `BorrilStore` schema — **SQLite WAL + FTS5 (`rusqlite`) implemented** (`PRAGMA user_version` migrations, `synchronous=FULL` default), CAS lease claim, fenced atomic commits, boot crash reaper + wake-on-boot, GC/retention API, and mailbox poison-pill dead-lettering *(Postgres backend & cold `.zst` archival: **Planned**)* | Active (`v0.2` SQLite) / Planned (Postgres) |
 | [`providers.md`](providers.md) | Native Rust `ModelProvider` / `ProviderSession` trait, shared SSE driver across 3 HTTP/2+SSE wire adapters, **data-driven `ModelCatalog`** (`data/models.default.json` + user JSON overrides + `models.dev` / OpenRouter / `/v1/models` remote adapters), adaptive thinking, and catalog-backed `PricingRegistry` *(WS continuation: **Planned**)* | Active (`v0.2`) |
 | [`compression.md`](compression.md) | Cache-invariant append-only `Frame` projection, calibrated token accounting with static overhead + usable-context soft budget, and **Pi-style append-only compaction** (`window - reserve` + multi-compaction + 1-shot overflow retry) *(4-stage `Seal` cascade & Context Bookmarking: **Planned**)* | Active (`v0.2` Compaction) / Planned (`Seal` & Bookmarks) |
@@ -27,7 +29,7 @@
 - **Rust workspace (`borril/Cargo.toml`):**
   - `borril-kernel` — 100% pure synchronous state machine & prompt projection (zero `tokio`, zero DB, zero I/O).
   - `borril-providers` — native HTTP/2 + SSE adapters (`OpenAiResponsesProvider`, `AnthropicMessagesProvider`, `OpenAiCompatProvider`) and data-driven `ModelCatalog`.
-  - `borril-runtime` — Tokio virtual-actor runtime, fluent embedder builder (`BorrilRuntime::builder()`, typed `Tool`, `AgentDef`, `Session`), SQLite WAL + FTS5 store, built-in tools, subagents, lifecycle hooks, and opt-in OpenTelemetry GenAI exporter (`otel` feature).
+  - `borril-runtime` — Tokio virtual-actor runtime, fluent embedder builder (`BorrilRuntime::builder()`, typed `Tool`, `AgentDef`, `Session`), SQLite WAL + FTS5 store, built-in tools, subagents, lifecycle hooks, local stdio MCP tools, file-based skills, and opt-in OpenTelemetry GenAI exporter (`otel` feature).
   - `borrild` — single-binary UDS & `--stdio` daemon backed by `ModelCatalog`.
   - `borril-eval` — deterministic replay regression suite, wire-request validator, and CI quality gate.
 - **Rust Examples (`borril/crates/borril-runtime/examples/`):**

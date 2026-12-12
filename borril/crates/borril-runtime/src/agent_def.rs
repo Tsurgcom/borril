@@ -1,9 +1,10 @@
 use crate::runtime::RuntimeError;
+use crate::skills::{FileSkillCatalog, FileSkillError, SkillResources};
 use borril_kernel::{
     BudgetPolicy, CoreProfileSchema, ModelPolicy, ModelRef, PortSpec, ReasoningEffort, SealPolicy,
     SkillSummary, StreamMode, TemplateSpec, ToolSpec,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 pub const DEFAULT_PORT_ID: &str = "ask";
@@ -23,6 +24,7 @@ pub struct AgentDef {
     explicit_tool_specs: Vec<ToolSpec>,
     pinned_skills: Vec<SkillSummary>,
     available_skills: Vec<SkillSummary>,
+    file_skill_resources: SkillResources,
     allowed_subagents: Vec<String>,
     max_subagent_depth: u8,
     ports: Vec<PortSpec>,
@@ -48,6 +50,7 @@ impl AgentDef {
             explicit_tool_specs: Vec::new(),
             pinned_skills: Vec::new(),
             available_skills: Vec::new(),
+            file_skill_resources: SkillResources::new(),
             allowed_subagents: Vec::new(),
             max_subagent_depth: 3,
             ports: Vec::new(),
@@ -148,6 +151,65 @@ impl AgentDef {
         self
     }
 
+    pub fn file_skill(
+        self,
+        catalog: &FileSkillCatalog,
+        name: &str,
+    ) -> Result<Self, FileSkillError> {
+        self.add_file_skill(catalog, name, false)
+    }
+
+    pub fn pinned_file_skill(
+        self,
+        catalog: &FileSkillCatalog,
+        name: &str,
+    ) -> Result<Self, FileSkillError> {
+        self.add_file_skill(catalog, name, true)
+    }
+
+    pub fn file_skills(mut self, catalog: &FileSkillCatalog) -> Result<Self, FileSkillError> {
+        for name in catalog.names() {
+            self = self.file_skill(catalog, name)?;
+        }
+        Ok(self)
+    }
+
+    fn add_file_skill(
+        mut self,
+        catalog: &FileSkillCatalog,
+        name: &str,
+        pinned: bool,
+    ) -> Result<Self, FileSkillError> {
+        if self
+            .pinned_skills
+            .iter()
+            .chain(&self.available_skills)
+            .any(|skill| skill.id == name)
+        {
+            return Err(FileSkillError::Duplicate(name.to_owned()));
+        }
+        let summary = catalog
+            .summary(name)
+            .ok_or_else(|| FileSkillError::Missing(name.to_owned()))?;
+        if let Some(resources) = catalog
+            .resources(name)
+            .filter(|resources| !resources.is_empty())
+        {
+            self.file_skill_resources
+                .insert(name.to_owned(), resources.clone());
+        }
+        if pinned {
+            self.pinned_skills.push(summary.clone());
+        } else {
+            self.available_skills.push(summary.clone());
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn take_file_skill_resources(&mut self) -> SkillResources {
+        std::mem::take(&mut self.file_skill_resources)
+    }
+
     pub fn subagents<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -208,6 +270,15 @@ impl AgentDef {
         registered_specs: &HashMap<String, ToolSpec>,
         default_provider: Option<&str>,
     ) -> Result<TemplateSpec, RuntimeError> {
+        let mut skill_ids = HashSet::new();
+        for skill in self.pinned_skills.iter().chain(&self.available_skills) {
+            if !skill_ids.insert(skill.id.as_str()) {
+                return Err(RuntimeError::Validation(format!(
+                    "agent '{}' configures skill '{}' more than once",
+                    self.id, skill.id
+                )));
+            }
+        }
         let primary_provider = self
             .primary_provider
             .or_else(|| default_provider.map(str::to_string))

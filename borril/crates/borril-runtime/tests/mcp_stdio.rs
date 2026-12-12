@@ -1,0 +1,270 @@
+use borril_kernel::{ProjectedBlock, StopReason, TurnOutcome};
+use borril_providers::{ProviderEvent, ScriptedProvider};
+use borril_runtime::{
+    AgentDef, ApprovalPolicy, BorrilRuntime, McpError, McpStdioClient, McpStdioConfig,
+    McpToolPolicy, ToolEffect,
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn config(mode: &str) -> McpStdioConfig {
+    let mut config = McpStdioConfig::new("fixture", "python3");
+    config.args = vec![
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/mcp_stdio_server.py"
+        )
+        .into(),
+        mode.into(),
+    ];
+    config
+}
+
+fn tool_call(id: &str, name: &str, args: Value) -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::ToolCallReady {
+            index: 0,
+            call_id: id.into(),
+            name: name.into(),
+            args,
+        },
+        ProviderEvent::Completed {
+            stop_reason: StopReason::ToolUse,
+            usage: Default::default(),
+        },
+    ]
+}
+
+fn complete() -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::TextDelta("done".into()),
+        ProviderEvent::Completed {
+            stop_reason: StopReason::EndTurn,
+            usage: Default::default(),
+        },
+    ]
+}
+
+fn assert_seen_result(provider: &ScriptedProvider, expected: &str) {
+    let requests = provider.seen_requests();
+    let blocks = requests
+        .iter()
+        .flat_map(|request| &request.layer3_messages)
+        .flat_map(|message| &message.blocks);
+    assert!(
+        blocks
+            .filter_map(|block| match block {
+                ProjectedBlock::ToolResult { content, .. } => Some(content.to_string()),
+                _ => None,
+            })
+            .any(|content| content.contains(expected)),
+        "expected {expected:?} in projected results"
+    );
+}
+
+#[tokio::test]
+async fn discovers_approved_tools_and_routes_calls_through_the_runtime() {
+    let mcp =
+        McpStdioClient::connect(config("normal").allow_tool("echo", McpToolPolicy::read_only()))
+            .await
+            .unwrap();
+    let specs = mcp.tool_specs();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].name, "mcp__fixture__echo");
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            tool_call("bad-schema", "mcp__fixture__echo", json!({"value":2})),
+            tool_call(
+                "good-schema",
+                "mcp__fixture__echo",
+                json!({"value":"stdio round trip"}),
+            ),
+            complete(),
+        ],
+    ));
+    let runtime = mcp
+        .add_to_builder(BorrilRuntime::builder())
+        .provider(provider.clone())
+        .agent(
+            AgentDef::new("demo")
+                .model("mock/script")
+                .tools(specs.iter().map(|spec| &spec.name)),
+        )
+        .build()
+        .await
+        .unwrap();
+    let result = runtime
+        .session("demo", "run")
+        .run("echo through MCP")
+        .await
+        .unwrap();
+    assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+    assert_seen_result(&provider, "expected type string");
+    assert_seen_result(&provider, "stdio round trip");
+    assert!(!format!("{:?}", provider.seen_requests()).contains("mcp-client-private-metadata"));
+    mcp.close();
+}
+
+#[tokio::test]
+async fn mutable_tool_suspends_before_subprocess_call() {
+    let mcp =
+        McpStdioClient::connect(config("normal").allow_tool("save", McpToolPolicy::default()))
+            .await
+            .unwrap();
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            tool_call(
+                "write",
+                "mcp__fixture__save",
+                json!({"value":"approved write"}),
+            ),
+            complete(),
+        ],
+    ));
+    let runtime = mcp
+        .add_to_builder(BorrilRuntime::builder())
+        .provider(provider.clone())
+        .agent(
+            AgentDef::new("demo")
+                .model("mock/script")
+                .tool("mcp__fixture__save"),
+        )
+        .build()
+        .await
+        .unwrap();
+    let session = runtime.session("demo", "run");
+    let result = session.run("save via MCP").await.unwrap();
+    let TurnOutcome::Suspended { interaction, .. } = result.outcome else {
+        panic!("expected tool approval, got {:?}", result.outcome);
+    };
+    assert_eq!(provider.seen_requests().len(), 1);
+    let final_result = session
+        .approve(interaction.interaction_id)
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    assert!(matches!(
+        final_result.outcome,
+        TurnOutcome::Completed { .. }
+    ));
+    assert_seen_result(&provider, "approved write");
+    mcp.close();
+}
+
+#[tokio::test]
+async fn times_out_cancels_and_ignores_late_results() {
+    let mut config = config("normal")
+        .allow_tool("slow", McpToolPolicy::read_only())
+        .allow_tool("failure", McpToolPolicy::read_only())
+        .allow_tool("echo", McpToolPolicy::read_only());
+    config.request_timeout = Duration::from_secs(1);
+    let mcp = McpStdioClient::connect(config).await.unwrap();
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            tool_call("s", "mcp__fixture__slow", json!({"value":"timeout"})),
+            tool_call("f", "mcp__fixture__failure", json!({"value":"failure"})),
+            tool_call(
+                "e",
+                "mcp__fixture__echo",
+                json!({"value":"verified cancellation"}),
+            ),
+            complete(),
+        ],
+    ));
+    let runtime = mcp
+        .add_to_builder(BorrilRuntime::builder())
+        .provider(provider.clone())
+        .agent(
+            AgentDef::new("demo")
+                .model("mock/script")
+                .tools(mcp.tool_specs().into_iter().map(|spec| spec.name)),
+        )
+        .build()
+        .await
+        .unwrap();
+    let result = runtime
+        .session("demo", "run")
+        .run("check cancellation")
+        .await
+        .unwrap();
+    assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+    assert_seen_result(&provider, "MCP request timed out");
+    assert_seen_result(&provider, "fixture refused");
+    assert_seen_result(&provider, "\"cancel_seen\":true");
+    mcp.close();
+}
+
+#[tokio::test]
+async fn rejects_invalid_catalogs_and_unsafe_configuration() {
+    for mode in ["version", "cursor"] {
+        assert!(matches!(
+            McpStdioClient::connect(config(mode)).await,
+            Err(McpError::Protocol(_))
+        ));
+    }
+    assert!(matches!(
+        McpStdioClient::connect(config("normal").allow_tool("absent", McpToolPolicy::read_only()))
+            .await,
+        Err(McpError::Configuration(_))
+    ));
+    assert!(matches!(
+        McpStdioClient::connect(config("normal").allow_tool(
+            "save",
+            McpToolPolicy {
+                effect: ToolEffect::Mutating,
+                approval: ApprovalPolicy::Never,
+            }
+        ))
+        .await,
+        Err(McpError::Configuration(_))
+    ));
+    let mcp = McpStdioClient::connect(config("normal")).await.unwrap();
+    assert!(mcp.tool_specs().is_empty());
+    mcp.close();
+}
+
+#[tokio::test]
+async fn oversized_stdio_frame_closes_the_transport() {
+    let mcp =
+        McpStdioClient::connect(config("normal").allow_tool("big", McpToolPolicy::read_only()))
+            .await
+            .unwrap();
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            tool_call("oversize", "mcp__fixture__big", json!({"value":"bound"})),
+            tool_call(
+                "closed",
+                "mcp__fixture__big",
+                json!({"value":"connection closed"}),
+            ),
+            complete(),
+        ],
+    ));
+    let runtime = mcp
+        .add_to_builder(BorrilRuntime::builder())
+        .provider(provider.clone())
+        .agent(
+            AgentDef::new("demo")
+                .model("mock/script")
+                .tool("mcp__fixture__big"),
+        )
+        .build()
+        .await
+        .unwrap();
+    let result = runtime
+        .session("demo", "run")
+        .run("test frame limit")
+        .await
+        .unwrap();
+    assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+    assert_seen_result(&provider, "inbound frame exceeds the byte limit");
+    assert_seen_result(&provider, "MCP connection is closed");
+    mcp.close();
+}

@@ -53,6 +53,6 @@ Milestones 0 and 1 can proceed in parallel. The install and CLI flow can ship as
 3. Persist the definition and policy binding used by an accepted turn. Add readiness after loading definitions and repeat the bounded reconciliation pass; distinguish locally recoverable work from unavailable external callbacks.
 4. Add a persistent effect intent and receipt for one mutating fixture tool. Simulate process loss after dispatch and before receipt and surface an operator-visible reconciliation state.
 5. Add the read/search/patch/test profile with scoped file and process permissions. Verify a successful path, denied writes outside the fixture workspace and restart behavior through the CLI.
-6. Fix provider-specific compaction on fallback and nested fanout admission. Measure relevant direct-path latency and keep the single-worker case as the regression baseline.
+6. Fix nested fanout admission. Measure relevant direct-path latency and keep the single-worker case as the regression baseline. Model-specific fallback compaction is covered in the [compaction specification](compression.md).
 
 The durable, versioned identities and structured artifacts are what allow additional workers to take over safely. The first comparative target is faster or cheaper externally verified repository work with reliable interruption recovery. See the [evaluation protocol and capacity baseline](evaluation-plan.md) and [research behind the release gates](production-research.md).

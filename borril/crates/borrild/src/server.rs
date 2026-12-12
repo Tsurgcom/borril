@@ -17,8 +17,8 @@ use borril_providers::{
     OpenAiCompatProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
 };
 use borril_runtime::{
-    BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, SequencedHostEvent,
-    TextDeltaEvent, TraceQuery, VaultEntry,
+    BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, RuntimeError,
+    SequencedHostEvent, StoreError, TextDeltaEvent, TraceQuery, VaultEntry,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,6 +40,9 @@ pub const MAX_ARTIFACT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 
 pub const DEFAULT_MAX_INFLIGHT_REQUESTS: usize = 64;
+
+const OUTBOX_CATCH_UP_INTERVAL: Duration = Duration::from_millis(250);
+const OUTBOX_PAGE_SIZE: usize = 500;
 
 pub const DEFAULT_ALLOWED_API_KEY_ENVS: &[&str] = &[
     "ANTHROPIC_API_KEY",
@@ -1873,6 +1876,9 @@ async fn handle_dispatch(
         .await
     {
         Ok(h) => h,
+        Err(RuntimeError::Store(error @ StoreError::IdempotencyConflict { .. })) => {
+            return (Err(RpcError::validation(error.to_string())), None);
+        }
         Err(e) => return (Err(RpcError::internal(e.to_string())), None),
     };
 
@@ -2833,73 +2839,21 @@ fn spawn_event_forwarder(
                 fanout_rx,
                 sub_cancel,
             } => {
-                let model_info = state.runtime.template_primary_model(&template_id).await;
-                let mut last_replayed_seq = after_seq;
-                let mut replayed_terminal = false;
-
-                if let Ok(id) = parse_instance_id(&instance_id) {
-                    let mut cursor = after_seq;
-                    loop {
-                        let Ok(batch) = state.runtime.events_since(&id, cursor, 500).await else {
-                            break;
-                        };
-                        if batch.is_empty() {
-                            break;
-                        }
-                        let batch_len = batch.len();
-                        let batch_last = batch.last().map(|r| r.event_seq).unwrap_or(cursor);
-                        for rec in batch {
-                            last_replayed_seq = last_replayed_seq.max(rec.event_seq);
-                            if let Some(ref want) = filter_turn_id
-                                && *want != rec.turn_id
-                            {
-                                continue;
-                            }
-                            let is_term = matches!(
-                                rec.event,
-                                HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
-                            );
-                            let (method, payload) = format_host_event(
-                                &instance_id,
-                                rec.event,
-                                rec.event_seq,
-                                0,
-                                model_info.as_ref(),
-                                state.runtime.pricing(),
-                            );
-                            state
-                                .hub
-                                .notify_peer_reliable(conn_id, method, payload)
-                                .await;
-                            if is_term && (until_terminal || filter_turn_id.is_some()) {
-                                replayed_terminal = true;
-                                break;
-                            }
-                        }
-                        if replayed_terminal || batch_len < 500 || batch_last <= cursor {
-                            break;
-                        }
-                        cursor = batch_last;
-                    }
-                }
-
-                if !replayed_terminal {
-                    forward_fanout_to_peer(
-                        state.clone(),
-                        conn_id,
-                        instance_id,
-                        template_id,
-                        filter_turn_id,
-                        subscribe_deltas,
-                        until_terminal,
-                        last_replayed_seq,
-                        fanout_rx,
-                        conn_shutdown,
-                        peer_closed,
-                        Some(sub_cancel),
-                    )
-                    .await;
-                }
+                forward_fanout_to_peer(
+                    state.clone(),
+                    conn_id,
+                    instance_id,
+                    template_id,
+                    filter_turn_id,
+                    subscribe_deltas,
+                    until_terminal,
+                    after_seq,
+                    fanout_rx,
+                    conn_shutdown,
+                    peer_closed,
+                    Some(sub_cancel),
+                )
+                .await;
 
                 state.subscriptions.write().await.remove(&subscription_id);
             }
@@ -2924,23 +2878,62 @@ async fn forward_fanout_to_peer(
 ) {
     let model_info = state.runtime.template_primary_model(&template_id).await;
     let parsed_id = parse_instance_id(&instance_id).ok();
+    let explicit_subscription = sub_cancel.is_some();
+    let mut outbox_cursor = initial_durable_seq;
     let mut last_durable_seq = initial_durable_seq;
+    let mut catch_up = tokio::time::interval_at(
+        tokio::time::Instant::now() + OUTBOX_CATCH_UP_INTERVAL,
+        OUTBOX_CATCH_UP_INTERVAL,
+    );
+    catch_up.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let cancellation = || forwarding_cancelled(&conn_shutdown, &peer_closed, sub_cancel.as_ref());
+    let replay = OutboxReplay {
+        state: &state,
+        conn_id,
+        instance_id: &instance_id,
+        parsed_id: parsed_id.as_ref(),
+        filter_turn_id: filter_turn_id.as_deref(),
+        model_info: model_info.as_ref(),
+    };
+
+    if explicit_subscription {
+        loop {
+            let page = tokio::select! {
+                biased;
+                () = cancellation() => return,
+                page = replay.page(&mut outbox_cursor, stop_on_terminal || filter_turn_id.is_some()) => page,
+            };
+            match page {
+                OutboxPage::Terminal => return,
+                OutboxPage::More => {}
+                OutboxPage::Drained => break,
+            }
+        }
+        last_durable_seq = outbox_cursor;
+    }
+
     let mut dropped_deltas = 0u64;
     let mut saw_terminal = false;
 
     loop {
         let recv_res = tokio::select! {
             biased;
-            () = conn_shutdown.cancelled() => break,
-            () = peer_closed.cancelled() => break,
-            () = async {
-                if let Some(ref tok) = sub_cancel {
-                    tok.cancelled().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => break,
-            res = fanout_rx.recv() => res,
+            () = cancellation() => break,
+            _ = catch_up.tick(), if explicit_subscription => None,
+            res = fanout_rx.recv() => Some(res),
+        };
+
+        let Some(recv_res) = recv_res else {
+            let page = tokio::select! {
+                biased;
+                () = cancellation() => break,
+                page = replay.page(&mut outbox_cursor, stop_on_terminal) => page,
+            };
+            last_durable_seq = last_durable_seq.max(outbox_cursor);
+            if page == OutboxPage::Terminal {
+                break;
+            }
+            continue;
         };
 
         match recv_res {
@@ -2958,7 +2951,9 @@ async fn forward_fanout_to_peer(
                 {
                     continue;
                 }
-                last_durable_seq = last_durable_seq.max(event_seq);
+                if !explicit_subscription {
+                    last_durable_seq = last_durable_seq.max(event_seq);
+                }
                 if !subscribe_deltas {
                     continue;
                 }
@@ -3032,14 +3027,31 @@ async fn forward_fanout_to_peer(
                     event,
                     HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
                 );
-                if is_terminal
-                    && event_seq > 0
-                    && event_seq <= last_durable_seq
-                    && !stop_on_terminal
-                {
-                    continue;
+                if is_terminal && event_seq > 0 {
+                    if explicit_subscription {
+                        if event_seq > outbox_cursor.saturating_add(1) {
+                            let page = tokio::select! {
+                                biased;
+                                () = cancellation() => break,
+                                page = replay.page(&mut outbox_cursor, stop_on_terminal) => page,
+                            };
+                            last_durable_seq = last_durable_seq.max(outbox_cursor);
+                            if page == OutboxPage::Terminal {
+                                break;
+                            }
+                        }
+                        if event_seq <= outbox_cursor || event_seq > outbox_cursor.saturating_add(1)
+                        {
+                            continue;
+                        }
+                        outbox_cursor = event_seq;
+                    } else if event_seq <= last_durable_seq && !stop_on_terminal {
+                        continue;
+                    }
                 }
-                last_durable_seq = last_durable_seq.max(event_seq);
+                if !explicit_subscription || is_terminal {
+                    last_durable_seq = last_durable_seq.max(event_seq);
+                }
 
                 if dropped_deltas > 0 {
                     state
@@ -3090,7 +3102,9 @@ async fn forward_fanout_to_peer(
                 {
                     continue;
                 }
-                last_durable_seq = last_durable_seq.max(event_seq);
+                if !explicit_subscription {
+                    last_durable_seq = last_durable_seq.max(event_seq);
+                }
                 state
                     .hub
                     .notify_peer_reliable(
@@ -3116,7 +3130,19 @@ async fn forward_fanout_to_peer(
                 {
                     continue;
                 }
-                last_durable_seq = last_durable_seq.max(resume_from_seq);
+                if explicit_subscription {
+                    let page = tokio::select! {
+                        biased;
+                        () = cancellation() => break,
+                        page = replay.page(&mut outbox_cursor, stop_on_terminal) => page,
+                    };
+                    last_durable_seq = last_durable_seq.max(outbox_cursor);
+                    if page == OutboxPage::Terminal {
+                        break;
+                    }
+                } else {
+                    last_durable_seq = last_durable_seq.max(resume_from_seq);
+                }
                 state
                     .hub
                     .notify_peer_reliable(
@@ -3153,41 +3179,20 @@ async fn forward_fanout_to_peer(
                         }),
                     )
                     .await;
-                if let Some(ref id) = parsed_id
-                    && let Ok(missed) = state.runtime.events_since(id, last_durable_seq, 500).await
-                {
-                    for rec in missed {
-                        last_durable_seq = last_durable_seq.max(rec.event_seq);
-                        if let Some(ref want) = filter_turn_id
-                            && *want != rec.turn_id
-                        {
-                            continue;
-                        }
-                        let is_term = matches!(
-                            rec.event,
-                            HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
-                        );
-                        let (method, payload) = format_host_event(
-                            &instance_id,
-                            rec.event,
-                            rec.event_seq,
-                            0,
-                            model_info.as_ref(),
-                            state.runtime.pricing(),
-                        );
-                        state
-                            .hub
-                            .notify_peer_reliable(conn_id, method, payload)
-                            .await;
-                        if is_term {
-                            saw_terminal = true;
-                            if stop_on_terminal {
-                                return;
-                            }
-                        }
-                    }
+                if !explicit_subscription {
+                    outbox_cursor = last_durable_seq;
+                }
+                let page = tokio::select! {
+                    biased;
+                    () = cancellation() => break,
+                    page = replay.page(&mut outbox_cursor, stop_on_terminal) => page,
+                };
+                last_durable_seq = last_durable_seq.max(outbox_cursor);
+                if page == OutboxPage::Terminal {
+                    break;
                 }
             }
+
             Err(broadcast::error::RecvError::Closed) => {
                 if !saw_terminal && stop_on_terminal {
                     state
@@ -3209,6 +3214,94 @@ async fn forward_fanout_to_peer(
                 }
                 break;
             }
+        }
+    }
+}
+
+async fn forwarding_cancelled(
+    conn_shutdown: &CancellationToken,
+    peer_closed: &CancellationToken,
+    sub_cancel: Option<&CancellationToken>,
+) {
+    tokio::select! {
+        () = conn_shutdown.cancelled() => {}
+        () = peer_closed.cancelled() => {}
+        () = async {
+            match sub_cancel {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {}
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum OutboxPage {
+    More,
+    Drained,
+    Terminal,
+}
+
+struct OutboxReplay<'a> {
+    state: &'a DaemonState,
+    conn_id: u64,
+    instance_id: &'a str,
+    parsed_id: Option<&'a InstanceId>,
+    filter_turn_id: Option<&'a str>,
+    model_info: Option<&'a (String, String)>,
+}
+
+impl OutboxReplay<'_> {
+    async fn page(&self, cursor: &mut u64, stop_on_terminal: bool) -> OutboxPage {
+        let Some(id) = self.parsed_id else {
+            return OutboxPage::Drained;
+        };
+        let Ok(events) = self
+            .state
+            .runtime
+            .events_since(id, *cursor, OUTBOX_PAGE_SIZE)
+            .await
+        else {
+            return OutboxPage::Drained;
+        };
+        let starting_seq = *cursor;
+        let has_more = events.len() == OUTBOX_PAGE_SIZE;
+        for record in events {
+            if record.event_seq <= *cursor {
+                continue;
+            }
+            *cursor = record.event_seq;
+            if self
+                .filter_turn_id
+                .is_some_and(|want| want != record.turn_id)
+            {
+                continue;
+            }
+            let terminal = matches!(
+                record.event,
+                HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
+            );
+            let (method, payload) = format_host_event(
+                self.instance_id,
+                record.event,
+                record.event_seq,
+                0,
+                self.model_info,
+                self.state.runtime.pricing(),
+            );
+            self.state
+                .hub
+                .notify_peer_reliable(self.conn_id, method, payload)
+                .await;
+            if terminal && stop_on_terminal {
+                return OutboxPage::Terminal;
+            }
+        }
+
+        if has_more && *cursor > starting_seq {
+            OutboxPage::More
+        } else {
+            OutboxPage::Drained
         }
     }
 }

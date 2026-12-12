@@ -315,7 +315,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
 
     let budget = &state.template.budget_policy;
     let estimated_tokens = estimate_current_tokens(state, &port_id, false);
-    let threshold = budget.effective_compaction_threshold(state.model_context_window);
+    let threshold = budget.effective_compaction_threshold(state.context_window_for(using_fallback));
     if budget.compaction_enabled
         && !compaction_stalled
         && compactions_this_turn < MAX_COMPACTIONS_PER_TURN
@@ -359,7 +359,6 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         }
     };
 
-    let request_id = state.alloc_request_id();
     let mut projected = project_request(
         &state.template,
         &port_id,
@@ -372,6 +371,21 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         stream_gen,
         is_final_completion,
     );
+    if using_fallback && let Some(window) = state.fallback_model_context_window {
+        let context_window = state
+            .template
+            .budget_policy
+            .effective_context_window(Some(window));
+        if projected.estimated_input_tokens > context_window {
+            state.tree_budget.refund();
+            effects.extend(fail_active_turn(
+                state,
+                FailureCode::ModelFatal,
+                format!("fallback context exceeds its window: estimated {} input tokens, limit {context_window}", projected.estimated_input_tokens),
+            ));
+            return effects;
+        }
+    }
     if using_fallback
         && state
             .template
@@ -383,6 +397,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         projected.reasoning_effort = fb.reasoning_effort;
     }
 
+    let request_id = state.alloc_request_id();
     if let Some(turn) = state.active_turn.as_mut() {
         turn.step_index += 1;
         turn.activity_generation += 1;
@@ -1752,6 +1767,7 @@ fn try_failover_to_fallback(state: &mut InstanceState) -> Option<Vec<Effect>> {
     if !can_failover {
         return None;
     }
+    state.frame.invalidate_usage_anchor();
     if let Some(turn) = state.active_turn.as_mut() {
         turn.using_fallback = true;
         turn.model_retries = 0;
@@ -1823,12 +1839,17 @@ fn handle_compaction_completed(
 }
 
 fn handle_compaction_failed(state: &mut InstanceState, detail: String) -> Vec<Effect> {
-    let (reason, estimated_before) = match state.active_turn.as_ref().map(|t| &t.phase) {
-        Some(TurnPhase::Compacting {
-            reason,
-            estimated_before,
+    let (reason, estimated_before, using_fallback) = match state.active_turn.as_ref() {
+        Some(TurnState {
+            phase:
+                TurnPhase::Compacting {
+                    reason,
+                    estimated_before,
+                    ..
+                },
+            using_fallback,
             ..
-        }) => (*reason, *estimated_before),
+        }) => (*reason, *estimated_before, *using_fallback),
         _ => return Vec::new(),
     };
 
@@ -1836,7 +1857,7 @@ fn handle_compaction_failed(state: &mut InstanceState, detail: String) -> Vec<Ef
         let hard_window = state
             .template
             .budget_policy
-            .effective_context_window(state.model_context_window);
+            .effective_context_window(state.context_window_for(using_fallback));
         if estimated_before < hard_window {
             if let Some(turn) = state.active_turn.as_mut() {
                 turn.compaction_stalled = true;
@@ -2048,14 +2069,17 @@ fn handle_cancel(state: &mut InstanceState, reason: CancelReason) -> Vec<Effect>
 }
 
 fn handle_turn_committed(state: &mut InstanceState, turn_id: String, now_ms: u64) -> Vec<Effect> {
-    let outcome = match state.active_turn.as_ref() {
+    let (outcome, using_fallback) = match state.active_turn.as_ref() {
         Some(t) if t.turn_id == turn_id => match &t.phase {
-            TurnPhase::CommittingTurn { outcome } => outcome.clone(),
+            TurnPhase::CommittingTurn { outcome } => (outcome.clone(), t.using_fallback),
             _ => return Vec::new(),
         },
         _ => return Vec::new(),
     };
 
+    if using_fallback {
+        state.frame.invalidate_usage_anchor();
+    }
     state.active_turn = None;
     state.idle_since_ms = Some(now_ms);
     state.reset_turn_budget();

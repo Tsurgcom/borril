@@ -2,6 +2,14 @@
 
 Run these commands from the repository root after building the daemon with `cargo build --manifest-path borril/Cargo.toml --bin borrild`.
 
+## Minimal agent
+
+One typed tool and a two-turn conversation in a single session: the agent checks the weekend weather in two cities, recommends the better one for a picnic, then answers a follow-up question using the session history. Its reasoning is printed before each answer. Start here.
+
+```sh
+ANTHROPIC_API_KEY=... PYTHONPATH=borril/sdk/python python3 borril/sdk/python/examples/00_minimal_agent.py
+```
+
 ## Streaming with a typed tool
 
 The weather demo starts a managed `borrild --stdio` process, streams a response and tool events, then sends a second turn in the same session.

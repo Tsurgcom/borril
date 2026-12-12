@@ -13,15 +13,17 @@ otel = ["dep:reqwest"]
 async-trait.workspace = true
 borril-kernel = { path = "../borril-kernel" }
 borril-providers = { path = "../borril-providers" }
+cap-std = "4.0"
 futures.workspace = true
 reqwest = { workspace = true, optional = true }
 rusqlite.workspace = true
 schemars = "1"
 serde.workspace = true
 serde_json.workspace = true
+serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize"] }
 sha2.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 tokio-util.workspace = true
 tracing = "0.1"
 uuid.workspace = true

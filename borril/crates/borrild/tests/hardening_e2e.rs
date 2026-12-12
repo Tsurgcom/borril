@@ -778,6 +778,24 @@ async fn p0_4_dedup_replay_works_with_more_than_500_durable_events() {
     .await
     .expect("dedup replay after >500 events must not hang");
 
+    let conflict = send_rpc(
+        &mut c_w,
+        &mut c_r,
+        5,
+        "instance.dispatch",
+        json!({
+            "instance_id": "big:u1",
+            "port_id": "chat",
+            "payload": {"q": "different"},
+            "idempotency_key": "idem_after_520"
+        }),
+        &mut notes,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict.code, -32002);
+    assert!(conflict.message.contains("idempotency key"));
+
     conn_shutdown.cancel();
     drop(c_w);
     drop(c_r);
@@ -888,6 +906,152 @@ async fn p0_4_subscriber_lag_emits_gap_and_delivers_terminal_via_outbox() {
     drop(c_w);
     drop(c_r);
     srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn subscription_catches_new_outbox_records_without_a_turn_pump() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let inst = InstanceId::new("recover", "subscriber");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let loaded = store
+        .claim_and_hydrate(&inst, 1, "outbox-test", 60_000, now)
+        .await
+        .unwrap();
+    let turn = "recovered-turn";
+    store
+        .append_frame_fenced(
+            &inst,
+            loaded.fence,
+            &[],
+            &[HostEvent::TurnStarted {
+                turn_id: turn.into(),
+                port_id: "chat".into(),
+            }],
+            None,
+            60_000,
+            now,
+        )
+        .await
+        .unwrap();
+
+    let runtime = BorrilRuntime::new(store.clone(), OutputHygiene::default());
+    let state = Arc::new(DaemonState::new(runtime, Vec::new()));
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (mut c_r, mut c_w) = tokio::io::split(client_io);
+    let (s_r, s_w) = tokio::io::split(server_io);
+    let shutdown = CancellationToken::new();
+    let serve = tokio::spawn(serve_connection(s_r, s_w, state.clone(), shutdown.clone()));
+    let mut notifications = Vec::new();
+    send_rpc(
+        &mut c_w,
+        &mut c_r,
+        1,
+        "host.hello",
+        json!({"protocol_version": "0.2", "host_id": "recovery-observer", "role": "observer"}),
+        &mut notifications,
+    )
+    .await
+    .unwrap();
+    let subscription = send_rpc(
+        &mut c_w,
+        &mut c_r,
+        2,
+        "instance.subscribe",
+        json!({
+            "instance_id": inst.canonical(),
+            "after_seq": 0,
+            "turn_id": turn,
+            "subscribe_deltas": false
+        }),
+        &mut notifications,
+    )
+    .await
+    .unwrap();
+    assert_eq!(subscription["latest_seq"], 1);
+    let frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut c_r))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame, WireFrame::Notification { method, params }
+            if method == "turn.started" && params["event_seq"] == 1));
+
+    let terminal = HostEvent::TurnFinished {
+        turn_id: turn.into(),
+        outcome: TurnOutcome::Completed {
+            output: json!("committed autonomously"),
+            usage: TokenUsage::default(),
+        },
+    };
+    store
+        .append_frame_fenced(
+            &inst,
+            loaded.fence,
+            &[],
+            std::slice::from_ref(&terminal),
+            None,
+            60_000,
+            now + 1,
+        )
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut c_r))
+        .await
+        .expect("subscriber must discover the new durable event without live fanout")
+        .unwrap();
+    assert!(matches!(frame, WireFrame::Notification { method, params }
+            if method == "turn.completed" && params["event_seq"] == 2
+                && params["output"] == "committed autonomously"));
+
+    let tx = state
+        .stream_hub
+        .get_or_create_sender(&inst.canonical())
+        .await;
+    tx.send(borrild::server::FanoutEvent::Host {
+        instance_id: inst.canonical(),
+        turn_id: turn.into(),
+        event: terminal,
+        stream_seq: 4,
+        event_seq: 2,
+    })
+    .unwrap();
+    tx.send(borrild::server::FanoutEvent::Host {
+        instance_id: inst.canonical(),
+        turn_id: turn.into(),
+        event: HostEvent::ToolStarted {
+            turn_id: turn.into(),
+            call_id: "marker".into(),
+            tool_name: "marker".into(),
+        },
+        stream_seq: 5,
+        event_seq: 2,
+    })
+    .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut c_r))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame, WireFrame::Notification { method, params }
+            if method == "tool.started" && params["call_id"] == "marker"));
+
+    let unsubscribed = send_rpc(
+        &mut c_w,
+        &mut c_r,
+        3,
+        "instance.unsubscribe",
+        json!({"subscription_id": subscription["subscription_id"]}),
+        &mut notifications,
+    )
+    .await
+    .unwrap();
+    assert_eq!(unsubscribed["removed"], true);
+
+    shutdown.cancel();
+    drop(c_r);
+    drop(c_w);
+    serve.await.unwrap();
 }
 
 #[tokio::test]

@@ -52,6 +52,7 @@ Borril implements Pi-style append-only compaction directly inside the pure kerne
 
 1. **Proactive Threshold Trigger:** In `TurnPhase::Preparing`, before reserving a step or calling the model, if `compaction_enabled && !compacted_this_turn && estimated_tokens > max_context_tokens - compact_reserve_tokens`, the kernel emits `Effect::CompactContext { reason: CompactionReason::Threshold, .. }` and enters `TurnPhase::Compacting`.
 2. **1-Shot Reactive Overflow Compact-and-Retry:** If the provider returns `ModelError::ContextOverflow` and `!compacted_this_turn`, the kernel emits `Effect::CompactContext { reason: CompactionReason::Overflow, .. }`, advances `checkpoint_seq`, and retries the model call once cleanly (preventing infinite compaction loops).
+3. **Smaller fallback models.** When the runtime knows the fallback model's limit, the kernel evaluates compaction against the smaller of that limit and the template ceiling. The turn uses this budget immediately after failover and after resuming on the fallback. If the projected input still exceeds the fallback's effective limit, the kernel finishes the turn with a context error before opening the fallback model session.
 
 ### Safe Cut Selection (`select_compaction_cut`)
 A pure function in `borril-kernel` scans active entries (`entry.seq > checkpoint_seq`) and guarantees:

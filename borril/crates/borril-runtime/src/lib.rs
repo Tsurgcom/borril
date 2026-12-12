@@ -7,10 +7,12 @@ pub mod compaction;
 pub mod context;
 pub mod events;
 pub mod hooks;
+pub mod mcp;
 pub mod prelude;
 pub mod runtime;
 pub mod schema;
 pub mod session;
+pub mod skills;
 pub mod store;
 pub mod stream;
 pub mod subagent;
@@ -34,6 +36,7 @@ pub use hooks::{
     BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, HookHandler, OnYieldDecision,
     OnYieldInput,
 };
+pub use mcp::{McpError, McpStdioClient, McpStdioConfig, McpToolPolicy};
 pub use runtime::{
     BorrilRuntime, DispatchHandle, ProviderSummary, ResumeHandle, RuntimeConfig, RuntimeError,
 };

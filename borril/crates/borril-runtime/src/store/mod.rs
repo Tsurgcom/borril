@@ -19,6 +19,8 @@ pub enum StoreError {
     },
     #[error("instance '{instance_id}' is currently leased by another active owner")]
     AlreadyLeased { instance_id: String },
+    #[error("idempotency key for instance '{instance_id}' already belongs to a different request")]
+    IdempotencyConflict { instance_id: String },
     #[error("transient database busy/locked: {0}")]
     Busy(String),
     #[error("database error: {0}")]
@@ -490,6 +492,18 @@ pub trait BorrilStore: Send + Sync {
         _limit: usize,
     ) -> Result<Vec<InstanceId>, StoreError> {
         Ok(Vec::new())
+    }
+
+    async fn list_recovery_queue_page(
+        &self,
+        now_ms: u64,
+        limit: usize,
+        after_instance: Option<&InstanceId>,
+    ) -> Result<Vec<InstanceId>, StoreError> {
+        if after_instance.is_some() {
+            return Ok(Vec::new());
+        }
+        self.list_instances_with_queued_mail(now_ms, limit).await
     }
 
     async fn cancel_suspended_instance(

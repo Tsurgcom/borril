@@ -284,6 +284,20 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
             .capabilities(&child_template.model_policy.primary.model)
             .max_context_tokens,
     ));
+    if let Some(fallback) = child_template.model_policy.fallback.as_ref() {
+        let fallback_provider = if fallback.provider == provider.id() {
+            Some(provider.clone())
+        } else {
+            runtime.get_provider(&fallback.provider).await
+        };
+        if let Some(fallback_provider) = fallback_provider {
+            state.set_fallback_model_context_window(Some(
+                fallback_provider
+                    .capabilities(&fallback.model)
+                    .max_context_tokens,
+            ));
+        }
+    }
 
     if let Some(fork) = warm_fork {
         state.frame = fork.frame;

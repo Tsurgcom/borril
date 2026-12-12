@@ -3020,3 +3020,113 @@ fn regression_args_error_classified_model_errors_and_backoff_safety() {
         );
     }
 }
+
+fn smaller_fallback_state() -> InstanceState {
+    let mut tpl = (*sample_template()).clone();
+    tpl.budget_policy.max_model_retries = 0;
+    tpl.budget_policy.max_context_tokens = 16_000;
+    tpl.budget_policy.compact_reserve_tokens = 150;
+    tpl.budget_policy.compact_keep_recent_tokens = 15;
+    tpl.model_policy.fallback = Some(ModelRef {
+        provider: "coordinate".into(),
+        model: "small".into(),
+        reasoning_effort: None,
+    });
+    let mut state = InstanceState::new(
+        InstanceId::new("subject_tutor", "smaller_fallback"),
+        Arc::new(tpl),
+        1,
+        Arc::new(ExecutionTreeBudget::new(10)),
+        false,
+    );
+    state.set_model_context_window(Some(16_000));
+    state.set_fallback_model_context_window(Some(800));
+    state
+}
+
+fn fail_primary_with_larger_input(state: &mut InstanceState, envelope: Envelope) -> Vec<Effect> {
+    let started = step(state, KernelEvent::MailboxPop(envelope));
+    let request_id = started
+        .iter()
+        .find_map(|effect| {
+            if let Effect::CallModel {
+                request_id,
+                request,
+                use_fallback: false,
+            } = effect
+            {
+                assert!(request.estimated_input_tokens > 800);
+                Some(*request_id)
+            } else {
+                None
+            }
+        })
+        .expect("primary model can accommodate the request");
+    step(
+        state,
+        KernelEvent::ModelFailed {
+            request_id,
+            error: ModelError::TransientNetwork {
+                detail: "primary unavailable".into(),
+            },
+            now_ms: 1_000,
+        },
+    )
+}
+
+#[test]
+fn failover_compacts_before_calling_a_smaller_model() {
+    let mut state = smaller_fallback_state();
+    state.frame.push(
+        "earlier",
+        FrameEntryKind::UserInput {
+            port_id: "ask".into(),
+            payload: json!("old context ".repeat(500)),
+            attachments: vec![],
+        },
+        EntryMetadata::default(),
+    );
+    let effects = fail_primary_with_larger_input(&mut state, sample_envelope("new", "ask"));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::CallModel { .. }))
+    );
+    let cut = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::CompactContext {
+                new_checkpoint_seq, ..
+            } => Some(*new_checkpoint_seq),
+            _ => None,
+        })
+        .expect("fallback context exceeds its advertised threshold");
+    let effects = step(
+        &mut state,
+        KernelEvent::CompactionCompleted {
+            summary: "Prior context summarized.".into(),
+            new_checkpoint_seq: cut,
+        },
+    );
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::CallModel { request, use_fallback: true, .. } if request.estimated_input_tokens <= 800
+    )));
+}
+
+#[test]
+fn failover_rejects_oversized_input_without_discardable_history() {
+    let mut state = smaller_fallback_state();
+    let mut envelope = sample_envelope("oversized", "ask");
+    envelope.payload = json!("recent input ".repeat(500));
+    let effects = fail_primary_with_larger_input(&mut state, envelope);
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::CallModel { .. }))
+    );
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::CommitTurn { outcome: TurnOutcome::Failed { code: FailureCode::ModelFatal, detail, .. }, .. }
+            if detail.contains("fallback context exceeds its window")
+    )));
+    assert_eq!(state.tree_budget.remaining(), 9);
+}

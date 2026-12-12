@@ -813,6 +813,13 @@ async fn run_instance_actor_inner(
         .capabilities(&state.template.model_policy.primary.model)
         .max_context_tokens;
     state.set_model_context_window(Some(primary_ctx_window));
+    if let Some(fallback) = state.template.model_policy.fallback.as_ref()
+        && let Some(provider) = registered_provider_for_id(&fallback.provider, &handles).await
+    {
+        state.set_fallback_model_context_window(Some(
+            provider.capabilities(&fallback.model).max_context_tokens,
+        ));
+    }
     let provider_session: SharedProviderSession = Arc::new(Mutex::new(None));
     let fallback_session: SharedProviderSession = Arc::new(Mutex::new(None));
 
@@ -3491,15 +3498,19 @@ async fn resolve_provider_for_id(
     provider_id: &str,
     handles: &ActorHandles,
 ) -> Arc<dyn ModelProvider> {
+    registered_provider_for_id(provider_id, handles)
+        .await
+        .unwrap_or_else(|| handles.provider.clone())
+}
+
+async fn registered_provider_for_id(
+    provider_id: &str,
+    handles: &ActorHandles,
+) -> Option<Arc<dyn ModelProvider>> {
     if provider_id == handles.provider.id() {
-        return handles.provider.clone();
+        return Some(handles.provider.clone());
     }
-    if let Some(rt) = handles.runtime.upgrade()
-        && let Some(p) = rt.get_provider(provider_id).await
-    {
-        return p;
-    }
-    handles.provider.clone()
+    handles.runtime.upgrade()?.get_provider(provider_id).await
 }
 
 #[allow(clippy::too_many_arguments)]

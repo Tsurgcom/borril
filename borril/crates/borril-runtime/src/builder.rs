@@ -283,9 +283,11 @@ impl RuntimeBuilder {
         }
 
         let specs = rt.registered_tool_specs().await;
-        for agent in self.agents {
+        for mut agent in self.agents {
+            let skill_resources = agent.take_file_skill_resources();
             let tpl = agent.into_template_spec(&specs, default_provider.as_deref())?;
-            rt.register_template(tpl).await?;
+            rt.register_template_with_skill_resources(tpl, skill_resources)
+                .await?;
         }
 
         for tpl in self.templates {
@@ -293,6 +295,7 @@ impl RuntimeBuilder {
         }
 
         let _ = rt.reap_and_wake().await?;
+        rt.start_recovery_maintenance();
 
         Ok(rt)
     }

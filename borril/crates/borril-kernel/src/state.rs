@@ -299,6 +299,7 @@ pub struct InstanceState {
     pub summary_tainted: bool,
     pub taint_cleared_through_seq: u64,
     pub model_context_window: Option<u32>,
+    pub(crate) fallback_model_context_window: Option<u32>,
 }
 
 impl InstanceState {
@@ -334,6 +335,7 @@ impl InstanceState {
             summary_tainted: false,
             taint_cleared_through_seq: 0,
             model_context_window: None,
+            fallback_model_context_window: None,
         }
     }
 
@@ -360,6 +362,18 @@ impl InstanceState {
 
     pub fn set_model_context_window(&mut self, window: Option<u32>) {
         self.model_context_window = window.filter(|w| *w > 0);
+    }
+
+    pub fn set_fallback_model_context_window(&mut self, window: Option<u32>) {
+        self.fallback_model_context_window = window.filter(|w| *w > 0);
+    }
+
+    pub(crate) fn context_window_for(&self, using_fallback: bool) -> Option<u32> {
+        if using_fallback && self.fallback_model_context_window.is_some() {
+            self.fallback_model_context_window
+        } else {
+            self.model_context_window
+        }
     }
 
     pub fn reset_turn_budget(&mut self) {
