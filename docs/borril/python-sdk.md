@@ -52,6 +52,48 @@ See the [runnable Python examples](../../borril/sdk/python/examples/README.md) f
 
 Returns a durable, resumable [`Session`] handle for `key`.
 
+### `Session.print` and `Agent.print`
+
+Runs a turn and streams it to the terminal, then returns the `TurnReply`.
+
+```python
+await session.print("Paris or Tokyo for a picnic?")
+```
+
+Reasoning is shown dimmed, tool calls as `→ name(args)` with their results as `← result`, and the answer text as it streams. Pass `reasoning=False` or `tools=False` to hide those, `usage=True` to add a token and cost line, and `out=` to write somewhere other than `sys.stdout`. Colour is used only when the output is a TTY. Set `NO_COLOR` to turn it off, or `FORCE_COLOR` to keep it on. Like `run`, it raises `BorrilTurnError` on failure and `BorrilSuspendedError` on suspension.
+
+### `Agent.repl`
+
+Opens an interactive REPL for trying the agent out. It is one line:
+
+```python
+agent.repl()
+```
+
+`repl()` runs its own event loop. It starts the agent and stops it on exit. Inside async code, use `await agent.arepl()`, which starts the agent only if it is not already running. Each REPL begins with a fresh session key unless you pass `session=`.
+
+In the REPL:
+
+- Ctrl-C interrupts a running turn and cancels it in `borrild`. At the prompt, Ctrl-C or Ctrl-D exits.
+- When a turn suspends (an `approval=True` tool, a `tainted_tool_approval`, or a tool that returns `ctx.suspend(...)`), the REPL shows the request and asks `approve? [y]es / [n]o / [e]dit args`. A rejection can carry a reason, which reaches the model as the tool error. An edit takes new arguments as JSON.
+- A line that ends with `\` continues on the next line.
+- Commands: `/new` (fresh session), `/session [key]`, `/reasoning`, `/tools`, `/usage` (tokens and cost so far), `/help` and `/exit`.
+
+### `python -m borril repl`
+
+Opens the same REPL for a module-level `Agent` in a file, without changing the file:
+
+```sh
+python -m borril repl examples/00_minimal_agent.py
+python -m borril repl app.py:support_agent --session demo
+```
+
+The file runs with `__name__` set to `"__borril_repl__"`, so its `if __name__ == "__main__":` block does not run. If the file defines more than one `Agent`, name one after a colon. `--no-reasoning`, `--no-tools` and `--no-usage` hide those parts of the output.
+
+### `Repl` and `TerminalPrinter`
+
+The building blocks behind `repl()` and `print()`. `TerminalPrinter(out).handle(event)` renders any `AgentEvent`, so a custom stream loop can print the default way and handle a few events itself. `Repl(agent, input_fn=..., out=...)` takes its input function and output stream as arguments, which makes it testable without a terminal.
+
 ## Client
 
 ### `ToolGroup`
@@ -226,6 +268,8 @@ Validates and coerces LLM-supplied `args` dict against type hints & signature.
 ### `tool`
 
 Top-level decorator turning any async or sync Python function into a Borril [`Tool`].
+
+Pass `approval=True` to ask before every call. The SDK suspends the turn with `kind="tool_approval"` and a payload of `{"tool": name, "args": args}`, and runs the tool only after a `ResumeDecision.approve()` or `ResumeDecision.edit(...)`. `agent.repl()` asks for the decision in the terminal. In your own code, catch `BorrilSuspendedError` from `run()` or the `Suspended` event from `stream()`, then call `session.resume(...)`.
 
 Derives JSON Schema automatically from type annotations (including `Optional`, `Literal`,
 `list`, `dict`, `Enum`, dataclasses, and Pydantic models if installed) plus docstrings,

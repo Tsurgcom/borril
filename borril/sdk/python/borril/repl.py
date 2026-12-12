@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import importlib
+import json
+import signal
+import threading
+import uuid
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, TextIO
+
+from .events import Cost, Suspended, TurnReply, Usage
+from .terminal import (
+    _BOLD,
+    _CYAN,
+    _DIM,
+    _YELLOW,
+    TerminalPrinter,
+    format_usage,
+)
+from .types import BorrilSuspendedError, BorrilTurnError, ResumeDecision
+
+if TYPE_CHECKING:
+    from .agent import Agent, Session, TurnStream
+
+_HELP = """\
+/new              start a fresh session
+/session [key]    show the current session, or switch to <key>
+/reasoning        toggle reasoning output
+/tools            toggle tool call output
+/usage            show tokens and cost for this REPL
+/help             show this help
+/exit             quit (or Ctrl-D)
+
+End a line with \\ to continue on the next line.
+Ctrl-C interrupts a running turn."""
+
+
+@contextlib.contextmanager
+def _sigint(handler: Callable[..., Any]) -> Iterator[None]:
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGINT, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def _add_usage(total: Usage, extra: Optional[Usage]) -> Usage:
+    if extra is None:
+        return total
+    return Usage(
+        input_tokens=total.input_tokens + extra.input_tokens,
+        cached_read_tokens=total.cached_read_tokens + extra.cached_read_tokens,
+        cache_write_tokens=total.cache_write_tokens + extra.cache_write_tokens,
+        output_tokens=total.output_tokens + extra.output_tokens,
+        reasoning_tokens=total.reasoning_tokens + extra.reasoning_tokens,
+    )
+
+
+def _add_cost(total: Cost, extra: Optional[Cost]) -> Cost:
+    if extra is None:
+        return total
+    return Cost(
+        total_usd=total.total_usd + extra.total_usd,
+        input_usd=total.input_usd + extra.input_usd,
+        cached_read_usd=total.cached_read_usd + extra.cached_read_usd,
+        cache_write_usd=total.cache_write_usd + extra.cache_write_usd,
+        output_usd=total.output_usd + extra.output_usd,
+        cache_savings_usd=total.cache_savings_usd + extra.cache_savings_usd,
+        pricing_known=total.pricing_known or extra.pricing_known,
+    )
+
+
+class Repl:
+    def __init__(
+        self,
+        agent: "Agent",
+        *,
+        session: Optional[str] = None,
+        reasoning: bool = True,
+        tools: bool = True,
+        usage: bool = True,
+        out: Optional[TextIO] = None,
+        input_fn: Callable[[str], str] = input,
+    ) -> None:
+        self.agent = agent
+        self.session: "Session" = agent.session(session or self._fresh_key())
+        self.printer = TerminalPrinter(
+            out, reasoning=reasoning, tools=tools, usage=usage
+        )
+        self.input_fn = input_fn
+        self.total_usage = Usage()
+        self.total_cost = Cost()
+        self.turns = 0
+
+    @staticmethod
+    def _fresh_key() -> str:
+        return f"repl-{uuid.uuid4().hex[:8]}"
+
+    def _say(self, text: str, *codes: str) -> None:
+        self.printer.line(self.printer.style(text, *codes))
+
+    def _prompt(self, text: str) -> str:
+        if not self.printer.color:
+            return text
+        return f"\001{_BOLD}{_CYAN}\002{text}\001\033[0m\002"
+
+    def _read(self, prompt: str) -> Optional[str]:
+        self.printer.end_line()
+        with _sigint(signal.default_int_handler):
+            try:
+                return self.input_fn(prompt)
+            except EOFError:
+                return None
+            except KeyboardInterrupt:
+                return None
+
+    def _read_message(self) -> Optional[str]:
+        lines: list[str] = []
+        prompt = self._prompt("> ")
+        while True:
+            line = self._read(prompt)
+            if line is None:
+                return None
+            if line.endswith("\\"):
+                lines.append(line[:-1])
+                prompt = self._prompt("… ")
+                continue
+            lines.append(line)
+            return "\n".join(lines)
+
+    def banner(self) -> None:
+        tools = ", ".join(t.name for t in self.agent.tools) or "none"
+        self._say(f"borril · {self.agent.model} · session {self.session.key}", _BOLD)
+        self._say(f"tools: {tools}", _DIM)
+        self._say("/help for commands · Ctrl-C interrupts · Ctrl-D exits", _DIM)
+
+    async def run(self) -> None:
+        with contextlib.suppress(ImportError):
+            importlib.import_module("readline")
+        self.banner()
+        while True:
+            message = self._read_message()
+            if message is None:
+                self.printer.end_line()
+                self.printer.write("\n")
+                return
+            text = message.strip()
+            if not text:
+                continue
+            if text.startswith("/"):
+                if not await self._command(text):
+                    return
+                continue
+            await self.send(message)
+
+    async def _command(self, text: str) -> bool:
+        name, _, arg = text.partition(" ")
+        arg = arg.strip()
+        if name in ("/exit", "/quit"):
+            return False
+        if name == "/help":
+            self._say(_HELP, _DIM)
+        elif name == "/new":
+            self.session = self.agent.session(self._fresh_key())
+            self._say(f"new session {self.session.key}", _DIM)
+        elif name == "/session":
+            if arg:
+                self.session = self.agent.session(arg)
+            self._say(f"session {self.session.key}", _DIM)
+        elif name == "/reasoning":
+            self.printer.reasoning = not self.printer.reasoning
+            self._say(f"reasoning {'on' if self.printer.reasoning else 'off'}", _DIM)
+        elif name == "/tools":
+            self.printer.tools = not self.printer.tools
+            self._say(f"tool output {'on' if self.printer.tools else 'off'}", _DIM)
+        elif name == "/usage":
+            summary = format_usage(self.total_usage, self.total_cost)
+            self._say(f"{self.turns} turn(s) · {summary}", _DIM)
+        else:
+            self._say(f"unknown command {name}; try /help", _YELLOW)
+        return True
+
+    async def send(self, message: Any) -> Optional[TurnReply]:
+        session = self.session
+        outcome = await self._turn(lambda: session.stream(message))
+        while isinstance(outcome, Suspended):
+            suspended = outcome
+            decision = self._decide(suspended)
+            outcome = await self._turn(
+                lambda: session.resume_stream(suspended.interaction_id, decision)
+            )
+        return outcome
+
+    async def _turn(
+        self, make_stream: Callable[[], "TurnStream"]
+    ) -> TurnReply | Suspended | None:
+        from .agent import _collect
+
+        loop = asyncio.get_running_loop()
+        self.printer.start_turn()
+        task = asyncio.ensure_future(_collect(make_stream(), self.printer.handle))
+
+        def interrupt(*_: Any) -> None:
+            loop.call_soon_threadsafe(task.cancel)
+
+        with _sigint(interrupt):
+            await asyncio.wait({task})
+
+        if task.cancelled():
+            self._say("interrupted", _YELLOW)
+            with contextlib.suppress(Exception):
+                await self.session.cancel()
+            return None
+        exc = task.exception()
+        if isinstance(exc, BorrilSuspendedError):
+            return exc.suspended
+        if isinstance(exc, BorrilTurnError):
+            self._record(exc.failed.usage, exc.failed.cost)
+            return None
+        if exc is not None:
+            raise exc
+        reply = task.result()
+        self._record(reply.usage, reply.cost)
+        return reply
+
+    def _record(self, usage: Optional[Usage], cost: Optional[Cost]) -> None:
+        self.turns += 1
+        self.total_usage = _add_usage(self.total_usage, usage)
+        self.total_cost = _add_cost(self.total_cost, cost)
+
+    def _decide(self, suspended: Suspended) -> ResumeDecision:
+        while True:
+            answer = self._read(self._prompt("approve? [y]es / [n]o / [e]dit args: "))
+            if answer is None:
+                self._say("rejected", _YELLOW)
+                return ResumeDecision.reject("interrupted by user")
+            choice = answer.strip().lower()
+            if choice in ("y", "yes"):
+                return ResumeDecision.approve()
+            if choice in ("n", "no"):
+                reason = self._read(self._prompt("reason (optional): "))
+                return ResumeDecision.reject((reason or "").strip() or "denied by user")
+            if choice in ("e", "edit"):
+                raw = self._read(self._prompt("new args as JSON: "))
+                if raw is None:
+                    continue
+                try:
+                    return ResumeDecision.edit(json.loads(raw))
+                except json.JSONDecodeError as err:
+                    self._say(f"invalid JSON: {err}", _YELLOW)
+                    continue
+            self._say("answer y, n or e", _DIM)

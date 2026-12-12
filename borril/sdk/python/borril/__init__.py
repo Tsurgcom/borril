@@ -17,6 +17,8 @@ from .events import (
     Usage,
     parse_wire_event,
 )
+from .repl import Repl
+from .terminal import TerminalPrinter
 from .tools import Tool, ToolArgumentError, infer_tool_params_schema, tool
 from .types import (
     BorrilEvent,
@@ -72,6 +74,7 @@ __all__ = [
     "RawEvent",
     "ReasoningDelta",
     "ReasoningEffort",
+    "Repl",
     "ResumeDecision",
     "Retrying",
     "Session",
@@ -80,6 +83,7 @@ __all__ = [
     "SuspendResult",
     "Suspended",
     "Template",
+    "TerminalPrinter",
     "TextDelta",
     "Tool",
     "ToolArgumentError",

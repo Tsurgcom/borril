@@ -4,7 +4,7 @@ import asyncio
 import re
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence, TextIO
 
 from .client import BorrilClient, _StreamClosed, _SubscriberSlot
 from .events import (
@@ -15,6 +15,7 @@ from .events import (
     TurnReply,
     parse_wire_event,
 )
+from .terminal import TerminalPrinter
 from .tools import Tool
 from .types import (
     BorrilEvent,
@@ -31,6 +32,31 @@ from .types import (
 def _slugify(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", value.strip()).strip("_")
     return slug or "agent"
+
+
+async def _collect(
+    stream: "TurnStream",
+    on_event: Optional[Callable[[AgentEvent], Any]] = None,
+) -> TurnReply:
+    async with stream:
+        async for ev in stream:
+            if on_event is not None:
+                on_event(ev)
+            if isinstance(ev, TurnCompleted):
+                return TurnReply(
+                    text=ev.text,
+                    output=ev.output,
+                    usage=ev.usage,
+                    cost=ev.cost,
+                    turn_id=ev.turn_id,
+                    instance_id=ev.instance_id,
+                    event_seq=ev.event_seq,
+                )
+            if isinstance(ev, TurnFailed):
+                raise BorrilTurnError(ev)
+            if isinstance(ev, Suspended):
+                raise BorrilSuspendedError(ev)
+    raise RuntimeError("turn stream ended without a terminal event")
 
 
 class TurnStream:
@@ -269,30 +295,42 @@ class Session:
         timeout: Optional[float] = None,
     ) -> TurnReply:
 
-        async with self.stream(
-            message,
-            attachments=attachments,
-            host_truth=host_truth,
-            idempotency_key=idempotency_key,
-            subscribe_deltas=False,
-            timeout=timeout,
-        ) as stream:
-            async for ev in stream:
-                if isinstance(ev, TurnCompleted):
-                    return TurnReply(
-                        text=ev.text,
-                        output=ev.output,
-                        usage=ev.usage,
-                        cost=ev.cost,
-                        turn_id=ev.turn_id,
-                        instance_id=ev.instance_id,
-                        event_seq=ev.event_seq,
-                    )
-                if isinstance(ev, TurnFailed):
-                    raise BorrilTurnError(ev)
-                if isinstance(ev, Suspended):
-                    raise BorrilSuspendedError(ev)
-        raise RuntimeError("turn stream ended without a terminal event")
+        return await _collect(
+            self.stream(
+                message,
+                attachments=attachments,
+                host_truth=host_truth,
+                idempotency_key=idempotency_key,
+                subscribe_deltas=False,
+                timeout=timeout,
+            )
+        )
+
+    async def print(
+        self,
+        message: Any,
+        *,
+        reasoning: bool = True,
+        tools: bool = True,
+        usage: bool = False,
+        out: Optional[TextIO] = None,
+        attachments: Optional[list[ContentPart]] = None,
+        host_truth: Optional[dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> TurnReply:
+        printer = TerminalPrinter(out, reasoning=reasoning, tools=tools, usage=usage)
+        printer.start_turn()
+        return await _collect(
+            self.stream(
+                message,
+                attachments=attachments,
+                host_truth=host_truth,
+                idempotency_key=idempotency_key,
+                timeout=timeout,
+            ),
+            printer.handle,
+        )
 
     def resume_stream(
         self,
@@ -321,28 +359,14 @@ class Session:
         timeout: Optional[float] = None,
     ) -> TurnReply:
 
-        async with self.resume_stream(
-            interaction_id,
-            decision,
-            subscribe_deltas=False,
-            timeout=timeout,
-        ) as stream:
-            async for ev in stream:
-                if isinstance(ev, TurnCompleted):
-                    return TurnReply(
-                        text=ev.text,
-                        output=ev.output,
-                        usage=ev.usage,
-                        cost=ev.cost,
-                        turn_id=ev.turn_id,
-                        instance_id=ev.instance_id,
-                        event_seq=ev.event_seq,
-                    )
-                if isinstance(ev, TurnFailed):
-                    raise BorrilTurnError(ev)
-                if isinstance(ev, Suspended):
-                    raise BorrilSuspendedError(ev)
-        raise RuntimeError("resumed turn stream ended without a terminal event")
+        return await _collect(
+            self.resume_stream(
+                interaction_id,
+                decision,
+                subscribe_deltas=False,
+                timeout=timeout,
+            )
+        )
 
     async def steer(self, content: str) -> dict[str, Any]:
         return await self._agent.client.steer(self.instance_id, content)
@@ -408,6 +432,7 @@ class Agent:
         if provider is not None:
             self._providers.append(provider)
 
+        self._started = False
         self._owns_client = client is None
         if client is not None:
             self.client = client
@@ -457,9 +482,11 @@ class Agent:
             max_context_tokens=self.max_context_tokens,
             idle_evict_ms=self.idle_evict_ms,
         )
+        self._started = True
         return self
 
     async def close(self) -> None:
+        self._started = False
         if self._owns_client:
             await self.client.close()
 
@@ -508,3 +535,76 @@ class Agent:
             idempotency_key=idempotency_key,
             timeout=timeout,
         )
+
+    async def print(
+        self,
+        message: Any,
+        *,
+        session: str = "default",
+        reasoning: bool = True,
+        tools: bool = True,
+        usage: bool = False,
+        out: Optional[TextIO] = None,
+        attachments: Optional[list[ContentPart]] = None,
+        host_truth: Optional[dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> TurnReply:
+        return await self.session(session).print(
+            message,
+            reasoning=reasoning,
+            tools=tools,
+            usage=usage,
+            out=out,
+            attachments=attachments,
+            host_truth=host_truth,
+            idempotency_key=idempotency_key,
+            timeout=timeout,
+        )
+
+    async def arepl(
+        self,
+        *,
+        session: Optional[str] = None,
+        reasoning: bool = True,
+        tools: bool = True,
+        usage: bool = True,
+    ) -> None:
+        from .repl import Repl
+
+        owns_start = not self._started
+        if owns_start:
+            await self.start()
+        try:
+            await Repl(
+                self, session=session, reasoning=reasoning, tools=tools, usage=usage
+            ).run()
+        finally:
+            if owns_start:
+                await self.close()
+
+    def repl(
+        self,
+        *,
+        session: Optional[str] = None,
+        reasoning: bool = True,
+        tools: bool = True,
+        usage: bool = True,
+    ) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError(
+                "Agent.repl() runs its own event loop; use `await agent.arepl()` "
+                "inside async code"
+            )
+        try:
+            asyncio.run(
+                self.arepl(
+                    session=session, reasoning=reasoning, tools=tools, usage=usage
+                )
+            )
+        except KeyboardInterrupt:
+            pass

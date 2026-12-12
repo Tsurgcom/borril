@@ -455,6 +455,7 @@ class Tool:
         trust: Trust = Trust.TRUSTED,
         deferred: bool = False,
         timeout_ms: int = 60_000,
+        approval: bool = False,
     ) -> None:
         self.fn = fn
         self.name = name or fn.__name__
@@ -469,6 +470,7 @@ class Tool:
         self.trust = trust
         self.deferred = deferred
         self.timeout_ms = timeout_ms
+        self.approval = approval
 
         self.__name__ = self.name
         self.__doc__ = fn.__doc__
@@ -545,6 +547,7 @@ def tool(
     trust: Trust = Trust.TRUSTED,
     deferred: bool = False,
     timeout_ms: int = 60_000,
+    approval: bool = False,
 ) -> Callable[[Callable[..., Any]], Tool]: ...
 
 
@@ -558,6 +561,7 @@ def tool(
     trust: Trust = Trust.TRUSTED,
     deferred: bool = False,
     timeout_ms: int = 60_000,
+    approval: bool = False,
 ) -> Any:
 
     def wrap(target: Callable[..., Any]) -> Tool:
@@ -570,6 +574,7 @@ def tool(
             trust=trust,
             deferred=deferred,
             timeout_ms=timeout_ms,
+            approval=approval,
         )
 
     if fn is not None:

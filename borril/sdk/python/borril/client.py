@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Optional
 
+from .terminal import format_call
 from .tools import Tool, ToolArgumentError, infer_tool_params_schema
 from .types import (
     BorrilEvent,
@@ -133,6 +134,7 @@ class ToolGroup:
         params_schema: Optional[dict[str, Any]] = None,
         deferred: bool = False,
         timeout_ms: int = 60_000,
+        approval: bool = False,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
             full_name = f"{self.prefix}_{name or fn.__name__}"
@@ -144,6 +146,7 @@ class ToolGroup:
                 params_schema=params_schema,
                 deferred=deferred,
                 timeout_ms=timeout_ms,
+                approval=approval,
             )(fn)
             if full_name not in self.tool_names:
                 self.tool_names.append(full_name)
@@ -353,6 +356,7 @@ class BorrilClient:
         params_schema: Optional[dict[str, Any]] = None,
         deferred: bool = False,
         timeout_ms: int = 60_000,
+        approval: bool = False,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
 
         def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -370,6 +374,7 @@ class BorrilClient:
                 trust=trust,
                 deferred=deferred,
                 timeout_ms=timeout_ms,
+                approval=approval,
             )
             self._tools[t.name] = t
             try:
@@ -1682,6 +1687,17 @@ class BorrilClient:
                 timeout_ms=int(params.get("timeout_ms", 60_000)),
                 _heartbeat_fn=self._send_heartbeat,
             )
+
+            if registered.approval and not ctx.approved:
+                shown_args = raw_args if isinstance(raw_args, dict) else {}
+                pending = ctx.suspend(
+                    kind="tool_approval",
+                    prompt=f"Allow {format_call(tool_name, shown_args)}?",
+                    payload={"tool": tool_name, "args": shown_args},
+                )
+                replied = True
+                await self._reply_ok(rpc_id, pending.to_wire())
+                return
 
             if inspect.iscoroutinefunction(registered.fn):
                 if registered._takes_ctx:
