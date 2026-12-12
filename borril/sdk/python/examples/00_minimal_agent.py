@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import sys
 
 from borril import Agent, ReasoningEffort, tool
@@ -28,15 +27,9 @@ agent = Agent(
 )
 
 
-async def main() -> None:
-    async with agent:
-        session = agent.session("user-1")
-        await session.print("Paris or Tokyo for a picnic this weekend?")
-        await session.print("What should I wear there?")
-
-
 if __name__ == "__main__":
     if "--repl" in sys.argv:
         agent.repl()
     else:
-        asyncio.run(main())
+        agent.ask("Paris or Tokyo for a picnic this weekend?", stream=True)
+        agent.ask("What should I wear there?", stream=True)

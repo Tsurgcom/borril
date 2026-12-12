@@ -62,6 +62,21 @@ await session.print("Paris or Tokyo for a picnic?")
 
 Reasoning is shown dimmed, tool calls as `→ name(args)` with their results as `← result`, and the answer text as it streams. Pass `reasoning=False` or `tools=False` to hide those, `usage=True` to add a token and cost line, and `out=` to write somewhere other than `sys.stdout`. Colour is used only when the output is a TTY. Set `NO_COLOR` to turn it off, or `FORCE_COLOR` to keep it on. Like `run`, it raises `BorrilTurnError` on failure and `BorrilSuspendedError` on suspension.
 
+### `Agent.ask`
+
+Runs a turn synchronously and returns the answer text, for scripts and notebooks that do not want `asyncio`:
+
+```python
+print(agent.ask("Paris or Tokyo for a picnic?"))
+agent.ask("What should I wear there?", stream=True)
+```
+
+The first call starts the agent. Later calls reuse it, and calls with the same `session=` (default `"default"`) share history. `stream=True` prints the turn the way `print()` does. The agent runs on a private event loop that `ask()` and `repl()` share. It closes at interpreter exit, or earlier when you use the agent as a sync context manager (`with Agent(...) as agent:`). Calling `ask()` from async code raises `RuntimeError`; use `await agent.run(...)` there. The sync API is not thread-safe.
+
+### `Session.switch_model`
+
+`await session.switch_model("provider/model")` returns a new `Session` that uses another model and carries this session's history. It registers a template for that model (`<template>--<model>`) and forks the conversation into it under the key `<key>-<4 hex>`, or `key=` if you pass one. A session that has not run a turn yet switches without history. The fork is needed because a running session keeps the template it was loaded with, so changing the agent's template does not reach a session that is already resident.
+
 ### `Agent.repl`
 
 Opens an interactive REPL for trying the agent out. It is one line:
@@ -70,14 +85,14 @@ Opens an interactive REPL for trying the agent out. It is one line:
 agent.repl()
 ```
 
-`repl()` runs its own event loop. It starts the agent and stops it on exit. Inside async code, use `await agent.arepl()`, which starts the agent only if it is not already running. Each REPL begins with a fresh session key unless you pass `session=`.
+`repl()` runs on the same private event loop as `ask()`. If the agent is not running yet, `repl()` starts it and stops it on exit. Inside async code, use `await agent.arepl()`, which starts the agent only if it is not already running. Each REPL begins with a fresh session key unless you pass `session=`.
 
 In the REPL:
 
 - Ctrl-C interrupts a running turn and cancels it in `borrild`. At the prompt, Ctrl-C or Ctrl-D exits.
 - When a turn suspends (an `approval=True` tool, a `tainted_tool_approval`, or a tool that returns `ctx.suspend(...)`), the REPL shows the request and asks `approve? [y]es / [n]o / [e]dit args`. A rejection can carry a reason, which reaches the model as the tool error. An edit takes new arguments as JSON.
 - A line that ends with `\` continues on the next line.
-- Commands: `/new` (fresh session), `/session [key]`, `/reasoning`, `/tools`, `/usage` (tokens and cost so far), `/help` and `/exit`.
+- Commands: `/new` (fresh session), `/session [key]`, `/model [provider/model]` (show the model, or switch with `switch_model` and keep the history), `/history [n]` (the conversation so far, or its last `n` entries), `/reasoning`, `/tools`, `/usage` (tokens and cost so far), `/help` and `/exit`. `/new` and `/session` keep the current model.
 
 ### `python -m borril repl`
 

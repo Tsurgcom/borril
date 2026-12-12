@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import re
 import uuid
 from pathlib import Path
@@ -19,6 +20,7 @@ from .terminal import TerminalPrinter
 from .tools import Tool
 from .types import (
     BorrilEvent,
+    BorrilRpcError,
     BorrilSuspendedError,
     BorrilTurnError,
     ContentPart,
@@ -252,10 +254,19 @@ class TurnStream:
 
 
 class Session:
-    def __init__(self, agent: "Agent", key: str) -> None:
+    def __init__(
+        self,
+        agent: "Agent",
+        key: str,
+        *,
+        template_id: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> None:
         self._agent = agent
         self.key = key
-        self.instance_id = f"{agent.template_id}:{key}"
+        self.template_id = template_id or agent.template_id
+        self.model = model or agent.model
+        self.instance_id = f"{self.template_id}:{key}"
 
     def _normalize_payload(self, message: Any) -> Any:
         if isinstance(message, str):
@@ -383,8 +394,25 @@ class Session:
         )
 
     async def fork(self, new_key: str) -> "Session":
-        target = Session(self._agent, new_key)
+        target = Session(
+            self._agent, new_key, template_id=self.template_id, model=self.model
+        )
         await self._agent.client.fork(self.instance_id, target.instance_id)
+        return target
+
+    async def switch_model(self, model: str, *, key: Optional[str] = None) -> "Session":
+        template_id = await self._agent._model_template(model)
+        target = Session(
+            self._agent,
+            key or f"{self.key}-{uuid.uuid4().hex[:4]}",
+            template_id=template_id,
+            model=model,
+        )
+        try:
+            await self._agent.client.fork(self.instance_id, target.instance_id)
+        except BorrilRpcError as err:
+            if "not found" not in err.message:
+                raise
         return target
 
 
@@ -433,6 +461,8 @@ class Agent:
             self._providers.append(provider)
 
         self._started = False
+        self._model_templates: set[str] = set()
+        self._sync_loop: Optional[asyncio.AbstractEventLoop] = None
         self._owns_client = client is None
         if client is not None:
             self.client = client
@@ -468,9 +498,14 @@ class Agent:
             for t in self.tools:
                 await self.client.register_tool(t)
 
+        await self._upsert_template(self.template_id, self.model)
+        self._started = True
+        return self
+
+    async def _upsert_template(self, template_id: str, model: str) -> None:
         await self.client.upsert_template(
-            id=self.template_id,
-            model=self.model,
+            id=template_id,
+            model=model,
             instructions=self.instructions,
             tools=[t.name for t in self.tools],
             fallback_model=self.fallback_model,
@@ -482,11 +517,19 @@ class Agent:
             max_context_tokens=self.max_context_tokens,
             idle_evict_ms=self.idle_evict_ms,
         )
-        self._started = True
-        return self
+
+    async def _model_template(self, model: str) -> str:
+        if model == self.model:
+            return self.template_id
+        template_id = f"{self.template_id}--{_slugify(model)}"
+        if template_id not in self._model_templates:
+            await self._upsert_template(template_id, model)
+            self._model_templates.add(template_id)
+        return template_id
 
     async def close(self) -> None:
         self._started = False
+        self._model_templates.clear()
         if self._owns_client:
             await self.client.close()
 
@@ -583,6 +626,76 @@ class Agent:
             if owns_start:
                 await self.close()
 
+    def _run_sync(self, coro: Any, name: str, alternative: str) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            coro.close()
+            raise RuntimeError(
+                f"Agent.{name}() runs its own event loop; use `{alternative}` "
+                "inside async code"
+            )
+        loop = self._sync_loop
+        if loop is None or loop.is_closed():
+            loop = asyncio.new_event_loop()
+            if self._sync_loop is None:
+                atexit.register(self._shutdown_sync)
+            self._sync_loop = loop
+        task = loop.create_task(coro)
+        try:
+            return loop.run_until_complete(task)
+        except KeyboardInterrupt:
+            task.cancel()
+            try:
+                loop.run_until_complete(task)
+            except BaseException:
+                pass
+            raise
+
+    def _shutdown_sync(self) -> None:
+        loop = self._sync_loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            if self._started:
+                loop.run_until_complete(self.close())
+        finally:
+            loop.close()
+
+    def __enter__(self) -> "Agent":
+        if not self._started:
+            self._run_sync(self.start(), "__enter__", "async with agent")
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._shutdown_sync()
+
+    def ask(
+        self,
+        message: Any,
+        *,
+        session: str = "default",
+        stream: bool = False,
+        attachments: Optional[list[ContentPart]] = None,
+        timeout: Optional[float] = None,
+    ) -> str:
+        async def turn() -> str:
+            if not self._started:
+                await self.start()
+            if stream:
+                reply = await self.print(
+                    message, session=session, attachments=attachments, timeout=timeout
+                )
+            else:
+                reply = await self.run(
+                    message, session=session, attachments=attachments, timeout=timeout
+                )
+            return reply.text
+
+        return self._run_sync(turn(), "ask", "await agent.run(...)")
+
     def repl(
         self,
         *,
@@ -592,19 +705,12 @@ class Agent:
         usage: bool = True,
     ) -> None:
         try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
-            raise RuntimeError(
-                "Agent.repl() runs its own event loop; use `await agent.arepl()` "
-                "inside async code"
-            )
-        try:
-            asyncio.run(
+            self._run_sync(
                 self.arepl(
                     session=session, reasoning=reasoning, tools=tools, usage=usage
-                )
+                ),
+                "repl",
+                "await agent.arepl()",
             )
         except KeyboardInterrupt:
             pass

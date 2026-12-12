@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import io
 import json
 import tempfile
 import textwrap
+import threading
 import unittest
 from pathlib import Path
 from typing import Optional
@@ -78,6 +81,70 @@ def _mock_agent(base_url: str, tools: list) -> Agent:
         ),
         borrild_bin=BORRILD_BIN,
     )
+
+
+class _ThreadedMock:
+    def __init__(self, responses: list[str]) -> None:
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+        self.server = MockSseServer(responses)
+        self._call(self.server.start())
+
+    def _call(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(10)
+
+    def stop(self) -> None:
+        self._call(self.server.stop())
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(5)
+        self.loop.close()
+
+
+class TestAskSync(unittest.TestCase):
+    def test_ask_keeps_history_streams_and_closes(self) -> None:
+        mock = _ThreadedMock(
+            [
+                _anthropic_text("Paris."),
+                _anthropic_tool_use("toolu_a1", "get_weather", {"city": "Paris"}),
+                _anthropic_text("Bring a jacket."),
+            ]
+        )
+
+        @tool(description="Get the weather for a city.")
+        def get_weather(city: str) -> dict:
+            return {"city": city, "temp_c": 12}
+
+        out = io.StringIO()
+        try:
+            with _mock_agent(mock.server.base_url, [get_weather]) as agent:
+                self.assertEqual(agent.ask("Best picnic city?"), "Paris.")
+                with contextlib.redirect_stdout(out):
+                    answer = agent.ask("What to wear?", stream=True)
+                self.assertTrue(agent._started)
+            self.assertFalse(agent._started)
+        finally:
+            mock.stop()
+
+        self.assertEqual(answer, "Bring a jacket.")
+        self.assertEqual(
+            out.getvalue(),
+            '→ get_weather(city="Paris")\n'
+            '  ← {"city": "Paris", "temp_c": 12}\n'
+            "Bring a jacket.\n",
+        )
+        self.assertIn("Best picnic city?", json.dumps(mock.server.seen_bodies[1]))
+
+    def test_sync_helpers_refuse_a_running_loop(self) -> None:
+        agent = Agent(model="m/x", borrild_bin=BORRILD_BIN)
+
+        async def inside() -> None:
+            with self.assertRaisesRegex(RuntimeError, "await agent.run"):
+                agent.ask("hi")
+            with self.assertRaisesRegex(RuntimeError, "await agent.arepl"):
+                agent.repl()
+
+        asyncio.run(inside())
 
 
 class TestTerminalPrinter(unittest.TestCase):
@@ -254,6 +321,75 @@ class TestPrintAndReplE2E(unittest.IsolatedAsyncioTestCase):
         self.assertIn("unknown command /nope", text)
         self.assertTrue(any(p.startswith("approve?") for p in prompts))
         self.assertEqual(len(mock_llm.seen_bodies), 2)
+
+    async def test_repl_model_switch_keeps_history_and_shows_it(self) -> None:
+        mock_llm = MockSseServer(
+            [
+                _anthropic_tool_use("toolu_m1", "get_weather", {"city": "Oslo"}),
+                _anthropic_text("Oslo is cold."),
+                _anthropic_text("Still cold, says the bigger model."),
+            ]
+        )
+        await mock_llm.start()
+
+        @tool(description="Get the weather for a city.")
+        async def get_weather(city: str) -> dict:
+            return {"city": city, "temp_c": -3}
+
+        inputs = iter(
+            [
+                "/model",
+                "weather in Oslo?",
+                "/model nope/x",
+                "/model anthropic_mock/claude-opus-4-5",
+                "are you sure?",
+                "/history",
+                "/history 1",
+                "/new",
+                "/history",
+            ]
+        )
+
+        def fake_input(prompt: str) -> str:
+            try:
+                return next(inputs)
+            except StopIteration:
+                raise EOFError from None
+
+        out = io.StringIO()
+        try:
+            async with _mock_agent(mock_llm.base_url, [get_weather]) as agent:
+                repl = Repl(agent, session="m1", out=out, input_fn=fake_input)
+                await repl.run()
+                final_model = repl.session.model
+        finally:
+            await mock_llm.stop()
+
+        text = out.getvalue()
+        self.assertEqual(final_model, "anthropic_mock/claude-opus-4-5")
+        self.assertIn("model anthropic_mock/claude-sonnet-4-5\n", text)
+        self.assertIn("cannot switch to nope/x", text)
+        self.assertRegex(
+            text, r"model anthropic_mock/claude-opus-4-5 · session m1-\w{4}"
+        )
+        self.assertEqual(mock_llm.seen_bodies[1]["model"], "claude-sonnet-4-5")
+        self.assertEqual(mock_llm.seen_bodies[2]["model"], "claude-opus-4-5")
+        self.assertIn("weather in Oslo?", json.dumps(mock_llm.seen_bodies[2]))
+
+        history = text.split("Still cold, says the bigger model.\n", 1)[1]
+        self.assertIn(
+            "> weather in Oslo?\n"
+            '→ get_weather(city="Oslo")\n'
+            '  ← {"city": "Oslo", "temp_c": -3}\n'
+            "Oslo is cold.\n"
+            "\n"
+            "> are you sure?\n"
+            "Still cold, says the bigger model.\n"
+            "Still cold, says the bigger model.\n"
+            "new session repl-",
+            history,
+        )
+        self.assertTrue(history.rstrip().endswith("no history yet"))
 
     async def test_repl_rejection_reaches_the_model(self) -> None:
         mock_llm = MockSseServer(

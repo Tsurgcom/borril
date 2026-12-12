@@ -4,7 +4,7 @@ Run these commands from the repository root after building the daemon with `carg
 
 ## Minimal agent
 
-One typed tool and a two-turn conversation in a single session: the agent checks the weekend weather in two cities, recommends the better one for a picnic, then answers a follow-up question using the session history. `session.print(...)` streams each turn to the terminal, showing reasoning, tool calls and the answer. Start here.
+One typed tool and a two-turn conversation in a single session: the agent checks the weekend weather in two cities, recommends the better one for a picnic, then answers a follow-up question using the session history. `agent.ask(..., stream=True)` runs each turn synchronously and streams it to the terminal, showing reasoning, tool calls and the answer. Both turns share the default session. Start here.
 
 ```sh
 ANTHROPIC_API_KEY=... PYTHONPATH=borril/sdk/python python3 borril/sdk/python/examples/00_minimal_agent.py
@@ -17,7 +17,7 @@ ANTHROPIC_API_KEY=... PYTHONPATH=borril/sdk/python python3 borril/sdk/python/exa
 ANTHROPIC_API_KEY=... PYTHONPATH=borril/sdk/python python3 -m borril repl borril/sdk/python/examples/00_minimal_agent.py
 ```
 
-Type `/help` in the REPL for its commands. Ctrl-C interrupts a turn, and Ctrl-D exits.
+Type `/help` in the REPL for its commands. `/model provider/model` switches models and keeps the conversation, and `/history` shows it. Ctrl-C interrupts a turn, and Ctrl-D exits.
 
 ## Streaming with a typed tool
 

@@ -184,3 +184,65 @@ def describe_suspension(event: Suspended) -> str:
     if event.payload not in (None, {}):
         return f"{event.kind}: {_short(event.payload, 160)}"
     return f"{event.kind or 'interaction'} awaiting a decision"
+
+
+def _user_text(payload: Any) -> str:
+    if isinstance(payload, dict) and set(payload) == {"message"}:
+        return str(payload["message"])
+    if isinstance(payload, str):
+        return payload
+    return _json(payload)
+
+
+def print_history(printer: TerminalPrinter, entries: list[dict[str, Any]]) -> None:
+    last_turn: Optional[str] = None
+    for entry in entries:
+        kind = entry.get("kind")
+        if not isinstance(kind, dict) or len(kind) != 1:
+            continue
+        ((tag, body),) = kind.items()
+        body = body if isinstance(body, dict) else {}
+        turn_id = entry.get("turn_id")
+        if last_turn is not None and turn_id != last_turn and tag == "UserInput":
+            printer.line()
+        last_turn = turn_id
+        meta = entry.get("metadata")
+        interrupted = isinstance(meta, dict) and meta.get("interrupted")
+        suffix = printer.style(" (interrupted)", _DIM) if interrupted else ""
+        if tag == "UserInput":
+            printer.line(
+                printer.style("> ", _BOLD, _CYAN) + _user_text(body.get("payload"))
+            )
+        elif tag == "AssistantText":
+            printer.line(str(body.get("text") or "") + suffix)
+        elif tag == "AssistantToolCalls":
+            if body.get("text"):
+                printer.line(str(body["text"]))
+            for call in body.get("calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                args = call.get("args")
+                printer.line(
+                    printer.style("→ ", _CYAN)
+                    + printer.style(
+                        format_call(
+                            str(call.get("tool_name", "")),
+                            args if isinstance(args, dict) else {},
+                        ),
+                        _BOLD,
+                    )
+                    + suffix
+                )
+        elif tag == "ToolResult":
+            if body.get("is_error"):
+                printer.line(
+                    printer.style("  ✗ ", _RED)
+                    + printer.style(_short(body.get("content"), 160), _RED)
+                )
+            else:
+                printer.line(
+                    printer.style("  ← ", _GREEN)
+                    + printer.style(_short(body.get("content"), 160), _DIM)
+                )
+        elif tag == "SystemNotice":
+            printer.line(printer.style(f"· {body.get('text', '')}", _DIM))

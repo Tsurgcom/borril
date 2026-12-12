@@ -17,8 +17,14 @@ from .terminal import (
     _YELLOW,
     TerminalPrinter,
     format_usage,
+    print_history,
 )
-from .types import BorrilSuspendedError, BorrilTurnError, ResumeDecision
+from .types import (
+    BorrilRpcError,
+    BorrilSuspendedError,
+    BorrilTurnError,
+    ResumeDecision,
+)
 
 if TYPE_CHECKING:
     from .agent import Agent, Session, TurnStream
@@ -26,6 +32,8 @@ if TYPE_CHECKING:
 _HELP = """\
 /new              start a fresh session
 /session [key]    show the current session, or switch to <key>
+/model [name]     show the model, or switch to provider/model keeping history
+/history [n]      show the conversation so far, or its last n entries
 /reasoning        toggle reasoning output
 /tools            toggle tool call output
 /usage            show tokens and cost for this REPL
@@ -134,7 +142,7 @@ class Repl:
 
     def banner(self) -> None:
         tools = ", ".join(t.name for t in self.agent.tools) or "none"
-        self._say(f"borril · {self.agent.model} · session {self.session.key}", _BOLD)
+        self._say(f"borril · {self.session.model} · session {self.session.key}", _BOLD)
         self._say(f"tools: {tools}", _DIM)
         self._say("/help for commands · Ctrl-C interrupts · Ctrl-D exits", _DIM)
 
@@ -165,12 +173,16 @@ class Repl:
         if name == "/help":
             self._say(_HELP, _DIM)
         elif name == "/new":
-            self.session = self.agent.session(self._fresh_key())
+            self.session = self._same_model(self._fresh_key())
             self._say(f"new session {self.session.key}", _DIM)
         elif name == "/session":
             if arg:
-                self.session = self.agent.session(arg)
-            self._say(f"session {self.session.key}", _DIM)
+                self.session = self._same_model(arg)
+            self._say(f"session {self.session.key} · {self.session.model}", _DIM)
+        elif name == "/model":
+            await self._switch_model(arg)
+        elif name == "/history":
+            await self._history(arg)
         elif name == "/reasoning":
             self.printer.reasoning = not self.printer.reasoning
             self._say(f"reasoning {'on' if self.printer.reasoning else 'off'}", _DIM)
@@ -183,6 +195,52 @@ class Repl:
         else:
             self._say(f"unknown command {name}; try /help", _YELLOW)
         return True
+
+    def _same_model(self, key: str) -> "Session":
+        from .agent import Session
+
+        return Session(
+            self.agent,
+            key,
+            template_id=self.session.template_id,
+            model=self.session.model,
+        )
+
+    async def _switch_model(self, model: str) -> None:
+        if not model:
+            self._say(f"model {self.session.model}", _DIM)
+            self._say("switch with /model provider/model", _DIM)
+            return
+        if model == self.session.model:
+            self._say(f"already using {model}", _DIM)
+            return
+        try:
+            self.session = await self.session.switch_model(model)
+        except BorrilRpcError as err:
+            self._say(f"cannot switch to {model}: {err.message}", _YELLOW)
+            return
+        self._say(f"model {model} · session {self.session.key}", _DIM)
+
+    async def _history(self, arg: str) -> None:
+        if arg and not arg.isdigit():
+            self._say("usage: /history [n]", _YELLOW)
+            return
+        entries: list[dict[str, Any]] = []
+        after_seq = 0
+        while True:
+            page = await self.session.history(after_seq=after_seq, limit=100)
+            batch = [e for e in page.get("entries") or [] if isinstance(e, dict)]
+            entries.extend(batch)
+            latest = int(page.get("latest_seq") or after_seq)
+            if len(batch) < 100 or latest <= after_seq:
+                break
+            after_seq = latest
+        if not entries:
+            self._say("no history yet", _DIM)
+            return
+        if arg:
+            entries = entries[-int(arg) :] if int(arg) > 0 else []
+        print_history(self.printer, entries)
 
     async def send(self, message: Any) -> Optional[TurnReply]:
         session = self.session
