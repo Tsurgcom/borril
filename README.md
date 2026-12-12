@@ -1,4 +1,4 @@
-# Borel
+# Borril
 
 Borril is a Rust and Python harness for developers building AI agents. It includes an embeddable runtime, typed tools, a local daemon, streaming model adapters, and a Python SDK.
 

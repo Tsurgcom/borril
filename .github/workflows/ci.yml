@@ -5,6 +5,7 @@ on:
     branches:
       - master
       - main
+      - harness
   pull_request:
 
 env:
