@@ -59,5 +59,21 @@ Single test: `cargo test --manifest-path borril/Cargo.toml -p borril-runtime --t
 - Push only when asked. Never merge PRs, force-push `master`, or touch tags.
 - Rebase onto `master` and don't merge it in. Ask before rebasing a pushed branch.
 - No `reset --hard`, `clean`, `stash` or `--no-verify` unless asked.
-- Parallel agents use separate `git worktree`s.
 - Commit subjects are imperative, sentence case, no prefix.
+
+## Parallel agents
+
+Several agents work in this repository at once. A checkout has one `HEAD`, so `git switch` in a shared checkout moves every agent in it to the new branch, and their next commits land there.
+
+- Never switch branches in `/home/tsurg/Work/borril`. Start each task in your own worktree and do all work there:
+  `git worktree add ../borril-<topic> -b <prefix>/<topic> master`
+- Each worktree has its own `borril/target`. Build `borrild` there before running the Python tests.
+- Before each commit, check that `git branch --show-current` is the branch you created. If it isn't, stop and investigate.
+- Remove your worktree with `git worktree remove ../borril-<topic>` once its branch is merged or abandoned.
+
+If you find commits, files or a branch you did not create:
+
+1. Don't reset, revert, move or delete anything.
+2. Read the shared history: `git reflog -30` lists every checkout and commit in this checkout in order, so it shows who switched branches and when. Then run `git worktree list` and `git log --oneline --graph --all -20`.
+3. Find out which commits each branch should hold. A commit belongs to the branch its author created, even if it landed on another one.
+4. Report this to the user: the reflog lines, the commits involved and the branch each belongs on. Repair it only once the user agrees and the other agent has stopped. To repair, cherry-pick onto a fresh branch from `master`.
