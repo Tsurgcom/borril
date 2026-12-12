@@ -1,0 +1,3420 @@
+use crate::bridge::{
+    EphemeralSendStatus, HookErrorPolicy, OwnerHookRegistration, OwnerRef, PeerConnection,
+    PeerRpcHub, RemoteHostGate, RemoteHostHooks, RemoteHostTool, SequencedFrame, VALID_HOOK_NAMES,
+};
+use crate::wire::{
+    DEFAULT_FRAME_BODY_TIMEOUT, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, RpcError,
+    WireError, WireFrame, negotiate_protocol_version, parse_instance_id, read_frame_with_timeout,
+    write_frame,
+};
+use borril_kernel::{
+    BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart, CoreProfileSchema, DenialSource,
+    HostEvent, InstanceId, ModelPolicy, ModelRef, PortSpec, ReasoningEffort, ResumeDecision,
+    SealPolicy, SkillSummary, StreamMode, TemplateSpec, ToolSpec, TrustLevel, TurnOutcome,
+};
+use borril_providers::{
+    AnthropicConfig, AnthropicMessagesProvider, ModelPricing, ModelProvider, OpenAiCompatConfig,
+    OpenAiCompatProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
+};
+use borril_runtime::{
+    BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, SequencedHostEvent,
+    TextDeltaEvent, TraceQuery, VaultEntry,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{RwLock, Semaphore, broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use uuid::Uuid;
+
+pub const MAX_LIST_LIMIT: usize = 1000;
+
+pub const MAX_ARTIFACT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
+
+pub const DEFAULT_MAX_INFLIGHT_REQUESTS: usize = 64;
+
+pub const DEFAULT_ALLOWED_API_KEY_ENVS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "XAI_API_KEY",
+    "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "COHERE_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "CEREBRAS_API_KEY",
+];
+
+pub const DEFAULT_ALLOWED_API_KEY_BASE_URLS: &[&str] = &[
+    "https://api.anthropic.com",
+    "https://api.openai.com",
+    "https://generativelanguage.googleapis.com",
+    "https://api.deepseek.com",
+    "https://openrouter.ai",
+    "https://api.groq.com",
+    "https://api.mistral.ai",
+    "https://api.x.ai",
+    "https://api.together.xyz",
+    "https://api.fireworks.ai",
+    "https://api.cohere.com",
+    "https://api.perplexity.ai",
+    "https://api.cerebras.ai",
+];
+
+#[derive(Clone, Debug)]
+pub struct EnvPolicy {
+    pub allowed_api_key_envs: HashSet<String>,
+    pub allowed_api_key_base_urls: Vec<String>,
+}
+
+impl Default for EnvPolicy {
+    fn default() -> Self {
+        Self {
+            allowed_api_key_envs: DEFAULT_ALLOWED_API_KEY_ENVS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            allowed_api_key_base_urls: DEFAULT_ALLOWED_API_KEY_BASE_URLS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl EnvPolicy {
+    pub fn from_env() -> Self {
+        let mut policy = Self::default();
+        if let Ok(extra_envs) = std::env::var("BORRIL_ALLOWED_API_KEY_ENVS") {
+            for item in extra_envs
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                policy.allowed_api_key_envs.insert(item.to_string());
+            }
+        }
+        if let Ok(extra_urls) = std::env::var("BORRIL_ALLOWED_API_KEY_BASE_URLS") {
+            for item in extra_urls
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                policy.allowed_api_key_base_urls.push(item.to_string());
+            }
+        }
+        policy
+    }
+
+    pub fn is_env_allowed(&self, env_name: &str) -> bool {
+        self.allowed_api_key_envs.contains(env_name)
+    }
+
+    pub fn is_base_url_allowed(&self, url: &str) -> bool {
+        let Some(candidate_origin) = extract_url_origin(url) else {
+            return false;
+        };
+        self.allowed_api_key_base_urls.iter().any(|allowed| {
+            extract_url_origin(allowed).is_some_and(|allowed_origin| {
+                allowed_origin.eq_ignore_ascii_case(&candidate_origin)
+            })
+        })
+    }
+}
+
+fn extract_url_origin(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(format!("{}://{}", scheme.to_ascii_lowercase(), authority))
+}
+
+#[derive(Clone, Debug)]
+pub struct DaemonConfig {
+    pub max_connections: usize,
+    pub max_inflight_requests_per_conn: usize,
+    pub frame_body_timeout: Duration,
+    pub allowed_uids: Vec<u32>,
+    pub env_policy: EnvPolicy,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_inflight_requests_per_conn: DEFAULT_MAX_INFLIGHT_REQUESTS,
+            frame_body_timeout: DEFAULT_FRAME_BODY_TIMEOUT,
+            allowed_uids: Vec::new(),
+            env_policy: EnvPolicy::from_env(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RegisteredSkill {
+    id: String,
+    version: String,
+    summary: String,
+    body_md: String,
+    sha256: String,
+}
+
+#[derive(Clone, Debug)]
+struct RegisteredMount {
+    id: String,
+    transport: String,
+    command_or_url: String,
+    trust: TrustLevel,
+}
+
+#[derive(Clone, Debug)]
+struct RegisteredProviderMeta {
+    kind: String,
+    base_url: Option<String>,
+    has_api_key: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum FanoutEvent {
+    Delta {
+        instance_id: String,
+        turn_id: String,
+        stream_gen: u64,
+        is_reasoning: bool,
+        delta: String,
+        stream_seq: u64,
+        event_seq: u64,
+    },
+    Host {
+        instance_id: String,
+        turn_id: String,
+        event: HostEvent,
+        stream_seq: u64,
+        event_seq: u64,
+    },
+    Gap {
+        instance_id: String,
+        turn_id: Option<String>,
+        kind: &'static str,
+        skipped: u64,
+        event_seq: u64,
+    },
+    StreamLost {
+        instance_id: String,
+        turn_id: Option<String>,
+        resume_from_seq: u64,
+    },
+}
+
+pub struct InstanceStreamHub {
+    channels: RwLock<HashMap<String, broadcast::Sender<FanoutEvent>>>,
+}
+
+impl Default for InstanceStreamHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InstanceStreamHub {
+    pub fn new() -> Self {
+        Self {
+            channels: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub async fn get_or_create_sender(&self, instance_id: &str) -> broadcast::Sender<FanoutEvent> {
+        if let Some(tx) = self.channels.read().await.get(instance_id).cloned() {
+            return tx;
+        }
+        let mut map = self.channels.write().await;
+        map.entry(instance_id.to_string())
+            .or_insert_with(|| broadcast::channel(512).0)
+            .clone()
+    }
+
+    pub async fn subscribe(&self, instance_id: &str) -> broadcast::Receiver<FanoutEvent> {
+        self.get_or_create_sender(instance_id).await.subscribe()
+    }
+}
+
+pub struct DaemonState {
+    pub runtime: BorrilRuntime,
+    pub hub: Arc<PeerRpcHub>,
+    pub stream_hub: Arc<InstanceStreamHub>,
+    pub config: DaemonConfig,
+    pub reaped_orphans: Vec<String>,
+    pub started_at: Instant,
+    pub tasks: TaskTracker,
+    pub daemon_shutdown: CancellationToken,
+    providers_meta: RwLock<HashMap<String, RegisteredProviderMeta>>,
+    skills: RwLock<HashMap<String, RegisteredSkill>>,
+    tool_specs: RwLock<HashMap<String, (ToolSpec, u64)>>,
+    mounts: RwLock<HashMap<String, RegisteredMount>>,
+    subscriptions: RwLock<HashMap<String, (u64, CancellationToken)>>,
+}
+
+impl DaemonState {
+    pub fn new(runtime: BorrilRuntime, reaped_orphans: Vec<String>) -> Self {
+        Self::with_config(runtime, reaped_orphans, DaemonConfig::default())
+    }
+
+    pub fn with_config(
+        runtime: BorrilRuntime,
+        reaped_orphans: Vec<String>,
+        config: DaemonConfig,
+    ) -> Self {
+        Self {
+            runtime,
+            hub: Arc::new(PeerRpcHub::new()),
+            stream_hub: Arc::new(InstanceStreamHub::new()),
+            config,
+            reaped_orphans,
+            started_at: Instant::now(),
+            tasks: TaskTracker::new(),
+            daemon_shutdown: CancellationToken::new(),
+            providers_meta: RwLock::new(HashMap::new()),
+            skills: RwLock::new(HashMap::new()),
+            tool_specs: RwLock::new(HashMap::new()),
+            mounts: RwLock::new(HashMap::new()),
+            subscriptions: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub async fn install_hook_router(&self) {
+        self.runtime
+            .register_hooks(Arc::new(RemoteHostHooks::new(self.hub.clone())))
+            .await;
+    }
+
+    async fn owner_for_conn(&self, conn_id: u64) -> OwnerRef {
+        let host_id = self
+            .hub
+            .host_id_for_conn(conn_id)
+            .await
+            .unwrap_or_else(|| format!("conn_{conn_id}"));
+        OwnerRef { conn_id, host_id }
+    }
+
+    async fn find_terminal_event_for_turn(
+        &self,
+        id: &InstanceId,
+        turn_id: &str,
+    ) -> Option<(u64, HostEvent)> {
+        let latest_seq = self
+            .runtime
+            .inspect(id)
+            .await
+            .ok()
+            .flatten()
+            .map(|info| info.latest_event_seq)
+            .unwrap_or(0);
+
+        let tail_start = latest_seq.saturating_sub(500);
+        if let Ok(tail_events) = self.runtime.events_since(id, tail_start, 500).await
+            && let Some(found) = tail_events.into_iter().rev().find_map(|rec| {
+                if rec.turn_id == turn_id
+                    && matches!(
+                        rec.event,
+                        HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
+                    )
+                {
+                    Some((rec.event_seq, rec.event))
+                } else {
+                    None
+                }
+            })
+        {
+            return Some(found);
+        }
+
+        if tail_start == 0 {
+            return None;
+        }
+        let mut cursor = 0u64;
+        while cursor < tail_start {
+            let batch = self.runtime.events_since(id, cursor, 500).await.ok()?;
+            if batch.is_empty() {
+                break;
+            }
+            let last_seq = batch.last().map(|r| r.event_seq).unwrap_or(cursor);
+            for rec in batch {
+                if rec.turn_id == turn_id
+                    && matches!(
+                        rec.event,
+                        HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
+                    )
+                {
+                    return Some((rec.event_seq, rec.event));
+                }
+            }
+            if last_seq <= cursor {
+                break;
+            }
+            cursor = last_seq;
+        }
+        None
+    }
+
+    async fn remove_subscriptions_for_conn(&self, conn_id: u64) {
+        let mut map = self.subscriptions.write().await;
+        let to_remove: Vec<String> = map
+            .iter()
+            .filter(|(_, (cid, _))| *cid == conn_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in to_remove {
+            if let Some((_, tok)) = map.remove(&key) {
+                tok.cancel();
+            }
+        }
+    }
+}
+
+struct ConnSession {
+    conn_id: u64,
+    hello_done: AtomicBool,
+    is_observer: AtomicBool,
+    ordered_requests: AtomicBool,
+}
+
+impl ConnSession {
+    fn new(conn_id: u64) -> Self {
+        Self {
+            conn_id,
+            hello_done: AtomicBool::new(false),
+            is_observer: AtomicBool::new(true),
+            ordered_requests: AtomicBool::new(false),
+        }
+    }
+}
+
+enum PostReplyForward {
+    Live {
+        conn_id: u64,
+        instance_id: String,
+        template_id: String,
+        filter_turn_id: Option<String>,
+        subscribe_deltas: bool,
+        fanout_rx: broadcast::Receiver<FanoutEvent>,
+        initial_durable_seq: u64,
+        pump_events: Option<EventSubscription>,
+    },
+    ReplayTerminal {
+        conn_id: u64,
+        instance_id: String,
+        template_id: String,
+        event_seq: u64,
+        event: HostEvent,
+    },
+    Subscribe {
+        conn_id: u64,
+        subscription_id: String,
+        instance_id: String,
+        template_id: String,
+        after_seq: u64,
+        filter_turn_id: Option<String>,
+        subscribe_deltas: bool,
+        until_terminal: bool,
+        fanout_rx: broadcast::Receiver<FanoutEvent>,
+        sub_cancel: CancellationToken,
+    },
+}
+
+async fn write_frame_safe<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: WireFrame,
+) -> Result<(), ()> {
+    match write_frame(writer, frame.clone()).await {
+        Ok(()) => Ok(()),
+        Err(WireError::FrameTooLarge(len)) => match frame {
+            WireFrame::Response { id, .. } => {
+                let fallback = WireFrame::err_response(
+                    id,
+                    RpcError::response_too_large(format!(
+                        "serialized response ({len} bytes) exceeds max frame size ({MAX_FRAME_BYTES} bytes)"
+                    )),
+                );
+                write_frame(writer, fallback).await.map_err(|_| ())
+            }
+            WireFrame::Notification { method, params } => {
+                let mut compact = serde_json::Map::new();
+                for key in ["instance_id", "turn_id", "event_seq", "stream_seq"] {
+                    if let Some(v) = params.get(key) {
+                        compact.insert(key.into(), v.clone());
+                    }
+                }
+                compact.insert("truncated".into(), json!(true));
+                compact.insert("original_bytes".into(), json!(len));
+                compact.insert(
+                    "error".into(),
+                    json!("notification payload exceeded max frame size; query artifacts or events_since"),
+                );
+                let fallback = WireFrame::notification(method, Value::Object(compact));
+                write_frame(writer, fallback).await.map_err(|_| ())
+            }
+            WireFrame::Request { .. } => {
+                eprintln!(
+                    "borrild warning: outbound callback request ({len} bytes) exceeded max frame size"
+                );
+                Ok(())
+            }
+        },
+        Err(_) => Err(()),
+    }
+}
+
+pub async fn serve_connection<R, W>(
+    mut reader: R,
+    mut writer: W,
+    state: Arc<DaemonState>,
+    conn_shutdown: CancellationToken,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let conn_id = state.hub.alloc_conn_id();
+    let (reliable_tx, mut reliable_rx) = mpsc::channel::<SequencedFrame>(512);
+    let (ephemeral_tx, mut ephemeral_rx) = mpsc::channel::<SequencedFrame>(256);
+
+    state
+        .hub
+        .register_connection(PeerConnection {
+            conn_id,
+            reliable_tx: reliable_tx.clone(),
+            ephemeral_tx: ephemeral_tx.clone(),
+            next_stream_seq: Arc::new(AtomicU64::new(1)),
+            closed: Arc::new(AtomicBool::new(false)),
+            opt_out_notifications: Arc::new(RwLock::new(HashSet::new())),
+        })
+        .await;
+
+    let writer_task = tokio::spawn(async move {
+        let mut peeked_ephemeral: Option<SequencedFrame> = None;
+
+        loop {
+            let next_rel = tokio::select! {
+                biased;
+                maybe_rel = reliable_rx.recv() => match maybe_rel {
+                    Some(rel) => Some(rel),
+                    None => break,
+                },
+                maybe_eph = async {
+                    if let Some(p) = peeked_ephemeral.take() {
+                        Some(p)
+                    } else {
+                        ephemeral_rx.recv().await
+                    }
+                } => {
+                    if let Some(eph) = maybe_eph {
+                        if write_frame_safe(&mut writer, eph.frame).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    } else {
+                        match reliable_rx.recv().await {
+                            Some(rel) => Some(rel),
+                            None => break,
+                        }
+                    }
+                }
+            };
+
+            let Some(rel) = next_rel else {
+                break;
+            };
+
+            if rel.seq > 0 {
+                if let Some(p) = peeked_ephemeral.take() {
+                    if p.seq < rel.seq {
+                        if write_frame_safe(&mut writer, p.frame).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        peeked_ephemeral = Some(p);
+                    }
+                }
+                if peeked_ephemeral.is_none() {
+                    while let Ok(eph) = ephemeral_rx.try_recv() {
+                        if eph.seq < rel.seq {
+                            if write_frame_safe(&mut writer, eph.frame).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            peeked_ephemeral = Some(eph);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if write_frame_safe(&mut writer, rel.frame).await.is_err() {
+                break;
+            }
+        }
+
+        while let Ok(rel) = reliable_rx.try_recv() {
+            if write_frame_safe(&mut writer, rel.frame).await.is_err() {
+                break;
+            }
+        }
+        let _ = writer.shutdown().await;
+    });
+
+    let req_tasks = TaskTracker::new();
+    let peer_closed = CancellationToken::new();
+    let session = Arc::new(ConnSession::new(conn_id));
+    let max_inflight = state.config.max_inflight_requests_per_conn.max(1);
+    let req_sem = Arc::new(Semaphore::new(max_inflight));
+    let body_timeout = Some(state.config.frame_body_timeout);
+
+    let (ordered_tx, mut ordered_rx) =
+        mpsc::channel::<(Value, String, Value, tokio::sync::OwnedSemaphorePermit)>(max_inflight);
+    let ordered_worker = {
+        let st = state.clone();
+        let reply_tx = reliable_tx.clone();
+        let fwd_shutdown = conn_shutdown.clone();
+        let fwd_peer_closed = peer_closed.clone();
+        let sess = session.clone();
+        tokio::spawn(async move {
+            while let Some((id, method, params, _permit)) = ordered_rx.recv().await {
+                let (res, post_fwd) = handle_request(&st, &sess, &method, params).await;
+                let frame = match res {
+                    Ok(val) => WireFrame::ok_response(id, val),
+                    Err(err) => WireFrame::err_response(id, err),
+                };
+                let _ = reply_tx.send(SequencedFrame { seq: 0, frame }).await;
+                if let Some(fwd) = post_fwd {
+                    spawn_event_forwarder(
+                        st.clone(),
+                        fwd,
+                        fwd_shutdown.clone(),
+                        fwd_peer_closed.clone(),
+                    );
+                }
+            }
+        })
+    };
+
+    loop {
+        let permit = tokio::select! {
+            biased;
+            () = conn_shutdown.cancelled() => break,
+            p = req_sem.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => break,
+            }
+        };
+
+        let frame_res = tokio::select! {
+            biased;
+            () = conn_shutdown.cancelled() => break,
+            res = read_frame_with_timeout(&mut reader, body_timeout) => res,
+        };
+
+        match frame_res {
+            Ok(WireFrame::Response { id, result }) => {
+                drop(permit);
+                state.hub.complete_callback(conn_id, &id, result);
+            }
+            Ok(WireFrame::Notification { method, params }) => {
+                drop(permit);
+                handle_notification(&state, conn_id, &method, params);
+            }
+            Ok(WireFrame::Request { id, method, params }) => {
+                if method == "host.hello" {
+                    let (res, _) = handle_request(&state, &session, &method, params).await;
+                    let frame = match res {
+                        Ok(val) => WireFrame::ok_response(id, val),
+                        Err(err) => WireFrame::err_response(id, err),
+                    };
+                    let _ = reliable_tx.send(SequencedFrame { seq: 0, frame }).await;
+                    drop(permit);
+                } else if session.ordered_requests.load(Ordering::Acquire) {
+                    if ordered_tx.send((id, method, params, permit)).await.is_err() {
+                        break;
+                    }
+                } else {
+                    let st = state.clone();
+                    let reply_tx = reliable_tx.clone();
+                    let fwd_shutdown = conn_shutdown.clone();
+                    let fwd_peer_closed = peer_closed.clone();
+                    let sess = session.clone();
+                    req_tasks.spawn(async move {
+                        let _permit = permit;
+                        let (res, post_fwd) = handle_request(&st, &sess, &method, params).await;
+                        let frame = match res {
+                            Ok(val) => WireFrame::ok_response(id, val),
+                            Err(err) => WireFrame::err_response(id, err),
+                        };
+                        let _ = reply_tx.send(SequencedFrame { seq: 0, frame }).await;
+
+                        if let Some(fwd) = post_fwd {
+                            spawn_event_forwarder(st, fwd, fwd_shutdown, fwd_peer_closed);
+                        }
+                    });
+                }
+            }
+            Err(WireError::Json(e)) => {
+                drop(permit);
+                let _ = reliable_tx
+                    .send(SequencedFrame {
+                        seq: 0,
+                        frame: WireFrame::err_response(
+                            Value::Null,
+                            RpcError::parse_error(format!("invalid JSON frame: {e}")),
+                        ),
+                    })
+                    .await;
+            }
+            Err(WireError::InvalidEnvelope(msg)) => {
+                drop(permit);
+                let _ = reliable_tx
+                    .send(SequencedFrame {
+                        seq: 0,
+                        frame: WireFrame::err_response(Value::Null, RpcError::invalid_request(msg)),
+                    })
+                    .await;
+            }
+            Err(WireError::Eof) | Err(_) => {
+                drop(permit);
+                break;
+            }
+        }
+    }
+
+    peer_closed.cancel();
+    state.remove_subscriptions_for_conn(conn_id).await;
+
+    drop(ordered_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), ordered_worker).await;
+
+    req_tasks.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), req_tasks.wait()).await;
+
+    state.hub.detach_peer(conn_id).await;
+    drop(reliable_tx);
+    drop(ephemeral_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+}
+
+fn is_pre_hello_allowed_method(method: &str) -> bool {
+    matches!(method, "host.hello" | "daemon.health")
+}
+
+fn is_observer_allowed_method(method: &str) -> bool {
+    matches!(
+        method,
+        "host.hello"
+            | "daemon.health"
+            | "daemon.stats"
+            | "registry.list"
+            | "instance.inspect"
+            | "instance.list"
+            | "instance.history"
+            | "instance.events_since"
+            | "instance.subscribe"
+            | "instance.unsubscribe"
+            | "trace.query"
+            | "metrics.summary"
+            | "artifact.get"
+            | "artifact.list"
+            | "vault.recall"
+    )
+}
+
+fn handle_notification(state: &DaemonState, conn_id: u64, method: &str, params: Value) {
+    if method == "host.tool_heartbeat"
+        && let Some(call_id) = params.get("call_id").and_then(|v| v.as_str())
+    {
+        state.hub.record_tool_heartbeat(conn_id, call_id);
+    }
+}
+
+async fn handle_request(
+    state: &Arc<DaemonState>,
+    session: &ConnSession,
+    method: &str,
+    params: Value,
+) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
+    if !session.hello_done.load(Ordering::Acquire) && !is_pre_hello_allowed_method(method) {
+        return (
+            Err(RpcError::unauthorized(format!(
+                "must complete 'host.hello' handshake before calling '{method}'"
+            ))),
+            None,
+        );
+    }
+
+    if session.is_observer.load(Ordering::Acquire) && !is_observer_allowed_method(method) {
+        return (
+            Err(RpcError::validation(format!(
+                "method '{method}' is not permitted on a read-only 'observer' connection"
+            ))),
+            None,
+        );
+    }
+
+    let conn_id = session.conn_id;
+    match method {
+        "host.hello" => (handle_hello(state, session, params).await, None),
+        "daemon.health" | "daemon.stats" => (handle_daemon_stats(state).await, None),
+        "registry.register_provider" => (handle_register_provider(state, params).await, None),
+        "registry.register_pricing" => (handle_register_pricing(state, params), None),
+        "registry.register_skill" => (handle_register_skill(state, params).await, None),
+        "registry.register_tool" => (handle_register_tool(state, conn_id, params).await, None),
+        "registry.register_mount" => (handle_register_mount(state, params).await, None),
+        "registry.register_template" => {
+            (handle_register_template(state, conn_id, params).await, None)
+        }
+        "template.upsert" => (handle_upsert_template(state, conn_id, params).await, None),
+        "registry.register_hooks" => (handle_register_hooks(state, conn_id, params).await, None),
+        "registry.list" => (handle_registry_list(state, params).await, None),
+        "instance.prewarm" => (handle_prewarm(state, params).await, None),
+        "instance.dispatch" => handle_dispatch(state, conn_id, params).await,
+        "instance.steer" => (handle_steer(state, params).await, None),
+        "instance.cancel" => (handle_cancel(state, params).await, None),
+        "instance.resume" => handle_resume(state, conn_id, params).await,
+        "instance.subscribe" => handle_subscribe(state, conn_id, params).await,
+        "instance.unsubscribe" => (handle_unsubscribe(state, conn_id, params).await, None),
+        "instance.fork" => (handle_fork(state, params).await, None),
+        "instance.events_since" => (handle_events_since(state, params).await, None),
+        "instance.inspect" => (handle_inspect(state, params).await, None),
+        "instance.list" => (handle_instance_list(state, params).await, None),
+        "instance.history" => (handle_instance_history(state, params).await, None),
+        "trace.query" => (handle_trace_query(state, params).await, None),
+        "metrics.summary" => (handle_metrics_summary(state, params).await, None),
+        "artifact.get" => (handle_artifact_get(state, params).await, None),
+        "artifact.list" => (handle_artifact_list(state, params).await, None),
+        "bus.send" => (handle_bus_send(state, params).await, None),
+        "vault.insert" => (handle_vault_insert(state, params).await, None),
+        "vault.recall" => (handle_vault_recall(state, params).await, None),
+        "vault.record_citation" => (handle_vault_record_citation(state, params).await, None),
+        other => (Err(RpcError::method_not_found(other)), None),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ClientCapabilities {
+    #[serde(default)]
+    ordered_requests: bool,
+    #[serde(default)]
+    opt_out_notifications: Vec<String>,
+    #[serde(default)]
+    _supports_host_cancel: bool,
+}
+
+#[derive(Deserialize)]
+struct HelloParams {
+    protocol_version: String,
+    #[serde(default)]
+    min_protocol_version: Option<String>,
+    #[serde(default)]
+    max_protocol_version: Option<String>,
+    host_id: String,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    observer: Option<bool>,
+    #[serde(default)]
+    takeover: bool,
+    #[serde(default)]
+    capabilities: ClientCapabilities,
+}
+
+async fn handle_hello(
+    state: &DaemonState,
+    session: &ConnSession,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: HelloParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+
+    let negotiated = negotiate_protocol_version(
+        &p.protocol_version,
+        p.min_protocol_version.as_deref(),
+        p.max_protocol_version.as_deref(),
+    )?;
+
+    let effective_role = match (p.role.as_deref(), p.observer) {
+        (Some(r), _) => r,
+        (None, Some(true)) => "observer",
+        (None, Some(false)) | (None, None) => "host",
+    };
+
+    let role = match effective_role {
+        "host" => {
+            state
+                .hub
+                .promote_host_peer(session.conn_id, p.host_id.clone(), p.takeover)
+                .await?;
+            session.is_observer.store(false, Ordering::Release);
+            "host"
+        }
+        "observer" => {
+            session.is_observer.store(true, Ordering::Release);
+            "observer"
+        }
+        other => {
+            return Err(RpcError::invalid_params(format!(
+                "unknown role '{other}' (expected 'host' or 'observer')"
+            )));
+        }
+    };
+
+    session
+        .ordered_requests
+        .store(p.capabilities.ordered_requests, Ordering::Release);
+    if !p.capabilities.opt_out_notifications.is_empty() {
+        let set: HashSet<String> = p.capabilities.opt_out_notifications.into_iter().collect();
+        state
+            .hub
+            .set_opt_out_notifications(session.conn_id, set)
+            .await;
+    }
+    session.hello_done.store(true, Ordering::Release);
+
+    Ok(json!({
+        "protocol_version": negotiated,
+        "server_protocol_version": PROTOCOL_VERSION,
+        "min_protocol_version": MIN_PROTOCOL_VERSION,
+        "host_id": p.host_id,
+        "role": role,
+        "conn_id": session.conn_id,
+        "daemon_boot_id": state.runtime.boot_id(),
+        "reaped_orphans": state.reaped_orphans,
+        "capabilities": {
+            "subscribe": true,
+            "event_seq": true,
+            "host_cancel": true,
+            "ordered_requests": true,
+            "opt_out_notifications": true,
+            "template_upsert": true,
+            "fail_closed_hooks": true,
+            "ownership_routing": true,
+            "stdio": true,
+        },
+    }))
+}
+
+async fn handle_daemon_stats(state: &DaemonState) -> Result<Value, RpcError> {
+    let status = if state.runtime.is_draining() {
+        "draining"
+    } else {
+        "ok"
+    };
+    let providers_count = state.runtime.list_providers().await.len();
+    let templates_count = state.runtime.list_templates().await.len();
+    let skills_count = state.skills.read().await.len();
+    let tools_count = state.tool_specs.read().await.len();
+    let mounts_count = state.mounts.read().await.len();
+    let pricing_count = state.runtime.list_pricing().len();
+    let active_hooks = state.hub.active_hook_names().await;
+
+    Ok(json!({
+        "status": status,
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol_version": PROTOCOL_VERSION,
+        "daemon_boot_id": state.runtime.boot_id(),
+        "pid": std::process::id(),
+        "uptime_ms": state.started_at.elapsed().as_millis() as u64,
+        "connected_peers": state.hub.connected_peer_count().await,
+        "callback_peer_id": state.hub.callback_peer_id().await,
+        "resident_instances": state.runtime.resident_count().await,
+        "active_turns": state.runtime.active_turn_count().await,
+        "active_subagents": state.runtime.active_subagent_count(),
+        "pending_host_callbacks": state.hub.pending_callback_count(),
+        "reaped_orphans": state.reaped_orphans,
+        "active_hooks": active_hooks,
+        "registered_counts": {
+            "providers": providers_count,
+            "skills": skills_count,
+            "tools": tools_count,
+            "mounts": mounts_count,
+            "templates": templates_count,
+            "pricing": pricing_count,
+            "hooks": active_hooks.len(),
+        },
+    }))
+}
+
+#[derive(Deserialize)]
+struct RegisterProviderParams {
+    id: String,
+    kind: String,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    extra_headers: Vec<(String, String)>,
+    #[serde(default)]
+    extra_body: serde_json::Map<String, Value>,
+    #[serde(default)]
+    pricing: HashMap<String, ModelPricing>,
+}
+
+async fn handle_register_provider(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: RegisterProviderParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+
+    let resolved_key = match (p.api_key, p.api_key_env) {
+        (Some(k), _) => Some(k),
+        (None, Some(env_name)) => {
+            if !state.config.env_policy.is_env_allowed(&env_name) {
+                return Err(RpcError::validation(format!(
+                    "api_key_env '{env_name}' is not in the daemon's allowed provider env allowlist"
+                )));
+            }
+            if let Some(ref url) = p.base_url
+                && !state.config.env_policy.is_base_url_allowed(url)
+            {
+                return Err(RpcError::validation(format!(
+                    "api_key_env '{env_name}' cannot be paired with non-allowlisted base_url '{url}'"
+                )));
+            }
+            if p.kind == "openai_compat" && p.base_url.is_none() {
+                return Err(RpcError::validation(
+                    "openai_compat provider requires an allowlisted `base_url` when using `api_key_env`",
+                ));
+            }
+            std::env::var(&env_name).ok()
+        }
+        (None, None) => None,
+    };
+    let has_api_key = resolved_key.as_ref().is_some_and(|k| !k.is_empty());
+
+    let (provider, effective_base): (Arc<dyn ModelProvider>, Option<String>) = match p.kind.as_str()
+    {
+        "anthropic" => {
+            let api_key = resolved_key.ok_or_else(|| {
+                RpcError::validation("anthropic provider requires `api_key` or `api_key_env`")
+            })?;
+            let mut cfg = AnthropicConfig::new(api_key);
+            cfg.id = p.id.clone();
+            if let Some(url) = p.base_url {
+                cfg.base_url = url;
+            }
+            if let Some(max_tok) = p.max_tokens {
+                cfg.max_tokens = max_tok;
+            }
+            cfg.extra_headers = p.extra_headers;
+            let base = cfg.base_url.clone();
+            (Arc::new(AnthropicMessagesProvider::new(cfg)), Some(base))
+        }
+        "openai" | "openai_responses" => {
+            let api_key = resolved_key.ok_or_else(|| {
+                RpcError::validation("openai provider requires `api_key` or `api_key_env`")
+            })?;
+            let mut cfg = OpenAiResponsesConfig::new(api_key);
+            cfg.id = p.id.clone();
+            if let Some(url) = p.base_url {
+                cfg.base_url = url;
+            }
+            if let Some(max_tok) = p.max_tokens {
+                cfg.max_output_tokens = Some(max_tok);
+            }
+            cfg.extra_headers = p.extra_headers;
+            cfg.extra_body = p.extra_body;
+            let base = cfg.base_url.clone();
+            (Arc::new(OpenAiResponsesProvider::new(cfg)), Some(base))
+        }
+        "openai_chat" | "gemini" | "deepseek" | "openrouter" | "llama_cpp" | "ollama"
+        | "openai_compat" => {
+            let mut cfg = match p.kind.as_str() {
+                "openai_chat" => OpenAiCompatConfig::openai(resolved_key.unwrap_or_default()),
+                "gemini" => OpenAiCompatConfig::gemini(resolved_key.unwrap_or_default()),
+                "deepseek" => OpenAiCompatConfig::deepseek(resolved_key.unwrap_or_default()),
+                "openrouter" => OpenAiCompatConfig::openrouter(resolved_key.unwrap_or_default()),
+                "llama_cpp" => OpenAiCompatConfig::llama_cpp(
+                    p.base_url
+                        .clone()
+                        .unwrap_or_else(|| "http://127.0.0.1:8080/v1".into()),
+                ),
+                "ollama" => OpenAiCompatConfig::ollama(
+                    p.base_url
+                        .clone()
+                        .unwrap_or_else(|| "http://127.0.0.1:11434/v1".into()),
+                ),
+                _ => {
+                    let base = p.base_url.clone().ok_or_else(|| {
+                        RpcError::validation("openai_compat provider requires `base_url`")
+                    })?;
+                    let mut c = OpenAiCompatConfig::openai(resolved_key.unwrap_or_default());
+                    c.base_url = base;
+                    c.send_prompt_cache_key = false;
+                    c.use_max_completion_tokens = false;
+                    c
+                }
+            };
+            cfg.id = p.id.clone();
+            if let Some(url) = p.base_url {
+                cfg.base_url = url;
+            }
+            if let Some(max_tok) = p.max_tokens {
+                cfg.max_tokens = Some(max_tok);
+            }
+            cfg.extra_headers = p.extra_headers;
+            cfg.extra_body = p.extra_body;
+            let base = cfg.base_url.clone();
+            (Arc::new(OpenAiCompatProvider::new(cfg)), Some(base))
+        }
+        other => {
+            return Err(RpcError::invalid_params(format!(
+                "unknown provider kind '{other}' (expected anthropic, openai, openai_responses, openai_chat, gemini, deepseek, openrouter, llama_cpp, ollama, or openai_compat)"
+            )));
+        }
+    };
+
+    for (pattern, pricing) in p.pricing {
+        state.runtime.register_pricing(pattern, pricing);
+    }
+
+    state.providers_meta.write().await.insert(
+        p.id.clone(),
+        RegisteredProviderMeta {
+            kind: p.kind.clone(),
+            base_url: effective_base,
+            has_api_key,
+        },
+    );
+    state.runtime.register_provider(provider).await;
+    Ok(json!({ "ok": true, "id": p.id, "kind": p.kind }))
+}
+
+#[derive(Deserialize)]
+struct RegisterPricingParams {
+    model_pattern: String,
+    pricing: ModelPricing,
+}
+
+fn handle_register_pricing(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: RegisterPricingParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    state
+        .runtime
+        .register_pricing(p.model_pattern.clone(), p.pricing);
+    Ok(json!({ "ok": true, "model_pattern": p.model_pattern }))
+}
+
+#[derive(Deserialize)]
+struct RegisterSkillParams {
+    id: String,
+    version: String,
+    summary: String,
+    body_md: String,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+async fn handle_register_skill(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: RegisterSkillParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(p.body_md.as_bytes());
+    let computed = format!("{:x}", hasher.finalize());
+
+    if let Some(expected) = &p.sha256
+        && *expected != computed
+    {
+        return Err(RpcError::validation(format!(
+            "skill '{}' sha256 mismatch: expected {expected}, computed {computed}",
+            p.id
+        )));
+    }
+
+    let mut skills = state.skills.write().await;
+    if let Some(existing) = skills.get(&p.id)
+        && (existing.sha256 != computed || existing.version != p.version)
+    {
+        return Err(RpcError::validation(format!(
+            "skill '{}' is immutable and already registered with version '{}' (sha256 {})",
+            p.id, existing.version, existing.sha256
+        )));
+    }
+
+    skills.insert(
+        p.id.clone(),
+        RegisteredSkill {
+            id: p.id.clone(),
+            version: p.version,
+            summary: p.summary,
+            body_md: p.body_md,
+            sha256: computed.clone(),
+        },
+    );
+    Ok(json!({ "ok": true, "id": p.id, "sha256": computed }))
+}
+
+#[derive(Deserialize)]
+struct RegisterToolParams {
+    name: String,
+    description: String,
+    #[serde(default = "default_obj_schema")]
+    params_schema: Value,
+    concurrency: WireConcurrency,
+    trust: WireTrust,
+    #[serde(default)]
+    deferred: bool,
+    #[serde(default = "default_tool_timeout_ms")]
+    timeout_ms: u64,
+    #[serde(default)]
+    max_wall_ms: Option<u64>,
+}
+
+fn default_obj_schema() -> Value {
+    json!({ "type": "object" })
+}
+
+fn default_tool_timeout_ms() -> u64 {
+    60_000
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireConcurrency {
+    Simple(String),
+    Tagged { resource_keyed: String },
+}
+
+impl WireConcurrency {
+    fn into_kernel(self) -> Result<ConcurrencyClass, RpcError> {
+        match self {
+            Self::Simple(s) => match s.as_str() {
+                "read_only_parallel" | "ReadOnlyParallel" => Ok(ConcurrencyClass::ReadOnlyParallel),
+                "exclusive" | "Exclusive" => Ok(ConcurrencyClass::Exclusive),
+                other => Err(RpcError::invalid_params(format!(
+                    "unknown concurrency '{other}'"
+                ))),
+            },
+            Self::Tagged { resource_keyed } => Ok(ConcurrencyClass::ResourceKeyed(resource_keyed)),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WireTrust {
+    Trusted,
+    UntrustedExternal,
+}
+
+impl From<WireTrust> for TrustLevel {
+    fn from(value: WireTrust) -> Self {
+        match value {
+            WireTrust::Trusted => TrustLevel::Trusted,
+            WireTrust::UntrustedExternal => TrustLevel::UntrustedExternal,
+        }
+    }
+}
+
+async fn handle_register_tool(
+    state: &DaemonState,
+    conn_id: u64,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: RegisterToolParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+
+    let spec = ToolSpec {
+        name: p.name.clone(),
+        description: p.description,
+        params_schema: p.params_schema,
+        concurrency: p.concurrency.into_kernel()?,
+        trust: p.trust.into(),
+        deferred: p.deferred,
+    };
+
+    state
+        .tool_specs
+        .write()
+        .await
+        .insert(p.name.clone(), (spec, p.timeout_ms));
+
+    let owner = state.owner_for_conn(conn_id).await;
+    state.hub.record_tool_owner(p.name.clone(), owner).await;
+
+    let mut tool = RemoteHostTool::new(p.name.clone(), p.timeout_ms, state.hub.clone());
+    if let Some(mw) = p.max_wall_ms {
+        tool.max_wall_ms = mw;
+    }
+    state
+        .runtime
+        .register_tool(p.name.clone(), Arc::new(tool))
+        .await;
+
+    Ok(json!({ "ok": true, "name": p.name }))
+}
+
+#[derive(Deserialize)]
+struct RegisterMountParams {
+    id: String,
+    transport: String,
+    command_or_url: String,
+    trust: WireTrust,
+}
+
+async fn handle_register_mount(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: RegisterMountParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    state.mounts.write().await.insert(
+        p.id.clone(),
+        RegisteredMount {
+            id: p.id.clone(),
+            transport: p.transport,
+            command_or_url: p.command_or_url,
+            trust: p.trust.into(),
+        },
+    );
+    Ok(json!({ "ok": true, "id": p.id }))
+}
+
+#[derive(Deserialize)]
+struct RegisterTemplateParams {
+    id: String,
+    version: String,
+    persona: String,
+    model_policy: ModelPolicy,
+    #[serde(default)]
+    pinned_skills: Vec<String>,
+    #[serde(default)]
+    available_skills: Vec<String>,
+    #[serde(default)]
+    allowed_tools: Vec<String>,
+    #[serde(default)]
+    allowed_mounts: Vec<String>,
+    #[serde(default)]
+    allowed_subagents: Vec<String>,
+    #[serde(default = "default_depth")]
+    max_subagent_depth: u8,
+    #[serde(default)]
+    core_profile_schema: CoreProfileSchema,
+    #[serde(default = "default_seal_policy")]
+    seal_policy: SealPolicy,
+    #[serde(default)]
+    budget_policy: BudgetPolicy,
+    ports: Vec<PortSpec>,
+    #[serde(default = "default_gate_timeout_ms")]
+    gate_timeout_ms: u64,
+    #[serde(default)]
+    auto_recall_vault: bool,
+    #[serde(default = "default_auto_recall_limit")]
+    auto_recall_limit: usize,
+    #[serde(default)]
+    background_review: bool,
+}
+
+fn default_depth() -> u8 {
+    3
+}
+
+fn default_seal_policy() -> SealPolicy {
+    SealPolicy::PruneOnly
+}
+
+fn default_gate_timeout_ms() -> u64 {
+    30_000
+}
+
+fn default_auto_recall_limit() -> usize {
+    5
+}
+
+#[derive(Deserialize)]
+struct RegisterHooksParams {
+    #[serde(default)]
+    hooks: Vec<String>,
+    #[serde(default = "default_hook_timeout_ms")]
+    timeout_ms: u64,
+    #[serde(default)]
+    hook_timeouts_ms: HashMap<String, u64>,
+    #[serde(default)]
+    on_error: HashMap<String, HookErrorPolicy>,
+}
+
+fn default_hook_timeout_ms() -> u64 {
+    15_000
+}
+
+async fn handle_register_hooks(
+    state: &DaemonState,
+    conn_id: u64,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: RegisterHooksParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+
+    for name in &p.hooks {
+        if !VALID_HOOK_NAMES.contains(&name.as_str()) {
+            return Err(RpcError::invalid_params(format!(
+                "unknown hook '{name}' (expected one of {})",
+                VALID_HOOK_NAMES.join(", ")
+            )));
+        }
+    }
+    for name in p.on_error.keys() {
+        if !VALID_HOOK_NAMES.contains(&name.as_str()) {
+            return Err(RpcError::invalid_params(format!(
+                "unknown hook '{name}' in on_error"
+            )));
+        }
+    }
+
+    let mut hooks = p.hooks;
+    hooks.sort();
+    hooks.dedup();
+
+    let owner = state.owner_for_conn(conn_id).await;
+    if hooks.is_empty() {
+        state.hub.set_owner_hooks(&owner, None).await;
+    } else {
+        let reg =
+            OwnerHookRegistration::new(hooks.clone(), p.timeout_ms, p.hook_timeouts_ms, p.on_error);
+        state.hub.set_owner_hooks(&owner, Some(reg)).await;
+        state.install_hook_router().await;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "hooks": hooks,
+        "timeout_ms": p.timeout_ms,
+    }))
+}
+
+async fn handle_register_template(
+    state: &DaemonState,
+    conn_id: u64,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: RegisterTemplateParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+
+    let skills_map = state.skills.read().await;
+    let mut pinned = Vec::with_capacity(p.pinned_skills.len());
+    for sid in &p.pinned_skills {
+        let sk = skills_map.get(sid).ok_or_else(|| {
+            RpcError::validation(format!(
+                "template '{}' references unregistered pinned skill '{sid}'",
+                p.id
+            ))
+        })?;
+        pinned.push(SkillSummary {
+            id: sk.id.clone(),
+            summary: sk.summary.clone(),
+            body_md: Some(sk.body_md.clone()),
+        });
+    }
+    let mut available = Vec::with_capacity(p.available_skills.len());
+    for sid in &p.available_skills {
+        let sk = skills_map.get(sid).ok_or_else(|| {
+            RpcError::validation(format!(
+                "template '{}' references unregistered available skill '{sid}'",
+                p.id
+            ))
+        })?;
+        available.push(SkillSummary {
+            id: sk.id.clone(),
+            summary: sk.summary.clone(),
+            body_md: Some(sk.body_md.clone()),
+        });
+    }
+    drop(skills_map);
+
+    let tools_map = state.tool_specs.read().await;
+    let mut tools = Vec::with_capacity(p.allowed_tools.len());
+    for tname in &p.allowed_tools {
+        if let Some((spec, _)) = tools_map.get(tname) {
+            tools.push(spec.clone());
+        } else if tname == "borril_read_artifact" {
+            tools.push(borril_runtime::tools::BorrilReadArtifactHandler::tool_spec());
+        } else if tname == "borril_vault_recall" {
+            tools.push(borril_runtime::tools::BorrilVaultRecallHandler::tool_spec());
+        } else {
+            return Err(RpcError::validation(format!(
+                "template '{}' references unregistered tool '{tname}'",
+                p.id
+            )));
+        }
+    }
+    drop(tools_map);
+
+    let mounts_map = state.mounts.read().await;
+    for mid in &p.allowed_mounts {
+        if !mounts_map.contains_key(mid) {
+            return Err(RpcError::validation(format!(
+                "template '{}' references unregistered mount '{mid}'",
+                p.id
+            )));
+        }
+    }
+    drop(mounts_map);
+
+    let gate_ports: Vec<String> = p
+        .ports
+        .iter()
+        .filter(|port| port.has_verifier_gate)
+        .map(|port| port.id.clone())
+        .collect();
+
+    let template = TemplateSpec {
+        id: p.id.clone(),
+        version: p.version,
+        persona: p.persona,
+        model_policy: p.model_policy,
+        pinned_skills: pinned,
+        available_skills: available,
+        tools,
+        allowed_subagents: p.allowed_subagents,
+        max_subagent_depth: p.max_subagent_depth,
+        ports: p.ports,
+        core_profile_schema: p.core_profile_schema,
+        seal_policy: p.seal_policy,
+        budget_policy: p.budget_policy,
+        auto_recall_vault: p.auto_recall_vault,
+        auto_recall_limit: p.auto_recall_limit,
+        background_review: p.background_review,
+    };
+
+    state
+        .runtime
+        .register_template(template)
+        .await
+        .map_err(|e| RpcError::validation(e.to_string()))?;
+
+    let owner = state.owner_for_conn(conn_id).await;
+    state
+        .hub
+        .record_template_owner(p.id.clone(), &p.allowed_tools, owner.clone())
+        .await;
+
+    for port_id in gate_ports {
+        let gate_key = format!("{}:{}", p.id, port_id);
+        state
+            .hub
+            .record_gate_owner(gate_key.clone(), owner.clone())
+            .await;
+        state
+            .runtime
+            .register_gate(
+                gate_key,
+                Arc::new(RemoteHostGate {
+                    timeout_ms: p.gate_timeout_ms,
+                    hub: state.hub.clone(),
+                }),
+            )
+            .await;
+    }
+
+    Ok(json!({ "ok": true, "id": p.id }))
+}
+
+#[derive(Deserialize)]
+struct UpsertTemplateParams {
+    id: String,
+    model: String,
+    #[serde(default)]
+    instructions: String,
+    #[serde(default)]
+    tools: Vec<String>,
+    #[serde(default)]
+    fallback_model: Option<String>,
+    #[serde(default)]
+    reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default = "default_chat_port")]
+    port_id: String,
+    #[serde(default = "default_live_text_mode")]
+    stream_mode: StreamMode,
+    #[serde(default)]
+    output_schema: Option<Value>,
+    #[serde(default)]
+    max_steps_per_turn: Option<u32>,
+    #[serde(default)]
+    max_context_tokens: Option<u32>,
+    #[serde(default)]
+    idle_evict_ms: Option<u64>,
+    #[serde(default = "default_template_version")]
+    version: String,
+}
+
+fn default_chat_port() -> String {
+    "chat".into()
+}
+
+fn default_live_text_mode() -> StreamMode {
+    StreamMode::LiveText
+}
+
+fn default_template_version() -> String {
+    "0.1.0".into()
+}
+
+fn parse_provider_model(spec: &str, effort: Option<ReasoningEffort>) -> Result<ModelRef, RpcError> {
+    let Some((provider, model)) = spec.split_once('/') else {
+        return Err(RpcError::invalid_params(format!(
+            "invalid model '{spec}': expected 'provider/model' (e.g. 'anthropic/claude-sonnet-5')"
+        )));
+    };
+    if provider.trim().is_empty() || model.trim().is_empty() {
+        return Err(RpcError::invalid_params(format!(
+            "invalid model '{spec}': both provider and model must be non-empty"
+        )));
+    }
+    Ok(ModelRef {
+        provider: provider.trim().to_string(),
+        model: model.trim().to_string(),
+        reasoning_effort: effort,
+    })
+}
+
+async fn handle_upsert_template(
+    state: &DaemonState,
+    conn_id: u64,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: UpsertTemplateParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+
+    let primary = parse_provider_model(&p.model, p.reasoning_effort)?;
+    let fallback = match p.fallback_model.as_deref() {
+        Some(fb) => Some(parse_provider_model(fb, p.reasoning_effort)?),
+        None => None,
+    };
+
+    let tools_map = state.tool_specs.read().await;
+    let mut resolved_specs = Vec::with_capacity(p.tools.len());
+    for tname in &p.tools {
+        if let Some((spec, _)) = tools_map.get(tname) {
+            resolved_specs.push(spec.clone());
+        } else if tname == "borril_read_artifact" {
+            resolved_specs.push(borril_runtime::tools::BorrilReadArtifactHandler::tool_spec());
+        } else if tname == "borril_vault_recall" {
+            resolved_specs.push(borril_runtime::tools::BorrilVaultRecallHandler::tool_spec());
+        } else {
+            return Err(RpcError::validation(format!(
+                "template '{}' references unregistered tool '{tname}'",
+                p.id
+            )));
+        }
+    }
+    drop(tools_map);
+
+    let mut budget = BudgetPolicy::default();
+    if let Some(steps) = p.max_steps_per_turn {
+        budget.max_steps_per_turn = steps;
+    }
+    if let Some(ctx_toks) = p.max_context_tokens {
+        budget.max_context_tokens = ctx_toks;
+    }
+    if let Some(evict) = p.idle_evict_ms {
+        budget.idle_evict_ms = evict;
+    }
+
+    let provider_id = primary.provider.clone();
+    let model_name = primary.model.clone();
+
+    let template = TemplateSpec {
+        id: p.id.clone(),
+        version: p.version,
+        persona: p.instructions,
+        model_policy: ModelPolicy {
+            primary,
+            utility: None,
+            fallback,
+        },
+        pinned_skills: Vec::new(),
+        available_skills: Vec::new(),
+        tools: resolved_specs,
+        allowed_subagents: Vec::new(),
+        max_subagent_depth: 3,
+        ports: vec![PortSpec {
+            id: p.port_id.clone(),
+            input_schema: None,
+            output_schema: p.output_schema,
+            stream_mode: p.stream_mode,
+            has_verifier_gate: false,
+            max_gate_retries: 0,
+            reasoning_effort: p.reasoning_effort,
+        }],
+        core_profile_schema: CoreProfileSchema::default(),
+        seal_policy: SealPolicy::PruneOnly,
+        budget_policy: budget,
+        auto_recall_vault: false,
+        auto_recall_limit: 5,
+        background_review: false,
+    };
+
+    state
+        .runtime
+        .register_template(template)
+        .await
+        .map_err(|e| RpcError::validation(e.to_string()))?;
+
+    let owner = state.owner_for_conn(conn_id).await;
+    state
+        .hub
+        .record_template_owner(p.id.clone(), &p.tools, owner)
+        .await;
+
+    Ok(json!({
+        "ok": true,
+        "id": p.id,
+        "port_id": p.port_id,
+        "provider": provider_id,
+        "model": model_name,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct RegistryListParams {
+    #[serde(default)]
+    include: Option<Vec<String>>,
+}
+
+async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: RegistryListParams = serde_json::from_value(params).unwrap_or_default();
+    let want = |section: &str| match &p.include {
+        None => true,
+        Some(list) => list.iter().any(|s| s == section),
+    };
+
+    let mut out = serde_json::Map::new();
+
+    if want("providers") {
+        let rt_provs = state.runtime.list_providers().await;
+        let meta = state.providers_meta.read().await;
+        let list: Vec<Value> = rt_provs
+            .into_iter()
+            .map(|ps| {
+                let m = meta.get(&ps.id);
+                json!({
+                    "id": ps.id,
+                    "kind": m.map(|x| x.kind.as_str()).unwrap_or("builtin_or_env"),
+                    "base_url": m.and_then(|x| x.base_url.as_deref()),
+                    "has_api_key": m.map(|x| x.has_api_key).unwrap_or(true),
+                    "capabilities": ps.capabilities,
+                })
+            })
+            .collect();
+        out.insert("providers".into(), Value::Array(list));
+    }
+
+    if want("skills") {
+        let map = state.skills.read().await;
+        let mut list: Vec<Value> = map
+            .values()
+            .map(|s| {
+                json!({
+                    "id": s.id,
+                    "version": s.version,
+                    "summary": s.summary,
+                    "sha256": s.sha256,
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        out.insert("skills".into(), Value::Array(list));
+    }
+
+    if want("tools") {
+        let map = state.tool_specs.read().await;
+        let mut list: Vec<Value> = map
+            .values()
+            .map(|(spec, timeout_ms)| {
+                json!({
+                    "name": spec.name,
+                    "description": spec.description,
+                    "concurrency": spec.concurrency,
+                    "trust": spec.trust,
+                    "deferred": spec.deferred,
+                    "timeout_ms": timeout_ms,
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        out.insert("tools".into(), Value::Array(list));
+    }
+
+    if want("mounts") {
+        let map = state.mounts.read().await;
+        let mut list: Vec<Value> = map
+            .values()
+            .map(|m| {
+                json!({
+                    "id": m.id,
+                    "transport": m.transport,
+                    "command_or_url": m.command_or_url,
+                    "trust": m.trust,
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        out.insert("mounts".into(), Value::Array(list));
+    }
+
+    if want("templates") {
+        let tpls = state.runtime.list_templates().await;
+        out.insert(
+            "templates".into(),
+            serde_json::to_value(tpls).unwrap_or(Value::Array(vec![])),
+        );
+    }
+
+    if want("pricing") {
+        let pricing = state.runtime.list_pricing();
+        out.insert(
+            "pricing".into(),
+            serde_json::to_value(pricing).unwrap_or(Value::Array(vec![])),
+        );
+    }
+
+    if want("hooks") {
+        let hooks = state.hub.active_hook_names().await;
+        out.insert("hooks".into(), json!(hooks));
+    }
+
+    Ok(Value::Object(out))
+}
+
+#[derive(Deserialize)]
+struct PrewarmParams {
+    instance_id: String,
+}
+
+async fn handle_prewarm(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: PrewarmParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    state
+        .runtime
+        .prewarm(&id)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(json!({ "status": "ready" }))
+}
+
+#[derive(Deserialize)]
+struct DispatchParams {
+    instance_id: String,
+    port_id: String,
+    payload: Value,
+    #[serde(default)]
+    attachments: Vec<ContentPart>,
+    #[serde(default)]
+    host_truth: Option<Value>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default = "default_true")]
+    subscribe_deltas: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn handle_dispatch(
+    state: &Arc<DaemonState>,
+    conn_id: u64,
+    params: Value,
+) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
+    let p: DispatchParams = match serde_json::from_value(params) {
+        Ok(v) => v,
+        Err(e) => return (Err(RpcError::invalid_params(e.to_string())), None),
+    };
+    let id = match parse_instance_id(&p.instance_id) {
+        Ok(v) => v,
+        Err(e) => return (Err(RpcError::invalid_params(e)), None),
+    };
+
+    let initial_durable_seq = state
+        .runtime
+        .inspect(&id)
+        .await
+        .ok()
+        .flatten()
+        .map(|i| i.latest_event_seq)
+        .unwrap_or(0);
+
+    let fanout_rx = state.stream_hub.subscribe(&id.canonical()).await;
+
+    let handle = match state
+        .runtime
+        .dispatch_full(
+            &id,
+            p.port_id,
+            p.payload,
+            p.attachments,
+            p.host_truth,
+            p.idempotency_key.as_deref(),
+        )
+        .await
+    {
+        Ok(h) => h,
+        Err(e) => return (Err(RpcError::internal(e.to_string())), None),
+    };
+
+    let reply = json!({
+        "turn_id": handle.turn_id,
+        "queued_position": handle.queued_position,
+        "deduplicated": handle.deduplicated,
+    });
+
+    if handle.deduplicated
+        && let Some((ev_seq, terminal_ev)) = state
+            .find_terminal_event_for_turn(&id, &handle.turn_id)
+            .await
+    {
+        return (
+            Ok(reply),
+            Some(PostReplyForward::ReplayTerminal {
+                conn_id,
+                instance_id: id.canonical(),
+                template_id: id.template_id,
+                event_seq: ev_seq,
+                event: terminal_ev,
+            }),
+        );
+    }
+
+    let fwd = PostReplyForward::Live {
+        conn_id,
+        instance_id: id.canonical(),
+        template_id: id.template_id,
+        filter_turn_id: Some(handle.turn_id),
+        subscribe_deltas: p.subscribe_deltas,
+        fanout_rx,
+        initial_durable_seq,
+        pump_events: if handle.deduplicated {
+            None
+        } else {
+            Some(handle.events)
+        },
+    };
+    (Ok(reply), Some(fwd))
+}
+
+#[derive(Deserialize)]
+struct SteerParams {
+    instance_id: String,
+    content: String,
+}
+
+async fn handle_steer(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: SteerParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    state
+        .runtime
+        .steer(&id, p.content)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(json!({ "action": "queued" }))
+}
+
+#[derive(Deserialize)]
+struct CancelParams {
+    instance_id: String,
+    #[serde(default = "default_cancel_scope")]
+    scope: String,
+}
+
+fn default_cancel_scope() -> String {
+    "turn".into()
+}
+
+async fn handle_cancel(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: CancelParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let scope = match p.scope.as_str() {
+        "tree" | "Tree" => CancelScope::Tree,
+        _ => CancelScope::Turn,
+    };
+    state.hub.cancel_instance_callbacks(&id.canonical());
+    let was_resident = state.runtime.is_resident(&id).await;
+    state.runtime.cancel(&id, scope).await;
+    Ok(json!({
+        "status": if was_resident { "cancelling" } else { "idle" }
+    }))
+}
+
+#[derive(Deserialize)]
+struct ResumeParams {
+    instance_id: String,
+    interaction_id: String,
+    decision: WireResumeDecision,
+    #[serde(default = "default_true")]
+    subscribe_deltas: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WireResumeDecision {
+    Approve,
+    Edit {
+        edited_args: Value,
+    },
+    Reject {
+        #[serde(default = "default_denial_source")]
+        source: String,
+        #[serde(default)]
+        reason: String,
+    },
+}
+
+fn default_denial_source() -> String {
+    "user".into()
+}
+
+async fn handle_resume(
+    state: &Arc<DaemonState>,
+    conn_id: u64,
+    params: Value,
+) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
+    let p: ResumeParams = match serde_json::from_value(params) {
+        Ok(v) => v,
+        Err(e) => return (Err(RpcError::invalid_params(e.to_string())), None),
+    };
+    let id = match parse_instance_id(&p.instance_id) {
+        Ok(v) => v,
+        Err(e) => return (Err(RpcError::invalid_params(e)), None),
+    };
+    let decision = match p.decision {
+        WireResumeDecision::Approve => ResumeDecision::Approve,
+        WireResumeDecision::Edit { edited_args } => ResumeDecision::Edit {
+            new_args: edited_args,
+        },
+        WireResumeDecision::Reject { source, reason } => ResumeDecision::Reject {
+            source: if source.eq_ignore_ascii_case("policy") {
+                DenialSource::Policy
+            } else {
+                DenialSource::User
+            },
+            reason,
+        },
+    };
+
+    let initial_durable_seq = state
+        .runtime
+        .inspect(&id)
+        .await
+        .ok()
+        .flatten()
+        .map(|i| i.latest_event_seq)
+        .unwrap_or(0);
+
+    let fanout_rx = state.stream_hub.subscribe(&id.canonical()).await;
+
+    let handle = match state
+        .runtime
+        .resume_with_meta(&id, p.interaction_id, decision)
+        .await
+    {
+        Ok(h) => h,
+        Err(e) => return (Err(RpcError::validation(e.to_string())), None),
+    };
+
+    let filter = if handle.turn_id.is_empty() {
+        None
+    } else {
+        Some(handle.turn_id.clone())
+    };
+    let reply = json!({
+        "ok": true,
+        "turn_id": handle.turn_id,
+    });
+    let fwd = PostReplyForward::Live {
+        conn_id,
+        instance_id: id.canonical(),
+        template_id: id.template_id,
+        filter_turn_id: filter,
+        subscribe_deltas: p.subscribe_deltas,
+        fanout_rx,
+        initial_durable_seq,
+        pump_events: Some(handle.events),
+    };
+    (Ok(reply), Some(fwd))
+}
+
+#[derive(Deserialize)]
+struct SubscribeParams {
+    instance_id: String,
+    #[serde(default)]
+    after_seq: u64,
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default = "default_true")]
+    subscribe_deltas: bool,
+    #[serde(default)]
+    until_terminal: bool,
+}
+
+async fn handle_subscribe(
+    state: &Arc<DaemonState>,
+    conn_id: u64,
+    params: Value,
+) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
+    let p: SubscribeParams = match serde_json::from_value(params) {
+        Ok(v) => v,
+        Err(e) => return (Err(RpcError::invalid_params(e.to_string())), None),
+    };
+    let id = match parse_instance_id(&p.instance_id) {
+        Ok(v) => v,
+        Err(e) => return (Err(RpcError::invalid_params(e)), None),
+    };
+
+    let fanout_rx = state.stream_hub.subscribe(&id.canonical()).await;
+
+    let info = state.runtime.inspect(&id).await.ok().flatten();
+    let latest_seq = info.as_ref().map(|i| i.latest_event_seq).unwrap_or(0);
+    let active_turn_id = info
+        .as_ref()
+        .and_then(|i| i.active_turn.as_ref().map(|t| t.turn_id.clone()));
+
+    let subscription_id = format!("sub_{}", Uuid::new_v4().simple());
+    let sub_cancel = CancellationToken::new();
+    state
+        .subscriptions
+        .write()
+        .await
+        .insert(subscription_id.clone(), (conn_id, sub_cancel.clone()));
+
+    let reply = json!({
+        "ok": true,
+        "subscription_id": subscription_id,
+        "instance_id": id.canonical(),
+        "after_seq": p.after_seq,
+        "latest_seq": latest_seq,
+        "active_turn_id": active_turn_id,
+    });
+
+    let fwd = PostReplyForward::Subscribe {
+        conn_id,
+        subscription_id,
+        instance_id: id.canonical(),
+        template_id: id.template_id,
+        after_seq: p.after_seq,
+        filter_turn_id: p.turn_id,
+        subscribe_deltas: p.subscribe_deltas,
+        until_terminal: p.until_terminal,
+        fanout_rx,
+        sub_cancel,
+    };
+    (Ok(reply), Some(fwd))
+}
+
+#[derive(Deserialize)]
+struct UnsubscribeParams {
+    subscription_id: String,
+}
+
+async fn handle_unsubscribe(
+    state: &DaemonState,
+    conn_id: u64,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: UnsubscribeParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let mut map = state.subscriptions.write().await;
+    let removed = if let Some((owner_cid, _)) = map.get(&p.subscription_id)
+        && *owner_cid == conn_id
+    {
+        if let Some((_, tok)) = map.remove(&p.subscription_id) {
+            tok.cancel();
+        }
+        true
+    } else {
+        false
+    };
+    Ok(json!({ "ok": true, "removed": removed }))
+}
+
+#[derive(Deserialize)]
+struct ForkParams {
+    source_instance_id: String,
+    target_instance_id: String,
+}
+
+async fn handle_fork(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: ForkParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let src = parse_instance_id(&p.source_instance_id).map_err(RpcError::invalid_params)?;
+    let dst = parse_instance_id(&p.target_instance_id).map_err(RpcError::invalid_params)?;
+    state
+        .runtime
+        .fork(&src, &dst)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct EventsSinceParams {
+    instance_id: String,
+    #[serde(default)]
+    after_seq: u64,
+    #[serde(default = "default_events_limit")]
+    limit: usize,
+}
+
+fn default_events_limit() -> usize {
+    100
+}
+
+async fn handle_events_since(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: EventsSinceParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
+    let events = state
+        .runtime
+        .events_since(&id, p.after_seq, limit)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    let latest_seq = events.last().map(|e| e.event_seq).unwrap_or(p.after_seq);
+    Ok(json!({
+        "events": events,
+        "latest_seq": latest_seq,
+    }))
+}
+
+#[derive(Deserialize)]
+struct InspectParams {
+    instance_id: String,
+}
+
+async fn handle_inspect(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: InspectParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let info = state
+        .runtime
+        .inspect(&id)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    let per_inst_subs = state.runtime.active_subagent_count_for(&id);
+    Ok(json!({
+        "found": info.is_some(),
+        "instance": info,
+        "active_subagents": per_inst_subs,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct InstanceListParams {
+    #[serde(default)]
+    template_id: Option<String>,
+    #[serde(default)]
+    lifecycle: Option<String>,
+    #[serde(default)]
+    resident_only: bool,
+    #[serde(default = "default_events_limit")]
+    limit: usize,
+    #[serde(default)]
+    offset: usize,
+}
+
+async fn handle_instance_list(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: InstanceListParams = serde_json::from_value(params).unwrap_or_default();
+    let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
+    let rows = state
+        .runtime
+        .list_instances(
+            &InstanceListQuery {
+                template_id: p.template_id,
+                lifecycle: p.lifecycle,
+                limit,
+                offset: p.offset,
+            },
+            p.resident_only,
+        )
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(json!({ "instances": rows }))
+}
+
+#[derive(Deserialize)]
+struct InstanceHistoryParams {
+    instance_id: String,
+    #[serde(default)]
+    after_seq: u64,
+    #[serde(default = "default_events_limit")]
+    limit: usize,
+}
+
+async fn handle_instance_history(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: InstanceHistoryParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
+    let entries = state
+        .runtime
+        .list_frame_entries(&id, p.after_seq, limit)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    let latest_seq = entries.last().map(|e| e.seq).unwrap_or(p.after_seq);
+    Ok(json!({
+        "entries": entries,
+        "latest_seq": latest_seq,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct TraceQueryParams {
+    #[serde(default)]
+    instance_id: Option<String>,
+    #[serde(default)]
+    root_turn_id: Option<String>,
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default)]
+    event_type: Option<String>,
+    #[serde(default)]
+    since_ms: Option<u64>,
+    #[serde(default)]
+    until_ms: Option<u64>,
+    #[serde(default)]
+    after_id: Option<i64>,
+    #[serde(default = "default_events_limit")]
+    limit: usize,
+}
+
+async fn handle_trace_query(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: TraceQueryParams = serde_json::from_value(params).unwrap_or_default();
+    let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
+    let traces = state
+        .runtime
+        .query_traces(&TraceQuery {
+            instance_id: p.instance_id,
+            root_turn_id: p.root_turn_id,
+            turn_id: p.turn_id,
+            event_type: p.event_type,
+            since_ms: p.since_ms,
+            until_ms: p.until_ms,
+            after_id: p.after_id,
+            limit,
+        })
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    let next_after_id = traces.last().map(|t| t.id);
+    Ok(json!({
+        "traces": traces,
+        "next_after_id": next_after_id,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct MetricsSummaryParams {
+    #[serde(default)]
+    instance_id: Option<String>,
+    #[serde(default)]
+    template_id: Option<String>,
+    #[serde(default)]
+    root_turn_id: Option<String>,
+    #[serde(default)]
+    since_ms: Option<u64>,
+    #[serde(default)]
+    until_ms: Option<u64>,
+    #[serde(default)]
+    group_by: Option<String>,
+}
+
+async fn handle_metrics_summary(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: MetricsSummaryParams = serde_json::from_value(params).unwrap_or_default();
+    let summary = state
+        .runtime
+        .metrics_summary(&MetricsQuery {
+            instance_id: p.instance_id,
+            template_id: p.template_id,
+            root_turn_id: p.root_turn_id,
+            since_ms: p.since_ms,
+            until_ms: p.until_ms,
+            group_by: p.group_by,
+        })
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    serde_json::to_value(summary).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct ArtifactGetParams {
+    artifact_id: String,
+    #[serde(default)]
+    byte_offset: usize,
+    #[serde(default = "default_artifact_max_bytes")]
+    max_bytes: usize,
+}
+
+fn default_artifact_max_bytes() -> usize {
+    1024 * 1024
+}
+
+async fn handle_artifact_get(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: ArtifactGetParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let loaded = state
+        .runtime
+        .load_artifact(&p.artifact_id)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    let Some(art) = loaded else {
+        return Ok(json!({ "found": false, "artifact": null }));
+    };
+
+    let max_bytes = p.max_bytes.clamp(4, MAX_ARTIFACT_CHUNK_BYTES);
+    let total = art.content.len();
+    let mut start = p.byte_offset.min(total);
+    while start < total && !art.content.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut end = start.saturating_add(max_bytes).min(total);
+    while end > start && !art.content.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &art.content[start..end];
+    let truncated = end < total;
+    Ok(json!({
+        "found": true,
+        "artifact": {
+            "artifact_id": art.artifact_id,
+            "instance_id": art.instance_id,
+            "turn_id": art.turn_id,
+            "bookmark_key": art.bookmark_key,
+            "content_type": art.content_type,
+            "byte_len": art.byte_len,
+            "sha256": art.sha256,
+            "content": slice,
+            "byte_offset": start,
+            "truncated": truncated,
+            "next_offset": if truncated { Some(end) } else { None },
+            "created_at_ms": art.created_at_ms,
+        }
+    }))
+}
+
+#[derive(Deserialize)]
+struct ArtifactListParams {
+    instance_id: String,
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default = "default_events_limit")]
+    limit: usize,
+}
+
+async fn handle_artifact_list(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: ArtifactListParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
+    let list = state
+        .runtime
+        .list_artifacts(&id, p.turn_id.as_deref(), limit)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(json!({ "artifacts": list }))
+}
+
+#[derive(Deserialize)]
+struct BusSendParams {
+    from_instance_id: String,
+    target_instance_id: String,
+    port_id: String,
+    payload: Value,
+}
+
+async fn handle_bus_send(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: BusSendParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let from = parse_instance_id(&p.from_instance_id).map_err(RpcError::invalid_params)?;
+    let target = parse_instance_id(&p.target_instance_id).map_err(RpcError::invalid_params)?;
+    let turn_id = state
+        .runtime
+        .send_bus_message(&from, &target, p.port_id, p.payload)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(json!({ "turn_id": turn_id }))
+}
+
+#[derive(Deserialize)]
+struct VaultRecallParams {
+    instance_id: String,
+    query: String,
+    #[serde(default = "default_vault_limit")]
+    limit: usize,
+}
+
+fn default_vault_limit() -> usize {
+    10
+}
+
+async fn handle_vault_insert(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let entry: VaultEntry =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    state
+        .runtime
+        .vault_insert(&entry)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(json!({ "ok": true, "id": entry.id }))
+}
+
+async fn handle_vault_recall(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: VaultRecallParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
+    let entries = state
+        .runtime
+        .vault_recall(&id, &p.query, limit)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(json!({ "entries": entries }))
+}
+
+#[derive(Deserialize)]
+struct VaultCitationParams {
+    entry_id: String,
+}
+
+async fn handle_vault_record_citation(
+    state: &DaemonState,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: VaultCitationParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    state
+        .runtime
+        .vault_record_citation(&p.entry_id)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(json!({ "ok": true }))
+}
+
+enum RawStreamItem {
+    Delta(TextDeltaEvent),
+    Host(SequencedHostEvent),
+    DeltaLagged(u64),
+    HostLagged(u64),
+    Closed,
+}
+
+struct LagAwareReader {
+    host_rx: broadcast::Receiver<SequencedHostEvent>,
+    delta_rx: broadcast::Receiver<TextDeltaEvent>,
+    buffered_host: Option<SequencedHostEvent>,
+    buffered_delta: Option<TextDeltaEvent>,
+}
+
+impl LagAwareReader {
+    fn new(sub: EventSubscription) -> Self {
+        Self {
+            host_rx: sub.host_rx,
+            delta_rx: sub.delta_rx,
+            buffered_host: None,
+            buffered_delta: None,
+        }
+    }
+
+    async fn recv(&mut self) -> RawStreamItem {
+        loop {
+            if let Some(pending) = self.buffered_host.take() {
+                if let Some(d) = self.buffered_delta.take() {
+                    if d.seq < pending.seq {
+                        self.buffered_host = Some(pending);
+                        return RawStreamItem::Delta(d);
+                    } else {
+                        self.buffered_delta = Some(d);
+                        return RawStreamItem::Host(pending);
+                    }
+                }
+                match self.delta_rx.try_recv() {
+                    Ok(d) if d.seq < pending.seq => {
+                        self.buffered_host = Some(pending);
+                        return RawStreamItem::Delta(d);
+                    }
+                    Ok(d) => {
+                        self.buffered_delta = Some(d);
+                        return RawStreamItem::Host(pending);
+                    }
+                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                        self.buffered_host = Some(pending);
+                        return RawStreamItem::DeltaLagged(skipped);
+                    }
+                    Err(_) => {
+                        return RawStreamItem::Host(pending);
+                    }
+                }
+            }
+
+            if let Some(d) = self.buffered_delta.take() {
+                return RawStreamItem::Delta(d);
+            }
+
+            tokio::select! {
+                biased;
+                res = self.delta_rx.recv() => match res {
+                    Ok(d) => return RawStreamItem::Delta(d),
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        return RawStreamItem::DeltaLagged(skipped);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        match self.host_rx.recv().await {
+                            Ok(h) => return RawStreamItem::Host(h),
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                return RawStreamItem::HostLagged(skipped);
+                            }
+                            Err(broadcast::error::RecvError::Closed) => {
+                                return RawStreamItem::Closed;
+                            }
+                        }
+                    }
+                },
+                res = self.host_rx.recv() => match res {
+                    Ok(h) => {
+                        self.buffered_host = Some(h);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        return RawStreamItem::HostLagged(skipped);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return RawStreamItem::Closed;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn spawn_turn_pump(
+    state: Arc<DaemonState>,
+    instance_id: String,
+    filter_turn_id: Option<String>,
+    initial_durable_seq: u64,
+    events: EventSubscription,
+) {
+    let tasks = state.tasks.clone();
+    let shutdown = state.daemon_shutdown.clone();
+    tasks.spawn(async move {
+        let tx = state.stream_hub.get_or_create_sender(&instance_id).await;
+        let parsed_id = parse_instance_id(&instance_id).ok();
+        let mut reader = LagAwareReader::new(events);
+        let mut durable_seq = initial_durable_seq;
+        let mut saw_terminal = false;
+
+        loop {
+            let item = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                it = reader.recv() => it,
+            };
+
+            match item {
+                RawStreamItem::Delta(d) => {
+                    if let Some(ref want) = filter_turn_id
+                        && *want != d.turn_id
+                    {
+                        continue;
+                    }
+                    let _ = tx.send(FanoutEvent::Delta {
+                        instance_id: instance_id.clone(),
+                        turn_id: d.turn_id,
+                        stream_gen: d.stream_gen,
+                        is_reasoning: d.is_reasoning,
+                        delta: d.delta,
+                        stream_seq: d.seq,
+                        event_seq: durable_seq,
+                    });
+                }
+                RawStreamItem::Host(h) => {
+                    let ev_turn_id = host_event_turn_id(&h.event).to_string();
+                    if let Some(ref want) = filter_turn_id
+                        && *want != ev_turn_id
+                    {
+                        continue;
+                    }
+                    let is_terminal = matches!(
+                        h.event,
+                        HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
+                    );
+                    if is_terminal {
+                        if let Some(ref id) = parsed_id
+                            && let Ok(recs) = state.runtime.events_since(id, durable_seq, 32).await
+                            && let Some(rec) =
+                                recs.into_iter().rev().find(|r| r.turn_id == ev_turn_id)
+                        {
+                            durable_seq = rec.event_seq;
+                        }
+                        saw_terminal = true;
+                    }
+                    let _ = tx.send(FanoutEvent::Host {
+                        instance_id: instance_id.clone(),
+                        turn_id: ev_turn_id,
+                        event: h.event,
+                        stream_seq: h.seq,
+                        event_seq: durable_seq,
+                    });
+                    if is_terminal {
+                        break;
+                    }
+                }
+                RawStreamItem::DeltaLagged(skipped) => {
+                    let _ = tx.send(FanoutEvent::Gap {
+                        instance_id: instance_id.clone(),
+                        turn_id: filter_turn_id.clone(),
+                        kind: "delta",
+                        skipped,
+                        event_seq: durable_seq,
+                    });
+                }
+                RawStreamItem::HostLagged(skipped) => {
+                    let _ = tx.send(FanoutEvent::Gap {
+                        instance_id: instance_id.clone(),
+                        turn_id: filter_turn_id.clone(),
+                        kind: "host",
+                        skipped,
+                        event_seq: durable_seq,
+                    });
+                    if let Some(ref id) = parsed_id
+                        && let Ok(missed) = state.runtime.events_since(id, durable_seq, 500).await
+                    {
+                        for rec in missed {
+                            durable_seq = durable_seq.max(rec.event_seq);
+                            if let Some(ref want) = filter_turn_id
+                                && *want != rec.turn_id
+                            {
+                                continue;
+                            }
+                            let is_term = matches!(
+                                rec.event,
+                                HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
+                            );
+                            let _ = tx.send(FanoutEvent::Host {
+                                instance_id: instance_id.clone(),
+                                turn_id: rec.turn_id,
+                                event: rec.event,
+                                stream_seq: 0,
+                                event_seq: rec.event_seq,
+                            });
+                            if is_term {
+                                saw_terminal = true;
+                                break;
+                            }
+                        }
+                        if saw_terminal {
+                            break;
+                        }
+                    }
+                }
+                RawStreamItem::Closed => {
+                    break;
+                }
+            }
+        }
+
+        if !saw_terminal {
+            if let (Some(id), Some(want)) = (parsed_id.as_ref(), filter_turn_id.as_deref())
+                && let Some((ev_seq, term_ev)) = state.find_terminal_event_for_turn(id, want).await
+            {
+                let _ = tx.send(FanoutEvent::Host {
+                    instance_id: instance_id.clone(),
+                    turn_id: want.to_string(),
+                    event: term_ev,
+                    stream_seq: 0,
+                    event_seq: ev_seq,
+                });
+                return;
+            }
+            let _ = tx.send(FanoutEvent::StreamLost {
+                instance_id,
+                turn_id: filter_turn_id,
+                resume_from_seq: durable_seq,
+            });
+        }
+    });
+}
+
+fn spawn_event_forwarder(
+    state: Arc<DaemonState>,
+    fwd: PostReplyForward,
+    conn_shutdown: CancellationToken,
+    peer_closed: CancellationToken,
+) {
+    let tasks = state.tasks.clone();
+    tasks.spawn(async move {
+        match fwd {
+            PostReplyForward::ReplayTerminal {
+                conn_id,
+                instance_id,
+                template_id,
+                event_seq,
+                event,
+            } => {
+                let model_info = state.runtime.template_primary_model(&template_id).await;
+                let (method, payload) = format_host_event(
+                    &instance_id,
+                    event,
+                    event_seq,
+                    0,
+                    model_info.as_ref(),
+                    state.runtime.pricing(),
+                );
+                state
+                    .hub
+                    .notify_peer_reliable(conn_id, method, payload)
+                    .await;
+            }
+            PostReplyForward::Live {
+                conn_id,
+                instance_id,
+                template_id,
+                filter_turn_id,
+                subscribe_deltas,
+                fanout_rx,
+                initial_durable_seq,
+                pump_events,
+            } => {
+                if let Some(events) = pump_events {
+                    spawn_turn_pump(
+                        state.clone(),
+                        instance_id.clone(),
+                        filter_turn_id.clone(),
+                        initial_durable_seq,
+                        events,
+                    );
+                }
+                forward_fanout_to_peer(
+                    state,
+                    conn_id,
+                    instance_id,
+                    template_id,
+                    filter_turn_id,
+                    subscribe_deltas,
+                    true,
+                    initial_durable_seq,
+                    fanout_rx,
+                    conn_shutdown,
+                    peer_closed,
+                    None,
+                )
+                .await;
+            }
+            PostReplyForward::Subscribe {
+                conn_id,
+                subscription_id,
+                instance_id,
+                template_id,
+                after_seq,
+                filter_turn_id,
+                subscribe_deltas,
+                until_terminal,
+                fanout_rx,
+                sub_cancel,
+            } => {
+                let model_info = state.runtime.template_primary_model(&template_id).await;
+                let mut last_replayed_seq = after_seq;
+                let mut replayed_terminal = false;
+
+                if let Ok(id) = parse_instance_id(&instance_id) {
+                    let mut cursor = after_seq;
+                    loop {
+                        let Ok(batch) = state.runtime.events_since(&id, cursor, 500).await else {
+                            break;
+                        };
+                        if batch.is_empty() {
+                            break;
+                        }
+                        let batch_len = batch.len();
+                        let batch_last = batch.last().map(|r| r.event_seq).unwrap_or(cursor);
+                        for rec in batch {
+                            last_replayed_seq = last_replayed_seq.max(rec.event_seq);
+                            if let Some(ref want) = filter_turn_id
+                                && *want != rec.turn_id
+                            {
+                                continue;
+                            }
+                            let is_term = matches!(
+                                rec.event,
+                                HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
+                            );
+                            let (method, payload) = format_host_event(
+                                &instance_id,
+                                rec.event,
+                                rec.event_seq,
+                                0,
+                                model_info.as_ref(),
+                                state.runtime.pricing(),
+                            );
+                            state
+                                .hub
+                                .notify_peer_reliable(conn_id, method, payload)
+                                .await;
+                            if is_term && (until_terminal || filter_turn_id.is_some()) {
+                                replayed_terminal = true;
+                                break;
+                            }
+                        }
+                        if replayed_terminal || batch_len < 500 || batch_last <= cursor {
+                            break;
+                        }
+                        cursor = batch_last;
+                    }
+                }
+
+                if !replayed_terminal {
+                    forward_fanout_to_peer(
+                        state.clone(),
+                        conn_id,
+                        instance_id,
+                        template_id,
+                        filter_turn_id,
+                        subscribe_deltas,
+                        until_terminal,
+                        last_replayed_seq,
+                        fanout_rx,
+                        conn_shutdown,
+                        peer_closed,
+                        Some(sub_cancel),
+                    )
+                    .await;
+                }
+
+                state.subscriptions.write().await.remove(&subscription_id);
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_fanout_to_peer(
+    state: Arc<DaemonState>,
+    conn_id: u64,
+    instance_id: String,
+    template_id: String,
+    filter_turn_id: Option<String>,
+    subscribe_deltas: bool,
+    stop_on_terminal: bool,
+    initial_durable_seq: u64,
+    mut fanout_rx: broadcast::Receiver<FanoutEvent>,
+    conn_shutdown: CancellationToken,
+    peer_closed: CancellationToken,
+    sub_cancel: Option<CancellationToken>,
+) {
+    let model_info = state.runtime.template_primary_model(&template_id).await;
+    let parsed_id = parse_instance_id(&instance_id).ok();
+    let mut last_durable_seq = initial_durable_seq;
+    let mut dropped_deltas = 0u64;
+    let mut saw_terminal = false;
+
+    loop {
+        let recv_res = tokio::select! {
+            biased;
+            () = conn_shutdown.cancelled() => break,
+            () = peer_closed.cancelled() => break,
+            () = async {
+                if let Some(ref tok) = sub_cancel {
+                    tok.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => break,
+            res = fanout_rx.recv() => res,
+        };
+
+        match recv_res {
+            Ok(FanoutEvent::Delta {
+                instance_id: ev_inst,
+                turn_id,
+                stream_gen,
+                is_reasoning,
+                delta,
+                stream_seq,
+                event_seq,
+            }) => {
+                if let Some(ref want) = filter_turn_id
+                    && *want != turn_id
+                {
+                    continue;
+                }
+                last_durable_seq = last_durable_seq.max(event_seq);
+                if !subscribe_deltas {
+                    continue;
+                }
+                if dropped_deltas > 0 {
+                    state
+                        .hub
+                        .notify_peer_reliable(
+                            conn_id,
+                            "stream.gap",
+                            json!({
+                                "instance_id": ev_inst,
+                                "turn_id": turn_id,
+                                "kind": "delta",
+                                "skipped": dropped_deltas,
+                                "event_seq": last_durable_seq,
+                            }),
+                        )
+                        .await;
+                    dropped_deltas = 0;
+                }
+                let (method, payload) = if is_reasoning {
+                    (
+                        "stream.reasoning_delta",
+                        json!({
+                            "instance_id": ev_inst,
+                            "turn_id": turn_id,
+                            "stream_gen": stream_gen,
+                            "reasoning_delta": delta,
+                            "stream_seq": stream_seq,
+                            "event_seq": last_durable_seq,
+                        }),
+                    )
+                } else {
+                    (
+                        "stream.delta",
+                        json!({
+                            "instance_id": ev_inst,
+                            "turn_id": turn_id,
+                            "stream_gen": stream_gen,
+                            "text_delta": delta,
+                            "stream_seq": stream_seq,
+                            "event_seq": last_durable_seq,
+                        }),
+                    )
+                };
+                match state
+                    .hub
+                    .notify_peer_ephemeral(conn_id, method, payload)
+                    .await
+                {
+                    EphemeralSendStatus::Sent => {}
+                    EphemeralSendStatus::Dropped => {
+                        dropped_deltas = dropped_deltas.saturating_add(1);
+                    }
+                    EphemeralSendStatus::Closed => break,
+                }
+            }
+            Ok(FanoutEvent::Host {
+                instance_id: ev_inst,
+                turn_id,
+                event,
+                stream_seq,
+                event_seq,
+            }) => {
+                if let Some(ref want) = filter_turn_id
+                    && *want != turn_id
+                {
+                    continue;
+                }
+                let is_terminal = matches!(
+                    event,
+                    HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
+                );
+                if is_terminal
+                    && event_seq > 0
+                    && event_seq <= last_durable_seq
+                    && !stop_on_terminal
+                {
+                    continue;
+                }
+                last_durable_seq = last_durable_seq.max(event_seq);
+
+                if dropped_deltas > 0 {
+                    state
+                        .hub
+                        .notify_peer_reliable(
+                            conn_id,
+                            "stream.gap",
+                            json!({
+                                "instance_id": ev_inst,
+                                "turn_id": turn_id,
+                                "kind": "delta",
+                                "skipped": dropped_deltas,
+                                "event_seq": last_durable_seq,
+                            }),
+                        )
+                        .await;
+                    dropped_deltas = 0;
+                }
+
+                let (method, payload) = format_host_event(
+                    &ev_inst,
+                    event,
+                    last_durable_seq,
+                    stream_seq,
+                    model_info.as_ref(),
+                    state.runtime.pricing(),
+                );
+                state
+                    .hub
+                    .notify_peer_reliable(conn_id, method, payload)
+                    .await;
+                if is_terminal {
+                    saw_terminal = true;
+                    if stop_on_terminal {
+                        break;
+                    }
+                }
+            }
+            Ok(FanoutEvent::Gap {
+                instance_id: ev_inst,
+                turn_id,
+                kind,
+                skipped,
+                event_seq,
+            }) => {
+                if let (Some(want), Some(tid)) = (filter_turn_id.as_deref(), turn_id.as_deref())
+                    && want != tid
+                {
+                    continue;
+                }
+                last_durable_seq = last_durable_seq.max(event_seq);
+                state
+                    .hub
+                    .notify_peer_reliable(
+                        conn_id,
+                        "stream.gap",
+                        json!({
+                            "instance_id": ev_inst,
+                            "turn_id": turn_id.unwrap_or_default(),
+                            "kind": kind,
+                            "skipped": skipped,
+                            "event_seq": last_durable_seq,
+                        }),
+                    )
+                    .await;
+            }
+            Ok(FanoutEvent::StreamLost {
+                instance_id: ev_inst,
+                turn_id,
+                resume_from_seq,
+            }) => {
+                if let (Some(want), Some(tid)) = (filter_turn_id.as_deref(), turn_id.as_deref())
+                    && want != tid
+                {
+                    continue;
+                }
+                last_durable_seq = last_durable_seq.max(resume_from_seq);
+                state
+                    .hub
+                    .notify_peer_reliable(
+                        conn_id,
+                        "turn.failed",
+                        json!({
+                            "instance_id": ev_inst,
+                            "turn_id": turn_id.unwrap_or_default(),
+                            "code": "stream_lost",
+                            "reason": "stream_lost",
+                            "detail": "event subscription closed before terminal event",
+                            "resume_from_seq": last_durable_seq,
+                            "event_seq": last_durable_seq,
+                        }),
+                    )
+                    .await;
+                saw_terminal = true;
+                if stop_on_terminal {
+                    break;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                state
+                    .hub
+                    .notify_peer_reliable(
+                        conn_id,
+                        "stream.gap",
+                        json!({
+                            "instance_id": instance_id,
+                            "turn_id": filter_turn_id.clone().unwrap_or_default(),
+                            "kind": "subscriber_lag",
+                            "skipped": skipped,
+                            "event_seq": last_durable_seq,
+                        }),
+                    )
+                    .await;
+                if let Some(ref id) = parsed_id
+                    && let Ok(missed) = state.runtime.events_since(id, last_durable_seq, 500).await
+                {
+                    for rec in missed {
+                        last_durable_seq = last_durable_seq.max(rec.event_seq);
+                        if let Some(ref want) = filter_turn_id
+                            && *want != rec.turn_id
+                        {
+                            continue;
+                        }
+                        let is_term = matches!(
+                            rec.event,
+                            HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
+                        );
+                        let (method, payload) = format_host_event(
+                            &instance_id,
+                            rec.event,
+                            rec.event_seq,
+                            0,
+                            model_info.as_ref(),
+                            state.runtime.pricing(),
+                        );
+                        state
+                            .hub
+                            .notify_peer_reliable(conn_id, method, payload)
+                            .await;
+                        if is_term {
+                            saw_terminal = true;
+                            if stop_on_terminal {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => {
+                if !saw_terminal && stop_on_terminal {
+                    state
+                        .hub
+                        .notify_peer_reliable(
+                            conn_id,
+                            "turn.failed",
+                            json!({
+                                "instance_id": instance_id,
+                                "turn_id": filter_turn_id.unwrap_or_default(),
+                                "code": "stream_lost",
+                                "reason": "stream_lost",
+                                "detail": "event stream closed before terminal event",
+                                "resume_from_seq": last_durable_seq,
+                                "event_seq": last_durable_seq,
+                            }),
+                        )
+                        .await;
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn host_event_turn_id(ev: &HostEvent) -> &str {
+    match ev {
+        HostEvent::TurnStarted { turn_id, .. }
+        | HostEvent::StreamFlushBarrier { turn_id, .. }
+        | HostEvent::StreamReset { turn_id, .. }
+        | HostEvent::ToolStarted { turn_id, .. }
+        | HostEvent::ToolFinished { turn_id, .. }
+        | HostEvent::SubagentProgress { turn_id, .. }
+        | HostEvent::GateRetrying { turn_id, .. }
+        | HostEvent::TurnSuspended { turn_id, .. }
+        | HostEvent::TurnFinished { turn_id, .. } => turn_id.as_str(),
+    }
+}
+
+fn format_host_event(
+    instance_id: &str,
+    ev: HostEvent,
+    event_seq: u64,
+    stream_seq: u64,
+    model_info: Option<&(String, String)>,
+    pricing: &borril_providers::PricingRegistry,
+) -> (&'static str, Value) {
+    let compute_cost = |usage: &borril_kernel::TokenUsage| {
+        model_info
+            .map(|(prov, model)| pricing.calculate(prov, model, usage))
+            .unwrap_or_default()
+    };
+
+    match ev {
+        HostEvent::TurnStarted { turn_id, port_id } => (
+            "turn.started",
+            json!({
+                "instance_id": instance_id,
+                "turn_id": turn_id,
+                "port_id": port_id,
+                "event_seq": event_seq,
+                "stream_seq": stream_seq,
+            }),
+        ),
+        HostEvent::StreamFlushBarrier {
+            turn_id,
+            stream_gen,
+        } => (
+            "stream.flush_barrier",
+            json!({
+                "instance_id": instance_id,
+                "turn_id": turn_id,
+                "stream_gen": stream_gen,
+                "event_seq": event_seq,
+                "stream_seq": stream_seq,
+            }),
+        ),
+        HostEvent::StreamReset {
+            turn_id,
+            stream_gen,
+            reason,
+        } => (
+            "stream.reset",
+            json!({
+                "instance_id": instance_id,
+                "turn_id": turn_id,
+                "stream_gen": stream_gen,
+                "reason": reason,
+                "event_seq": event_seq,
+                "stream_seq": stream_seq,
+            }),
+        ),
+        HostEvent::ToolStarted {
+            turn_id,
+            call_id,
+            tool_name,
+        } => (
+            "tool.started",
+            json!({
+                "instance_id": instance_id,
+                "turn_id": turn_id,
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "event_seq": event_seq,
+                "stream_seq": stream_seq,
+            }),
+        ),
+        HostEvent::ToolFinished {
+            turn_id,
+            call_id,
+            tool_name,
+            is_error,
+        } => (
+            "tool.finished",
+            json!({
+                "instance_id": instance_id,
+                "turn_id": turn_id,
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "status": if is_error { "error" } else { "ok" },
+                "is_error": is_error,
+                "event_seq": event_seq,
+                "stream_seq": stream_seq,
+            }),
+        ),
+        HostEvent::SubagentProgress {
+            turn_id,
+            subagent_id,
+            status,
+        } => (
+            "subagent.progress",
+            json!({
+                "instance_id": instance_id,
+                "turn_id": turn_id,
+                "subagent_id": subagent_id,
+                "status": status,
+                "event_seq": event_seq,
+                "stream_seq": stream_seq,
+            }),
+        ),
+        HostEvent::GateRetrying {
+            turn_id,
+            attempt,
+            diagnostics,
+        } => (
+            "gate.retrying",
+            json!({
+                "instance_id": instance_id,
+                "turn_id": turn_id,
+                "attempt": attempt,
+                "diagnostics": diagnostics,
+                "event_seq": event_seq,
+                "stream_seq": stream_seq,
+            }),
+        ),
+        HostEvent::TurnSuspended {
+            turn_id,
+            interaction,
+        } => (
+            "turn.suspended",
+            json!({
+                "instance_id": instance_id,
+                "turn_id": turn_id,
+                "interaction": interaction,
+                "event_seq": event_seq,
+                "stream_seq": stream_seq,
+            }),
+        ),
+        HostEvent::TurnFinished { turn_id, outcome } => match outcome {
+            TurnOutcome::Completed { output, usage } => (
+                "turn.completed",
+                json!({
+                    "instance_id": instance_id,
+                    "turn_id": turn_id,
+                    "output": output,
+                    "usage": usage,
+                    "cost": compute_cost(&usage),
+                    "event_seq": event_seq,
+                    "stream_seq": stream_seq,
+                }),
+            ),
+            TurnOutcome::GateFailed {
+                last_draft,
+                diagnostics,
+                usage,
+            } => (
+                "turn.gate_failed",
+                json!({
+                    "instance_id": instance_id,
+                    "turn_id": turn_id,
+                    "last_draft": last_draft,
+                    "diagnostics": diagnostics,
+                    "usage": usage,
+                    "cost": compute_cost(&usage),
+                    "event_seq": event_seq,
+                    "stream_seq": stream_seq,
+                }),
+            ),
+            TurnOutcome::Failed {
+                code,
+                detail,
+                usage,
+            } => (
+                "turn.failed",
+                json!({
+                    "instance_id": instance_id,
+                    "turn_id": turn_id,
+                    "code": code,
+                    "detail": detail,
+                    "usage": usage,
+                    "cost": compute_cost(&usage),
+                    "event_seq": event_seq,
+                    "stream_seq": stream_seq,
+                }),
+            ),
+            TurnOutcome::Suspended { interaction, usage } => (
+                "turn.suspended",
+                json!({
+                    "instance_id": instance_id,
+                    "turn_id": turn_id,
+                    "interaction": interaction,
+                    "usage": usage,
+                    "cost": compute_cost(&usage),
+                    "event_seq": event_seq,
+                    "stream_seq": stream_seq,
+                }),
+            ),
+        },
+    }
+}

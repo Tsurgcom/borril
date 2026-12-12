@@ -1,0 +1,1387 @@
+use crate::wire::{RpcError, WireFrame};
+use async_trait::async_trait;
+use borril_kernel::{
+    GateVerdict, OnSteerPolicy, PendingInteraction, ProfilePatch, ToolExecutionOutcome,
+};
+use borril_providers::ProviderRequestOverrides;
+use borril_runtime::{
+    ActorContext, AfterCompactInput, AfterToolInput, BeforeCompactDecision, BeforeCompactInput,
+    BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, HookHandler, OnYieldDecision,
+    OnYieldInput, ToolHandler, VerifierGateHandler,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const CANCEL_GRACE_WINDOW: Duration = Duration::from_millis(250);
+
+const DEFAULT_MAX_WALL_MS: u64 = 600_000;
+
+#[derive(Clone, Debug)]
+pub struct SequencedFrame {
+    pub seq: u64,
+    pub frame: WireFrame,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerRef {
+    pub conn_id: u64,
+    pub host_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookErrorPolicy {
+    Deny,
+    Allow,
+}
+
+#[derive(Clone, Debug)]
+pub struct OwnerHookRegistration {
+    pub enabled_hooks: HashSet<String>,
+    pub default_timeout_ms: u64,
+    pub hook_timeouts_ms: HashMap<String, u64>,
+    pub on_error: HashMap<String, HookErrorPolicy>,
+}
+
+impl OwnerHookRegistration {
+    pub fn new(
+        hooks: impl IntoIterator<Item = String>,
+        default_timeout_ms: u64,
+        hook_timeouts_ms: HashMap<String, u64>,
+        on_error: HashMap<String, HookErrorPolicy>,
+    ) -> Self {
+        Self {
+            enabled_hooks: hooks.into_iter().collect(),
+            default_timeout_ms,
+            hook_timeouts_ms,
+            on_error,
+        }
+    }
+
+    pub fn timeout_ms_for(&self, hook_name: &str) -> u64 {
+        self.hook_timeouts_ms
+            .get(hook_name)
+            .copied()
+            .unwrap_or(self.default_timeout_ms)
+            .max(100)
+    }
+
+    pub fn error_policy_for(&self, hook_name: &str) -> HookErrorPolicy {
+        if let Some(p) = self.on_error.get(hook_name) {
+            return *p;
+        }
+        if hook_name == "before_tool" {
+            HookErrorPolicy::Deny
+        } else {
+            HookErrorPolicy::Allow
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EphemeralSendStatus {
+    Sent,
+    Dropped,
+    Closed,
+}
+
+#[derive(Clone)]
+pub struct PeerConnection {
+    pub conn_id: u64,
+    pub reliable_tx: mpsc::Sender<SequencedFrame>,
+    pub ephemeral_tx: mpsc::Sender<SequencedFrame>,
+    pub next_stream_seq: Arc<AtomicU64>,
+    pub closed: Arc<AtomicBool>,
+    pub opt_out_notifications: Arc<RwLock<HashSet<String>>>,
+}
+
+impl PeerConnection {
+    pub fn next_seq(&self) -> u64 {
+        self.next_stream_seq.fetch_add(1, Ordering::AcqRel)
+    }
+}
+
+struct PendingCallback {
+    conn_id: u64,
+    sender: oneshot::Sender<Result<Value, RpcError>>,
+}
+
+struct HeartbeatEntry {
+    conn_id: u64,
+    tx: mpsc::Sender<()>,
+}
+
+pub struct PeerRpcHub {
+    next_conn_id: AtomicU64,
+    next_cancel_id: AtomicU64,
+    peers: RwLock<HashMap<u64, PeerConnection>>,
+    host_peers: RwLock<HashMap<u64, String>>,
+    callback_peer_id: RwLock<Option<u64>>,
+    pending_callbacks: StdMutex<HashMap<String, PendingCallback>>,
+    tool_heartbeats: StdMutex<HashMap<String, HeartbeatEntry>>,
+    instance_cancels: StdMutex<HashMap<String, HashMap<u64, CancellationToken>>>,
+    tool_owners: RwLock<HashMap<String, OwnerRef>>,
+    template_owners: RwLock<HashMap<String, OwnerRef>>,
+    template_tool_owners: RwLock<HashMap<(String, String), OwnerRef>>,
+    gate_owners: RwLock<HashMap<String, OwnerRef>>,
+    conn_hooks: RwLock<HashMap<u64, OwnerHookRegistration>>,
+    host_id_hooks: RwLock<HashMap<String, OwnerHookRegistration>>,
+}
+
+impl Default for PeerRpcHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PeerRpcHub {
+    pub fn new() -> Self {
+        Self {
+            next_conn_id: AtomicU64::new(1),
+            next_cancel_id: AtomicU64::new(1),
+            peers: RwLock::new(HashMap::new()),
+            host_peers: RwLock::new(HashMap::new()),
+            callback_peer_id: RwLock::new(None),
+            pending_callbacks: StdMutex::new(HashMap::new()),
+            tool_heartbeats: StdMutex::new(HashMap::new()),
+            instance_cancels: StdMutex::new(HashMap::new()),
+            tool_owners: RwLock::new(HashMap::new()),
+            template_owners: RwLock::new(HashMap::new()),
+            template_tool_owners: RwLock::new(HashMap::new()),
+            gate_owners: RwLock::new(HashMap::new()),
+            conn_hooks: RwLock::new(HashMap::new()),
+            host_id_hooks: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn alloc_conn_id(&self) -> u64 {
+        self.next_conn_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    pub async fn register_connection(&self, conn: PeerConnection) {
+        self.peers.write().await.insert(conn.conn_id, conn);
+    }
+
+    pub async fn set_opt_out_notifications(&self, conn_id: u64, methods: HashSet<String>) {
+        if let Some(peer) = self.peers.read().await.get(&conn_id).cloned() {
+            *peer.opt_out_notifications.write().await = methods;
+        }
+    }
+
+    pub async fn promote_host_peer(
+        &self,
+        conn_id: u64,
+        host_id: String,
+        takeover: bool,
+    ) -> Result<(), RpcError> {
+        let peers = self.peers.read().await;
+        if !peers.contains_key(&conn_id) {
+            return Err(RpcError::host_disconnected());
+        }
+        let mut hosts = self.host_peers.write().await;
+        let other_live_host = hosts.keys().any(|&cid| cid != conn_id);
+        if other_live_host && !takeover {
+            return Err(RpcError::conflict(
+                "another host connection is already active; pass takeover: true or connect with role: 'observer'",
+            ));
+        }
+        hosts.insert(conn_id, host_id);
+        *self.callback_peer_id.write().await = Some(conn_id);
+        Ok(())
+    }
+
+    pub async fn promote_callback_peer(&self, conn_id: u64) {
+        let _ = self
+            .promote_host_peer(conn_id, format!("host_{conn_id}"), true)
+            .await;
+    }
+
+    pub async fn host_id_for_conn(&self, conn_id: u64) -> Option<String> {
+        self.host_peers.read().await.get(&conn_id).cloned()
+    }
+
+    pub async fn record_tool_owner(&self, tool_name: String, owner: OwnerRef) {
+        self.tool_owners.write().await.insert(tool_name, owner);
+    }
+
+    pub async fn record_template_owner(
+        &self,
+        template_id: String,
+        tool_names: &[String],
+        owner: OwnerRef,
+    ) {
+        self.template_owners
+            .write()
+            .await
+            .insert(template_id.clone(), owner.clone());
+        let mut tt = self.template_tool_owners.write().await;
+        let tools = self.tool_owners.read().await;
+        for tname in tool_names {
+            if let Some(t_owner) = tools.get(tname) {
+                if t_owner.conn_id == owner.conn_id || t_owner.host_id == owner.host_id {
+                    tt.insert((template_id.clone(), tname.clone()), owner.clone());
+                } else {
+                    tt.insert((template_id.clone(), tname.clone()), t_owner.clone());
+                }
+            }
+        }
+    }
+
+    pub async fn record_gate_owner(&self, gate_key: String, owner: OwnerRef) {
+        self.gate_owners.write().await.insert(gate_key, owner);
+    }
+
+    pub async fn set_owner_hooks(&self, owner: &OwnerRef, reg: Option<OwnerHookRegistration>) {
+        let mut by_conn = self.conn_hooks.write().await;
+        let mut by_host = self.host_id_hooks.write().await;
+        match reg {
+            Some(r) => {
+                by_conn.insert(owner.conn_id, r.clone());
+                by_host.insert(owner.host_id.clone(), r);
+            }
+            None => {
+                by_conn.remove(&owner.conn_id);
+                by_host.remove(&owner.host_id);
+            }
+        }
+    }
+
+    pub async fn active_hook_names(&self) -> Vec<String> {
+        let by_conn = self.conn_hooks.read().await;
+        let mut set: HashSet<String> = HashSet::new();
+        for reg in by_conn.values() {
+            for h in &reg.enabled_hooks {
+                set.insert(h.clone());
+            }
+        }
+        let mut out: Vec<String> = set.into_iter().collect();
+        out.sort();
+        out
+    }
+
+    pub async fn detach_peer(&self, conn_id: u64) {
+        if let Some(peer) = self.peers.write().await.remove(&conn_id) {
+            let mut pending = self
+                .pending_callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            peer.closed.store(true, Ordering::Release);
+
+            let to_fail: Vec<String> = pending
+                .iter()
+                .filter(|(_, cb)| cb.conn_id == conn_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in to_fail {
+                if let Some(cb) = pending.remove(&key) {
+                    let _ = cb.sender.send(Err(RpcError::host_disconnected()));
+                }
+            }
+        }
+
+        self.conn_hooks.write().await.remove(&conn_id);
+
+        let mut hosts = self.host_peers.write().await;
+        hosts.remove(&conn_id);
+        let mut cb_id = self.callback_peer_id.write().await;
+        if *cb_id == Some(conn_id) {
+            *cb_id = hosts.keys().next().copied();
+        }
+    }
+
+    pub async fn connected_peer_count(&self) -> usize {
+        self.peers.read().await.len()
+    }
+
+    pub async fn callback_peer_id(&self) -> Option<u64> {
+        *self.callback_peer_id.read().await
+    }
+
+    pub fn pending_callback_count(&self) -> usize {
+        self.pending_callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn complete_callback(
+        &self,
+        responding_conn_id: u64,
+        id: &Value,
+        result: Result<Value, RpcError>,
+    ) -> bool {
+        let key = match id {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let cb = {
+            let mut guard = self
+                .pending_callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match guard.get(&key) {
+                Some(entry) if entry.conn_id == responding_conn_id => guard.remove(&key),
+                _ => None,
+            }
+        };
+        if let Some(entry) = cb {
+            let _ = entry.sender.send(result);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn record_tool_heartbeat(&self, conn_id: u64, call_id: &str) -> bool {
+        let guard = self
+            .tool_heartbeats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(call_id)
+            && entry.conn_id == conn_id
+        {
+            let _ = entry.tx.try_send(());
+            return true;
+        }
+        false
+    }
+
+    fn register_instance_cancel(&self, instance_id: &str) -> (u64, CancellationToken) {
+        let cid = self.next_cancel_id.fetch_add(1, Ordering::SeqCst);
+        let tok = CancellationToken::new();
+        let mut map = self
+            .instance_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(instance_id.to_string())
+            .or_default()
+            .insert(cid, tok.clone());
+        (cid, tok)
+    }
+
+    fn remove_instance_cancel(&self, instance_id: &str, cid: u64) {
+        let mut map = self
+            .instance_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(inner) = map.get_mut(instance_id) {
+            inner.remove(&cid);
+            if inner.is_empty() {
+                map.remove(instance_id);
+            }
+        }
+    }
+
+    pub fn cancel_instance_callbacks(&self, instance_id: &str) {
+        let tokens: Vec<CancellationToken> = {
+            let map = self
+                .instance_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(instance_id)
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default()
+        };
+        for tok in tokens {
+            tok.cancel();
+        }
+    }
+
+    pub async fn notify_peer_reliable(
+        &self,
+        conn_id: u64,
+        method: impl Into<String>,
+        params: Value,
+    ) {
+        let method = method.into();
+        let peer = self.peers.read().await.get(&conn_id).cloned();
+        if let Some(conn) = peer {
+            if conn.opt_out_notifications.read().await.contains(&method) {
+                return;
+            }
+            let seq = conn.next_seq();
+            let _ = conn
+                .reliable_tx
+                .send(SequencedFrame {
+                    seq,
+                    frame: WireFrame::notification(method, params),
+                })
+                .await;
+        }
+    }
+
+    pub async fn notify_peer_ephemeral(
+        &self,
+        conn_id: u64,
+        method: impl Into<String>,
+        params: Value,
+    ) -> EphemeralSendStatus {
+        let method = method.into();
+        let peer = self.peers.read().await.get(&conn_id).cloned();
+        let Some(conn) = peer else {
+            return EphemeralSendStatus::Closed;
+        };
+        if conn.opt_out_notifications.read().await.contains(&method) {
+            return EphemeralSendStatus::Sent;
+        }
+        let seq = conn.next_seq();
+        match conn.ephemeral_tx.try_send(SequencedFrame {
+            seq,
+            frame: WireFrame::notification(method, params),
+        }) {
+            Ok(()) => EphemeralSendStatus::Sent,
+            Err(mpsc::error::TrySendError::Full(_)) => EphemeralSendStatus::Dropped,
+            Err(mpsc::error::TrySendError::Closed(_)) => EphemeralSendStatus::Closed,
+        }
+    }
+
+    pub fn try_notify_peer_control(
+        &self,
+        peer: &PeerConnection,
+        method: impl Into<String>,
+        params: Value,
+    ) {
+        let _ = peer.reliable_tx.try_send(SequencedFrame {
+            seq: 0,
+            frame: WireFrame::notification(method, params),
+        });
+    }
+
+    async fn resolve_owner_peer(&self, owner: &OwnerRef) -> Result<PeerConnection, RpcError> {
+        let peers = self.peers.read().await;
+        if let Some(conn) = peers.get(&owner.conn_id)
+            && !conn.closed.load(Ordering::Acquire)
+        {
+            return Ok(conn.clone());
+        }
+        let hosts = self.host_peers.read().await;
+        for (&cid, hid) in hosts.iter() {
+            if *hid == owner.host_id
+                && let Some(conn) = peers.get(&cid)
+                && !conn.closed.load(Ordering::Acquire)
+            {
+                return Ok(conn.clone());
+            }
+        }
+        Err(RpcError::host_disconnected())
+    }
+
+    pub async fn resolve_tool_peer(
+        &self,
+        template_id: &str,
+        tool_name: &str,
+    ) -> Result<PeerConnection, RpcError> {
+        let owner = {
+            let tt = self.template_tool_owners.read().await;
+            tt.get(&(template_id.to_string(), tool_name.to_string()))
+                .cloned()
+        };
+        if let Some(owner) = owner {
+            return self.resolve_owner_peer(&owner).await;
+        }
+        if let Some(owner) = self.tool_owners.read().await.get(tool_name).cloned() {
+            return self.resolve_owner_peer(&owner).await;
+        }
+        self.resolve_default_host_peer().await
+    }
+
+    pub async fn resolve_gate_peer(
+        &self,
+        template_id: &str,
+        port_id: &str,
+    ) -> Result<PeerConnection, RpcError> {
+        let gate_key = format!("{template_id}:{port_id}");
+        if let Some(owner) = self.gate_owners.read().await.get(&gate_key).cloned() {
+            return self.resolve_owner_peer(&owner).await;
+        }
+        if let Some(owner) = self.template_owners.read().await.get(template_id).cloned() {
+            return self.resolve_owner_peer(&owner).await;
+        }
+        self.resolve_default_host_peer().await
+    }
+
+    async fn resolve_hook_owner(
+        &self,
+        instance_id: &str,
+    ) -> Option<(OwnerRef, OwnerHookRegistration)> {
+        let template_id = instance_id.split(':').next().unwrap_or(instance_id);
+        let owner = self.template_owners.read().await.get(template_id).cloned();
+
+        if let Some(owner) = owner {
+            if let Some(reg) = self.conn_hooks.read().await.get(&owner.conn_id).cloned() {
+                return Some((owner, reg));
+            }
+            if let Some(reg) = self.host_id_hooks.read().await.get(&owner.host_id).cloned() {
+                return Some((owner, reg));
+            }
+            return None;
+        }
+
+        if let Some(cb_id) = *self.callback_peer_id.read().await
+            && let Some(reg) = self.conn_hooks.read().await.get(&cb_id).cloned()
+        {
+            let host_id = self
+                .host_peers
+                .read()
+                .await
+                .get(&cb_id)
+                .cloned()
+                .unwrap_or_default();
+            return Some((
+                OwnerRef {
+                    conn_id: cb_id,
+                    host_id,
+                },
+                reg,
+            ));
+        }
+        None
+    }
+
+    async fn resolve_default_host_peer(&self) -> Result<PeerConnection, RpcError> {
+        let cb_conn_id = self
+            .callback_peer_id
+            .read()
+            .await
+            .ok_or_else(RpcError::host_disconnected)?;
+        self.peers
+            .read()
+            .await
+            .get(&cb_conn_id)
+            .cloned()
+            .ok_or_else(RpcError::host_disconnected)
+    }
+
+    pub async fn call_peer_with_deadline(
+        &self,
+        peer: PeerConnection,
+        method: impl Into<String>,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<
+        (
+            String,
+            PeerConnection,
+            oneshot::Receiver<Result<Value, RpcError>>,
+        ),
+        RpcError,
+    > {
+        let rpc_id = format!("cb_{}", Uuid::new_v4().simple());
+        let (tx, rx) = oneshot::channel();
+
+        {
+            let mut pending = self
+                .pending_callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if peer.closed.load(Ordering::Acquire) {
+                return Err(RpcError::host_disconnected());
+            }
+            pending.insert(
+                rpc_id.clone(),
+                PendingCallback {
+                    conn_id: peer.conn_id,
+                    sender: tx,
+                },
+            );
+        }
+
+        let frame = SequencedFrame {
+            seq: 0,
+            frame: WireFrame::request(Value::String(rpc_id.clone()), method, params),
+        };
+        match tokio::time::timeout_at(deadline, peer.reliable_tx.send(frame)).await {
+            Ok(Ok(())) => Ok((rpc_id, peer, rx)),
+            Ok(Err(_)) => {
+                self.cancel_pending(&rpc_id);
+                Err(RpcError::host_disconnected())
+            }
+            Err(_) => {
+                self.cancel_pending(&rpc_id);
+                Err(RpcError::timeout(
+                    "timed out enqueuing callback to stalled host connection",
+                ))
+            }
+        }
+    }
+
+    pub async fn call_host(
+        &self,
+        method: impl Into<String>,
+        params: Value,
+    ) -> Result<
+        (
+            String,
+            PeerConnection,
+            oneshot::Receiver<Result<Value, RpcError>>,
+        ),
+        RpcError,
+    > {
+        let peer = self.resolve_default_host_peer().await?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        self.call_peer_with_deadline(peer, method, params, deadline)
+            .await
+    }
+
+    pub fn cancel_pending(&self, rpc_id: &str) {
+        self.pending_callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(rpc_id);
+    }
+
+    fn register_heartbeat(&self, conn_id: u64, call_id: String) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel(16);
+        self.tool_heartbeats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(call_id, HeartbeatEntry { conn_id, tx });
+        rx
+    }
+
+    fn remove_heartbeat(&self, call_id: &str) {
+        self.tool_heartbeats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(call_id);
+    }
+}
+
+struct HeartbeatGuard {
+    hub: Arc<PeerRpcHub>,
+    call_id: String,
+}
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        self.hub.remove_heartbeat(&self.call_id);
+    }
+}
+
+struct InstanceCancelGuard {
+    hub: Arc<PeerRpcHub>,
+    instance_id: String,
+    cancel_id: u64,
+}
+
+impl Drop for InstanceCancelGuard {
+    fn drop(&mut self) {
+        self.hub
+            .remove_instance_cancel(&self.instance_id, self.cancel_id);
+    }
+}
+
+struct PendingCallbackGuard {
+    hub: Arc<PeerRpcHub>,
+    rpc_id: String,
+    peer: PeerConnection,
+    cancel_tool_call_id: Option<String>,
+    settled: bool,
+}
+
+impl PendingCallbackGuard {
+    fn mark_settled(&mut self) {
+        self.settled = true;
+    }
+
+    fn send_cancel_notifications(&self) {
+        self.hub.try_notify_peer_control(
+            &self.peer,
+            "host.cancel",
+            json!({ "rpc_id": self.rpc_id }),
+        );
+        if let Some(ref call_id) = self.cancel_tool_call_id {
+            self.hub.try_notify_peer_control(
+                &self.peer,
+                "host.cancel_tool",
+                json!({ "call_id": call_id, "rpc_id": self.rpc_id }),
+            );
+        }
+    }
+}
+
+impl Drop for PendingCallbackGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.hub.cancel_pending(&self.rpc_id);
+        self.send_cancel_notifications();
+    }
+}
+
+pub struct RemoteHostTool {
+    pub tool_name: String,
+    pub timeout_ms: u64,
+    pub max_wall_ms: u64,
+    pub hub: Arc<PeerRpcHub>,
+}
+
+impl RemoteHostTool {
+    pub fn new(tool_name: String, timeout_ms: u64, hub: Arc<PeerRpcHub>) -> Self {
+        Self {
+            tool_name,
+            timeout_ms,
+            max_wall_ms: DEFAULT_MAX_WALL_MS.max(timeout_ms),
+            hub,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum HostToolReply {
+    Ok {
+        content: Value,
+        #[serde(default)]
+        profile_patch: Option<ProfilePatch>,
+    },
+    Error {
+        message: String,
+        #[serde(default)]
+        _retryable: bool,
+    },
+    Suspend {
+        interaction: WirePendingInteraction,
+    },
+}
+
+#[derive(Deserialize)]
+struct WirePendingInteraction {
+    interaction_id: String,
+    kind: String,
+    prompt: String,
+    #[serde(default)]
+    payload: Value,
+    #[serde(default = "default_on_steer")]
+    on_steer: OnSteerPolicy,
+}
+
+fn default_on_steer() -> OnSteerPolicy {
+    OnSteerPolicy::Keep
+}
+
+#[async_trait]
+impl ToolHandler for RemoteHostTool {
+    async fn execute(
+        &self,
+        ctx: &ActorContext,
+        args: Value,
+        approved: bool,
+    ) -> ToolExecutionOutcome {
+        let peer = match self
+            .hub
+            .resolve_tool_peer(&ctx.instance_id.template_id, &self.tool_name)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                return ToolExecutionOutcome::Error { message: e.message };
+            }
+        };
+
+        let model_call_id = ctx.tool_call_id.clone();
+        let call_id = match &model_call_id {
+            Some(mc) => format!("{}::{}::{}", ctx.instance_id.canonical(), ctx.turn_id, mc),
+            None => format!(
+                "{}::{}::call_{}",
+                ctx.instance_id.canonical(),
+                ctx.turn_id,
+                Uuid::new_v4().simple()
+            ),
+        };
+
+        let mut hb_rx = self.hub.register_heartbeat(peer.conn_id, call_id.clone());
+        let _hb_guard = HeartbeatGuard {
+            hub: self.hub.clone(),
+            call_id: call_id.clone(),
+        };
+
+        let mut params = json!({
+            "call_id": call_id,
+            "instance_id": ctx.instance_id.canonical(),
+            "turn_id": ctx.turn_id,
+            "root_turn_id": ctx.root_turn_id,
+            "depth": ctx.depth,
+            "tool_name": self.tool_name,
+            "args": args,
+            "approved": approved,
+            "timeout_ms": self.timeout_ms,
+        });
+        if let Some(ref mc) = model_call_id {
+            params["model_call_id"] = Value::String(mc.clone());
+        }
+
+        let timeout_dur = Duration::from_millis(self.timeout_ms.max(100));
+        let wall_dur = Duration::from_millis(self.max_wall_ms.max(100));
+        let start = Instant::now();
+        let initial_liveness_deadline = start + timeout_dur;
+        let wall_end = start + wall_dur;
+
+        let (rpc_id, peer, mut resp_rx) = match self
+            .hub
+            .call_peer_with_deadline(
+                peer,
+                "host.invoke_tool",
+                params,
+                initial_liveness_deadline.min(wall_end),
+            )
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                return ToolExecutionOutcome::Error { message: e.message };
+            }
+        };
+
+        let mut cb_guard = PendingCallbackGuard {
+            hub: self.hub.clone(),
+            rpc_id: rpc_id.clone(),
+            peer: peer.clone(),
+            cancel_tool_call_id: Some(call_id.clone()),
+            settled: false,
+        };
+
+        let liveness_deadline = tokio::time::sleep_until(initial_liveness_deadline);
+        let wall_deadline = tokio::time::sleep_until(wall_end);
+        tokio::pin!(liveness_deadline);
+        tokio::pin!(wall_deadline);
+
+        loop {
+            tokio::select! {
+                biased;
+
+                res = &mut resp_rx => {
+                    cb_guard.mark_settled();
+                    return match res {
+                        Ok(Ok(val)) => parse_tool_reply(val),
+                        Ok(Err(rpc_err)) => ToolExecutionOutcome::Error {
+                            message: rpc_err.message,
+                        },
+                        Err(_) => ToolExecutionOutcome::Error {
+                            message: "host tool callback channel dropped".into(),
+                        },
+                    };
+                }
+
+                () = ctx.cancel.cancelled() => {
+                    cb_guard.send_cancel_notifications();
+                    let grace = tokio::time::timeout(CANCEL_GRACE_WINDOW, &mut resp_rx).await;
+                    self.hub.cancel_pending(&rpc_id);
+                    cb_guard.mark_settled();
+                    if let Ok(Ok(Ok(val))) = grace {
+                        return parse_tool_reply(val);
+                    }
+                    return ToolExecutionOutcome::Error {
+                        message: "Cancelled during execution".into(),
+                    };
+                }
+
+                () = &mut liveness_deadline => {
+                    self.hub.cancel_pending(&rpc_id);
+                    cb_guard.send_cancel_notifications();
+                    cb_guard.mark_settled();
+                    return ToolExecutionOutcome::Error {
+                        message: format!(
+                            "tool '{}' timed out after {}ms without progress heartbeat",
+                            self.tool_name, self.timeout_ms
+                        ),
+                    };
+                }
+
+                () = &mut wall_deadline => {
+                    self.hub.cancel_pending(&rpc_id);
+                    cb_guard.send_cancel_notifications();
+                    cb_guard.mark_settled();
+                    return ToolExecutionOutcome::Error {
+                        message: format!(
+                            "tool '{}' exceeded hard wall-clock ceiling ({}ms)",
+                            self.tool_name, self.max_wall_ms
+                        ),
+                    };
+                }
+
+                Some(()) = hb_rx.recv() => {
+                    liveness_deadline
+                        .as_mut()
+                        .reset(Instant::now() + timeout_dur);
+                }
+            }
+        }
+    }
+}
+
+fn parse_tool_reply_opt(val: Value) -> Result<ToolExecutionOutcome, serde_json::Error> {
+    match serde_json::from_value::<HostToolReply>(val)? {
+        HostToolReply::Ok {
+            content,
+            profile_patch,
+        } => {
+            let raw_byte_len = serde_json::to_string(&content)
+                .map(|s| s.len())
+                .unwrap_or(0);
+            Ok(ToolExecutionOutcome::Ok {
+                content,
+                raw_byte_len,
+                profile_patch,
+            })
+        }
+        HostToolReply::Error { message, .. } => Ok(ToolExecutionOutcome::Error { message }),
+        HostToolReply::Suspend { interaction } => Ok(ToolExecutionOutcome::Suspend {
+            interaction: PendingInteraction {
+                interaction_id: interaction.interaction_id,
+                kind: interaction.kind,
+                prompt: interaction.prompt,
+                payload: interaction.payload,
+                on_steer: interaction.on_steer,
+            },
+        }),
+    }
+}
+
+fn parse_tool_reply(val: Value) -> ToolExecutionOutcome {
+    match parse_tool_reply_opt(val) {
+        Ok(outcome) => outcome,
+        Err(e) => ToolExecutionOutcome::Error {
+            message: format!("invalid host.invoke_tool reply: {e}"),
+        },
+    }
+}
+
+fn outcome_to_wire(outcome: &ToolExecutionOutcome) -> Value {
+    match outcome {
+        ToolExecutionOutcome::Ok {
+            content,
+            raw_byte_len,
+            profile_patch,
+        } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("kind".into(), json!("ok"));
+            obj.insert("content".into(), content.clone());
+            obj.insert("raw_byte_len".into(), json!(raw_byte_len));
+            if let Some(patch) = profile_patch {
+                obj.insert(
+                    "profile_patch".into(),
+                    serde_json::to_value(patch).unwrap_or(Value::Null),
+                );
+            }
+            Value::Object(obj)
+        }
+        ToolExecutionOutcome::Error { message } => json!({
+            "kind": "error",
+            "message": message,
+        }),
+        ToolExecutionOutcome::Suspend { interaction } => json!({
+            "kind": "suspend",
+            "interaction": interaction,
+        }),
+    }
+}
+
+pub struct RemoteHostGate {
+    pub timeout_ms: u64,
+    pub hub: Arc<PeerRpcHub>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+enum HostGateReply {
+    Pass {
+        #[serde(default)]
+        normalized_output: Option<Value>,
+    },
+    Fail {
+        diagnostics: String,
+        #[serde(default = "default_retryable")]
+        retryable: bool,
+    },
+}
+
+fn default_retryable() -> bool {
+    true
+}
+
+#[async_trait]
+impl VerifierGateHandler for RemoteHostGate {
+    async fn verify(
+        &self,
+        ctx: &ActorContext,
+        port_id: &str,
+        draft: &Value,
+        attempt: u8,
+    ) -> GateVerdict {
+        let peer = match self
+            .hub
+            .resolve_gate_peer(&ctx.instance_id.template_id, port_id)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                return GateVerdict::Fail {
+                    diagnostics: format!("host gate unavailable: {}", e.message),
+                    retryable: false,
+                };
+            }
+        };
+
+        let gate_id = format!("gate_{}", Uuid::new_v4().simple());
+        let params = json!({
+            "gate_id": gate_id,
+            "instance_id": ctx.instance_id.canonical(),
+            "turn_id": ctx.turn_id,
+            "port_id": port_id,
+            "draft_output": draft,
+            "attempt": attempt,
+        });
+
+        let timeout_dur = Duration::from_millis(self.timeout_ms.max(100));
+        let deadline = Instant::now() + timeout_dur;
+
+        let (rpc_id, peer, resp_rx) = match self
+            .hub
+            .call_peer_with_deadline(peer, "host.invoke_gate", params, deadline)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                return GateVerdict::Fail {
+                    diagnostics: format!("host gate unavailable: {}", e.message),
+                    retryable: false,
+                };
+            }
+        };
+
+        let mut cb_guard = PendingCallbackGuard {
+            hub: self.hub.clone(),
+            rpc_id: rpc_id.clone(),
+            peer,
+            cancel_tool_call_id: None,
+            settled: false,
+        };
+
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => {
+                GateVerdict::Fail {
+                    diagnostics: "VerifierGate cancelled".into(),
+                    retryable: false,
+                }
+            }
+            res = tokio::time::timeout_at(deadline, resp_rx) => {
+                match res {
+                    Ok(Ok(Ok(val))) => {
+                        cb_guard.mark_settled();
+                        match serde_json::from_value::<HostGateReply>(val) {
+                            Ok(HostGateReply::Pass { normalized_output }) => {
+                                GateVerdict::Pass { normalized_output }
+                            }
+                            Ok(HostGateReply::Fail {
+                                diagnostics,
+                                retryable,
+                            }) => GateVerdict::Fail {
+                                diagnostics,
+                                retryable,
+                            },
+                            Err(e) => GateVerdict::Fail {
+                                diagnostics: format!("invalid host.invoke_gate reply: {e}"),
+                                retryable: false,
+                            },
+                        }
+                    }
+                    Ok(Ok(Err(rpc_err))) => {
+                        cb_guard.mark_settled();
+                        GateVerdict::Fail {
+                            diagnostics: rpc_err.message,
+                            retryable: false,
+                        }
+                    }
+                    Ok(Err(_)) => {
+                        cb_guard.mark_settled();
+                        GateVerdict::Fail {
+                            diagnostics: "host gate callback channel dropped".into(),
+                            retryable: false,
+                        }
+                    }
+                    Err(_) => {
+                        GateVerdict::Fail {
+                            diagnostics: format!(
+                                "host VerifierGate timed out after {}ms",
+                                self.timeout_ms
+                            ),
+                            retryable: true,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub const VALID_HOOK_NAMES: &[&str] = &[
+    "before_provider_request",
+    "before_tool",
+    "after_tool",
+    "on_yield",
+    "before_compact",
+    "after_compact",
+];
+
+enum HookInvocationOutcome {
+    NotRegistered,
+    Ok(Value),
+    Failed {
+        reason: String,
+        policy: HookErrorPolicy,
+    },
+}
+
+pub struct RemoteHostHooks {
+    pub hub: Arc<PeerRpcHub>,
+}
+
+impl RemoteHostHooks {
+    pub fn new(hub: Arc<PeerRpcHub>) -> Self {
+        Self { hub }
+    }
+
+    async fn invoke_hook(
+        &self,
+        instance_id: &str,
+        hook_name: &str,
+        input: Value,
+    ) -> HookInvocationOutcome {
+        let Some((owner, reg)) = self.hub.resolve_hook_owner(instance_id).await else {
+            return HookInvocationOutcome::NotRegistered;
+        };
+        if !reg.enabled_hooks.contains(hook_name) {
+            return HookInvocationOutcome::NotRegistered;
+        }
+
+        let policy = reg.error_policy_for(hook_name);
+        let timeout_ms = reg.timeout_ms_for(hook_name);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
+        let peer = match self.hub.resolve_owner_peer(&owner).await {
+            Ok(p) => p,
+            Err(e) => {
+                return HookInvocationOutcome::Failed {
+                    reason: e.message,
+                    policy,
+                };
+            }
+        };
+
+        let (cancel_id, cancel_tok) = self.hub.register_instance_cancel(instance_id);
+        let _cancel_guard = InstanceCancelGuard {
+            hub: self.hub.clone(),
+            instance_id: instance_id.to_string(),
+            cancel_id,
+        };
+
+        let params = json!({
+            "hook": hook_name,
+            "input": input,
+        });
+
+        let (rpc_id, peer, resp_rx) = match self
+            .hub
+            .call_peer_with_deadline(peer, "host.invoke_hook", params, deadline)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                return HookInvocationOutcome::Failed {
+                    reason: e.message,
+                    policy,
+                };
+            }
+        };
+
+        let mut cb_guard = PendingCallbackGuard {
+            hub: self.hub.clone(),
+            rpc_id,
+            peer,
+            cancel_tool_call_id: None,
+            settled: false,
+        };
+
+        tokio::select! {
+            biased;
+            () = cancel_tok.cancelled() => {
+                HookInvocationOutcome::Failed {
+                    reason: format!("hook '{hook_name}' cancelled"),
+                    policy,
+                }
+            }
+            res = tokio::time::timeout_at(deadline, resp_rx) => {
+                match res {
+                    Ok(Ok(Ok(val))) => {
+                        cb_guard.mark_settled();
+                        HookInvocationOutcome::Ok(val)
+                    }
+                    Ok(Ok(Err(rpc_err))) => {
+                        cb_guard.mark_settled();
+                        HookInvocationOutcome::Failed {
+                            reason: rpc_err.message,
+                            policy,
+                        }
+                    }
+                    Ok(Err(_)) => {
+                        cb_guard.mark_settled();
+                        HookInvocationOutcome::Failed {
+                            reason: "host hook callback channel dropped".into(),
+                            policy,
+                        }
+                    }
+                    Err(_) => {
+                        HookInvocationOutcome::Failed {
+                            reason: format!("hook '{hook_name}' timed out after {timeout_ms}ms"),
+                            policy,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum WireBeforeToolDecision {
+    Allow,
+    EditArgs { args: Value },
+    Deny { reason: String },
+    Suspend { interaction: WirePendingInteraction },
+}
+
+#[async_trait]
+impl HookHandler for RemoteHostHooks {
+    async fn before_provider_request(
+        &self,
+        input: BeforeProviderRequestInput,
+    ) -> Option<ProviderRequestOverrides> {
+        let instance_id = input.instance_id.clone();
+        let payload = serde_json::to_value(input).unwrap_or(Value::Null);
+        match self
+            .invoke_hook(&instance_id, "before_provider_request", payload)
+            .await
+        {
+            HookInvocationOutcome::Ok(val) if !val.is_null() => {
+                serde_json::from_value::<ProviderRequestOverrides>(val).ok()
+            }
+            _ => None,
+        }
+    }
+
+    async fn before_tool(&self, input: BeforeToolInput) -> BeforeToolDecision {
+        let instance_id = input.instance_id.clone();
+        let payload = serde_json::to_value(input).unwrap_or(Value::Null);
+
+        let policy = match self.hub.resolve_hook_owner(&instance_id).await {
+            Some((_, reg)) if reg.enabled_hooks.contains("before_tool") => {
+                reg.error_policy_for("before_tool")
+            }
+            _ => return BeforeToolDecision::Allow,
+        };
+
+        match self.invoke_hook(&instance_id, "before_tool", payload).await {
+            HookInvocationOutcome::NotRegistered => BeforeToolDecision::Allow,
+            HookInvocationOutcome::Failed { reason, policy } => match policy {
+                HookErrorPolicy::Deny => BeforeToolDecision::Deny {
+                    reason: format!("before_tool hook failed (fail-closed): {reason}"),
+                },
+                HookErrorPolicy::Allow => BeforeToolDecision::Allow,
+            },
+            HookInvocationOutcome::Ok(val) => {
+                match serde_json::from_value::<WireBeforeToolDecision>(val) {
+                    Ok(WireBeforeToolDecision::Allow) => BeforeToolDecision::Allow,
+                    Ok(WireBeforeToolDecision::EditArgs { args }) => {
+                        BeforeToolDecision::EditArgs { args }
+                    }
+                    Ok(WireBeforeToolDecision::Deny { reason }) => {
+                        BeforeToolDecision::Deny { reason }
+                    }
+                    Ok(WireBeforeToolDecision::Suspend { interaction }) => {
+                        BeforeToolDecision::Suspend {
+                            interaction: PendingInteraction {
+                                interaction_id: interaction.interaction_id,
+                                kind: interaction.kind,
+                                prompt: interaction.prompt,
+                                payload: interaction.payload,
+                                on_steer: interaction.on_steer,
+                            },
+                        }
+                    }
+                    Err(e) => match policy {
+                        HookErrorPolicy::Deny => BeforeToolDecision::Deny {
+                            reason: format!(
+                                "before_tool hook returned malformed decision (fail-closed): {e}"
+                            ),
+                        },
+                        HookErrorPolicy::Allow => BeforeToolDecision::Allow,
+                    },
+                }
+            }
+        }
+    }
+
+    async fn after_tool(
+        &self,
+        input: AfterToolInput,
+        outcome: ToolExecutionOutcome,
+    ) -> ToolExecutionOutcome {
+        let instance_id = input.instance_id.clone();
+        let mut payload = serde_json::to_value(&input).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("outcome".into(), outcome_to_wire(&outcome));
+        }
+        match self.invoke_hook(&instance_id, "after_tool", payload).await {
+            HookInvocationOutcome::Ok(val) if !val.is_null() => {
+                parse_tool_reply_opt(val).unwrap_or(outcome)
+            }
+            _ => outcome,
+        }
+    }
+
+    async fn on_yield(&self, input: OnYieldInput) -> OnYieldDecision {
+        let instance_id = input.instance_id.clone();
+        let payload = serde_json::to_value(input).unwrap_or(Value::Null);
+        match self.invoke_hook(&instance_id, "on_yield", payload).await {
+            HookInvocationOutcome::Ok(val) if !val.is_null() => {
+                serde_json::from_value::<OnYieldDecision>(val).unwrap_or(OnYieldDecision::Finish)
+            }
+            _ => OnYieldDecision::Finish,
+        }
+    }
+
+    async fn before_compact(&self, input: BeforeCompactInput) -> BeforeCompactDecision {
+        let instance_id = input.instance_id.clone();
+        let payload = serde_json::to_value(input).unwrap_or(Value::Null);
+        match self
+            .invoke_hook(&instance_id, "before_compact", payload)
+            .await
+        {
+            HookInvocationOutcome::Ok(val) if !val.is_null() => {
+                serde_json::from_value::<BeforeCompactDecision>(val)
+                    .unwrap_or(BeforeCompactDecision::Proceed)
+            }
+            _ => BeforeCompactDecision::Proceed,
+        }
+    }
+
+    async fn after_compact(&self, input: AfterCompactInput) {
+        let instance_id = input.instance_id.clone();
+        let payload = serde_json::to_value(input).unwrap_or(Value::Null);
+        let _ = self
+            .invoke_hook(&instance_id, "after_compact", payload)
+            .await;
+    }
+}

@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "providers": {
+    "local_vllm": {
+      "name": "Local Lab vLLM",
+      "api": "openai_chat",
+      "base_url": "http://127.0.0.1:8000/v1",
+      "base_url_env": ["VLLM_URL"],
+      "api_key_env": ["VLLM_API_KEY"],
+      "options": {
+        "cache_mode": "LocalSlot"
+      },
+      "models": {
+        "qwen3-coder-32b": {
+          "name": "Qwen3 Coder 32B (Local)",
+          "aliases": ["local-coder", "fast"],
+          "context_window": 131072,
+          "max_output_tokens": 16384,
+          "pricing": { "input": 0.0, "output": 0.0 },
+          "capabilities": {
+            "reasoning": true,
+            "tool_call": true,
+            "structured_output": true
+          }
+        }
+      }
+    },
+    "anthropic": {
+      "models": {
+        "claude-sonnet-4-6": {
+          "aliases": ["default-sonnet"],
+          "pricing": {
+            "input": 2.5,
+            "output": 12.5,
+            "cache_read": 0.25,
+            "cache_write": 3.125
+          }
+        }
+      }
+    }
+  }
+}

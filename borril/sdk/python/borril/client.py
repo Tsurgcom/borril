@@ -1,0 +1,1804 @@
+from __future__ import annotations
+
+import asyncio
+import inspect
+import os
+import shutil
+import signal
+import stat
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable, Optional
+
+from .tools import Tool, ToolArgumentError, infer_tool_params_schema
+from .types import (
+    BorrilEvent,
+    BorrilRpcError,
+    Concurrency,
+    ContentPart,
+    GateContext,
+    GateResult,
+    ModelPricing,
+    ProviderSpec,
+    ReasoningEffort,
+    ResumeDecision,
+    Skill,
+    StreamMode,
+    SuspendResult,
+    Template,
+    ToolContext,
+    ToolResult,
+    Trust,
+)
+from .wire import MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, read_frame, write_frame
+
+VALID_HOOK_NAMES: frozenset[str] = frozenset(
+    {
+        "before_provider_request",
+        "before_tool",
+        "after_tool",
+        "on_yield",
+        "before_compact",
+        "after_compact",
+    }
+)
+
+_EPHEMERAL_EVENT_TYPES: frozenset[str] = frozenset(
+    {"stream.delta", "stream.reasoning_delta"}
+)
+
+
+@dataclass
+class _SubscriberSlot:
+    queue: asyncio.Queue[BorrilEvent | _StreamClosed]
+    turn_id: Optional[str] = None
+    dropped_ephemeral: int = 0
+
+
+@dataclass(frozen=True)
+class _StreamClosed:
+    error: Optional[BaseException] = None
+
+
+def _default_socket_path() -> str:
+
+    if env := os.environ.get("BORRIL_SOCKET"):
+        if env.strip():
+            return env
+    if xdg := os.environ.get("XDG_RUNTIME_DIR"):
+        if xdg.strip():
+            return os.path.join(xdg, "borril.sock")
+    if hasattr(os, "geteuid"):
+        euid = os.geteuid()
+        run_user = Path(f"/run/user/{euid}")
+        try:
+            st = run_user.stat()
+            if stat.S_ISDIR(st.st_mode) and st.st_uid == euid:
+                return str(run_user / "borril.sock")
+        except OSError:
+            pass
+    raise RuntimeError(
+        "No UDS socket path available (BORRIL_SOCKET and XDG_RUNTIME_DIR are unset). "
+        "Use BorrilClient.local() / Agent(...) for embedded --stdio mode, or pass socket= explicitly."
+    )
+
+
+def _verify_socket_owner(socket_path: str) -> None:
+
+    if not hasattr(os, "geteuid"):
+        return
+    try:
+        st = os.stat(socket_path)
+    except OSError:
+        return
+    euid = os.geteuid()
+    if st.st_uid != euid:
+        raise PermissionError(
+            f"Refusing to connect to UDS socket '{socket_path}' owned by uid {st.st_uid} (expected {euid})"
+        )
+
+
+def _find_borrild_bin(explicit: Optional[str | Path] = None) -> Path:
+    if explicit is not None:
+        return Path(explicit)
+    if env := os.environ.get("BORRILD_BIN"):
+        return Path(env)
+    if found := shutil.which("borrild"):
+        return Path(found)
+
+    borril_root = Path(__file__).resolve().parents[3]
+    for profile in ("release", "debug"):
+        cand = borril_root / "target" / profile / "borrild"
+        if cand.exists():
+            return cand
+    raise FileNotFoundError(
+        "Could not locate `borrild` binary; set BORRILD_BIN, add it to PATH, or run `cargo build --bin borrild`."
+    )
+
+
+class ToolGroup:
+    def __init__(self, client: "BorrilClient", prefix: str) -> None:
+        self._client = client
+        self.prefix = prefix.strip().rstrip("_.")
+        self.tool_names: list[str] = []
+
+    def tool(
+        self,
+        *,
+        concurrency: Concurrency | dict[str, str] = Concurrency.READ_ONLY_PARALLEL,
+        trust: Trust = Trust.TRUSTED,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        params_schema: Optional[dict[str, Any]] = None,
+        deferred: bool = False,
+        timeout_ms: int = 60_000,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            full_name = f"{self.prefix}_{name or fn.__name__}"
+            wrapped = self._client.tool(
+                concurrency=concurrency,
+                trust=trust,
+                name=full_name,
+                description=description,
+                params_schema=params_schema,
+                deferred=deferred,
+                timeout_ms=timeout_ms,
+            )(fn)
+            if full_name not in self.tool_names:
+                self.tool_names.append(full_name)
+            return wrapped
+
+        return decorator
+
+
+class BorrilClient:
+    def __init__(
+        self,
+        socket: Optional[str] = None,
+        *,
+        host_id: str = "borril-py",
+        role: Optional[str] = None,
+        takeover: bool = False,
+        ordered_requests: bool = False,
+        opt_out_notifications: Optional[list[str]] = None,
+        rpc_timeout: float = 30.0,
+        stream_idle_timeout: Optional[float] = 120.0,
+        stream_queue_size: int = 512,
+        auto_reconnect: bool = False,
+        max_reconnect_attempts: int = 5,
+    ) -> None:
+        self._explicit_socket: Optional[str] = socket
+        self.socket_path: Optional[str] = socket
+        self.host_id = host_id
+        self._explicit_role: Optional[str] = role
+        self.role: str = role or "observer"
+        self.takeover = takeover
+        self.ordered_requests = ordered_requests
+        self.opt_out_notifications: list[str] = list(opt_out_notifications or [])
+        self.rpc_timeout = rpc_timeout
+        self.stream_idle_timeout = stream_idle_timeout
+        self.stream_queue_size = max(16, stream_queue_size)
+        self.auto_reconnect = auto_reconnect
+        self.max_reconnect_attempts = max(1, max_reconnect_attempts)
+
+        self._reader: Optional[asyncio.StreamReader] = None
+        self._writer: Optional[asyncio.StreamWriter] = None
+        self._write_lock = asyncio.Lock()
+        self._close_lock = asyncio.Lock()
+        self._closing = False
+        self._reader_task: Optional[asyncio.Task[None]] = None
+        self._stderr_task: Optional[asyncio.Task[None]] = None
+        self._stderr_tail: deque[str] = deque(maxlen=256)
+
+        self._managed_stdio: bool = False
+        self._managed_db: Optional[str] = None
+        self._managed_bin: Optional[Path] = None
+        self._managed_otel_file: Optional[str] = None
+        self._managed_proc: Optional[asyncio.subprocess.Process] = None
+        self._ephemeral_socket: bool = False
+
+        self._next_rpc_id = 1
+        self._pending: dict[Any, asyncio.Future[Any]] = {}
+        self._active_tools: dict[str, asyncio.Task[None]] = {}
+        self._active_callbacks: dict[Any, asyncio.Task[None]] = {}
+        self._active_gates: set[asyncio.Task[None]] = set()
+        self._active_hooks: set[asyncio.Task[None]] = set()
+        self._subscribers: dict[str, list[_SubscriberSlot]] = {}
+
+        self._last_event_seq: dict[str, int] = {}
+        self._tool_args_cache: dict[str, dict[str, Any]] = {}
+        self._tool_args_events: dict[str, asyncio.Event] = {}
+        self._tool_results_cache: dict[str, Any] = {}
+
+        self._providers: dict[str, ProviderSpec] = {}
+        self._pricing: dict[str, ModelPricing] = {}
+        self._skills: dict[str, Skill] = {}
+        self._tools: dict[str, Tool] = {}
+        self._gates: dict[str, Callable[..., Any]] = {}
+        self._hooks: dict[str, Callable[..., Any]] = {}
+        self._hook_timeout_ms: int = 15_000
+        self._hook_timeouts: dict[str, int] = {}
+        self._hook_on_error: dict[str, str] = {}
+        self._templates: dict[str, Template] = {}
+        self._simple_templates: dict[str, dict[str, Any]] = {}
+
+        self.daemon_boot_id: Optional[str] = None
+        self.conn_id: Optional[int] = None
+        self.reaped_orphans: list[str] = []
+        self.server_capabilities: dict[str, Any] = {}
+        self.negotiated_protocol_version: Optional[str] = None
+
+    @classmethod
+    def local(
+        cls,
+        db: str | Path = ":memory:",
+        *,
+        socket: Optional[str | Path] = None,
+        borrild_bin: Optional[str | Path] = None,
+        otel_file: Optional[str | Path] = None,
+        host_id: str = "borril-py",
+        rpc_timeout: float = 30.0,
+        stream_idle_timeout: Optional[float] = 120.0,
+        ordered_requests: bool = False,
+    ) -> "BorrilClient":
+
+        use_stdio = socket is None
+        client = cls(
+            socket=str(socket) if socket is not None else None,
+            host_id=host_id,
+            role="host",
+            rpc_timeout=rpc_timeout,
+            stream_idle_timeout=stream_idle_timeout,
+            ordered_requests=ordered_requests,
+            auto_reconnect=False,
+        )
+        client._managed_stdio = use_stdio
+        client._managed_db = str(db)
+        client._managed_bin = _find_borrild_bin(borrild_bin)
+        client._managed_otel_file = str(otel_file) if otel_file is not None else None
+        client._ephemeral_socket = False
+        return client
+
+    @classmethod
+    def connect_uds(
+        cls,
+        socket_path: Optional[str | Path] = None,
+        *,
+        host_id: str = "borril-py",
+        role: Optional[str] = None,
+        takeover: bool = False,
+        auto_reconnect: bool = True,
+        rpc_timeout: float = 30.0,
+        stream_idle_timeout: Optional[float] = 120.0,
+        ordered_requests: bool = False,
+    ) -> "BorrilClient":
+
+        return cls(
+            socket=str(socket_path) if socket_path is not None else None,
+            host_id=host_id,
+            role=role,
+            takeover=takeover,
+            auto_reconnect=auto_reconnect,
+            rpc_timeout=rpc_timeout,
+            stream_idle_timeout=stream_idle_timeout,
+            ordered_requests=ordered_requests,
+        )
+
+    def tool_group(self, prefix: str) -> ToolGroup:
+
+        return ToolGroup(self, prefix)
+
+    async def __aenter__(self) -> "BorrilClient":
+        await self.connect()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+    def _effective_role(self) -> str:
+        if self._explicit_role is not None:
+            return self._explicit_role
+        if self._managed_bin is not None:
+            return "host"
+        if (
+            self._tools
+            or self._gates
+            or self._hooks
+            or self._templates
+            or self._simple_templates
+            or self._providers
+            or self._skills
+            or self._pricing
+        ):
+            return "host"
+        return "observer"
+
+    def _validate_template_gates(self, template: Template) -> None:
+
+        for port in template.ports:
+            if port.has_verifier_gate:
+                gate_key = f"{template.id}:{port.id}"
+                if gate_key not in self._gates:
+                    raise ValueError(
+                        f"Template '{template.id}' port '{port.id}' has has_verifier_gate=True "
+                        f"but no @gate('{template.id}', '{port.id}') handler is registered"
+                    )
+
+    def add_provider(self, spec: ProviderSpec) -> None:
+        self._providers[spec.id] = spec
+
+    def add_pricing(self, model_pattern: str, pricing: ModelPricing) -> None:
+        self._pricing[model_pattern] = pricing
+
+    def add_skill(self, skill: Skill) -> None:
+        self._skills[skill.id] = skill
+
+    def add_template(self, template: Template) -> None:
+        self._templates[template.id] = template
+
+    def add_tool(self, tool_or_fn: Tool | Callable[..., Any]) -> Tool:
+
+        t = tool_or_fn if isinstance(tool_or_fn, Tool) else Tool(tool_or_fn)
+        self._tools[t.name] = t
+        return t
+
+    def tool(
+        self,
+        *,
+        concurrency: Concurrency | dict[str, str] = Concurrency.READ_ONLY_PARALLEL,
+        trust: Trust = Trust.TRUSTED,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        params_schema: Optional[dict[str, Any]] = None,
+        deferred: bool = False,
+        timeout_ms: int = 60_000,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+
+        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            schema = (
+                params_schema
+                if params_schema is not None
+                else infer_tool_params_schema(fn)
+            )
+            t = Tool(
+                fn,
+                name=name,
+                description=description,
+                params_schema=schema,
+                concurrency=concurrency,
+                trust=trust,
+                deferred=deferred,
+                timeout_ms=timeout_ms,
+            )
+            self._tools[t.name] = t
+            try:
+                setattr(fn, "_borril_tool_name", t.name)
+            except Exception:
+                pass
+            return fn
+
+        return decorator
+
+    def _resolve_template_tools(self, template: Template) -> list[str]:
+        if template.allowed_tools is None:
+            return list(self._tools.keys())
+        resolved: list[str] = []
+        for item in template.allowed_tools:
+            if isinstance(item, ToolGroup):
+                for name in item.tool_names:
+                    if name not in resolved:
+                        resolved.append(name)
+            elif isinstance(item, Tool):
+                if item.name not in self._tools:
+                    self._tools[item.name] = item
+                if item.name not in resolved:
+                    resolved.append(item.name)
+            elif isinstance(item, str):
+                if item not in resolved:
+                    resolved.append(item)
+            elif callable(item):
+                tname = getattr(item, "_borril_tool_name", item.__name__)
+                if tname not in resolved:
+                    resolved.append(tname)
+            else:
+                raise TypeError(f"Unsupported allowed_tools entry: {item!r}")
+        return resolved
+
+    def gate(
+        self,
+        template_id: str,
+        port_id: str,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+
+        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            self._gates[f"{template_id}:{port_id}"] = fn
+            return fn
+
+        return decorator
+
+    def hook(
+        self,
+        hook_name: str,
+        *,
+        timeout_ms: Optional[int] = None,
+        on_error: Optional[str] = None,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+
+        if hook_name not in VALID_HOOK_NAMES:
+            raise ValueError(
+                f"unknown hook '{hook_name}'; expected one of {sorted(VALID_HOOK_NAMES)}"
+            )
+        if on_error is not None and on_error not in ("deny", "allow"):
+            raise ValueError(
+                f"invalid on_error '{on_error}'; expected 'deny' or 'allow'"
+            )
+        if timeout_ms is not None:
+            self._hook_timeouts[hook_name] = timeout_ms
+        if on_error is not None:
+            self._hook_on_error[hook_name] = on_error
+
+        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            self._hooks[hook_name] = fn
+            return fn
+
+        return decorator
+
+    async def _drain_stderr_loop(self, stream: asyncio.StreamReader) -> None:
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                self._stderr_tail.append(
+                    line.decode("utf-8", errors="replace").rstrip()
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    def _recent_stderr(self) -> str:
+        return "\n".join(self._stderr_tail)
+
+    async def _open_transport(self) -> None:
+        if self._managed_bin is not None and self._managed_proc is None:
+            if self._managed_stdio:
+                spawn_args = [
+                    str(self._managed_bin),
+                    "--stdio",
+                    "--parent-pid",
+                    str(os.getpid()),
+                    "--db",
+                    self._managed_db or ":memory:",
+                ]
+                if self._managed_otel_file is not None:
+                    spawn_args.extend(["--otel-file", self._managed_otel_file])
+                proc = await asyncio.create_subprocess_exec(
+                    *spawn_args,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                self._managed_proc = proc
+                assert proc.stdout is not None and proc.stdin is not None
+                if proc.stderr is not None:
+                    self._stderr_task = asyncio.create_task(
+                        self._drain_stderr_loop(proc.stderr)
+                    )
+                self._reader = proc.stdout
+                self._writer = proc.stdin
+                return
+
+            assert self.socket_path is not None
+            spawn_args = [
+                str(self._managed_bin),
+                "--socket",
+                self.socket_path,
+                "--db",
+                self._managed_db or ":memory:",
+            ]
+            if self._managed_otel_file is not None:
+                spawn_args.extend(["--otel-file", self._managed_otel_file])
+            proc = await asyncio.create_subprocess_exec(
+                *spawn_args,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            self._managed_proc = proc
+            if proc.stderr is not None:
+                self._stderr_task = asyncio.create_task(
+                    self._drain_stderr_loop(proc.stderr)
+                )
+            sock_p = Path(self.socket_path)
+            ready = False
+            for _ in range(120):
+                if sock_p.exists():
+                    ready = True
+                    break
+                if proc.returncode is not None:
+                    break
+                await asyncio.sleep(0.025)
+            if not ready:
+                await asyncio.sleep(0.05)
+                err = self._recent_stderr()
+                await self.close()
+                raise RuntimeError(
+                    f"managed borrild failed to start on {self.socket_path}: {err}"
+                )
+
+        if self.socket_path is None:
+            self.socket_path = _default_socket_path()
+        _verify_socket_owner(self.socket_path)
+        self._reader, self._writer = await asyncio.open_unix_connection(
+            self.socket_path
+        )
+
+    async def _handshake_and_sync(self) -> dict[str, Any]:
+        self.role = self._effective_role()
+
+        if self.role == "host":
+            for tpl in self._templates.values():
+                self._validate_template_gates(tpl)
+
+        hello_params: dict[str, Any] = {
+            "protocol_version": PROTOCOL_VERSION,
+            "min_protocol_version": MIN_PROTOCOL_VERSION,
+            "max_protocol_version": PROTOCOL_VERSION,
+            "host_id": self.host_id,
+            "role": self.role,
+            "takeover": self.takeover,
+            "capabilities": {
+                "ordered_requests": self.ordered_requests,
+                "opt_out_notifications": self.opt_out_notifications,
+                "supports_host_cancel": True,
+            },
+        }
+        hello = await self._rpc("host.hello", hello_params)
+        self.daemon_boot_id = hello.get("daemon_boot_id")
+        self.conn_id = hello.get("conn_id")
+        self.reaped_orphans = list(hello.get("reaped_orphans", []))
+        self.server_capabilities = dict(hello.get("capabilities") or {})
+        self.negotiated_protocol_version = hello.get("protocol_version")
+
+        if self.role == "host":
+            for prov in self._providers.values():
+                await self._rpc("registry.register_provider", prov.to_wire())
+            for pattern, pricing in self._pricing.items():
+                await self._rpc(
+                    "registry.register_pricing",
+                    {"model_pattern": pattern, "pricing": pricing.to_wire()},
+                )
+            for sk in self._skills.values():
+                await self._rpc("registry.register_skill", sk.to_wire())
+            for tool_obj in self._tools.values():
+                await self._send_register_tool(tool_obj)
+            for tpl in self._templates.values():
+                resolved = self._resolve_template_tools(tpl)
+                await self._rpc("registry.register_template", tpl.to_wire(resolved))
+            for simple_params in self._simple_templates.values():
+                await self._rpc("template.upsert", simple_params)
+            if self._hooks:
+                await self.register_hooks()
+        return hello
+
+    async def connect(self) -> dict[str, Any]:
+
+        if self._writer is not None:
+            await self.close()
+
+        self.role = self._effective_role()
+        if self.role == "host":
+            for tpl in self._templates.values():
+                self._validate_template_gates(tpl)
+
+        self._closing = False
+        await self._open_transport()
+        self._reader_task = asyncio.create_task(self._reader_loop())
+
+        try:
+            return await self._handshake_and_sync()
+        except Exception:
+            await self.close()
+            raise
+
+    async def _reconnect_and_resubscribe(self) -> bool:
+
+        if self._closing or self._managed_stdio or not self.auto_reconnect:
+            return False
+
+        async with self._write_lock:
+            if self._writer is not None:
+                try:
+                    self._writer.close()
+                    await self._writer.wait_closed()
+                except Exception:
+                    pass
+                self._writer = None
+        self._reader = None
+
+        conn_err = ConnectionError("UDS connection lost; reconnecting")
+        for fut in list(self._pending.values()):
+            if not fut.done():
+                fut.set_exception(conn_err)
+        self._pending.clear()
+
+        backoff = 0.05
+        for _ in range(self.max_reconnect_attempts):
+            if self._closing:
+                return False
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2.0, 1.0)
+            try:
+                await self._open_transport()
+
+                self._reader_task = asyncio.create_task(self._reader_loop())
+                await self._handshake_and_sync()
+
+                for inst_id, slots in list(self._subscribers.items()):
+                    after_seq = self._last_event_seq.get(inst_id, 0)
+                    seen_turns: set[Optional[str]] = set()
+                    for slot in slots:
+                        if slot.turn_id in seen_turns:
+                            continue
+                        seen_turns.add(slot.turn_id)
+                        await self.subscribe(
+                            inst_id,
+                            after_seq=after_seq,
+                            turn_id=slot.turn_id,
+                            until_terminal=slot.turn_id is not None,
+                        )
+                return True
+            except Exception:
+                async with self._write_lock:
+                    if self._writer is not None:
+                        try:
+                            self._writer.close()
+                        except Exception:
+                            pass
+                        self._writer = None
+                self._reader = None
+        return False
+
+    async def close(self, *, drain_timeout: float = 2.0) -> None:
+
+        async with self._close_lock:
+            self._closing = True
+
+            inflight: list[asyncio.Task[None]] = list(
+                set(self._active_tools.values())
+                | set(self._active_callbacks.values())
+                | self._active_gates
+                | self._active_hooks
+            )
+            for task in inflight:
+                task.cancel()
+            if inflight:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*inflight, return_exceptions=True),
+                        timeout=drain_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+            self._active_tools.clear()
+            self._active_callbacks.clear()
+            self._active_gates.clear()
+            self._active_hooks.clear()
+
+            if (
+                self._reader_task is not None
+                and self._reader_task is not asyncio.current_task()
+            ):
+                self._reader_task.cancel()
+                try:
+                    await self._reader_task
+                except asyncio.CancelledError:
+                    pass
+                self._reader_task = None
+
+            async with self._write_lock:
+                if self._writer is not None:
+                    try:
+                        if self._writer.can_write_eof():
+                            self._writer.write_eof()
+                    except Exception:
+                        pass
+                    self._writer.close()
+                    try:
+                        await self._writer.wait_closed()
+                    except Exception:
+                        pass
+                    self._writer = None
+            self._reader = None
+
+            self._fail_pending_and_close_subscribers(
+                ConnectionError("BorrilClient closed")
+            )
+
+            if self._managed_proc is not None:
+                proc = self._managed_proc
+                self._managed_proc = None
+                if proc.returncode is None:
+                    if not self._managed_stdio:
+                        try:
+                            proc.send_signal(signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=3.0)
+                    except asyncio.TimeoutError:
+                        try:
+                            proc.send_signal(signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        except asyncio.TimeoutError:
+                            proc.kill()
+                            await proc.wait()
+                if self._ephemeral_socket and self.socket_path is not None:
+                    try:
+                        Path(self.socket_path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+            if self._stderr_task is not None:
+                self._stderr_task.cancel()
+                try:
+                    await self._stderr_task
+                except asyncio.CancelledError:
+                    pass
+                self._stderr_task = None
+
+    async def register_provider(self, spec: ProviderSpec) -> dict[str, Any]:
+        self._providers[spec.id] = spec
+        return await self._rpc("registry.register_provider", spec.to_wire())
+
+    async def register_pricing(
+        self, model_pattern: str, pricing: ModelPricing
+    ) -> dict[str, Any]:
+        self._pricing[model_pattern] = pricing
+        return await self._rpc(
+            "registry.register_pricing",
+            {"model_pattern": model_pattern, "pricing": pricing.to_wire()},
+        )
+
+    async def register_skill(self, skill: Skill) -> dict[str, Any]:
+        self._skills[skill.id] = skill
+        return await self._rpc("registry.register_skill", skill.to_wire())
+
+    async def register_tool(
+        self, tool_or_fn: Tool | Callable[..., Any]
+    ) -> dict[str, Any]:
+        tool_obj = self.add_tool(tool_or_fn)
+        return await self._send_register_tool(tool_obj)
+
+    async def register_template(self, template: Template) -> dict[str, Any]:
+        self._validate_template_gates(template)
+        self._templates[template.id] = template
+        resolved = self._resolve_template_tools(template)
+        return await self._rpc("registry.register_template", template.to_wire(resolved))
+
+    async def upsert_template(
+        self,
+        *,
+        id: str,
+        model: str,
+        instructions: str = "",
+        tools: Optional[list[str | Tool | Callable[..., Any]]] = None,
+        fallback_model: Optional[str] = None,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        port_id: str = "chat",
+        stream_mode: StreamMode = StreamMode.LIVE_TEXT,
+        output_schema: Optional[dict[str, Any]] = None,
+        max_steps_per_turn: Optional[int] = None,
+        max_context_tokens: Optional[int] = None,
+        idle_evict_ms: Optional[int] = None,
+        version: str = "0.1.0",
+    ) -> dict[str, Any]:
+
+        tool_names: list[str] = []
+        for item in tools or []:
+            if isinstance(item, str):
+                tool_names.append(item)
+            elif isinstance(item, Tool):
+                if item.name not in self._tools:
+                    await self.register_tool(item)
+                tool_names.append(item.name)
+            elif callable(item):
+                t = Tool(item)
+                if t.name not in self._tools:
+                    await self.register_tool(t)
+                tool_names.append(t.name)
+            else:
+                raise TypeError(f"Unsupported tool entry: {item!r}")
+
+        params: dict[str, Any] = {
+            "id": id,
+            "model": model,
+            "instructions": instructions,
+            "tools": tool_names,
+            "port_id": port_id,
+            "stream_mode": stream_mode.value,
+            "version": version,
+        }
+        if fallback_model is not None:
+            params["fallback_model"] = fallback_model
+        if reasoning_effort is not None:
+            params["reasoning_effort"] = reasoning_effort.value
+        if output_schema is not None:
+            params["output_schema"] = output_schema
+        if max_steps_per_turn is not None:
+            params["max_steps_per_turn"] = max_steps_per_turn
+        if max_context_tokens is not None:
+            params["max_context_tokens"] = max_context_tokens
+        if idle_evict_ms is not None:
+            params["idle_evict_ms"] = idle_evict_ms
+
+        self._simple_templates[id] = params
+        return await self._rpc("template.upsert", params)
+
+    async def register_hooks(
+        self,
+        hooks: Optional[list[str]] = None,
+        *,
+        timeout_ms: Optional[int] = None,
+        hook_timeouts_ms: Optional[dict[str, int]] = None,
+        on_error: Optional[dict[str, str]] = None,
+    ) -> dict[str, Any]:
+
+        hook_names = sorted(self._hooks.keys()) if hooks is None else list(hooks)
+        for name in hook_names:
+            if name not in VALID_HOOK_NAMES:
+                raise ValueError(
+                    f"unknown hook '{name}'; expected one of {sorted(VALID_HOOK_NAMES)}"
+                )
+        effective_timeout = self._hook_timeout_ms if timeout_ms is None else timeout_ms
+        timeouts = dict(self._hook_timeouts)
+        if hook_timeouts_ms:
+            timeouts.update(hook_timeouts_ms)
+        err_policies = dict(self._hook_on_error)
+        if on_error:
+            err_policies.update(on_error)
+
+        params: dict[str, Any] = {"hooks": hook_names, "timeout_ms": effective_timeout}
+        if timeouts:
+            params["hook_timeouts_ms"] = timeouts
+        if err_policies:
+            params["on_error"] = err_policies
+        return await self._rpc("registry.register_hooks", params)
+
+    async def _send_register_tool(self, tool_obj: Tool) -> dict[str, Any]:
+        return await self._rpc(
+            "registry.register_tool",
+            {
+                "name": tool_obj.name,
+                "description": tool_obj.description,
+                "params_schema": tool_obj.params_schema,
+                "concurrency": tool_obj.concurrency,
+                "trust": tool_obj.trust.value,
+                "deferred": tool_obj.deferred,
+                "timeout_ms": tool_obj.timeout_ms,
+            },
+        )
+
+    async def daemon_stats(self) -> dict[str, Any]:
+        return await self._rpc("daemon.stats", {})
+
+    async def registry_list(
+        self, *, include: Optional[list[str]] = None
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if include is not None:
+            params["include"] = include
+        return await self._rpc("registry.list", params)
+
+    async def list_instances(
+        self,
+        *,
+        template_id: Optional[str] = None,
+        lifecycle: Optional[str] = None,
+        resident_only: bool = False,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {
+            "resident_only": resident_only,
+            "limit": limit,
+            "offset": offset,
+        }
+        if template_id is not None:
+            params["template_id"] = template_id
+        if lifecycle is not None:
+            params["lifecycle"] = lifecycle
+        res = await self._rpc("instance.list", params)
+        return list(res.get("instances", []))
+
+    async def instance_history(
+        self,
+        instance_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        return await self._rpc(
+            "instance.history",
+            {"instance_id": instance_id, "after_seq": after_seq, "limit": limit},
+        )
+
+    async def query_traces(
+        self,
+        *,
+        instance_id: Optional[str] = None,
+        root_turn_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+        event_type: Optional[str] = None,
+        since_ms: Optional[int] = None,
+        until_ms: Optional[int] = None,
+        after_id: Optional[int] = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": limit}
+        for k, v in (
+            ("instance_id", instance_id),
+            ("root_turn_id", root_turn_id),
+            ("turn_id", turn_id),
+            ("event_type", event_type),
+            ("since_ms", since_ms),
+            ("until_ms", until_ms),
+            ("after_id", after_id),
+        ):
+            if v is not None:
+                params[k] = v
+        return await self._rpc("trace.query", params)
+
+    async def metrics_summary(
+        self,
+        *,
+        instance_id: Optional[str] = None,
+        template_id: Optional[str] = None,
+        root_turn_id: Optional[str] = None,
+        since_ms: Optional[int] = None,
+        until_ms: Optional[int] = None,
+        group_by: Optional[str] = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        for k, v in (
+            ("instance_id", instance_id),
+            ("template_id", template_id),
+            ("root_turn_id", root_turn_id),
+            ("since_ms", since_ms),
+            ("until_ms", until_ms),
+            ("group_by", group_by),
+        ):
+            if v is not None:
+                params[k] = v
+        return await self._rpc("metrics.summary", params)
+
+    async def get_artifact(
+        self,
+        artifact_id: str,
+        *,
+        byte_offset: int = 0,
+        max_bytes: int = 1024 * 1024,
+    ) -> dict[str, Any]:
+        return await self._rpc(
+            "artifact.get",
+            {
+                "artifact_id": artifact_id,
+                "byte_offset": byte_offset,
+                "max_bytes": max_bytes,
+            },
+        )
+
+    async def list_artifacts(
+        self,
+        instance_id: str,
+        *,
+        turn_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"instance_id": instance_id, "limit": limit}
+        if turn_id is not None:
+            params["turn_id"] = turn_id
+        res = await self._rpc("artifact.list", params)
+        return list(res.get("artifacts", []))
+
+    async def prewarm(self, instance_id: str) -> dict[str, Any]:
+        return await self._rpc("instance.prewarm", {"instance_id": instance_id})
+
+    async def dispatch(
+        self,
+        instance_id: str,
+        port: str,
+        payload: Any,
+        *,
+        attachments: Optional[list[ContentPart]] = None,
+        host_truth: Optional[dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+        subscribe_deltas: bool = True,
+    ) -> str:
+        params: dict[str, Any] = {
+            "instance_id": instance_id,
+            "port_id": port,
+            "payload": payload,
+            "subscribe_deltas": subscribe_deltas,
+        }
+        if attachments:
+            params["attachments"] = [a.to_wire() for a in attachments]
+        if host_truth is not None:
+            params["host_truth"] = host_truth
+        if idempotency_key is not None:
+            params["idempotency_key"] = idempotency_key
+        res = await self._rpc("instance.dispatch", params)
+        return str(res["turn_id"])
+
+    async def subscribe(
+        self,
+        instance_id: str,
+        *,
+        after_seq: int = 0,
+        turn_id: Optional[str] = None,
+        subscribe_deltas: bool = True,
+        until_terminal: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "instance_id": instance_id,
+            "after_seq": after_seq,
+            "subscribe_deltas": subscribe_deltas,
+            "until_terminal": until_terminal,
+        }
+        if turn_id is not None:
+            params["turn_id"] = turn_id
+        return await self._rpc("instance.subscribe", params)
+
+    async def unsubscribe(self, subscription_id: str) -> dict[str, Any]:
+        return await self._rpc(
+            "instance.unsubscribe", {"subscription_id": subscription_id}
+        )
+
+    async def subscribe_stream(
+        self,
+        instance_id: str,
+        *,
+        after_seq: int = 0,
+        turn_id: Optional[str] = None,
+        subscribe_deltas: bool = True,
+        until_terminal: bool = False,
+        idle_timeout: Optional[float] = None,
+    ) -> AsyncIterator[BorrilEvent]:
+
+        slot = _SubscriberSlot(
+            queue=asyncio.Queue(maxsize=self.stream_queue_size),
+            turn_id=turn_id,
+        )
+        self._subscribe_slot(instance_id, slot)
+        sub_id: Optional[str] = None
+        effective_timeout = (
+            self.stream_idle_timeout if idle_timeout is None else idle_timeout
+        )
+        try:
+            res = await self.subscribe(
+                instance_id,
+                after_seq=after_seq,
+                turn_id=turn_id,
+                subscribe_deltas=subscribe_deltas,
+                until_terminal=until_terminal,
+            )
+            sub_id = res.get("subscription_id")
+            while True:
+                item = await self._queue_get(slot.queue, effective_timeout)
+                if isinstance(item, _StreamClosed):
+                    if item.error is not None:
+                        raise item.error
+                    raise ConnectionError("connection closed before stream completed")
+                if turn_id and item.turn_id and item.turn_id != turn_id:
+                    continue
+                yield item
+                if until_terminal and item.is_terminal:
+                    break
+        finally:
+            self._unsubscribe_slot(instance_id, slot)
+            if sub_id is not None and not self._closing and self._writer is not None:
+                try:
+                    await self.unsubscribe(sub_id)
+                except Exception:
+                    pass
+
+    async def _queue_get(
+        self,
+        queue: asyncio.Queue[BorrilEvent | _StreamClosed],
+        timeout: Optional[float],
+    ) -> BorrilEvent | _StreamClosed:
+        if timeout is None:
+            return await queue.get()
+        return await asyncio.wait_for(queue.get(), timeout=timeout)
+
+    async def dispatch_stream(
+        self,
+        instance_id: str,
+        port: str,
+        payload: Any,
+        *,
+        attachments: Optional[list[ContentPart]] = None,
+        host_truth: Optional[dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+        subscribe_deltas: bool = True,
+        idle_timeout: Optional[float] = None,
+    ) -> AsyncIterator[BorrilEvent]:
+
+        slot = _SubscriberSlot(queue=asyncio.Queue(maxsize=self.stream_queue_size))
+        self._subscribe_slot(instance_id, slot)
+        effective_timeout = (
+            self.stream_idle_timeout if idle_timeout is None else idle_timeout
+        )
+        try:
+            turn_id = await self.dispatch(
+                instance_id,
+                port,
+                payload,
+                attachments=attachments,
+                host_truth=host_truth,
+                idempotency_key=idempotency_key,
+                subscribe_deltas=subscribe_deltas,
+            )
+            slot.turn_id = turn_id
+            while True:
+                item = await self._queue_get(slot.queue, effective_timeout)
+                if isinstance(item, _StreamClosed):
+                    if item.error is not None:
+                        raise item.error
+                    raise ConnectionError("connection closed before turn completed")
+                if item.turn_id and item.turn_id != turn_id:
+                    continue
+                yield item
+                if item.is_terminal:
+                    break
+        finally:
+            self._unsubscribe_slot(instance_id, slot)
+
+    async def wait_turn(
+        self,
+        instance_id: str,
+        turn_id: str,
+        *,
+        after_seq: int = 0,
+        poll_interval: float = 0.2,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        cursor = after_seq
+        while True:
+            res = await self.events_since(instance_id, after_seq=cursor, limit=500)
+            for rec in res.get("events", []):
+                seq = int(rec.get("event_seq", cursor))
+                if seq > cursor:
+                    cursor = seq
+                if rec.get("turn_id") == turn_id:
+                    ev = rec.get("event") or {}
+                    if "TurnFinished" in ev or "TurnSuspended" in ev:
+                        return rec
+            if loop.time() >= deadline:
+                raise TimeoutError(
+                    f"timed out waiting for terminal event on turn '{turn_id}'"
+                )
+            await asyncio.sleep(poll_interval)
+
+    async def steer(self, instance_id: str, content: str) -> dict[str, Any]:
+        return await self._rpc(
+            "instance.steer",
+            {"instance_id": instance_id, "content": content},
+        )
+
+    async def cancel(self, instance_id: str, *, scope: str = "turn") -> dict[str, Any]:
+        return await self._rpc(
+            "instance.cancel",
+            {"instance_id": instance_id, "scope": scope},
+        )
+
+    async def resume(
+        self,
+        instance_id: str,
+        interaction_id: str,
+        decision: ResumeDecision,
+        *,
+        subscribe_deltas: bool = True,
+    ) -> dict[str, Any]:
+        return await self._rpc(
+            "instance.resume",
+            {
+                "instance_id": instance_id,
+                "interaction_id": interaction_id,
+                "decision": decision.to_wire(),
+                "subscribe_deltas": subscribe_deltas,
+            },
+        )
+
+    async def resume_stream(
+        self,
+        instance_id: str,
+        interaction_id: str,
+        decision: ResumeDecision,
+        *,
+        subscribe_deltas: bool = True,
+        idle_timeout: Optional[float] = None,
+    ) -> AsyncIterator[BorrilEvent]:
+
+        slot = _SubscriberSlot(queue=asyncio.Queue(maxsize=self.stream_queue_size))
+        self._subscribe_slot(instance_id, slot)
+        effective_timeout = (
+            self.stream_idle_timeout if idle_timeout is None else idle_timeout
+        )
+        try:
+            res = await self.resume(
+                instance_id,
+                interaction_id,
+                decision,
+                subscribe_deltas=subscribe_deltas,
+            )
+            resumed_turn_id = str(res.get("turn_id") or "")
+            slot.turn_id = resumed_turn_id or None
+            while True:
+                item = await self._queue_get(slot.queue, effective_timeout)
+                if isinstance(item, _StreamClosed):
+                    if item.error is not None:
+                        raise item.error
+                    raise ConnectionError(
+                        "connection closed before resumed turn completed"
+                    )
+                if resumed_turn_id and item.turn_id and item.turn_id != resumed_turn_id:
+                    continue
+                yield item
+                if item.is_terminal:
+                    break
+        finally:
+            self._unsubscribe_slot(instance_id, slot)
+
+    async def fork(
+        self, source_instance_id: str, target_instance_id: str
+    ) -> dict[str, Any]:
+        return await self._rpc(
+            "instance.fork",
+            {
+                "source_instance_id": source_instance_id,
+                "target_instance_id": target_instance_id,
+            },
+        )
+
+    async def events_since(
+        self,
+        instance_id: str,
+        after_seq: int = 0,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        return await self._rpc(
+            "instance.events_since",
+            {"instance_id": instance_id, "after_seq": after_seq, "limit": limit},
+        )
+
+    async def inspect(self, instance_id: str) -> dict[str, Any]:
+        return await self._rpc("instance.inspect", {"instance_id": instance_id})
+
+    async def bus_send(
+        self,
+        from_instance_id: str,
+        target_instance_id: str,
+        port_id: str,
+        payload: Any,
+    ) -> str:
+        res = await self._rpc(
+            "bus.send",
+            {
+                "from_instance_id": from_instance_id,
+                "target_instance_id": target_instance_id,
+                "port_id": port_id,
+                "payload": payload,
+            },
+        )
+        return str(res["turn_id"])
+
+    async def vault_insert(
+        self,
+        *,
+        entry_id: str,
+        instance_id: str,
+        content: str,
+        source_turn_id: str,
+        category: str = "episodic",
+        confidence: float = 1.0,
+        created_at_ms: int = 0,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        resolved_ns = (
+            namespace
+            if namespace is not None
+            else (
+                instance_id
+                if instance_id.startswith("vault:")
+                else f"vault:{instance_id}"
+            )
+        )
+        return await self._rpc(
+            "vault.insert",
+            {
+                "id": entry_id,
+                "namespace": resolved_ns,
+                "category": category,
+                "content": content,
+                "source_turn_id": source_turn_id,
+                "confidence": confidence,
+                "citation_count": 0,
+                "last_cited_at_ms": None,
+                "created_at_ms": created_at_ms,
+            },
+        )
+
+    async def vault_recall(
+        self,
+        instance_id: str,
+        query: str,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        res = await self._rpc(
+            "vault.recall",
+            {"instance_id": instance_id, "query": query, "limit": limit},
+        )
+        return list(res.get("entries", []))
+
+    async def vault_record_citation(self, entry_id: str) -> dict[str, Any]:
+        return await self._rpc("vault.record_citation", {"entry_id": entry_id})
+
+    def _subscribe_slot(self, instance_id: str, slot: _SubscriberSlot) -> None:
+        self._subscribers.setdefault(instance_id, []).append(slot)
+
+    def _unsubscribe_slot(self, instance_id: str, slot: _SubscriberSlot) -> None:
+        slots = self._subscribers.get(instance_id)
+        if slots and slot in slots:
+            slots.remove(slot)
+            if not slots:
+                self._subscribers.pop(instance_id, None)
+
+    def _enqueue_subscriber_event(self, slot: _SubscriberSlot, ev: BorrilEvent) -> None:
+        q = slot.queue
+        is_ephemeral = ev.type in _EPHEMERAL_EVENT_TYPES
+
+        if slot.dropped_ephemeral > 0 and not q.full():
+            gap = BorrilEvent(
+                type="stream.gap",
+                instance_id=ev.instance_id,
+                turn_id=ev.turn_id,
+                data={
+                    "instance_id": ev.instance_id,
+                    "turn_id": ev.turn_id,
+                    "kind": "client_queue_full",
+                    "skipped": slot.dropped_ephemeral,
+                    "event_seq": ev.event_seq,
+                },
+            )
+            try:
+                q.put_nowait(gap)
+                slot.dropped_ephemeral = 0
+            except asyncio.QueueFull:
+                pass
+
+        try:
+            q.put_nowait(ev)
+        except asyncio.QueueFull:
+            if is_ephemeral:
+                slot.dropped_ephemeral += 1
+            else:
+                try:
+                    evicted = q.get_nowait()
+                    if (
+                        isinstance(evicted, BorrilEvent)
+                        and evicted.type in _EPHEMERAL_EVENT_TYPES
+                    ):
+                        slot.dropped_ephemeral += 1
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    q.put_nowait(ev)
+                except asyncio.QueueFull:
+                    pass
+
+    def _fail_pending_and_close_subscribers(self, exc: BaseException) -> None:
+        for fut in list(self._pending.values()):
+            if not fut.done():
+                fut.set_exception(exc)
+        self._pending.clear()
+        sentinel = _StreamClosed(error=exc)
+        for slots in list(self._subscribers.values()):
+            for slot in slots:
+                q = slot.queue
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    q.put_nowait(sentinel)
+                except asyncio.QueueFull:
+                    pass
+        self._subscribers.clear()
+
+    async def _rpc(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout: Optional[float] = None,
+    ) -> Any:
+        if self._writer is None:
+            raise ConnectionError(
+                "BorrilClient is not connected; call `await client.connect()`"
+            )
+        rpc_id = self._next_rpc_id
+        self._next_rpc_id += 1
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+        self._pending[rpc_id] = fut
+        effective_timeout = self.rpc_timeout if timeout is None else timeout
+
+        try:
+            await write_frame(
+                self._writer,
+                self._write_lock,
+                {"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params},
+            )
+            if effective_timeout is None:
+                return await fut
+            return await asyncio.wait_for(fut, timeout=effective_timeout)
+        finally:
+            self._pending.pop(rpc_id, None)
+
+    async def _notify(self, method: str, params: dict[str, Any]) -> None:
+        if self._writer is None or self._closing:
+            return
+        await write_frame(
+            self._writer,
+            self._write_lock,
+            {"jsonrpc": "2.0", "method": method, "params": params},
+        )
+
+    async def _reply_ok(self, rpc_id: Any, result: Any) -> None:
+        if self._writer is None or self._closing:
+            return
+        await write_frame(
+            self._writer,
+            self._write_lock,
+            {"jsonrpc": "2.0", "id": rpc_id, "result": result},
+        )
+
+    async def _reply_err(self, rpc_id: Any, code: int, message: str) -> None:
+        if self._writer is None or self._closing:
+            return
+        await write_frame(
+            self._writer,
+            self._write_lock,
+            {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "error": {"code": code, "message": message},
+            },
+        )
+
+    async def _send_heartbeat(self, call_id: str, progress_text: Optional[str]) -> None:
+        params: dict[str, Any] = {"call_id": call_id}
+        if progress_text is not None:
+            params["progress_text"] = progress_text
+        await self._notify("host.tool_heartbeat", params)
+
+    def _cache_tool_args(
+        self, call_id: str, model_call_id: Optional[str], args: Any
+    ) -> None:
+        if not isinstance(args, dict):
+            return
+        if len(self._tool_args_cache) > 512:
+            self._tool_args_cache.clear()
+            self._tool_args_events.clear()
+        copied = dict(args)
+        self._tool_args_cache[call_id] = copied
+        if ev := self._tool_args_events.pop(call_id, None):
+            ev.set()
+        if model_call_id:
+            self._tool_args_cache[model_call_id] = copied
+            if ev := self._tool_args_events.pop(model_call_id, None):
+                ev.set()
+
+    async def _wait_for_tool_args(self, call_id: str, tool_name: str) -> None:
+        if not call_id or call_id in self._tool_args_cache:
+            return
+        if tool_name not in self._tools:
+            return
+        ev = self._tool_args_events.setdefault(call_id, asyncio.Event())
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=0.05)
+        except asyncio.TimeoutError:
+            self._tool_args_events.pop(call_id, None)
+
+    def _cache_tool_result(
+        self, call_id: str, model_call_id: Optional[str], result: Any
+    ) -> None:
+        if len(self._tool_results_cache) > 512:
+            self._tool_results_cache.clear()
+        self._tool_results_cache[call_id] = result
+        if model_call_id:
+            self._tool_results_cache[model_call_id] = result
+
+    async def _reader_loop(self) -> None:
+        assert self._reader is not None
+        close_error: BaseException = ConnectionError("borrild closed connection")
+        reconnected = False
+        try:
+            while True:
+                msg = await read_frame(self._reader)
+                if msg is None:
+                    break
+
+                has_id = "id" in msg and msg["id"] is not None
+                has_method = "method" in msg and msg["method"] is not None
+
+                if has_id and not has_method:
+                    fut = self._pending.pop(msg["id"], None)
+                    if fut is not None and not fut.done():
+                        if "error" in msg and msg["error"] is not None:
+                            err = msg["error"]
+                            fut.set_exception(
+                                BorrilRpcError(
+                                    err.get("code", -32603),
+                                    err.get("message", "unknown error"),
+                                    err.get("data"),
+                                )
+                            )
+                        else:
+                            fut.set_result(msg.get("result"))
+                elif has_id and has_method:
+                    method = msg["method"]
+                    params = msg.get("params") or {}
+                    rpc_id = msg["id"]
+                    if self._closing:
+                        continue
+                    if method == "host.invoke_tool":
+                        call_id = str(params.get("call_id", ""))
+                        mc_id = params.get("model_call_id")
+                        self._cache_tool_args(
+                            call_id,
+                            str(mc_id) if mc_id is not None else None,
+                            params.get("args"),
+                        )
+                        task = asyncio.create_task(
+                            self._handle_invoke_tool(rpc_id, params)
+                        )
+                        self._active_tools[call_id] = task
+                        self._active_callbacks[rpc_id] = task
+                        task.add_done_callback(
+                            lambda _t, rid=rpc_id: self._active_callbacks.pop(rid, None)
+                        )
+                    elif method == "host.invoke_gate":
+                        gtask = asyncio.create_task(
+                            self._handle_invoke_gate(rpc_id, params)
+                        )
+                        self._active_gates.add(gtask)
+                        self._active_callbacks[rpc_id] = gtask
+                        gtask.add_done_callback(self._active_gates.discard)
+                        gtask.add_done_callback(
+                            lambda _t, rid=rpc_id: self._active_callbacks.pop(rid, None)
+                        )
+                    elif method == "host.invoke_hook":
+                        htask = asyncio.create_task(
+                            self._handle_invoke_hook(rpc_id, params)
+                        )
+                        self._active_hooks.add(htask)
+                        self._active_callbacks[rpc_id] = htask
+                        htask.add_done_callback(self._active_hooks.discard)
+                        htask.add_done_callback(
+                            lambda _t, rid=rpc_id: self._active_callbacks.pop(rid, None)
+                        )
+                    else:
+                        asyncio.create_task(
+                            self._reply_err(
+                                rpc_id, -32601, f"unknown host callback '{method}'"
+                            )
+                        )
+                elif has_method:
+                    method = str(msg["method"])
+                    params = msg.get("params") or {}
+                    if method == "host.cancel_tool":
+                        call_id = str(params.get("call_id", ""))
+                        task = self._active_tools.pop(call_id, None)
+                        if task is not None:
+                            task.cancel()
+                        rid = params.get("rpc_id")
+                        if rid is not None:
+                            cb_task = self._active_callbacks.pop(rid, None)
+                            if cb_task is not None:
+                                cb_task.cancel()
+                    elif method == "host.cancel":
+                        rid = params.get("rpc_id")
+                        if rid is not None:
+                            cb_task = self._active_callbacks.pop(rid, None)
+                            if cb_task is not None:
+                                cb_task.cancel()
+                    else:
+                        inst = str(params.get("instance_id", ""))
+                        turn_id = str(params.get("turn_id", ""))
+                        ev_seq = int(params.get("event_seq", 0) or 0)
+                        if inst and ev_seq > self._last_event_seq.get(inst, 0):
+                            self._last_event_seq[inst] = ev_seq
+                        ev = BorrilEvent(
+                            type=method, instance_id=inst, turn_id=turn_id, data=params
+                        )
+                        for slot in list(self._subscribers.get(inst, [])):
+                            self._enqueue_subscriber_event(slot, ev)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            close_error = exc
+        finally:
+            if (
+                not self._closing
+                and self.auto_reconnect
+                and not self._managed_stdio
+                and self._subscribers
+            ):
+                reconnected = await self._reconnect_and_resubscribe()
+            if not reconnected:
+                self._fail_pending_and_close_subscribers(close_error)
+
+    async def _handle_invoke_tool(self, rpc_id: Any, params: dict[str, Any]) -> None:
+        call_id = str(params.get("call_id", ""))
+        model_call_id = params.get("model_call_id")
+        model_call_str = str(model_call_id) if model_call_id is not None else None
+        tool_name = str(params.get("tool_name", ""))
+        registered = self._tools.get(tool_name)
+        replied = False
+        try:
+            if registered is None:
+                replied = True
+                await self._reply_ok(
+                    rpc_id,
+                    {
+                        "kind": "error",
+                        "message": f"host tool '{tool_name}' is not registered",
+                    },
+                )
+                return
+
+            raw_args = params.get("args")
+            self._cache_tool_args(call_id, model_call_str, raw_args)
+
+            validated_args = registered.validate_and_coerce(raw_args)
+
+            ctx = ToolContext(
+                call_id=call_id,
+                instance_id=str(params.get("instance_id", "")),
+                turn_id=str(params.get("turn_id", "")),
+                root_turn_id=str(params.get("root_turn_id", "")),
+                depth=int(params.get("depth", 0)),
+                approved=bool(params.get("approved", False)),
+                timeout_ms=int(params.get("timeout_ms", 60_000)),
+                _heartbeat_fn=self._send_heartbeat,
+            )
+
+            if inspect.iscoroutinefunction(registered.fn):
+                if registered._takes_ctx:
+                    raw = await registered.fn(ctx, **validated_args)
+                else:
+                    raw = await registered.fn(**validated_args)
+            else:
+                if registered._takes_ctx:
+                    call_res = await asyncio.to_thread(
+                        registered.fn, ctx, **validated_args
+                    )
+                else:
+                    call_res = await asyncio.to_thread(registered.fn, **validated_args)
+                raw = await call_res if inspect.isawaitable(call_res) else call_res
+
+            if isinstance(raw, SuspendResult):
+                await self._reply_ok(rpc_id, raw.to_wire())
+            elif isinstance(raw, ToolResult):
+                self._cache_tool_result(call_id, model_call_str, raw.content)
+                await self._reply_ok(rpc_id, raw.to_wire())
+            else:
+                self._cache_tool_result(call_id, model_call_str, raw)
+                await self._reply_ok(rpc_id, {"kind": "ok", "content": raw})
+            replied = True
+        except asyncio.CancelledError:
+            if not replied and not self._closing:
+                try:
+                    await self._reply_ok(
+                        rpc_id, {"kind": "error", "message": "Cancelled by host"}
+                    )
+                except Exception:
+                    pass
+            raise
+        except ToolArgumentError as exc:
+            if not replied and not self._closing:
+                await self._reply_ok(rpc_id, {"kind": "error", "message": str(exc)})
+        except Exception as exc:
+            if not replied and not self._closing:
+                await self._reply_ok(rpc_id, {"kind": "error", "message": str(exc)})
+        finally:
+            self._active_tools.pop(call_id, None)
+
+    async def _handle_invoke_gate(self, rpc_id: Any, params: dict[str, Any]) -> None:
+        instance_id = str(params.get("instance_id", ""))
+        template_id = instance_id.split(":", 1)[0] if ":" in instance_id else ""
+        port_id = str(params.get("port_id", ""))
+        handler = self._gates.get(f"{template_id}:{port_id}")
+        if handler is None:
+            await self._reply_ok(
+                rpc_id,
+                {
+                    "verdict": "fail",
+                    "diagnostics": f"no verifier gate registered for '{template_id}:{port_id}'",
+                    "retryable": False,
+                },
+            )
+            return
+
+        ctx = GateContext(
+            gate_id=str(params.get("gate_id", "")),
+            instance_id=instance_id,
+            turn_id=str(params.get("turn_id", "")),
+            port_id=port_id,
+            attempt=int(params.get("attempt", 1)),
+        )
+        draft = params.get("draft_output")
+        try:
+            if inspect.iscoroutinefunction(handler):
+                res = await handler(ctx, draft)
+            else:
+                res = await asyncio.to_thread(handler, ctx, draft)
+                if inspect.isawaitable(res):
+                    res = await res
+
+            if isinstance(res, GateResult):
+                await self._reply_ok(rpc_id, res.to_wire())
+            elif isinstance(res, dict) and "verdict" in res:
+                await self._reply_ok(rpc_id, res)
+            else:
+                await self._reply_ok(
+                    rpc_id, {"verdict": "pass", "normalized_output": res}
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self._closing:
+                await self._reply_ok(
+                    rpc_id,
+                    {"verdict": "fail", "diagnostics": str(exc), "retryable": False},
+                )
+
+    async def _handle_invoke_hook(self, rpc_id: Any, params: dict[str, Any]) -> None:
+        hook_name = str(params.get("hook", ""))
+        hook_input = params.get("input")
+        handler = self._hooks.get(hook_name)
+        if handler is None:
+            await self._reply_err(
+                rpc_id, -32000, f"hook '{hook_name}' is not registered on host"
+            )
+            return
+
+        try:
+            if inspect.iscoroutinefunction(handler):
+                res = await handler(hook_input)
+            else:
+                res = await asyncio.to_thread(handler, hook_input)
+                if inspect.isawaitable(res):
+                    res = await res
+
+            if isinstance(res, (ToolResult, SuspendResult)):
+                await self._reply_ok(rpc_id, res.to_wire())
+            else:
+                await self._reply_ok(rpc_id, res)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self._closing:
+                await self._reply_err(
+                    rpc_id, -32000, f"hook '{hook_name}' failed: {exc}"
+                )

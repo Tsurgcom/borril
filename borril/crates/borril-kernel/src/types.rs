@@ -1,0 +1,597 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct InstanceId {
+    pub template_id: String,
+    pub key: String,
+}
+
+impl InstanceId {
+    pub fn new(template_id: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            template_id: template_id.into(),
+            key: key.into(),
+        }
+    }
+
+    pub fn canonical(&self) -> String {
+        format!("{}:{}", self.template_id, self.key)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SenderRef {
+    Host,
+    Instance(InstanceId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConcurrencyClass {
+    ReadOnlyParallel,
+    Exclusive,
+    ResourceKeyed(String),
+}
+
+impl ConcurrencyClass {
+    pub fn is_speculatively_pipelineable(&self) -> bool {
+        matches!(self, Self::ReadOnlyParallel)
+    }
+
+    pub fn is_mutating(&self) -> bool {
+        !matches!(self, Self::ReadOnlyParallel)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrustLevel {
+    Trusted,
+    UntrustedExternal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamMode {
+    LiveText,
+    BufferedGated,
+    LiveWithRollback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StopReason {
+    EndTurn,
+    ToolUse,
+    Length,
+    ContentFilter,
+    Aborted,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u32,
+    pub cached_read_tokens: u32,
+    pub cache_write_tokens: u32,
+    pub output_tokens: u32,
+    pub reasoning_tokens: u32,
+}
+
+impl TokenUsage {
+    pub fn accumulate(&mut self, other: &TokenUsage) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.cached_read_tokens = self
+            .cached_read_tokens
+            .saturating_add(other.cached_read_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
+    }
+
+    pub fn uncached_input_tokens(&self) -> u32 {
+        self.input_tokens.saturating_sub(
+            self.cached_read_tokens
+                .saturating_add(self.cache_write_tokens),
+        )
+    }
+
+    pub fn cache_hit_rate(&self) -> f64 {
+        if self.input_tokens == 0 {
+            0.0
+        } else {
+            (self.cached_read_tokens as f64 / self.input_tokens as f64).clamp(0.0, 1.0)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    None,
+    Low,
+    Medium,
+    High,
+    Max,
+    Adaptive,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text {
+        text: String,
+    },
+    Image {
+        media_type: String,
+        data_or_url: String,
+    },
+    Document {
+        media_type: String,
+        data_or_url: String,
+        #[serde(default)]
+        filename: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningBlock {
+    pub provider_kind: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+    #[serde(default)]
+    pub encrypted_content: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRef {
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelPolicy {
+    pub primary: ModelRef,
+    pub utility: Option<ModelRef>,
+    pub fallback: Option<ModelRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SealPolicy {
+    PruneOnly,
+    PruneThenSeal {
+        min_dirty_tokens: u32,
+        min_dirty_turns: u32,
+        cache_ttl_margin_secs: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FragmentRole {
+    System,
+    Developer,
+    User,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FragmentProvenance {
+    Harness,
+    Host,
+    Tool,
+    User,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FragmentKind {
+    TurnAborted,
+    GateFeedback,
+    HostTruthDiff,
+    ProfileUpdate,
+    VaultRecall,
+    CompactionSummary,
+    CurrentTime,
+    Custom(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextFragment {
+    pub kind: FragmentKind,
+    pub role: FragmentRole,
+    pub provenance: FragmentProvenance,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionReason {
+    Threshold,
+    Overflow,
+    Manual,
+}
+
+fn default_compact_reserve() -> u32 {
+    16_384
+}
+
+fn default_compact_keep_recent() -> u32 {
+    20_000
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetPolicy {
+    pub max_steps_per_turn: u32,
+    pub max_model_retries: u8,
+    pub max_context_tokens: u32,
+    pub max_turn_tokens: Option<u32>,
+    #[serde(default)]
+    pub collapse_tools_older_than_turns: Option<u32>,
+    #[serde(default = "default_compact_reserve")]
+    pub compact_reserve_tokens: u32,
+    #[serde(default = "default_compact_keep_recent")]
+    pub compact_keep_recent_tokens: u32,
+    #[serde(default = "default_true")]
+    pub compaction_enabled: bool,
+    pub idle_evict_ms: u64,
+    #[serde(default)]
+    pub usable_context_percent: Option<u8>,
+}
+
+impl BudgetPolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_steps_per_turn == 0 {
+            return Err("budget_policy.max_steps_per_turn must be >= 1".into());
+        }
+        if self.max_context_tokens == 0 {
+            return Err("budget_policy.max_context_tokens must be >= 1".into());
+        }
+        if self.compact_reserve_tokens >= self.max_context_tokens {
+            return Err(format!(
+                "budget_policy.compact_reserve_tokens ({}) must be < max_context_tokens ({})",
+                self.compact_reserve_tokens, self.max_context_tokens
+            ));
+        }
+        let threshold = self.max_context_tokens - self.compact_reserve_tokens;
+        if self.compaction_enabled && self.compact_keep_recent_tokens >= threshold {
+            return Err(format!(
+                "budget_policy.compact_keep_recent_tokens ({}) must be < max_context_tokens - compact_reserve_tokens ({threshold}); otherwise compaction can never cut",
+                self.compact_keep_recent_tokens
+            ));
+        }
+        if let Some(pct) = self.usable_context_percent
+            && !(1..=100).contains(&pct)
+        {
+            return Err(format!(
+                "budget_policy.usable_context_percent ({pct}) must be within 1..=100"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn effective_context_window(&self, model_context_window: Option<u32>) -> u32 {
+        match model_context_window.filter(|w| *w > 0) {
+            Some(model_win) => self.max_context_tokens.min(model_win),
+            None => self.max_context_tokens,
+        }
+    }
+
+    pub fn effective_compaction_threshold(&self, model_context_window: Option<u32>) -> u32 {
+        let window = self.effective_context_window(model_context_window);
+        let hard = window.saturating_sub(self.compact_reserve_tokens);
+        match self.usable_context_percent {
+            Some(pct) => {
+                let clamped = u64::from(pct.clamp(1, 100));
+                let soft = ((u64::from(window) * clamped) / 100) as u32;
+                hard.min(soft)
+            }
+            None => hard,
+        }
+    }
+}
+
+impl Default for BudgetPolicy {
+    fn default() -> Self {
+        Self {
+            max_steps_per_turn: 20,
+            max_model_retries: 3,
+            max_context_tokens: 128_000,
+            max_turn_tokens: None,
+            collapse_tools_older_than_turns: None,
+            compact_reserve_tokens: default_compact_reserve(),
+            compact_keep_recent_tokens: default_compact_keep_recent(),
+            compaction_enabled: default_true(),
+            idle_evict_ms: 30_000,
+            usable_context_percent: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub params_schema: Value,
+    pub concurrency: ConcurrencyClass,
+    pub trust: TrustLevel,
+    pub deferred: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSummary {
+    pub id: String,
+    pub summary: String,
+    pub body_md: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortSpec {
+    pub id: String,
+    pub input_schema: Option<Value>,
+    pub output_schema: Option<Value>,
+    pub stream_mode: StreamMode,
+    pub has_verifier_gate: bool,
+    pub max_gate_retries: u8,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreProfileSlotSpec {
+    pub name: String,
+    pub max_entries: usize,
+    pub max_entry_chars: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreProfileSchema {
+    pub max_total_chars: usize,
+    pub slots: Vec<CoreProfileSlotSpec>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreProfile {
+    #[serde(default)]
+    pub slots: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProfilePatch {
+    Upsert {
+        slot: String,
+        key: String,
+        value: String,
+    },
+    Retire {
+        slot: String,
+        key: String,
+    },
+}
+
+impl CoreProfile {
+    pub fn apply_patch(
+        &mut self,
+        schema: &CoreProfileSchema,
+        patch: &ProfilePatch,
+    ) -> Result<(), String> {
+        match patch {
+            ProfilePatch::Upsert { slot, key, value } => {
+                let slot_spec = schema
+                    .slots
+                    .iter()
+                    .find(|s| s.name == *slot)
+                    .ok_or_else(|| format!("unknown CoreProfile slot '{slot}'"))?;
+                if value.chars().count() > slot_spec.max_entry_chars {
+                    return Err(format!(
+                        "entry for '{slot}.{key}' exceeds max_entry_chars ({})",
+                        slot_spec.max_entry_chars
+                    ));
+                }
+                let current_total = self.total_chars();
+                let map = self.slots.entry(slot.clone()).or_default();
+                let is_new = !map.contains_key(key);
+                if is_new && map.len() >= slot_spec.max_entries {
+                    return Err(format!(
+                        "slot '{slot}' is full (max_entries = {}); retire an entry first",
+                        slot_spec.max_entries
+                    ));
+                }
+                let prev_len = map.get(key).map(|v| v.chars().count()).unwrap_or(0);
+                let new_total = current_total - prev_len + value.chars().count();
+                if schema.max_total_chars > 0 && new_total > schema.max_total_chars {
+                    return Err(format!(
+                        "CoreProfile total chars ({new_total}) exceeds max_total_chars ({})",
+                        schema.max_total_chars
+                    ));
+                }
+                map.insert(key.clone(), value.clone());
+                Ok(())
+            }
+            ProfilePatch::Retire { slot, key } => {
+                if let Some(map) = self.slots.get_mut(slot) {
+                    map.remove(key);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn total_chars(&self) -> usize {
+        self.slots
+            .values()
+            .flat_map(|m| m.values())
+            .map(|v| v.chars().count())
+            .sum()
+    }
+}
+
+fn default_max_subagent_depth() -> u8 {
+    3
+}
+
+fn default_auto_recall_limit() -> usize {
+    5
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpawnMode {
+    CleanRoom { brief: Value },
+    WarmFork { brief: Value },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateSpec {
+    pub id: String,
+    pub version: String,
+    pub persona: String,
+    pub model_policy: ModelPolicy,
+    pub pinned_skills: Vec<SkillSummary>,
+    pub available_skills: Vec<SkillSummary>,
+    pub tools: Vec<ToolSpec>,
+    #[serde(default)]
+    pub allowed_subagents: Vec<String>,
+    #[serde(default = "default_max_subagent_depth")]
+    pub max_subagent_depth: u8,
+    pub ports: Vec<PortSpec>,
+    pub core_profile_schema: CoreProfileSchema,
+    pub seal_policy: SealPolicy,
+    pub budget_policy: BudgetPolicy,
+    #[serde(default)]
+    pub auto_recall_vault: bool,
+    #[serde(default = "default_auto_recall_limit")]
+    pub auto_recall_limit: usize,
+    #[serde(default)]
+    pub background_review: bool,
+}
+
+impl TemplateSpec {
+    pub fn port(&self, port_id: &str) -> Option<&PortSpec> {
+        self.ports.iter().find(|p| p.id == port_id)
+    }
+
+    pub fn tool(&self, tool_name: &str) -> Option<&ToolSpec> {
+        self.tools.iter().find(|t| t.name == tool_name)
+    }
+
+    pub fn allows_subagent(&self, template_id: &str) -> bool {
+        self.allowed_subagents.iter().any(|id| id == template_id)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.budget_policy.validate()?;
+        if self.ports.is_empty() {
+            return Err(format!("template '{}' declares no ports", self.id));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub turn_id: String,
+    pub port_id: String,
+    pub sender: SenderRef,
+    pub payload: Value,
+    #[serde(default)]
+    pub attachments: Vec<ContentPart>,
+    pub host_truth: Option<Value>,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteerMessage {
+    pub content: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OnSteerPolicy {
+    Cancel,
+    Keep,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingInteraction {
+    pub interaction_id: String,
+    pub kind: String,
+    pub prompt: String,
+    pub payload: Value,
+    pub on_steer: OnSteerPolicy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DenialSource {
+    User,
+    Policy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResumeDecision {
+    Approve,
+    Edit {
+        new_args: Value,
+    },
+    Reject {
+        source: DenialSource,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CancelScope {
+    Turn,
+    Tree,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CancelReason {
+    UserStop { scope: CancelScope },
+    WatchdogStall { require_generation: u64 },
+    DaemonHandoff,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FailureCode {
+    UnknownPort,
+    BudgetExhausted,
+    TruncatedToolCalls,
+    GuardrailHalted,
+    ModelFatal,
+    ContentFiltered,
+    Cancelled,
+    TaintedMemoryWriteBlocked,
+    PoisonMessage,
+    TruncatedOutput,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurnOutcome {
+    Completed {
+        output: Value,
+        usage: TokenUsage,
+    },
+    Suspended {
+        interaction: PendingInteraction,
+        usage: TokenUsage,
+    },
+    GateFailed {
+        last_draft: Value,
+        diagnostics: String,
+        usage: TokenUsage,
+    },
+    Failed {
+        code: FailureCode,
+        detail: String,
+        usage: TokenUsage,
+    },
+}

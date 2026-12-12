@@ -1,0 +1,409 @@
+use crate::budget::ExecutionTreeBudget;
+use crate::frame::{FrameEntryKind, FrameLog};
+use crate::guardrails::GuardrailState;
+use crate::types::{
+    CompactionReason, ContextFragment, CoreProfile, DenialSource, InstanceId, PendingInteraction,
+    ProfilePatch, ReasoningBlock, SenderRef, SteerMessage, TemplateSpec, TokenUsage, TrustLevel,
+    TurnOutcome,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LifecycleState {
+    Active,
+    Suspended,
+    Evicted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamState {
+    BeforeOutput,
+    StreamingOutput,
+}
+
+pub const LEGACY_TRUNCATED_ARGS_KEY: &str = "_truncated_raw";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingToolCall {
+    pub call_id: String,
+    pub tool_name: String,
+    pub args: Value,
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_error: Option<String>,
+}
+
+impl PendingToolCall {
+    pub fn new(call_id: impl Into<String>, tool_name: impl Into<String>, args: Value) -> Self {
+        Self {
+            call_id: call_id.into(),
+            tool_name: tool_name.into(),
+            args,
+            approved: false,
+            args_error: None,
+        }
+    }
+
+    pub fn invalid_args_reason(&self) -> Option<String> {
+        if let Some(err) = &self.args_error {
+            return Some(err.clone());
+        }
+        if self.args.get(LEGACY_TRUNCATED_ARGS_KEY).is_some() {
+            return Some("arguments were truncated or not valid JSON".into());
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallResult {
+    pub call_id: String,
+    pub tool_name: String,
+    pub content: Value,
+    pub is_error: bool,
+    pub trust: TrustLevel,
+    pub denial_source: Option<DenialSource>,
+    pub raw_byte_len: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolCallSlot {
+    Running(PendingToolCall),
+    AwaitingResume {
+        call: PendingToolCall,
+        interaction: PendingInteraction,
+    },
+    Settled(ToolCallResult),
+}
+
+impl ToolCallSlot {
+    pub fn call_id(&self) -> &str {
+        match self {
+            Self::Running(c) | Self::AwaitingResume { call: c, .. } => &c.call_id,
+            Self::Settled(r) => &r.call_id,
+        }
+    }
+
+    pub fn tool_name(&self) -> &str {
+        match self {
+            Self::Running(c) | Self::AwaitingResume { call: c, .. } => &c.tool_name,
+            Self::Settled(r) => &r.tool_name,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Running(_))
+    }
+
+    pub fn is_settled(&self) -> bool {
+        matches!(self, Self::Settled(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResumePoint {
+    ToolBatch {
+        batch_id: u64,
+        interaction_id: String,
+        call_id: String,
+    },
+}
+
+fn default_sender() -> SenderRef {
+    SenderRef::Host
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuspendedSnapshot {
+    pub turn_id: String,
+    pub port_id: String,
+    pub interaction: PendingInteraction,
+    pub resume_point: ResumePoint,
+    pub batch_slots: Vec<ToolCallSlot>,
+    pub step_index: u32,
+    pub tainted: bool,
+    #[serde(default)]
+    pub usage: TokenUsage,
+    #[serde(default = "default_sender")]
+    pub sender: SenderRef,
+    #[serde(default)]
+    pub guardrails: GuardrailState,
+    #[serde(default)]
+    pub using_fallback: bool,
+    #[serde(default)]
+    pub pending_profile_patches: Vec<ProfilePatch>,
+    #[serde(default)]
+    pub pending_advisories: Vec<String>,
+    #[serde(default)]
+    pub gate_retries: u8,
+    #[serde(default)]
+    pub truncation_retries: u8,
+    #[serde(default)]
+    pub compactions_this_turn: u8,
+    #[serde(default)]
+    pub overflow_compacted_this_turn: bool,
+    #[serde(default)]
+    pub compaction_stalled: bool,
+    #[serde(default)]
+    pub stream_gen: u64,
+    #[serde(default)]
+    pub pending_steers: Vec<SteerMessage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurnPhase {
+    Preparing,
+    Compacting {
+        reason: CompactionReason,
+        new_checkpoint_seq: u64,
+        #[serde(default)]
+        estimated_before: u32,
+        #[serde(default)]
+        slice_tokens: u32,
+        #[serde(default)]
+        attempt: u8,
+    },
+    CallingModel {
+        request_id: u64,
+        stream_state: StreamState,
+        is_final_completion: bool,
+        streamed_visible_text: String,
+    },
+    BackoffWait {
+        retry_at_ms: u64,
+    },
+    PersistingToolCalls {
+        batch_id: u64,
+        assistant_text: Option<String>,
+        calls: Vec<PendingToolCall>,
+    },
+    ExecutingTools {
+        batch_id: u64,
+        slots: Vec<ToolCallSlot>,
+    },
+    PersistingSuspension {
+        snapshot: Box<SuspendedSnapshot>,
+    },
+    CheckingPortGate {
+        draft_output: Value,
+        #[serde(default)]
+        reasoning_blocks: Vec<ReasoningBlock>,
+    },
+    CommittingTurn {
+        outcome: TurnOutcome,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct TurnState {
+    pub turn_id: String,
+    pub port_id: String,
+    pub sender: SenderRef,
+    pub step_index: u32,
+    pub gate_retries: u8,
+    pub model_retries: u8,
+    pub truncation_retries: u8,
+    pub activity_generation: u64,
+    pub tainted: bool,
+    pub stream_gen: u64,
+    pub pending_profile_patches: Vec<ProfilePatch>,
+    pub guardrails: GuardrailState,
+    pub pending_advisories: Vec<String>,
+    pub compactions_this_turn: u8,
+    pub overflow_compacted_this_turn: bool,
+    pub compaction_stalled: bool,
+    pub using_fallback: bool,
+    pub phase: TurnPhase,
+    pub usage: TokenUsage,
+}
+
+impl TurnState {
+    pub fn new(turn_id: String, port_id: String, sender: SenderRef, tainted: bool) -> Self {
+        Self {
+            turn_id,
+            port_id,
+            sender,
+            step_index: 0,
+            gate_retries: 0,
+            model_retries: 0,
+            truncation_retries: 0,
+            activity_generation: 1,
+            tainted,
+            stream_gen: 1,
+            pending_profile_patches: Vec::new(),
+            guardrails: GuardrailState::default(),
+            pending_advisories: Vec::new(),
+            compactions_this_turn: 0,
+            overflow_compacted_this_turn: false,
+            compaction_stalled: false,
+            using_fallback: false,
+            phase: TurnPhase::Preparing,
+            usage: TokenUsage::default(),
+        }
+    }
+
+    pub fn from_snapshot(snapshot: &SuspendedSnapshot) -> Self {
+        let ResumePoint::ToolBatch { batch_id, .. } = &snapshot.resume_point;
+        Self {
+            turn_id: snapshot.turn_id.clone(),
+            port_id: snapshot.port_id.clone(),
+            sender: snapshot.sender.clone(),
+            step_index: snapshot.step_index,
+            gate_retries: snapshot.gate_retries,
+            model_retries: 0,
+            truncation_retries: snapshot.truncation_retries,
+            activity_generation: 1,
+            tainted: snapshot.tainted,
+            stream_gen: snapshot.stream_gen.max(1),
+            pending_profile_patches: snapshot.pending_profile_patches.clone(),
+            guardrails: snapshot.guardrails.clone(),
+            pending_advisories: snapshot.pending_advisories.clone(),
+            compactions_this_turn: snapshot.compactions_this_turn,
+            overflow_compacted_this_turn: snapshot.overflow_compacted_this_turn,
+            compaction_stalled: snapshot.compaction_stalled,
+            using_fallback: snapshot.using_fallback,
+            phase: TurnPhase::ExecutingTools {
+                batch_id: *batch_id,
+                slots: snapshot.batch_slots.clone(),
+            },
+            usage: snapshot.usage,
+        }
+    }
+}
+
+pub struct InstanceState {
+    pub id: InstanceId,
+    pub template: Arc<TemplateSpec>,
+    pub fence: u64,
+    pub lifecycle: LifecycleState,
+    pub frame: FrameLog,
+    pub checkpoint_seq: u64,
+    pub compaction_summary: Option<String>,
+    pub recalled_context: Vec<ContextFragment>,
+    pub history_version: u64,
+    pub host_truth_baseline: Value,
+    pub host_truth_current: Option<Value>,
+    pub core_profile: CoreProfile,
+    pub active_turn: Option<TurnState>,
+    pub suspended: Option<SuspendedSnapshot>,
+    pub pending_steers: VecDeque<SteerMessage>,
+    pub idle_since_ms: Option<u64>,
+    pub tree_budget: Arc<ExecutionTreeBudget>,
+    pub is_child_subagent: bool,
+    pub next_request_id: u64,
+    pub next_batch_id: u64,
+    pub tainted: bool,
+    pub summary_tainted: bool,
+    pub taint_cleared_through_seq: u64,
+    pub model_context_window: Option<u32>,
+}
+
+impl InstanceState {
+    pub fn new(
+        id: InstanceId,
+        template: Arc<TemplateSpec>,
+        fence: u64,
+        tree_budget: Arc<ExecutionTreeBudget>,
+        is_child_subagent: bool,
+    ) -> Self {
+        Self {
+            id,
+            template,
+            fence,
+            lifecycle: LifecycleState::Active,
+            frame: FrameLog::new(),
+            checkpoint_seq: 0,
+            compaction_summary: None,
+            recalled_context: Vec::new(),
+            history_version: 0,
+            host_truth_baseline: Value::Object(Default::default()),
+            host_truth_current: None,
+            core_profile: CoreProfile::default(),
+            active_turn: None,
+            suspended: None,
+            pending_steers: VecDeque::new(),
+            idle_since_ms: None,
+            tree_budget,
+            is_child_subagent,
+            next_request_id: 1,
+            next_batch_id: 1,
+            tainted: false,
+            summary_tainted: false,
+            taint_cleared_through_seq: 0,
+            model_context_window: None,
+        }
+    }
+
+    pub fn alloc_request_id(&mut self) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        id
+    }
+
+    pub fn alloc_batch_id(&mut self) -> u64 {
+        let id = self.next_batch_id;
+        self.next_batch_id += 1;
+        id
+    }
+
+    pub fn clear_taint(&mut self) {
+        self.tainted = false;
+        self.summary_tainted = false;
+        self.taint_cleared_through_seq = self.frame.last_seq();
+        if let Some(turn) = self.active_turn.as_mut() {
+            turn.tainted = false;
+        }
+    }
+
+    pub fn set_model_context_window(&mut self, window: Option<u32>) {
+        self.model_context_window = window.filter(|w| *w > 0);
+    }
+
+    pub fn reset_turn_budget(&mut self) {
+        if !self.is_child_subagent {
+            self.tree_budget.reset();
+        }
+    }
+
+    pub(crate) fn absorb_frame_taint(&mut self) {
+        if self.frame.last_tainted_seq() > self.taint_cleared_through_seq {
+            self.tainted = true;
+        }
+    }
+
+    pub fn effective_host_truth(&self) -> Value {
+        if let Some(current) = &self.host_truth_current {
+            return current.clone();
+        }
+        let mut truth = self.host_truth_baseline.clone();
+        for entry in self
+            .frame
+            .entries()
+            .iter()
+            .filter(|e| e.seq > self.checkpoint_seq)
+        {
+            if let FrameEntryKind::HostTruthDiff { diff } = &entry.kind {
+                apply_host_truth_diff(&mut truth, diff);
+            }
+        }
+        truth
+    }
+}
+
+pub fn apply_host_truth_diff(truth: &mut Value, diff: &Value) {
+    match (truth.as_object_mut(), diff.as_object()) {
+        (Some(base), Some(d)) => {
+            for (k, v) in d {
+                if v.is_null() {
+                    base.remove(k);
+                } else {
+                    base.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        _ => *truth = diff.clone(),
+    }
+}

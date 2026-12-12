@@ -1,0 +1,64 @@
+#![doc = include_str!("../README.md")]
+
+pub mod actor;
+pub mod agent_def;
+pub mod builder;
+pub mod compaction;
+pub mod context;
+pub mod events;
+pub mod hooks;
+pub mod prelude;
+pub mod runtime;
+pub mod schema;
+pub mod session;
+pub mod store;
+pub mod stream;
+pub mod subagent;
+pub mod telemetry;
+pub mod tools;
+pub mod typed_tool;
+
+pub use actor::{
+    AgentEventSubscription, EventBus, EventSubscription, LiveStreamEvent, LiveStreamItem,
+    SequencedHostEvent, TextDeltaEvent, TurnEventSubscription,
+};
+pub use agent_def::{AgentDef, DEFAULT_PORT_ID};
+pub use builder::RuntimeBuilder;
+pub use compaction::{
+    CompactionSummaryOutput, deterministic_fallback_digest, run_compaction_summary,
+};
+pub use context::ActorContext;
+pub use events::{AgentEvent, GapChannel, SequencedAgentEvent, ToolProgress};
+pub use hooks::{
+    AfterCompactInput, AfterToolInput, BeforeCompactDecision, BeforeCompactInput,
+    BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, HookHandler, OnYieldDecision,
+    OnYieldInput,
+};
+pub use runtime::{
+    BorrilRuntime, DispatchHandle, ProviderSummary, ResumeHandle, RuntimeConfig, RuntimeError,
+};
+pub use schema::{format_validation_error, validate_json_schema};
+pub use session::{Session, TurnInput, TurnResult, TurnStream};
+pub use store::sqlite::SqliteStore;
+pub use store::{
+    ArtifactRecord, ArtifactSummary, BorrilStore, DurableEventRecord, EnqueueResult, GcStats,
+    HydratedInstance, InstanceInspection, InstanceListQuery, LiveTurnStatus, MetricsGroup,
+    MetricsQuery, MetricsSummary, RetentionPolicy, SqliteOptions, SqliteSynchronous, StoreError,
+    TraceQuery, TraceRecord, VaultEntry,
+};
+pub use stream::{FenceScrubber, RunawayStreamWatch};
+pub use subagent::{SubagentRequest, SubagentResult, WarmForkSnapshot};
+pub use telemetry::{
+    GenAiSpan, TelemetryConfig, TelemetryExporter, format_otlp_json, new_span_id, new_trace_id,
+    now_unix_nano, trace_id_from_seed,
+};
+pub use tools::{
+    DEFAULT_HOOK_TIMEOUT, DEFAULT_MAX_TOOL_ERROR_BYTES, DEFAULT_TOOL_TIMEOUT, OutputHygiene,
+    ScopedToolRegistry, ToolBatchOptions, ToolHandler, VerifierGateHandler, execute_tool_batch,
+    execute_tool_batch_with_hooks, execute_tool_batch_with_options, json_shape,
+    run_cancellable_tool, run_cancellable_tool_with_timeout,
+};
+pub use typed_tool::{
+    ApprovalPolicy, ProgressSink, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
+    ToolRegistrationMeta, TypedToolAdapter, tool_spec_of,
+};

@@ -1,0 +1,2108 @@
+use crate::budget::{BudgetReservation, TreeRole};
+use crate::events::{
+    Effect, ExecutableToolCall, GateVerdict, HostEvent, KernelEvent, ModelError, ModelResponse,
+    ToolExecutionOutcome,
+};
+use crate::frame::{
+    EntryMetadata, FrameEntry, FrameEntryKind, compute_host_truth_diff, estimate_entry_tokens,
+    estimate_static_overhead_tokens, project_request, select_compaction_cut,
+};
+use crate::guardrails::{OutcomeObservation, PreExecVerdict, ResultStubDecision};
+use crate::state::{
+    InstanceState, LifecycleState, ResumePoint, StreamState, SuspendedSnapshot, ToolCallResult,
+    ToolCallSlot, TurnPhase, TurnState, apply_host_truth_diff,
+};
+use crate::types::{
+    CancelReason, CompactionReason, ConcurrencyClass, DenialSource, Envelope, FailureCode,
+    OnSteerPolicy, PendingInteraction, ResumeDecision, StopReason, StreamMode, TokenUsage,
+    TrustLevel, TurnOutcome,
+};
+use serde_json::{Value, json};
+
+const MAX_COMPACTIONS_PER_TURN: u8 = 4;
+
+const MAX_BACKOFF_MS: u64 = 120_000;
+
+pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
+    if let KernelEvent::FenceLost { .. } = event {
+        state.lifecycle = LifecycleState::Evicted;
+        state.active_turn = None;
+        return vec![Effect::AbortOnFenceLost];
+    }
+
+    if state.lifecycle == LifecycleState::Evicted {
+        return Vec::new();
+    }
+
+    match event {
+        KernelEvent::MailboxPop(env) => handle_mailbox_pop(state, env),
+        KernelEvent::SteeringArrived(steer) => handle_steering(state, steer),
+        KernelEvent::HostResume {
+            interaction_id,
+            decision,
+            now_ms,
+        } => handle_host_resume(state, interaction_id, decision, now_ms),
+        KernelEvent::CancelRequested { reason } => handle_cancel(state, reason),
+
+        KernelEvent::ModelOutputStarted { request_id } => {
+            handle_model_output_started(state, request_id)
+        }
+        KernelEvent::ModelPartialText {
+            request_id,
+            accumulated_text,
+        } => handle_model_partial_text(state, request_id, accumulated_text),
+        KernelEvent::ModelCompleted {
+            request_id,
+            response,
+        } => handle_model_completed(state, request_id, response),
+        KernelEvent::ModelFailed {
+            request_id,
+            error,
+            now_ms,
+        } => handle_model_failed(state, request_id, error, now_ms),
+        KernelEvent::BackoffElapsed {
+            turn_id,
+            generation,
+        } => handle_backoff_elapsed(state, turn_id, generation),
+
+        KernelEvent::ToolCallsPersisted { batch_id } => {
+            handle_tool_calls_persisted(state, batch_id)
+        }
+        KernelEvent::ToolCallFinished {
+            batch_id,
+            call_id,
+            outcome,
+        } => handle_tool_call_finished(state, batch_id, call_id, outcome),
+        KernelEvent::SuspensionPersisted { interaction_id } => {
+            handle_suspension_persisted(state, interaction_id)
+        }
+        KernelEvent::PortGateResult {
+            turn_id,
+            generation,
+            verdict,
+        } => handle_port_gate_result(state, turn_id, generation, verdict),
+        KernelEvent::TurnCommitted { turn_id, now_ms } => {
+            handle_turn_committed(state, turn_id, now_ms)
+        }
+        KernelEvent::CompactionCompleted {
+            summary,
+            new_checkpoint_seq,
+        } => handle_compaction_completed(state, summary, new_checkpoint_seq),
+        KernelEvent::CompactionFailed { detail } => handle_compaction_failed(state, detail),
+        KernelEvent::IdleTimerFired { now_ms } => handle_idle_timer(state, now_ms),
+        KernelEvent::FenceLost { .. } => unreachable!(),
+    }
+}
+
+fn handle_mailbox_pop(state: &mut InstanceState, env: Envelope) -> Vec<Effect> {
+    if state.active_turn.is_some() || state.lifecycle == LifecycleState::Suspended {
+        return Vec::new();
+    }
+    state.idle_since_ms = None;
+
+    if state.template.port(&env.port_id).is_none() {
+        let outcome = TurnOutcome::Failed {
+            code: FailureCode::UnknownPort,
+            detail: format!(
+                "port '{}' does not exist on template '{}'",
+                env.port_id, state.template.id
+            ),
+            usage: TokenUsage::default(),
+        };
+        let mut turn = TurnState::new(
+            env.turn_id.clone(),
+            env.port_id.clone(),
+            env.sender,
+            state.tainted,
+        );
+        turn.phase = TurnPhase::CommittingTurn {
+            outcome: outcome.clone(),
+        };
+        state.active_turn = Some(turn);
+        return vec![
+            Effect::EmitHostEvent(HostEvent::TurnStarted {
+                turn_id: env.turn_id.clone(),
+                port_id: env.port_id,
+            }),
+            Effect::CommitTurn {
+                fence: state.fence,
+                turn_id: env.turn_id,
+                outcome,
+                profile_patches: Vec::new(),
+            },
+        ];
+    }
+
+    let mut effects = Vec::new();
+    let mut new_entries = Vec::new();
+
+    let already_has_user_input =
+        state.frame.entries().iter().any(|e| {
+            e.turn_id == env.turn_id && matches!(e.kind, FrameEntryKind::UserInput { .. })
+        });
+
+    if let Some(truth) = env.host_truth {
+        if state.frame.is_empty() && state.host_truth_baseline == json!({}) {
+            state.host_truth_baseline = truth.clone();
+            state.host_truth_current = Some(truth);
+        } else if !already_has_user_input {
+            let current = state.effective_host_truth();
+            if let Some(diff) = compute_host_truth_diff(&current, &truth) {
+                let diff_entry = state.frame.push(
+                    env.turn_id.clone(),
+                    FrameEntryKind::HostTruthDiff { diff },
+                    EntryMetadata {
+                        timestamp_ms: Some(env.timestamp_ms),
+                        ..Default::default()
+                    },
+                );
+                new_entries.push(diff_entry);
+                state.history_version += 1;
+            }
+            state.host_truth_current = Some(truth);
+        }
+    }
+
+    if !already_has_user_input {
+        let user_entry = state.frame.push(
+            env.turn_id.clone(),
+            FrameEntryKind::UserInput {
+                port_id: env.port_id.clone(),
+                payload: env.payload,
+                attachments: env.attachments,
+            },
+            EntryMetadata {
+                timestamp_ms: Some(env.timestamp_ms),
+                ..Default::default()
+            },
+        );
+        new_entries.push(user_entry);
+        state.history_version += 1;
+    }
+
+    if !new_entries.is_empty() {
+        effects.push(Effect::PersistFrameAppend {
+            fence: state.fence,
+            entries: new_entries,
+        });
+    }
+    effects.push(Effect::EmitHostEvent(HostEvent::TurnStarted {
+        turn_id: env.turn_id.clone(),
+        port_id: env.port_id.clone(),
+    }));
+
+    state.absorb_frame_taint();
+    if state.summary_tainted {
+        state.tainted = true;
+    }
+
+    state.active_turn = Some(TurnState::new(
+        env.turn_id,
+        env.port_id,
+        env.sender,
+        state.tainted,
+    ));
+
+    effects.extend(advance_from_preparing(state));
+    effects
+}
+
+fn estimate_current_tokens(state: &InstanceState, port_id: &str, is_final_completion: bool) -> u32 {
+    let overhead = estimate_static_overhead_tokens(
+        &state.template,
+        port_id,
+        &state.core_profile,
+        &state.host_truth_baseline,
+        &state.recalled_context,
+        is_final_completion,
+    );
+    state.frame.estimated_tokens_with_overhead(
+        state.checkpoint_seq,
+        state.compaction_summary.as_deref(),
+        overhead,
+    )
+}
+
+fn push_tool_result(
+    state: &mut InstanceState,
+    turn_id: &str,
+    res: ToolCallResult,
+    interrupted: bool,
+) -> FrameEntry {
+    let is_tainted = res.trust == TrustLevel::UntrustedExternal;
+    if is_tainted {
+        state.tainted = true;
+        if let Some(turn) = state.active_turn.as_mut() {
+            turn.tainted = true;
+        }
+    }
+    let entry = state.frame.push(
+        turn_id.to_string(),
+        FrameEntryKind::ToolResult(res),
+        EntryMetadata {
+            tainted: is_tainted,
+            interrupted,
+            ..Default::default()
+        },
+    );
+    state.history_version += 1;
+    entry
+}
+
+fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
+    let mut effects = Vec::new();
+
+    let max_steps = state.template.budget_policy.max_steps_per_turn;
+    let role = if state.is_child_subagent {
+        TreeRole::Child
+    } else {
+        TreeRole::Root
+    };
+
+    let (
+        turn_id,
+        port_id,
+        stream_gen,
+        exceeded_local,
+        compactions_this_turn,
+        compaction_stalled,
+        using_fallback,
+    ) = {
+        let Some(turn) = state.active_turn.as_ref() else {
+            return effects;
+        };
+        (
+            turn.turn_id.clone(),
+            turn.port_id.clone(),
+            turn.stream_gen,
+            turn.step_index >= max_steps,
+            turn.compactions_this_turn,
+            turn.compaction_stalled,
+            turn.using_fallback,
+        )
+    };
+
+    if exceeded_local {
+        return fail_active_turn(
+            state,
+            FailureCode::BudgetExhausted,
+            format!("turn reached max_steps_per_turn ({max_steps})"),
+        );
+    }
+
+    let mut steer_entries = Vec::new();
+    while let Some(steer) = state.pending_steers.pop_front() {
+        let entry = state.frame.push(
+            turn_id.clone(),
+            FrameEntryKind::SystemNotice {
+                text: steer.content,
+            },
+            EntryMetadata {
+                is_steer: true,
+                timestamp_ms: Some(steer.timestamp_ms),
+                ..Default::default()
+            },
+        );
+        steer_entries.push(entry);
+        state.history_version += 1;
+    }
+    if !steer_entries.is_empty() {
+        effects.push(Effect::PersistFrameAppend {
+            fence: state.fence,
+            entries: steer_entries,
+        });
+    }
+
+    let budget = &state.template.budget_policy;
+    let estimated_tokens = estimate_current_tokens(state, &port_id, false);
+    let threshold = budget.effective_compaction_threshold(state.model_context_window);
+    if budget.compaction_enabled
+        && !compaction_stalled
+        && compactions_this_turn < MAX_COMPACTIONS_PER_TURN
+        && estimated_tokens > threshold
+        && let Some((cut_seq, slice)) = select_compaction_cut(
+            &state.frame,
+            state.checkpoint_seq,
+            budget.compact_keep_recent_tokens,
+        )
+    {
+        let slice_tokens: u32 = slice.iter().map(estimate_entry_tokens).sum();
+        if let Some(turn) = state.active_turn.as_mut() {
+            turn.activity_generation += 1;
+            turn.phase = TurnPhase::Compacting {
+                reason: CompactionReason::Threshold,
+                new_checkpoint_seq: cut_seq,
+                estimated_before: estimated_tokens,
+                slice_tokens,
+                attempt: 0,
+            };
+        }
+        effects.push(Effect::CompactContext {
+            fence: state.fence,
+            reason: CompactionReason::Threshold,
+            new_checkpoint_seq: cut_seq,
+            entries_to_summarize: slice,
+            previous_summary: state.compaction_summary.clone(),
+        });
+        return effects;
+    }
+
+    let is_final_completion = match state.tree_budget.reserve(role) {
+        BudgetReservation::Normal { .. } => false,
+        BudgetReservation::FinalCompletion => true,
+        BudgetReservation::Exhausted => {
+            return fail_active_turn(
+                state,
+                FailureCode::BudgetExhausted,
+                "execution tree budget exhausted",
+            );
+        }
+    };
+
+    let request_id = state.alloc_request_id();
+    let mut projected = project_request(
+        &state.template,
+        &port_id,
+        &state.core_profile,
+        &state.host_truth_baseline,
+        &state.frame,
+        state.checkpoint_seq,
+        state.compaction_summary.as_deref(),
+        &state.recalled_context,
+        stream_gen,
+        is_final_completion,
+    );
+    if using_fallback
+        && state
+            .template
+            .port(&port_id)
+            .and_then(|p| p.reasoning_effort)
+            .is_none()
+        && let Some(fb) = &state.template.model_policy.fallback
+    {
+        projected.reasoning_effort = fb.reasoning_effort;
+    }
+
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.step_index += 1;
+        turn.activity_generation += 1;
+        turn.phase = TurnPhase::CallingModel {
+            request_id,
+            stream_state: StreamState::BeforeOutput,
+            is_final_completion,
+            streamed_visible_text: String::new(),
+        };
+    }
+
+    effects.push(Effect::CallModel {
+        request_id,
+        request: projected,
+        use_fallback: using_fallback,
+    });
+    effects
+}
+
+fn handle_steering(state: &mut InstanceState, steer: crate::types::SteerMessage) -> Vec<Effect> {
+    if state.lifecycle == LifecycleState::Suspended
+        && let Some(suspended) = &state.suspended
+    {
+        match suspended.interaction.on_steer {
+            OnSteerPolicy::Keep => {
+                state.pending_steers.push_back(steer);
+                return Vec::new();
+            }
+            OnSteerPolicy::Cancel => {
+                return cancel_suspended_turn(state, "cancelled by new steering message");
+            }
+        }
+    }
+
+    let cancel_req_id = match state.active_turn.as_ref().map(|t| &t.phase) {
+        Some(TurnPhase::CallingModel {
+            request_id,
+            stream_state: StreamState::BeforeOutput,
+            ..
+        }) => Some(*request_id),
+        _ => None,
+    };
+
+    state.pending_steers.push_back(steer);
+
+    if let Some(request_id) = cancel_req_id {
+        let mut effects = vec![Effect::CancelModelStream { request_id }];
+        if let Some(turn) = state.active_turn.as_mut() {
+            turn.step_index = turn.step_index.saturating_sub(1);
+            turn.phase = TurnPhase::Preparing;
+        }
+        state.tree_budget.refund();
+        effects.extend(advance_from_preparing(state));
+        effects
+    } else {
+        Vec::new()
+    }
+}
+
+fn handle_model_output_started(state: &mut InstanceState, request_id: u64) -> Vec<Effect> {
+    if let Some(turn) = state.active_turn.as_mut()
+        && let TurnPhase::CallingModel {
+            request_id: active_id,
+            stream_state,
+            ..
+        } = &mut turn.phase
+        && *active_id == request_id
+    {
+        *stream_state = StreamState::StreamingOutput;
+        turn.activity_generation += 1;
+    }
+    Vec::new()
+}
+
+fn handle_model_partial_text(
+    state: &mut InstanceState,
+    request_id: u64,
+    accumulated_text: String,
+) -> Vec<Effect> {
+    if let Some(turn) = state.active_turn.as_mut()
+        && let TurnPhase::CallingModel {
+            request_id: active_id,
+            stream_state,
+            streamed_visible_text,
+            ..
+        } = &mut turn.phase
+        && *active_id == request_id
+    {
+        *stream_state = StreamState::StreamingOutput;
+        *streamed_visible_text = accumulated_text;
+        turn.activity_generation += 1;
+    }
+    Vec::new()
+}
+
+fn handle_model_completed(
+    state: &mut InstanceState,
+    request_id: u64,
+    mut response: ModelResponse,
+) -> Vec<Effect> {
+    let (port_id, is_final_completion) = match state.active_turn.as_ref() {
+        Some(t) => match t.phase {
+            TurnPhase::CallingModel {
+                request_id: active_id,
+                is_final_completion,
+                ..
+            } if active_id == request_id => (t.port_id.clone(), is_final_completion),
+            _ => return Vec::new(),
+        },
+        None => return Vec::new(),
+    };
+
+    let static_overhead = estimate_static_overhead_tokens(
+        &state.template,
+        &port_id,
+        &state.core_profile,
+        &state.host_truth_baseline,
+        &state.recalled_context,
+        is_final_completion,
+    );
+    state.frame.record_provider_usage_with_overhead(
+        &response.usage,
+        state.checkpoint_seq,
+        state.compaction_summary.as_deref(),
+        static_overhead,
+    );
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.usage.accumulate(&response.usage);
+        turn.model_retries = 0;
+        turn.activity_generation += 1;
+    }
+
+    if response.stop_reason == StopReason::Aborted {
+        let mut effects = Vec::new();
+        if let Some(text) = response.text
+            && !text.is_empty()
+        {
+            let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
+            let partial = state.frame.push(
+                turn_id,
+                FrameEntryKind::AssistantText {
+                    text,
+                    reasoning_blocks: Vec::new(),
+                },
+                EntryMetadata {
+                    interrupted: true,
+                    ..Default::default()
+                },
+            );
+            state.history_version += 1;
+            effects.push(Effect::PersistFrameAppend {
+                fence: state.fence,
+                entries: vec![partial],
+            });
+        }
+        effects.extend(fail_active_turn(
+            state,
+            FailureCode::Cancelled,
+            "model response aborted",
+        ));
+        return effects;
+    }
+
+    if response.stop_reason == StopReason::Length && !response.tool_calls.is_empty() {
+        let (turn_id, retries) = {
+            let turn = state.active_turn.as_mut().unwrap();
+            turn.truncation_retries += 1;
+            (turn.turn_id.clone(), turn.truncation_retries)
+        };
+        if retries <= 1 {
+            let notice = state.frame.push(
+                turn_id,
+                FrameEntryKind::SystemNotice {
+                    text: "Previous response hit max output length mid-tool-call; truncated tool calls were quarantined and NOT executed. Re-issue concise tool calls or answer directly.".to_string(),
+                },
+                EntryMetadata::default(),
+            );
+            state.history_version += 1;
+            let mut effects = vec![Effect::PersistFrameAppend {
+                fence: state.fence,
+                entries: vec![notice],
+            }];
+            if let Some(turn) = state.active_turn.as_mut() {
+                turn.phase = TurnPhase::Preparing;
+            }
+            effects.extend(advance_from_preparing(state));
+            return effects;
+        }
+        return fail_active_turn(
+            state,
+            FailureCode::TruncatedToolCalls,
+            "model repeatedly hit output length limit mid-tool-call",
+        );
+    }
+
+    if response.stop_reason == StopReason::Length && response.tool_calls.is_empty() {
+        let (turn_id, retries) = {
+            let turn = state.active_turn.as_mut().unwrap();
+            turn.truncation_retries += 1;
+            (turn.turn_id.clone(), turn.truncation_retries)
+        };
+        if retries <= 1 {
+            let mut entries = Vec::new();
+            if let Some(text) = response.text
+                && !text.is_empty()
+            {
+                entries.push(state.frame.push(
+                    turn_id.clone(),
+                    FrameEntryKind::AssistantText {
+                        text,
+                        reasoning_blocks: Vec::new(),
+                    },
+                    EntryMetadata {
+                        interrupted: true,
+                        ..Default::default()
+                    },
+                ));
+                state.history_version += 1;
+            }
+            entries.push(state.frame.push(
+                turn_id,
+                FrameEntryKind::SystemNotice {
+                    text: "Previous response hit max output length and was truncated. Provide a concise, complete final answer.".to_string(),
+                },
+                EntryMetadata::default(),
+            ));
+            state.history_version += 1;
+            let mut effects = vec![Effect::PersistFrameAppend {
+                fence: state.fence,
+                entries,
+            }];
+            if let Some(turn) = state.active_turn.as_mut() {
+                turn.phase = TurnPhase::Preparing;
+            }
+            effects.extend(advance_from_preparing(state));
+            return effects;
+        }
+        return fail_active_turn(
+            state,
+            FailureCode::TruncatedOutput,
+            "model repeatedly hit output length limit",
+        );
+    }
+
+    if response.stop_reason == StopReason::ContentFilter && response.tool_calls.is_empty() {
+        if let Some(effects) = try_failover_to_fallback(state) {
+            return effects;
+        }
+        let detail = response
+            .text
+            .unwrap_or_else(|| "Model refused response (content_filter)".to_string());
+        return fail_active_turn(state, FailureCode::ContentFiltered, detail);
+    }
+
+    if !response.tool_calls.is_empty() {
+        for call in &mut response.tool_calls {
+            call.approved = false;
+        }
+        let batch_id = state.alloc_batch_id();
+        let (turn_id, stream_gen) = {
+            let turn = state.active_turn.as_ref().unwrap();
+            (turn.turn_id.clone(), turn.stream_gen)
+        };
+
+        let assistant_entry = state.frame.push(
+            turn_id.clone(),
+            FrameEntryKind::AssistantToolCalls {
+                text: response.text.clone(),
+                calls: response.tool_calls.clone(),
+                reasoning_blocks: response.reasoning_blocks.clone(),
+            },
+            EntryMetadata::default(),
+        );
+        state.history_version += 1;
+
+        if let Some(turn) = state.active_turn.as_mut() {
+            turn.phase = TurnPhase::PersistingToolCalls {
+                batch_id,
+                assistant_text: response.text.clone(),
+                calls: response.tool_calls,
+            };
+        }
+
+        let mut effects = Vec::new();
+        if response.text.is_some() {
+            effects.push(Effect::EmitHostEvent(HostEvent::StreamFlushBarrier {
+                turn_id,
+                stream_gen,
+            }));
+        }
+        effects.push(Effect::PersistToolCalls {
+            fence: state.fence,
+            batch_id,
+            assistant_entry,
+        });
+        return effects;
+    }
+
+    let draft = response
+        .structured_output
+        .unwrap_or_else(|| json!(response.text.clone().unwrap_or_default()));
+    let (turn_id, port_id, has_gate, gate_attempt) = {
+        let turn = state.active_turn.as_ref().unwrap();
+        let has_gate = state
+            .template
+            .port(&turn.port_id)
+            .map(|p| p.has_verifier_gate)
+            .unwrap_or(false);
+        (
+            turn.turn_id.clone(),
+            turn.port_id.clone(),
+            has_gate,
+            turn.gate_retries + 1,
+        )
+    };
+
+    if has_gate {
+        let generation = {
+            let turn = state.active_turn.as_mut().unwrap();
+            turn.activity_generation += 1;
+            turn.phase = TurnPhase::CheckingPortGate {
+                draft_output: draft.clone(),
+                reasoning_blocks: response.reasoning_blocks,
+            };
+            turn.activity_generation
+        };
+        return vec![Effect::RunPortGate {
+            turn_id,
+            generation,
+            port_id,
+            draft,
+            attempt: gate_attempt,
+        }];
+    }
+
+    commit_verified_output(state, turn_id, draft, response.reasoning_blocks)
+}
+
+fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<Effect> {
+    let calls = match state.active_turn.as_ref().map(|t| &t.phase) {
+        Some(TurnPhase::PersistingToolCalls {
+            batch_id: active_batch,
+            calls,
+            ..
+        }) if *active_batch == batch_id => calls.clone(),
+        _ => return Vec::new(),
+    };
+
+    let (turn_id, turn_tainted) = {
+        let turn = state.active_turn.as_ref().unwrap();
+        (turn.turn_id.clone(), turn.tainted)
+    };
+    let mut slots = Vec::with_capacity(calls.len());
+    let mut to_execute = Vec::new();
+    let mut effects = Vec::new();
+
+    for call in calls {
+        if let Some(reason) = call.invalid_args_reason() {
+            let msg = format!("Invalid tool arguments: {reason}");
+            let len = msg.len();
+            slots.push(ToolCallSlot::Settled(ToolCallResult {
+                call_id: call.call_id,
+                tool_name: call.tool_name,
+                content: json!({ "error": msg }),
+                is_error: true,
+                trust: TrustLevel::Trusted,
+                denial_source: None,
+                raw_byte_len: len,
+            }));
+            continue;
+        }
+
+        let verdict = state
+            .active_turn
+            .as_ref()
+            .unwrap()
+            .guardrails
+            .check_pre_exec(&call.tool_name, &call.args);
+
+        match verdict {
+            PreExecVerdict::RefuseAndSteer(reason) => {
+                let len = reason.len();
+                slots.push(ToolCallSlot::Settled(ToolCallResult {
+                    call_id: call.call_id,
+                    tool_name: call.tool_name,
+                    content: json!({ "guardrail_refused": reason }),
+                    is_error: true,
+                    trust: TrustLevel::Trusted,
+                    denial_source: Some(DenialSource::Policy),
+                    raw_byte_len: len,
+                }));
+            }
+            PreExecVerdict::Allow => {
+                let (concurrency, trust) = state
+                    .template
+                    .tool(&call.tool_name)
+                    .map(|t| (t.concurrency.clone(), t.trust))
+                    .unwrap_or((ConcurrencyClass::Exclusive, TrustLevel::Trusted));
+
+                if turn_tainted && concurrency.is_mutating() && !call.approved {
+                    let interaction = PendingInteraction {
+                        interaction_id: format!("taint_gate_{}", call.call_id),
+                        kind: "tainted_tool_approval".into(),
+                        prompt: format!(
+                            "Approve side-effecting tool '{}' while session contains untrusted external input?",
+                            call.tool_name
+                        ),
+                        payload: json!({
+                            "call_id": call.call_id,
+                            "tool_name": call.tool_name,
+                            "args": call.args,
+                        }),
+                        on_steer: OnSteerPolicy::Cancel,
+                    };
+                    slots.push(ToolCallSlot::AwaitingResume { call, interaction });
+                    continue;
+                }
+
+                effects.push(Effect::EmitHostEvent(HostEvent::ToolStarted {
+                    turn_id: turn_id.clone(),
+                    call_id: call.call_id.clone(),
+                    tool_name: call.tool_name.clone(),
+                }));
+                to_execute.push(ExecutableToolCall {
+                    call_id: call.call_id.clone(),
+                    tool_name: call.tool_name.clone(),
+                    args: call.args.clone(),
+                    concurrency,
+                    trust,
+                    approved: call.approved,
+                });
+                slots.push(ToolCallSlot::Running(call));
+            }
+        }
+    }
+
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.activity_generation += 1;
+        turn.phase = TurnPhase::ExecutingTools { batch_id, slots };
+    }
+
+    if to_execute.is_empty() {
+        effects.extend(try_settle_tool_batch(state, batch_id));
+    } else {
+        effects.push(Effect::ExecuteToolBatch {
+            batch_id,
+            calls: to_execute,
+        });
+    }
+    effects
+}
+
+fn handle_tool_call_finished(
+    state: &mut InstanceState,
+    batch_id: u64,
+    call_id: String,
+    outcome: ToolExecutionOutcome,
+) -> Vec<Effect> {
+    let valid = matches!(
+        state.active_turn.as_ref().map(|t| &t.phase),
+        Some(TurnPhase::ExecutingTools {
+            batch_id: active_batch,
+            ..
+        }) if *active_batch == batch_id
+    );
+    if !valid {
+        return Vec::new();
+    }
+
+    let mut effects = Vec::new();
+    let mut guardrail_halt: Option<String> = None;
+    let mut guardrail_advisory: Option<String> = None;
+
+    let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
+
+    let slot_info = {
+        let turn = state.active_turn.as_ref().unwrap();
+        if let TurnPhase::ExecutingTools { slots, .. } = &turn.phase {
+            slots
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.call_id() == call_id)
+                .and_then(|(idx, s)| match s {
+                    ToolCallSlot::Running(c) => Some((idx, c.clone())),
+                    _ => None,
+                })
+        } else {
+            None
+        }
+    };
+
+    let Some((slot_idx, call)) = slot_info else {
+        return Vec::new();
+    };
+
+    let (concurrency, trust) = state
+        .template
+        .tool(&call.tool_name)
+        .map(|t| (t.concurrency.clone(), t.trust))
+        .unwrap_or((ConcurrencyClass::Exclusive, TrustLevel::Trusted));
+
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.activity_generation += 1;
+    }
+    if trust == TrustLevel::UntrustedExternal
+        && !matches!(outcome, ToolExecutionOutcome::Suspend { .. })
+    {
+        state.tainted = true;
+        if let Some(turn) = state.active_turn.as_mut() {
+            turn.tainted = true;
+        }
+    }
+
+    match outcome {
+        ToolExecutionOutcome::Suspend { interaction } => {
+            if let Some(turn) = state.active_turn.as_mut()
+                && let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase
+            {
+                slots[slot_idx] = ToolCallSlot::AwaitingResume { call, interaction };
+            }
+        }
+        ToolExecutionOutcome::Ok {
+            content,
+            raw_byte_len,
+            profile_patch,
+        } => {
+            let turn = state.active_turn.as_mut().unwrap();
+            let report = turn.guardrails.record_outcome(OutcomeObservation {
+                call_id: &call.call_id,
+                tool_name: &call.tool_name,
+                args: &call.args,
+                is_mutating: concurrency.is_mutating(),
+                is_error: false,
+                result_value: &content,
+                raw_byte_len,
+            });
+            guardrail_advisory = report.advisory;
+            guardrail_halt = report.halt_reason;
+
+            let final_content = match report.stub {
+                ResultStubDecision::KeepFull => content,
+                ResultStubDecision::StubWithReference { prior_call_id } => json!({
+                    "deduplicated": true,
+                    "identical_to_call_id": prior_call_id,
+                    "original_bytes": raw_byte_len,
+                }),
+            };
+
+            if let Some(patch) = profile_patch
+                && !turn.tainted
+            {
+                turn.pending_profile_patches.push(patch);
+            }
+
+            if let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase {
+                slots[slot_idx] = ToolCallSlot::Settled(ToolCallResult {
+                    call_id: call.call_id.clone(),
+                    tool_name: call.tool_name.clone(),
+                    content: final_content,
+                    is_error: false,
+                    trust,
+                    denial_source: None,
+                    raw_byte_len,
+                });
+            }
+            effects.push(Effect::EmitHostEvent(HostEvent::ToolFinished {
+                turn_id: turn_id.clone(),
+                call_id: call.call_id,
+                tool_name: call.tool_name,
+                is_error: false,
+            }));
+        }
+        ToolExecutionOutcome::Error { message } => {
+            let err_val = json!({ "error": message });
+            let raw_len = message.len();
+            let turn = state.active_turn.as_mut().unwrap();
+            let report = turn.guardrails.record_outcome(OutcomeObservation {
+                call_id: &call.call_id,
+                tool_name: &call.tool_name,
+                args: &call.args,
+                is_mutating: concurrency.is_mutating(),
+                is_error: true,
+                result_value: &err_val,
+                raw_byte_len: raw_len,
+            });
+            guardrail_advisory = report.advisory;
+            guardrail_halt = report.halt_reason;
+
+            if let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase {
+                slots[slot_idx] = ToolCallSlot::Settled(ToolCallResult {
+                    call_id: call.call_id.clone(),
+                    tool_name: call.tool_name.clone(),
+                    content: err_val,
+                    is_error: true,
+                    trust,
+                    denial_source: None,
+                    raw_byte_len: raw_len,
+                });
+            }
+            effects.push(Effect::EmitHostEvent(HostEvent::ToolFinished {
+                turn_id: turn_id.clone(),
+                call_id: call.call_id,
+                tool_name: call.tool_name,
+                is_error: true,
+            }));
+        }
+    }
+
+    if let Some(advisory) = guardrail_advisory
+        && let Some(turn) = state.active_turn.as_mut()
+    {
+        turn.pending_advisories.push(advisory);
+    }
+
+    if let Some(reason) = guardrail_halt {
+        effects.extend(settle_remaining_for_halt(state, batch_id, reason));
+        return effects;
+    }
+
+    effects.extend(try_settle_tool_batch(state, batch_id));
+    effects
+}
+
+fn try_settle_tool_batch(state: &mut InstanceState, batch_id: u64) -> Vec<Effect> {
+    let (any_running, pending_susp, settled_results) = {
+        let Some(turn) = state.active_turn.as_ref() else {
+            return Vec::new();
+        };
+        let TurnPhase::ExecutingTools {
+            batch_id: active_batch,
+            slots,
+        } = &turn.phase
+        else {
+            return Vec::new();
+        };
+        if *active_batch != batch_id {
+            return Vec::new();
+        }
+        let any_running = slots.iter().any(|s| s.is_running());
+        if any_running {
+            return Vec::new();
+        }
+        if let Some((interaction, call_id)) = slots.iter().find_map(|s| match s {
+            ToolCallSlot::AwaitingResume { call, interaction } => {
+                Some((interaction.clone(), call.call_id.clone()))
+            }
+            _ => None,
+        }) {
+            (false, Some((interaction, call_id, slots.clone())), None)
+        } else {
+            let results: Vec<ToolCallResult> = slots
+                .iter()
+                .filter_map(|s| match s {
+                    ToolCallSlot::Settled(r) => Some(r.clone()),
+                    _ => None,
+                })
+                .collect();
+            (false, None, Some(results))
+        }
+    };
+
+    if any_running {
+        return Vec::new();
+    }
+
+    if let Some((interaction, call_id, batch_slots)) = pending_susp {
+        let pending_steers: Vec<_> = state.pending_steers.iter().cloned().collect();
+        let turn = state.active_turn.as_mut().unwrap();
+        let turn_id = turn.turn_id.clone();
+        let stream_gen = turn.stream_gen;
+        let resume_point = ResumePoint::ToolBatch {
+            batch_id,
+            interaction_id: interaction.interaction_id.clone(),
+            call_id,
+        };
+        let snapshot = SuspendedSnapshot {
+            turn_id: turn.turn_id.clone(),
+            port_id: turn.port_id.clone(),
+            interaction,
+            resume_point,
+            batch_slots,
+            step_index: turn.step_index,
+            tainted: turn.tainted,
+            usage: turn.usage,
+            sender: turn.sender.clone(),
+            guardrails: turn.guardrails.clone(),
+            using_fallback: turn.using_fallback,
+            pending_profile_patches: turn.pending_profile_patches.clone(),
+            pending_advisories: turn.pending_advisories.clone(),
+            gate_retries: turn.gate_retries,
+            truncation_retries: turn.truncation_retries,
+            compactions_this_turn: turn.compactions_this_turn,
+            overflow_compacted_this_turn: turn.overflow_compacted_this_turn,
+            compaction_stalled: turn.compaction_stalled,
+            stream_gen: turn.stream_gen,
+            pending_steers,
+        };
+        turn.activity_generation += 1;
+        turn.phase = TurnPhase::PersistingSuspension {
+            snapshot: Box::new(snapshot.clone()),
+        };
+        return vec![
+            Effect::EmitHostEvent(HostEvent::StreamFlushBarrier {
+                turn_id,
+                stream_gen,
+            }),
+            Effect::PersistSuspension {
+                fence: state.fence,
+                snapshot,
+            },
+        ];
+    }
+
+    let source_calls: Vec<(String, Value)> = state
+        .frame
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| match &e.kind {
+            FrameEntryKind::AssistantToolCalls { calls, .. } => Some(
+                calls
+                    .iter()
+                    .map(|c| (c.tool_name.clone(), c.args.clone()))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let (turn_id, cycle_halt, buffered_advisories) = {
+        let turn = state.active_turn.as_mut().unwrap();
+        turn.guardrails
+            .record_batch_calls(source_calls.iter().map(|(n, a)| (n.as_str(), a)));
+        let cycle = turn.guardrails.evaluate_cycles();
+        let advisories = std::mem::take(&mut turn.pending_advisories);
+        (turn.turn_id.clone(), cycle, advisories)
+    };
+
+    let results = settled_results.unwrap_or_default();
+    let mut persisted_entries = Vec::with_capacity(results.len() + buffered_advisories.len());
+    for res in results {
+        persisted_entries.push(push_tool_result(state, &turn_id, res, false));
+    }
+    if cycle_halt.is_none() {
+        for advisory in buffered_advisories {
+            let entry = state.frame.push(
+                turn_id.clone(),
+                FrameEntryKind::SystemNotice { text: advisory },
+                EntryMetadata::default(),
+            );
+            state.history_version += 1;
+            persisted_entries.push(entry);
+        }
+    }
+
+    let mut effects = Vec::new();
+    if !persisted_entries.is_empty() {
+        effects.push(Effect::PersistFrameAppend {
+            fence: state.fence,
+            entries: persisted_entries,
+        });
+    }
+
+    if let Some(reason) = cycle_halt {
+        effects.extend(fail_active_turn(
+            state,
+            FailureCode::GuardrailHalted,
+            reason,
+        ));
+        return effects;
+    }
+
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.phase = TurnPhase::Preparing;
+    }
+    effects.extend(advance_from_preparing(state));
+    effects
+}
+
+fn settle_remaining_for_halt(
+    state: &mut InstanceState,
+    batch_id: u64,
+    reason: String,
+) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
+    let mut to_persist = Vec::new();
+
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.pending_advisories.clear();
+        if let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase {
+            if slots.iter().any(|s| s.is_running()) {
+                effects.push(Effect::CancelToolBatch { batch_id });
+            }
+            for slot in slots.iter_mut() {
+                match slot {
+                    ToolCallSlot::Settled(r) => {
+                        to_persist.push(r.clone());
+                    }
+                    ToolCallSlot::Running(c) | ToolCallSlot::AwaitingResume { call: c, .. } => {
+                        let aborted = ToolCallResult {
+                            call_id: c.call_id.clone(),
+                            tool_name: c.tool_name.clone(),
+                            content: json!({ "aborted": "Halted by guardrail" }),
+                            is_error: true,
+                            trust: TrustLevel::Trusted,
+                            denial_source: Some(DenialSource::Policy),
+                            raw_byte_len: 19,
+                        };
+                        to_persist.push(aborted.clone());
+                        *slot = ToolCallSlot::Settled(aborted);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(to_persist.len());
+    for res in to_persist {
+        entries.push(push_tool_result(state, &turn_id, res, false));
+    }
+    if !entries.is_empty() {
+        effects.push(Effect::PersistFrameAppend {
+            fence: state.fence,
+            entries,
+        });
+    }
+    effects.extend(fail_active_turn(
+        state,
+        FailureCode::GuardrailHalted,
+        reason,
+    ));
+    effects
+}
+
+fn handle_suspension_persisted(state: &mut InstanceState, interaction_id: String) -> Vec<Effect> {
+    let snapshot = match state.active_turn.as_ref().map(|t| &t.phase) {
+        Some(TurnPhase::PersistingSuspension { snapshot })
+            if snapshot.interaction.interaction_id == interaction_id =>
+        {
+            (**snapshot).clone()
+        }
+        _ => return Vec::new(),
+    };
+    let turn_id = snapshot.turn_id.clone();
+    let interaction = snapshot.interaction.clone();
+    state.suspended = Some(snapshot);
+    state.pending_steers.clear();
+    state.lifecycle = LifecycleState::Suspended;
+    state.active_turn = None;
+
+    vec![
+        Effect::EmitHostEvent(HostEvent::TurnSuspended {
+            turn_id,
+            interaction: interaction.clone(),
+        }),
+        Effect::SuspendAndEvict { interaction },
+    ]
+}
+
+fn handle_host_resume(
+    state: &mut InstanceState,
+    interaction_id: String,
+    decision: ResumeDecision,
+    _now_ms: u64,
+) -> Vec<Effect> {
+    if state.lifecycle != LifecycleState::Suspended || state.active_turn.is_some() {
+        return Vec::new();
+    }
+    let Some(snapshot) = state.suspended.take() else {
+        return Vec::new();
+    };
+    if snapshot.interaction.interaction_id != interaction_id {
+        state.suspended = Some(snapshot);
+        return Vec::new();
+    }
+
+    state.lifecycle = LifecycleState::Active;
+    state.idle_since_ms = None;
+    if snapshot.tainted {
+        state.tainted = true;
+    }
+
+    let ResumePoint::ToolBatch {
+        batch_id, call_id, ..
+    } = snapshot.resume_point.clone();
+
+    state.next_batch_id = state.next_batch_id.max(batch_id.saturating_add(1));
+
+    for steer in snapshot.pending_steers.iter().rev().cloned() {
+        state.pending_steers.push_front(steer);
+    }
+
+    let mut turn = TurnState::from_snapshot(&snapshot);
+    let mut resume_call: Option<ExecutableToolCall> = None;
+
+    if let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase {
+        for slot in slots.iter_mut() {
+            if slot.call_id() == call_id
+                && let ToolCallSlot::AwaitingResume { call, .. } = slot.clone()
+            {
+                match decision.clone() {
+                    ResumeDecision::Approve => {
+                        let mut approved_call = call;
+                        approved_call.approved = true;
+                        let (concurrency, trust) = state
+                            .template
+                            .tool(&approved_call.tool_name)
+                            .map(|t| (t.concurrency.clone(), t.trust))
+                            .unwrap_or((ConcurrencyClass::Exclusive, TrustLevel::Trusted));
+                        resume_call = Some(ExecutableToolCall {
+                            call_id: approved_call.call_id.clone(),
+                            tool_name: approved_call.tool_name.clone(),
+                            args: approved_call.args.clone(),
+                            concurrency,
+                            trust,
+                            approved: true,
+                        });
+                        *slot = ToolCallSlot::Running(approved_call);
+                    }
+                    ResumeDecision::Edit { new_args } => {
+                        let mut edited_call = call;
+                        edited_call.args = new_args;
+                        edited_call.approved = true;
+                        edited_call.args_error = None;
+                        let (concurrency, trust) = state
+                            .template
+                            .tool(&edited_call.tool_name)
+                            .map(|t| (t.concurrency.clone(), t.trust))
+                            .unwrap_or((ConcurrencyClass::Exclusive, TrustLevel::Trusted));
+                        resume_call = Some(ExecutableToolCall {
+                            call_id: edited_call.call_id.clone(),
+                            tool_name: edited_call.tool_name.clone(),
+                            args: edited_call.args.clone(),
+                            concurrency,
+                            trust,
+                            approved: true,
+                        });
+                        *slot = ToolCallSlot::Running(edited_call);
+                    }
+                    ResumeDecision::Reject { source, reason } => {
+                        let len = reason.len();
+                        *slot = ToolCallSlot::Settled(ToolCallResult {
+                            call_id: call.call_id,
+                            tool_name: call.tool_name,
+                            content: json!({ "denied": reason }),
+                            is_error: true,
+                            trust: TrustLevel::Trusted,
+                            denial_source: Some(source),
+                            raw_byte_len: len,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    state.active_turn = Some(turn);
+
+    let mut effects = vec![Effect::ClearSuspension { fence: state.fence }];
+    if let Some(exec_call) = resume_call {
+        effects.push(Effect::ExecuteToolBatch {
+            batch_id,
+            calls: vec![exec_call],
+        });
+    } else {
+        effects.extend(try_settle_tool_batch(state, batch_id));
+    }
+    effects
+}
+
+fn handle_port_gate_result(
+    state: &mut InstanceState,
+    event_turn_id: String,
+    event_generation: u64,
+    verdict: GateVerdict,
+) -> Vec<Effect> {
+    let (draft, reasoning_blocks) = match state.active_turn.as_ref() {
+        Some(t) if t.turn_id == event_turn_id && t.activity_generation == event_generation => {
+            match &t.phase {
+                TurnPhase::CheckingPortGate {
+                    draft_output,
+                    reasoning_blocks,
+                } => (draft_output.clone(), reasoning_blocks.clone()),
+                _ => return Vec::new(),
+            }
+        }
+        _ => return Vec::new(),
+    };
+
+    let (turn_id, port_id, max_retries, stream_mode, stream_gen) = {
+        let turn = state.active_turn.as_ref().unwrap();
+        let port = state.template.port(&turn.port_id);
+        (
+            turn.turn_id.clone(),
+            turn.port_id.clone(),
+            port.map(|p| p.max_gate_retries).unwrap_or(0),
+            port.map(|p| p.stream_mode)
+                .unwrap_or(StreamMode::BufferedGated),
+            turn.stream_gen,
+        )
+    };
+
+    match verdict {
+        GateVerdict::Pass { normalized_output } => {
+            let verified = normalized_output.unwrap_or(draft);
+            commit_verified_output(state, turn_id, verified, reasoning_blocks)
+        }
+        GateVerdict::Fail {
+            diagnostics,
+            retryable,
+        } => {
+            let (should_retry, next_attempt) = {
+                let turn = state.active_turn.as_mut().unwrap();
+                turn.activity_generation += 1;
+                if retryable && turn.gate_retries < max_retries {
+                    turn.gate_retries += 1;
+                    turn.stream_gen += 1;
+                    (true, turn.gate_retries)
+                } else {
+                    (false, turn.gate_retries)
+                }
+            };
+
+            if should_retry {
+                let mut effects = Vec::new();
+                if stream_mode == StreamMode::LiveWithRollback {
+                    effects.push(Effect::EmitHostEvent(HostEvent::StreamReset {
+                        turn_id: turn_id.clone(),
+                        stream_gen,
+                        reason: format!("Port '{port_id}' VerifierGate retry #{next_attempt}"),
+                    }));
+                }
+                effects.push(Effect::EmitHostEvent(HostEvent::GateRetrying {
+                    turn_id: turn_id.clone(),
+                    attempt: next_attempt,
+                    diagnostics: diagnostics.clone(),
+                }));
+                let draft_text = match &draft {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let draft_entry = state.frame.push(
+                    turn_id.clone(),
+                    FrameEntryKind::AssistantText {
+                        text: draft_text,
+                        reasoning_blocks,
+                    },
+                    EntryMetadata {
+                        is_gate_feedback: true,
+                        ..Default::default()
+                    },
+                );
+                state.history_version += 1;
+                let feedback = state.frame.push(
+                    turn_id,
+                    FrameEntryKind::SystemNotice {
+                        text: format!(
+                            "VerifierGate rejected your draft output on port '{port_id}': {diagnostics}. Fix the issues and try again."
+                        ),
+                    },
+                    EntryMetadata {
+                        is_gate_feedback: true,
+                        ..Default::default()
+                    },
+                );
+                state.history_version += 1;
+                effects.push(Effect::PersistFrameAppend {
+                    fence: state.fence,
+                    entries: vec![draft_entry, feedback],
+                });
+                if let Some(turn) = state.active_turn.as_mut() {
+                    turn.phase = TurnPhase::Preparing;
+                }
+                effects.extend(advance_from_preparing(state));
+                effects
+            } else {
+                let usage = state.active_turn.as_ref().unwrap().usage;
+                let outcome = TurnOutcome::GateFailed {
+                    last_draft: draft,
+                    diagnostics,
+                    usage,
+                };
+                if let Some(turn) = state.active_turn.as_mut() {
+                    turn.phase = TurnPhase::CommittingTurn {
+                        outcome: outcome.clone(),
+                    };
+                }
+                vec![Effect::CommitTurn {
+                    fence: state.fence,
+                    turn_id,
+                    outcome,
+                    profile_patches: Vec::new(),
+                }]
+            }
+        }
+    }
+}
+
+fn commit_verified_output(
+    state: &mut InstanceState,
+    turn_id: String,
+    output: Value,
+    reasoning_blocks: Vec<crate::types::ReasoningBlock>,
+) -> Vec<Effect> {
+    let text = match &output {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let entry = state.frame.push(
+        turn_id.clone(),
+        FrameEntryKind::AssistantText {
+            text,
+            reasoning_blocks,
+        },
+        EntryMetadata::default(),
+    );
+    state.history_version += 1;
+
+    let (usage, patches) = {
+        let turn = state.active_turn.as_mut().unwrap();
+        let allowed_patches = if turn.tainted {
+            Vec::new()
+        } else {
+            std::mem::take(&mut turn.pending_profile_patches)
+        };
+        (turn.usage, allowed_patches)
+    };
+
+    let mut applied_patches = Vec::new();
+    let mut extra_entries = vec![entry];
+    for patch in patches {
+        if state
+            .core_profile
+            .apply_patch(&state.template.core_profile_schema, &patch)
+            .is_ok()
+        {
+            extra_entries.push(state.frame.push(
+                turn_id.clone(),
+                FrameEntryKind::ProfilePatchNotice {
+                    patch: patch.clone(),
+                },
+                EntryMetadata::default(),
+            ));
+            applied_patches.push(patch);
+        }
+    }
+
+    let outcome = TurnOutcome::Completed { output, usage };
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.phase = TurnPhase::CommittingTurn {
+            outcome: outcome.clone(),
+        };
+    }
+
+    vec![
+        Effect::PersistFrameAppend {
+            fence: state.fence,
+            entries: extra_entries,
+        },
+        Effect::CommitTurn {
+            fence: state.fence,
+            turn_id,
+            outcome,
+            profile_patches: applied_patches,
+        },
+    ]
+}
+
+fn handle_model_failed(
+    state: &mut InstanceState,
+    request_id: u64,
+    error: ModelError,
+    now_ms: u64,
+) -> Vec<Effect> {
+    let valid = matches!(
+        state.active_turn.as_ref().map(|t| &t.phase),
+        Some(TurnPhase::CallingModel {
+            request_id: active_id,
+            ..
+        }) if *active_id == request_id
+    );
+    if !valid {
+        return Vec::new();
+    }
+
+    match error {
+        ModelError::TransientRateLimit { retry_after_ms } => {
+            let max = state.template.budget_policy.max_model_retries;
+            let turn = state.active_turn.as_mut().unwrap();
+            if turn.model_retries < max {
+                turn.model_retries += 1;
+                turn.activity_generation += 1;
+                let exp_backoff = 1_000u64
+                    .saturating_mul(1u64 << turn.model_retries.min(20))
+                    .min(MAX_BACKOFF_MS);
+                let backoff = retry_after_ms.unwrap_or(exp_backoff);
+                let retry_at_ms = now_ms.saturating_add(backoff);
+                turn.phase = TurnPhase::BackoffWait { retry_at_ms };
+                return vec![Effect::ScheduleBackoff {
+                    turn_id: turn.turn_id.clone(),
+                    generation: turn.activity_generation,
+                    retry_at_ms,
+                }];
+            }
+            if let Some(effects) = try_failover_to_fallback(state) {
+                return effects;
+            }
+            fail_active_turn(
+                state,
+                FailureCode::ModelFatal,
+                "rate limit retries exhausted",
+            )
+        }
+        ModelError::Overloaded { retry_after_ms } => {
+            let max = state.template.budget_policy.max_model_retries;
+            let turn = state.active_turn.as_mut().unwrap();
+            if turn.model_retries < max {
+                turn.model_retries += 1;
+                turn.activity_generation += 1;
+                let exp_backoff = 2_000u64
+                    .saturating_mul(1u64 << turn.model_retries.min(20))
+                    .min(MAX_BACKOFF_MS);
+                let backoff = retry_after_ms.unwrap_or(exp_backoff);
+                let retry_at_ms = now_ms.saturating_add(backoff);
+                turn.phase = TurnPhase::BackoffWait { retry_at_ms };
+                return vec![Effect::ScheduleBackoff {
+                    turn_id: turn.turn_id.clone(),
+                    generation: turn.activity_generation,
+                    retry_at_ms,
+                }];
+            }
+            if let Some(effects) = try_failover_to_fallback(state) {
+                return effects;
+            }
+            fail_active_turn(
+                state,
+                FailureCode::ModelFatal,
+                "provider overloaded; retries exhausted",
+            )
+        }
+        ModelError::TransientNetwork { detail } => {
+            let max = state.template.budget_policy.max_model_retries;
+            let turn = state.active_turn.as_mut().unwrap();
+            if turn.model_retries < max {
+                turn.model_retries += 1;
+                turn.activity_generation += 1;
+                let backoff = 500u64
+                    .saturating_mul(1u64 << turn.model_retries.min(20))
+                    .min(MAX_BACKOFF_MS);
+                let retry_at_ms = now_ms.saturating_add(backoff);
+                turn.phase = TurnPhase::BackoffWait { retry_at_ms };
+                return vec![Effect::ScheduleBackoff {
+                    turn_id: turn.turn_id.clone(),
+                    generation: turn.activity_generation,
+                    retry_at_ms,
+                }];
+            }
+            if let Some(effects) = try_failover_to_fallback(state) {
+                return effects;
+            }
+            fail_active_turn(state, FailureCode::ModelFatal, detail)
+        }
+        ModelError::RunawayRepetition { detail } => {
+            let (turn_id, stream_gen) = {
+                let t = state.active_turn.as_ref().unwrap();
+                (t.turn_id.clone(), t.stream_gen)
+            };
+            let tomb = state.frame.push(
+                turn_id.clone(),
+                FrameEntryKind::SystemNotice {
+                    text: "REPETITION_LOOP_INTERRUPTED".to_string(),
+                },
+                EntryMetadata {
+                    interrupted: true,
+                    ..Default::default()
+                },
+            );
+            state.history_version += 1;
+            let mut effects = vec![
+                Effect::EmitHostEvent(HostEvent::StreamReset {
+                    turn_id,
+                    stream_gen,
+                    reason: "Runaway repetition detected".to_string(),
+                }),
+                Effect::PersistFrameAppend {
+                    fence: state.fence,
+                    entries: vec![tomb],
+                },
+            ];
+            effects.extend(fail_active_turn(
+                state,
+                FailureCode::GuardrailHalted,
+                detail,
+            ));
+            effects
+        }
+        ModelError::ContextOverflow { detail } => {
+            let budget = &state.template.budget_policy;
+            let (port_id, already_overflow_compacted, compaction_stalled) = state
+                .active_turn
+                .as_ref()
+                .map(|t| {
+                    (
+                        t.port_id.clone(),
+                        t.overflow_compacted_this_turn,
+                        t.compaction_stalled,
+                    )
+                })
+                .unwrap_or_else(|| (String::new(), true, true));
+            if budget.compaction_enabled
+                && !already_overflow_compacted
+                && !compaction_stalled
+                && let Some((cut_seq, slice)) = select_compaction_cut(
+                    &state.frame,
+                    state.checkpoint_seq,
+                    budget.compact_keep_recent_tokens,
+                )
+            {
+                let estimated_before = estimate_current_tokens(state, &port_id, false);
+                let slice_tokens: u32 = slice.iter().map(estimate_entry_tokens).sum();
+                if let Some(turn) = state.active_turn.as_mut() {
+                    turn.activity_generation += 1;
+                    turn.phase = TurnPhase::Compacting {
+                        reason: CompactionReason::Overflow,
+                        new_checkpoint_seq: cut_seq,
+                        estimated_before,
+                        slice_tokens,
+                        attempt: 0,
+                    };
+                }
+                return vec![Effect::CompactContext {
+                    fence: state.fence,
+                    reason: CompactionReason::Overflow,
+                    new_checkpoint_seq: cut_seq,
+                    entries_to_summarize: slice,
+                    previous_summary: state.compaction_summary.clone(),
+                }];
+            }
+            fail_active_turn(state, FailureCode::ModelFatal, detail)
+        }
+        ModelError::ContentFiltered { detail } => {
+            if let Some(effects) = try_failover_to_fallback(state) {
+                return effects;
+            }
+            fail_active_turn(state, FailureCode::ContentFiltered, detail)
+        }
+        ModelError::InvalidRequest { detail } | ModelError::Auth { detail } => {
+            fail_active_turn(state, FailureCode::ModelFatal, detail)
+        }
+        ModelError::Fatal { detail } => {
+            if let Some(effects) = try_failover_to_fallback(state) {
+                return effects;
+            }
+            fail_active_turn(state, FailureCode::ModelFatal, detail)
+        }
+    }
+}
+
+fn try_failover_to_fallback(state: &mut InstanceState) -> Option<Vec<Effect>> {
+    let has_fallback = state.template.model_policy.fallback.is_some();
+    let can_failover = state
+        .active_turn
+        .as_ref()
+        .map(|t| !t.using_fallback && has_fallback)
+        .unwrap_or(false);
+    if !can_failover {
+        return None;
+    }
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.using_fallback = true;
+        turn.model_retries = 0;
+        turn.activity_generation += 1;
+        turn.phase = TurnPhase::Preparing;
+    }
+    Some(advance_from_preparing(state))
+}
+
+fn handle_compaction_completed(
+    state: &mut InstanceState,
+    summary: String,
+    new_checkpoint_seq: u64,
+) -> Vec<Effect> {
+    let (port_id, reason, estimated_before) = match state.active_turn.as_ref() {
+        Some(t) => match t.phase {
+            TurnPhase::Compacting {
+                reason,
+                new_checkpoint_seq: expected,
+                estimated_before,
+                ..
+            } if expected == new_checkpoint_seq => (t.port_id.clone(), reason, estimated_before),
+            _ => return Vec::new(),
+        },
+        None => return Vec::new(),
+    };
+
+    let old_checkpoint_seq = state.checkpoint_seq;
+
+    let mut new_baseline = state.host_truth_baseline.clone();
+    let mut slice_had_taint = false;
+    for entry in state
+        .frame
+        .entries()
+        .iter()
+        .filter(|e| e.seq > old_checkpoint_seq && e.seq <= new_checkpoint_seq)
+    {
+        if let FrameEntryKind::HostTruthDiff { diff } = &entry.kind {
+            apply_host_truth_diff(&mut new_baseline, diff);
+        }
+        if entry.metadata.tainted && entry.seq > state.taint_cleared_through_seq {
+            slice_had_taint = true;
+        }
+    }
+    state.host_truth_baseline = new_baseline;
+
+    if state.summary_tainted || slice_had_taint {
+        state.summary_tainted = true;
+        state.tainted = true;
+    }
+
+    state.checkpoint_seq = new_checkpoint_seq;
+    state.compaction_summary = Some(summary);
+    state.frame.invalidate_usage_anchor();
+
+    let estimated_after = estimate_current_tokens(state, &port_id, false);
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.compactions_this_turn = turn.compactions_this_turn.saturating_add(1);
+        if reason == CompactionReason::Overflow {
+            turn.overflow_compacted_this_turn = true;
+        }
+        if estimated_before > 0 && estimated_after >= estimated_before {
+            turn.compaction_stalled = true;
+        }
+        turn.activity_generation += 1;
+        turn.phase = TurnPhase::Preparing;
+    }
+    advance_from_preparing(state)
+}
+
+fn handle_compaction_failed(state: &mut InstanceState, detail: String) -> Vec<Effect> {
+    let (reason, estimated_before) = match state.active_turn.as_ref().map(|t| &t.phase) {
+        Some(TurnPhase::Compacting {
+            reason,
+            estimated_before,
+            ..
+        }) => (*reason, *estimated_before),
+        _ => return Vec::new(),
+    };
+
+    if reason == CompactionReason::Threshold {
+        let hard_window = state
+            .template
+            .budget_policy
+            .effective_context_window(state.model_context_window);
+        if estimated_before < hard_window {
+            if let Some(turn) = state.active_turn.as_mut() {
+                turn.compaction_stalled = true;
+                turn.activity_generation += 1;
+                turn.phase = TurnPhase::Preparing;
+            }
+            return advance_from_preparing(state);
+        }
+    }
+
+    fail_active_turn(
+        state,
+        FailureCode::ModelFatal,
+        format!("context compaction failed: {detail}"),
+    )
+}
+
+fn handle_backoff_elapsed(
+    state: &mut InstanceState,
+    event_turn_id: String,
+    event_generation: u64,
+) -> Vec<Effect> {
+    let valid = matches!(
+        state.active_turn.as_ref(),
+        Some(t)
+            if t.turn_id == event_turn_id
+                && t.activity_generation == event_generation
+                && matches!(t.phase, TurnPhase::BackoffWait { .. })
+    );
+    if !valid {
+        return Vec::new();
+    }
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.phase = TurnPhase::Preparing;
+    }
+    advance_from_preparing(state)
+}
+
+fn cancel_suspended_turn(state: &mut InstanceState, detail: impl Into<String>) -> Vec<Effect> {
+    let Some(snapshot) = state.suspended.take() else {
+        return Vec::new();
+    };
+    state.lifecycle = LifecycleState::Active;
+    state.idle_since_ms = None;
+    if snapshot.tainted {
+        state.tainted = true;
+    }
+
+    let turn_id = snapshot.turn_id.clone();
+    state.active_turn = Some(TurnState::from_snapshot(&snapshot));
+
+    let mut effects = Vec::new();
+    let entries = persist_cancelled_slots(state, &turn_id, snapshot.batch_slots);
+    if !entries.is_empty() {
+        effects.push(Effect::PersistFrameAppend {
+            fence: state.fence,
+            entries,
+        });
+    }
+    effects.push(Effect::ClearSuspension { fence: state.fence });
+    effects.extend(fail_active_turn(state, FailureCode::Cancelled, detail));
+    effects
+}
+
+fn persist_cancelled_slots(
+    state: &mut InstanceState,
+    turn_id: &str,
+    slots: Vec<ToolCallSlot>,
+) -> Vec<FrameEntry> {
+    let mut entries = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let result = match slot {
+            ToolCallSlot::Settled(r) => r,
+            ToolCallSlot::Running(c) | ToolCallSlot::AwaitingResume { call: c, .. } => {
+                ToolCallResult {
+                    call_id: c.call_id,
+                    tool_name: c.tool_name,
+                    content: json!({ "aborted": "Cancelled by user" }),
+                    is_error: true,
+                    trust: TrustLevel::Trusted,
+                    denial_source: Some(DenialSource::User),
+                    raw_byte_len: 17,
+                }
+            }
+        };
+        entries.push(push_tool_result(state, turn_id, result, true));
+    }
+    entries
+}
+
+fn handle_cancel(state: &mut InstanceState, reason: CancelReason) -> Vec<Effect> {
+    if matches!(reason, CancelReason::DaemonHandoff) {
+        let mut effects = Vec::new();
+        if let Some(turn) = state.active_turn.as_ref() {
+            match &turn.phase {
+                TurnPhase::CallingModel { request_id, .. } => {
+                    effects.push(Effect::CancelModelStream {
+                        request_id: *request_id,
+                    });
+                }
+                TurnPhase::ExecutingTools { batch_id, .. } => {
+                    effects.push(Effect::CancelToolBatch {
+                        batch_id: *batch_id,
+                    });
+                }
+                _ => {}
+            }
+        }
+        state.active_turn = None;
+        effects.push(Effect::EvictToHibernation);
+        return effects;
+    }
+
+    let Some(turn) = state.active_turn.as_ref() else {
+        if state.lifecycle == LifecycleState::Suspended
+            && matches!(reason, CancelReason::UserStop { .. })
+        {
+            return cancel_suspended_turn(state, format!("turn cancelled: {reason:?}"));
+        }
+        return Vec::new();
+    };
+
+    if let CancelReason::WatchdogStall { require_generation } = reason
+        && require_generation != turn.activity_generation
+    {
+        return Vec::new();
+    }
+
+    let turn_id = turn.turn_id.clone();
+    let mut effects = Vec::new();
+
+    match turn.phase.clone() {
+        TurnPhase::CallingModel {
+            request_id,
+            streamed_visible_text,
+            ..
+        } => {
+            effects.push(Effect::CancelModelStream { request_id });
+            if !streamed_visible_text.is_empty() {
+                let partial_entry = state.frame.push(
+                    turn_id,
+                    FrameEntryKind::AssistantText {
+                        text: streamed_visible_text,
+                        reasoning_blocks: Vec::new(),
+                    },
+                    EntryMetadata {
+                        interrupted: true,
+                        ..Default::default()
+                    },
+                );
+                state.history_version += 1;
+                effects.push(Effect::PersistFrameAppend {
+                    fence: state.fence,
+                    entries: vec![partial_entry],
+                });
+            }
+        }
+        TurnPhase::PersistingToolCalls { calls, .. } => {
+            let mut entries = Vec::with_capacity(calls.len());
+            for c in calls {
+                let aborted = ToolCallResult {
+                    call_id: c.call_id,
+                    tool_name: c.tool_name,
+                    content: json!({ "aborted": "Cancelled by user" }),
+                    is_error: true,
+                    trust: TrustLevel::Trusted,
+                    denial_source: Some(DenialSource::User),
+                    raw_byte_len: 17,
+                };
+                entries.push(push_tool_result(state, &turn_id, aborted, true));
+            }
+            if !entries.is_empty() {
+                effects.push(Effect::PersistFrameAppend {
+                    fence: state.fence,
+                    entries,
+                });
+            }
+        }
+        TurnPhase::ExecutingTools { batch_id, slots } => {
+            effects.push(Effect::CancelToolBatch { batch_id });
+            let entries = persist_cancelled_slots(state, &turn_id, slots);
+            if !entries.is_empty() {
+                effects.push(Effect::PersistFrameAppend {
+                    fence: state.fence,
+                    entries,
+                });
+            }
+        }
+        TurnPhase::PersistingSuspension { snapshot } => {
+            state.suspended = None;
+            let entries = persist_cancelled_slots(state, &turn_id, snapshot.batch_slots);
+            if !entries.is_empty() {
+                effects.push(Effect::PersistFrameAppend {
+                    fence: state.fence,
+                    entries,
+                });
+            }
+            effects.push(Effect::ClearSuspension { fence: state.fence });
+        }
+        _ => {}
+    }
+
+    effects.extend(fail_active_turn(
+        state,
+        FailureCode::Cancelled,
+        format!("turn cancelled: {reason:?}"),
+    ));
+    effects
+}
+
+fn handle_turn_committed(state: &mut InstanceState, turn_id: String, now_ms: u64) -> Vec<Effect> {
+    let outcome = match state.active_turn.as_ref() {
+        Some(t) if t.turn_id == turn_id => match &t.phase {
+            TurnPhase::CommittingTurn { outcome } => outcome.clone(),
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+
+    state.active_turn = None;
+    state.idle_since_ms = Some(now_ms);
+    state.reset_turn_budget();
+    vec![Effect::EmitHostEvent(HostEvent::TurnFinished {
+        turn_id,
+        outcome,
+    })]
+}
+
+fn handle_idle_timer(state: &mut InstanceState, now_ms: u64) -> Vec<Effect> {
+    if state.active_turn.is_some()
+        || !matches!(
+            state.lifecycle,
+            LifecycleState::Active | LifecycleState::Suspended
+        )
+    {
+        return Vec::new();
+    }
+    if let Some(idle_since) = state.idle_since_ms
+        && now_ms.saturating_sub(idle_since) >= state.template.budget_policy.idle_evict_ms
+    {
+        return vec![Effect::EvictToHibernation];
+    }
+    Vec::new()
+}
+
+fn fail_active_turn(
+    state: &mut InstanceState,
+    code: FailureCode,
+    detail: impl Into<String>,
+) -> Vec<Effect> {
+    let Some(turn) = state.active_turn.as_mut() else {
+        return Vec::new();
+    };
+    let turn_id = turn.turn_id.clone();
+    let outcome = TurnOutcome::Failed {
+        code,
+        detail: detail.into(),
+        usage: turn.usage,
+    };
+    turn.phase = TurnPhase::CommittingTurn {
+        outcome: outcome.clone(),
+    };
+    vec![Effect::CommitTurn {
+        fence: state.fence,
+        turn_id,
+        outcome,
+        profile_patches: Vec::new(),
+    }]
+}

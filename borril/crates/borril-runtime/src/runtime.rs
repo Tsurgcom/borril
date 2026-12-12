@@ -1,0 +1,2094 @@
+use crate::actor::{
+    ActorCommand, ActorControlCommand, ActorHandles, AgentEventSubscription, EventBus,
+    EventSubscription, ResidentEntry, TurnEventSubscription, build_instance_state,
+    fresh_turn_tree_budget, now_epoch_ms, run_instance_actor,
+};
+use crate::builder::RuntimeBuilder;
+use crate::context::ActorContext;
+use crate::events::AgentEvent;
+use crate::hooks::HookHandler;
+use crate::session::Session;
+use crate::store::{
+    ArtifactRecord, ArtifactSummary, BorrilStore, DurableEventRecord, GcStats, InstanceInspection,
+    InstanceListQuery, MetricsQuery, MetricsSummary, RetentionPolicy, StoreError, TraceQuery,
+    TraceRecord, VaultEntry,
+};
+use crate::subagent::{
+    ActiveSubagentEntry, EphemeralSubagentParams, PrefixGateFollower, PrefixGateRole,
+    ProxiedInteractionMap, SubagentRequest, SubagentResult, WarmForkSnapshot,
+    create_prefix_gate_pair, run_ephemeral_subagent,
+};
+use crate::telemetry::TelemetryExporter;
+use crate::tools::{
+    BorrilLoadSkillHandler, BorrilReadArtifactHandler, BorrilSpawnSubagentHandler,
+    BorrilToolSearchHandler, BorrilVaultRecallHandler, DEFAULT_HOOK_TIMEOUT,
+    DEFAULT_MAX_TOOL_ERROR_BYTES, DEFAULT_TOOL_TIMEOUT, OutputHygiene, ScopedToolRegistry,
+    ToolHandler, VerifierGateHandler,
+};
+use crate::typed_tool::{ApprovalPolicy, Tool, ToolRegistrationMeta, TypedToolAdapter};
+use borril_kernel::{
+    CancelReason, CancelScope, ContentPart, Envelope, FrameEntry, InstanceId, ResumeDecision,
+    SenderRef, SpawnMode, SteerMessage, TemplateSpec, ToolSpec,
+};
+use borril_providers::{
+    ModelCatalog, ModelPricing, ModelProvider, PricingEntry, PricingRegistry, ProviderCapabilities,
+};
+use futures::stream::{FuturesOrdered, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use thiserror::Error;
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock, Semaphore, mpsc, oneshot};
+use tokio_util::task::TaskTracker;
+use uuid::Uuid;
+
+#[derive(Clone, Debug)]
+pub struct RuntimeConfig {
+    pub lease_ms: u64,
+    pub speculative_execution: bool,
+    pub scrub_tags: Vec<String>,
+    pub tool_timeout: Duration,
+    pub hook_timeout: Duration,
+    pub hitl_proxy_timeout: Duration,
+    pub max_subagent_fanout: usize,
+    pub max_tool_error_bytes: usize,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            lease_ms: 60_000,
+            speculative_execution: false,
+            scrub_tags: Vec::new(),
+            tool_timeout: DEFAULT_TOOL_TIMEOUT,
+            hook_timeout: DEFAULT_HOOK_TIMEOUT,
+            hitl_proxy_timeout: Duration::from_secs(300),
+            max_subagent_fanout: 8,
+            max_tool_error_bytes: DEFAULT_MAX_TOOL_ERROR_BYTES,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TemplateEntry {
+    spec: Arc<TemplateSpec>,
+    builtins: HashMap<String, Arc<dyn ToolHandler>>,
+}
+
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    #[error("template '{0}' is not registered")]
+    UnknownTemplate(String),
+    #[error("provider '{0}' is not registered")]
+    UnknownProvider(String),
+    #[error("registration validation failed: {0}")]
+    Validation(String),
+    #[error("template '{parent}' does not allow spawning subagent '{child}'")]
+    SubagentNotAllowed { parent: String, child: String },
+    #[error("subagent depth {depth} exceeds allowed max_subagent_depth {max_depth}")]
+    SubagentDepthExceeded { depth: u8, max_depth: u8 },
+    #[error("runtime is draining and not accepting new work")]
+    Draining,
+    #[error("instance '{instance_id}' is not suspended on interaction '{interaction_id}'")]
+    InvalidResume {
+        instance_id: String,
+        interaction_id: String,
+    },
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderSummary {
+    pub id: String,
+    pub capabilities: ProviderCapabilities,
+}
+
+pub struct DispatchHandle {
+    pub turn_id: String,
+    pub queued_position: usize,
+    pub deduplicated: bool,
+    pub events: EventSubscription,
+}
+
+impl DispatchHandle {
+    pub fn into_turn_events(self) -> TurnEventSubscription {
+        self.events.for_turn(self.turn_id)
+    }
+}
+
+pub struct ResumeHandle {
+    pub turn_id: String,
+    pub events: EventSubscription,
+}
+
+impl ResumeHandle {
+    pub fn into_turn_events(self) -> TurnEventSubscription {
+        self.events.for_turn(self.turn_id)
+    }
+}
+
+pub(crate) struct RuntimeInner {
+    pub(crate) store: Arc<dyn BorrilStore>,
+    boot_id: String,
+    pid: u32,
+    config: Arc<StdMutex<RuntimeConfig>>,
+    hygiene: Arc<OutputHygiene>,
+    pricing: Arc<PricingRegistry>,
+    telemetry: TelemetryExporter,
+    hooks: Arc<RwLock<Option<Arc<dyn HookHandler>>>>,
+    shutting_down: AtomicBool,
+    tasks: TaskTracker,
+    providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
+    tools: RwLock<HashMap<String, Arc<dyn ToolHandler>>>,
+    tool_meta: RwLock<HashMap<String, ToolRegistrationMeta>>,
+    gates: RwLock<HashMap<String, Arc<dyn VerifierGateHandler>>>,
+    templates: RwLock<HashMap<String, TemplateEntry>>,
+    residents: Arc<RwLock<HashMap<String, ResidentEntry>>>,
+    instance_locks: RwLock<HashMap<String, std::sync::Weak<Mutex<()>>>>,
+    pub(crate) active_subagents: Arc<StdMutex<HashMap<String, ActiveSubagentEntry>>>,
+    pub(crate) proxied_interactions: ProxiedInteractionMap,
+    session_approved_tools: Arc<StdMutex<HashMap<String, HashSet<String>>>>,
+    subagent_semaphores: Arc<StdMutex<HashMap<String, Arc<Semaphore>>>>,
+}
+
+impl RuntimeInner {
+    pub(crate) fn config_snapshot(&self) -> RuntimeConfig {
+        self.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) async fn default_port_for_template(&self, template_id: &str) -> Option<String> {
+        let map = self.templates.read().await;
+        map.get(template_id)
+            .and_then(|entry| entry.spec.ports.first().map(|p| p.id.clone()))
+    }
+
+    pub(crate) async fn resolve_runtime_tools(
+        &self,
+        template: &TemplateSpec,
+    ) -> (
+        ScopedToolRegistry,
+        HashSet<String>,
+        HashMap<String, ApprovalPolicy>,
+    ) {
+        let builtins = {
+            let tmap = self.templates.read().await;
+            tmap.get(&template.id)
+                .map(|e| e.builtins.clone())
+                .unwrap_or_default()
+        };
+        let global_tools = self.tools.read().await;
+        let scoped = ScopedToolRegistry::resolve_permitted(template, &global_tools, &builtins);
+        drop(global_tools);
+
+        let meta_map = self.tool_meta.read().await;
+        let mut spec_safe = HashSet::new();
+        let mut approvals = HashMap::new();
+        for spec in &template.tools {
+            if let Some(m) = meta_map.get(&spec.name) {
+                if m.speculative_safe {
+                    spec_safe.insert(spec.name.clone());
+                }
+                if m.approval != ApprovalPolicy::Never {
+                    approvals.insert(spec.name.clone(), m.approval);
+                }
+            }
+        }
+        (scoped, spec_safe, approvals)
+    }
+
+    pub(crate) fn session_approved_tools_for(&self, instance_id: &InstanceId) -> HashSet<String> {
+        self.session_approved_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&instance_id.canonical())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn approve_tool_for_session(&self, instance_id: &InstanceId, tool_name: String) {
+        let mut map = self
+            .session_approved_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(instance_id.canonical())
+            .or_default()
+            .insert(tool_name);
+    }
+
+    pub(crate) async fn is_parent_tainted(&self, parent_ctx: &ActorContext) -> bool {
+        let parent_key = parent_ctx.instance_id.canonical();
+        {
+            let map = self.residents.read().await;
+            if let Some(entry) = map.get(&parent_key)
+                && entry
+                    .live_turn
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|t| t.tainted)
+            {
+                return true;
+            }
+        }
+        {
+            let guard = self
+                .active_subagents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.get(&parent_ctx.turn_id).is_some_and(|e| e.tainted) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn fanout_semaphore_for(&self, root_instance_id: &InstanceId) -> Arc<Semaphore> {
+        let cap = self.config_snapshot().max_subagent_fanout.max(1);
+        let key = root_instance_id.canonical();
+        let mut map = self
+            .subagent_semaphores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Semaphore::new(cap)))
+            .clone()
+    }
+
+    pub(crate) fn spawn_wake_instance(self: &Arc<Self>, instance_id: InstanceId) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let rt = self.clone();
+        self.tasks.spawn(async move {
+            let _ = rt.wake_instance(&instance_id).await;
+        });
+    }
+
+    pub(crate) fn wake_instance<'a>(
+        self: &'a Arc<Self>,
+        instance_id: &'a InstanceId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RuntimeError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            if self.is_shutting_down() {
+                return Err(RuntimeError::Draining);
+            }
+            let has_template = self
+                .templates
+                .read()
+                .await
+                .contains_key(&instance_id.template_id);
+            if !has_template {
+                return Ok(());
+            }
+            let _ = self
+                .send_command_with_retry(instance_id, |guard| ActorCommand::MailboxWake {
+                    _residency_guard: guard,
+                })
+                .await?;
+            Ok(())
+        })
+    }
+
+    pub(crate) async fn spawn_subagent_internal(
+        self: &Arc<Self>,
+        parent_ctx: &ActorContext,
+        req: SubagentRequest,
+    ) -> Result<SubagentResult, RuntimeError> {
+        let rt = BorrilRuntime {
+            inner: self.clone(),
+        };
+        rt.spawn_subagent(parent_ctx, req).await
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn get_provider(&self, provider_id: &str) -> Option<Arc<dyn ModelProvider>> {
+        self.providers.read().await.get(provider_id).cloned()
+    }
+
+    pub(crate) fn spawn_background_task<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if self.is_shutting_down() {
+            return;
+        }
+        self.tasks.spawn(fut);
+    }
+
+    pub(crate) async fn acquire_instance_lock(
+        &self,
+        instance_id: &InstanceId,
+    ) -> OwnedMutexGuard<()> {
+        let key = instance_id.canonical();
+        let lock = {
+            let map = self.instance_locks.read().await;
+            map.get(&key).and_then(|w| w.upgrade())
+        };
+        let lock = match lock {
+            Some(l) => l,
+            None => {
+                let mut map = self.instance_locks.write().await;
+                if let Some(existing) = map.get(&key).and_then(|w| w.upgrade()) {
+                    existing
+                } else {
+                    let fresh = Arc::new(Mutex::new(()));
+                    map.insert(key, Arc::downgrade(&fresh));
+                    fresh
+                }
+            }
+        };
+        lock.lock_owned().await
+    }
+
+    pub(crate) async fn prune_instance_lock(&self, instance_id: &InstanceId) {
+        let key = instance_id.canonical();
+        let mut map = self.instance_locks.write().await;
+        if let Some(w) = map.get(&key)
+            && w.strong_count() == 0
+        {
+            map.remove(&key);
+        }
+    }
+
+    pub(crate) fn spawn_tracked_bus_send(
+        self: &Arc<Self>,
+        from: InstanceId,
+        target: InstanceId,
+        port_id: String,
+        payload: Value,
+    ) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let rt = self.clone();
+        self.tasks.spawn(async move {
+            let _ = rt.send_bus_message(&from, &target, port_id, payload).await;
+        });
+    }
+
+    pub(crate) fn send_bus_message<'a>(
+        self: &'a Arc<Self>,
+        from: &'a InstanceId,
+        target: &'a InstanceId,
+        port_id: impl Into<String>,
+        payload: Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, RuntimeError>> + Send + 'a>,
+    > {
+        let port_id = port_id.into();
+        Box::pin(async move {
+            if self.is_shutting_down() {
+                return Err(RuntimeError::Draining);
+            }
+            let turn_id = format!("bus_{}", Uuid::new_v4().simple());
+            let env = Envelope {
+                turn_id: turn_id.clone(),
+                port_id,
+                sender: SenderRef::Instance(from.clone()),
+                payload,
+                attachments: Vec::new(),
+                host_truth: None,
+                timestamp_ms: now_epoch_ms(),
+            };
+            let enq = self.store.enqueue_mailbox(target, &env, None).await?;
+            let is_res = self
+                .residents
+                .read()
+                .await
+                .contains_key(&target.canonical());
+            if !is_res
+                && let Ok(Some(info)) = self.store.inspect_instance(target).await
+                && info.lifecycle == "suspended"
+            {
+                return Ok(enq.turn_id);
+            }
+            self.send_command_with_retry(target, |guard| ActorCommand::MailboxWake {
+                _residency_guard: guard,
+            })
+            .await?;
+            Ok(enq.turn_id)
+        })
+    }
+
+    pub(crate) fn cancel_children_of(&self, parent_id: &InstanceId) {
+        let parent_key = parent_id.canonical();
+        let tokens: Vec<tokio_util::sync::CancellationToken> = {
+            let guard = self
+                .active_subagents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .values()
+                .filter(|entry| {
+                    entry.parent_canonical == parent_key || entry.root_canonical == parent_key
+                })
+                .map(|entry| entry.cancel.clone())
+                .collect()
+        };
+        for tok in tokens {
+            tok.cancel();
+        }
+    }
+
+    async fn send_command_with_retry<F>(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+        make_cmd: F,
+    ) -> Result<EventSubscription, RuntimeError>
+    where
+        F: Fn(OwnedRwLockReadGuard<()>) -> ActorCommand,
+    {
+        for attempt in 0..2 {
+            let (tx, guard, sub) = self.ensure_resident(instance_id).await?;
+            if tx.send(make_cmd(guard)).await.is_ok() {
+                return Ok(sub);
+            }
+            if attempt == 0 {
+                let key = instance_id.canonical();
+                let mut map = self.residents.write().await;
+                if let Some(entry) = map.get(&key)
+                    && entry.tx.is_closed()
+                {
+                    map.remove(&key);
+                }
+            }
+        }
+        Err(RuntimeError::Validation(format!(
+            "failed to deliver command to instance '{}'",
+            instance_id.canonical()
+        )))
+    }
+
+    pub(crate) async fn ensure_resident(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+    ) -> Result<
+        (
+            mpsc::Sender<ActorCommand>,
+            OwnedRwLockReadGuard<()>,
+            EventSubscription,
+        ),
+        RuntimeError,
+    > {
+        let (tx, guard, sub, _) = self.ensure_resident_with_agent_events(instance_id).await?;
+        Ok((tx, guard, sub))
+    }
+
+    pub(crate) async fn ensure_resident_with_agent_events(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+    ) -> Result<
+        (
+            mpsc::Sender<ActorCommand>,
+            OwnedRwLockReadGuard<()>,
+            EventSubscription,
+            AgentEventSubscription,
+        ),
+        RuntimeError,
+    > {
+        if self.is_shutting_down() {
+            return Err(RuntimeError::Draining);
+        }
+
+        let key = instance_id.canonical();
+
+        {
+            let map = self.residents.read().await;
+            if let Some(entry) = map.get(&key)
+                && !entry.tx.is_closed()
+                && let Ok(guard) = entry.residency_gate.clone().try_read_owned()
+            {
+                return Ok((
+                    entry.tx.clone(),
+                    guard,
+                    entry.events.subscribe(),
+                    entry.events.subscribe_agent_events(),
+                ));
+            }
+        }
+
+        let _inst_lock = self.acquire_instance_lock(instance_id).await;
+        if self.is_shutting_down() {
+            return Err(RuntimeError::Draining);
+        }
+
+        {
+            let map = self.residents.read().await;
+            if let Some(entry) = map.get(&key)
+                && !entry.tx.is_closed()
+                && let Ok(guard) = entry.residency_gate.clone().try_read_owned()
+            {
+                return Ok((
+                    entry.tx.clone(),
+                    guard,
+                    entry.events.subscribe(),
+                    entry.events.subscribe_agent_events(),
+                ));
+            }
+        }
+
+        let template = self
+            .templates
+            .read()
+            .await
+            .get(&instance_id.template_id)
+            .map(|e| e.spec.clone())
+            .ok_or_else(|| RuntimeError::UnknownTemplate(instance_id.template_id.clone()))?;
+
+        let (scoped_tools, _, _) = self.resolve_runtime_tools(&template).await;
+
+        let provider_id = &template.model_policy.primary.provider;
+        let provider = self
+            .providers
+            .read()
+            .await
+            .get(provider_id)
+            .cloned()
+            .ok_or_else(|| RuntimeError::UnknownProvider(provider_id.clone()))?;
+
+        let cfg = self.config_snapshot();
+        let hydrated = self
+            .store
+            .claim_and_hydrate(
+                instance_id,
+                self.pid,
+                &self.boot_id,
+                cfg.lease_ms,
+                now_epoch_ms(),
+            )
+            .await?;
+
+        let initially_tainted = hydrated.tainted;
+        let tree_budget = fresh_turn_tree_budget(&template);
+        let state = build_instance_state(hydrated, template, tree_budget, false);
+
+        let residency_gate = Arc::new(RwLock::new(()));
+        let initial_guard = residency_gate.clone().read_owned().await;
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let events = EventBus::new();
+        let sub = events.subscribe();
+        let agent_sub = events.subscribe_agent_events();
+        let live_turn = Arc::new(StdMutex::new(None));
+
+        let gates_snapshot = Arc::new(self.gates.read().await.clone());
+        let handles = ActorHandles {
+            store: self.store.clone(),
+            provider,
+            pricing: self.pricing.clone(),
+            tools: scoped_tools,
+            gates: gates_snapshot,
+            hygiene: self.hygiene.clone(),
+            hooks: self.hooks.clone(),
+            telemetry: self.telemetry.clone(),
+            residents: self.residents.clone(),
+            events: events.clone(),
+            live_turn: live_turn.clone(),
+            lease_ms: cfg.lease_ms,
+            boot_id: self.boot_id.clone(),
+            config: self.config.clone(),
+            runtime: Arc::downgrade(self),
+        };
+
+        {
+            let mut map = self.residents.write().await;
+            map.insert(
+                key,
+                ResidentEntry {
+                    tx: cmd_tx.clone(),
+                    ctrl_tx,
+                    residency_gate: residency_gate.clone(),
+                    events,
+                    live_turn,
+                },
+            );
+        }
+
+        self.tasks.spawn(run_instance_actor(
+            state,
+            initially_tainted,
+            handles,
+            residency_gate,
+            cmd_rx,
+            ctrl_rx,
+        ));
+
+        Ok((cmd_tx, initial_guard, sub, agent_sub))
+    }
+
+    async fn snapshot_parent_for_warm_fork(
+        &self,
+        parent_id: &InstanceId,
+    ) -> Result<WarmForkSnapshot, RuntimeError> {
+        let key = parent_id.canonical();
+        let (tx, guard) = {
+            let map = self.residents.read().await;
+            let entry = map.get(&key).ok_or_else(|| {
+                RuntimeError::Validation(format!(
+                    "WarmFork requires resident parent instance '{key}'"
+                ))
+            })?;
+            let guard = entry.residency_gate.clone().try_read_owned().map_err(|_| {
+                RuntimeError::Validation(format!(
+                    "WarmFork parent instance '{key}' is currently evicting"
+                ))
+            })?;
+            (entry.tx.clone(), guard)
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(ActorCommand::SnapshotForWarmFork {
+            reply: reply_tx,
+            _residency_guard: guard,
+        })
+        .await
+        .map_err(|_| {
+            RuntimeError::Validation(format!("WarmFork parent instance '{key}' mailbox closed"))
+        })?;
+        reply_rx.await.map_err(|_| {
+            RuntimeError::Validation(format!(
+                "WarmFork parent instance '{key}' dropped snapshot reply"
+            ))
+        })
+    }
+
+    async fn prepare_subagent(
+        self: &Arc<Self>,
+        parent_ctx: &ActorContext,
+        req: SubagentRequest,
+        shared_warm_fork: Option<WarmForkSnapshot>,
+        prefix_gate: Option<PrefixGateRole>,
+    ) -> Result<EphemeralSubagentParams, RuntimeError> {
+        if self.is_shutting_down() {
+            return Err(RuntimeError::Draining);
+        }
+
+        let parent_template = self
+            .templates
+            .read()
+            .await
+            .get(&parent_ctx.instance_id.template_id)
+            .map(|e| e.spec.clone())
+            .ok_or_else(|| {
+                RuntimeError::UnknownTemplate(parent_ctx.instance_id.template_id.clone())
+            })?;
+
+        if !parent_template.allows_subagent(&req.template_id) {
+            return Err(RuntimeError::SubagentNotAllowed {
+                parent: parent_template.id.clone(),
+                child: req.template_id,
+            });
+        }
+
+        let child_template_arc = self
+            .templates
+            .read()
+            .await
+            .get(&req.template_id)
+            .map(|e| e.spec.clone())
+            .ok_or_else(|| RuntimeError::UnknownTemplate(req.template_id.clone()))?;
+
+        let (child_scoped_tools, speculative_safe_tools, approval_policies) =
+            self.resolve_runtime_tools(&child_template_arc).await;
+
+        let max_depth = parent_template
+            .max_subagent_depth
+            .min(child_template_arc.max_subagent_depth)
+            .min(8);
+        let child_depth = parent_ctx.depth.saturating_add(1);
+        if child_depth > max_depth {
+            return Err(RuntimeError::SubagentDepthExceeded {
+                depth: child_depth,
+                max_depth,
+            });
+        }
+
+        let mut effective_template = (*child_template_arc).clone();
+        let mut effective_steps = effective_template
+            .budget_policy
+            .max_steps_per_turn
+            .min(parent_template.budget_policy.max_steps_per_turn);
+        if let Some(cap) = req.max_steps_override {
+            effective_steps = effective_steps.min(cap);
+        }
+        effective_template.budget_policy.max_steps_per_turn = effective_steps;
+        effective_template.max_subagent_depth = max_depth;
+
+        let effective_tools = match &req.allowed_tools_override {
+            Some(allowed) => {
+                let narrowed = child_scoped_tools.narrow(allowed);
+                let permitted = narrowed.tool_names();
+                effective_template
+                    .tools
+                    .retain(|t| permitted.iter().any(|n| n == &t.name));
+                narrowed
+            }
+            None => child_scoped_tools,
+        };
+
+        let provider_id = &effective_template.model_policy.primary.provider;
+        let provider = self
+            .providers
+            .read()
+            .await
+            .get(provider_id)
+            .cloned()
+            .ok_or_else(|| RuntimeError::UnknownProvider(provider_id.clone()))?;
+
+        let (brief, warm_fork) = match req.mode {
+            SpawnMode::CleanRoom { brief } => (brief, None),
+            SpawnMode::WarmFork { brief } => {
+                let snap = match shared_warm_fork {
+                    Some(s) => s,
+                    None => {
+                        self.snapshot_parent_for_warm_fork(&parent_ctx.root_instance_id)
+                            .await?
+                    }
+                };
+                (brief, Some(snap))
+            }
+        };
+
+        let root_events = {
+            let map = self.residents.read().await;
+            map.get(&parent_ctx.root_instance_id.canonical())
+                .map(|e| e.events.clone())
+        };
+
+        let parent_tainted = self.is_parent_tainted(parent_ctx).await;
+        let gates_snapshot = Arc::new(self.gates.read().await.clone());
+        let subagent_id = format!("sub_{}", Uuid::new_v4().simple());
+        let child_cancel = parent_ctx.cancel.child_token();
+
+        Ok(EphemeralSubagentParams {
+            subagent_id,
+            child_depth,
+            parent_ctx: parent_ctx.clone(),
+            parent_tainted,
+            root_events,
+            child_template: Arc::new(effective_template),
+            child_tools: effective_tools,
+            provider,
+            pricing: self.pricing.clone(),
+            gates: gates_snapshot,
+            store: self.store.clone(),
+            hygiene: self.hygiene.clone(),
+            hooks: self.hooks.clone(),
+            telemetry: self.telemetry.clone(),
+            runtime: self.clone(),
+            config: self.config_snapshot(),
+            speculative_safe_tools,
+            approval_policies,
+            port_id: req.port_id,
+            brief,
+            warm_fork,
+            prefix_gate,
+            child_cancel,
+            fanout_permit: None,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct BorrilRuntime {
+    inner: Arc<RuntimeInner>,
+}
+
+impl BorrilRuntime {
+    pub fn builder() -> RuntimeBuilder {
+        RuntimeBuilder::new()
+    }
+
+    pub fn new(store: Arc<dyn BorrilStore>, hygiene: OutputHygiene) -> Self {
+        Self::with_telemetry(store, hygiene, TelemetryExporter::disabled())
+    }
+
+    pub fn with_telemetry(
+        store: Arc<dyn BorrilStore>,
+        hygiene: OutputHygiene,
+        telemetry: TelemetryExporter,
+    ) -> Self {
+        Self::construct(
+            store,
+            hygiene,
+            telemetry,
+            PricingRegistry::with_builtin_defaults(),
+            RuntimeConfig::default(),
+            true,
+        )
+    }
+
+    pub fn with_telemetry_and_catalog(
+        store: Arc<dyn BorrilStore>,
+        hygiene: OutputHygiene,
+        telemetry: TelemetryExporter,
+        catalog: ModelCatalog,
+    ) -> Self {
+        Self::construct(
+            store,
+            hygiene,
+            telemetry,
+            PricingRegistry::from_catalog(catalog),
+            RuntimeConfig::default(),
+            true,
+        )
+    }
+
+    pub(crate) fn construct(
+        store: Arc<dyn BorrilStore>,
+        hygiene: OutputHygiene,
+        telemetry: TelemetryExporter,
+        pricing: PricingRegistry,
+        config: RuntimeConfig,
+        spawn_boot_reaper: bool,
+    ) -> Self {
+        let mut builtin_tools: HashMap<String, Arc<dyn ToolHandler>> = HashMap::new();
+        builtin_tools.insert(
+            "borril_read_artifact".into(),
+            Arc::new(BorrilReadArtifactHandler::new(store.clone())),
+        );
+        builtin_tools.insert(
+            "borril_vault_recall".into(),
+            Arc::new(BorrilVaultRecallHandler::new(store.clone())),
+        );
+        let rt = Self {
+            inner: Arc::new(RuntimeInner {
+                store,
+                boot_id: Uuid::new_v4().to_string(),
+                pid: std::process::id(),
+                config: Arc::new(StdMutex::new(config)),
+                hygiene: Arc::new(hygiene),
+                pricing: Arc::new(pricing),
+                telemetry,
+                hooks: Arc::new(RwLock::new(None)),
+                shutting_down: AtomicBool::new(false),
+                tasks: TaskTracker::new(),
+                providers: RwLock::new(HashMap::new()),
+                tools: RwLock::new(builtin_tools),
+                tool_meta: RwLock::new(HashMap::new()),
+                gates: RwLock::new(HashMap::new()),
+                templates: RwLock::new(HashMap::new()),
+                residents: Arc::new(RwLock::new(HashMap::new())),
+                instance_locks: RwLock::new(HashMap::new()),
+                active_subagents: Arc::new(StdMutex::new(HashMap::new())),
+                proxied_interactions: Arc::new(StdMutex::new(HashMap::new())),
+                session_approved_tools: Arc::new(StdMutex::new(HashMap::new())),
+                subagent_semaphores: Arc::new(StdMutex::new(HashMap::new())),
+            }),
+        };
+
+        if spawn_boot_reaper && tokio::runtime::Handle::try_current().is_ok() {
+            let boot_rt = rt.clone();
+            rt.inner.spawn_background_task(async move {
+                let _ = boot_rt.reap_and_wake().await;
+            });
+        }
+        rt
+    }
+
+    pub fn session(&self, agent_id: impl Into<String>, key: impl Into<String>) -> Session {
+        Session::new(self.clone(), InstanceId::new(agent_id, key))
+    }
+
+    pub(crate) fn store(&self) -> &Arc<dyn BorrilStore> {
+        &self.inner.store
+    }
+
+    pub fn config(&self) -> RuntimeConfig {
+        self.inner.config_snapshot()
+    }
+
+    pub fn set_scrub_tags(&self, tags: impl IntoIterator<Item = impl Into<String>>) {
+        let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.scrub_tags = tags.into_iter().map(Into::into).collect();
+    }
+
+    pub fn set_tool_timeout(&self, timeout: Duration) {
+        let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.tool_timeout = timeout;
+    }
+
+    pub fn set_hook_timeout(&self, timeout: Duration) {
+        let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.hook_timeout = timeout;
+    }
+
+    pub fn set_hitl_proxy_timeout(&self, timeout: Duration) {
+        let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.hitl_proxy_timeout = timeout;
+    }
+
+    pub fn set_max_subagent_fanout(&self, cap: usize) {
+        let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.max_subagent_fanout = cap.max(1);
+    }
+
+    pub fn set_speculative_execution(&self, enabled: bool) {
+        let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.speculative_execution = enabled;
+    }
+
+    pub fn approve_tool_for_session(&self, instance_id: &InstanceId, tool_name: impl Into<String>) {
+        self.inner
+            .approve_tool_for_session(instance_id, tool_name.into());
+    }
+
+    pub async fn set_tool_approval_policy(
+        &self,
+        tool_name: impl Into<String>,
+        policy: ApprovalPolicy,
+    ) {
+        let mut map = self.inner.tool_meta.write().await;
+        map.entry(tool_name.into()).or_default().approval = policy;
+    }
+
+    pub async fn set_tool_speculative_safe(&self, tool_name: impl Into<String>, safe: bool) {
+        let mut map = self.inner.tool_meta.write().await;
+        map.entry(tool_name.into()).or_default().speculative_safe = safe;
+    }
+
+    pub async fn register_typed_tool<T: Tool>(&self, tool: T) -> ToolSpec {
+        let residents = self.inner.residents.clone();
+        let adapter = TypedToolAdapter::new(tool).with_progress_callback(Arc::new(
+            move |turn_id, call_id, tool_name, progress| {
+                let residents = residents.clone();
+                let turn_id = turn_id.to_string();
+                let call_id = call_id.to_string();
+                let tool_name = tool_name.to_string();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let map = residents.read().await;
+                        for entry in map.values() {
+                            let is_match = entry
+                                .live_turn
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .is_some_and(|t| t.turn_id == turn_id);
+                            if is_match {
+                                entry.events.emit_agent_event(AgentEvent::ToolCallProgress {
+                                    turn_id: turn_id.clone(),
+                                    item_id: format!("tool_{call_id}"),
+                                    call_id: call_id.clone(),
+                                    tool_name: tool_name.clone(),
+                                    progress: progress.clone(),
+                                });
+                                break;
+                            }
+                        }
+                    });
+                }
+            },
+        ));
+        let spec = adapter.spec();
+        let meta = adapter.meta();
+        let name = spec.name.clone();
+        self.inner
+            .tools
+            .write()
+            .await
+            .insert(name.clone(), Arc::new(adapter));
+        self.inner.tool_meta.write().await.insert(name, meta);
+        spec
+    }
+
+    pub(crate) async fn registered_tool_specs(&self) -> HashMap<String, ToolSpec> {
+        let map = self.inner.tool_meta.read().await;
+        map.iter()
+            .filter_map(|(k, v)| v.spec.as_ref().map(|s| (k.clone(), s.clone())))
+            .collect()
+    }
+
+    pub fn telemetry(&self) -> &TelemetryExporter {
+        &self.inner.telemetry
+    }
+
+    pub async fn register_hooks(&self, handler: Arc<dyn HookHandler>) {
+        *self.inner.hooks.write().await = Some(handler);
+    }
+
+    pub async fn clear_hooks(&self) {
+        *self.inner.hooks.write().await = None;
+    }
+
+    pub fn boot_id(&self) -> &str {
+        &self.inner.boot_id
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.inner.is_shutting_down()
+    }
+
+    pub fn pricing(&self) -> &Arc<PricingRegistry> {
+        &self.inner.pricing
+    }
+
+    pub fn catalog(&self) -> &ModelCatalog {
+        self.inner.pricing.catalog()
+    }
+
+    pub fn register_pricing(&self, model_pattern: impl Into<String>, pricing: ModelPricing) {
+        self.inner.pricing.register(model_pattern, pricing);
+    }
+
+    pub fn list_pricing(&self) -> Vec<PricingEntry> {
+        self.inner.pricing.list()
+    }
+
+    pub fn active_subagent_count(&self) -> usize {
+        self.inner
+            .active_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn active_subagent_count_for(&self, instance_id: &InstanceId) -> usize {
+        let key = instance_id.canonical();
+        self.inner
+            .active_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|e| e.root_canonical == key || e.parent_canonical == key)
+            .count()
+    }
+
+    pub async fn resident_count(&self) -> usize {
+        self.inner.residents.read().await.len()
+    }
+
+    pub async fn active_turn_count(&self) -> usize {
+        let map = self.inner.residents.read().await;
+        map.values()
+            .filter(|e| {
+                e.live_turn
+                    .lock()
+                    .unwrap_or_else(|g| g.into_inner())
+                    .is_some()
+            })
+            .count()
+    }
+
+    pub async fn register_provider(&self, provider: Arc<dyn ModelProvider>) {
+        self.inner
+            .providers
+            .write()
+            .await
+            .insert(provider.id().to_string(), provider);
+    }
+
+    pub async fn list_providers(&self) -> Vec<ProviderSummary> {
+        let map = self.inner.providers.read().await;
+        let mut out: Vec<ProviderSummary> = map
+            .values()
+            .map(|p| ProviderSummary {
+                id: p.id().to_string(),
+                capabilities: p.capabilities(""),
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub async fn register_tool(&self, name: impl Into<String>, handler: Arc<dyn ToolHandler>) {
+        self.inner.tools.write().await.insert(name.into(), handler);
+    }
+
+    pub async fn register_gate(
+        &self,
+        template_or_port_key: impl Into<String>,
+        handler: Arc<dyn VerifierGateHandler>,
+    ) {
+        self.inner
+            .gates
+            .write()
+            .await
+            .insert(template_or_port_key.into(), handler);
+    }
+
+    pub async fn register_template(&self, mut template: TemplateSpec) -> Result<(), RuntimeError> {
+        let provider_id = &template.model_policy.primary.provider;
+        if !self.inner.providers.read().await.contains_key(provider_id) {
+            return Err(RuntimeError::UnknownProvider(provider_id.clone()));
+        }
+
+        let mut builtins: HashMap<String, Arc<dyn ToolHandler>> = HashMap::new();
+
+        let deferred_specs: Vec<_> = template
+            .tools
+            .iter()
+            .filter(|t| t.deferred)
+            .cloned()
+            .collect();
+        if !deferred_specs.is_empty()
+            && !template
+                .tools
+                .iter()
+                .any(|t| t.name == "borril_tool_search")
+        {
+            template.tools.push(BorrilToolSearchHandler::tool_spec());
+            builtins.insert(
+                "borril_tool_search".into(),
+                Arc::new(BorrilToolSearchHandler::new(deferred_specs)),
+            );
+        }
+
+        if !template.available_skills.is_empty()
+            && !template.tools.iter().any(|t| t.name == "borril_load_skill")
+        {
+            let skill_map: HashMap<String, (String, Option<String>)> = template
+                .available_skills
+                .iter()
+                .map(|s| (s.id.clone(), (s.summary.clone(), s.body_md.clone())))
+                .collect();
+            template.tools.push(BorrilLoadSkillHandler::tool_spec());
+            builtins.insert(
+                "borril_load_skill".into(),
+                Arc::new(BorrilLoadSkillHandler::new(skill_map)),
+            );
+        }
+
+        if !template.allowed_subagents.is_empty()
+            && !template.tools.iter().any(|t| t.name == "spawn_subagent")
+        {
+            let allowed = template.allowed_subagents.clone();
+            template
+                .tools
+                .push(BorrilSpawnSubagentHandler::tool_spec(&allowed));
+            builtins.insert(
+                "spawn_subagent".into(),
+                Arc::new(BorrilSpawnSubagentHandler::new(
+                    Arc::downgrade(&self.inner),
+                    allowed,
+                )),
+            );
+        }
+
+        let id = template.id.clone();
+        self.inner.templates.write().await.insert(
+            id,
+            TemplateEntry {
+                spec: Arc::new(template),
+                builtins,
+            },
+        );
+        Ok(())
+    }
+
+    pub async fn list_templates(&self) -> Vec<TemplateSpec> {
+        let map = self.inner.templates.read().await;
+        let mut out: Vec<TemplateSpec> = map.values().map(|e| (*e.spec).clone()).collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub async fn template_primary_model(&self, template_id: &str) -> Option<(String, String)> {
+        let map = self.inner.templates.read().await;
+        map.get(template_id).map(|e| {
+            (
+                e.spec.model_policy.primary.provider.clone(),
+                e.spec.model_policy.primary.model.clone(),
+            )
+        })
+    }
+
+    pub async fn default_port_for_template(&self, template_id: &str) -> Option<String> {
+        self.inner.default_port_for_template(template_id).await
+    }
+
+    pub async fn reap_orphans_on_boot(&self) -> Result<Vec<String>, RuntimeError> {
+        Ok(self
+            .inner
+            .store
+            .reap_orphaned_leases(&self.inner.boot_id, now_epoch_ms())
+            .await?)
+    }
+
+    pub async fn wake_queued_instances(&self) -> Result<usize, RuntimeError> {
+        if self.inner.is_shutting_down() {
+            return Ok(0);
+        }
+        let queued = self
+            .inner
+            .store
+            .list_instances_with_queued_mail(now_epoch_ms(), 256)
+            .await?;
+        let sem = Arc::new(Semaphore::new(8));
+        let mut woken = 0usize;
+        let mut ordered = FuturesOrdered::new();
+        for id in queued {
+            let has_tpl = self
+                .inner
+                .templates
+                .read()
+                .await
+                .contains_key(&id.template_id);
+            if !has_tpl {
+                continue;
+            }
+            let sem = sem.clone();
+            let inner = self.inner.clone();
+            ordered.push_back(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                inner.wake_instance(&id).await.ok()?;
+                Some(())
+            });
+        }
+        while let Some(res) = ordered.next().await {
+            if res.is_some() {
+                woken += 1;
+            }
+        }
+        Ok(woken)
+    }
+
+    pub async fn reap_and_wake(&self) -> Result<(Vec<String>, usize), RuntimeError> {
+        let reaped = self.reap_orphans_on_boot().await?;
+        let woken = self.wake_queued_instances().await?;
+        Ok((reaped, woken))
+    }
+
+    pub async fn is_resident(&self, instance_id: &InstanceId) -> bool {
+        self.inner
+            .residents
+            .read()
+            .await
+            .contains_key(&instance_id.canonical())
+    }
+
+    pub async fn prewarm(&self, instance_id: &InstanceId) -> Result<(), RuntimeError> {
+        let _ = self
+            .inner
+            .send_command_with_retry(instance_id, |guard| ActorCommand::Prewarm {
+                _residency_guard: guard,
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn dispatch_with_meta(
+        &self,
+        instance_id: &InstanceId,
+        port_id: impl Into<String>,
+        payload: Value,
+        host_truth: Option<Value>,
+        idempotency_key: Option<&str>,
+    ) -> Result<DispatchHandle, RuntimeError> {
+        self.dispatch_full(
+            instance_id,
+            port_id,
+            payload,
+            Vec::new(),
+            host_truth,
+            idempotency_key,
+        )
+        .await
+    }
+
+    pub async fn dispatch_full(
+        &self,
+        instance_id: &InstanceId,
+        port_id: impl Into<String>,
+        payload: Value,
+        attachments: Vec<ContentPart>,
+        host_truth: Option<Value>,
+        idempotency_key: Option<&str>,
+    ) -> Result<DispatchHandle, RuntimeError> {
+        let (tx, guard, events) = self.inner.ensure_resident(instance_id).await?;
+
+        let proposed_turn_id = format!("turn_{}", Uuid::new_v4().simple());
+        let env = Envelope {
+            turn_id: proposed_turn_id,
+            port_id: port_id.into(),
+            sender: SenderRef::Host,
+            payload,
+            attachments,
+            host_truth,
+            timestamp_ms: now_epoch_ms(),
+        };
+        let enq = self
+            .inner
+            .store
+            .enqueue_mailbox(instance_id, &env, idempotency_key)
+            .await?;
+
+        if tx
+            .send(ActorCommand::MailboxWake {
+                _residency_guard: guard,
+            })
+            .await
+            .is_err()
+        {
+            let retry_sub = self
+                .inner
+                .send_command_with_retry(instance_id, |g| ActorCommand::MailboxWake {
+                    _residency_guard: g,
+                })
+                .await?;
+            return Ok(DispatchHandle {
+                turn_id: enq.turn_id,
+                queued_position: enq.queued_position,
+                deduplicated: enq.deduplicated,
+                events: retry_sub,
+            });
+        }
+
+        Ok(DispatchHandle {
+            turn_id: enq.turn_id,
+            queued_position: enq.queued_position,
+            deduplicated: enq.deduplicated,
+            events,
+        })
+    }
+
+    pub async fn dispatch(
+        &self,
+        instance_id: &InstanceId,
+        port_id: impl Into<String>,
+        payload: Value,
+        host_truth: Option<Value>,
+        idempotency_key: Option<&str>,
+    ) -> Result<(String, EventSubscription), RuntimeError> {
+        let handle = self
+            .dispatch_with_meta(instance_id, port_id, payload, host_truth, idempotency_key)
+            .await?;
+        Ok((handle.turn_id, handle.events))
+    }
+
+    pub async fn send_bus_message(
+        &self,
+        from: &InstanceId,
+        target: &InstanceId,
+        port_id: impl Into<String>,
+        payload: Value,
+    ) -> Result<String, RuntimeError> {
+        self.inner
+            .send_bus_message(from, target, port_id, payload)
+            .await
+    }
+
+    pub(crate) async fn dispatch_agent_events(
+        &self,
+        instance_id: &InstanceId,
+        port_id: impl Into<String>,
+        payload: Value,
+        attachments: Vec<ContentPart>,
+        host_truth: Option<Value>,
+        idempotency_key: Option<&str>,
+    ) -> Result<(String, AgentEventSubscription), RuntimeError> {
+        let (tx, guard, _live, agent_events) = self
+            .inner
+            .ensure_resident_with_agent_events(instance_id)
+            .await?;
+
+        let proposed_turn_id = format!("turn_{}", Uuid::new_v4().simple());
+        let env = Envelope {
+            turn_id: proposed_turn_id,
+            port_id: port_id.into(),
+            sender: SenderRef::Host,
+            payload,
+            attachments,
+            host_truth,
+            timestamp_ms: now_epoch_ms(),
+        };
+        let enq = self
+            .inner
+            .store
+            .enqueue_mailbox(instance_id, &env, idempotency_key)
+            .await?;
+
+        if tx
+            .send(ActorCommand::MailboxWake {
+                _residency_guard: guard,
+            })
+            .await
+            .is_err()
+        {
+            let (tx2, guard2, _live2, retry_agent_events) = self
+                .inner
+                .ensure_resident_with_agent_events(instance_id)
+                .await?;
+            tx2.send(ActorCommand::MailboxWake {
+                _residency_guard: guard2,
+            })
+            .await
+            .map_err(|_| {
+                RuntimeError::Validation(format!(
+                    "failed to deliver wake to instance '{}'",
+                    instance_id.canonical()
+                ))
+            })?;
+            return Ok((enq.turn_id, retry_agent_events));
+        }
+
+        Ok((enq.turn_id, agent_events))
+    }
+
+    pub(crate) async fn resume_agent_events(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: impl Into<String>,
+        decision: ResumeDecision,
+    ) -> Result<(String, AgentEventSubscription), RuntimeError> {
+        let interaction_id = interaction_id.into();
+        let proxy_key = (instance_id.canonical(), interaction_id.clone());
+
+        let proxied_entry = {
+            let mut map = self
+                .inner
+                .proxied_interactions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&proxy_key)
+        };
+        if let Some(entry) = proxied_entry {
+            let events = {
+                let map = self.inner.residents.read().await;
+                map.get(&instance_id.canonical())
+                    .map(|e| e.events.subscribe_agent_events())
+                    .unwrap_or_else(|| EventBus::new().subscribe_agent_events())
+            };
+            let _ = entry.sender.send(decision);
+            return Ok((entry.parent_turn_id, events));
+        }
+
+        let inspected = self.inner.store.inspect_instance(instance_id).await?;
+        let Some(info) = inspected else {
+            return Err(RuntimeError::InvalidResume {
+                instance_id: instance_id.canonical(),
+                interaction_id,
+            });
+        };
+        let valid_interaction = info
+            .suspended_interaction
+            .as_ref()
+            .is_some_and(|i| i.interaction_id == interaction_id);
+        if !valid_interaction {
+            return Err(RuntimeError::InvalidResume {
+                instance_id: instance_id.canonical(),
+                interaction_id,
+            });
+        }
+
+        let (tx, guard, _live, agent_events) = self
+            .inner
+            .ensure_resident_with_agent_events(instance_id)
+            .await?;
+        if tx
+            .send(ActorCommand::Resume {
+                interaction_id: interaction_id.clone(),
+                decision: decision.clone(),
+                _residency_guard: guard,
+            })
+            .await
+            .is_err()
+        {
+            let (tx2, guard2, _live2, retry_events) = self
+                .inner
+                .ensure_resident_with_agent_events(instance_id)
+                .await?;
+            tx2.send(ActorCommand::Resume {
+                interaction_id: interaction_id.clone(),
+                decision,
+                _residency_guard: guard2,
+            })
+            .await
+            .map_err(|_| {
+                RuntimeError::Validation(format!(
+                    "failed to deliver resume to instance '{}'",
+                    instance_id.canonical()
+                ))
+            })?;
+            let turn_id = self
+                .inner
+                .store
+                .events_since(instance_id, info.latest_event_seq.saturating_sub(1), 4)
+                .await
+                .ok()
+                .and_then(|evs| evs.into_iter().last().map(|e| e.turn_id))
+                .unwrap_or_default();
+            return Ok((turn_id, retry_events));
+        }
+
+        let turn_id = self
+            .inner
+            .store
+            .events_since(instance_id, info.latest_event_seq.saturating_sub(1), 4)
+            .await
+            .ok()
+            .and_then(|evs| evs.into_iter().last().map(|e| e.turn_id))
+            .unwrap_or_default();
+
+        Ok((turn_id, agent_events))
+    }
+
+    pub async fn spawn_subagent(
+        &self,
+        parent_ctx: &ActorContext,
+        req: SubagentRequest,
+    ) -> Result<SubagentResult, RuntimeError> {
+        let sem = self
+            .inner
+            .fanout_semaphore_for(&parent_ctx.root_instance_id);
+        let permit = tokio::select! {
+            biased;
+            () = parent_ctx.cancel.cancelled() => {
+                return Err(RuntimeError::Validation("subagent spawn cancelled while waiting for fanout slot".into()));
+            }
+            p = sem.acquire_owned() => p.map_err(|_| RuntimeError::Draining)?,
+        };
+        let mut params = self
+            .inner
+            .prepare_subagent(parent_ctx, req, None, None)
+            .await?;
+        params.fanout_permit = Some(permit);
+        Ok(run_ephemeral_subagent(params).await)
+    }
+
+    pub async fn spawn_subagent_batch(
+        &self,
+        parent_ctx: &ActorContext,
+        reqs: Vec<SubagentRequest>,
+        stagger_timeout: Duration,
+    ) -> Result<Vec<SubagentResult>, RuntimeError> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let sem = self
+            .inner
+            .fanout_semaphore_for(&parent_ctx.root_instance_id);
+
+        let needs_warm_fork = reqs
+            .iter()
+            .any(|r| matches!(r.mode, SpawnMode::WarmFork { .. }));
+        let shared_warm_fork = if needs_warm_fork {
+            Some(
+                self.inner
+                    .snapshot_parent_for_warm_fork(&parent_ctx.root_instance_id)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
+        let mut group_counts: HashMap<String, usize> = HashMap::new();
+        let group_keys: Vec<String> = reqs
+            .iter()
+            .map(|r| {
+                let key = prefix_group_key(&parent_ctx.root_instance_id, r);
+                *group_counts.entry(key.clone()).or_insert(0) += 1;
+                key
+            })
+            .collect();
+
+        let mut group_followers: HashMap<String, tokio::sync::watch::Receiver<bool>> =
+            HashMap::new();
+        let mut prepared = Vec::with_capacity(reqs.len());
+
+        for (req, group_key) in reqs.into_iter().zip(group_keys) {
+            let role = if group_counts.get(&group_key).copied().unwrap_or(0) >= 2 {
+                if let Some(rx) = group_followers.get(&group_key) {
+                    Some(PrefixGateRole::Follower(PrefixGateFollower::new(
+                        rx.clone(),
+                        stagger_timeout,
+                    )))
+                } else {
+                    let (leader, rx, _) = create_prefix_gate_pair(stagger_timeout);
+                    group_followers.insert(group_key, rx);
+                    Some(PrefixGateRole::Leader(leader))
+                }
+            } else {
+                None
+            };
+            prepared.push(
+                self.inner
+                    .prepare_subagent(parent_ctx, req, shared_warm_fork.clone(), role)
+                    .await?,
+            );
+        }
+
+        let mut ordered = FuturesOrdered::new();
+        for mut params in prepared {
+            let sem = sem.clone();
+            let cancel = params.child_cancel.clone();
+            ordered.push_back(async move {
+                let permit = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return SubagentResult {
+                            subagent_id: params.subagent_id,
+                            template_id: params.child_template.id.clone(),
+                            outcome: borril_kernel::TurnOutcome::Failed {
+                                code: borril_kernel::FailureCode::Cancelled,
+                                detail: "subagent cancelled while waiting for fanout slot".into(),
+                                usage: borril_kernel::TokenUsage::default(),
+                            },
+                        };
+                    }
+                    p = sem.acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return SubagentResult {
+                                subagent_id: params.subagent_id,
+                                template_id: params.child_template.id.clone(),
+                                outcome: borril_kernel::TurnOutcome::Failed {
+                                    code: borril_kernel::FailureCode::Cancelled,
+                                    detail: "runtime shutting down".into(),
+                                    usage: borril_kernel::TokenUsage::default(),
+                                },
+                            };
+                        }
+                    },
+                };
+                params.fanout_permit = Some(permit);
+                run_ephemeral_subagent(params).await
+            });
+        }
+
+        let mut results = Vec::new();
+        while let Some(res) = ordered.next().await {
+            results.push(res);
+        }
+        Ok(results)
+    }
+
+    pub async fn steer(
+        &self,
+        instance_id: &InstanceId,
+        content: impl Into<String>,
+    ) -> Result<(), RuntimeError> {
+        let content = content.into();
+        let ts = now_epoch_ms();
+        let _ = self
+            .inner
+            .send_command_with_retry(instance_id, move |guard| ActorCommand::Steer {
+                steer: SteerMessage {
+                    content: content.clone(),
+                    timestamp_ms: ts,
+                },
+                _residency_guard: guard,
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn cancel(&self, instance_id: &InstanceId, scope: CancelScope) {
+        if scope == CancelScope::Tree {
+            self.inner.cancel_children_of(instance_id);
+        }
+
+        let ctrl_tx = {
+            let map = self.inner.residents.read().await;
+            map.get(&instance_id.canonical())
+                .map(|entry| entry.ctrl_tx.clone())
+        };
+
+        if let Some(tx) = ctrl_tx {
+            let _ = tx.send(ActorControlCommand::Cancel {
+                reason: CancelReason::UserStop { scope },
+            });
+            return;
+        }
+
+        let _inst_lock = self.inner.acquire_instance_lock(instance_id).await;
+        let ctrl_tx = {
+            let map = self.inner.residents.read().await;
+            map.get(&instance_id.canonical())
+                .map(|entry| entry.ctrl_tx.clone())
+        };
+        if let Some(tx) = ctrl_tx {
+            let _ = tx.send(ActorControlCommand::Cancel {
+                reason: CancelReason::UserStop { scope },
+            });
+            return;
+        }
+        let _ = self
+            .inner
+            .store
+            .cancel_suspended_instance(instance_id, "cancelled while suspended", now_epoch_ms())
+            .await;
+    }
+
+    pub async fn resume_with_meta(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: impl Into<String>,
+        decision: ResumeDecision,
+    ) -> Result<ResumeHandle, RuntimeError> {
+        let interaction_id = interaction_id.into();
+        let proxy_key = (instance_id.canonical(), interaction_id.clone());
+
+        let proxied_entry = {
+            let mut map = self
+                .inner
+                .proxied_interactions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&proxy_key)
+        };
+        if let Some(entry) = proxied_entry {
+            let events = {
+                let map = self.inner.residents.read().await;
+                map.get(&instance_id.canonical())
+                    .map(|e| e.events.subscribe())
+                    .unwrap_or_else(|| EventBus::new().subscribe())
+            };
+            let _ = entry.sender.send(decision);
+            return Ok(ResumeHandle {
+                turn_id: entry.parent_turn_id,
+                events,
+            });
+        }
+
+        let inspected = self.inner.store.inspect_instance(instance_id).await?;
+        let Some(info) = inspected else {
+            return Err(RuntimeError::InvalidResume {
+                instance_id: instance_id.canonical(),
+                interaction_id,
+            });
+        };
+        let valid_interaction = info
+            .suspended_interaction
+            .as_ref()
+            .is_some_and(|i| i.interaction_id == interaction_id);
+        if !valid_interaction {
+            return Err(RuntimeError::InvalidResume {
+                instance_id: instance_id.canonical(),
+                interaction_id,
+            });
+        }
+
+        let iid_clone = interaction_id.clone();
+        let events = self
+            .inner
+            .send_command_with_retry(instance_id, move |guard| ActorCommand::Resume {
+                interaction_id: iid_clone.clone(),
+                decision: decision.clone(),
+                _residency_guard: guard,
+            })
+            .await?;
+
+        let turn_id = self
+            .inner
+            .store
+            .events_since(instance_id, info.latest_event_seq.saturating_sub(1), 4)
+            .await
+            .ok()
+            .and_then(|evs| evs.into_iter().last().map(|e| e.turn_id))
+            .unwrap_or_default();
+
+        Ok(ResumeHandle { turn_id, events })
+    }
+
+    pub async fn resume(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: impl Into<String>,
+        decision: ResumeDecision,
+    ) -> Result<EventSubscription, RuntimeError> {
+        Ok(self
+            .resume_with_meta(instance_id, interaction_id, decision)
+            .await?
+            .events)
+    }
+
+    pub async fn inspect(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Option<InstanceInspection>, RuntimeError> {
+        let key = instance_id.canonical();
+        let (resident, live_turn) = {
+            let map = self.inner.residents.read().await;
+            match map.get(&key) {
+                Some(entry) => (
+                    true,
+                    entry
+                        .live_turn
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone(),
+                ),
+                None => (false, None),
+            }
+        };
+        let mut info = self.inner.store.inspect_instance(instance_id).await?;
+        if let Some(ref mut i) = info {
+            i.resident = resident;
+            i.active_turn = live_turn;
+            i.active_subagents = self.active_subagent_count_for(instance_id);
+        }
+        Ok(info)
+    }
+
+    pub async fn list_instances(
+        &self,
+        query: &InstanceListQuery,
+        resident_only: bool,
+    ) -> Result<Vec<InstanceInspection>, RuntimeError> {
+        if resident_only {
+            let resident_entries: Vec<(String, Option<crate::store::LiveTurnStatus>)> = {
+                let res_map = self.inner.residents.read().await;
+                res_map
+                    .iter()
+                    .filter(|(canonical, _)| {
+                        query
+                            .template_id
+                            .as_ref()
+                            .is_none_or(|tpl| canonical.starts_with(&format!("{tpl}:")))
+                    })
+                    .map(|(canonical, entry)| {
+                        let live = entry
+                            .live_turn
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        (canonical.clone(), live)
+                    })
+                    .collect()
+            };
+            let mut rows = Vec::with_capacity(resident_entries.len());
+            for (canonical, live_turn) in resident_entries {
+                if let Some((tpl, key)) = canonical.split_once(':') {
+                    let id = InstanceId::new(tpl, key);
+                    if let Some(mut info) = self.inner.store.inspect_instance(&id).await? {
+                        if query
+                            .lifecycle
+                            .as_ref()
+                            .is_some_and(|lc| info.lifecycle != *lc)
+                        {
+                            continue;
+                        }
+                        info.resident = true;
+                        info.active_turn = live_turn;
+                        info.active_subagents = self.active_subagent_count_for(&id);
+                        rows.push(info);
+                    }
+                }
+            }
+            rows.sort_by(|a, b| {
+                b.last_active_at_ms
+                    .cmp(&a.last_active_at_ms)
+                    .then_with(|| a.instance_id.cmp(&b.instance_id))
+            });
+            let limit = query.limit.clamp(1, 500);
+            let out: Vec<InstanceInspection> =
+                rows.into_iter().skip(query.offset).take(limit).collect();
+            return Ok(out);
+        }
+
+        let mut rows = self.inner.store.list_instances(query).await?;
+        let res_map = self.inner.residents.read().await;
+        for row in &mut rows {
+            if let Some(entry) = res_map.get(&row.instance_id) {
+                row.resident = true;
+                row.active_turn = entry
+                    .live_turn
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+            }
+            if let Some((tpl, key)) = row.instance_id.split_once(':') {
+                row.active_subagents = self.active_subagent_count_for(&InstanceId::new(tpl, key));
+            }
+        }
+        Ok(rows)
+    }
+
+    pub async fn list_frame_entries(
+        &self,
+        instance_id: &InstanceId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<FrameEntry>, RuntimeError> {
+        Ok(self
+            .inner
+            .store
+            .list_frame_entries(instance_id, after_seq, limit)
+            .await?)
+    }
+
+    pub async fn query_traces(&self, query: &TraceQuery) -> Result<Vec<TraceRecord>, RuntimeError> {
+        Ok(self.inner.store.query_traces(query).await?)
+    }
+
+    pub async fn metrics_summary(
+        &self,
+        query: &MetricsQuery,
+    ) -> Result<MetricsSummary, RuntimeError> {
+        Ok(self.inner.store.metrics_summary(query).await?)
+    }
+
+    pub async fn load_artifact(
+        &self,
+        artifact_id: &str,
+    ) -> Result<Option<ArtifactRecord>, RuntimeError> {
+        Ok(self.inner.store.load_artifact(artifact_id).await?)
+    }
+
+    pub async fn list_artifacts(
+        &self,
+        instance_id: &InstanceId,
+        turn_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ArtifactSummary>, RuntimeError> {
+        Ok(self
+            .inner
+            .store
+            .list_artifacts(instance_id, turn_id, limit)
+            .await?)
+    }
+
+    pub async fn fork(&self, source: &InstanceId, target: &InstanceId) -> Result<(), RuntimeError> {
+        let _src_lock = self.inner.acquire_instance_lock(source).await;
+        let allow_idle_active = {
+            let map = self.inner.residents.read().await;
+            match map.get(&source.canonical()) {
+                Some(entry) => {
+                    let has_active_turn = entry
+                        .live_turn
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some();
+                    if has_active_turn {
+                        return Err(RuntimeError::Validation(format!(
+                            "cannot fork instance '{}' while a turn is actively running",
+                            source.canonical()
+                        )));
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+        Ok(self
+            .inner
+            .store
+            .fork_instance(source, target, allow_idle_active, now_epoch_ms())
+            .await?)
+    }
+
+    pub async fn events_since(
+        &self,
+        instance_id: &InstanceId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<DurableEventRecord>, RuntimeError> {
+        Ok(self
+            .inner
+            .store
+            .events_since(instance_id, after_seq, limit)
+            .await?)
+    }
+
+    pub async fn vault_insert(&self, entry: &VaultEntry) -> Result<(), RuntimeError> {
+        Ok(self.inner.store.vault_insert(entry).await?)
+    }
+
+    pub async fn vault_recall(
+        &self,
+        instance_id: &InstanceId,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<VaultEntry>, RuntimeError> {
+        let namespace = format!("vault:{}", instance_id.canonical());
+        Ok(self
+            .inner
+            .store
+            .vault_recall(&namespace, query, limit)
+            .await?)
+    }
+
+    pub async fn vault_recall_namespace(
+        &self,
+        namespace: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<VaultEntry>, RuntimeError> {
+        Ok(self
+            .inner
+            .store
+            .vault_recall(namespace, query, limit)
+            .await?)
+    }
+
+    pub async fn vault_record_citation(&self, entry_id: &str) -> Result<(), RuntimeError> {
+        Ok(self
+            .inner
+            .store
+            .vault_record_citation(entry_id, now_epoch_ms())
+            .await?)
+    }
+
+    pub async fn gc(&self, policy: &RetentionPolicy) -> Result<GcStats, RuntimeError> {
+        Ok(self.inner.store.gc(policy).await?)
+    }
+
+    pub async fn shutdown_with_timeout(&self, drain_timeout: Duration) -> bool {
+        let deadline = Instant::now() + drain_timeout;
+        self.inner.shutting_down.store(true, Ordering::Release);
+
+        let subagent_tokens: Vec<tokio_util::sync::CancellationToken> = {
+            let guard = self
+                .inner
+                .active_subagents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.values().map(|e| e.cancel.clone()).collect()
+        };
+        for tok in subagent_tokens {
+            tok.cancel();
+        }
+
+        let ctrl_txs: Vec<mpsc::UnboundedSender<ActorControlCommand>> = {
+            let map = self.inner.residents.read().await;
+            map.values().map(|e| e.ctrl_tx.clone()).collect()
+        };
+        for tx in ctrl_txs {
+            let _ = tx.send(ActorControlCommand::Cancel {
+                reason: CancelReason::DaemonHandoff,
+            });
+        }
+
+        self.inner.tasks.close();
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let drained = tokio::time::timeout(remaining(), self.inner.tasks.wait())
+            .await
+            .is_ok();
+
+        let _ = tokio::time::timeout(remaining(), self.inner.store.checkpoint_wal()).await;
+        let _ = tokio::time::timeout(remaining(), self.inner.telemetry.shutdown()).await;
+        drained
+    }
+
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_with_timeout(Duration::from_secs(5)).await;
+    }
+}
+
+fn prefix_group_key(parent_id: &InstanceId, req: &SubagentRequest) -> String {
+    let mode_tag = match &req.mode {
+        SpawnMode::CleanRoom { .. } => "clean".to_string(),
+        SpawnMode::WarmFork { .. } => format!("warm:{}", parent_id.canonical()),
+    };
+    let tools_tag = match &req.allowed_tools_override {
+        Some(list) => {
+            let mut sorted = list.clone();
+            sorted.sort();
+            sorted.join(",")
+        }
+        None => "*".to_string(),
+    };
+    format!("{}|{}|{}", req.template_id, mode_tag, tools_tag)
+}

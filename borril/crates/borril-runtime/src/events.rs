@@ -1,0 +1,236 @@
+use borril_kernel::{CompactionReason, HostEvent, PendingInteraction, TokenUsage, TurnOutcome};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapChannel {
+    Delta,
+    Host,
+    Events,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub data: Value,
+}
+
+impl ToolProgress {
+    pub fn text(message: impl Into<String>) -> Self {
+        Self {
+            message: Some(message.into()),
+            data: Value::Null,
+        }
+    }
+
+    pub fn json(data: Value) -> Self {
+        Self {
+            message: None,
+            data,
+        }
+    }
+
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = data;
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    TurnStarted {
+        turn_id: String,
+        port_id: String,
+    },
+    MessageStart {
+        turn_id: String,
+        item_id: String,
+        stream_gen: u64,
+    },
+    MessageDelta {
+        turn_id: String,
+        item_id: String,
+        stream_gen: u64,
+        delta: String,
+    },
+    MessageEnd {
+        turn_id: String,
+        item_id: String,
+        stream_gen: u64,
+        text: String,
+    },
+    ReasoningDelta {
+        turn_id: String,
+        item_id: String,
+        stream_gen: u64,
+        delta: String,
+    },
+    ToolCallStarted {
+        turn_id: String,
+        item_id: String,
+        call_id: String,
+        tool_name: String,
+        args: Value,
+    },
+    ToolCallProgress {
+        turn_id: String,
+        item_id: String,
+        call_id: String,
+        tool_name: String,
+        progress: ToolProgress,
+    },
+    ToolCallFinished {
+        turn_id: String,
+        item_id: String,
+        call_id: String,
+        tool_name: String,
+        result: Value,
+        is_error: bool,
+        duration_ms: u64,
+    },
+    Usage {
+        turn_id: String,
+        step_index: u32,
+        provider: String,
+        model: String,
+        usage: TokenUsage,
+        cost_usd: f64,
+    },
+    Retrying {
+        turn_id: String,
+        attempt: u8,
+        delay_ms: u64,
+        reason: String,
+    },
+    Compaction {
+        turn_id: String,
+        reason: CompactionReason,
+        new_checkpoint_seq: u64,
+        degraded: bool,
+        summary_chars: usize,
+    },
+    SubagentProgress {
+        turn_id: String,
+        subagent_id: String,
+        status: String,
+    },
+    StreamReset {
+        turn_id: String,
+        stream_gen: u64,
+        reason: String,
+    },
+    Suspended {
+        turn_id: String,
+        interaction: PendingInteraction,
+    },
+    TurnFinished {
+        turn_id: String,
+        outcome: TurnOutcome,
+    },
+    Gap {
+        missed: u64,
+        channel: GapChannel,
+    },
+}
+
+impl AgentEvent {
+    pub fn turn_id(&self) -> Option<&str> {
+        match self {
+            Self::TurnStarted { turn_id, .. }
+            | Self::MessageStart { turn_id, .. }
+            | Self::MessageDelta { turn_id, .. }
+            | Self::MessageEnd { turn_id, .. }
+            | Self::ReasoningDelta { turn_id, .. }
+            | Self::ToolCallStarted { turn_id, .. }
+            | Self::ToolCallProgress { turn_id, .. }
+            | Self::ToolCallFinished { turn_id, .. }
+            | Self::Usage { turn_id, .. }
+            | Self::Retrying { turn_id, .. }
+            | Self::Compaction { turn_id, .. }
+            | Self::SubagentProgress { turn_id, .. }
+            | Self::StreamReset { turn_id, .. }
+            | Self::Suspended { turn_id, .. }
+            | Self::TurnFinished { turn_id, .. } => Some(turn_id.as_str()),
+            Self::Gap { .. } => None,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::TurnFinished { .. } | Self::Suspended { .. })
+    }
+
+    pub fn from_host_event(ev: &HostEvent) -> Option<Self> {
+        match ev {
+            HostEvent::TurnStarted { turn_id, port_id } => Some(Self::TurnStarted {
+                turn_id: turn_id.clone(),
+                port_id: port_id.clone(),
+            }),
+            HostEvent::StreamReset {
+                turn_id,
+                stream_gen,
+                reason,
+            } => Some(Self::StreamReset {
+                turn_id: turn_id.clone(),
+                stream_gen: *stream_gen,
+                reason: reason.clone(),
+            }),
+            HostEvent::SubagentProgress {
+                turn_id,
+                subagent_id,
+                status,
+            } => Some(Self::SubagentProgress {
+                turn_id: turn_id.clone(),
+                subagent_id: subagent_id.clone(),
+                status: status.clone(),
+            }),
+            HostEvent::GateRetrying {
+                turn_id,
+                attempt,
+                diagnostics,
+            } => Some(Self::Retrying {
+                turn_id: turn_id.clone(),
+                attempt: *attempt,
+                delay_ms: 0,
+                reason: diagnostics.clone(),
+            }),
+            HostEvent::TurnSuspended {
+                turn_id,
+                interaction,
+            } => Some(Self::Suspended {
+                turn_id: turn_id.clone(),
+                interaction: interaction.clone(),
+            }),
+            HostEvent::TurnFinished { turn_id, outcome } => Some(Self::TurnFinished {
+                turn_id: turn_id.clone(),
+                outcome: outcome.clone(),
+            }),
+            HostEvent::StreamFlushBarrier { .. }
+            | HostEvent::ToolStarted { .. }
+            | HostEvent::ToolFinished { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SequencedAgentEvent {
+    pub seq: u64,
+    pub event: AgentEvent,
+}
+
+pub fn host_event_turn_id(ev: &HostEvent) -> &str {
+    match ev {
+        HostEvent::TurnStarted { turn_id, .. }
+        | HostEvent::StreamFlushBarrier { turn_id, .. }
+        | HostEvent::StreamReset { turn_id, .. }
+        | HostEvent::ToolStarted { turn_id, .. }
+        | HostEvent::ToolFinished { turn_id, .. }
+        | HostEvent::SubagentProgress { turn_id, .. }
+        | HostEvent::GateRetrying { turn_id, .. }
+        | HostEvent::TurnSuspended { turn_id, .. }
+        | HostEvent::TurnFinished { turn_id, .. } => turn_id.as_str(),
+    }
+}

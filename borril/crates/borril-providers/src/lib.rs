@@ -1,0 +1,275 @@
+pub mod anthropic;
+pub mod catalog;
+pub mod http_common;
+pub mod openai_compat;
+pub mod openai_responses;
+pub mod pricing;
+pub mod sse;
+
+pub use anthropic::{AnthropicConfig, AnthropicMessagesProvider};
+pub use catalog::{
+    CapabilitiesPatch, CatalogDocument, CatalogError, ModelCapabilities, ModelCatalog, ModelInfo,
+    ModelPatch, PricingPatch, ProviderApi, ProviderInfo, ProviderPatch, RefreshOutcome,
+    RemoteCatalogFormat, RemoteCatalogSource, build_provider, build_provider_from_env,
+};
+pub use http_common::HttpTransportConfig;
+pub use openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+pub use openai_responses::{OpenAiResponsesConfig, OpenAiResponsesProvider};
+pub use pricing::{CostBreakdown, ModelPricing, PricingEntry, PricingRegistry};
+
+use async_trait::async_trait;
+use borril_kernel::{ProjectedRequest, ReasoningBlock, ReasoningEffort, StopReason, TokenUsage};
+use futures::stream::Stream;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CacheMode {
+    ExplicitBreakpoints,
+    ImplicitPrefix,
+    ExplicitHandle,
+    LocalSlot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CacheRetention {
+    Standard,
+    Extended,
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCapabilities {
+    pub supports_ws_continuation: bool,
+    pub cache_mode: CacheMode,
+    pub default_cache_ttl_secs: u32,
+    pub max_cache_breakpoints: u8,
+    pub supports_mid_convo_system_deltas: bool,
+    pub supports_incremental_tools: bool,
+    pub max_context_tokens: u32,
+    pub max_output_tokens: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionConfig {
+    pub model: String,
+    pub prompt_cache_key: Option<String>,
+    pub cache_retention: CacheRetention,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ProviderError {
+    #[error("rate limited (retry_after_ms={retry_after_ms:?})")]
+    TransientRateLimit { retry_after_ms: Option<u64> },
+    #[error("transient network error: {detail}")]
+    TransientNetwork { detail: String },
+    #[error("context overflow (limit={limit_tokens:?}): {detail}")]
+    ContextOverflow {
+        limit_tokens: Option<u32>,
+        detail: String,
+    },
+    #[error("content filtered: {detail}")]
+    ContentFiltered { detail: String },
+    #[error("invalid request: {detail}")]
+    InvalidRequest { detail: String },
+    #[error("auth failure: {detail}")]
+    AuthFatal { detail: String },
+}
+
+impl ProviderError {
+    pub fn is_overloaded(&self) -> bool {
+        matches!(
+            self,
+            Self::TransientNetwork { detail } if detail.to_ascii_lowercase().contains("overloaded")
+        )
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::TransientRateLimit { .. } | Self::TransientNetwork { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProviderEvent {
+    TextDelta(String),
+    ReasoningDelta(String),
+    ReasoningBlock(ReasoningBlock),
+    ToolCallStarted {
+        index: usize,
+        call_id: String,
+        name: String,
+    },
+    ToolCallArgsDelta {
+        index: usize,
+        delta: String,
+    },
+    ToolCallReady {
+        index: usize,
+        call_id: String,
+        name: String,
+        args: Value,
+    },
+    Usage(TokenUsage),
+    Completed {
+        stop_reason: StopReason,
+        usage: TokenUsage,
+    },
+    Error(ProviderError),
+}
+
+pub type ProviderEventStream = Pin<Box<dyn Stream<Item = ProviderEvent> + Send>>;
+
+#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    fn id(&self) -> &str;
+    fn capabilities(&self, model: &str) -> ProviderCapabilities;
+
+    async fn open_session(
+        &self,
+        cfg: SessionConfig,
+    ) -> Result<Box<dyn ProviderSession>, ProviderError>;
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRequestOverrides {
+    #[serde(default)]
+    pub extra_body: serde_json::Map<String, Value>,
+    #[serde(default)]
+    pub extra_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+#[async_trait]
+pub trait ProviderSession: Send {
+    async fn stream(
+        &mut self,
+        request: ProjectedRequest,
+        cancel: CancellationToken,
+    ) -> Result<ProviderEventStream, ProviderError>;
+
+    async fn stream_with_overrides(
+        &mut self,
+        request: ProjectedRequest,
+        overrides: ProviderRequestOverrides,
+        cancel: CancellationToken,
+    ) -> Result<ProviderEventStream, ProviderError> {
+        let _ = overrides;
+        self.stream(request, cancel).await
+    }
+
+    async fn reset_continuation(&mut self, reason: &str);
+}
+
+#[derive(Clone, Default)]
+pub struct ScriptedProvider {
+    id: String,
+    scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
+    seen_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
+    seen_session_configs: Arc<Mutex<Vec<SessionConfig>>>,
+    open_session_count: Arc<AtomicUsize>,
+    reset_reasons: Arc<Mutex<Vec<String>>>,
+}
+
+impl ScriptedProvider {
+    pub fn new(id: impl Into<String>, scripts: Vec<Vec<ProviderEvent>>) -> Self {
+        Self {
+            id: id.into(),
+            scripts: Arc::new(Mutex::new(VecDeque::from(scripts))),
+            seen_requests: Arc::new(Mutex::new(Vec::new())),
+            seen_session_configs: Arc::new(Mutex::new(Vec::new())),
+            open_session_count: Arc::new(AtomicUsize::new(0)),
+            reset_reasons: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn push_script(&self, events: Vec<ProviderEvent>) {
+        self.scripts.lock().unwrap().push_back(events);
+    }
+
+    pub fn seen_requests(&self) -> Vec<ProjectedRequest> {
+        self.seen_requests.lock().unwrap().clone()
+    }
+
+    pub fn seen_session_configs(&self) -> Vec<SessionConfig> {
+        self.seen_session_configs.lock().unwrap().clone()
+    }
+
+    pub fn open_session_count(&self) -> usize {
+        self.open_session_count.load(Ordering::SeqCst)
+    }
+
+    pub fn reset_reasons(&self) -> Vec<String> {
+        self.reset_reasons.lock().unwrap().clone()
+    }
+}
+
+struct ScriptedSession {
+    scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
+    seen_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
+    reset_reasons: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl ModelProvider for ScriptedProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn capabilities(&self, _model: &str) -> ProviderCapabilities {
+        ProviderCapabilities {
+            supports_ws_continuation: true,
+            cache_mode: CacheMode::ExplicitBreakpoints,
+            default_cache_ttl_secs: 300,
+            max_cache_breakpoints: 4,
+            supports_mid_convo_system_deltas: true,
+            supports_incremental_tools: true,
+            max_context_tokens: 128_000,
+            max_output_tokens: 8_192,
+        }
+    }
+
+    async fn open_session(
+        &self,
+        cfg: SessionConfig,
+    ) -> Result<Box<dyn ProviderSession>, ProviderError> {
+        self.open_session_count.fetch_add(1, Ordering::SeqCst);
+        self.seen_session_configs.lock().unwrap().push(cfg);
+        Ok(Box::new(ScriptedSession {
+            scripts: self.scripts.clone(),
+            seen_requests: self.seen_requests.clone(),
+            reset_reasons: self.reset_reasons.clone(),
+        }))
+    }
+}
+
+#[async_trait]
+impl ProviderSession for ScriptedSession {
+    async fn stream(
+        &mut self,
+        request: ProjectedRequest,
+        _cancel: CancellationToken,
+    ) -> Result<ProviderEventStream, ProviderError> {
+        self.seen_requests.lock().unwrap().push(request);
+        let events = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| {
+            vec![ProviderEvent::Completed {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            }]
+        });
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+
+    async fn reset_continuation(&mut self, reason: &str) {
+        self.reset_reasons.lock().unwrap().push(reason.to_string());
+    }
+}

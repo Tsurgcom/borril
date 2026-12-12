@@ -1,0 +1,2725 @@
+use crate::store::{
+    ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DurableEventRecord,
+    EnqueueResult, GcStats, HydratedInstance, InstanceInspection, InstanceListQuery, MetricsGroup,
+    MetricsQuery, MetricsSummary, QueuedMailboxItem, RetentionPolicy, SqliteOptions,
+    SqliteSynchronous, StoreError, TraceQuery, TraceRecord, VaultEntry,
+};
+use async_trait::async_trait;
+use borril_kernel::{
+    CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, HostEvent,
+    InstanceId, SuspendedSnapshot, TokenUsage, TurnOutcome,
+};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, TransactionBehavior, params, types::Value as SqlVal,
+};
+use serde_json::Value;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+const SCHEMA_VERSION: i32 = 2;
+
+fn map_sql_err(e: rusqlite::Error) -> StoreError {
+    if matches!(
+        e.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    ) {
+        StoreError::Busy(e.to_string())
+    } else {
+        StoreError::Db(e.to_string())
+    }
+}
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS instances (
+    instance_id             TEXT PRIMARY KEY,
+    template_id             TEXT NOT NULL,
+    lifecycle               TEXT NOT NULL,
+    fence                   INTEGER NOT NULL DEFAULT 0,
+    owner_pid               INTEGER,
+    owner_boot_id           TEXT,
+    lease_expires_at_ms     INTEGER,
+    history_version         INTEGER NOT NULL DEFAULT 0,
+    checkpoint_seq          INTEGER NOT NULL DEFAULT 0,
+    compaction_summary      TEXT,
+    next_frame_seq          INTEGER NOT NULL DEFAULT 1,
+    next_event_seq          INTEGER NOT NULL DEFAULT 1,
+    host_truth_baseline     TEXT NOT NULL DEFAULT '{}',
+    core_profile_json       TEXT NOT NULL DEFAULT '{}',
+    suspended_state_json    TEXT,
+    dirty_tokens            INTEGER NOT NULL DEFAULT 0,
+    dirty_turns             INTEGER NOT NULL DEFAULT 0,
+    tainted                 INTEGER NOT NULL DEFAULT 0,
+    last_active_at_ms       INTEGER NOT NULL,
+    wake_at_ms              INTEGER,
+    seal_at_ms              INTEGER,
+    updated_at_ms           INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_instances_wake  ON instances (wake_at_ms)          WHERE wake_at_ms IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_instances_seal  ON instances (seal_at_ms)          WHERE seal_at_ms IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_instances_lease ON instances (lease_expires_at_ms) WHERE lifecycle IN ('active', 'sealing');
+
+CREATE TABLE IF NOT EXISTS frame_entries (
+    instance_id          TEXT NOT NULL REFERENCES instances(instance_id) ON DELETE CASCADE,
+    seq                  INTEGER NOT NULL,
+    turn_id              TEXT NOT NULL,
+    kind_json            TEXT NOT NULL,
+    metadata_json        TEXT NOT NULL DEFAULT '{}',
+    sealed               INTEGER NOT NULL DEFAULT 0,
+    created_at_ms        INTEGER NOT NULL,
+    PRIMARY KEY (instance_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_frame_turn ON frame_entries (instance_id, turn_id);
+
+CREATE TABLE IF NOT EXISTS mailbox (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    instance_id     TEXT NOT NULL,
+    turn_id         TEXT NOT NULL DEFAULT '',
+    idempotency_key TEXT,
+    envelope_json   TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'queued',
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    max_attempts    INTEGER NOT NULL DEFAULT 5,
+    created_at_ms   INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mailbox_fifo ON mailbox (instance_id, status, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_idemp ON mailbox (instance_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS durable_events (
+    instance_id   TEXT NOT NULL,
+    event_seq     INTEGER NOT NULL,
+    turn_id       TEXT NOT NULL,
+    event_json    TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (instance_id, event_seq)
+);
+
+CREATE TABLE IF NOT EXISTS vault_entries (
+    id               TEXT PRIMARY KEY,
+    namespace        TEXT NOT NULL,
+    category         TEXT NOT NULL,
+    content          TEXT NOT NULL,
+    source_turn_id   TEXT NOT NULL,
+    confidence       REAL NOT NULL DEFAULT 1.0,
+    citation_count   INTEGER NOT NULL DEFAULT 0,
+    last_cited_at_ms INTEGER,
+    created_at_ms    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vault_ns ON vault_entries (namespace);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS vault_fts USING fts5(
+    content,
+    content='vault_entries',
+    content_rowid='rowid',
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS vault_entries_ai AFTER INSERT ON vault_entries BEGIN
+    INSERT INTO vault_fts(rowid, content) VALUES (new.rowid, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS vault_entries_ad AFTER DELETE ON vault_entries BEGIN
+    INSERT INTO vault_fts(vault_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+END;
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    artifact_id   TEXT PRIMARY KEY,
+    instance_id   TEXT NOT NULL,
+    turn_id       TEXT NOT NULL,
+    bookmark_key  TEXT,
+    content_type  TEXT NOT NULL,
+    byte_len      INTEGER NOT NULL,
+    sha256        TEXT NOT NULL,
+    content       TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifacts_inst ON artifacts (instance_id, created_at_ms DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_bookmark ON artifacts (instance_id, bookmark_key) WHERE bookmark_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS traces (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    instance_id        TEXT NOT NULL,
+    turn_id            TEXT NOT NULL,
+    root_turn_id       TEXT NOT NULL,
+    step_index         INTEGER NOT NULL,
+    event_type         TEXT NOT NULL,
+    provider           TEXT,
+    model              TEXT,
+    tokens_in          INTEGER NOT NULL DEFAULT 0,
+    tokens_cached      INTEGER NOT NULL DEFAULT 0,
+    tokens_cache_write INTEGER NOT NULL DEFAULT 0,
+    tokens_out         INTEGER NOT NULL DEFAULT 0,
+    tokens_reasoning   INTEGER NOT NULL DEFAULT 0,
+    cost_microdollars  INTEGER NOT NULL DEFAULT 0,
+    latency_ms         INTEGER NOT NULL DEFAULT 0,
+    payload_json       TEXT NOT NULL,
+    created_at_ms      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_traces_instance ON traces (instance_id, id);
+CREATE INDEX IF NOT EXISTS idx_traces_root     ON traces (root_turn_id);
+"#;
+
+#[derive(Clone)]
+pub struct SqliteStore {
+    conn: Arc<Mutex<Connection>>,
+    default_max_attempts: u32,
+}
+
+impl SqliteStore {
+    pub fn open_file(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_file_with_options(path, SqliteOptions::default())
+    }
+
+    pub fn open_file_with_synchronous(
+        path: impl AsRef<Path>,
+        synchronous: SqliteSynchronous,
+    ) -> Result<Self, StoreError> {
+        Self::open_file_with_options(
+            path,
+            SqliteOptions {
+                synchronous,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn open_file_with_options(
+        path: impl AsRef<Path>,
+        options: SqliteOptions,
+    ) -> Result<Self, StoreError> {
+        let conn = Connection::open(path).map_err(map_sql_err)?;
+        Self::init_connection(conn, options)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory().map_err(map_sql_err)?;
+        Self::init_connection(conn, SqliteOptions::default())
+    }
+
+    pub fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.default_max_attempts = max_attempts.max(1);
+        self
+    }
+
+    pub async fn schema_version(&self) -> Result<i32, StoreError> {
+        self.run_blocking(|conn| {
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
+                .map_err(map_sql_err)
+        })
+        .await
+    }
+
+    pub async fn synchronous_mode(&self) -> Result<i64, StoreError> {
+        self.run_blocking(|conn| {
+            conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
+                .map_err(map_sql_err)
+        })
+        .await
+    }
+
+    pub async fn enqueue_mailbox_with_max_attempts(
+        &self,
+        instance_id: &InstanceId,
+        envelope: &Envelope,
+        idempotency_key: Option<&str>,
+        max_attempts: u32,
+    ) -> Result<EnqueueResult, StoreError> {
+        let id_str = instance_id.canonical();
+        let turn_id = envelope.turn_id.clone();
+        let env_json = serde_json::to_string(envelope)?;
+        let idemp = idempotency_key.map(String::from);
+        let ts = envelope.timestamp_ms;
+        let max_att = max_attempts.max(1) as i64;
+
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO mailbox
+                     (instance_id, turn_id, idempotency_key, envelope_json, status, attempts, max_attempts, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, 'queued', 0, ?5, ?6)",
+                    params![id_str, turn_id, idemp, env_json, max_att, ts as i64],
+                )
+                .map_err(map_sql_err)?;
+
+            let (row_id, canonical_turn_id, deduplicated) = if inserted == 0 {
+                let Some(ref key) = idemp else {
+                    return Err(StoreError::Db(
+                        "mailbox insert ignored without idempotency key".into(),
+                    ));
+                };
+                let (existing_id, existing_turn, existing_env): (i64, String, String) = tx
+                    .query_row(
+                        "SELECT id, turn_id, envelope_json FROM mailbox
+                         WHERE instance_id = ?1 AND idempotency_key = ?2",
+                        params![id_str, key],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(map_sql_err)?;
+                let resolved_turn = if !existing_turn.is_empty() {
+                    existing_turn
+                } else {
+                    serde_json::from_str::<Envelope>(&existing_env)
+                        .map(|e| e.turn_id)
+                        .unwrap_or(turn_id)
+                };
+                (existing_id, resolved_turn, true)
+            } else {
+                (tx.last_insert_rowid(), turn_id, false)
+            };
+
+            let queued_position: usize = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM mailbox
+                     WHERE instance_id = ?1 AND status = 'queued' AND id < ?2",
+                    params![id_str, row_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0) as usize;
+
+            tx.commit().map_err(map_sql_err)?;
+            Ok(EnqueueResult {
+                row_id,
+                turn_id: canonical_turn_id,
+                queued_position,
+                deduplicated,
+            })
+        })
+        .await
+    }
+
+    fn init_connection(mut conn: Connection, options: SqliteOptions) -> Result<Self, StoreError> {
+        let pragmas = format!(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = {};
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = {};
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -4000;
+             PRAGMA mmap_size = 16777216;",
+            options.synchronous.as_pragma_str(),
+            options.busy_timeout_ms
+        );
+        conn.execute_batch(&pragmas).map_err(map_sql_err)?;
+        run_migrations(&mut conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            default_max_attempts: DEFAULT_MAILBOX_MAX_ATTEMPTS,
+        })
+    }
+
+    async fn run_blocking<F, T>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| StoreError::Db("sqlite mutex poisoned".into()))?;
+            f(&mut guard)
+        })
+        .await
+        .map_err(|e| StoreError::Db(format!("blocking task failed: {e}")))?
+    }
+}
+
+fn table_has_column(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    column: &str,
+) -> Result<bool, StoreError> {
+    let mut stmt = tx
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(map_sql_err)?;
+    let mut rows = stmt.query([]).map_err(map_sql_err)?;
+    while let Some(row) = rows.next().map_err(map_sql_err)? {
+        let name: String = row.get(1).map_err(map_sql_err)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn add_column_if_missing(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    column: &str,
+    col_def: &str,
+) -> Result<(), StoreError> {
+    if !table_has_column(tx, table, column)? {
+        tx.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}"),
+            [],
+        )
+        .map_err(map_sql_err)?;
+    }
+    Ok(())
+}
+
+fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
+    let current_version: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(map_sql_err)?;
+
+    if current_version >= SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql_err)?;
+
+    if current_version < 1 {
+        tx.execute_batch(SCHEMA_SQL).map_err(map_sql_err)?;
+        add_column_if_missing(&tx, "instances", "compaction_summary", "TEXT")?;
+        add_column_if_missing(&tx, "mailbox", "turn_id", "TEXT NOT NULL DEFAULT ''")?;
+        add_column_if_missing(&tx, "mailbox", "attempts", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(&tx, "mailbox", "max_attempts", "INTEGER NOT NULL DEFAULT 5")?;
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_mailbox_turn ON mailbox (instance_id, turn_id)",
+            [],
+        )
+        .map_err(map_sql_err)?;
+        add_column_if_missing(
+            &tx,
+            "traces",
+            "tokens_reasoning",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        add_column_if_missing(
+            &tx,
+            "traces",
+            "cost_microdollars",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        tx.pragma_update(None, "user_version", 1)
+            .map_err(map_sql_err)?;
+    }
+
+    if current_version < 2 {
+        add_column_if_missing(&tx, "instances", "tainted", "INTEGER NOT NULL DEFAULT 0")?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(map_sql_err)?;
+    }
+
+    tx.commit().map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn reconcile_claimed_mailbox_rows(
+    tx: &rusqlite::Transaction<'_>,
+    id_str: &str,
+    next_event_seq: &mut u64,
+    now_ms: u64,
+) -> Result<(), StoreError> {
+    let mut mb_stmt = tx
+        .prepare(
+            "SELECT id, turn_id, envelope_json, attempts, max_attempts
+             FROM mailbox
+             WHERE instance_id = ?1 AND status = 'claimed'
+             ORDER BY id ASC",
+        )
+        .map_err(map_sql_err)?;
+    let claimed_rows: Vec<(i64, String, String, i64, i64)> = mb_stmt
+        .query_map(params![id_str], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .map_err(map_sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sql_err)?;
+    drop(mb_stmt);
+
+    for (row_id, turn_id, env_json, attempts_raw, max_attempts_raw) in claimed_rows {
+        let attempts = (attempts_raw.max(0) as u32).saturating_add(1);
+        let max_attempts = max_attempts_raw.max(1) as u32;
+        if attempts >= max_attempts {
+            tx.execute(
+                "UPDATE mailbox SET status = 'dead_letter', attempts = ?2
+                 WHERE id = ?1",
+                params![row_id, attempts as i64],
+            )
+            .map_err(map_sql_err)?;
+
+            let resolved_turn_id = if !turn_id.is_empty() {
+                turn_id
+            } else {
+                serde_json::from_str::<Envelope>(&env_json)
+                    .map(|e| e.turn_id)
+                    .unwrap_or_else(|_| format!("mailbox-{row_id}"))
+            };
+            let ev = HostEvent::TurnFinished {
+                turn_id: resolved_turn_id,
+                outcome: TurnOutcome::Failed {
+                    code: FailureCode::PoisonMessage,
+                    detail: format!(
+                        "Turn dead-lettered after {attempts} crash restarts (poison message protection)"
+                    ),
+                    usage: TokenUsage::default(),
+                },
+            };
+            insert_outbox_events(tx, id_str, next_event_seq, &[ev], now_ms)?;
+        } else {
+            tx.execute(
+                "UPDATE mailbox SET status = 'queued', attempts = ?2
+                 WHERE id = ?1",
+                params![row_id, attempts as i64],
+            )
+            .map_err(map_sql_err)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_active_fence(
+    tx: &rusqlite::Transaction<'_>,
+    id_str: &str,
+    expected_fence: u64,
+) -> Result<(u64, u64), StoreError> {
+    let row: Option<(i64, String, i64, i64)> = tx
+        .query_row(
+            "SELECT fence, lifecycle, next_event_seq, history_version
+             FROM instances WHERE instance_id = ?1",
+            params![id_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+
+    match row {
+        Some((observed, lifecycle, next_event_seq, history_version)) => {
+            if observed as u64 != expected_fence || lifecycle != "active" {
+                return Err(StoreError::FenceLost {
+                    instance_id: id_str.to_string(),
+                    expected: expected_fence,
+                    observed: observed as u64,
+                });
+            }
+            Ok((next_event_seq as u64, history_version as u64))
+        }
+        None => Err(StoreError::FenceLost {
+            instance_id: id_str.to_string(),
+            expected: expected_fence,
+            observed: 0,
+        }),
+    }
+}
+
+fn insert_outbox_events(
+    tx: &rusqlite::Transaction<'_>,
+    id_str: &str,
+    next_event_seq: &mut u64,
+    events: &[HostEvent],
+    now_ms: u64,
+) -> Result<(), StoreError> {
+    for ev in events {
+        let turn_id = match ev {
+            HostEvent::TurnStarted { turn_id, .. }
+            | HostEvent::StreamFlushBarrier { turn_id, .. }
+            | HostEvent::StreamReset { turn_id, .. }
+            | HostEvent::ToolStarted { turn_id, .. }
+            | HostEvent::ToolFinished { turn_id, .. }
+            | HostEvent::SubagentProgress { turn_id, .. }
+            | HostEvent::GateRetrying { turn_id, .. }
+            | HostEvent::TurnSuspended { turn_id, .. }
+            | HostEvent::TurnFinished { turn_id, .. } => turn_id.as_str(),
+        };
+        let ev_json = serde_json::to_string(ev)?;
+        tx.execute(
+            "INSERT INTO durable_events (instance_id, event_seq, turn_id, event_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id_str, *next_event_seq as i64, turn_id, ev_json, now_ms as i64],
+        )
+        .map_err(map_sql_err)?;
+        *next_event_seq += 1;
+    }
+    Ok(())
+}
+
+fn query_instance_metrics(conn: &Connection, id_str: &str) -> Result<MetricsSummary, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(tokens_in), 0),
+                    COALESCE(SUM(tokens_cached), 0),
+                    COALESCE(SUM(tokens_cache_write), 0),
+                    COALESCE(SUM(tokens_out), 0),
+                    COALESCE(SUM(tokens_reasoning), 0),
+                    COALESCE(AVG(latency_ms), 0.0),
+                    COALESCE(SUM(cost_microdollars), 0)
+             FROM traces
+             WHERE instance_id = ?1 AND event_type IN ('model_call', 'subagent_model_call')",
+            params![id_str],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get::<_, i64>(3)? as u64,
+                    r.get::<_, i64>(4)? as u64,
+                    r.get::<_, i64>(5)? as u64,
+                    r.get::<_, f64>(6)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            },
+        )
+        .map_err(map_sql_err)?;
+
+    let (calls, tin, tcached, tcwrite, tout, treason, avg_lat, cost_micro) = row;
+    let cache_hit_rate = if tin == 0 {
+        0.0
+    } else {
+        (tcached as f64 / tin as f64).clamp(0.0, 1.0)
+    };
+    Ok(MetricsSummary {
+        total_calls: calls,
+        tokens_in: tin,
+        tokens_cached: tcached,
+        tokens_cache_write: tcwrite,
+        tokens_out: tout,
+        tokens_reasoning: treason,
+        cache_hit_rate,
+        avg_latency_ms: avg_lat,
+        cost_microdollars: cost_micro,
+        total_cost_usd: cost_micro as f64 / 1_000_000.0,
+        groups: Vec::new(),
+    })
+}
+
+struct InspectionRow {
+    id_str: String,
+    template_id: String,
+    lifecycle: String,
+    fence: u64,
+    history_version: u64,
+    checkpoint_seq: u64,
+    compaction_summary: Option<String>,
+    profile_json: String,
+    suspended_json: Option<String>,
+    dirty_tokens: u32,
+    dirty_turns: u32,
+    last_active_at_ms: u64,
+    next_event_seq: u64,
+}
+
+fn load_inspection_for_row(
+    conn: &Connection,
+    row: InspectionRow,
+) -> Result<InstanceInspection, StoreError> {
+    let InspectionRow {
+        id_str,
+        template_id,
+        lifecycle,
+        fence,
+        history_version,
+        checkpoint_seq,
+        compaction_summary,
+        profile_json,
+        suspended_json,
+        dirty_tokens,
+        dirty_turns,
+        last_active_at_ms,
+        next_event_seq,
+    } = row;
+    let core_profile: CoreProfile = serde_json::from_str(&profile_json)?;
+    let suspended_interaction = match suspended_json {
+        Some(raw) => serde_json::from_str::<SuspendedSnapshot>(&raw)
+            .ok()
+            .map(|s| s.interaction),
+        None => None,
+    };
+    let mailbox_queued: u64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM mailbox WHERE instance_id = ?1 AND status = 'queued'",
+            params![id_str],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as u64;
+    let mailbox_claimed: u64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM mailbox WHERE instance_id = ?1 AND status = 'claimed'",
+            params![id_str],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as u64;
+    let mailbox_dead_letter: u64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM mailbox WHERE instance_id = ?1 AND status = 'dead_letter'",
+            params![id_str],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as u64;
+    let frame_entry_count: u64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM frame_entries WHERE instance_id = ?1",
+            params![id_str],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as u64;
+    let usage_summary = query_instance_metrics(conn, &id_str)?;
+
+    Ok(InstanceInspection {
+        instance_id: id_str,
+        template_id,
+        lifecycle,
+        resident: false,
+        fence,
+        history_version,
+        checkpoint_seq,
+        compaction_summary,
+        core_profile,
+        dirty_tokens,
+        dirty_turns,
+        last_active_at_ms,
+        mailbox_queued,
+        mailbox_claimed,
+        mailbox_dead_letter,
+        latest_event_seq: next_event_seq.saturating_sub(1),
+        frame_entry_count,
+        suspended_interaction,
+        active_turn: None,
+        active_subagents: 0,
+        usage_summary,
+    })
+}
+
+#[async_trait]
+impl BorrilStore for SqliteStore {
+    async fn claim_and_hydrate(
+        &self,
+        instance_id: &InstanceId,
+        owner_pid: u32,
+        owner_boot_id: &str,
+        lease_ms: u64,
+        now_ms: u64,
+    ) -> Result<HydratedInstance, StoreError> {
+        let id = instance_id.clone();
+        let id_str = instance_id.canonical();
+        let boot_id = owner_boot_id.to_string();
+
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+
+            tx.execute(
+                "INSERT OR IGNORE INTO instances
+                 (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'hibernated', 0, ?3, ?3)",
+                params![id_str, id.template_id, now_ms as i64],
+            )
+            .map_err(map_sql_err)?;
+
+            let prev_state: (String, Option<i64>, Option<String>, i64) = tx
+                .query_row(
+                    "SELECT lifecycle, lease_expires_at_ms, suspended_state_json, next_event_seq
+                     FROM instances WHERE instance_id = ?1",
+                    params![id_str],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .map_err(map_sql_err)?;
+            let (prev_lifecycle, prev_lease_exp, prev_susp, prev_next_event_seq) = prev_state;
+            let taking_over_expired_lease = matches!(prev_lifecycle.as_str(), "active" | "sealing")
+                && prev_lease_exp.is_none_or(|exp| exp < now_ms as i64);
+
+            let mut next_event_seq = prev_next_event_seq.max(1) as u64;
+            if taking_over_expired_lease && prev_susp.is_none() {
+                reconcile_claimed_mailbox_rows(&tx, &id_str, &mut next_event_seq, now_ms)?;
+            }
+
+            let lease_exp = now_ms.saturating_add(lease_ms);
+            let updated = tx
+                .execute(
+                    "UPDATE instances
+                     SET lifecycle = 'active',
+                         fence = fence + 1,
+                         owner_pid = ?2,
+                         owner_boot_id = ?3,
+                         lease_expires_at_ms = ?4,
+                         next_event_seq = ?6,
+                         updated_at_ms = ?5
+                     WHERE instance_id = ?1
+                       AND (lifecycle IN ('hibernated', 'suspended') OR lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?5)",
+                    params![
+                        id_str,
+                        owner_pid as i64,
+                        boot_id,
+                        lease_exp as i64,
+                        now_ms as i64,
+                        next_event_seq as i64
+                    ],
+                )
+                .map_err(map_sql_err)?;
+
+            if updated == 0 {
+                return Err(StoreError::AlreadyLeased {
+                    instance_id: id_str,
+                });
+            }
+
+            let row = tx
+                .query_row(
+                    "SELECT template_id, fence, history_version, checkpoint_seq, compaction_summary,
+                            host_truth_baseline, core_profile_json, suspended_state_json,
+                            dirty_tokens, dirty_turns, tainted
+                     FROM instances WHERE instance_id = ?1",
+                    params![id_str],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)? as u64,
+                            r.get::<_, i64>(2)? as u64,
+                            r.get::<_, i64>(3)? as u64,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, Option<String>>(7)?,
+                            r.get::<_, i64>(8)? as u32,
+                            r.get::<_, i64>(9)? as u32,
+                            r.get::<_, i64>(10)? != 0,
+                        ))
+                    },
+                )
+                .map_err(map_sql_err)?;
+
+            let (
+                template_id,
+                fence,
+                history_version,
+                checkpoint_seq,
+                compaction_summary,
+                host_truth_str,
+                core_profile_str,
+                suspended_str,
+                dirty_tokens,
+                dirty_turns,
+                tainted,
+            ) = row;
+
+            let mut stmt = tx
+                .prepare(
+                    "SELECT seq, turn_id, kind_json, metadata_json
+                     FROM frame_entries
+                     WHERE instance_id = ?1 AND seq >= ?2
+                     ORDER BY seq ASC",
+                )
+                .map_err(map_sql_err)?;
+
+            let entries_iter = stmt
+                .query_map(params![id_str, checkpoint_seq as i64], |r| {
+                    let seq: i64 = r.get(0)?;
+                    let turn_id: String = r.get(1)?;
+                    let kind_json: String = r.get(2)?;
+                    let meta_json: String = r.get(3)?;
+                    Ok((seq, turn_id, kind_json, meta_json))
+                })
+                .map_err(map_sql_err)?;
+
+            let mut frame_entries = Vec::new();
+            for item in entries_iter {
+                let (seq, turn_id, kind_json, meta_json) = item.map_err(map_sql_err)?;
+                let kind: FrameEntryKind = serde_json::from_str(&kind_json)?;
+                let metadata: EntryMetadata = serde_json::from_str(&meta_json)?;
+                frame_entries.push(FrameEntry {
+                    seq: seq as u64,
+                    turn_id,
+                    kind,
+                    metadata,
+                });
+            }
+            drop(stmt);
+
+            tx.commit().map_err(map_sql_err)?;
+
+            let host_truth_baseline: Value = serde_json::from_str(&host_truth_str)?;
+            let core_profile: CoreProfile = serde_json::from_str(&core_profile_str)?;
+            let suspended: Option<SuspendedSnapshot> = match suspended_str {
+                Some(s) => Some(serde_json::from_str(&s)?),
+                None => None,
+            };
+
+            Ok(HydratedInstance {
+                instance_id: id,
+                template_id,
+                fence,
+                history_version,
+                checkpoint_seq,
+                compaction_summary,
+                host_truth_baseline,
+                core_profile,
+                suspended,
+                frame_entries,
+                dirty_tokens,
+                dirty_turns,
+                tainted,
+            })
+        })
+        .await
+    }
+
+    async fn renew_lease_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        new_lease_expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
+            tx.execute(
+                "UPDATE instances
+                 SET lease_expires_at_ms = ?2,
+                     updated_at_ms = ?3
+                 WHERE instance_id = ?1 AND fence = ?4 AND lifecycle = 'active'",
+                params![
+                    id_str,
+                    new_lease_expires_at_ms as i64,
+                    now_ms as i64,
+                    expected_fence as i64
+                ],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn enqueue_mailbox(
+        &self,
+        instance_id: &InstanceId,
+        envelope: &Envelope,
+        idempotency_key: Option<&str>,
+    ) -> Result<EnqueueResult, StoreError> {
+        self.enqueue_mailbox_with_max_attempts(
+            instance_id,
+            envelope,
+            idempotency_key,
+            self.default_max_attempts,
+        )
+        .await
+    }
+
+    async fn pop_mailbox_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+    ) -> Result<Option<QueuedMailboxItem>, StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
+
+            let next: Option<(i64, String, i64, i64)> = tx
+                .query_row(
+                    "SELECT id, envelope_json, attempts, max_attempts FROM mailbox
+                     WHERE instance_id = ?1 AND status = 'queued'
+                     ORDER BY id ASC LIMIT 1",
+                    params![id_str],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+
+            let Some((row_id, env_json, attempts, max_attempts)) = next else {
+                return Ok(None);
+            };
+            tx.execute(
+                "UPDATE mailbox SET status = 'claimed' WHERE id = ?1",
+                params![row_id],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            let envelope: Envelope = serde_json::from_str(&env_json)?;
+            Ok(Some(QueuedMailboxItem {
+                row_id,
+                envelope,
+                attempts: attempts.max(0) as u32,
+                max_attempts: max_attempts.max(0) as u32,
+            }))
+        })
+        .await
+    }
+
+    async fn set_mailbox_status_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        row_id: i64,
+        status: &str,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let st = status.to_string();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
+            tx.execute(
+                "UPDATE mailbox SET status = ?2 WHERE id = ?1 AND instance_id = ?3",
+                params![row_id, st, id_str],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn append_frame_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        entries: &[FrameEntry],
+        events: &[HostEvent],
+        host_truth_baseline: Option<&Value>,
+        lease_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let entries = entries.to_vec();
+        let events = events.to_vec();
+        let baseline_json = host_truth_baseline.map(serde_json::to_string).transpose()?;
+
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let (mut next_event_seq, mut history_version) =
+                verify_active_fence(&tx, &id_str, expected_fence)?;
+
+            let mut max_seq = 0u64;
+            let mut any_tainted = false;
+            for entry in &entries {
+                if entry.metadata.tainted {
+                    any_tainted = true;
+                }
+                let kind_json = serde_json::to_string(&entry.kind)?;
+                let meta_json = serde_json::to_string(&entry.metadata)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO frame_entries
+                     (instance_id, seq, turn_id, kind_json, metadata_json, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        id_str,
+                        entry.seq as i64,
+                        entry.turn_id,
+                        kind_json,
+                        meta_json,
+                        now_ms as i64
+                    ],
+                )
+                .map_err(map_sql_err)?;
+                max_seq = max_seq.max(entry.seq);
+                history_version += 1;
+            }
+
+            insert_outbox_events(&tx, &id_str, &mut next_event_seq, &events, now_ms)?;
+
+            let next_frame_seq = max_seq + 1;
+            let lease_exp = now_ms.saturating_add(lease_ms);
+            let taint_inc: i64 = i64::from(any_tainted);
+            if let Some(ref b_json) = baseline_json {
+                tx.execute(
+                    "UPDATE instances
+                     SET next_frame_seq = MAX(next_frame_seq, ?2),
+                         next_event_seq = ?3,
+                         history_version = ?4,
+                         host_truth_baseline = ?5,
+                         lease_expires_at_ms = ?6,
+                         last_active_at_ms = ?7,
+                         updated_at_ms = ?7,
+                         tainted = MAX(tainted, ?9)
+                     WHERE instance_id = ?1 AND fence = ?8 AND lifecycle = 'active'",
+                    params![
+                        id_str,
+                        next_frame_seq as i64,
+                        next_event_seq as i64,
+                        history_version as i64,
+                        b_json,
+                        lease_exp as i64,
+                        now_ms as i64,
+                        expected_fence as i64,
+                        taint_inc
+                    ],
+                )
+                .map_err(map_sql_err)?;
+            } else {
+                tx.execute(
+                    "UPDATE instances
+                     SET next_frame_seq = MAX(next_frame_seq, ?2),
+                         next_event_seq = ?3,
+                         history_version = ?4,
+                         lease_expires_at_ms = ?5,
+                         last_active_at_ms = ?6,
+                         updated_at_ms = ?6,
+                         tainted = MAX(tainted, ?8)
+                     WHERE instance_id = ?1 AND fence = ?7 AND lifecycle = 'active'",
+                    params![
+                        id_str,
+                        next_frame_seq as i64,
+                        next_event_seq as i64,
+                        history_version as i64,
+                        lease_exp as i64,
+                        now_ms as i64,
+                        expected_fence as i64,
+                        taint_inc
+                    ],
+                )
+                .map_err(map_sql_err)?;
+            }
+
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn persist_suspension_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        snapshot: &SuspendedSnapshot,
+        events: &[HostEvent],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let snap_json = serde_json::to_string(snapshot)?;
+        let events = events.to_vec();
+
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let (mut next_event_seq, _) = verify_active_fence(&tx, &id_str, expected_fence)?;
+            insert_outbox_events(&tx, &id_str, &mut next_event_seq, &events, now_ms)?;
+
+            tx.execute(
+                "UPDATE instances
+                 SET lifecycle = 'suspended',
+                     fence = fence + 1,
+                     owner_pid = NULL,
+                     owner_boot_id = NULL,
+                     lease_expires_at_ms = NULL,
+                     suspended_state_json = ?2,
+                     next_event_seq = ?3,
+                     updated_at_ms = ?4
+                 WHERE instance_id = ?1 AND fence = ?5 AND lifecycle = 'active'",
+                params![
+                    id_str,
+                    snap_json,
+                    next_event_seq as i64,
+                    now_ms as i64,
+                    expected_fence as i64
+                ],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn clear_suspension_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
+            tx.execute(
+                "UPDATE instances
+                 SET suspended_state_json = NULL,
+                     updated_at_ms = ?2
+                 WHERE instance_id = ?1 AND fence = ?3 AND lifecycle = 'active'",
+                params![id_str, now_ms as i64, expected_fence as i64],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn commit_turn_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        turn_id: &str,
+        outcome: &TurnOutcome,
+        core_profile: &CoreProfile,
+        lease_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let turn_id = turn_id.to_string();
+        let outcome = outcome.clone();
+        let profile_json = serde_json::to_string(core_profile)?;
+
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let (mut next_event_seq, _) = verify_active_fence(&tx, &id_str, expected_fence)?;
+            let ev = HostEvent::TurnFinished {
+                turn_id: turn_id.clone(),
+                outcome: outcome.clone(),
+            };
+            insert_outbox_events(&tx, &id_str, &mut next_event_seq, &[ev], now_ms)?;
+
+            let mb_status = match &outcome {
+                TurnOutcome::Completed { .. } => "done",
+                _ => "failed",
+            };
+            tx.execute(
+                "UPDATE mailbox SET status = ?3
+                 WHERE instance_id = ?1 AND turn_id = ?2 AND status = 'claimed'",
+                params![id_str, turn_id, mb_status],
+            )
+            .map_err(map_sql_err)?;
+
+            let added_tokens = match &outcome {
+                TurnOutcome::Completed { usage, .. }
+                | TurnOutcome::Suspended { usage, .. }
+                | TurnOutcome::GateFailed { usage, .. }
+                | TurnOutcome::Failed { usage, .. } => {
+                    usage.input_tokens.saturating_add(usage.output_tokens) as i64
+                }
+            };
+
+            let lease_exp = now_ms.saturating_add(lease_ms);
+            tx.execute(
+                "UPDATE instances
+                 SET core_profile_json = ?2,
+                     suspended_state_json = NULL,
+                     dirty_tokens = dirty_tokens + ?3,
+                     dirty_turns = dirty_turns + 1,
+                     next_event_seq = ?4,
+                     lease_expires_at_ms = ?5,
+                     last_active_at_ms = ?6,
+                     updated_at_ms = ?6
+                 WHERE instance_id = ?1 AND fence = ?7 AND lifecycle = 'active'",
+                params![
+                    id_str,
+                    profile_json,
+                    added_tokens,
+                    next_event_seq as i64,
+                    lease_exp as i64,
+                    now_ms as i64,
+                    expected_fence as i64
+                ],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn advance_checkpoint_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        new_checkpoint_seq: u64,
+        summary: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let summary_str = summary.to_string();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
+            tx.execute(
+                "UPDATE instances
+                 SET checkpoint_seq = ?2,
+                     compaction_summary = ?3,
+                     dirty_tokens = 0,
+                     dirty_turns = 0,
+                     updated_at_ms = ?4
+                 WHERE instance_id = ?1 AND fence = ?5 AND lifecycle = 'active'",
+                params![
+                    id_str,
+                    new_checkpoint_seq as i64,
+                    summary_str,
+                    now_ms as i64,
+                    expected_fence as i64
+                ],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn release_lease_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        target_lifecycle: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let target = target_lifecycle.to_string();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
+            tx.execute(
+                "UPDATE instances
+                 SET lifecycle = ?2,
+                     fence = fence + 1,
+                     owner_pid = NULL,
+                     owner_boot_id = NULL,
+                     lease_expires_at_ms = NULL,
+                     updated_at_ms = ?3
+                 WHERE instance_id = ?1 AND fence = ?4 AND lifecycle = 'active'",
+                params![id_str, target, now_ms as i64, expected_fence as i64],
+            )
+            .map_err(map_sql_err)?;
+            if target == "hibernated" {
+                tx.execute(
+                    "UPDATE mailbox SET status = 'queued'
+                     WHERE instance_id = ?1 AND status = 'claimed'",
+                    params![id_str],
+                )
+                .map_err(map_sql_err)?;
+            }
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn events_since(
+        &self,
+        instance_id: &InstanceId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<DurableEventRecord>, StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT event_seq, turn_id, event_json, created_at_ms
+                     FROM durable_events
+                     WHERE instance_id = ?1 AND event_seq > ?2
+                     ORDER BY event_seq ASC
+                     LIMIT ?3",
+                )
+                .map_err(map_sql_err)?;
+
+            let rows = stmt
+                .query_map(params![id_str, after_seq as i64, limit as i64], |r| {
+                    let event_seq: i64 = r.get(0)?;
+                    let turn_id: String = r.get(1)?;
+                    let event_json: String = r.get(2)?;
+                    let created_at_ms: i64 = r.get(3)?;
+                    Ok((event_seq, turn_id, event_json, created_at_ms))
+                })
+                .map_err(map_sql_err)?;
+
+            let mut out = Vec::new();
+            for row in rows {
+                let (event_seq, turn_id, event_json, created_at_ms) = row.map_err(map_sql_err)?;
+                let event: HostEvent = serde_json::from_str(&event_json)?;
+                out.push(DurableEventRecord {
+                    instance_id: id_str.clone(),
+                    event_seq: event_seq as u64,
+                    turn_id,
+                    event,
+                    created_at_ms: created_at_ms as u64,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn reap_orphaned_leases(
+        &self,
+        _current_boot_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<String>, StoreError> {
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let mut stmt = tx
+                .prepare(
+                    "SELECT instance_id, suspended_state_json, next_event_seq FROM instances
+                     WHERE lifecycle IN ('active', 'sealing')
+                       AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?1)",
+                )
+                .map_err(map_sql_err)?;
+            let orphaned: Vec<(String, Option<String>, i64)> = stmt
+                .query_map(params![now_ms as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            drop(stmt);
+
+            let mut reaped_ids = Vec::with_capacity(orphaned.len());
+            for (id_str, susp_json, next_ev_raw) in orphaned {
+                let target_lifecycle = if susp_json.is_some() {
+                    "suspended"
+                } else {
+                    "hibernated"
+                };
+                let mut next_event_seq = next_ev_raw.max(1) as u64;
+
+                if target_lifecycle == "hibernated" {
+                    reconcile_claimed_mailbox_rows(&tx, &id_str, &mut next_event_seq, now_ms)?;
+                }
+
+                tx.execute(
+                    "UPDATE instances
+                     SET lifecycle = ?2,
+                         fence = fence + 1,
+                         owner_pid = NULL,
+                         owner_boot_id = NULL,
+                         lease_expires_at_ms = NULL,
+                         next_event_seq = ?3,
+                         updated_at_ms = ?4
+                     WHERE instance_id = ?1",
+                    params![
+                        id_str,
+                        target_lifecycle,
+                        next_event_seq as i64,
+                        now_ms as i64
+                    ],
+                )
+                .map_err(map_sql_err)?;
+                reaped_ids.push(id_str);
+            }
+            tx.commit().map_err(map_sql_err)?;
+            Ok(reaped_ids)
+        })
+        .await
+    }
+
+    async fn checkpoint_wal(&self) -> Result<(), StoreError> {
+        self.run_blocking(|conn| {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            Ok(())
+        })
+        .await
+    }
+
+    async fn vault_insert(&self, entry: &VaultEntry) -> Result<(), StoreError> {
+        let entry = entry.clone();
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO vault_entries
+                 (id, namespace, category, content, source_turn_id, confidence, citation_count, last_cited_at_ms, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    entry.id,
+                    entry.namespace,
+                    entry.category,
+                    entry.content,
+                    entry.source_turn_id,
+                    entry.confidence,
+                    entry.citation_count as i64,
+                    entry.last_cited_at_ms.map(|v| v as i64),
+                    entry.created_at_ms as i64,
+                ],
+            )
+            .map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn vault_recall(
+        &self,
+        namespace: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<VaultEntry>, StoreError> {
+        let ns = namespace.to_string();
+        let safe_query: String = query
+            .split_whitespace()
+            .filter(|w| !w.is_empty())
+            .map(|w| format!("\"{}\"", w.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if safe_query.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT v.id, v.namespace, v.category, v.content, v.source_turn_id,
+                            v.confidence, v.citation_count, v.last_cited_at_ms, v.created_at_ms
+                     FROM vault_fts f
+                     JOIN vault_entries v ON v.rowid = f.rowid
+                     WHERE v.namespace = ?1 AND vault_fts MATCH ?2
+                     ORDER BY (bm25(vault_fts) - (v.citation_count * 0.5)) ASC
+                     LIMIT ?3",
+                )
+                .map_err(map_sql_err)?;
+
+            let rows = stmt
+                .query_map(params![ns, safe_query, limit as i64], |r| {
+                    Ok(VaultEntry {
+                        id: r.get(0)?,
+                        namespace: r.get(1)?,
+                        category: r.get(2)?,
+                        content: r.get(3)?,
+                        source_turn_id: r.get(4)?,
+                        confidence: r.get(5)?,
+                        citation_count: r.get::<_, i64>(6)? as u64,
+                        last_cited_at_ms: r.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+                        created_at_ms: r.get::<_, i64>(8)? as u64,
+                    })
+                })
+                .map_err(map_sql_err)?;
+
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_sql_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn vault_record_citation(&self, entry_id: &str, now_ms: u64) -> Result<(), StoreError> {
+        let id = entry_id.to_string();
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "UPDATE vault_entries
+                 SET citation_count = citation_count + 1,
+                     last_cited_at_ms = ?2
+                 WHERE id = ?1",
+                params![id, now_ms as i64],
+            )
+            .map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn store_artifact(&self, artifact: &ArtifactRecord) -> Result<(), StoreError> {
+        let art = artifact.clone();
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO artifacts
+                 (artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, content, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    art.artifact_id,
+                    art.instance_id,
+                    art.turn_id,
+                    art.bookmark_key,
+                    art.content_type,
+                    art.byte_len as i64,
+                    art.sha256,
+                    art.content,
+                    art.created_at_ms as i64,
+                ],
+            )
+            .map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn load_artifact(&self, artifact_id: &str) -> Result<Option<ArtifactRecord>, StoreError> {
+        let id = artifact_id.to_string();
+        self.run_blocking(move |conn| {
+            conn.query_row(
+                "SELECT artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, content, created_at_ms
+                 FROM artifacts WHERE artifact_id = ?1",
+                params![id],
+                |r| {
+                    Ok(ArtifactRecord {
+                        artifact_id: r.get(0)?,
+                        instance_id: r.get(1)?,
+                        turn_id: r.get(2)?,
+                        bookmark_key: r.get(3)?,
+                        content_type: r.get(4)?,
+                        byte_len: r.get::<_, i64>(5)? as usize,
+                        sha256: r.get(6)?,
+                        content: r.get(7)?,
+                        created_at_ms: r.get::<_, i64>(8)? as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_sql_err)
+        })
+        .await
+    }
+
+    async fn list_artifacts(
+        &self,
+        instance_id: &InstanceId,
+        turn_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ArtifactSummary>, StoreError> {
+        let id_str = instance_id.canonical();
+        let turn_filter = turn_id.map(String::from);
+        let lim = limit.clamp(1, 500) as i64;
+        self.run_blocking(move |conn| {
+            let mut sql = String::from(
+                "SELECT artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, created_at_ms
+                 FROM artifacts WHERE instance_id = ?1",
+            );
+            let mut vals: Vec<SqlVal> = vec![SqlVal::Text(id_str)];
+            if let Some(tid) = turn_filter {
+                sql.push_str(" AND turn_id = ?2");
+                vals.push(SqlVal::Text(tid));
+                sql.push_str(" ORDER BY created_at_ms DESC LIMIT ?3");
+            } else {
+                sql.push_str(" ORDER BY created_at_ms DESC LIMIT ?2");
+            }
+            vals.push(SqlVal::Integer(lim));
+
+            let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(vals), |r| {
+                    Ok(ArtifactSummary {
+                        artifact_id: r.get(0)?,
+                        instance_id: r.get(1)?,
+                        turn_id: r.get(2)?,
+                        bookmark_key: r.get(3)?,
+                        content_type: r.get(4)?,
+                        byte_len: r.get::<_, i64>(5)? as usize,
+                        sha256: r.get(6)?,
+                        created_at_ms: r.get::<_, i64>(7)? as u64,
+                    })
+                })
+                .map_err(map_sql_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_sql_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn append_trace(&self, trace: &TraceRecord) -> Result<(), StoreError> {
+        let tr = trace.clone();
+        let payload_json = serde_json::to_string(&tr.payload)?;
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "INSERT INTO traces
+                 (instance_id, turn_id, root_turn_id, step_index, event_type, provider, model,
+                  tokens_in, tokens_cached, tokens_cache_write, tokens_out, tokens_reasoning,
+                  cost_microdollars, latency_ms, payload_json, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    tr.instance_id,
+                    tr.turn_id,
+                    tr.root_turn_id,
+                    tr.step_index as i64,
+                    tr.event_type,
+                    tr.provider,
+                    tr.model,
+                    tr.tokens_in as i64,
+                    tr.tokens_cached as i64,
+                    tr.tokens_cache_write as i64,
+                    tr.tokens_out as i64,
+                    tr.tokens_reasoning as i64,
+                    tr.cost_microdollars,
+                    tr.latency_ms as i64,
+                    payload_json,
+                    tr.created_at_ms as i64,
+                ],
+            )
+            .map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn query_traces(&self, query: &TraceQuery) -> Result<Vec<TraceRecord>, StoreError> {
+        let q = query.clone();
+        let lim = if q.limit == 0 { 100 } else { q.limit.min(500) } as i64;
+        self.run_blocking(move |conn| {
+            let mut sql = String::from(
+                "SELECT id, instance_id, turn_id, root_turn_id, step_index, event_type,
+                        provider, model, tokens_in, tokens_cached, tokens_cache_write,
+                        tokens_out, tokens_reasoning, cost_microdollars, latency_ms,
+                        payload_json, created_at_ms
+                 FROM traces WHERE 1=1",
+            );
+            let mut vals: Vec<SqlVal> = Vec::new();
+            if let Some(ref inst) = q.instance_id {
+                vals.push(SqlVal::Text(inst.clone()));
+                sql.push_str(&format!(" AND instance_id = ?{}", vals.len()));
+            }
+            if let Some(ref root) = q.root_turn_id {
+                vals.push(SqlVal::Text(root.clone()));
+                sql.push_str(&format!(" AND root_turn_id = ?{}", vals.len()));
+            }
+            if let Some(ref tid) = q.turn_id {
+                vals.push(SqlVal::Text(tid.clone()));
+                sql.push_str(&format!(" AND turn_id = ?{}", vals.len()));
+            }
+            if let Some(ref ev) = q.event_type {
+                vals.push(SqlVal::Text(ev.clone()));
+                sql.push_str(&format!(" AND event_type = ?{}", vals.len()));
+            }
+            if let Some(since) = q.since_ms {
+                vals.push(SqlVal::Integer(since as i64));
+                sql.push_str(&format!(" AND created_at_ms >= ?{}", vals.len()));
+            }
+            if let Some(until) = q.until_ms {
+                vals.push(SqlVal::Integer(until as i64));
+                sql.push_str(&format!(" AND created_at_ms <= ?{}", vals.len()));
+            }
+            if let Some(after) = q.after_id {
+                vals.push(SqlVal::Integer(after));
+                sql.push_str(&format!(" AND id > ?{}", vals.len()));
+            }
+            vals.push(SqlVal::Integer(lim));
+            sql.push_str(&format!(" ORDER BY id ASC LIMIT ?{}", vals.len()));
+
+            let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(vals), |r| {
+                    let payload_str: String = r.get(15)?;
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)? as u32,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, i64>(8)? as u32,
+                        r.get::<_, i64>(9)? as u32,
+                        r.get::<_, i64>(10)? as u32,
+                        r.get::<_, i64>(11)? as u32,
+                        r.get::<_, i64>(12)? as u32,
+                        r.get::<_, i64>(13)?,
+                        r.get::<_, i64>(14)? as u64,
+                        payload_str,
+                        r.get::<_, i64>(16)? as u64,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+
+            let mut out = Vec::new();
+            for row in rows {
+                let (
+                    id,
+                    instance_id,
+                    turn_id,
+                    root_turn_id,
+                    step_index,
+                    event_type,
+                    provider,
+                    model,
+                    tokens_in,
+                    tokens_cached,
+                    tokens_cache_write,
+                    tokens_out,
+                    tokens_reasoning,
+                    cost_microdollars,
+                    latency_ms,
+                    payload_str,
+                    created_at_ms,
+                ) = row.map_err(map_sql_err)?;
+                let payload: Value = serde_json::from_str(&payload_str)?;
+                out.push(TraceRecord {
+                    id,
+                    instance_id,
+                    turn_id,
+                    root_turn_id,
+                    step_index,
+                    event_type,
+                    provider,
+                    model,
+                    tokens_in,
+                    tokens_cached,
+                    tokens_cache_write,
+                    tokens_out,
+                    tokens_reasoning,
+                    cost_microdollars,
+                    latency_ms,
+                    payload,
+                    created_at_ms,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn metrics_summary(&self, query: &MetricsQuery) -> Result<MetricsSummary, StoreError> {
+        let q = query.clone();
+        self.run_blocking(move |conn| {
+            let mut where_clause =
+                String::from("WHERE event_type IN ('model_call', 'subagent_model_call')");
+            let mut vals: Vec<SqlVal> = Vec::new();
+            if let Some(ref inst) = q.instance_id {
+                vals.push(SqlVal::Text(inst.clone()));
+                where_clause.push_str(&format!(" AND instance_id = ?{}", vals.len()));
+            }
+            if let Some(ref tpl) = q.template_id {
+                vals.push(SqlVal::Text(tpl.clone()));
+                let idx = vals.len();
+                where_clause.push_str(&format!(
+                    " AND substr(instance_id, 1, length(?{idx}) + 1) = ?{idx} || ':'"
+                ));
+            }
+            if let Some(ref root) = q.root_turn_id {
+                vals.push(SqlVal::Text(root.clone()));
+                where_clause.push_str(&format!(" AND root_turn_id = ?{}", vals.len()));
+            }
+            if let Some(since) = q.since_ms {
+                vals.push(SqlVal::Integer(since as i64));
+                where_clause.push_str(&format!(" AND created_at_ms >= ?{}", vals.len()));
+            }
+            if let Some(until) = q.until_ms {
+                vals.push(SqlVal::Integer(until as i64));
+                where_clause.push_str(&format!(" AND created_at_ms <= ?{}", vals.len()));
+            }
+
+            let totals_sql = format!(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(tokens_in), 0),
+                        COALESCE(SUM(tokens_cached), 0),
+                        COALESCE(SUM(tokens_cache_write), 0),
+                        COALESCE(SUM(tokens_out), 0),
+                        COALESCE(SUM(tokens_reasoning), 0),
+                        COALESCE(AVG(latency_ms), 0.0),
+                        COALESCE(SUM(cost_microdollars), 0)
+                 FROM traces {where_clause}"
+            );
+            let (calls, tin, tcached, tcwrite, tout, treason, avg_lat, cost_micro) = conn
+                .query_row(&totals_sql, rusqlite::params_from_iter(vals.clone()), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                        r.get::<_, i64>(3)? as u64,
+                        r.get::<_, i64>(4)? as u64,
+                        r.get::<_, i64>(5)? as u64,
+                        r.get::<_, f64>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+
+            let mut groups = Vec::new();
+            if let Some(ref gb) = q.group_by {
+                let col = match gb.as_str() {
+                    "model" => Some("COALESCE(model, 'unknown')"),
+                    "provider" => Some("COALESCE(provider, 'unknown')"),
+                    "instance" => Some("instance_id"),
+                    _ => None,
+                };
+                if let Some(group_col) = col {
+                    let gsql = format!(
+                        "SELECT {group_col} AS grp,
+                                COUNT(*),
+                                COALESCE(SUM(tokens_in), 0),
+                                COALESCE(SUM(tokens_cached), 0),
+                                COALESCE(SUM(tokens_cache_write), 0),
+                                COALESCE(SUM(tokens_out), 0),
+                                COALESCE(SUM(tokens_reasoning), 0),
+                                COALESCE(AVG(latency_ms), 0.0),
+                                COALESCE(SUM(cost_microdollars), 0)
+                         FROM traces {where_clause}
+                         GROUP BY grp
+                         ORDER BY SUM(cost_microdollars) DESC, COUNT(*) DESC"
+                    );
+                    let mut stmt = conn.prepare(&gsql).map_err(map_sql_err)?;
+                    let rows = stmt
+                        .query_map(rusqlite::params_from_iter(vals), |r| {
+                            let key: String = r.get(0)?;
+                            let c = r.get::<_, i64>(1)? as u64;
+                            let gi = r.get::<_, i64>(2)? as u64;
+                            let gc = r.get::<_, i64>(3)? as u64;
+                            let gw = r.get::<_, i64>(4)? as u64;
+                            let go = r.get::<_, i64>(5)? as u64;
+                            let gr = r.get::<_, i64>(6)? as u64;
+                            let gl = r.get::<_, f64>(7)?;
+                            let gcost = r.get::<_, i64>(8)?;
+                            Ok(MetricsGroup {
+                                key,
+                                total_calls: c,
+                                tokens_in: gi,
+                                tokens_cached: gc,
+                                tokens_cache_write: gw,
+                                tokens_out: go,
+                                tokens_reasoning: gr,
+                                cache_hit_rate: if gi == 0 {
+                                    0.0
+                                } else {
+                                    (gc as f64 / gi as f64).clamp(0.0, 1.0)
+                                },
+                                avg_latency_ms: gl,
+                                cost_microdollars: gcost,
+                                total_cost_usd: gcost as f64 / 1_000_000.0,
+                            })
+                        })
+                        .map_err(map_sql_err)?;
+                    for row in rows {
+                        groups.push(row.map_err(map_sql_err)?);
+                    }
+                }
+            }
+
+            Ok(MetricsSummary {
+                total_calls: calls,
+                tokens_in: tin,
+                tokens_cached: tcached,
+                tokens_cache_write: tcwrite,
+                tokens_out: tout,
+                tokens_reasoning: treason,
+                cache_hit_rate: if tin == 0 {
+                    0.0
+                } else {
+                    (tcached as f64 / tin as f64).clamp(0.0, 1.0)
+                },
+                avg_latency_ms: avg_lat,
+                cost_microdollars: cost_micro,
+                total_cost_usd: cost_micro as f64 / 1_000_000.0,
+                groups,
+            })
+        })
+        .await
+    }
+
+    async fn inspect_instance(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Option<InstanceInspection>, StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT template_id, lifecycle, fence, history_version, checkpoint_seq,
+                            compaction_summary, core_profile_json, suspended_state_json,
+                            dirty_tokens, dirty_turns, last_active_at_ms, next_event_seq
+                     FROM instances WHERE instance_id = ?1",
+                    params![id_str],
+                    |r| {
+                        Ok(InspectionRow {
+                            id_str: id_str.clone(),
+                            template_id: r.get(0)?,
+                            lifecycle: r.get(1)?,
+                            fence: r.get::<_, i64>(2)? as u64,
+                            history_version: r.get::<_, i64>(3)? as u64,
+                            checkpoint_seq: r.get::<_, i64>(4)? as u64,
+                            compaction_summary: r.get(5)?,
+                            profile_json: r.get(6)?,
+                            suspended_json: r.get(7)?,
+                            dirty_tokens: r.get::<_, i64>(8)? as u32,
+                            dirty_turns: r.get::<_, i64>(9)? as u32,
+                            last_active_at_ms: r.get::<_, i64>(10)? as u64,
+                            next_event_seq: r.get::<_, i64>(11)? as u64,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            Ok(Some(load_inspection_for_row(conn, row)?))
+        })
+        .await
+    }
+
+    async fn list_instances(
+        &self,
+        query: &InstanceListQuery,
+    ) -> Result<Vec<InstanceInspection>, StoreError> {
+        let q = query.clone();
+        let lim = if q.limit == 0 { 100 } else { q.limit.min(500) } as i64;
+        let off = q.offset as i64;
+        self.run_blocking(move |conn| {
+            let mut sql = String::from(
+                "SELECT instance_id, template_id, lifecycle, fence, history_version,
+                        checkpoint_seq, compaction_summary, core_profile_json,
+                        suspended_state_json, dirty_tokens, dirty_turns, last_active_at_ms,
+                        next_event_seq
+                 FROM instances WHERE 1=1",
+            );
+            let mut vals: Vec<SqlVal> = Vec::new();
+            if let Some(ref tpl) = q.template_id {
+                vals.push(SqlVal::Text(tpl.clone()));
+                sql.push_str(&format!(" AND template_id = ?{}", vals.len()));
+            }
+            if let Some(ref lc) = q.lifecycle {
+                vals.push(SqlVal::Text(lc.clone()));
+                sql.push_str(&format!(" AND lifecycle = ?{}", vals.len()));
+            }
+            vals.push(SqlVal::Integer(lim));
+            sql.push_str(&format!(
+                " ORDER BY last_active_at_ms DESC LIMIT ?{}",
+                vals.len()
+            ));
+            vals.push(SqlVal::Integer(off));
+            sql.push_str(&format!(" OFFSET ?{}", vals.len()));
+
+            let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+            let raw_rows: Vec<InspectionRow> = stmt
+                .query_map(rusqlite::params_from_iter(vals), |r| {
+                    Ok(InspectionRow {
+                        id_str: r.get(0)?,
+                        template_id: r.get(1)?,
+                        lifecycle: r.get(2)?,
+                        fence: r.get::<_, i64>(3)? as u64,
+                        history_version: r.get::<_, i64>(4)? as u64,
+                        checkpoint_seq: r.get::<_, i64>(5)? as u64,
+                        compaction_summary: r.get(6)?,
+                        profile_json: r.get(7)?,
+                        suspended_json: r.get(8)?,
+                        dirty_tokens: r.get::<_, i64>(9)? as u32,
+                        dirty_turns: r.get::<_, i64>(10)? as u32,
+                        last_active_at_ms: r.get::<_, i64>(11)? as u64,
+                        next_event_seq: r.get::<_, i64>(12)? as u64,
+                    })
+                })
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            drop(stmt);
+
+            let mut out = Vec::with_capacity(raw_rows.len());
+            for row in raw_rows {
+                out.push(load_inspection_for_row(conn, row)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn list_frame_entries(
+        &self,
+        instance_id: &InstanceId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<FrameEntry>, StoreError> {
+        let id_str = instance_id.canonical();
+        let lim = if limit == 0 { 100 } else { limit.min(500) } as i64;
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT seq, turn_id, kind_json, metadata_json
+                     FROM frame_entries
+                     WHERE instance_id = ?1 AND seq > ?2
+                     ORDER BY seq ASC
+                     LIMIT ?3",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![id_str, after_seq as i64, lim], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (seq, turn_id, kind_json, meta_json) = row.map_err(map_sql_err)?;
+                out.push(FrameEntry {
+                    seq: seq as u64,
+                    turn_id,
+                    kind: serde_json::from_str(&kind_json)?,
+                    metadata: serde_json::from_str(&meta_json)?,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn fork_instance(
+        &self,
+        source: &InstanceId,
+        target: &InstanceId,
+        allow_idle_active: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let src_id = source.canonical();
+        let dst_id = target.canonical();
+        let dst_tpl = target.template_id.clone();
+
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+
+            let src_row = tx
+                .query_row(
+                    "SELECT lifecycle, history_version, checkpoint_seq, compaction_summary,
+                            next_frame_seq, host_truth_baseline, core_profile_json, dirty_tokens,
+                            dirty_turns
+                     FROM instances WHERE instance_id = ?1",
+                    params![src_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, i64>(7)?,
+                            r.get::<_, i64>(8)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .ok_or_else(|| StoreError::Db(format!("source instance '{src_id}' not found")))?;
+
+            let (
+                lifecycle,
+                history_version,
+                checkpoint_seq,
+                compaction_summary,
+                next_frame_seq,
+                host_truth,
+                core_profile,
+                dirty_tokens,
+                dirty_turns,
+            ) = src_row;
+
+            if lifecycle == "sealing" || (lifecycle == "active" && !allow_idle_active) {
+                return Err(StoreError::AlreadyLeased {
+                    instance_id: src_id,
+                });
+            }
+
+            let mut stmt = tx
+                .prepare(
+                    "SELECT seq, turn_id, kind_json, metadata_json, created_at_ms
+                     FROM frame_entries
+                     WHERE instance_id = ?1 AND seq >= ?2
+                     ORDER BY seq ASC",
+                )
+                .map_err(map_sql_err)?;
+            let entries: Vec<(i64, String, String, String, i64)> = stmt
+                .query_map(params![src_id, checkpoint_seq], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            drop(stmt);
+
+            tx.execute(
+                "INSERT INTO instances
+                 (instance_id, template_id, lifecycle, fence, history_version, checkpoint_seq,
+                  compaction_summary, next_frame_seq, next_event_seq, host_truth_baseline,
+                  core_profile_json, dirty_tokens, dirty_turns, last_active_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'hibernated', 0, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, ?11)",
+                params![
+                    dst_id,
+                    dst_tpl,
+                    history_version,
+                    checkpoint_seq,
+                    compaction_summary,
+                    next_frame_seq,
+                    host_truth,
+                    core_profile,
+                    dirty_tokens,
+                    dirty_turns,
+                    now_ms as i64
+                ],
+            )
+            .map_err(map_sql_err)?;
+
+            for (seq, turn_id, kind_json, metadata_json, created_at_ms) in entries {
+                tx.execute(
+                    "INSERT INTO frame_entries (instance_id, seq, turn_id, kind_json, metadata_json, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![dst_id, seq, turn_id, kind_json, metadata_json, created_at_ms],
+                )
+                .map_err(map_sql_err)?;
+            }
+
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn release_lease_on_crash_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let (mut next_event_seq, _) = verify_active_fence(&tx, &id_str, expected_fence)?;
+            reconcile_claimed_mailbox_rows(&tx, &id_str, &mut next_event_seq, now_ms)?;
+            tx.execute(
+                "UPDATE instances
+                 SET lifecycle = 'hibernated',
+                     fence = fence + 1,
+                     owner_pid = NULL,
+                     owner_boot_id = NULL,
+                     lease_expires_at_ms = NULL,
+                     next_event_seq = ?2,
+                     updated_at_ms = ?3
+                 WHERE instance_id = ?1 AND fence = ?4 AND lifecycle = 'active'",
+                params![
+                    id_str,
+                    next_event_seq as i64,
+                    now_ms as i64,
+                    expected_fence as i64
+                ],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn list_instances_with_queued_mail(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<InstanceId>, StoreError> {
+        let lim = limit.clamp(1, 1000) as i64;
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT m.instance_id
+                     FROM mailbox m
+                     LEFT JOIN instances i ON i.instance_id = m.instance_id
+                     WHERE m.status = 'queued'
+                       AND (i.instance_id IS NULL
+                            OR (i.lifecycle != 'suspended'
+                                AND (i.wake_at_ms IS NULL OR i.wake_at_ms <= ?1)))
+                     GROUP BY m.instance_id
+                     ORDER BY MIN(m.id) ASC
+                     LIMIT ?2",
+                )
+                .map_err(map_sql_err)?;
+            let ids: Vec<String> = stmt
+                .query_map(params![now_ms as i64, lim], |r| r.get::<_, String>(0))
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            let out = ids
+                .into_iter()
+                .filter_map(|canonical| {
+                    canonical
+                        .split_once(':')
+                        .map(|(tpl, key)| InstanceId::new(tpl, key))
+                })
+                .collect();
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn cancel_suspended_instance(
+        &self,
+        instance_id: &InstanceId,
+        detail: &str,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let id_str = instance_id.canonical();
+        let detail = detail.to_string();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let row: Option<(String, Option<String>, i64)> = tx
+                .query_row(
+                    "SELECT lifecycle, suspended_state_json, next_event_seq
+                     FROM instances WHERE instance_id = ?1",
+                    params![id_str],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            let Some((lifecycle, susp_json, next_ev_raw)) = row else {
+                return Ok(false);
+            };
+            if lifecycle != "suspended" {
+                return Ok(false);
+            }
+            let (turn_id, usage) = susp_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<SuspendedSnapshot>(raw).ok())
+                .map(|s| (s.turn_id, s.usage))
+                .unwrap_or_else(|| (String::new(), TokenUsage::default()));
+
+            if !turn_id.is_empty() {
+                tx.execute(
+                    "UPDATE mailbox SET status = 'failed'
+                     WHERE instance_id = ?1 AND turn_id = ?2 AND status = 'claimed'",
+                    params![id_str, turn_id],
+                )
+                .map_err(map_sql_err)?;
+            } else {
+                tx.execute(
+                    "UPDATE mailbox SET status = 'failed'
+                     WHERE instance_id = ?1 AND status = 'claimed'",
+                    params![id_str],
+                )
+                .map_err(map_sql_err)?;
+            }
+
+            let mut next_event_seq = next_ev_raw.max(1) as u64;
+            let ev = HostEvent::TurnFinished {
+                turn_id,
+                outcome: TurnOutcome::Failed {
+                    code: FailureCode::Cancelled,
+                    detail,
+                    usage,
+                },
+            };
+            insert_outbox_events(&tx, &id_str, &mut next_event_seq, &[ev], now_ms)?;
+
+            tx.execute(
+                "UPDATE instances
+                 SET lifecycle = 'hibernated',
+                     suspended_state_json = NULL,
+                     fence = fence + 1,
+                     owner_pid = NULL,
+                     owner_boot_id = NULL,
+                     lease_expires_at_ms = NULL,
+                     next_event_seq = ?2,
+                     updated_at_ms = ?3
+                 WHERE instance_id = ?1 AND lifecycle = 'suspended'",
+                params![id_str, next_event_seq as i64, now_ms as i64],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn set_instance_tainted_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        tainted: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
+            tx.execute(
+                "UPDATE instances
+                 SET tainted = ?2,
+                     updated_at_ms = ?3
+                 WHERE instance_id = ?1 AND fence = ?4 AND lifecycle = 'active'",
+                params![
+                    id_str,
+                    i64::from(tainted),
+                    now_ms as i64,
+                    expected_fence as i64
+                ],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn gc(&self, policy: &RetentionPolicy) -> Result<GcStats, StoreError> {
+        let p = policy.clone();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let mut stats = GcStats::default();
+
+            let build_delete = |table: &str, extra_cond: Option<&str>| -> (String, Vec<SqlVal>) {
+                let mut sql = format!("DELETE FROM {table} WHERE 1=1");
+                let mut vals: Vec<SqlVal> = Vec::new();
+                if let Some(cond) = extra_cond {
+                    sql.push_str(" AND ");
+                    sql.push_str(cond);
+                }
+                if let Some(cutoff) = p.older_than_ms {
+                    vals.push(SqlVal::Integer(cutoff as i64));
+                    sql.push_str(&format!(" AND created_at_ms < ?{}", vals.len()));
+                }
+                if let Some(ref inst) = p.instance_id {
+                    vals.push(SqlVal::Text(inst.clone()));
+                    sql.push_str(&format!(" AND instance_id = ?{}", vals.len()));
+                }
+                (sql, vals)
+            };
+
+            if p.prune_artifacts {
+                let (sql, vals) = build_delete("artifacts", None);
+                stats.artifacts_deleted = tx
+                    .execute(&sql, rusqlite::params_from_iter(vals))
+                    .map_err(map_sql_err)? as u64;
+            }
+            if p.prune_traces {
+                let (sql, vals) = build_delete("traces", None);
+                stats.traces_deleted = tx
+                    .execute(&sql, rusqlite::params_from_iter(vals))
+                    .map_err(map_sql_err)? as u64;
+            }
+            if p.prune_durable_events {
+                let (sql, vals) = build_delete("durable_events", None);
+                stats.durable_events_deleted = tx
+                    .execute(&sql, rusqlite::params_from_iter(vals))
+                    .map_err(map_sql_err)? as u64;
+            }
+            if p.prune_done_mailbox {
+                let (sql, vals) =
+                    build_delete("mailbox", Some("status IN ('done', 'failed', 'dead_letter')"));
+                stats.mailbox_rows_deleted = tx
+                    .execute(&sql, rusqlite::params_from_iter(vals))
+                    .map_err(map_sql_err)? as u64;
+            }
+            if p.prune_compacted_frames {
+                let mut sql = String::from(
+                    "DELETE FROM frame_entries
+                     WHERE seq < COALESCE(
+                         (SELECT checkpoint_seq FROM instances WHERE instances.instance_id = frame_entries.instance_id),
+                         0
+                     )",
+                );
+                let mut vals: Vec<SqlVal> = Vec::new();
+                if let Some(cutoff) = p.older_than_ms {
+                    vals.push(SqlVal::Integer(cutoff as i64));
+                    sql.push_str(&format!(" AND created_at_ms < ?{}", vals.len()));
+                }
+                if let Some(ref inst) = p.instance_id {
+                    vals.push(SqlVal::Text(inst.clone()));
+                    sql.push_str(&format!(" AND instance_id = ?{}", vals.len()));
+                }
+                stats.frame_entries_deleted = tx
+                    .execute(&sql, rusqlite::params_from_iter(vals))
+                    .map_err(map_sql_err)? as u64;
+            }
+
+            tx.commit().map_err(map_sql_err)?;
+            Ok(stats)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use borril_kernel::SenderRef;
+    use serde_json::json;
+
+    fn sample_envelope(turn_id: &str, ts: u64) -> Envelope {
+        Envelope {
+            turn_id: turn_id.to_string(),
+            port_id: "chat".to_string(),
+            sender: SenderRef::Host,
+            payload: json!({"text": "hello"}),
+            attachments: Vec::new(),
+            host_truth: None,
+            timestamp_ms: ts,
+        }
+    }
+
+    #[tokio::test]
+    async fn mailbox_poison_pill_dead_letters_after_max_attempts() {
+        let store = SqliteStore::open_in_memory()
+            .expect("open in-memory store")
+            .with_max_attempts(3);
+        let id = InstanceId::new("assistant", "poison-test");
+
+        store
+            .enqueue_mailbox(&id, &sample_envelope("turn-poison", 1_000), None)
+            .await
+            .expect("enqueue");
+
+        for cycle in 1..=2u32 {
+            let boot = format!("boot-{cycle}");
+            let base_ts = 100_000 * u64::from(cycle);
+            let hydrated = store
+                .claim_and_hydrate(&id, 100 + cycle, &boot, 30_000, base_ts)
+                .await
+                .expect("claim");
+            let popped = store
+                .pop_mailbox_fenced(&id, hydrated.fence)
+                .await
+                .expect("pop")
+                .expect("item present");
+            assert_eq!(popped.attempts, cycle - 1);
+            assert_eq!(popped.max_attempts, 3);
+
+            let next_boot = format!("boot-{}", cycle + 1);
+            let not_yet = store
+                .reap_orphaned_leases(&next_boot, base_ts + 500)
+                .await
+                .expect("reap live");
+            assert!(not_yet.is_empty());
+
+            let reaped = store
+                .reap_orphaned_leases(&next_boot, base_ts + 35_000)
+                .await
+                .expect("reap expired");
+            assert_eq!(reaped, vec![id.canonical()]);
+
+            let insp = store
+                .inspect_instance(&id)
+                .await
+                .expect("inspect")
+                .expect("exists");
+            assert_eq!(insp.mailbox_queued, 1);
+            assert_eq!(insp.mailbox_dead_letter, 0);
+        }
+
+        let hydrated = store
+            .claim_and_hydrate(&id, 103, "boot-3", 30_000, 300_000)
+            .await
+            .expect("claim 3");
+        let popped = store
+            .pop_mailbox_fenced(&id, hydrated.fence)
+            .await
+            .expect("pop 3")
+            .expect("item present 3");
+        assert_eq!(popped.attempts, 2);
+        assert_eq!(popped.max_attempts, 3);
+
+        let reaped = store
+            .reap_orphaned_leases("boot-4", 335_000)
+            .await
+            .expect("reap 3");
+        assert_eq!(reaped, vec![id.canonical()]);
+
+        let hydrated4 = store
+            .claim_and_hydrate(&id, 104, "boot-4", 30_000, 340_000)
+            .await
+            .expect("claim 4");
+        assert!(
+            store
+                .pop_mailbox_fenced(&id, hydrated4.fence)
+                .await
+                .expect("pop 4")
+                .is_none()
+        );
+
+        let insp = store
+            .inspect_instance(&id)
+            .await
+            .expect("inspect 4")
+            .expect("exists");
+        assert_eq!(insp.mailbox_queued, 0);
+        assert_eq!(insp.mailbox_claimed, 0);
+        assert_eq!(insp.mailbox_dead_letter, 1);
+
+        let events = store.events_since(&id, 0, 10).await.expect("events_since");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].turn_id, "turn-poison");
+        assert_eq!(events[0].event_seq, 1);
+        match &events[0].event {
+            HostEvent::TurnFinished { turn_id, outcome } => {
+                assert_eq!(turn_id, "turn-poison");
+                match outcome {
+                    TurnOutcome::Failed { code, detail, .. } => {
+                        assert_eq!(*code, FailureCode::PoisonMessage);
+                        assert!(detail.contains("3 crash restarts"));
+                        assert!(detail.contains("poison message protection"));
+                    }
+                    other => panic!("expected TurnOutcome::Failed, got {other:?}"),
+                }
+            }
+            other => panic!("expected HostEvent::TurnFinished, got {other:?}"),
+        }
+
+        store
+            .append_frame_fenced(
+                &id,
+                hydrated4.fence,
+                &[],
+                &[HostEvent::TurnStarted {
+                    turn_id: "turn-next".into(),
+                    port_id: "chat".into(),
+                }],
+                None,
+                30_000,
+                340_500,
+            )
+            .await
+            .expect("subsequent outbox append succeeds");
+        let events2 = store
+            .events_since(&id, 0, 10)
+            .await
+            .expect("events_since 2");
+        assert_eq!(events2.len(), 2);
+        assert_eq!(events2[1].event_seq, 2);
+    }
+
+    #[tokio::test]
+    async fn advance_checkpoint_fenced_persists_summary_and_enforces_fence() {
+        let store = SqliteStore::open_in_memory().expect("open in-memory store");
+        let id = InstanceId::new("assistant", "compact-test");
+
+        let hydrated = store
+            .claim_and_hydrate(&id, 1, "boot-1", 30_000, 1_000)
+            .await
+            .expect("claim");
+        let fence = hydrated.fence;
+        assert_eq!(hydrated.checkpoint_seq, 0);
+        assert_eq!(hydrated.compaction_summary, None);
+
+        let entries = vec![
+            FrameEntry {
+                seq: 1,
+                turn_id: "t1".into(),
+                kind: FrameEntryKind::UserInput {
+                    port_id: "chat".into(),
+                    payload: json!({"text": "msg 1"}),
+                    attachments: Vec::new(),
+                },
+                metadata: EntryMetadata::default(),
+            },
+            FrameEntry {
+                seq: 2,
+                turn_id: "t1".into(),
+                kind: FrameEntryKind::AssistantText {
+                    text: "reply 1".into(),
+                    reasoning_blocks: Vec::new(),
+                },
+                metadata: EntryMetadata::default(),
+            },
+            FrameEntry {
+                seq: 3,
+                turn_id: "t2".into(),
+                kind: FrameEntryKind::UserInput {
+                    port_id: "chat".into(),
+                    payload: json!({"text": "msg 2"}),
+                    attachments: Vec::new(),
+                },
+                metadata: EntryMetadata::default(),
+            },
+        ];
+        store
+            .append_frame_fenced(&id, fence, &entries, &[], None, 30_000, 1_100)
+            .await
+            .expect("append frames");
+        store
+            .commit_turn_fenced(
+                &id,
+                fence,
+                "t1",
+                &TurnOutcome::Completed {
+                    output: json!({"text": "reply 1"}),
+                    usage: TokenUsage {
+                        input_tokens: 120,
+                        output_tokens: 80,
+                        ..TokenUsage::default()
+                    },
+                },
+                &CoreProfile::default(),
+                30_000,
+                1_200,
+            )
+            .await
+            .expect("commit turn");
+
+        let err = store
+            .advance_checkpoint_fenced(&id, fence + 99, 3, "bad summary", 1_300)
+            .await
+            .expect_err("stale fence must fail");
+        assert!(matches!(err, StoreError::FenceLost { .. }));
+
+        store
+            .advance_checkpoint_fenced(&id, fence, 3, "Summary of turns 1..2", 1_400)
+            .await
+            .expect("advance checkpoint");
+
+        let insp = store
+            .inspect_instance(&id)
+            .await
+            .expect("inspect")
+            .expect("exists");
+        assert_eq!(insp.checkpoint_seq, 3);
+        assert_eq!(
+            insp.compaction_summary.as_deref(),
+            Some("Summary of turns 1..2")
+        );
+        assert_eq!(insp.dirty_tokens, 0);
+        assert_eq!(insp.dirty_turns, 0);
+
+        store
+            .release_lease_fenced(&id, fence, "hibernated", 1_500)
+            .await
+            .expect("release");
+
+        let forked_id = InstanceId::new("assistant", "compact-fork");
+        store
+            .fork_instance(&id, &forked_id, false, 1_550)
+            .await
+            .expect("fork");
+
+        let rehydrated = store
+            .claim_and_hydrate(&id, 2, "boot-2", 30_000, 1_600)
+            .await
+            .expect("rehydrate");
+        assert_eq!(rehydrated.checkpoint_seq, 3);
+        assert_eq!(
+            rehydrated.compaction_summary.as_deref(),
+            Some("Summary of turns 1..2")
+        );
+        assert_eq!(rehydrated.frame_entries.len(), 1);
+        assert_eq!(rehydrated.frame_entries[0].seq, 3);
+
+        let forked_hydrated = store
+            .claim_and_hydrate(&forked_id, 2, "boot-2", 30_000, 1_700)
+            .await
+            .expect("hydrate fork");
+        assert_eq!(forked_hydrated.checkpoint_seq, 3);
+        assert_eq!(
+            forked_hydrated.compaction_summary.as_deref(),
+            Some("Summary of turns 1..2")
+        );
+        assert_eq!(forked_hydrated.frame_entries.len(), 1);
+        assert_eq!(forked_hydrated.frame_entries[0].seq, 3);
+    }
+}

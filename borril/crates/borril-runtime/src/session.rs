@@ -1,0 +1,405 @@
+use crate::actor::AgentEventSubscription;
+use crate::agent_def::DEFAULT_PORT_ID;
+use crate::events::AgentEvent;
+use crate::runtime::{BorrilRuntime, RuntimeError};
+use borril_kernel::{
+    CancelScope, ContentPart, DenialSource, HostEvent, InstanceId, ResumeDecision, TokenUsage,
+    TurnOutcome,
+};
+use futures::stream::{self, BoxStream, Stream, StreamExt};
+use serde_json::{Value, json};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+#[derive(Clone, Debug)]
+pub struct TurnInput {
+    pub payload: Value,
+    pub attachments: Vec<ContentPart>,
+    pub host_truth: Option<Value>,
+}
+
+impl TurnInput {
+    pub fn text(message: impl Into<String>) -> Self {
+        Self {
+            payload: json!({ "message": message.into() }),
+            attachments: Vec::new(),
+            host_truth: None,
+        }
+    }
+
+    pub fn json(payload: Value) -> Self {
+        Self {
+            payload,
+            attachments: Vec::new(),
+            host_truth: None,
+        }
+    }
+
+    pub fn with_attachments(mut self, attachments: Vec<ContentPart>) -> Self {
+        self.attachments = attachments;
+        self
+    }
+
+    pub fn with_host_truth(mut self, host_truth: Value) -> Self {
+        self.host_truth = Some(host_truth);
+        self
+    }
+}
+
+impl From<&str> for TurnInput {
+    fn from(s: &str) -> Self {
+        Self::text(s)
+    }
+}
+
+impl From<String> for TurnInput {
+    fn from(s: String) -> Self {
+        Self::text(s)
+    }
+}
+
+impl From<Value> for TurnInput {
+    fn from(v: Value) -> Self {
+        Self::json(v)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TurnResult {
+    pub turn_id: String,
+    pub text: String,
+    pub output: Value,
+    pub outcome: TurnOutcome,
+    pub usage: TokenUsage,
+    pub cost: f64,
+}
+
+pub struct TurnStream {
+    turn_id: String,
+    stream: BoxStream<'static, AgentEvent>,
+}
+
+impl TurnStream {
+    pub(crate) fn new(
+        runtime: BorrilRuntime,
+        instance_id: InstanceId,
+        turn_id: String,
+        sub: AgentEventSubscription,
+    ) -> Self {
+        struct State {
+            runtime: BorrilRuntime,
+            instance_id: InstanceId,
+            turn_id: String,
+            sub: AgentEventSubscription,
+            finished: bool,
+            pending_recovery: Option<AgentEvent>,
+        }
+
+        let state = State {
+            runtime,
+            instance_id,
+            turn_id: turn_id.clone(),
+            sub,
+            finished: false,
+            pending_recovery: None,
+        };
+
+        let inner = stream::unfold(state, |mut st| async move {
+            if st.finished {
+                return None;
+            }
+            if let Some(ev) = st.pending_recovery.take() {
+                if ev.is_terminal() {
+                    st.finished = true;
+                }
+                return Some((ev, st));
+            }
+
+            loop {
+                match st.sub.recv().await {
+                    Some(AgentEvent::Gap { missed, channel }) => {
+                        if let Ok(durable) = st
+                            .runtime
+                            .store()
+                            .events_since(&st.instance_id, 0, 256)
+                            .await
+                        {
+                            for rec in durable.into_iter().rev() {
+                                if rec.turn_id == st.turn_id
+                                    && matches!(
+                                        rec.event,
+                                        HostEvent::TurnFinished { .. }
+                                            | HostEvent::TurnSuspended { .. }
+                                    )
+                                    && let Some(recovered) = AgentEvent::from_host_event(&rec.event)
+                                {
+                                    st.pending_recovery = Some(recovered);
+                                    break;
+                                }
+                            }
+                        }
+                        return Some((AgentEvent::Gap { missed, channel }, st));
+                    }
+                    Some(ev) => {
+                        if ev.turn_id() != Some(st.turn_id.as_str()) {
+                            continue;
+                        }
+                        if ev.is_terminal() {
+                            st.finished = true;
+                        }
+                        return Some((ev, st));
+                    }
+                    None => {
+                        st.finished = true;
+                        if let Ok(durable) = st
+                            .runtime
+                            .store()
+                            .events_since(&st.instance_id, 0, 256)
+                            .await
+                        {
+                            for rec in durable.into_iter().rev() {
+                                if rec.turn_id == st.turn_id
+                                    && matches!(
+                                        rec.event,
+                                        HostEvent::TurnFinished { .. }
+                                            | HostEvent::TurnSuspended { .. }
+                                    )
+                                    && let Some(recovered) = AgentEvent::from_host_event(&rec.event)
+                                {
+                                    return Some((recovered, st));
+                                }
+                            }
+                        }
+                        return None;
+                    }
+                }
+            }
+        });
+
+        Self {
+            turn_id,
+            stream: Box::pin(inner),
+        }
+    }
+
+    pub fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+
+    pub async fn collect_result(mut self) -> Result<TurnResult, RuntimeError> {
+        let mut streamed_text = String::new();
+        let mut total_cost = 0.0f64;
+        let mut last_usage = TokenUsage::default();
+        let mut final_outcome: Option<TurnOutcome> = None;
+
+        while let Some(ev) = self.next().await {
+            match ev {
+                AgentEvent::MessageStart { .. } => streamed_text.clear(),
+                AgentEvent::MessageDelta { delta, .. } => streamed_text.push_str(&delta),
+                AgentEvent::MessageEnd { text, .. } => streamed_text = text,
+                AgentEvent::StreamReset { .. } | AgentEvent::Retrying { .. } => {
+                    streamed_text.clear();
+                }
+                AgentEvent::Usage {
+                    cost_usd, usage, ..
+                } => {
+                    total_cost += cost_usd;
+                    last_usage.accumulate(&usage);
+                }
+                AgentEvent::Suspended { interaction, .. } => {
+                    final_outcome = Some(TurnOutcome::Suspended {
+                        interaction,
+                        usage: last_usage,
+                    });
+                }
+                AgentEvent::TurnFinished { outcome, .. } => {
+                    final_outcome = Some(outcome);
+                }
+                _ => {}
+            }
+        }
+
+        let outcome = final_outcome.ok_or_else(|| {
+            RuntimeError::Validation(format!(
+                "turn '{}' stream ended without a terminal event",
+                self.turn_id
+            ))
+        })?;
+
+        let (output, usage) = match &outcome {
+            TurnOutcome::Completed { output, usage } => (output.clone(), *usage),
+            TurnOutcome::Suspended { usage, .. } => (Value::Null, *usage),
+            TurnOutcome::GateFailed {
+                last_draft, usage, ..
+            } => (last_draft.clone(), *usage),
+            TurnOutcome::Failed { usage, .. } => (Value::Null, *usage),
+        };
+
+        let text = if !streamed_text.is_empty() {
+            streamed_text
+        } else {
+            match &output {
+                Value::String(s) => s.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            }
+        };
+
+        Ok(TurnResult {
+            turn_id: self.turn_id,
+            text,
+            output,
+            outcome,
+            usage,
+            cost: total_cost,
+        })
+    }
+}
+
+impl Stream for TurnStream {
+    type Item = AgentEvent;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.stream.as_mut().poll_next(cx)
+    }
+}
+
+#[derive(Clone)]
+pub struct Session {
+    runtime: BorrilRuntime,
+    instance_id: InstanceId,
+    port_id: Option<String>,
+}
+
+impl Session {
+    pub(crate) fn new(runtime: BorrilRuntime, instance_id: InstanceId) -> Self {
+        Self {
+            runtime,
+            instance_id,
+            port_id: None,
+        }
+    }
+
+    pub fn instance_id(&self) -> &InstanceId {
+        &self.instance_id
+    }
+
+    pub fn with_port(mut self, port_id: impl Into<String>) -> Self {
+        self.port_id = Some(port_id.into());
+        self
+    }
+
+    async fn resolve_port_id(&self) -> String {
+        if let Some(ref p) = self.port_id {
+            return p.clone();
+        }
+        self.runtime
+            .default_port_for_template(&self.instance_id.template_id)
+            .await
+            .unwrap_or_else(|| DEFAULT_PORT_ID.to_string())
+    }
+
+    pub async fn send(&self, input: impl Into<TurnInput>) -> Result<TurnStream, RuntimeError> {
+        self.send_inner(input.into(), None).await
+    }
+
+    pub async fn send_with_idempotency(
+        &self,
+        input: impl Into<TurnInput>,
+        idempotency_key: &str,
+    ) -> Result<TurnStream, RuntimeError> {
+        self.send_inner(input.into(), Some(idempotency_key)).await
+    }
+
+    async fn send_inner(
+        &self,
+        input: TurnInput,
+        idempotency_key: Option<&str>,
+    ) -> Result<TurnStream, RuntimeError> {
+        let port_id = self.resolve_port_id().await;
+        let (turn_id, sub) = self
+            .runtime
+            .dispatch_agent_events(
+                &self.instance_id,
+                port_id,
+                input.payload,
+                input.attachments,
+                input.host_truth,
+                idempotency_key,
+            )
+            .await?;
+        Ok(TurnStream::new(
+            self.runtime.clone(),
+            self.instance_id.clone(),
+            turn_id,
+            sub,
+        ))
+    }
+
+    pub async fn run(&self, input: impl Into<TurnInput>) -> Result<TurnResult, RuntimeError> {
+        self.send(input).await?.collect_result().await
+    }
+
+    pub async fn steer(&self, message: impl Into<String>) -> Result<(), RuntimeError> {
+        self.runtime.steer(&self.instance_id, message).await
+    }
+
+    pub async fn cancel(&self) {
+        self.runtime
+            .cancel(&self.instance_id, CancelScope::Tree)
+            .await;
+    }
+
+    pub async fn cancel_with_scope(&self, scope: CancelScope) {
+        self.runtime.cancel(&self.instance_id, scope).await;
+    }
+
+    pub async fn resume(
+        &self,
+        interaction_id: impl Into<String>,
+        decision: ResumeDecision,
+    ) -> Result<TurnStream, RuntimeError> {
+        let (turn_id, sub) = self
+            .runtime
+            .resume_agent_events(&self.instance_id, interaction_id, decision)
+            .await?;
+        Ok(TurnStream::new(
+            self.runtime.clone(),
+            self.instance_id.clone(),
+            turn_id,
+            sub,
+        ))
+    }
+
+    pub async fn approve(
+        &self,
+        interaction_id: impl Into<String>,
+    ) -> Result<TurnStream, RuntimeError> {
+        self.resume(interaction_id, ResumeDecision::Approve).await
+    }
+
+    pub async fn approve_for_session(
+        &self,
+        interaction_id: impl Into<String>,
+        tool_name: impl Into<String>,
+    ) -> Result<TurnStream, RuntimeError> {
+        self.runtime
+            .approve_tool_for_session(&self.instance_id, tool_name);
+        self.resume(interaction_id, ResumeDecision::Approve).await
+    }
+
+    pub async fn reject(
+        &self,
+        interaction_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<TurnStream, RuntimeError> {
+        self.resume(
+            interaction_id,
+            ResumeDecision::Reject {
+                source: DenialSource::User,
+                reason: reason.into(),
+            },
+        )
+        .await
+    }
+}

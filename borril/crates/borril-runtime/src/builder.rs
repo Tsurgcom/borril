@@ -1,0 +1,299 @@
+use crate::agent_def::AgentDef;
+use crate::hooks::HookHandler;
+use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError};
+use crate::store::sqlite::SqliteStore;
+use crate::store::{BorrilStore, SqliteOptions, SqliteSynchronous};
+use crate::telemetry::TelemetryExporter;
+use crate::tools::{OutputHygiene, ToolHandler, VerifierGateHandler};
+use crate::typed_tool::Tool;
+use borril_kernel::TemplateSpec;
+use borril_providers::{
+    ModelCatalog, ModelProvider, PricingRegistry, ProviderApi, build_provider_from_env,
+};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+type DeferredToolReg =
+    Box<dyn FnOnce(BorrilRuntime) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+
+enum StoreSource {
+    InMemory,
+    SqliteFile(PathBuf),
+    Custom(Arc<dyn BorrilStore>),
+}
+
+pub struct RuntimeBuilder {
+    store_source: StoreSource,
+    sqlite_options: SqliteOptions,
+    hygiene: OutputHygiene,
+    telemetry: TelemetryExporter,
+    config: RuntimeConfig,
+    catalog: Option<ModelCatalog>,
+    models_files: Vec<PathBuf>,
+    load_providers_from_catalog: bool,
+    providers: Vec<Arc<dyn ModelProvider>>,
+    typed_tools: Vec<DeferredToolReg>,
+    raw_tools: Vec<(String, Arc<dyn ToolHandler>)>,
+    gates: Vec<(String, Arc<dyn VerifierGateHandler>)>,
+    agents: Vec<AgentDef>,
+    templates: Vec<TemplateSpec>,
+    hooks: Option<Arc<dyn HookHandler>>,
+}
+
+impl Default for RuntimeBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RuntimeBuilder {
+    pub fn new() -> Self {
+        Self {
+            store_source: StoreSource::InMemory,
+            sqlite_options: SqliteOptions::default(),
+            hygiene: OutputHygiene::default(),
+            telemetry: TelemetryExporter::disabled(),
+            config: RuntimeConfig::default(),
+            catalog: None,
+            models_files: Vec::new(),
+            load_providers_from_catalog: false,
+            providers: Vec::new(),
+            typed_tools: Vec::new(),
+            raw_tools: Vec::new(),
+            gates: Vec::new(),
+            agents: Vec::new(),
+            templates: Vec::new(),
+            hooks: None,
+        }
+    }
+
+    pub fn store(mut self, store: Arc<dyn BorrilStore>) -> Self {
+        self.store_source = StoreSource::Custom(store);
+        self
+    }
+
+    pub fn sqlite_file(mut self, path: impl AsRef<Path>) -> Self {
+        self.store_source = StoreSource::SqliteFile(path.as_ref().to_path_buf());
+        self
+    }
+
+    pub fn sqlite_synchronous(mut self, synchronous: SqliteSynchronous) -> Self {
+        self.sqlite_options.synchronous = synchronous;
+        self
+    }
+
+    pub fn hygiene(mut self, hygiene: OutputHygiene) -> Self {
+        self.hygiene = hygiene;
+        self
+    }
+
+    pub fn telemetry(mut self, telemetry: TelemetryExporter) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
+    pub fn catalog(mut self, catalog: ModelCatalog) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    pub fn models_file(mut self, path: impl AsRef<Path>) -> Self {
+        self.models_files.push(path.as_ref().to_path_buf());
+        self
+    }
+
+    pub fn providers_from_catalog(mut self) -> Self {
+        self.load_providers_from_catalog = true;
+        self
+    }
+
+    pub fn provider(mut self, provider: Arc<dyn ModelProvider>) -> Self {
+        self.providers.push(provider);
+        self
+    }
+
+    pub fn tool<T: Tool>(mut self, tool: T) -> Self {
+        self.typed_tools.push(Box::new(move |rt: BorrilRuntime| {
+            Box::pin(async move {
+                let _ = rt.register_typed_tool(tool).await;
+            })
+        }));
+        self
+    }
+
+    pub fn raw_tool(mut self, name: impl Into<String>, handler: Arc<dyn ToolHandler>) -> Self {
+        self.raw_tools.push((name.into(), handler));
+        self
+    }
+
+    pub fn agent(mut self, agent: AgentDef) -> Self {
+        self.agents.push(agent);
+        self
+    }
+
+    pub fn template(mut self, template: TemplateSpec) -> Self {
+        self.templates.push(template);
+        self
+    }
+
+    pub fn hooks(mut self, hooks: Arc<dyn HookHandler>) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
+    pub fn gate(
+        mut self,
+        template_or_port_key: impl Into<String>,
+        handler: Arc<dyn VerifierGateHandler>,
+    ) -> Self {
+        self.gates.push((template_or_port_key.into(), handler));
+        self
+    }
+
+    pub fn lease_duration(mut self, lease: Duration) -> Self {
+        self.config.lease_ms = (lease.as_millis() as u64).max(1_000);
+        self
+    }
+
+    pub fn tool_timeout(mut self, timeout: Duration) -> Self {
+        self.config.tool_timeout = timeout;
+        self
+    }
+
+    pub fn hook_timeout(mut self, timeout: Duration) -> Self {
+        self.config.hook_timeout = timeout;
+        self
+    }
+
+    pub fn hitl_timeout(mut self, timeout: Duration) -> Self {
+        self.config.hitl_proxy_timeout = timeout;
+        self
+    }
+
+    pub fn max_subagent_fanout(mut self, cap: usize) -> Self {
+        self.config.max_subagent_fanout = cap.max(1);
+        self
+    }
+
+    pub fn speculative_execution(mut self, enabled: bool) -> Self {
+        self.config.speculative_execution = enabled;
+        self
+    }
+
+    pub fn scrub_tags(mut self, tags: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.config.scrub_tags = tags.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn max_tool_error_bytes(mut self, bytes: usize) -> Self {
+        self.config.max_tool_error_bytes = bytes.max(256);
+        self
+    }
+
+    pub async fn build(self) -> Result<BorrilRuntime, RuntimeError> {
+        let store: Arc<dyn BorrilStore> = match self.store_source {
+            StoreSource::InMemory => Arc::new(SqliteStore::open_in_memory()?),
+            StoreSource::SqliteFile(path) => Arc::new(SqliteStore::open_file_with_options(
+                path,
+                self.sqlite_options,
+            )?),
+            StoreSource::Custom(s) => s,
+        };
+
+        let catalog = self
+            .catalog
+            .unwrap_or_else(ModelCatalog::with_builtin_defaults);
+        for path in &self.models_files {
+            catalog.merge_file(path).map_err(|e| {
+                RuntimeError::Validation(format!(
+                    "failed to load models file '{}': {e}",
+                    path.display()
+                ))
+            })?;
+        }
+        let pricing = PricingRegistry::from_catalog(catalog.clone());
+
+        let rt = BorrilRuntime::construct(
+            store,
+            self.hygiene,
+            self.telemetry,
+            pricing,
+            self.config,
+            false,
+        );
+
+        let mut registered_provider_ids: Vec<String> = Vec::new();
+        if self.load_providers_from_catalog {
+            for info in catalog.providers() {
+                let has_key = info
+                    .api_key_env
+                    .iter()
+                    .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+                let has_url = info
+                    .base_url_env
+                    .iter()
+                    .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+                let requires_api_key = matches!(
+                    info.api,
+                    ProviderApi::AnthropicMessages | ProviderApi::OpenAiResponses
+                ) || (!info.api_key_env.is_empty()
+                    && info.base_url_env.is_empty());
+                let should_register = if requires_api_key {
+                    has_key
+                } else {
+                    has_key || has_url
+                };
+                if should_register && let Ok(p) = build_provider_from_env(&info, &catalog) {
+                    registered_provider_ids.push(p.id().to_string());
+                    rt.register_provider(p).await;
+                }
+            }
+        }
+
+        for provider in self.providers {
+            let pid = provider.id().to_string();
+            if !registered_provider_ids.contains(&pid) {
+                registered_provider_ids.push(pid);
+            }
+            rt.register_provider(provider).await;
+        }
+
+        let default_provider = if registered_provider_ids.len() == 1 {
+            Some(registered_provider_ids[0].clone())
+        } else {
+            None
+        };
+
+        if let Some(hooks) = self.hooks {
+            rt.register_hooks(hooks).await;
+        }
+
+        for (name, handler) in self.raw_tools {
+            rt.register_tool(name, handler).await;
+        }
+
+        for reg_fn in self.typed_tools {
+            reg_fn(rt.clone()).await;
+        }
+
+        for (key, gate) in self.gates {
+            rt.register_gate(key, gate).await;
+        }
+
+        let specs = rt.registered_tool_specs().await;
+        for agent in self.agents {
+            let tpl = agent.into_template_spec(&specs, default_provider.as_deref())?;
+            rt.register_template(tpl).await?;
+        }
+
+        for tpl in self.templates {
+            rt.register_template(tpl).await?;
+        }
+
+        let _ = rt.reap_and_wake().await?;
+
+        Ok(rt)
+    }
+}

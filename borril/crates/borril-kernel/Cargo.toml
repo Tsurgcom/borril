@@ -1,0 +1,11 @@
+[package]
+name = "borril-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure synchronous, zero-I/O Virtual-Actor state machine for Borril"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

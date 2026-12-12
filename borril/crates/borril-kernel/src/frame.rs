@@ -1,0 +1,872 @@
+use crate::state::{PendingToolCall, ToolCallResult};
+use crate::types::{
+    ContentPart, ContextFragment, CoreProfile, DenialSource, FragmentKind, FragmentProvenance,
+    FragmentRole, ProfilePatch, ReasoningBlock, ReasoningEffort, SkillSummary, StreamMode,
+    TemplateSpec, TokenUsage, ToolSpec,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use uuid::Uuid;
+
+const REPAIR_OUTPUT_NAMESPACE: Uuid = Uuid::from_u128(0x6b6f_7272_696c_5f72_6570_6169_725f_7631);
+
+pub fn deterministic_repair_id(call_id: &str) -> String {
+    Uuid::new_v5(
+        &REPAIR_OUTPUT_NAMESPACE,
+        format!("repair:{call_id}").as_bytes(),
+    )
+    .to_string()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EntryMetadata {
+    pub tainted: bool,
+    pub interrupted: bool,
+    pub is_gate_feedback: bool,
+    pub is_steer: bool,
+    pub timestamp_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrameEntryKind {
+    UserInput {
+        port_id: String,
+        payload: Value,
+        #[serde(default)]
+        attachments: Vec<ContentPart>,
+    },
+    AssistantText {
+        text: String,
+        #[serde(default)]
+        reasoning_blocks: Vec<ReasoningBlock>,
+    },
+    AssistantToolCalls {
+        text: Option<String>,
+        calls: Vec<PendingToolCall>,
+        #[serde(default)]
+        reasoning_blocks: Vec<ReasoningBlock>,
+    },
+    ToolResult(ToolCallResult),
+    HostTruthDiff {
+        diff: Value,
+    },
+    ProfilePatchNotice {
+        patch: ProfilePatch,
+    },
+    SystemNotice {
+        text: String,
+    },
+    ContextEdit {
+        target_seq: u64,
+        replacement: Option<Value>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameEntry {
+    pub seq: u64,
+    pub turn_id: String,
+    pub kind: FrameEntryKind,
+    pub metadata: EntryMetadata,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsageAnchor {
+    pub last_prompt_tokens: u32,
+    pub anchor_seq: u64,
+    pub calibrated_ratio: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct FrameLog {
+    entries: Arc<Vec<FrameEntry>>,
+    next_seq: u64,
+    usage_anchor: Option<UsageAnchor>,
+    last_tainted_seq: u64,
+}
+
+impl Default for FrameLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameLog {
+    pub fn new() -> Self {
+        Self {
+            entries: Arc::new(Vec::new()),
+            next_seq: 1,
+            usage_anchor: None,
+            last_tainted_seq: 0,
+        }
+    }
+
+    pub fn from_persisted(entries: Vec<FrameEntry>) -> Self {
+        let max_seq = entries.iter().map(|e| e.seq).max().unwrap_or(0);
+        let last_tainted_seq = entries
+            .iter()
+            .filter(|e| e.metadata.tainted)
+            .map(|e| e.seq)
+            .max()
+            .unwrap_or(0);
+        Self {
+            entries: Arc::new(entries),
+            next_seq: max_seq.saturating_add(1),
+            usage_anchor: None,
+            last_tainted_seq,
+        }
+    }
+
+    pub fn last_tainted_seq(&self) -> u64 {
+        self.last_tainted_seq
+    }
+
+    pub fn entries(&self) -> &[FrameEntry] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.next_seq.saturating_sub(1)
+    }
+
+    pub fn push(
+        &mut self,
+        turn_id: impl Into<String>,
+        kind: FrameEntryKind,
+        metadata: EntryMetadata,
+    ) -> FrameEntry {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let is_structural_edit = matches!(kind, FrameEntryKind::ContextEdit { .. });
+        if metadata.tainted {
+            self.last_tainted_seq = seq;
+        }
+        let entry = FrameEntry {
+            seq,
+            turn_id: turn_id.into(),
+            kind,
+            metadata,
+        };
+        Arc::make_mut(&mut self.entries).push(entry.clone());
+        if is_structural_edit {
+            self.usage_anchor = None;
+        }
+        entry
+    }
+
+    pub fn invalidate_usage_anchor(&mut self) {
+        self.usage_anchor = None;
+    }
+
+    pub fn record_provider_usage(&mut self, usage: &TokenUsage) {
+        self.record_provider_usage_since(usage, 0, None);
+    }
+
+    pub fn record_provider_usage_since(
+        &mut self,
+        usage: &TokenUsage,
+        checkpoint_seq: u64,
+        compaction_summary: Option<&str>,
+    ) {
+        self.record_provider_usage_with_overhead(usage, checkpoint_seq, compaction_summary, 0);
+    }
+
+    pub fn record_provider_usage_with_overhead(
+        &mut self,
+        usage: &TokenUsage,
+        checkpoint_seq: u64,
+        compaction_summary: Option<&str>,
+        static_overhead_tokens: u32,
+    ) {
+        if usage.input_tokens == 0 {
+            return;
+        }
+        let rough = self
+            .rough_estimate_tokens_since(checkpoint_seq, compaction_summary)
+            .saturating_add(static_overhead_tokens)
+            .max(1);
+        let ratio = (usage.input_tokens as f32 / rough as f32).clamp(0.5, 1.6);
+        self.usage_anchor = Some(UsageAnchor {
+            last_prompt_tokens: usage.input_tokens.saturating_add(usage.output_tokens),
+            anchor_seq: self.last_seq(),
+            calibrated_ratio: ratio,
+        });
+    }
+
+    pub fn estimated_tokens(&self) -> u32 {
+        self.estimated_tokens_since(0, None)
+    }
+
+    pub fn estimated_tokens_since(
+        &self,
+        checkpoint_seq: u64,
+        compaction_summary: Option<&str>,
+    ) -> u32 {
+        self.estimated_tokens_with_overhead(checkpoint_seq, compaction_summary, 0)
+    }
+
+    pub fn estimated_tokens_with_overhead(
+        &self,
+        checkpoint_seq: u64,
+        compaction_summary: Option<&str>,
+        static_overhead_tokens: u32,
+    ) -> u32 {
+        match &self.usage_anchor {
+            Some(anchor) if anchor.anchor_seq >= checkpoint_seq => {
+                let delta_rough: u32 = self
+                    .entries
+                    .iter()
+                    .filter(|e| e.seq > anchor.anchor_seq)
+                    .map(estimate_entry_tokens)
+                    .sum();
+                let scaled_delta = ((delta_rough as f32) * anchor.calibrated_ratio).ceil() as u32;
+                anchor
+                    .last_prompt_tokens
+                    .saturating_add(scaled_delta)
+                    .max(anchor.last_prompt_tokens)
+            }
+            _ => self
+                .rough_estimate_tokens_since(checkpoint_seq, compaction_summary)
+                .saturating_add(static_overhead_tokens),
+        }
+    }
+
+    fn rough_estimate_tokens_since(
+        &self,
+        checkpoint_seq: u64,
+        compaction_summary: Option<&str>,
+    ) -> u32 {
+        let entries_tokens: u32 = self
+            .entries
+            .iter()
+            .filter(|e| e.seq > checkpoint_seq)
+            .map(estimate_entry_tokens)
+            .sum();
+        let summary_tokens = compaction_summary
+            .map(|s| (s.len() as u32).div_ceil(4).saturating_add(4))
+            .unwrap_or(0);
+        entries_tokens.saturating_add(summary_tokens)
+    }
+}
+
+fn json_byte_len(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(n) => n.to_string().len(),
+        Value::String(s) => s.len(),
+        Value::Array(arr) => arr.iter().map(json_byte_len).sum::<usize>() + arr.len() + 2,
+        Value::Object(map) => {
+            map.iter()
+                .map(|(k, val)| k.len() + json_byte_len(val) + 3)
+                .sum::<usize>()
+                + 2
+        }
+    }
+}
+
+pub(crate) fn estimate_entry_tokens(entry: &FrameEntry) -> u32 {
+    let bytes: usize = match &entry.kind {
+        FrameEntryKind::UserInput {
+            payload,
+            attachments,
+            ..
+        } => {
+            let text_bytes = extract_user_text(payload).len();
+            let att_bytes: usize = attachments
+                .iter()
+                .map(|part| match part {
+                    ContentPart::Text { text } => text.len(),
+                    ContentPart::Image { data_or_url, .. } => data_or_url.len().clamp(512, 4096),
+                    ContentPart::Document { data_or_url, .. } => data_or_url.len().clamp(512, 8192),
+                })
+                .sum();
+            text_bytes + att_bytes
+        }
+        FrameEntryKind::AssistantText {
+            text,
+            reasoning_blocks,
+        } => {
+            let rb_bytes: usize = reasoning_blocks
+                .iter()
+                .map(|rb| rb.text.as_ref().map(|t| t.len()).unwrap_or(0))
+                .sum();
+            text.len() + rb_bytes
+        }
+        FrameEntryKind::AssistantToolCalls {
+            text,
+            calls,
+            reasoning_blocks,
+        } => {
+            let text_bytes = text.as_ref().map(|t| t.len()).unwrap_or(0);
+            let calls_bytes: usize = calls
+                .iter()
+                .map(|c| c.call_id.len() + c.tool_name.len() + json_byte_len(&c.args) + 8)
+                .sum();
+            let rb_bytes: usize = reasoning_blocks
+                .iter()
+                .map(|rb| rb.text.as_ref().map(|t| t.len()).unwrap_or(0))
+                .sum();
+            text_bytes + calls_bytes + rb_bytes
+        }
+        FrameEntryKind::ToolResult(res) => {
+            res.call_id.len() + res.tool_name.len() + json_byte_len(&res.content) + 8
+        }
+        FrameEntryKind::HostTruthDiff { diff } => json_byte_len(diff),
+        FrameEntryKind::ProfilePatchNotice { patch } => match patch {
+            ProfilePatch::Upsert { slot, key, value } => slot.len() + key.len() + value.len() + 8,
+            ProfilePatch::Retire { slot, key } => slot.len() + key.len() + 8,
+        },
+        FrameEntryKind::SystemNotice { text } => text.len(),
+        FrameEntryKind::ContextEdit { .. } => 0,
+    };
+    (bytes as u32).div_ceil(4).saturating_add(4)
+}
+
+pub fn estimate_static_overhead_tokens(
+    template: &TemplateSpec,
+    port_id: &str,
+    core_profile: &CoreProfile,
+    host_truth_baseline: &Value,
+    recalled_context: &[ContextFragment],
+    is_final_completion: bool,
+) -> u32 {
+    let mut bytes: usize = template.persona.len();
+
+    for skill in &template.pinned_skills {
+        bytes += skill.id.len() + skill.summary.len();
+        if let Some(body) = &skill.body_md {
+            bytes += body.len();
+        }
+    }
+    for skill in &template.available_skills {
+        bytes += skill.id.len() + skill.summary.len();
+    }
+
+    if !is_final_completion {
+        for tool in &template.tools {
+            if tool.deferred {
+                bytes += tool.name.len() + tool.description.len() + 4;
+            } else {
+                bytes += tool.name.len()
+                    + tool.description.len()
+                    + json_byte_len(&tool.params_schema)
+                    + 8;
+            }
+        }
+    }
+
+    if let Some(port) = template.port(port_id)
+        && let Some(schema) = &port.output_schema
+    {
+        bytes += json_byte_len(schema);
+    }
+
+    for (slot_name, entries) in &core_profile.slots {
+        bytes += slot_name.len();
+        for (k, v) in entries {
+            bytes += k.len() + v.len() + 4;
+        }
+    }
+
+    if !host_truth_baseline.is_null()
+        && host_truth_baseline
+            .as_object()
+            .is_none_or(|m| !m.is_empty())
+    {
+        bytes += json_byte_len(host_truth_baseline);
+    }
+
+    for frag in recalled_context {
+        bytes += frag.text.len() + 12;
+    }
+
+    if bytes == 0 {
+        0
+    } else {
+        (bytes as u32).div_ceil(4)
+    }
+}
+
+pub fn select_compaction_cut(
+    frame: &FrameLog,
+    checkpoint_seq: u64,
+    keep_recent_tokens: u32,
+) -> Option<(u64, Vec<FrameEntry>)> {
+    let active: Vec<&FrameEntry> = frame
+        .entries()
+        .iter()
+        .filter(|e| e.seq > checkpoint_seq)
+        .collect();
+    if active.len() < 2 {
+        return None;
+    }
+
+    let mut tail_start = active.len() - 1;
+    let mut tail_tokens = estimate_entry_tokens(active[tail_start]);
+    while tail_start > 0 && tail_tokens < keep_recent_tokens {
+        tail_start -= 1;
+        tail_tokens = tail_tokens.saturating_add(estimate_entry_tokens(active[tail_start]));
+    }
+    if tail_start == 0 {
+        return None;
+    }
+    let max_cut_idx = tail_start - 1;
+
+    let mut last_result_idx: HashMap<&str, usize> = HashMap::new();
+    for (idx, entry) in active.iter().enumerate() {
+        if let FrameEntryKind::ToolResult(res) = &entry.kind {
+            last_result_idx.insert(res.call_id.as_str(), idx);
+        }
+    }
+
+    let mut running_max_dep: usize = 0;
+    let mut best_cut: Option<usize> = None;
+    for c in 0..=max_cut_idx {
+        if let FrameEntryKind::AssistantToolCalls { calls, .. } = &active[c].kind {
+            for call in calls {
+                if let Some(&res_idx) = last_result_idx.get(call.call_id.as_str()) {
+                    running_max_dep = running_max_dep.max(res_idx);
+                }
+            }
+        }
+        let next_is_tool_result = matches!(active[c + 1].kind, FrameEntryKind::ToolResult(_));
+        if running_max_dep <= c && !next_is_tool_result {
+            best_cut = Some(c);
+        }
+    }
+
+    let cut_idx = best_cut?;
+    let cut_seq = active[cut_idx].seq;
+    let slice = active[..=cut_idx].iter().map(|e| (*e).clone()).collect();
+    Some((cut_seq, slice))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectedRequest {
+    pub layer1_persona: String,
+    pub layer1_pinned_skills: Vec<SkillSummary>,
+    pub layer1_available_skills: Vec<SkillSummary>,
+    pub layer1_direct_tools: Vec<ToolSpec>,
+    #[serde(default)]
+    pub layer1_deferred_tool_catalog: Vec<(String, String)>,
+    pub layer1_output_schema: Option<Value>,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub stream_mode: StreamMode,
+    pub stream_gen: u64,
+
+    pub layer2_core_profile: CoreProfile,
+    pub layer2_host_truth_baseline: Value,
+    #[serde(default)]
+    pub compaction_summary: Option<String>,
+    #[serde(default)]
+    pub recalled_context: Vec<ContextFragment>,
+
+    pub layer3_messages: Vec<ProjectedMessage>,
+    pub estimated_input_tokens: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProjectedBlock {
+    Text {
+        text: String,
+    },
+    Image {
+        media_type: String,
+        data_or_url: String,
+    },
+    Document {
+        media_type: String,
+        data_or_url: String,
+        #[serde(default)]
+        filename: Option<String>,
+    },
+    Thinking(ReasoningBlock),
+    ToolUse {
+        call_id: String,
+        tool_name: String,
+        args: Value,
+    },
+    ToolResult {
+        call_id: String,
+        tool_name: String,
+        content: Value,
+        is_error: bool,
+        #[serde(default)]
+        denial_source: Option<DenialSource>,
+    },
+    Fragment(ContextFragment),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectedMessage {
+    pub seq: u64,
+    pub role: ProjectedRole,
+    pub blocks: Vec<ProjectedBlock>,
+    pub repair_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProjectedRole {
+    User,
+    Assistant,
+    Tool,
+    SystemDelta,
+}
+
+pub fn compute_host_truth_diff(baseline: &Value, current: &Value) -> Option<Value> {
+    if baseline == current {
+        return None;
+    }
+    match (baseline, current) {
+        (Value::Object(base_map), Value::Object(curr_map)) => {
+            let mut diff = serde_json::Map::new();
+            for (k, v) in curr_map {
+                if base_map.get(k) != Some(v) {
+                    diff.insert(k.clone(), v.clone());
+                }
+            }
+            for k in base_map.keys() {
+                if !curr_map.contains_key(k) {
+                    diff.insert(k.clone(), Value::Null);
+                }
+            }
+            if diff.is_empty() {
+                None
+            } else {
+                Some(Value::Object(diff))
+            }
+        }
+        _ => Some(current.clone()),
+    }
+}
+
+const TURN_ABORTED_NOTICE: &str = "The previous turn was interrupted on purpose. If any tools or commands were aborted, they may have partially executed.";
+
+fn extract_user_text(payload: &Value) -> String {
+    match payload {
+        Value::String(s) => s.clone(),
+        Value::Object(map) if map.len() == 1 => {
+            const TEXT_KEYS: &[&str] = &["message", "question", "prompt", "text", "input"];
+            if let Some((k, Value::String(s))) = map.iter().next()
+                && TEXT_KEYS.contains(&k.as_str())
+            {
+                return s.clone();
+            }
+            payload.to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn project_request(
+    template: &TemplateSpec,
+    port_id: &str,
+    core_profile: &CoreProfile,
+    host_truth_baseline: &Value,
+    frame: &FrameLog,
+    checkpoint_seq: u64,
+    compaction_summary: Option<&str>,
+    recalled_context: &[ContextFragment],
+    stream_gen: u64,
+    is_final_completion: bool,
+) -> ProjectedRequest {
+    let port = template.port(port_id);
+    let stream_mode = port.map(|p| p.stream_mode).unwrap_or(StreamMode::LiveText);
+    let output_schema = port.and_then(|p| p.output_schema.clone());
+    let reasoning_effort = port
+        .and_then(|p| p.reasoning_effort)
+        .or(template.model_policy.primary.reasoning_effort);
+
+    let direct_tools = if is_final_completion {
+        Vec::new()
+    } else {
+        template
+            .tools
+            .iter()
+            .filter(|t| !t.deferred)
+            .cloned()
+            .collect()
+    };
+    let deferred_catalog: Vec<(String, String)> = if is_final_completion {
+        Vec::new()
+    } else {
+        template
+            .tools
+            .iter()
+            .filter(|t| t.deferred)
+            .map(|t| (t.name.clone(), t.description.clone()))
+            .collect()
+    };
+
+    let mut settled_call_ids: HashSet<&str> = HashSet::new();
+    for entry in frame.entries().iter().filter(|e| e.seq > checkpoint_seq) {
+        if let FrameEntryKind::ToolResult(res) = &entry.kind {
+            settled_call_ids.insert(res.call_id.as_str());
+        }
+    }
+
+    let mut messages = Vec::new();
+    for entry in frame.entries().iter().filter(|e| e.seq > checkpoint_seq) {
+        match &entry.kind {
+            FrameEntryKind::UserInput {
+                port_id: _,
+                payload,
+                attachments,
+            } => {
+                let mut blocks = Vec::with_capacity(1 + attachments.len());
+                let text = extract_user_text(payload);
+                if !text.is_empty() || attachments.is_empty() {
+                    blocks.push(ProjectedBlock::Text { text });
+                }
+                for part in attachments {
+                    match part {
+                        ContentPart::Text { text } => {
+                            blocks.push(ProjectedBlock::Text { text: text.clone() });
+                        }
+                        ContentPart::Image {
+                            media_type,
+                            data_or_url,
+                        } => {
+                            blocks.push(ProjectedBlock::Image {
+                                media_type: media_type.clone(),
+                                data_or_url: data_or_url.clone(),
+                            });
+                        }
+                        ContentPart::Document {
+                            media_type,
+                            data_or_url,
+                            filename,
+                        } => {
+                            blocks.push(ProjectedBlock::Document {
+                                media_type: media_type.clone(),
+                                data_or_url: data_or_url.clone(),
+                                filename: filename.clone(),
+                            });
+                        }
+                    }
+                }
+                messages.push(ProjectedMessage {
+                    seq: entry.seq,
+                    role: ProjectedRole::User,
+                    blocks,
+                    repair_id: None,
+                });
+            }
+            FrameEntryKind::AssistantText {
+                text,
+                reasoning_blocks,
+            } => {
+                let mut blocks: Vec<ProjectedBlock> = reasoning_blocks
+                    .iter()
+                    .cloned()
+                    .map(ProjectedBlock::Thinking)
+                    .collect();
+                if !text.is_empty() {
+                    blocks.push(ProjectedBlock::Text { text: text.clone() });
+                }
+
+                if entry.metadata.interrupted {
+                    if !blocks.is_empty() {
+                        messages.push(ProjectedMessage {
+                            seq: entry.seq,
+                            role: ProjectedRole::Assistant,
+                            blocks,
+                            repair_id: None,
+                        });
+                    }
+                    messages.push(ProjectedMessage {
+                        seq: entry.seq,
+                        role: ProjectedRole::SystemDelta,
+                        blocks: vec![ProjectedBlock::Fragment(ContextFragment {
+                            kind: FragmentKind::TurnAborted,
+                            role: FragmentRole::Developer,
+                            provenance: FragmentProvenance::Harness,
+                            text: TURN_ABORTED_NOTICE.into(),
+                        })],
+                        repair_id: None,
+                    });
+                } else {
+                    if blocks.is_empty() {
+                        blocks.push(ProjectedBlock::Text { text: text.clone() });
+                    }
+                    messages.push(ProjectedMessage {
+                        seq: entry.seq,
+                        role: ProjectedRole::Assistant,
+                        blocks,
+                        repair_id: None,
+                    });
+                }
+            }
+            FrameEntryKind::AssistantToolCalls {
+                text,
+                calls,
+                reasoning_blocks,
+            } => {
+                let mut blocks: Vec<ProjectedBlock> = reasoning_blocks
+                    .iter()
+                    .cloned()
+                    .map(ProjectedBlock::Thinking)
+                    .collect();
+                if let Some(t) = text
+                    && !t.is_empty()
+                {
+                    blocks.push(ProjectedBlock::Text { text: t.clone() });
+                }
+                for call in calls {
+                    blocks.push(ProjectedBlock::ToolUse {
+                        call_id: call.call_id.clone(),
+                        tool_name: call.tool_name.clone(),
+                        args: call.args.clone(),
+                    });
+                }
+                messages.push(ProjectedMessage {
+                    seq: entry.seq,
+                    role: ProjectedRole::Assistant,
+                    blocks,
+                    repair_id: None,
+                });
+                for call in calls {
+                    if !settled_call_ids.contains(call.call_id.as_str()) {
+                        let repair_id = deterministic_repair_id(&call.call_id);
+                        messages.push(ProjectedMessage {
+                            seq: entry.seq,
+                            role: ProjectedRole::Tool,
+                            blocks: vec![ProjectedBlock::ToolResult {
+                                call_id: call.call_id.clone(),
+                                tool_name: call.tool_name.clone(),
+                                content: json!(
+                                    "Previous execution was interrupted before this tool result completed."
+                                ),
+                                is_error: true,
+                                denial_source: None,
+                            }],
+                            repair_id: Some(repair_id),
+                        });
+                    }
+                }
+            }
+            FrameEntryKind::ToolResult(res) => {
+                messages.push(ProjectedMessage {
+                    seq: entry.seq,
+                    role: ProjectedRole::Tool,
+                    blocks: vec![ProjectedBlock::ToolResult {
+                        call_id: res.call_id.clone(),
+                        tool_name: res.tool_name.clone(),
+                        content: res.content.clone(),
+                        is_error: res.is_error,
+                        denial_source: res.denial_source,
+                    }],
+                    repair_id: None,
+                });
+            }
+            FrameEntryKind::HostTruthDiff { diff } => {
+                messages.push(ProjectedMessage {
+                    seq: entry.seq,
+                    role: ProjectedRole::SystemDelta,
+                    blocks: vec![ProjectedBlock::Fragment(ContextFragment {
+                        kind: FragmentKind::HostTruthDiff,
+                        role: FragmentRole::Developer,
+                        provenance: FragmentProvenance::Host,
+                        text: diff.to_string(),
+                    })],
+                    repair_id: None,
+                });
+            }
+            FrameEntryKind::ProfilePatchNotice { patch } => {
+                messages.push(ProjectedMessage {
+                    seq: entry.seq,
+                    role: ProjectedRole::SystemDelta,
+                    blocks: vec![ProjectedBlock::Fragment(ContextFragment {
+                        kind: FragmentKind::ProfileUpdate,
+                        role: FragmentRole::Developer,
+                        provenance: FragmentProvenance::Harness,
+                        text: serde_json::to_string(patch).unwrap_or_default(),
+                    })],
+                    repair_id: None,
+                });
+            }
+            FrameEntryKind::SystemNotice { text } => {
+                if entry.metadata.is_steer {
+                    messages.push(ProjectedMessage {
+                        seq: entry.seq,
+                        role: ProjectedRole::User,
+                        blocks: vec![ProjectedBlock::Text { text: text.clone() }],
+                        repair_id: None,
+                    });
+                } else if entry.metadata.is_gate_feedback {
+                    messages.push(ProjectedMessage {
+                        seq: entry.seq,
+                        role: ProjectedRole::SystemDelta,
+                        blocks: vec![ProjectedBlock::Fragment(ContextFragment {
+                            kind: FragmentKind::GateFeedback,
+                            role: FragmentRole::Developer,
+                            provenance: FragmentProvenance::Harness,
+                            text: text.clone(),
+                        })],
+                        repair_id: None,
+                    });
+                } else {
+                    messages.push(ProjectedMessage {
+                        seq: entry.seq,
+                        role: ProjectedRole::SystemDelta,
+                        blocks: vec![ProjectedBlock::Fragment(ContextFragment {
+                            kind: FragmentKind::Custom("system_notice".into()),
+                            role: FragmentRole::Developer,
+                            provenance: FragmentProvenance::Harness,
+                            text: text.clone(),
+                        })],
+                        repair_id: None,
+                    });
+                }
+            }
+            FrameEntryKind::ContextEdit { .. } => {}
+        }
+    }
+
+    let static_overhead = estimate_static_overhead_tokens(
+        template,
+        port_id,
+        core_profile,
+        host_truth_baseline,
+        recalled_context,
+        is_final_completion,
+    );
+
+    ProjectedRequest {
+        layer1_persona: template.persona.clone(),
+        layer1_pinned_skills: template.pinned_skills.clone(),
+        layer1_available_skills: template.available_skills.clone(),
+        layer1_direct_tools: direct_tools,
+        layer1_deferred_tool_catalog: deferred_catalog,
+        layer1_output_schema: output_schema,
+        reasoning_effort,
+        stream_mode,
+        stream_gen,
+        layer2_core_profile: core_profile.clone(),
+        layer2_host_truth_baseline: host_truth_baseline.clone(),
+        compaction_summary: compaction_summary.map(ToOwned::to_owned),
+        recalled_context: recalled_context.to_vec(),
+        layer3_messages: messages,
+        estimated_input_tokens: frame.estimated_tokens_with_overhead(
+            checkpoint_seq,
+            compaction_summary,
+            static_overhead,
+        ),
+    }
+}

@@ -1,0 +1,4285 @@
+{
+ "$comment": "Borril built-in model catalog. Curated from a models.dev snapshot plus Claude API capability flags. Override any field with a user file (BORRIL_MODELS) or a remote source; see docs/borril/providers.md.",
+ "version": 1,
+ "model_defaults": {
+  "context_window": 128000,
+  "max_output_tokens": 16384,
+  "capabilities": {
+   "tool_call": true,
+   "input_modalities": [
+    "text"
+   ],
+   "mid_convo_system": true
+  }
+ },
+ "providers": {
+  "anthropic": {
+   "name": "Anthropic",
+   "api": "anthropic_messages",
+   "base_url": "https://api.anthropic.com",
+   "base_url_env": [
+    "ANTHROPIC_BASE_URL"
+   ],
+   "api_key_env": [
+    "ANTHROPIC_API_KEY"
+   ],
+   "options": {
+    "api_version": "2026-10-21",
+    "cache_mode": "ExplicitBreakpoints",
+    "max_cache_breakpoints": 4
+   },
+   "model_defaults": {
+    "context_window": 1000000,
+    "max_output_tokens": 64000,
+    "capabilities": {
+     "reasoning": true,
+     "adaptive_thinking": true,
+     "reasoning_efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "structured_output": true,
+     "strict_tools": true,
+     "prompt_cache": true,
+     "mid_convo_system": false,
+     "input_modalities": [
+      "text",
+      "image",
+      "pdf"
+     ]
+    }
+   },
+   "models": {
+    "claude-fable-5": {
+     "name": "Claude Fable 5",
+     "family": "claude-fable",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 10,
+      "output": 50,
+      "cache_read": 1,
+      "cache_write": 12.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "adaptive_thinking": true,
+      "thinking_always_on": true,
+      "mid_convo_system": true,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-01-31",
+     "release_date": "2026-06-07"
+    },
+    "claude-fable-5-1": {
+     "name": "Claude Fable 5.1",
+     "family": "claude-fable",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 10,
+      "output": 50,
+      "cache_read": 0.25,
+      "cache_write": 12.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "adaptive_thinking": true,
+      "thinking_always_on": true,
+      "mid_convo_system": true,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-06",
+     "release_date": "2026-09-01"
+    },
+    "claude-fable-5-2": {
+     "name": "Claude Fable 5.2",
+     "family": "claude-fable",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 8,
+      "output": 40,
+      "cache_read": 0.2,
+      "cache_write": 10
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "adaptive_thinking": true,
+      "thinking_always_on": true,
+      "mid_convo_system": true,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-06",
+     "release_date": "2026-11-09"
+    },
+    "claude-haiku-4-5": {
+     "name": "Claude Haiku 4.5",
+     "family": "claude-haiku",
+     "context_window": 200000,
+     "max_output_tokens": 64000,
+     "pricing": {
+      "input": 1,
+      "output": 5,
+      "cache_read": 0.1,
+      "cache_write": 1.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "adaptive_thinking": false,
+      "thinking_always_on": false,
+      "mid_convo_system": false,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-02-28",
+     "release_date": "2025-10-15",
+     "aliases": [
+      "claude-haiku-4-5-20251001"
+     ]
+    },
+    "claude-haiku-5-5": {
+     "name": "Claude Haiku 5.5",
+     "family": "claude-haiku",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 0.1,
+      "output": 0.5,
+      "cache_read": 0.01,
+      "cache_write": 0.125
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "adaptive_thinking": true,
+      "thinking_always_on": true,
+      "mid_convo_system": true,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-06",
+     "release_date": "2026-10-07"
+    },
+    "claude-opus-4-5": {
+     "name": "Claude Opus 4.5",
+     "family": "claude-opus",
+     "context_window": 200000,
+     "max_output_tokens": 64000,
+     "pricing": {
+      "input": 5,
+      "output": 25,
+      "cache_read": 0.5,
+      "cache_write": 6.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ],
+      "adaptive_thinking": false,
+      "thinking_always_on": false,
+      "mid_convo_system": false,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-05",
+     "release_date": "2025-11-24",
+     "deprecated": true,
+     "aliases": [
+      "claude-opus-4-5-20251101"
+     ]
+    },
+    "claude-opus-4-6": {
+     "name": "Claude Opus 4.6",
+     "family": "claude-opus",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 5,
+      "output": 25,
+      "cache_read": 0.5,
+      "cache_write": 6.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "max"
+      ],
+      "adaptive_thinking": true,
+      "thinking_always_on": false,
+      "mid_convo_system": false,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-05-31",
+     "release_date": "2026-02-04"
+    },
+    "claude-opus-4-7": {
+     "name": "Claude Opus 4.7",
+     "family": "claude-opus",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 5,
+      "output": 25,
+      "cache_read": 0.5,
+      "cache_write": 6.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "adaptive_thinking": true,
+      "thinking_always_on": false,
+      "mid_convo_system": false,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-01-31",
+     "release_date": "2026-04-14"
+    },
+    "claude-opus-4-8": {
+     "name": "Claude Opus 4.8",
+     "family": "claude-opus",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 5,
+      "output": 25,
+      "cache_read": 0.5,
+      "cache_write": 6.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "adaptive_thinking": true,
+      "thinking_always_on": false,
+      "mid_convo_system": true,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-01",
+     "release_date": "2026-05-28"
+    },
+    "claude-opus-5": {
+     "name": "Claude Opus 5",
+     "family": "claude-opus",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 5,
+      "output": 25,
+      "cache_read": 0.5,
+      "cache_write": 6.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "adaptive_thinking": true,
+      "thinking_always_on": true,
+      "mid_convo_system": true,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-05",
+     "release_date": "2026-07-24"
+    },
+    "claude-opus-5-5": {
+     "name": "Claude Opus 5.5",
+     "family": "claude-opus",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 4,
+      "output": 20,
+      "cache_read": 0.2,
+      "cache_write": 5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "adaptive_thinking": true,
+      "thinking_always_on": true,
+      "mid_convo_system": true,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-06",
+     "release_date": "2026-09-22"
+    },
+    "claude-sonnet-4-5": {
+     "name": "Claude Sonnet 4.5",
+     "family": "claude-sonnet",
+     "context_window": 200000,
+     "max_output_tokens": 64000,
+     "pricing": {
+      "input": 3,
+      "output": 15,
+      "cache_read": 0.3,
+      "cache_write": 3.75
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "adaptive_thinking": false,
+      "thinking_always_on": false,
+      "mid_convo_system": false,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-07-31",
+     "release_date": "2025-09-29",
+     "deprecated": true,
+     "aliases": [
+      "claude-sonnet-4-5-20250929"
+     ]
+    },
+    "claude-sonnet-4-6": {
+     "name": "Claude Sonnet 4.6",
+     "family": "claude-sonnet",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 3,
+      "output": 15,
+      "cache_read": 0.3,
+      "cache_write": 3.75
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "max"
+      ],
+      "adaptive_thinking": true,
+      "thinking_always_on": false,
+      "mid_convo_system": false,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-08-31",
+     "release_date": "2026-02-17"
+    },
+    "claude-sonnet-5": {
+     "name": "Claude Sonnet 5",
+     "family": "claude-sonnet",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 2,
+      "output": 10,
+      "cache_read": 0.2,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "adaptive_thinking": true,
+      "thinking_always_on": false,
+      "mid_convo_system": false,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-01-31",
+     "release_date": "2026-06-29"
+    },
+    "claude-sonnet-5-5": {
+     "name": "Claude Sonnet 5.5",
+     "family": "claude-sonnet",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 2,
+      "output": 10,
+      "cache_read": 0.1,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "adaptive_thinking": true,
+      "thinking_always_on": true,
+      "mid_convo_system": true,
+      "strict_tools": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-06",
+     "release_date": "2026-09-28"
+    }
+   }
+  },
+  "openai": {
+   "name": "OpenAI",
+   "api": "openai_responses",
+   "base_url": "https://api.openai.com/v1",
+   "base_url_env": [
+    "OPENAI_BASE_URL"
+   ],
+   "api_key_env": [
+    "OPENAI_API_KEY"
+   ],
+   "options": {
+    "cache_mode": "ImplicitPrefix",
+    "send_prompt_cache_key": true,
+    "max_tokens_field": "max_completion_tokens"
+   },
+   "model_defaults": {
+    "capabilities": {
+     "strict_tools": true,
+     "prompt_cache": true
+    }
+   },
+   "models": {
+    "gpt-4.1": {
+     "name": "GPT-4.1",
+     "family": "gpt",
+     "context_window": 1047576,
+     "max_output_tokens": 32768,
+     "pricing": {
+      "input": 2,
+      "output": 8,
+      "cache_read": 0.5
+     },
+     "capabilities": {
+      "reasoning": false,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2024-06",
+     "release_date": "2025-04-14",
+     "deprecated": true
+    },
+    "gpt-4.1-mini": {
+     "name": "GPT-4.1 mini",
+     "family": "gpt-mini",
+     "context_window": 1047576,
+     "max_output_tokens": 32768,
+     "pricing": {
+      "input": 0.4,
+      "output": 1.6,
+      "cache_read": 0.1
+     },
+     "capabilities": {
+      "reasoning": false,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2024-06",
+     "release_date": "2025-04-14",
+     "deprecated": true
+    },
+    "gpt-4o": {
+     "name": "GPT-4o",
+     "family": "gpt",
+     "context_window": 128000,
+     "max_output_tokens": 16384,
+     "pricing": {
+      "input": 2.5,
+      "output": 10,
+      "cache_read": 1.25
+     },
+     "capabilities": {
+      "reasoning": false,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2023-10",
+     "release_date": "2024-05-13",
+     "deprecated": true
+    },
+    "gpt-4o-2024-08-06": {
+     "name": "GPT-4o (2024-08-06)",
+     "family": "gpt",
+     "context_window": 128000,
+     "max_output_tokens": 16384,
+     "pricing": {
+      "input": 2.5,
+      "output": 10,
+      "cache_read": 1.25
+     },
+     "capabilities": {
+      "reasoning": false,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image"
+      ],
+      "temperature": true,
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2023-10",
+     "release_date": "2024-08-06",
+     "deprecated": true
+    },
+    "gpt-4o-2024-11-20": {
+     "name": "GPT-4o (2024-11-20)",
+     "family": "gpt",
+     "context_window": 128000,
+     "max_output_tokens": 16384,
+     "pricing": {
+      "input": 2.5,
+      "output": 10,
+      "cache_read": 1.25
+     },
+     "capabilities": {
+      "reasoning": false,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image"
+      ],
+      "temperature": true,
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2023-10",
+     "release_date": "2024-11-20",
+     "deprecated": true
+    },
+    "gpt-4o-mini": {
+     "name": "GPT-4o mini",
+     "family": "gpt-mini",
+     "context_window": 128000,
+     "max_output_tokens": 16384,
+     "pricing": {
+      "input": 0.15,
+      "output": 0.6,
+      "cache_read": 0.075
+     },
+     "capabilities": {
+      "reasoning": false,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2023-10",
+     "release_date": "2024-07-18",
+     "deprecated": true
+    },
+    "gpt-5.1": {
+     "name": "GPT-5.1",
+     "family": "gpt",
+     "context_window": 400000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 272000,
+     "pricing": {
+      "input": 1.25,
+      "output": 10,
+      "cache_read": 0.125
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2024-09-30",
+     "release_date": "2025-11-13",
+     "deprecated": true
+    },
+    "gpt-5.2": {
+     "name": "GPT-5.2",
+     "family": "gpt",
+     "context_window": 400000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 272000,
+     "pricing": {
+      "input": 1.75,
+      "output": 14,
+      "cache_read": 0.175
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2025-08-31",
+     "release_date": "2025-12-11"
+    },
+    "gpt-5.2-pro": {
+     "name": "GPT-5.2 Pro",
+     "family": "gpt-pro",
+     "context_window": 400000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 272000,
+     "pricing": {
+      "input": 21,
+      "output": 168
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": false,
+      "input_modalities": [
+       "text",
+       "image"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "medium",
+       "high",
+       "xhigh"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2025-08-31",
+     "release_date": "2025-12-11"
+    },
+    "gpt-5.3-codex": {
+     "name": "GPT-5.3 Codex",
+     "family": "gpt-codex",
+     "context_window": 400000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 272000,
+     "pricing": {
+      "input": 1.75,
+      "output": 14,
+      "cache_read": 0.175
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2025-08-31",
+     "release_date": "2026-02-05",
+     "deprecated": true
+    },
+    "gpt-5.4": {
+     "name": "GPT-5.4",
+     "family": "gpt",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 2.5,
+      "output": 15,
+      "cache_read": 0.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2025-08-31",
+     "release_date": "2026-03-05"
+    },
+    "gpt-5.4-mini": {
+     "name": "GPT-5.4 mini",
+     "family": "gpt-mini",
+     "context_window": 400000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 272000,
+     "pricing": {
+      "input": 0.75,
+      "output": 4.5,
+      "cache_read": 0.075
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2025-08-31",
+     "release_date": "2026-03-17"
+    },
+    "gpt-5.4-nano": {
+     "name": "GPT-5.4 nano",
+     "family": "gpt-nano",
+     "context_window": 400000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 272000,
+     "pricing": {
+      "input": 0.2,
+      "output": 1.25,
+      "cache_read": 0.02
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2025-08-31",
+     "release_date": "2026-03-17",
+     "deprecated": true
+    },
+    "gpt-5.4-pro": {
+     "name": "GPT-5.4 Pro",
+     "family": "gpt-pro",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 30,
+      "output": 180
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": false,
+      "input_modalities": [
+       "text",
+       "image"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "medium",
+       "high",
+       "xhigh"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2025-08-31",
+     "release_date": "2026-03-05"
+    },
+    "gpt-5.5": {
+     "name": "GPT-5.5",
+     "family": "gpt",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 5,
+      "output": 30,
+      "cache_read": 0.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2025-12-01",
+     "release_date": "2026-04-23"
+    },
+    "gpt-5.5-pro": {
+     "name": "GPT-5.5 Pro",
+     "family": "gpt-pro",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 30,
+      "output": 180
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "medium",
+       "high",
+       "xhigh"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2025-12-01",
+     "release_date": "2026-04-23"
+    },
+    "gpt-5.6": {
+     "name": "GPT-5.6",
+     "family": "gpt-sol",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 5,
+      "output": 30,
+      "cache_read": 0.5,
+      "cache_write": 6.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-02-16",
+     "release_date": "2026-07-09"
+    },
+    "gpt-5.6-luna": {
+     "name": "GPT-5.6 Luna",
+     "family": "gpt-luna",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 0.2,
+      "output": 1.2,
+      "cache_read": 0.02,
+      "cache_write": 0.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-02-16",
+     "release_date": "2026-07-09"
+    },
+    "gpt-5.6-sol": {
+     "name": "GPT-5.6 Sol",
+     "family": "gpt-sol",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 5,
+      "output": 30,
+      "cache_read": 0.5,
+      "cache_write": 6.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-02-16",
+     "release_date": "2026-07-09"
+    },
+    "gpt-5.6-terra": {
+     "name": "GPT-5.6 Terra",
+     "family": "gpt-terra",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 2,
+      "output": 12,
+      "cache_read": 0.2,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-02-16",
+     "release_date": "2026-07-09"
+    },
+    "gpt-6-astra": {
+     "name": "GPT-6 Astra",
+     "family": "gpt-astra",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 10,
+      "output": 50,
+      "cache_read": 1,
+      "cache_write": 12.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-04-30",
+     "release_date": "2026-09-04"
+    },
+    "gpt-6-astra-healthcare": {
+     "name": "GPT-6 Astra Healthcare",
+     "family": "gpt-astra",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 10,
+      "output": 50,
+      "cache_read": 1
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-04-30",
+     "release_date": "2026-11-24"
+    },
+    "gpt-6-luna": {
+     "name": "GPT-6 Luna",
+     "family": "gpt-luna",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 0.1,
+      "output": 0.5,
+      "cache_read": 0.01,
+      "cache_write": 0.125
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-05-18",
+     "release_date": "2026-09-22"
+    },
+    "gpt-6-luna-healthcare": {
+     "name": "GPT-6 Luna Healthcare",
+     "family": "gpt-luna",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 0.1,
+      "output": 0.5,
+      "cache_read": 0.01,
+      "cache_write": 0.125
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-05-18",
+     "release_date": "2026-12-11"
+    },
+    "gpt-6-sol": {
+     "name": "GPT-6 Sol",
+     "family": "gpt-sol",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 2,
+      "output": 10,
+      "cache_read": 0.2,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-04-20",
+     "release_date": "2026-09-22"
+    },
+    "gpt-6.1-sol": {
+     "name": "GPT-6.1 Sol",
+     "family": "gpt-sol",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 2,
+      "output": 10,
+      "cache_read": 0.1,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-04-30",
+     "release_date": "2026-09-29"
+    },
+    "gpt-6.1-sol-healthcare": {
+     "name": "GPT-6.1 Sol Healthcare",
+     "family": "gpt-sol",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 2,
+      "output": 10,
+      "cache_read": 0.1
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-04-30",
+     "release_date": "2026-11-24"
+    },
+    "gpt-6.1-terra": {
+     "name": "GPT-6.1 Terra",
+     "family": "gpt-terra",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 1,
+      "output": 5,
+      "cache_read": 0.05,
+      "cache_write": 1.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-06-01",
+     "release_date": "2026-10-26"
+    },
+    "gpt-6.1-terra-healthcare": {
+     "name": "GPT-6.1 Terra Healthcare",
+     "family": "gpt-terra",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 1,
+      "output": 5,
+      "cache_read": 0.05,
+      "cache_write": 1.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-06-01",
+     "release_date": "2026-12-11"
+    },
+    "gpt-6.2-astra": {
+     "name": "GPT-6.2 Astra",
+     "family": "gpt-astra",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 8,
+      "output": 40,
+      "cache_read": 0.4,
+      "cache_write": 10
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-05-18",
+     "release_date": "2026-11-17"
+    },
+    "gpt-6.2-astra-healthcare": {
+     "name": "GPT-6.2 Astra Healthcare",
+     "family": "gpt-astra",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 8,
+      "output": 40,
+      "cache_read": 0.4,
+      "cache_write": 10
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-05-18",
+     "release_date": "2026-11-24"
+    },
+    "gpt-6.2-sol": {
+     "name": "GPT-6.2 Sol",
+     "family": "gpt-sol",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 2,
+      "output": 10,
+      "cache_read": 0.1,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-06-01",
+     "release_date": "2026-11-17"
+    },
+    "gpt-6.2-sol-healthcare": {
+     "name": "GPT-6.2 Sol Healthcare",
+     "family": "gpt-sol",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 2,
+      "output": 10,
+      "cache_read": 0.1,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-06-01",
+     "release_date": "2026-11-24"
+    },
+    "gpt-6.3-astra": {
+     "name": "GPT-6.3 Astra",
+     "family": "gpt-astra",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 8,
+      "output": 40,
+      "cache_read": 0.4,
+      "cache_write": 10
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf",
+       "audio"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-05-18",
+     "release_date": "2026-12-11"
+    },
+    "gpt-6.3-astra-healthcare": {
+     "name": "GPT-6.3 Astra Healthcare",
+     "family": "gpt-astra",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 8,
+      "output": 40,
+      "cache_read": 0.4,
+      "cache_write": 10
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf",
+       "audio"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-05-18",
+     "release_date": "2026-12-11"
+    },
+    "gpt-daybreak-blue-latest": {
+     "name": "Daybreak Blue",
+     "family": "gpt-sol",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 5,
+      "output": 30,
+      "cache_read": 0.5,
+      "cache_write": 6.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-02-16",
+     "release_date": "2026-08-07",
+     "deprecated": true
+    },
+    "gpt-daybreak-red-latest": {
+     "name": "Daybreak Red",
+     "family": "gpt",
+     "context_window": 400000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 272000,
+     "pricing": {
+      "input": 12.5,
+      "output": 75,
+      "cache_read": 1.25,
+      "cache_write": 15.625
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "strict_tools": true,
+      "prompt_cache": true,
+      "mid_convo_system": true
+     },
+     "knowledge_cutoff": "2026-02-16",
+     "release_date": "2026-08-07",
+     "deprecated": true
+    }
+   }
+  },
+  "gemini": {
+   "name": "Google Gemini",
+   "aliases": [
+    "google"
+   ],
+   "api": "openai_chat",
+   "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+   "api_key_env": [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY"
+   ],
+   "options": {
+    "cache_mode": "ImplicitPrefix",
+    "max_tokens_field": "max_completion_tokens"
+   },
+   "model_defaults": {
+    "context_window": 1048576
+   },
+   "models": {
+    "gemini-2.5-flash": {
+     "name": "Gemini 2.5 Flash",
+     "family": "gemini-flash",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.3,
+      "output": 2.5,
+      "cache_read": 0.03
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "audio",
+       "video",
+       "pdf"
+      ],
+      "temperature": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-01",
+     "release_date": "2025-06-17",
+     "deprecated": true
+    },
+    "gemini-2.5-flash-lite": {
+     "name": "Gemini 2.5 Flash-Lite",
+     "family": "gemini-flash-lite",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.1,
+      "output": 0.4,
+      "cache_read": 0.01
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "audio",
+       "video",
+       "pdf"
+      ],
+      "temperature": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-01",
+     "release_date": "2025-07-22"
+    },
+    "gemini-2.5-pro": {
+     "name": "Gemini 2.5 Pro",
+     "family": "gemini-pro",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.75,
+      "output": 3.75,
+      "cache_read": 0.075
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "audio",
+       "video",
+       "pdf"
+      ],
+      "temperature": true,
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-01",
+     "release_date": "2025-06-17",
+     "deprecated": true
+    },
+    "gemini-3-flash-preview": {
+     "name": "Gemini 3 Flash Preview",
+     "family": "gemini-flash",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.5,
+      "output": 3,
+      "cache_read": 0.05
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "minimal",
+       "low",
+       "medium",
+       "high"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-01",
+     "release_date": "2025-12-17"
+    },
+    "gemini-3.1-flash-lite": {
+     "name": "Gemini 3.1 Flash Lite",
+     "family": "gemini-flash-lite",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.25,
+      "output": 1.5,
+      "cache_read": 0.025
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "minimal",
+       "low",
+       "medium",
+       "high"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-01",
+     "release_date": "2026-05-07",
+     "deprecated": true
+    },
+    "gemini-3.1-pro-preview": {
+     "name": "Gemini 3.1 Pro Preview",
+     "family": "gemini-pro",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 2,
+      "output": 12,
+      "cache_read": 0.2
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-01",
+     "release_date": "2026-02-19"
+    },
+    "gemini-3.1-pro-preview-customtools": {
+     "name": "Gemini 3.1 Pro Preview Custom Tools",
+     "family": "gemini-pro",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 2,
+      "output": 12,
+      "cache_read": 0.2
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-01",
+     "release_date": "2026-02-19"
+    },
+    "gemini-3.5-flash": {
+     "name": "Gemini 3.5 Flash",
+     "family": "gemini-flash",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 1.5,
+      "output": 9,
+      "cache_read": 0.15
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "minimal",
+       "low",
+       "medium",
+       "high"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-01",
+     "release_date": "2026-05-19",
+     "deprecated": true
+    },
+    "gemini-3.5-flash-lite": {
+     "name": "Gemini 3.5 Flash Lite",
+     "family": "gemini-flash-lite",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.3,
+      "output": 2.5,
+      "cache_read": 0.03
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "minimal",
+       "low",
+       "medium",
+       "high"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-03",
+     "release_date": "2026-07-21"
+    },
+    "gemini-3.6-flash": {
+     "name": "Gemini 3.6 Flash",
+     "family": "gemini-flash",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.75,
+      "output": 3.75,
+      "cache_read": 0.075
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "minimal",
+       "low",
+       "medium",
+       "high"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-03",
+     "release_date": "2026-07-21"
+    },
+    "gemini-3.7-flash": {
+     "name": "Gemini 3.7 Flash",
+     "family": "gemini-flash",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.75,
+      "output": 3.75,
+      "cache_read": 0.075
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-03",
+     "release_date": "2026-08-13",
+     "deprecated": true
+    },
+    "gemini-3.8-flash": {
+     "name": "Gemini 3.8 Flash",
+     "family": "gemini-flash",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.75,
+      "output": 3.75,
+      "cache_read": 0.075
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ],
+      "prompt_cache": true
+     },
+     "release_date": "2026-09-02"
+    },
+    "gemini-4-argon": {
+     "name": "Gemini 4 Argon",
+     "family": "gemini",
+     "context_window": 1048576,
+     "max_output_tokens": 32768,
+     "pricing": {
+      "input": 4,
+      "output": 20,
+      "cache_read": 0.2
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-03",
+     "release_date": "2026-10-13",
+     "deprecated": true
+    },
+    "gemini-4-carbon": {
+     "name": "Gemini 4 Carbon",
+     "family": "gemini",
+     "context_window": 1048576,
+     "max_output_tokens": 32768,
+     "pricing": {
+      "input": 4,
+      "output": 20,
+      "cache_read": 0.2
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-03",
+     "release_date": "2026-11-10"
+    },
+    "gemini-4-hydrogen": {
+     "name": "Gemini 4 Hydrogen",
+     "family": "gemini",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.075
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-03",
+     "release_date": "2026-11-12"
+    },
+    "gemini-4-neon": {
+     "name": "Gemini 4 Neon",
+     "family": "gemini",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 3,
+      "output": 15,
+      "cache_read": 0.15
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-03",
+     "release_date": "2026-11-18"
+    },
+    "gemini-flash-latest": {
+     "name": "Gemini Flash Latest",
+     "family": "gemini-flash",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.75,
+      "output": 3.75,
+      "cache_read": 0.075
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ],
+      "prompt_cache": true
+     },
+     "release_date": "2026-09-02"
+    },
+    "gemini-flash-lite-latest": {
+     "name": "Gemini Flash-Lite Latest",
+     "family": "gemini-flash-lite",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.3,
+      "output": 2.5,
+      "cache_read": 0.03
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "minimal",
+       "low",
+       "medium",
+       "high"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2026-03",
+     "release_date": "2026-07-21"
+    },
+    "gemini-pro-latest": {
+     "name": "Gemini Pro Latest",
+     "family": "gemini-pro",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 2,
+      "output": 12,
+      "cache_read": 0.2
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-01",
+     "release_date": "2026-02-19"
+    }
+   }
+  },
+  "deepseek": {
+   "name": "DeepSeek",
+   "api": "openai_chat",
+   "base_url": "https://api.deepseek.com/v1",
+   "api_key_env": [
+    "DEEPSEEK_API_KEY"
+   ],
+   "options": {
+    "cache_mode": "ImplicitPrefix",
+    "replay_reasoning_content": true
+   },
+   "models": {
+    "deepseek-flash": {
+     "name": "DeepSeek V4.1 Flash 1017",
+     "family": "deepseek-flash",
+     "context_window": 1048576,
+     "max_output_tokens": 393216,
+     "pricing": {
+      "input": 0.15,
+      "output": 0.6,
+      "cache_read": 0.003,
+      "reasoning": 0.6
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "high",
+       "max"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-05",
+     "release_date": "2026-10-17"
+    },
+    "deepseek-v4-flash": {
+     "name": "DeepSeek V4 Flash",
+     "family": "deepseek-flash",
+     "context_window": 1048576,
+     "max_output_tokens": 393216,
+     "pricing": {
+      "input": 0.15,
+      "output": 0.6,
+      "cache_read": 0.003,
+      "reasoning": 0.6
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "high",
+       "max"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-05",
+     "release_date": "2026-10-17",
+     "deprecated": true
+    },
+    "deepseek-v4-flash-vision-exp": {
+     "name": "DeepSeek V4 Flash Vision Exp",
+     "family": "deepseek-flash",
+     "context_window": 1048576,
+     "max_output_tokens": 393216,
+     "pricing": {
+      "input": 0.15,
+      "output": 0.6,
+      "cache_read": 0.003,
+      "reasoning": 0.6
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "high",
+       "max"
+      ],
+      "prompt_cache": true
+     },
+     "knowledge_cutoff": "2025-05",
+     "release_date": "2026-10-17",
+     "deprecated": true
+    },
+    "deepseek-v4-pro": {
+     "name": "DeepSeek V4 Pro",
+     "family": "deepseek-pro",
+     "context_window": 1048576,
+     "max_output_tokens": 393216,
+     "pricing": {
+      "input": 0.66,
+      "output": 1.98,
+      "cache_read": 0.022,
+      "reasoning": 1.98
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "high",
+       "max"
+      ],
+      "prompt_cache": true
+     },
+     "release_date": "2026-08-13"
+    }
+   }
+  },
+  "openrouter": {
+   "name": "OpenRouter",
+   "api": "openai_chat",
+   "base_url": "https://openrouter.ai/api/v1",
+   "api_key_env": [
+    "OPENROUTER_API_KEY"
+   ],
+   "options": {
+    "cache_mode": "ImplicitPrefix",
+    "replay_reasoning_details": true
+   },
+   "models": {
+    "anthropic/claude-fable-5": {
+     "name": "Claude Fable 5",
+     "family": "claude-fable",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 10,
+      "output": 50,
+      "cache_read": 1,
+      "cache_write": 12.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-01-31",
+     "release_date": "2026-06-09"
+    },
+    "anthropic/claude-fable-5.1": {
+     "name": "Claude Fable 5.1",
+     "family": "claude-fable",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 10,
+      "output": 50,
+      "cache_read": 0.25,
+      "cache_write": 12.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-06",
+     "release_date": "2026-09-01"
+    },
+    "anthropic/claude-fable-5.2": {
+     "name": "Claude Fable 5.2",
+     "family": "claude-fable",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 8,
+      "output": 40,
+      "cache_read": 0.2,
+      "cache_write": 10
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-06",
+     "release_date": "2026-11-09"
+    },
+    "anthropic/claude-haiku-4.5": {
+     "name": "Claude Haiku 4.5 (latest)",
+     "family": "claude-haiku",
+     "context_window": 200000,
+     "max_output_tokens": 64000,
+     "pricing": {
+      "input": 1,
+      "output": 5,
+      "cache_read": 0.1,
+      "cache_write": 1.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true
+     },
+     "knowledge_cutoff": "2025-02-28",
+     "release_date": "2025-10-15"
+    },
+    "anthropic/claude-haiku-5.5": {
+     "name": "Claude Haiku 5.5",
+     "family": "claude-haiku",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 0.1,
+      "output": 0.5,
+      "cache_read": 0.01,
+      "cache_write": 0.125
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-06",
+     "release_date": "2026-10-07"
+    },
+    "anthropic/claude-opus-4.6": {
+     "name": "Claude Opus 4.6",
+     "family": "claude-opus",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 5,
+      "output": 25,
+      "cache_read": 0.5,
+      "cache_write": 6.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2025-05-31",
+     "release_date": "2026-02-05"
+    },
+    "anthropic/claude-opus-4.7": {
+     "name": "Claude Opus 4.7",
+     "family": "claude-opus",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 5,
+      "output": 25,
+      "cache_read": 0.5,
+      "cache_write": 6.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-01-31",
+     "release_date": "2026-04-16"
+    },
+    "anthropic/claude-opus-4.8": {
+     "name": "Claude Opus 4.8",
+     "family": "claude-opus",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 5,
+      "output": 25,
+      "cache_read": 0.5,
+      "cache_write": 6.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-01",
+     "release_date": "2026-05-28"
+    },
+    "anthropic/claude-opus-5": {
+     "name": "Claude Opus 5",
+     "family": "claude-opus",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 5,
+      "output": 25,
+      "cache_read": 0.5,
+      "cache_write": 6.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-05",
+     "release_date": "2026-07-24"
+    },
+    "anthropic/claude-opus-5.5": {
+     "name": "Claude Opus 5.5",
+     "family": "claude-opus",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 4,
+      "output": 20,
+      "cache_read": 0.2,
+      "cache_write": 5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-06",
+     "release_date": "2026-09-22"
+    },
+    "anthropic/claude-sonnet-4.6": {
+     "name": "Claude Sonnet 4.6",
+     "family": "claude-sonnet",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 3,
+      "output": 15,
+      "cache_read": 0.3,
+      "cache_write": 3.75
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2025-08-31",
+     "release_date": "2026-02-17"
+    },
+    "anthropic/claude-sonnet-5": {
+     "name": "Claude Sonnet 5",
+     "family": "claude-sonnet",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 2,
+      "output": 10,
+      "cache_read": 0.2,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-01-31",
+     "release_date": "2026-06-30"
+    },
+    "anthropic/claude-sonnet-5.5": {
+     "name": "Claude Sonnet 5.5",
+     "family": "claude-sonnet",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 2,
+      "output": 10,
+      "cache_read": 0.1,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-06",
+     "release_date": "2026-09-28"
+    },
+    "deepseek/deepseek-v4-pro": {
+     "name": "DeepSeek V4 Pro",
+     "family": "deepseek-pro",
+     "context_window": 1048576,
+     "max_output_tokens": 393216,
+     "pricing": {
+      "input": 0.89,
+      "output": 1.5069,
+      "cache_read": 0.2
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "high",
+       "xhigh"
+      ]
+     },
+     "knowledge_cutoff": "2025-05",
+     "release_date": "2026-04-24"
+    },
+    "google/gemini-2.5-flash-lite": {
+     "name": "Gemini 2.5 Flash-Lite",
+     "family": "gemini-flash-lite",
+     "context_window": 1048576,
+     "max_output_tokens": 65535,
+     "pricing": {
+      "input": 0.1,
+      "output": 0.4,
+      "cache_read": 0.01,
+      "cache_write": 0.083333,
+      "reasoning": 0.4
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "audio",
+       "video",
+       "pdf"
+      ],
+      "temperature": true
+     },
+     "knowledge_cutoff": "2025-01",
+     "release_date": "2025-07-22"
+    },
+    "google/gemini-3-flash-preview": {
+     "name": "Gemini 3 Flash Preview",
+     "family": "gemini-flash",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.5,
+      "output": 3,
+      "cache_read": 0.05,
+      "cache_write": 0.083333,
+      "reasoning": 3
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "minimal",
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     "knowledge_cutoff": "2025-01",
+     "release_date": "2025-12-17"
+    },
+    "google/gemini-3.1-pro-preview": {
+     "name": "Gemini 3.1 Pro Preview",
+     "family": "gemini-pro",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 2,
+      "output": 12,
+      "cache_read": 0.2,
+      "cache_write": 0.375,
+      "reasoning": 12
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     "knowledge_cutoff": "2025-01",
+     "release_date": "2026-02-19"
+    },
+    "google/gemini-3.1-pro-preview-customtools": {
+     "name": "Gemini 3.1 Pro Preview Custom Tools",
+     "family": "gemini-pro",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 2,
+      "output": 12,
+      "cache_read": 0.2,
+      "cache_write": 0.375,
+      "reasoning": 12
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     "knowledge_cutoff": "2025-01",
+     "release_date": "2026-02-19"
+    },
+    "google/gemini-3.5-flash-lite": {
+     "name": "Gemini 3.5 Flash Lite",
+     "family": "gemini-flash-lite",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.3,
+      "output": 2.5,
+      "cache_read": 0.03,
+      "cache_write": 0.083333,
+      "reasoning": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "minimal",
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     "knowledge_cutoff": "2026-03",
+     "release_date": "2026-07-21"
+    },
+    "google/gemini-3.6-flash": {
+     "name": "Gemini 3.6 Flash",
+     "family": "gemini-flash",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.75,
+      "output": 3.75,
+      "cache_read": 0.075,
+      "cache_write": 0.041667,
+      "reasoning": 3.75
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "minimal",
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     "knowledge_cutoff": "2026-03",
+     "release_date": "2026-07-21"
+    },
+    "google/gemini-3.8-flash": {
+     "name": "Gemini 3.8 Flash",
+     "family": "gemini-flash",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.75,
+      "output": 3.75,
+      "cache_read": 0.075,
+      "cache_write": 0.041667,
+      "reasoning": 3.75
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     "release_date": "2026-09-02"
+    },
+    "google/gemini-4-carbon": {
+     "name": "Gemini 4 Carbon",
+     "family": "gemini",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 4,
+      "output": 20,
+      "cache_read": 0.2,
+      "cache_write": 0.375,
+      "reasoning": 20
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     "knowledge_cutoff": "2026-03",
+     "release_date": "2026-11-10"
+    },
+    "google/gemini-4-hydrogen": {
+     "name": "Gemini 4 Hydrogen",
+     "family": "gemini",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.075,
+      "cache_write": 0.083333,
+      "reasoning": 7.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ]
+     },
+     "knowledge_cutoff": "2026-03",
+     "release_date": "2026-11-12"
+    },
+    "google/gemini-4-neon": {
+     "name": "Gemini 4 Neon",
+     "family": "gemini",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 3,
+      "output": 15,
+      "cache_read": 0.15,
+      "cache_write": 0.083333,
+      "reasoning": 15
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ]
+     },
+     "knowledge_cutoff": "2026-03",
+     "release_date": "2026-11-18"
+    },
+    "openai/gpt-5.2": {
+     "name": "GPT-5.2",
+     "family": "gpt",
+     "context_window": 400000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 272000,
+     "pricing": {
+      "input": 1.75,
+      "output": 14,
+      "cache_read": 0.175
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "pdf",
+       "image",
+       "text"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ]
+     },
+     "knowledge_cutoff": "2025-08-31",
+     "release_date": "2025-12-11"
+    },
+    "openai/gpt-5.2-pro": {
+     "name": "GPT-5.2 Pro",
+     "family": "gpt-pro",
+     "context_window": 400000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 272000,
+     "pricing": {
+      "input": 21,
+      "output": 168
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "image",
+       "text",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "medium",
+       "high",
+       "xhigh"
+      ]
+     },
+     "knowledge_cutoff": "2025-08-31",
+     "release_date": "2025-12-11"
+    },
+    "openai/gpt-5.4": {
+     "name": "GPT-5.4",
+     "family": "gpt",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 2.5,
+      "output": 15,
+      "cache_read": 0.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ]
+     },
+     "knowledge_cutoff": "2025-08-31",
+     "release_date": "2026-03-05"
+    },
+    "openai/gpt-5.4-mini": {
+     "name": "GPT-5.4 mini",
+     "family": "gpt-mini",
+     "context_window": 400000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 272000,
+     "pricing": {
+      "input": 0.75,
+      "output": 4.5,
+      "cache_read": 0.075
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "pdf",
+       "image",
+       "text"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ]
+     },
+     "knowledge_cutoff": "2025-08-31",
+     "release_date": "2026-03-17"
+    },
+    "openai/gpt-5.4-pro": {
+     "name": "GPT-5.4 Pro",
+     "family": "gpt-pro",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 30,
+      "output": 180
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "medium",
+       "high",
+       "xhigh"
+      ]
+     },
+     "knowledge_cutoff": "2025-08-31",
+     "release_date": "2026-03-05"
+    },
+    "openai/gpt-5.5": {
+     "name": "GPT-5.5",
+     "family": "gpt",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 5,
+      "output": 30,
+      "cache_read": 0.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ]
+     },
+     "knowledge_cutoff": "2025-12-01",
+     "release_date": "2026-04-23"
+    },
+    "openai/gpt-5.5-pro": {
+     "name": "GPT-5.5 Pro",
+     "family": "gpt-pro",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 30,
+      "output": 180
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "medium",
+       "high",
+       "xhigh"
+      ]
+     },
+     "knowledge_cutoff": "2025-12-01",
+     "release_date": "2026-04-23"
+    },
+    "openai/gpt-5.6-luna": {
+     "name": "GPT-5.6 Luna",
+     "family": "gpt-luna",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 0.2,
+      "output": 1.2,
+      "cache_read": 0.02,
+      "cache_write": 0.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-02-16",
+     "release_date": "2026-07-09"
+    },
+    "openai/gpt-5.6-sol": {
+     "name": "GPT-5.6 Sol",
+     "family": "gpt-sol",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 5,
+      "output": 30,
+      "cache_read": 0.5,
+      "cache_write": 6.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-02-16",
+     "release_date": "2026-07-09"
+    },
+    "openai/gpt-5.6-terra": {
+     "name": "GPT-5.6 Terra",
+     "family": "gpt-terra",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 2,
+      "output": 12,
+      "cache_read": 0.2,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-02-16",
+     "release_date": "2026-07-09"
+    },
+    "openai/gpt-6-astra": {
+     "name": "GPT-6 Astra",
+     "family": "gpt-astra",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 10,
+      "output": 50,
+      "cache_read": 1,
+      "cache_write": 12.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-04-30",
+     "release_date": "2026-09-04"
+    },
+    "openai/gpt-6-luna": {
+     "name": "GPT-6 Luna",
+     "family": "gpt-luna",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 0.1,
+      "output": 0.5,
+      "cache_read": 0.01,
+      "cache_write": 0.125
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-05-18",
+     "release_date": "2026-09-22"
+    },
+    "openai/gpt-6-sol": {
+     "name": "GPT-6 Sol",
+     "family": "gpt-sol",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 2,
+      "output": 10,
+      "cache_read": 0.2,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-04-20",
+     "release_date": "2026-09-22"
+    },
+    "openai/gpt-6.1-sol": {
+     "name": "GPT-6.1 Sol",
+     "family": "gpt-sol",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 2,
+      "output": 10,
+      "cache_read": 0.1,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-04-30",
+     "release_date": "2026-09-29"
+    },
+    "openai/gpt-6.1-terra": {
+     "name": "GPT-6.1 Terra",
+     "family": "gpt-terra",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 1,
+      "output": 5,
+      "cache_read": 0.05,
+      "cache_write": 1.25
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-06-01",
+     "release_date": "2026-10-26"
+    },
+    "openai/gpt-6.2-astra": {
+     "name": "GPT-6.2 Astra",
+     "family": "gpt-astra",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 8,
+      "output": 40,
+      "cache_read": 0.4,
+      "cache_write": 10
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-05-18",
+     "release_date": "2026-11-17"
+    },
+    "openai/gpt-6.2-sol": {
+     "name": "GPT-6.2 Sol",
+     "family": "gpt-sol",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 2,
+      "output": 10,
+      "cache_read": 0.1,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-06-01",
+     "release_date": "2026-11-17"
+    },
+    "openai/gpt-6.3-astra": {
+     "name": "GPT-6.3 Astra",
+     "family": "gpt-astra",
+     "context_window": 1050000,
+     "max_output_tokens": 128000,
+     "max_input_tokens": 922000,
+     "pricing": {
+      "input": 8,
+      "output": 40,
+      "cache_read": 0.4,
+      "cache_write": 10
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf",
+       "audio"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-05-18",
+     "release_date": "2026-12-11"
+    }
+   }
+  },
+  "groq": {
+   "name": "Groq",
+   "api": "openai_chat",
+   "base_url": "https://api.groq.com/openai/v1",
+   "api_key_env": [
+    "GROQ_API_KEY"
+   ],
+   "options": {
+    "cache_mode": "ImplicitPrefix",
+    "max_tokens_field": "max_completion_tokens"
+   },
+   "models": {
+    "llama-3.1-8b-instant": {
+     "name": "Llama 3.1 8B",
+     "family": "llama",
+     "context_window": 131072,
+     "max_output_tokens": 131072,
+     "pricing": {
+      "input": 0.05,
+      "output": 0.08
+     },
+     "capabilities": {
+      "reasoning": false,
+      "tool_call": true,
+      "structured_output": false,
+      "input_modalities": [
+       "text"
+      ],
+      "temperature": true
+     },
+     "knowledge_cutoff": "2023-12",
+     "release_date": "2024-07-23",
+     "deprecated": true
+    },
+    "llama-3.3-70b-versatile": {
+     "name": "Llama 3.3 70B",
+     "family": "llama",
+     "context_window": 131072,
+     "max_output_tokens": 32768,
+     "pricing": {
+      "input": 0.59,
+      "output": 0.79
+     },
+     "capabilities": {
+      "reasoning": false,
+      "tool_call": true,
+      "structured_output": false,
+      "input_modalities": [
+       "text"
+      ],
+      "temperature": true
+     },
+     "knowledge_cutoff": "2023-12",
+     "release_date": "2024-12-06",
+     "deprecated": true
+    },
+    "openai/gpt-oss-120b": {
+     "name": "GPT OSS 120B",
+     "family": "gpt-oss",
+     "context_window": 131072,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.33,
+      "output": 0.71,
+      "cache_read": 0.17
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     "knowledge_cutoff": "2024-06",
+     "release_date": "2025-08-05"
+    },
+    "openai/gpt-oss-20b": {
+     "name": "GPT OSS 20B",
+     "family": "gpt-oss",
+     "context_window": 131072,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.17,
+      "output": 0.36,
+      "cache_read": 0.09
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     "knowledge_cutoff": "2024-06",
+     "release_date": "2025-08-05"
+    },
+    "openai/gpt-oss-safeguard-20b": {
+     "name": "Safety GPT OSS 20B",
+     "family": "gpt-oss-safeguard",
+     "context_window": 131072,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 0.17,
+      "output": 0.36,
+      "cache_read": 0.09
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     "release_date": "2025-10-29"
+    },
+    "qwen/qwen3.8-27b": {
+     "name": "Qwen3.8 27B",
+     "family": "qwen",
+     "context_window": 131072,
+     "max_output_tokens": 16384,
+     "pricing": {
+      "input": 0.8,
+      "output": 4
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "medium",
+       "high",
+       "default"
+      ]
+     },
+     "release_date": "2026-08-14"
+    }
+   }
+  },
+  "ollama": {
+   "name": "Ollama",
+   "api": "openai_chat",
+   "base_url": "http://127.0.0.1:11434/v1",
+   "base_url_env": [
+    "OLLAMA_URL"
+   ],
+   "requires_api_key": false,
+   "local": true,
+   "options": {
+    "cache_mode": "LocalSlot"
+   },
+   "model_defaults": {
+    "pricing": {
+     "input": 0,
+     "output": 0,
+     "cache_read": 0,
+     "cache_write": 0
+    },
+    "capabilities": {
+     "mid_convo_system": false,
+     "structured_output": false
+    }
+   },
+   "models": {}
+  },
+  "llama_cpp": {
+   "name": "llama.cpp server",
+   "aliases": [
+    "llama-cpp",
+    "llamacpp"
+   ],
+   "api": "openai_chat",
+   "base_url": "http://127.0.0.1:8080/v1",
+   "base_url_env": [
+    "LLAMA_CPP_URL"
+   ],
+   "requires_api_key": false,
+   "local": true,
+   "options": {
+    "cache_mode": "LocalSlot",
+    "cache_prompt": true
+   },
+   "model_defaults": {
+    "pricing": {
+     "input": 0,
+     "output": 0,
+     "cache_read": 0,
+     "cache_write": 0
+    },
+    "capabilities": {
+     "mid_convo_system": false,
+     "structured_output": false
+    }
+   },
+   "models": {}
+  },
+  "vllm": {
+   "name": "vLLM",
+   "api": "openai_chat",
+   "base_url": "http://127.0.0.1:8000/v1",
+   "base_url_env": [
+    "VLLM_URL"
+   ],
+   "api_key_env": [
+    "VLLM_API_KEY"
+   ],
+   "requires_api_key": false,
+   "local": true,
+   "options": {
+    "cache_mode": "LocalSlot"
+   },
+   "model_defaults": {
+    "pricing": {
+     "input": 0,
+     "output": 0,
+     "cache_read": 0,
+     "cache_write": 0
+    },
+    "capabilities": {
+     "mid_convo_system": false,
+     "structured_output": false
+    }
+   },
+   "models": {}
+  }
+ }
+}

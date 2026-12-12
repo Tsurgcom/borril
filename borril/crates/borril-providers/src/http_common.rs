@@ -1,0 +1,1351 @@
+use crate::sse::{SseEvent, SseParser};
+use crate::{ProviderError, ProviderEvent, ProviderEventStream};
+use borril_kernel::{ContextFragment, FragmentKind, ProjectedRequest, StopReason, TokenUsage};
+use futures::StreamExt;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_IDLE_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpTransportConfig {
+    pub connect_timeout: Duration,
+    pub idle_stream_timeout: Duration,
+    pub pool_idle_timeout: Duration,
+    pub tcp_keepalive: Duration,
+}
+
+impl Default for HttpTransportConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            idle_stream_timeout: DEFAULT_IDLE_STREAM_TIMEOUT,
+            pool_idle_timeout: Duration::from_secs(90),
+            tcp_keepalive: Duration::from_secs(30),
+        }
+    }
+}
+
+pub fn try_build_http_client(cfg: &HttpTransportConfig) -> Result<reqwest::Client, ProviderError> {
+    reqwest::Client::builder()
+        .connect_timeout(cfg.connect_timeout)
+        .pool_idle_timeout(cfg.pool_idle_timeout)
+        .tcp_keepalive(cfg.tcp_keepalive)
+        .build()
+        .map_err(|e| ProviderError::TransientNetwork {
+            detail: format!("failed to build HTTP client: {e}"),
+        })
+}
+
+pub fn build_http_client() -> reqwest::Client {
+    try_build_http_client(&HttpTransportConfig::default())
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+pub fn build_auth_header_value(
+    raw_key: &str,
+    prefix: &str,
+) -> Result<Option<HeaderValue>, ProviderError> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let combined = if prefix.is_empty() {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(format!("{prefix}{trimmed}"))
+    };
+    HeaderValue::from_str(&combined)
+        .map(Some)
+        .map_err(|e| ProviderError::AuthFatal {
+            detail: format!("invalid API key header value: {e}"),
+        })
+}
+
+pub fn redact_headers(pairs: &[(String, String)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(k, v)| {
+            let low = k.to_ascii_lowercase();
+            let sensitive = matches!(
+                low.as_str(),
+                "authorization"
+                    | "proxy-authorization"
+                    | "x-api-key"
+                    | "api-key"
+                    | "cookie"
+                    | "set-cookie"
+            ) || low.contains("token")
+                || low.contains("secret")
+                || low.contains("key");
+            if sensitive {
+                (k.clone(), "<redacted>".into())
+            } else {
+                (k.clone(), v.clone())
+            }
+        })
+        .collect()
+}
+
+pub fn redact_secret(secret: &str) -> &'static str {
+    if secret.trim().is_empty() {
+        "<empty>"
+    } else {
+        "<redacted>"
+    }
+}
+
+pub fn truncated_tool_args(raw: &str) -> Value {
+    json!({ "_truncated_raw": raw })
+}
+
+pub fn parse_tool_arguments(raw: &str) -> Value {
+    if raw.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(raw).unwrap_or_else(|_| truncated_tool_args(raw))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamControl {
+    Continue,
+    Finished { completed_ok: bool },
+}
+
+pub trait SseDialectHandler: Send + 'static {
+    fn handle_event(&mut self, ev: SseEvent, out: &mut Vec<ProviderEvent>) -> StreamControl;
+
+    fn current_usage(&self) -> TokenUsage;
+
+    fn on_terminal(&mut self, _completed_ok: bool) {}
+}
+
+fn is_terminal_event(ev: &ProviderEvent) -> bool {
+    matches!(
+        ev,
+        ProviderEvent::Completed { .. } | ProviderEvent::Error(_)
+    )
+}
+
+async fn send_ev_cancellable(
+    tx: &mpsc::Sender<ProviderEvent>,
+    cancel: &CancellationToken,
+    ev: ProviderEvent,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        res = tx.send(ev) => res.is_ok(),
+    }
+}
+
+pub fn drive_sse_stream<H: SseDialectHandler>(
+    resp: reqwest::Response,
+    cancel: CancellationToken,
+    idle_timeout: Duration,
+    mut handler: H,
+) -> ProviderEventStream {
+    let (tx, rx) = mpsc::channel::<ProviderEvent>(64);
+    let mut byte_stream = resp.bytes_stream();
+
+    tokio::spawn(async move {
+        let mut parser = SseParser::default();
+        let mut pending: Vec<ProviderEvent> = Vec::new();
+        let mut terminal_emitted = false;
+
+        macro_rules! emit_aborted {
+            () => {{
+                if !terminal_emitted {
+                    let _ = tx
+                        .send(ProviderEvent::Completed {
+                            stop_reason: StopReason::Aborted,
+                            usage: handler.current_usage(),
+                        })
+                        .await;
+                    handler.on_terminal(false);
+                }
+                return;
+            }};
+        }
+
+        macro_rules! emit_error {
+            ($err:expr) => {{
+                if !terminal_emitted {
+                    let _ = tx.send(ProviderEvent::Error($err)).await;
+                    handler.on_terminal(false);
+                }
+                return;
+            }};
+        }
+
+        macro_rules! process_sse_events {
+            ($events:expr) => {
+                for sse in $events {
+                    pending.clear();
+                    let ctrl = handler.handle_event(sse, &mut pending);
+                    for ev in pending.drain(..) {
+                        if is_terminal_event(&ev) {
+                            if terminal_emitted {
+                                continue;
+                            }
+                            terminal_emitted = true;
+                            let _ = tx.send(ev).await;
+                        } else if !send_ev_cancellable(&tx, &cancel, ev).await {
+                            if cancel.is_cancelled() {
+                                emit_aborted!();
+                            }
+                            handler.on_terminal(false);
+                            return;
+                        }
+                    }
+                    if let StreamControl::Finished { completed_ok } = ctrl {
+                        if !terminal_emitted {
+                            let _ = tx
+                                .send(ProviderEvent::Error(ProviderError::TransientNetwork {
+                                    detail:
+                                        "stream handler finished without emitting terminal event"
+                                            .into(),
+                                }))
+                                .await;
+                            handler.on_terminal(false);
+                        } else {
+                            handler.on_terminal(completed_ok);
+                        }
+                        return;
+                    }
+                }
+            };
+        }
+
+        loop {
+            let next_chunk = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    emit_aborted!();
+                }
+                timed = tokio::time::timeout(idle_timeout, byte_stream.next()) => {
+                    match timed {
+                        Ok(chunk) => chunk,
+                        Err(_) => {
+                            emit_error!(ProviderError::TransientNetwork {
+                                detail: format!(
+                                    "stream idle timeout after {}ms without receiving data",
+                                    idle_timeout.as_millis()
+                                ),
+                            });
+                        }
+                    }
+                }
+            };
+
+            match next_chunk {
+                Some(Ok(bytes)) => match parser.push_checked(&bytes) {
+                    Ok(events) => process_sse_events!(events),
+                    Err(e) => {
+                        emit_error!(ProviderError::TransientNetwork {
+                            detail: e.to_string(),
+                        });
+                    }
+                },
+                Some(Err(e)) => {
+                    emit_error!(ProviderError::TransientNetwork {
+                        detail: e.to_string(),
+                    });
+                }
+                None => break,
+            }
+        }
+
+        let tail = parser.finish();
+        process_sse_events!(tail);
+
+        emit_error!(ProviderError::TransientNetwork {
+            detail: "stream ended before terminal event".into(),
+        });
+    });
+
+    let stream = futures::stream::unfold(
+        rx,
+        |mut rx| async move { rx.recv().await.map(|ev| (ev, rx)) },
+    );
+    Box::pin(stream)
+}
+
+pub async fn send_post_json(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &HeaderMap,
+    body: &Value,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, ProviderError> {
+    let req_builder = client.post(url).headers(headers.clone()).json(body);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            Err(ProviderError::TransientNetwork {
+                detail: "cancelled before HTTP response".into(),
+            })
+        }
+        res = req_builder.send() => {
+            res.map_err(|e| ProviderError::TransientNetwork { detail: e.to_string() })
+        }
+    }
+}
+
+pub async fn read_error_body(
+    resp: reqwest::Response,
+    cancel: &CancellationToken,
+) -> Result<String, ProviderError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            Err(ProviderError::TransientNetwork {
+                detail: "cancelled reading error body".into(),
+            })
+        }
+        text = resp.text() => Ok(text.unwrap_or_default()),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreparedImage {
+    Ready {
+        media_type: String,
+        data_or_url: String,
+        is_url: bool,
+    },
+    OmittedPlaceholder(String),
+}
+
+const SUPPORTED_IMAGE_MEDIA_TYPES: &[&str] =
+    &["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+pub fn prepare_image_block(media_type: &str, data_or_url: &str, max_bytes: usize) -> PreparedImage {
+    let normalized_media = media_type.trim().to_ascii_lowercase();
+    if !SUPPORTED_IMAGE_MEDIA_TYPES.contains(&normalized_media.as_str()) {
+        return PreparedImage::OmittedPlaceholder(format!(
+            "image content omitted because media type '{media_type}' is not supported; supported formats are image/png, image/jpeg, image/webp, and image/gif"
+        ));
+    }
+
+    let trimmed = data_or_url.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return PreparedImage::Ready {
+            media_type: normalized_media,
+            data_or_url: trimmed.to_string(),
+            is_url: true,
+        };
+    }
+
+    let raw_b64 = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        match trimmed[5..].split_once(',') {
+            Some((meta, payload)) if meta.to_ascii_lowercase().ends_with(";base64") => {
+                payload.trim()
+            }
+            _ => {
+                return PreparedImage::OmittedPlaceholder(
+                    "image content omitted because the data URL did not contain valid base64"
+                        .into(),
+                );
+            }
+        }
+    } else {
+        trimmed
+    };
+
+    let cleaned: Cow<'_, str> = if raw_b64.contains(['\r', '\n']) {
+        Cow::Owned(
+            raw_b64
+                .chars()
+                .filter(|&c| c != '\r' && c != '\n')
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(raw_b64)
+    };
+
+    if !is_valid_base64(&cleaned) {
+        return PreparedImage::OmittedPlaceholder(
+            "image content omitted because the base64 payload was empty or invalid".into(),
+        );
+    }
+
+    let decoded_estimate = cleaned.len().saturating_mul(3) / 4;
+    if decoded_estimate > max_bytes {
+        return PreparedImage::OmittedPlaceholder(
+            "image content omitted because it exceeded the supported size limit; use a smaller image"
+                .into(),
+        );
+    }
+
+    PreparedImage::Ready {
+        media_type: normalized_media,
+        data_or_url: cleaned.into_owned(),
+        is_url: false,
+    }
+}
+
+fn is_valid_base64(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let mut saw_pad = false;
+    let mut pad_count = 0usize;
+    for &b in bytes {
+        if b == b'=' {
+            saw_pad = true;
+            pad_count += 1;
+            if pad_count > 2 {
+                return false;
+            }
+        } else {
+            if saw_pad {
+                return false;
+            }
+            if !(b.is_ascii_alphanumeric() || b == b'+' || b == b'/') {
+                return false;
+            }
+        }
+    }
+    pad_count < bytes.len()
+}
+
+pub fn strip_data_url_base64(data: &str) -> &str {
+    let trimmed = data.trim();
+    if trimmed.len() >= 5
+        && trimmed[..5].eq_ignore_ascii_case("data:")
+        && let Some((meta, payload)) = trimmed[5..].split_once(',')
+        && meta.to_ascii_lowercase().ends_with(";base64")
+    {
+        return payload.trim();
+    }
+    trimmed
+}
+
+pub fn insert_header_pairs(headers: &mut HeaderMap, pairs: &[(String, String)]) {
+    for (k, v) in pairs {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.trim().as_bytes()),
+            HeaderValue::from_str(v.trim()),
+        ) {
+            headers.insert(name, val);
+        }
+    }
+}
+
+pub fn format_value_text(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+pub fn render_fragment_text(frag: &ContextFragment) -> String {
+    match frag.kind {
+        FragmentKind::HostTruthDiff => format!("Updated host state: {}", frag.text),
+        FragmentKind::ProfileUpdate => format!("Core profile updated: {}", frag.text),
+        FragmentKind::TurnAborted
+        | FragmentKind::GateFeedback
+        | FragmentKind::VaultRecall
+        | FragmentKind::CompactionSummary
+        | FragmentKind::CurrentTime
+        | FragmentKind::Custom(_) => frag.text.clone(),
+    }
+}
+
+pub fn render_compaction_summary(summary: &str) -> Option<String> {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "<compaction_summary>\n{trimmed}\n</compaction_summary>"
+    ))
+}
+
+pub fn render_recalled_context(fragments: &[ContextFragment]) -> Option<String> {
+    if fragments.is_empty() {
+        return None;
+    }
+    let mut out = String::from("<recalled_memory>\n");
+    let mut wrote_any = false;
+    for frag in fragments {
+        let text = render_fragment_text(frag);
+        if text.trim().is_empty() {
+            continue;
+        }
+        wrote_any = true;
+        out.push_str(&text);
+        if !text.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    if !wrote_any {
+        return None;
+    }
+    out.push_str("</recalled_memory>");
+    Some(out)
+}
+
+pub fn render_layer1_system(req: &ProjectedRequest) -> String {
+    let mut out = String::new();
+    out.push_str(&req.layer1_persona);
+
+    if !req.layer1_pinned_skills.is_empty() {
+        out.push_str("\n\n<pinned_skills>\n");
+        for sk in &req.layer1_pinned_skills {
+            out.push_str(&format!("## Skill: {}\n", sk.id));
+            if let Some(body) = &sk.body_md {
+                out.push_str(body);
+                out.push('\n');
+            } else {
+                out.push_str(&sk.summary);
+                out.push('\n');
+            }
+        }
+        out.push_str("</pinned_skills>");
+    }
+
+    if !req.layer1_available_skills.is_empty() {
+        out.push_str("\n\n<available_skills>\n");
+        for sk in &req.layer1_available_skills {
+            out.push_str(&format!("- {}: {}\n", sk.id, sk.summary));
+        }
+        out.push_str("</available_skills>");
+    }
+
+    if !req.layer1_deferred_tool_catalog.is_empty() {
+        out.push_str("\n\n<deferred_tools>\nThe following tools are available on demand via `borril_tool_search`:\n");
+        for (name, desc) in &req.layer1_deferred_tool_catalog {
+            out.push_str(&format!("- {name}: {desc}\n"));
+        }
+        out.push_str("</deferred_tools>");
+    }
+
+    if let Some(schema) = &req.layer1_output_schema {
+        out.push_str("\n\n<port_output_schema>\n");
+        out.push_str(&serde_json::to_string(schema).unwrap_or_default());
+        out.push_str("\n</port_output_schema>");
+    }
+
+    out
+}
+
+pub fn render_user_message_text(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => {
+            if let Some(payload) = map.get("payload") {
+                match payload {
+                    Value::String(s) => return s.clone(),
+                    Value::Object(pmap) if pmap.len() == 1 => {
+                        for key in ["message", "question", "prompt", "text", "input"] {
+                            if let Some(Value::String(s)) = pmap.get(key) {
+                                return s.clone();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return serde_json::to_string(payload).unwrap_or_default();
+            }
+            let mut stripped = map.clone();
+            stripped.remove("attachments");
+            if stripped.len() == 1 {
+                for key in ["message", "question", "prompt", "text", "input"] {
+                    if let Some(Value::String(s)) = stripped.get(key) {
+                        return s.clone();
+                    }
+                }
+            }
+            serde_json::to_string(&Value::Object(stripped)).unwrap_or_default()
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+pub fn render_system_delta_text(val: &Value) -> String {
+    if let Some(notice) = val.get("notice").and_then(|v| v.as_str()) {
+        return notice.to_string();
+    }
+    if let Some(diff) = val.get("host_truth_diff") {
+        return format!(
+            "Updated host state: {}",
+            serde_json::to_string(diff).unwrap_or_default()
+        );
+    }
+    if let Some(patch) = val.get("core_profile_update") {
+        return format!(
+            "Core profile updated: {}",
+            serde_json::to_string(patch).unwrap_or_default()
+        );
+    }
+    match val {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+pub fn render_layer2_epoch(req: &ProjectedRequest) -> Option<String> {
+    let has_profile = !req.layer2_core_profile.slots.is_empty();
+    let has_truth = match &req.layer2_host_truth_baseline {
+        Value::Null => false,
+        Value::Object(m) => !m.is_empty(),
+        _ => true,
+    };
+    if !has_profile && !has_truth {
+        return None;
+    }
+
+    let mut out = String::new();
+    if has_profile {
+        out.push_str("<core_profile>\n");
+        out.push_str(&serde_json::to_string(&req.layer2_core_profile).unwrap_or_default());
+        out.push_str("\n</core_profile>");
+    }
+    if has_truth {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("<host_truth_baseline>\n");
+        out.push_str(&serde_json::to_string(&req.layer2_host_truth_baseline).unwrap_or_default());
+        out.push_str("\n</host_truth_baseline>");
+    }
+    Some(out)
+}
+
+pub fn prepare_strict_json_schema(schema: &Value) -> Option<Value> {
+    let obj = schema.as_object()?;
+    if obj.get("type").and_then(|v| v.as_str()) != Some("object") {
+        return None;
+    }
+    if obj.contains_key("anyOf") || obj.contains_key("oneOf") || obj.contains_key("allOf") {
+        return None;
+    }
+    let props = obj.get("properties").and_then(|v| v.as_object())?;
+    if props.is_empty() {
+        return None;
+    }
+    let mut cloned = schema.clone();
+    if normalize_strict_schema_node(&mut cloned) {
+        Some(cloned)
+    } else {
+        None
+    }
+}
+
+fn is_object_schema(map: &serde_json::Map<String, Value>) -> bool {
+    match map.get("type") {
+        Some(Value::String(s)) if s == "object" => true,
+        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some("object")),
+        None => map.contains_key("properties"),
+        _ => false,
+    }
+}
+
+fn normalize_strict_schema_node(val: &mut Value) -> bool {
+    let Some(map) = val.as_object_mut() else {
+        return true;
+    };
+
+    if is_object_schema(map) {
+        match map.get("additionalProperties") {
+            Some(Value::Bool(false)) => {}
+            Some(_) => return false,
+            None => {
+                map.insert("additionalProperties".into(), Value::Bool(false));
+            }
+        }
+
+        if let Some(props) = map.get("properties").and_then(Value::as_object) {
+            if !props.is_empty() {
+                let required_set: HashSet<&str> = map
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                for prop_name in props.keys() {
+                    if !required_set.contains(prop_name.as_str()) {
+                        return false;
+                    }
+                }
+            } else if !map.contains_key("required") {
+                map.insert("required".into(), Value::Array(Vec::new()));
+            }
+        } else {
+            return false;
+        }
+    }
+
+    if let Some(props) = map.get_mut("properties").and_then(Value::as_object_mut) {
+        for sub in props.values_mut() {
+            if !normalize_strict_schema_node(sub) {
+                return false;
+            }
+        }
+    }
+
+    if let Some(items) = map.get_mut("items") {
+        match items {
+            Value::Array(arr) => {
+                for sub in arr.iter_mut() {
+                    if !normalize_strict_schema_node(sub) {
+                        return false;
+                    }
+                }
+            }
+            other => {
+                if !normalize_strict_schema_node(other) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    for arr_key in ["prefixItems", "anyOf", "oneOf", "allOf"] {
+        if let Some(arr) = map.get_mut(arr_key).and_then(Value::as_array_mut) {
+            for sub in arr.iter_mut() {
+                if !normalize_strict_schema_node(sub) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    for defs_key in ["$defs", "definitions"] {
+        if let Some(defs) = map.get_mut(defs_key).and_then(Value::as_object_mut) {
+            for sub in defs.values_mut() {
+                if !normalize_strict_schema_node(sub) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
+}
+
+pub fn is_quota_or_billing_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const QUOTA_PATTERNS: &[&str] = &[
+        "insufficient_quota",
+        "out of budget",
+        "quota exceeded",
+        "billing",
+        "gousagelimiterror",
+        "freeusagelimiterror",
+        "monthly usage limit reached",
+        "available balance",
+        "subscription_sharing_usage_limit_exceeded",
+        "subscription_sharing_workplace_individual_usage_limit_exceeded",
+        "monthly google ai ultra allowance reached",
+        "is not available on the google ai ultra plan",
+        "credit balance is too low",
+    ];
+    if QUOTA_PATTERNS.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    if let Some(pos) = lower.find("\"code\"") {
+        let rest = &lower[pos + 6..];
+        let trimmed = rest.trim_start_matches([' ', '\t', ':', '"']);
+        if trimmed.starts_with("1308") && !trimmed.as_bytes().get(4).is_some_and(u8::is_ascii_digit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_context_overflow_text(status_code: Option<u16>, text: &str) -> bool {
+    if status_code == Some(413) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+
+    if lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.starts_with("throttling error:")
+        || lower.starts_with("service unavailable:")
+    {
+        return false;
+    }
+
+    const OVERFLOW_SUBSTRINGS: &[&str] = &[
+        "prompt is too long",
+        "prompt too long",
+        "prompt exceeds max length",
+        "input is too long for requested model",
+        "exceeds the context window",
+        "exceeds the model's maximum context length",
+        "exceeds model's maximum context length",
+        "exceeds maximum context length",
+        "context window exceeded",
+        "maximum prompt length is ",
+        "reduce the length of the messages",
+        "maximum context length is ",
+        "exceeds the maximum allowed input length",
+        "exceeds maximum allowed input length",
+        "is longer than the model's context length",
+        "is longer than the models context length",
+        "exceeds the limit of ",
+        "exceeds the available context size",
+        "greater than the context length",
+        "context window exceeds limit",
+        "exceeded model token limit",
+        "model_context_window_exceeded",
+        "exceeded max context length",
+        "range of input length should be",
+        "context_length_exceeded",
+        "context length exceeded",
+        "too many tokens",
+        "token limit exceeded",
+    ];
+    if OVERFLOW_SUBSTRINGS.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+
+    if contains_identifier(&lower, "request_too_large") {
+        return true;
+    }
+
+    if lower.contains("input token count") && lower.contains("exceeds the maximum") {
+        return true;
+    }
+
+    if lower.contains("decoded body exceeds ") && lower.contains(" bytes") {
+        return true;
+    }
+
+    if lower.contains("too large for model with ") && lower.contains("maximum context length") {
+        return true;
+    }
+
+    if lower.contains("prompt has ") && lower.contains("configured context size is ") {
+        return true;
+    }
+
+    false
+}
+
+fn contains_identifier(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !is_ident_byte(bytes[abs - 1]);
+        let right = abs + needle.len();
+        let right_ok = right == bytes.len() || !is_ident_byte(bytes[right]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + needle.len();
+    }
+    false
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_content_filter_text(lower: &str) -> bool {
+    lower.contains("content_filter")
+        || lower.contains("content_policy_violation")
+        || lower.contains("content policy")
+        || lower.contains("blocked by safety")
+        || lower.contains("safety_filter")
+        || lower.contains("safety filter")
+        || lower.contains("output_blocked")
+}
+
+fn is_overloaded_text(lower: &str) -> bool {
+    lower.contains("overloaded")
+        || lower.contains("server_busy")
+        || lower.contains("servers are currently busy")
+        || lower.contains("currently experiencing high demand")
+        || lower.contains("model is at capacity")
+}
+
+pub fn parse_should_retry_header(headers: &HeaderMap) -> Option<bool> {
+    let raw = headers.get("x-should-retry")?.to_str().ok()?.trim();
+    if raw.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub fn classify_http_error(
+    status: reqwest::StatusCode,
+    headers: &HeaderMap,
+    body: &str,
+) -> ProviderError {
+    let code = status.as_u16();
+    let lower = body.to_ascii_lowercase();
+    let should_retry = parse_should_retry_header(headers);
+
+    if code == 401 || code == 403 {
+        return ProviderError::AuthFatal {
+            detail: format!("HTTP {code}: {}", truncate_body(body)),
+        };
+    }
+
+    if is_quota_or_billing_error(body) {
+        return ProviderError::AuthFatal {
+            detail: format!(
+                "billing/quota exhausted (HTTP {code}): {}",
+                truncate_body(body)
+            ),
+        };
+    }
+
+    if is_context_overflow_text(Some(code), body) {
+        return ProviderError::ContextOverflow {
+            limit_tokens: None,
+            detail: format!("HTTP {code}: {}", truncate_body(body)),
+        };
+    }
+
+    if should_retry == Some(false) {
+        return ProviderError::InvalidRequest {
+            detail: format!(
+                "HTTP {code} (x-should-retry: false): {}",
+                truncate_body(body)
+            ),
+        };
+    }
+
+    if code == 429 {
+        let retry_after_ms = parse_retry_after_ms(headers);
+        return ProviderError::TransientRateLimit { retry_after_ms };
+    }
+
+    if matches!(code, 408 | 500 | 502 | 503 | 504 | 520 | 524 | 525 | 529) {
+        if code == 529 || is_overloaded_text(&lower) {
+            return ProviderError::TransientNetwork {
+                detail: format!("overloaded (HTTP {code}): {}", truncate_body(body)),
+            };
+        }
+        return ProviderError::TransientNetwork {
+            detail: format!("HTTP {code}: {}", truncate_body(body)),
+        };
+    }
+
+    if should_retry == Some(true) {
+        return ProviderError::TransientNetwork {
+            detail: format!(
+                "HTTP {code} (x-should-retry: true): {}",
+                truncate_body(body)
+            ),
+        };
+    }
+
+    if is_content_filter_text(&lower) {
+        return ProviderError::ContentFiltered {
+            detail: format!("HTTP {code}: {}", truncate_body(body)),
+        };
+    }
+
+    ProviderError::InvalidRequest {
+        detail: format!("HTTP {code}: {}", truncate_body(body)),
+    }
+}
+
+pub fn classify_stream_error(code_or_type: &str, message: &str) -> ProviderError {
+    let code_low = code_or_type.trim().to_ascii_lowercase();
+    let msg_low = message.to_ascii_lowercase();
+    let combined = if code_or_type.is_empty() {
+        message.to_string()
+    } else {
+        format!("{code_or_type}: {message}")
+    };
+
+    if matches!(
+        code_low.as_str(),
+        "authentication_error"
+            | "permission_error"
+            | "invalid_api_key"
+            | "unauthorized"
+            | "forbidden"
+    ) || msg_low.contains("invalid api key")
+        || msg_low.contains("incorrect api key")
+    {
+        return ProviderError::AuthFatal { detail: combined };
+    }
+
+    if is_quota_or_billing_error(&combined) {
+        return ProviderError::AuthFatal {
+            detail: format!("billing/quota exhausted: {combined}"),
+        };
+    }
+
+    if code_low == "context_length_exceeded"
+        || code_low == "request_too_large"
+        || is_context_overflow_text(None, &combined)
+    {
+        return ProviderError::ContextOverflow {
+            limit_tokens: None,
+            detail: combined,
+        };
+    }
+
+    if matches!(
+        code_low.as_str(),
+        "rate_limit_error" | "rate_limit_exceeded" | "429"
+    ) || msg_low.contains("rate limit")
+        || msg_low.contains("too many requests")
+    {
+        return ProviderError::TransientRateLimit {
+            retry_after_ms: None,
+        };
+    }
+
+    if matches!(
+        code_low.as_str(),
+        "overloaded_error"
+            | "overloaded"
+            | "server_error"
+            | "api_error"
+            | "internal_error"
+            | "service_unavailable"
+            | "upstream_error"
+            | "upstream_request_failed"
+            | "upstream_stream_read_error"
+            | "500"
+            | "502"
+            | "503"
+            | "504"
+            | "520"
+            | "524"
+            | "525"
+            | "529"
+    ) || is_overloaded_text(&msg_low)
+        || msg_low.contains("server error")
+        || msg_low.contains("internal error")
+        || msg_low.contains("temporarily unavailable")
+        || msg_low.contains("upstream sse stream failed")
+        || msg_low.contains("stream was interrupted")
+    {
+        let detail = if code_low.contains("overloaded") || is_overloaded_text(&msg_low) {
+            format!("overloaded: {combined}")
+        } else {
+            combined
+        };
+        return ProviderError::TransientNetwork { detail };
+    }
+
+    if matches!(
+        code_low.as_str(),
+        "content_filter" | "content_policy_violation"
+    ) || is_content_filter_text(&msg_low)
+    {
+        return ProviderError::ContentFiltered { detail: combined };
+    }
+
+    ProviderError::InvalidRequest { detail: combined }
+}
+
+pub fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
+    parse_retry_after_ms_at(headers, SystemTime::now())
+}
+
+pub fn parse_retry_after_ms_at(headers: &HeaderMap, now: SystemTime) -> Option<u64> {
+    const MAX_RETRY_AFTER_MS: u64 = 600_000;
+
+    if let Some(val) = headers.get("retry-after-ms").and_then(|v| v.to_str().ok())
+        && let Ok(ms) = val.trim().parse::<f64>()
+        && ms.is_finite()
+        && ms >= 0.0
+    {
+        return Some((ms.ceil() as u64).min(MAX_RETRY_AFTER_MS));
+    }
+
+    if let Some(val) = headers.get("retry-after").and_then(|v| v.to_str().ok()) {
+        let trimmed = val.trim();
+        if let Ok(secs) = trimmed.parse::<f64>()
+            && secs.is_finite()
+            && secs >= 0.0
+        {
+            return Some(((secs * 1000.0).ceil() as u64).min(MAX_RETRY_AFTER_MS));
+        }
+        if let Some(target) = parse_http_date(trimmed) {
+            let delta_ms = target
+                .duration_since(now)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            return Some(delta_ms.min(MAX_RETRY_AFTER_MS));
+        }
+    }
+
+    None
+}
+
+fn parse_http_date(s: &str) -> Option<SystemTime> {
+    let s = s.trim();
+    let (year, month, day, hour, min, sec) = if let Some((_, rest)) = s.split_once(',') {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() == 5 && parts[4].eq_ignore_ascii_case("gmt") {
+            let day: u32 = parts[0].parse().ok()?;
+            let month = parse_month_abbr(parts[1])?;
+            let year: i64 = parts[2].parse().ok()?;
+            let (h, m, sec) = parse_hms(parts[3])?;
+            (year, month, day, h, m, sec)
+        } else if parts.len() == 3 && parts[2].eq_ignore_ascii_case("gmt") {
+            let dparts: Vec<&str> = parts[0].split('-').collect();
+            if dparts.len() != 3 {
+                return None;
+            }
+            let day: u32 = dparts[0].parse().ok()?;
+            let month = parse_month_abbr(dparts[1])?;
+            let yy: i64 = dparts[2].parse().ok()?;
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            let (h, m, sec) = parse_hms(parts[1])?;
+            (year, month, day, h, m, sec)
+        } else {
+            return None;
+        }
+    } else {
+        let parts: Vec<&str> = s.split_whitespace().collect();
+        if parts.len() != 5 {
+            return None;
+        }
+        let month = parse_month_abbr(parts[1])?;
+        let day: u32 = parts[2].parse().ok()?;
+        let (h, m, sec) = parse_hms(parts[3])?;
+        let year: i64 = parts[4].parse().ok()?;
+        (year, month, day, h, m, sec)
+    };
+
+    if !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 || year < 1970 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let secs =
+        (days as u64) * 86_400 + u64::from(hour) * 3_600 + u64::from(min) * 60 + u64::from(sec);
+    Some(UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+fn parse_month_abbr(s: &str) -> Option<u32> {
+    if s.len() < 3 {
+        return None;
+    }
+    match s[..3].to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
+    let mut it = s.split(':');
+    let h = it.next()?.parse().ok()?;
+    let m = it.next()?.parse().ok()?;
+    let sec = it.next()?.parse().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some((h, m, sec))
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn truncate_body(s: &str) -> &str {
+    const MAX: usize = 512;
+    if s.len() <= MAX {
+        return s;
+    }
+    let mut end = MAX;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn strict_json_schema_rejects_optional_params_and_normalizes_nested_combinators() {
+        let optional = json!({
+            "type": "object",
+            "properties": {
+                "expr": { "type": "string" },
+                "precision": { "type": "integer" }
+            },
+            "required": ["expr"]
+        });
+        assert!(prepare_strict_json_schema(&optional).is_none());
+
+        let no_req = json!({
+            "type": "object",
+            "properties": { "expr": { "type": "string" } }
+        });
+        assert!(prepare_strict_json_schema(&no_req).is_none());
+
+        let strict_ok = json!({
+            "type": "object",
+            "properties": {
+                "target": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "properties": { "id": { "type": "string" } },
+                            "required": ["id"]
+                        },
+                        { "type": "null" }
+                    ]
+                }
+            },
+            "required": ["target"],
+            "$defs": {
+                "Meta": {
+                    "type": "object",
+                    "properties": { "tag": { "type": "string" } },
+                    "required": ["tag"]
+                }
+            }
+        });
+        let normalized = prepare_strict_json_schema(&strict_ok).expect("expected strict schema");
+        assert_eq!(normalized["additionalProperties"], false);
+        assert_eq!(
+            normalized["properties"]["target"]["anyOf"][0]["additionalProperties"],
+            false
+        );
+        assert_eq!(normalized["$defs"]["Meta"]["additionalProperties"], false);
+
+        let bad_defs = json!({
+            "type": "object",
+            "properties": { "x": { "type": "string" } },
+            "required": ["x"],
+            "$defs": {
+                "Bad": {
+                    "type": "object",
+                    "properties": { "a": { "type": "string" }, "b": { "type": "string" } },
+                    "required": ["a"]
+                }
+            }
+        });
+        assert!(prepare_strict_json_schema(&bad_defs).is_none());
+    }
+
+    #[test]
+    fn http_error_classification_covers_quota_overflow_cloudflare_and_retry_headers() {
+        let empty = HeaderMap::new();
+
+        let err = classify_http_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            &empty,
+            r#"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#,
+        );
+        assert!(matches!(err, ProviderError::AuthFatal { .. }));
+
+        assert!(matches!(
+            classify_http_error(StatusCode::from_u16(520).unwrap(), &empty, "Origin error"),
+            ProviderError::TransientNetwork { .. }
+        ));
+        assert!(matches!(
+            classify_http_error(StatusCode::from_u16(524).unwrap(), &empty, "Timeout"),
+            ProviderError::TransientNetwork { .. }
+        ));
+
+        assert!(matches!(
+            classify_http_error(StatusCode::PAYLOAD_TOO_LARGE, &empty, "too big"),
+            ProviderError::ContextOverflow { .. }
+        ));
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::BAD_REQUEST,
+                &empty,
+                r#"{"error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}"#
+            ),
+            ProviderError::ContextOverflow { .. }
+        ));
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::BAD_REQUEST,
+                &empty,
+                "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)"
+            ),
+            ProviderError::ContextOverflow { .. }
+        ));
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::BAD_REQUEST,
+                &empty,
+                "the request exceeds the available context size, try increasing it"
+            ),
+            ProviderError::ContextOverflow { .. }
+        ));
+
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::BAD_REQUEST,
+                &empty,
+                r#"{"error":{"message":"invalid parameter 'safety_level'"}}"#
+            ),
+            ProviderError::InvalidRequest { .. }
+        ));
+
+        let mut no_retry = HeaderMap::new();
+        no_retry.insert("x-should-retry", HeaderValue::from_static("false"));
+        assert!(matches!(
+            classify_http_error(StatusCode::INTERNAL_SERVER_ERROR, &no_retry, "bad"),
+            ProviderError::InvalidRequest { .. }
+        ));
+
+        let mut date_hdr = HeaderMap::new();
+        date_hdr.insert(
+            "retry-after",
+            HeaderValue::from_static("Wed, 21 Oct 2026 07:28:15 GMT"),
+        );
+        let now = parse_http_date("Wed, 21 Oct 2026 07:28:00 GMT").unwrap();
+        assert_eq!(parse_retry_after_ms_at(&date_hdr, now), Some(15_000));
+    }
+
+    #[test]
+    fn auth_header_trims_whitespace_and_rejects_embedded_newlines() {
+        let ok = build_auth_header_value("  sk-test-123 \n", "Bearer ")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.to_str().unwrap(), "Bearer sk-test-123");
+
+        let bad = build_auth_header_value("sk-bad\nkey", "Bearer ");
+        assert!(matches!(bad, Err(ProviderError::AuthFatal { .. })));
+    }
+}

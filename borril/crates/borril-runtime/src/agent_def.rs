@@ -1,0 +1,305 @@
+use crate::runtime::RuntimeError;
+use borril_kernel::{
+    BudgetPolicy, CoreProfileSchema, ModelPolicy, ModelRef, PortSpec, ReasoningEffort, SealPolicy,
+    SkillSummary, StreamMode, TemplateSpec, ToolSpec,
+};
+use std::collections::HashMap;
+use std::time::Duration;
+
+pub const DEFAULT_PORT_ID: &str = "ask";
+
+#[doc = include_str!("../agent-definition.md")]
+#[derive(Clone, Debug)]
+pub struct AgentDef {
+    id: String,
+    version: String,
+    instructions: String,
+    primary_model: Option<String>,
+    primary_provider: Option<String>,
+    primary_reasoning: Option<ReasoningEffort>,
+    utility_model: Option<String>,
+    fallback_model: Option<String>,
+    tool_names: Vec<String>,
+    explicit_tool_specs: Vec<ToolSpec>,
+    pinned_skills: Vec<SkillSummary>,
+    available_skills: Vec<SkillSummary>,
+    allowed_subagents: Vec<String>,
+    max_subagent_depth: u8,
+    ports: Vec<PortSpec>,
+    core_profile_schema: CoreProfileSchema,
+    budget_policy: BudgetPolicy,
+    auto_recall_vault: bool,
+    auto_recall_limit: usize,
+    background_review: bool,
+}
+
+impl AgentDef {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            version: "1".into(),
+            instructions: String::new(),
+            primary_model: None,
+            primary_provider: None,
+            primary_reasoning: None,
+            utility_model: None,
+            fallback_model: None,
+            tool_names: Vec::new(),
+            explicit_tool_specs: Vec::new(),
+            pinned_skills: Vec::new(),
+            available_skills: Vec::new(),
+            allowed_subagents: Vec::new(),
+            max_subagent_depth: 3,
+            ports: Vec::new(),
+            core_profile_schema: CoreProfileSchema::default(),
+            budget_policy: BudgetPolicy::default(),
+            auto_recall_vault: false,
+            auto_recall_limit: 5,
+            background_review: false,
+        }
+    }
+
+    pub fn personal(id: impl Into<String>) -> Self {
+        Self::new(id)
+            .instructions(include_str!("../prompts/personal.md"))
+            .auto_recall_vault(true)
+    }
+
+    pub fn work(id: impl Into<String>) -> Self {
+        Self::new(id).instructions(include_str!("../prompts/work.md"))
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn version(mut self, version: impl Into<String>) -> Self {
+        self.version = version.into();
+        self
+    }
+
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        let raw = model.into();
+        if let Some((prov, mdl)) = raw.split_once('/') {
+            self.primary_provider = Some(prov.to_string());
+            self.primary_model = Some(mdl.to_string());
+        } else {
+            self.primary_model = Some(raw);
+        }
+        self
+    }
+
+    pub fn provider_model(mut self, provider: impl Into<String>, model: impl Into<String>) -> Self {
+        self.primary_provider = Some(provider.into());
+        self.primary_model = Some(model.into());
+        self
+    }
+
+    pub fn reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.primary_reasoning = Some(effort);
+        self
+    }
+
+    pub fn utility_model(mut self, model: impl Into<String>) -> Self {
+        self.utility_model = Some(model.into());
+        self
+    }
+
+    pub fn fallback_model(mut self, model: impl Into<String>) -> Self {
+        self.fallback_model = Some(model.into());
+        self
+    }
+
+    pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = instructions.into();
+        self
+    }
+
+    pub fn system(self, system_prompt: impl Into<String>) -> Self {
+        self.instructions(system_prompt)
+    }
+
+    pub fn tools<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.tool_names.extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn tool(mut self, name: impl Into<String>) -> Self {
+        self.tool_names.push(name.into());
+        self
+    }
+
+    pub fn tool_spec(mut self, spec: ToolSpec) -> Self {
+        self.explicit_tool_specs.push(spec);
+        self
+    }
+
+    pub fn pinned_skill(mut self, skill: SkillSummary) -> Self {
+        self.pinned_skills.push(skill);
+        self
+    }
+
+    pub fn available_skill(mut self, skill: SkillSummary) -> Self {
+        self.available_skills.push(skill);
+        self
+    }
+
+    pub fn subagents<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_subagents
+            .extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn max_subagent_depth(mut self, depth: u8) -> Self {
+        self.max_subagent_depth = depth;
+        self
+    }
+
+    pub fn max_steps(mut self, max_steps_per_turn: u32) -> Self {
+        self.budget_policy.max_steps_per_turn = max_steps_per_turn.max(1);
+        self
+    }
+
+    pub fn idle_evict(mut self, duration: Duration) -> Self {
+        self.budget_policy.idle_evict_ms = duration.as_millis() as u64;
+        self
+    }
+
+    pub fn budget_policy(mut self, policy: BudgetPolicy) -> Self {
+        self.budget_policy = policy;
+        self
+    }
+
+    pub fn port(mut self, port: PortSpec) -> Self {
+        self.ports.push(port);
+        self
+    }
+
+    pub fn core_profile_schema(mut self, schema: CoreProfileSchema) -> Self {
+        self.core_profile_schema = schema;
+        self
+    }
+
+    pub fn auto_recall_vault(mut self, enabled: bool) -> Self {
+        self.auto_recall_vault = enabled;
+        self
+    }
+
+    pub fn auto_recall_limit(mut self, limit: usize) -> Self {
+        self.auto_recall_limit = limit.max(1);
+        self
+    }
+
+    pub fn background_review(mut self, enabled: bool) -> Self {
+        self.background_review = enabled;
+        self
+    }
+
+    pub fn into_template_spec(
+        self,
+        registered_specs: &HashMap<String, ToolSpec>,
+        default_provider: Option<&str>,
+    ) -> Result<TemplateSpec, RuntimeError> {
+        let primary_provider = self
+            .primary_provider
+            .or_else(|| default_provider.map(str::to_string))
+            .ok_or_else(|| {
+                RuntimeError::Validation(format!(
+                    "agent '{}' has no provider (use .model(\"provider/model\") or register a single provider)",
+                    self.id
+                ))
+            })?;
+        let primary_model = self.primary_model.ok_or_else(|| {
+            RuntimeError::Validation(format!("agent '{}' requires .model(...)", self.id))
+        })?;
+
+        let parse_opt_model = |raw: Option<String>| -> Option<ModelRef> {
+            raw.map(|r| {
+                if let Some((p, m)) = r.split_once('/') {
+                    ModelRef {
+                        provider: p.to_string(),
+                        model: m.to_string(),
+                        reasoning_effort: None,
+                    }
+                } else {
+                    ModelRef {
+                        provider: primary_provider.clone(),
+                        model: r,
+                        reasoning_effort: None,
+                    }
+                }
+            })
+        };
+
+        let mut tools = self.explicit_tool_specs;
+        for name in self.tool_names {
+            if tools.iter().any(|t| t.name == name) {
+                continue;
+            }
+            if let Some(spec) = registered_specs.get(&name) {
+                tools.push(spec.clone());
+            } else if name == "borril_read_artifact" {
+                tools.push(crate::tools::BorrilReadArtifactHandler::tool_spec());
+            } else if name == "borril_vault_recall" {
+                tools.push(crate::tools::BorrilVaultRecallHandler::tool_spec());
+            } else {
+                return Err(RuntimeError::Validation(format!(
+                    "agent '{}' references unknown tool '{name}' (register it with .tool(...) or pass .tool_spec(...))",
+                    self.id
+                )));
+            }
+        }
+
+        let ports = if self.ports.is_empty() {
+            vec![PortSpec {
+                id: DEFAULT_PORT_ID.into(),
+                input_schema: None,
+                output_schema: None,
+                stream_mode: StreamMode::LiveText,
+                has_verifier_gate: false,
+                max_gate_retries: 0,
+                reasoning_effort: None,
+            }]
+        } else {
+            self.ports
+        };
+
+        let utility = parse_opt_model(self.utility_model);
+        let fallback = parse_opt_model(self.fallback_model);
+
+        Ok(TemplateSpec {
+            id: self.id,
+            version: self.version,
+            persona: self.instructions,
+            model_policy: ModelPolicy {
+                primary: ModelRef {
+                    provider: primary_provider,
+                    model: primary_model,
+                    reasoning_effort: self.primary_reasoning,
+                },
+                utility,
+                fallback,
+            },
+            pinned_skills: self.pinned_skills,
+            available_skills: self.available_skills,
+            tools,
+            allowed_subagents: self.allowed_subagents,
+            max_subagent_depth: self.max_subagent_depth,
+            ports,
+            core_profile_schema: self.core_profile_schema,
+            seal_policy: SealPolicy::PruneOnly,
+            budget_policy: self.budget_policy,
+            auto_recall_vault: self.auto_recall_vault,
+            auto_recall_limit: self.auto_recall_limit,
+            background_review: self.background_review,
+        })
+    }
+}

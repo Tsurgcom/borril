@@ -1,0 +1,1753 @@
+use borril_kernel::{
+    ConcurrencyClass, ContextFragment, CoreProfile, FragmentKind, FragmentProvenance, FragmentRole,
+    ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole, ReasoningBlock,
+    ReasoningEffort, SkillSummary, StopReason, StreamMode, ToolSpec, TrustLevel,
+};
+use borril_providers::anthropic::build_anthropic_request_body;
+use borril_providers::http_common::{
+    HttpTransportConfig, MAX_IMAGE_BYTES, PreparedImage, prepare_image_block,
+};
+use borril_providers::openai_compat::build_openai_compat_request_body;
+use borril_providers::openai_responses::build_openai_responses_request_body;
+use borril_providers::{
+    AnthropicConfig, AnthropicMessagesProvider, CacheRetention, ModelCatalog, ModelProvider,
+    OpenAiCompatConfig, OpenAiCompatProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
+    ProviderError, ProviderEvent, ProviderRequestOverrides, SessionConfig, build_provider,
+};
+use futures::StreamExt;
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+fn sample_projected_request() -> ProjectedRequest {
+    ProjectedRequest {
+        layer1_persona: "You are a Socratic physics tutor.".into(),
+        layer1_pinned_skills: vec![SkillSummary {
+            id: "socratic".into(),
+            summary: "Ask guiding questions".into(),
+            body_md: Some("Use a 3-rung hint ladder.".into()),
+        }],
+        layer1_available_skills: vec![],
+        layer1_direct_tools: vec![
+            ToolSpec {
+                name: "check_sympy".into(),
+                description: "Verify algebra".into(),
+                params_schema: json!({
+                    "type": "object",
+                    "properties": {"expr": {"type": "string"}},
+                    "required": ["expr"]
+                }),
+                concurrency: ConcurrencyClass::ReadOnlyParallel,
+                trust: TrustLevel::Trusted,
+                deferred: false,
+            },
+            ToolSpec {
+                name: "lookup_formula".into(),
+                description: "Lookup physics formula".into(),
+                params_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer"}
+                    },
+                    "required": ["query"]
+                }),
+                concurrency: ConcurrencyClass::ReadOnlyParallel,
+                trust: TrustLevel::Trusted,
+                deferred: false,
+            },
+        ],
+        layer1_deferred_tool_catalog: vec![],
+        layer1_output_schema: None,
+        reasoning_effort: None,
+        stream_mode: StreamMode::LiveText,
+        stream_gen: 1,
+        layer2_core_profile: CoreProfile::default(),
+        layer2_host_truth_baseline: json!({"subject": "physics", "level": "A-level"}),
+        compaction_summary: None,
+        recalled_context: vec![],
+        layer3_messages: vec![
+            ProjectedMessage {
+                seq: 1,
+                role: ProjectedRole::User,
+                blocks: vec![ProjectedBlock::Text {
+                    text: "What is the pendulum period?".into(),
+                }],
+                repair_id: None,
+            },
+            ProjectedMessage {
+                seq: 2,
+                role: ProjectedRole::Assistant,
+                blocks: vec![ProjectedBlock::Text {
+                    text: "Let us check the restoring force.".into(),
+                }],
+                repair_id: None,
+            },
+            ProjectedMessage {
+                seq: 3,
+                role: ProjectedRole::User,
+                blocks: vec![ProjectedBlock::Text {
+                    text: "It is -mg sin(theta).".into(),
+                }],
+                repair_id: None,
+            },
+        ],
+        estimated_input_tokens: 120,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CapturedHttpRequest {
+    headers: HashMap<String, String>,
+    body: Value,
+}
+
+#[derive(Clone, Debug)]
+struct MockResponse {
+    raw: String,
+    chunk_size: Option<usize>,
+    hold_open: Option<Duration>,
+}
+
+impl MockResponse {
+    fn plain(raw: impl Into<String>) -> Self {
+        Self {
+            raw: raw.into(),
+            chunk_size: None,
+            hold_open: None,
+        }
+    }
+
+    fn split_bytes(raw: impl Into<String>, chunk_size: usize) -> Self {
+        Self {
+            raw: raw.into(),
+            chunk_size: Some(chunk_size.max(1)),
+            hold_open: None,
+        }
+    }
+
+    fn sse_200(sse_body: &str) -> Self {
+        Self::plain(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        ))
+    }
+
+    fn sse_200_split(sse_body: &str, chunk_size: usize) -> Self {
+        Self::split_bytes(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            ),
+            chunk_size,
+        )
+    }
+
+    fn json_status(status_line: &str, extra_headers: &str, body: &str) -> Self {
+        Self::plain(format!(
+            "HTTP/1.1 {status_line}\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ))
+    }
+}
+
+async fn spawn_mock_http_server_with_opts(
+    responses: Vec<MockResponse>,
+) -> (
+    String,
+    Arc<Mutex<Vec<CapturedHttpRequest>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen.clone();
+
+    let handle = tokio::spawn(async move {
+        for mock in responses {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end;
+            loop {
+                let n = socket.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let headers_str = String::from_utf8_lossy(&buf[..header_end]);
+            let mut headers = HashMap::new();
+            for line in headers_str.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            let content_len: usize = headers
+                .get("content-length")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+
+            while buf.len() < header_end + content_len {
+                let n = socket.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            if let Ok(json_body) =
+                serde_json::from_slice::<Value>(&buf[header_end..header_end + content_len])
+            {
+                seen_clone.lock().unwrap().push(CapturedHttpRequest {
+                    headers,
+                    body: json_body,
+                });
+            }
+
+            let raw_bytes = mock.raw.as_bytes();
+            if let Some(chunk_sz) = mock.chunk_size {
+                for chunk in raw_bytes.chunks(chunk_sz) {
+                    if socket.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                    let _ = socket.flush().await;
+                    tokio::task::yield_now().await;
+                }
+            } else {
+                let _ = socket.write_all(raw_bytes).await;
+                let _ = socket.flush().await;
+            }
+            if let Some(delay) = mock.hold_open {
+                tokio::time::sleep(delay).await;
+            }
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    (format!("http://{addr}"), seen, handle)
+}
+
+async fn spawn_mock_http_server(
+    responses: Vec<MockResponse>,
+) -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
+    let (url, detailed, handle) = spawn_mock_http_server_with_opts(responses).await;
+    let seen_bodies = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen_bodies.clone();
+    let wrapper = tokio::spawn(async move {
+        handle.await.unwrap();
+        let captured = detailed.lock().unwrap();
+        let mut out = seen_clone.lock().unwrap();
+        for item in captured.iter() {
+            out.push(item.body.clone());
+        }
+    });
+    (url, seen_bodies, wrapper)
+}
+
+fn count_terminal_events(events: &[ProviderEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, ProviderEvent::Completed { .. } | ProviderEvent::Error(_)))
+        .count()
+}
+
+#[test]
+fn anthropic_request_places_four_cache_breakpoints_and_strips_on_none() {
+    let req = sample_projected_request();
+
+    let body_ext =
+        build_anthropic_request_body("claude-sonnet-4-5", 4096, CacheRetention::Extended, &req);
+    assert_eq!(
+        body_ext["tools"][1]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+    assert!(body_ext["tools"][0].get("cache_control").is_none());
+    assert_eq!(body_ext["tools"][0]["strict"], true);
+    assert!(body_ext["tools"][1].get("strict").is_none());
+
+    assert_eq!(
+        body_ext["system"][1]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+    assert!(
+        body_ext["messages"][0]["content"][0]
+            .get("cache_control")
+            .is_none()
+    );
+    assert_eq!(
+        body_ext["messages"][1]["content"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+    assert_eq!(
+        body_ext["messages"][2]["content"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+
+    let body_none =
+        build_anthropic_request_body("claude-haiku-4-5", 2048, CacheRetention::None, &req);
+    let serialized = serde_json::to_string(&body_none).unwrap();
+    assert!(!serialized.contains("cache_control"));
+}
+
+#[test]
+fn openai_compat_presets_load_from_catalog_and_configure_cache_options() {
+    let req = sample_projected_request();
+
+    let mut openai_cfg = OpenAiCompatConfig::openai("sk-test");
+    openai_cfg.max_tokens = Some(4096);
+    let body_std = build_openai_compat_request_body(
+        &openai_cfg,
+        &SessionConfig {
+            model: "gpt-6.2-sol".into(),
+            prompt_cache_key: Some("tutor:user1".into()),
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+    );
+    assert_eq!(body_std["prompt_cache_key"], "tutor:user1");
+    assert_eq!(body_std["max_completion_tokens"], 4096);
+    assert!(body_std.get("max_tokens").is_none());
+
+    let body_ephem = build_openai_compat_request_body(
+        &openai_cfg,
+        &SessionConfig {
+            model: "gpt-6-luna".into(),
+            prompt_cache_key: Some("tutor:user1".into()),
+            cache_retention: CacheRetention::None,
+        },
+        &req,
+    );
+    assert_ne!(body_ephem["prompt_cache_key"], "tutor:user1");
+    assert!(
+        body_ephem["prompt_cache_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("ephemeral_")
+    );
+
+    let mut llama_cfg = OpenAiCompatConfig::llama_cpp("http://127.0.0.1:8080/v1");
+    llama_cfg.max_tokens = Some(2048);
+    let llama_std = build_openai_compat_request_body(
+        &llama_cfg,
+        &SessionConfig {
+            model: "qwen3-32b".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+    );
+    assert_eq!(llama_std["cache_prompt"], true);
+    assert_eq!(llama_std["max_tokens"], 2048);
+    assert!(llama_std.get("max_completion_tokens").is_none());
+
+    let llama_none = build_openai_compat_request_body(
+        &llama_cfg,
+        &SessionConfig {
+            model: "qwen3-32b".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::None,
+        },
+        &req,
+    );
+    assert_eq!(llama_none["cache_prompt"], false);
+}
+
+#[test]
+fn anthropic_c1_adaptive_vs_legacy_thinking_driven_by_catalog() {
+    let mut req = sample_projected_request();
+    req.reasoning_effort = Some(ReasoningEffort::High);
+
+    let modern =
+        build_anthropic_request_body("claude-opus-5-5", 64_000, CacheRetention::Standard, &req);
+    assert_eq!(modern["thinking"]["type"], "adaptive");
+    assert_eq!(modern["thinking"]["display"], "summarized");
+    assert!(modern["thinking"].get("budget_tokens").is_none());
+    assert_eq!(modern["output_config"]["effort"], "high");
+
+    let legacy =
+        build_anthropic_request_body("claude-haiku-4-5", 8_192, CacheRetention::Standard, &req);
+    assert_eq!(legacy["thinking"]["type"], "enabled");
+    assert_eq!(legacy["thinking"]["display"], "summarized");
+    let budget = legacy["thinking"]["budget_tokens"].as_u64().unwrap();
+    assert!((1024..8_192).contains(&budget));
+
+    let tiny = build_anthropic_request_body("claude-haiku-4-5", 1024, CacheRetention::None, &req);
+    assert!(tiny.get("thinking").is_none());
+}
+
+#[test]
+fn anthropic_c3_system_placement_and_empty_text_filtering_and_tool_id_normalization() {
+    let mut req = sample_projected_request();
+    req.recalled_context = vec![ContextFragment {
+        kind: FragmentKind::VaultRecall,
+        role: FragmentRole::User,
+        provenance: FragmentProvenance::User,
+        text: "Student previously mastered SHM.".into(),
+    }];
+    req.compaction_summary = Some("Turns 1-4 covered Hooke's law.".into());
+    req.layer3_messages = vec![
+        ProjectedMessage {
+            seq: 1,
+            role: ProjectedRole::User,
+            blocks: vec![
+                ProjectedBlock::Text { text: "".into() },
+                ProjectedBlock::Text {
+                    text: "Derive T for a pendulum.".into(),
+                },
+            ],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 2,
+            role: ProjectedRole::SystemDelta,
+            blocks: vec![ProjectedBlock::Fragment(ContextFragment {
+                kind: FragmentKind::TurnAborted,
+                role: FragmentRole::Developer,
+                provenance: FragmentProvenance::Harness,
+                text: "Previous turn interrupted.".into(),
+            })],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 3,
+            role: ProjectedRole::Assistant,
+            blocks: vec![
+                ProjectedBlock::Text { text: "".into() },
+                ProjectedBlock::ToolUse {
+                    call_id: "call:bad/id!99".into(),
+                    tool_name: "check_sympy".into(),
+                    args: json!({"expr": "1+1"}),
+                },
+            ],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 4,
+            role: ProjectedRole::Tool,
+            blocks: vec![ProjectedBlock::ToolResult {
+                call_id: "call:bad/id!99".into(),
+                tool_name: "check_sympy".into(),
+                content: json!("2"),
+                is_error: false,
+                denial_source: None,
+            }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 5,
+            role: ProjectedRole::Assistant,
+            blocks: vec![ProjectedBlock::Text {
+                text: "Done.".into(),
+            }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 6,
+            role: ProjectedRole::SystemDelta,
+            blocks: vec![ProjectedBlock::Fragment(ContextFragment {
+                kind: FragmentKind::Custom("notice".into()),
+                role: FragmentRole::Developer,
+                provenance: FragmentProvenance::Harness,
+                text: "Trailing notice after assistant.".into(),
+            })],
+            repair_id: None,
+        },
+    ];
+
+    let opus =
+        build_anthropic_request_body("claude-opus-5-5", 16_384, CacheRetention::Standard, &req);
+    let opus_sys = opus["system"].as_array().unwrap();
+    assert!(opus_sys[1].get("cache_control").is_some());
+    let tail_sys_text: String = opus_sys[2..]
+        .iter()
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!tail_sys_text.contains("Student previously mastered SHM."));
+    assert!(!tail_sys_text.contains("Hooke's law"));
+    assert!(tail_sys_text.contains("Trailing notice after assistant."));
+
+    let opus_msgs = opus["messages"].as_array().unwrap();
+    assert_eq!(opus_msgs[0]["role"], "user");
+    let user_content = opus_msgs[0]["content"].as_array().unwrap();
+    assert_eq!(user_content.len(), 3);
+    assert!(
+        user_content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Student previously mastered SHM.")
+    );
+    assert!(
+        user_content[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Hooke's law")
+    );
+    assert_eq!(opus_msgs[1]["role"], "system");
+    assert_eq!(
+        opus_msgs[1]["content"][0]["text"],
+        "Previous turn interrupted."
+    );
+    assert_eq!(opus_msgs[2]["role"], "assistant");
+    assert_eq!(opus_msgs[2]["content"][0]["id"], "call_bad_id_99");
+    assert_eq!(opus_msgs[3]["role"], "user");
+    assert_eq!(opus_msgs[3]["content"][0]["tool_use_id"], "call_bad_id_99");
+    assert_eq!(opus_msgs[4]["role"], "assistant");
+    assert_eq!(opus_msgs.len(), 5);
+
+    let sonnet45 =
+        build_anthropic_request_body("claude-sonnet-4-5", 16_384, CacheRetention::Standard, &req);
+    let s45_msgs = sonnet45["messages"].as_array().unwrap();
+    assert!(s45_msgs.iter().all(|m| m["role"] != "system"));
+    let s45_sys_text: String = sonnet45["system"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(s45_sys_text.contains("Previous turn interrupted."));
+}
+
+#[test]
+fn openai_places_recalled_memory_and_compaction_summary_in_user_messages() {
+    let mut request = sample_projected_request();
+    request.compaction_summary = Some("History reference".into());
+    request.recalled_context.push(ContextFragment {
+        kind: FragmentKind::VaultRecall,
+        role: FragmentRole::User,
+        provenance: FragmentProvenance::User,
+        text: "Memory reference".into(),
+    });
+    let session = SessionConfig {
+        model: "gpt-6.2-sol".into(),
+        prompt_cache_key: None,
+        cache_retention: CacheRetention::None,
+    };
+    let compat =
+        build_openai_compat_request_body(&OpenAiCompatConfig::openai("test"), &session, &request);
+    let config = OpenAiResponsesConfig::new("test");
+    let responses = build_openai_responses_request_body(&config, &session, &request, None, 0);
+    for (body, messages_field) in [(&compat, "messages"), (&responses, "input")] {
+        let messages = body[messages_field].as_array().unwrap();
+        for marker in ["Memory reference", "History reference"] {
+            assert!(!body["instructions"].to_string().contains(marker));
+            let containing: Vec<_> = messages
+                .iter()
+                .filter(|msg| msg.to_string().contains(marker))
+                .collect();
+            assert_eq!(containing.len(), 1);
+            assert_eq!(containing[0]["role"], "user");
+        }
+    }
+
+    let continued =
+        build_openai_responses_request_body(&config, &session, &request, Some("prior"), 2);
+    assert_eq!(continued["previous_response_id"], "prior");
+    assert_eq!(continued["input"][0]["role"], "user");
+    assert!(
+        continued["input"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Memory reference")
+    );
+    assert!(!continued.to_string().contains("History reference"));
+}
+
+#[tokio::test]
+async fn anthropic_c2_does_not_strip_thinking_or_retry_on_400() {
+    let err_400 = MockResponse::json_status(
+        "400 Bad Request",
+        "",
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking.type.enabled is not supported on this model"}}"#,
+    );
+    let sse_ok = MockResponse::sse_200(concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Still has thinking!\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    ));
+
+    let (base_url, seen, server) = spawn_mock_http_server(vec![err_400, sse_ok]).await;
+    let mut cfg = AnthropicConfig::new("sk-ant-test");
+    cfg.base_url = base_url;
+    let provider = AnthropicMessagesProvider::new(cfg);
+    let mut session = provider
+        .open_session(SessionConfig {
+            model: "claude-opus-5-5".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .unwrap();
+
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![
+        ProjectedMessage {
+            seq: 1,
+            role: ProjectedRole::User,
+            blocks: vec![ProjectedBlock::Text { text: "Hi".into() }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 2,
+            role: ProjectedRole::Assistant,
+            blocks: vec![
+                ProjectedBlock::Thinking(ReasoningBlock {
+                    provider_kind: "anthropic_thinking".into(),
+                    id: None,
+                    text: Some("valid thought".into()),
+                    signature: Some("sig_keep_me".into()),
+                    encrypted_content: None,
+                }),
+                ProjectedBlock::Text {
+                    text: "Hello".into(),
+                },
+            ],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 3,
+            role: ProjectedRole::User,
+            blocks: vec![ProjectedBlock::Text {
+                text: "Next".into(),
+            }],
+            repair_id: None,
+        },
+    ];
+
+    let err = session
+        .stream(req.clone(), CancellationToken::new())
+        .await
+        .err()
+        .expect("expected 400 InvalidRequest");
+    assert!(matches!(err, ProviderError::InvalidRequest { .. }));
+
+    let mut s2 = session.stream(req, CancellationToken::new()).await.unwrap();
+    while s2.next().await.is_some() {}
+
+    server.await.unwrap();
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[1]["messages"][1]["content"][0]["type"], "thinking");
+    assert_eq!(
+        captured[1]["messages"][1]["content"][0]["signature"],
+        "sig_keep_me"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_sse_byte_by_byte_streams_tool_call_ready_cumulative_usage_and_429() {
+    let sse_body = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":85,\"cache_creation_input_tokens\":15}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"check_sympy\",\"input\":{}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"expr\\\": \"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"2*x\\\"}\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checking algebra...\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"input_tokens\":105,\"output_tokens\":22,\"output_tokens_details\":{\"thinking_tokens\":7}}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+
+    let ok_resp = MockResponse::sse_200_split(sse_body, 1);
+    let err_resp = MockResponse::json_status(
+        "429 Too Many Requests",
+        "Retry-After: 3\r\n",
+        r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+    );
+
+    let (base_url, seen, server) = spawn_mock_http_server(vec![ok_resp, err_resp]).await;
+    let mut cfg = AnthropicConfig::new("sk-ant-test");
+    cfg.base_url = base_url;
+    let provider = AnthropicMessagesProvider::new(cfg);
+
+    let mut session = provider
+        .open_session(SessionConfig {
+            model: "claude-sonnet-4-5".into(),
+            prompt_cache_key: Some("tutor:u1".into()),
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .unwrap();
+
+    let mut stream = session
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    while let Some(ev) = stream.next().await {
+        events.push(ev);
+    }
+
+    assert_eq!(count_terminal_events(&events), 1);
+
+    let ready_pos = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ProviderEvent::ToolCallReady { call_id, name, args, .. }
+                if call_id == "toolu_1" && name == "check_sympy" && args == &json!({"expr": "2*x"})
+            )
+        })
+        .expect("expected ToolCallReady");
+    let text_pos = events
+        .iter()
+        .position(|e| matches!(e, ProviderEvent::TextDelta(t) if t == "Checking algebra..."))
+        .expect("expected TextDelta");
+    assert!(ready_pos < text_pos);
+
+    let usage_events: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, ProviderEvent::Usage(_)))
+        .collect();
+    assert_eq!(usage_events.len(), 2);
+
+    match events.last().unwrap() {
+        ProviderEvent::Completed { stop_reason, usage } => {
+            assert_eq!(*stop_reason, StopReason::ToolUse);
+            assert_eq!(usage.input_tokens, 205);
+            assert_eq!(usage.uncached_input_tokens(), 105);
+            assert_eq!(usage.cached_read_tokens, 85);
+            assert_eq!(usage.cache_write_tokens, 15);
+            assert_eq!(usage.output_tokens, 22);
+            assert_eq!(usage.reasoning_tokens, 7);
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    let err = session
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .err()
+        .expect("expected 429 error");
+    assert_eq!(
+        err,
+        ProviderError::TransientRateLimit {
+            retry_after_ms: Some(3_000)
+        }
+    );
+
+    server.await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn openai_responses_stateful_continuation_recall_stale_retry_and_verbatim_reasoning() {
+    let mut req = sample_projected_request();
+    req.reasoning_effort = Some(ReasoningEffort::High);
+    req.layer1_output_schema = Some(json!({
+        "type": "object",
+        "properties": { "answer": { "type": "string" } },
+        "required": ["answer"]
+    }));
+    req.layer3_messages = vec![
+        ProjectedMessage {
+            seq: 1,
+            role: ProjectedRole::User,
+            blocks: vec![
+                ProjectedBlock::Text {
+                    text: "Grade this photo".into(),
+                },
+                ProjectedBlock::Image {
+                    media_type: "image/png".into(),
+                    data_or_url: "iVBORw0KGgo=".into(),
+                },
+            ],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 2,
+            role: ProjectedRole::Assistant,
+            blocks: vec![ProjectedBlock::Thinking(ReasoningBlock {
+                provider_kind: "openai_reasoning".into(),
+                id: Some("rs_prev".into()),
+                text: Some("checked algebra".into()),
+                signature: None,
+                encrypted_content: Some("enc_blob_123".into()),
+            })],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 3,
+            role: ProjectedRole::SystemDelta,
+            blocks: vec![ProjectedBlock::Fragment(ContextFragment {
+                kind: FragmentKind::Custom("system_notice".into()),
+                role: FragmentRole::Developer,
+                provenance: FragmentProvenance::Harness,
+                text: "Use exact fractions.".into(),
+            })],
+            repair_id: None,
+        },
+    ];
+
+    let cfg = OpenAiResponsesConfig::new("sk-test");
+    let body = build_openai_responses_request_body(
+        &cfg,
+        &SessionConfig {
+            model: "gpt-6.2-sol".into(),
+            prompt_cache_key: Some("planner:me".into()),
+            cache_retention: CacheRetention::Extended,
+        },
+        &req,
+        None,
+        0,
+    );
+    assert_eq!(body["reasoning"]["effort"], "high");
+    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(body["text"]["format"]["type"], "json_schema");
+    assert_eq!(body["text"]["format"]["strict"], true);
+    assert_eq!(body["prompt_cache_retention"], "24h");
+    assert_eq!(body["tools"][0]["strict"], true);
+    assert!(body["tools"][1].get("strict").is_none());
+
+    let body_4o = build_openai_responses_request_body(
+        &cfg,
+        &SessionConfig {
+            model: "gpt-4o".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+        None,
+        0,
+    );
+    assert!(body_4o.get("reasoning").is_none());
+    assert!(body_4o.get("include").is_none());
+
+    let sse_1 = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_001\"}}\n\n",
+        "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Thinking...\"}\n\n",
+        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"enc_xyz\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Thinking...\"}],\"extra_verbatim\":\"keep_me\"}}\n\n",
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"check_sympy\"}}\n\n",
+        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"check_sympy\",\"arguments\":\"{\\\"expr\\\":\\\"2+2\\\"}\"}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_001\",\"usage\":{\"input_tokens\":200,\"output_tokens\":40,\"input_tokens_details\":{\"cached_tokens\":150},\"output_tokens_details\":{\"reasoning_tokens\":20}}}}\n\n"
+    );
+    let expired_400 = MockResponse::json_status(
+        "400 Bad Request",
+        "",
+        r#"{"error":{"code":"previous_response_not_found","message":"Previous response resp_001 has expired"}}"#,
+    );
+    let sse_2 = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_002\"}}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"answer\\\":\\\"4\\\"}\"}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_002\",\"usage\":{\"input_tokens\":220,\"output_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":190}}}}\n\n"
+    );
+
+    let (base_url, seen, server) = spawn_mock_http_server(vec![
+        MockResponse::sse_200_split(sse_1, 3),
+        expired_400,
+        MockResponse::sse_200(sse_2),
+    ])
+    .await;
+
+    let mut live_cfg = OpenAiResponsesConfig::new("sk-test");
+    live_cfg.base_url = format!("{base_url}/v1");
+    let provider = OpenAiResponsesProvider::new(live_cfg);
+    let mut session = provider
+        .open_session(SessionConfig {
+            model: "gpt-6.2-sol".into(),
+            prompt_cache_key: Some("planner:me".into()),
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .unwrap();
+
+    let mut s1 = session
+        .stream(req.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    let mut evs1 = Vec::new();
+    while let Some(ev) = s1.next().await {
+        evs1.push(ev);
+    }
+    assert_eq!(count_terminal_events(&evs1), 1);
+    let emitted_rb = evs1
+        .iter()
+        .find_map(|e| match e {
+            ProviderEvent::ReasoningBlock(rb) => Some(rb.clone()),
+            _ => None,
+        })
+        .expect("expected ReasoningBlock");
+    assert_eq!(emitted_rb.encrypted_content.as_deref(), Some("enc_xyz"));
+
+    let mut req2 = req.clone();
+    req2.recalled_context = vec![ContextFragment {
+        kind: FragmentKind::VaultRecall,
+        role: FragmentRole::User,
+        provenance: FragmentProvenance::User,
+        text: "Turn 2 fresh vault recall".into(),
+    }];
+    req2.layer3_messages.push(ProjectedMessage {
+        seq: 4,
+        role: ProjectedRole::Assistant,
+        blocks: vec![
+            ProjectedBlock::Thinking(emitted_rb.clone()),
+            ProjectedBlock::ToolUse {
+                call_id: "call_1".into(),
+                tool_name: "check_sympy".into(),
+                args: json!({"expr": "2+2"}),
+            },
+        ],
+        repair_id: None,
+    });
+    req2.layer3_messages.push(ProjectedMessage {
+        seq: 5,
+        role: ProjectedRole::Tool,
+        blocks: vec![ProjectedBlock::ToolResult {
+            call_id: "call_1".into(),
+            tool_name: "check_sympy".into(),
+            content: json!("4"),
+            is_error: false,
+            denial_source: None,
+        }],
+        repair_id: None,
+    });
+
+    let mut s2 = session
+        .stream(req2.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    let mut evs2 = Vec::new();
+    while let Some(ev) = s2.next().await {
+        evs2.push(ev);
+    }
+    assert!(
+        evs2.iter()
+            .any(|e| matches!(e, ProviderEvent::TextDelta(t) if t.contains("4")))
+    );
+
+    server.await.unwrap();
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 3);
+
+    assert_eq!(captured[1]["previous_response_id"], "resp_001");
+    let inc_input = captured[1]["input"].as_array().unwrap();
+    assert_eq!(inc_input.len(), 1);
+    assert_eq!(inc_input[0]["type"], "function_call_output");
+
+    assert!(captured[2].get("previous_response_id").is_none());
+    let full_input = captured[2]["input"].as_array().unwrap();
+    assert_eq!(full_input[0]["role"], "user");
+    assert!(
+        full_input[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Turn 2 fresh vault recall")
+    );
+    let replayed_rs = full_input
+        .iter()
+        .find(|i| i["id"] == "rs_1")
+        .expect("expected verbatim reasoning item");
+    assert_eq!(replayed_rs["extra_verbatim"], "keep_me");
+    let replayed_fc = full_input
+        .iter()
+        .find(|i| i["type"] == "function_call")
+        .expect("expected function_call item");
+    assert_eq!(replayed_fc["id"], "fc_1");
+    assert_eq!(replayed_fc["status"], "completed");
+
+    let diff_model_body = build_openai_responses_request_body(
+        &cfg,
+        &SessionConfig {
+            model: "gpt-6.3-astra".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req2,
+        None,
+        0,
+    );
+    let diff_input = diff_model_body["input"].as_array().unwrap();
+    assert!(
+        diff_input
+            .iter()
+            .all(|i| i.get("id") != Some(&json!("rs_1"))),
+        "encrypted reasoning from gpt-6.2-sol MUST be dropped when replaying to gpt-6.3-astra"
+    );
+}
+
+#[tokio::test]
+async fn premature_eof_without_terminal_event_errors_cleanly_on_all_three_adapters() {
+    let ant_truncated = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_cut\",\"name\":\"check_sympy\",\"input\":{}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"expr\\\": \\\"2+\"}}\n\n"
+    );
+    let resp_truncated = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cut\"}}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Half an answer\"}\n\n"
+    );
+    let compat_truncated = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_cut\",\"function\":{\"name\":\"check_sympy\",\"arguments\":\"{\\\"expr\\\":\"}}]}}]}\n\n";
+
+    let (base_url, _seen, server) = spawn_mock_http_server(vec![
+        MockResponse::sse_200(ant_truncated),
+        MockResponse::sse_200(resp_truncated),
+        MockResponse::sse_200(compat_truncated),
+    ])
+    .await;
+
+    let mut ant_cfg = AnthropicConfig::new("sk-ant-test");
+    ant_cfg.base_url = base_url.clone();
+    let mut ant_sess = AnthropicMessagesProvider::new(ant_cfg)
+        .open_session(SessionConfig {
+            model: "claude-opus-5-5".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::None,
+        })
+        .await
+        .unwrap();
+    let ant_evs: Vec<_> = ant_sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(count_terminal_events(&ant_evs), 1);
+    assert!(matches!(
+        ant_evs.last(),
+        Some(ProviderEvent::Error(ProviderError::TransientNetwork { .. }))
+    ));
+    assert!(
+        !ant_evs
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallReady { .. })),
+        "premature EOF must never emit half-built ToolCallReady"
+    );
+
+    let mut resp_cfg = OpenAiResponsesConfig::new("sk-oai-test");
+    resp_cfg.base_url = format!("{base_url}/v1");
+    let mut resp_sess = OpenAiResponsesProvider::new(resp_cfg)
+        .open_session(SessionConfig {
+            model: "gpt-6.2-sol".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .unwrap();
+    let resp_evs: Vec<_> = resp_sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(count_terminal_events(&resp_evs), 1);
+    assert!(matches!(
+        resp_evs.last(),
+        Some(ProviderEvent::Error(ProviderError::TransientNetwork { .. }))
+    ));
+
+    let mut compat_cfg = OpenAiCompatConfig::openai("sk-oai-test");
+    compat_cfg.base_url = format!("{base_url}/v1");
+    let mut compat_sess = OpenAiCompatProvider::new(compat_cfg)
+        .open_session(SessionConfig {
+            model: "gpt-6.2-sol".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .unwrap();
+    let compat_evs: Vec<_> = compat_sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(count_terminal_events(&compat_evs), 1);
+    assert!(matches!(
+        compat_evs.last(),
+        Some(ProviderEvent::Error(ProviderError::TransientNetwork { .. }))
+    ));
+    assert!(
+        !compat_evs
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallReady { .. }))
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn mid_stream_cancellation_and_idle_timeout_emit_single_terminal_event() {
+    let stalled_headers =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+    let resp_cancel = MockResponse {
+        raw: format!(
+            "{stalled_headers}data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"hi\"}}}}]}}\n\n"
+        ),
+        chunk_size: None,
+        hold_open: Some(Duration::from_secs(2)),
+    };
+    let resp_timeout = MockResponse {
+        raw: stalled_headers.into(),
+        chunk_size: None,
+        hold_open: Some(Duration::from_secs(2)),
+    };
+
+    let (base_url, _seen, _server) = spawn_mock_http_server(vec![resp_cancel, resp_timeout]).await;
+
+    let mut cfg = OpenAiCompatConfig::openai("sk-test");
+    cfg.base_url = format!("{base_url}/v1");
+    let mut sess = OpenAiCompatProvider::new(cfg)
+        .open_session(SessionConfig {
+            model: "gpt-6.2-sol".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let mut stream = sess
+        .stream(sample_projected_request(), cancel.clone())
+        .await
+        .unwrap();
+    let first = stream.next().await.expect("expected TextDelta");
+    assert_eq!(first, ProviderEvent::TextDelta("hi".into()));
+    cancel.cancel();
+    let rest: Vec<_> = stream.collect().await;
+    assert_eq!(count_terminal_events(&rest), 1);
+    assert!(matches!(
+        rest.last(),
+        Some(ProviderEvent::Completed {
+            stop_reason: StopReason::Aborted,
+            ..
+        })
+    ));
+
+    let mut timeout_cfg = OpenAiCompatConfig::openai("sk-test");
+    timeout_cfg.base_url = format!("{base_url}/v1");
+    timeout_cfg.transport = HttpTransportConfig {
+        idle_stream_timeout: Duration::from_millis(60),
+        ..HttpTransportConfig::default()
+    };
+    let mut timeout_sess = OpenAiCompatProvider::new(timeout_cfg)
+        .open_session(SessionConfig {
+            model: "gpt-6.2-sol".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .unwrap();
+    let timeout_evs: Vec<_> = timeout_sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(count_terminal_events(&timeout_evs), 1);
+    assert!(matches!(
+        timeout_evs.last(),
+        Some(ProviderEvent::Error(ProviderError::TransientNetwork { detail }))
+        if detail.contains("idle timeout")
+    ));
+}
+
+#[tokio::test]
+async fn compat_h6_repeated_tool_names_missing_index_malformed_args_stop_with_tools_and_reasoning()
+{
+    let sse_1 = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Step 1. \",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Step 1.\"}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Step 2.\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call_x\",\"function\":{\"name\":\"check_sympy\",\"arguments\":\"{\\\"expr\\\":\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call_x\",\"function\":{\"name\":\"check_sympy\",\"arguments\":\"\\\"1+1\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call_y\",\"function\":{\"name\":\"lookup_formula\",\"arguments\":\"{\\\"broken\\\": \"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+
+    let sse_auth_err = "data: {\"error\":{\"code\":\"invalid_api_key\",\"message\":\"Incorrect API key provided\"}}\n\n";
+    let sse_overflow_err = "data: {\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"This model's maximum context length is 128000 tokens\"}}\n\n";
+
+    let (base_url, _seen, server) = spawn_mock_http_server(vec![
+        MockResponse::sse_200_split(sse_1, 7),
+        MockResponse::sse_200(sse_auth_err),
+        MockResponse::sse_200(sse_overflow_err),
+    ])
+    .await;
+
+    let mut cfg = OpenAiCompatConfig::deepseek("sk-ds-test");
+    cfg.base_url = format!("{base_url}/v1");
+    let provider = OpenAiCompatProvider::new(cfg.clone());
+    let mut sess = provider
+        .open_session(SessionConfig {
+            model: "deepseek-v4-pro".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .unwrap();
+
+    let evs: Vec<_> = sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(count_terminal_events(&evs), 1);
+
+    let rb = evs
+        .iter()
+        .find_map(|e| match e {
+            ProviderEvent::ReasoningBlock(rb) => Some(rb.clone()),
+            _ => None,
+        })
+        .expect("expected compat ReasoningBlock");
+    assert_eq!(rb.provider_kind, "compat_reasoning");
+    assert_eq!(rb.text.as_deref(), Some("Step 1. Step 2."));
+    assert!(rb.signature.as_deref().unwrap().contains("reasoning.text"));
+
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallReady { index: 0, call_id, name, args }
+        if call_id == "call_x" && name == "check_sympy" && args == &json!({"expr": "1+1"})
+    )));
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallReady { index: 1, call_id, name, args }
+        if call_id == "call_y" && name == "lookup_formula" && args.get("_truncated_raw").is_some()
+    )));
+    assert!(matches!(
+        evs.last(),
+        Some(ProviderEvent::Completed {
+            stop_reason: StopReason::ToolUse,
+            ..
+        })
+    ));
+
+    let mut replay_req = sample_projected_request();
+    replay_req.layer3_messages = vec![
+        ProjectedMessage {
+            seq: 1,
+            role: ProjectedRole::Assistant,
+            blocks: vec![ProjectedBlock::Text { text: "".into() }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 2,
+            role: ProjectedRole::Assistant,
+            blocks: vec![
+                ProjectedBlock::Thinking(rb.clone()),
+                ProjectedBlock::ToolUse {
+                    call_id: "call_x".into(),
+                    tool_name: "check_sympy".into(),
+                    args: json!({"expr": "1+1"}),
+                },
+            ],
+            repair_id: None,
+        },
+    ];
+    let ds_body = build_openai_compat_request_body(
+        &cfg,
+        &SessionConfig {
+            model: "deepseek-v4-pro".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &replay_req,
+    );
+    let ds_msgs = ds_body["messages"].as_array().unwrap();
+    assert_eq!(ds_msgs.len(), 2);
+    assert_eq!(ds_msgs[1]["reasoning_content"], "Step 1. Step 2.");
+
+    let or_cfg = OpenAiCompatConfig::openrouter("sk-or-test");
+    let or_body = build_openai_compat_request_body(
+        &or_cfg,
+        &SessionConfig {
+            model: "deepseek/deepseek-v4-pro".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &replay_req,
+    );
+    assert!(or_body["messages"][1]["reasoning_details"].is_array());
+
+    let auth_evs: Vec<_> = sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        auth_evs.last(),
+        Some(ProviderEvent::Error(ProviderError::AuthFatal { .. }))
+    ));
+
+    let ovf_evs: Vec<_> = sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        ovf_evs.last(),
+        Some(ProviderEvent::Error(ProviderError::ContextOverflow { .. }))
+    ));
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn mid_stream_errors_and_stop_reasons_for_anthropic_and_responses() {
+    let mk_ant_stop = |sr: &str| {
+        MockResponse::sse_200(&format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":10}}}}}}\n\n\
+             event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{sr}\"}},\"usage\":{{\"output_tokens\":4}}}}\n\n\
+             event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        ))
+    };
+    let ant_overflow = MockResponse::sse_200(
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 250000 tokens > 200000 maximum\"}}\n\n",
+    );
+    let ant_overloaded = MockResponse::sse_200(
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+    );
+
+    let resp_rl = MockResponse::sse_200(
+        "event: error\ndata: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"Too fast\"}\n\n",
+    );
+    let resp_srv = MockResponse::sse_200(
+        "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"Temporary backend issue\"}}}\n\n",
+    );
+    let resp_refusal = MockResponse::sse_200(concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ref\"}}\n\n",
+        "event: response.refusal.delta\ndata: {\"type\":\"response.refusal.delta\",\"delta\":\"I cannot help with that.\"}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ref\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n"
+    ));
+
+    let (base_url, _seen, server) = spawn_mock_http_server(vec![
+        mk_ant_stop("model_context_window_exceeded"),
+        mk_ant_stop("pause_turn"),
+        mk_ant_stop("future_unknown_reason"),
+        ant_overflow,
+        ant_overloaded,
+        resp_rl,
+        resp_srv,
+        resp_refusal,
+    ])
+    .await;
+
+    let mut ant_cfg = AnthropicConfig::new("sk-ant-test");
+    ant_cfg.base_url = base_url.clone();
+    let mut ant_sess = AnthropicMessagesProvider::new(ant_cfg)
+        .open_session(SessionConfig {
+            model: "claude-opus-5-5".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::None,
+        })
+        .await
+        .unwrap();
+
+    let ev1: Vec<_> = ant_sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        ev1.last(),
+        Some(ProviderEvent::Completed {
+            stop_reason: StopReason::Length,
+            ..
+        })
+    ));
+
+    let ev2: Vec<_> = ant_sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        ev2.last(),
+        Some(ProviderEvent::Completed {
+            stop_reason: StopReason::EndTurn,
+            ..
+        })
+    ));
+
+    let ev3: Vec<_> = ant_sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        ev3.last(),
+        Some(ProviderEvent::Completed {
+            stop_reason: StopReason::EndTurn,
+            ..
+        })
+    ));
+
+    let ev4: Vec<_> = ant_sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        ev4.last(),
+        Some(ProviderEvent::Error(ProviderError::ContextOverflow { .. }))
+    ));
+
+    let ev5: Vec<_> = ant_sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(ev5.last(), Some(ProviderEvent::Error(e)) if e.is_overloaded()));
+
+    let mut resp_cfg = OpenAiResponsesConfig::new("sk-oai-test");
+    resp_cfg.base_url = format!("{base_url}/v1");
+    let mut resp_sess = OpenAiResponsesProvider::new(resp_cfg)
+        .open_session(SessionConfig {
+            model: "gpt-6.2-sol".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .unwrap();
+
+    let r1: Vec<_> = resp_sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        r1.last(),
+        Some(ProviderEvent::Error(
+            ProviderError::TransientRateLimit { .. }
+        ))
+    ));
+
+    let r2: Vec<_> = resp_sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        r2.last(),
+        Some(ProviderEvent::Error(ProviderError::TransientNetwork { .. }))
+    ));
+
+    let r3: Vec<_> = resp_sess
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        r3.iter()
+            .any(|e| matches!(e, ProviderEvent::TextDelta(t) if t.contains("cannot help")))
+    );
+    assert!(matches!(
+        r3.last(),
+        Some(ProviderEvent::Completed {
+            stop_reason: StopReason::ContentFilter,
+            ..
+        })
+    ));
+
+    server.await.unwrap();
+}
+
+#[test]
+fn configs_redact_secrets_in_debug_and_capabilities_consult_catalog() {
+    let mut ant_cfg = AnthropicConfig::new("sk-ant-super-secret-value");
+    ant_cfg
+        .extra_headers
+        .push(("Authorization".into(), "Bearer extra-secret".into()));
+    ant_cfg
+        .extra_headers
+        .push(("X-Public-Tag".into(), "visible".into()));
+    let ant_dbg = format!("{ant_cfg:?}");
+    assert!(!ant_dbg.contains("sk-ant-super-secret-value"));
+    assert!(!ant_dbg.contains("extra-secret"));
+    assert!(ant_dbg.contains("<redacted>"));
+    assert!(ant_dbg.contains("visible"));
+
+    let resp_cfg = OpenAiResponsesConfig::new("sk-oai-secret-999");
+    assert!(!format!("{resp_cfg:?}").contains("sk-oai-secret-999"));
+
+    let compat_cfg = OpenAiCompatConfig::gemini("AIza-secret-777");
+    assert!(!format!("{compat_cfg:?}").contains("AIza-secret-777"));
+
+    let catalog = ModelCatalog::with_builtin_defaults();
+    let ant = AnthropicMessagesProvider::with_catalog(ant_cfg, catalog.clone())
+        .with_client(reqwest::Client::new());
+    assert_eq!(
+        ant.capabilities("claude-haiku-4-5").max_context_tokens,
+        200_000
+    );
+    assert!(
+        !ant.capabilities("claude-haiku-4-5")
+            .supports_mid_convo_system_deltas
+    );
+    assert_eq!(
+        ant.capabilities("claude-opus-5-5").max_context_tokens,
+        1_000_000
+    );
+    assert!(
+        ant.capabilities("claude-opus-5-5")
+            .supports_mid_convo_system_deltas
+    );
+
+    let oai = OpenAiResponsesProvider::with_catalog(resp_cfg, catalog.clone());
+    assert_eq!(oai.capabilities("gpt-4o").max_context_tokens, 128_000);
+    assert_eq!(
+        oai.capabilities("gpt-6.2-sol").max_context_tokens,
+        1_050_000
+    );
+
+    catalog
+        .merge_json_str(
+            r#"{
+                "providers": {
+                    "custom_vllm": {
+                        "api": "openai_chat",
+                        "base_url": "http://127.0.0.1:9000/v1",
+                        "options": { "cache_mode": "LocalSlot" },
+                        "models": {
+                            "qwen3-coder": {
+                                "context_window": 262144,
+                                "max_output_tokens": 32768
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+    let pinfo = catalog.provider("custom_vllm").unwrap();
+    let built = build_provider(&pinfo, &catalog, |_| None).unwrap();
+    assert_eq!(built.id(), "custom_vllm");
+    assert_eq!(
+        built.capabilities("qwen3-coder").max_context_tokens,
+        262_144
+    );
+    assert_eq!(built.capabilities("qwen3-coder").max_output_tokens, 32_768);
+}
+
+#[test]
+fn codex_image_budget_guard_replaces_oversized_and_invalid_images_across_all_adapters() {
+    assert_eq!(
+        prepare_image_block("image/png", "https://example.com/a.png", MAX_IMAGE_BYTES),
+        PreparedImage::Ready {
+            media_type: "image/png".into(),
+            data_or_url: "https://example.com/a.png".into(),
+            is_url: true,
+        }
+    );
+    assert_eq!(
+        prepare_image_block(
+            "image/PNG",
+            "data:image/png;base64,iVBORw0KGgo=",
+            MAX_IMAGE_BYTES
+        ),
+        PreparedImage::Ready {
+            media_type: "image/png".into(),
+            data_or_url: "iVBORw0KGgo=".into(),
+            is_url: false,
+        }
+    );
+    assert!(matches!(
+        prepare_image_block("image/svg+xml", "iVBORw0KGgo=", MAX_IMAGE_BYTES),
+        PreparedImage::OmittedPlaceholder(_)
+    ));
+    assert!(matches!(
+        prepare_image_block("image/png", "not valid base64!!!", MAX_IMAGE_BYTES),
+        PreparedImage::OmittedPlaceholder(_)
+    ));
+
+    let huge_b64 = "A".repeat((MAX_IMAGE_BYTES * 4 / 3) + 16);
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![ProjectedMessage {
+        seq: 1,
+        role: ProjectedRole::User,
+        blocks: vec![
+            ProjectedBlock::Text {
+                text: "Inspect this screenshot".into(),
+            },
+            ProjectedBlock::Image {
+                media_type: "image/png".into(),
+                data_or_url: huge_b64,
+            },
+        ],
+        repair_id: None,
+    }];
+    let expected_placeholder =
+        "image content omitted because it exceeded the supported size limit; use a smaller image";
+
+    let ant = build_anthropic_request_body("claude-sonnet-4-5", 4096, CacheRetention::None, &req);
+    assert_eq!(ant["messages"][0]["content"][1]["type"], "text");
+    assert_eq!(
+        ant["messages"][0]["content"][1]["text"],
+        expected_placeholder
+    );
+
+    let resp_cfg = OpenAiResponsesConfig::new("sk-test");
+    let resp = build_openai_responses_request_body(
+        &resp_cfg,
+        &SessionConfig {
+            model: "gpt-6.2-sol".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+        None,
+        0,
+    );
+    assert_eq!(resp["input"][0]["content"][1]["type"], "input_text");
+    assert_eq!(resp["input"][0]["content"][1]["text"], expected_placeholder);
+
+    let compat_cfg = OpenAiCompatConfig::openai("sk-test");
+    let compat = build_openai_compat_request_body(
+        &compat_cfg,
+        &SessionConfig {
+            model: "gpt-6.2-sol".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+    );
+    assert_eq!(compat["messages"][1]["content"][1]["type"], "text");
+    assert_eq!(
+        compat["messages"][1]["content"][1]["text"],
+        expected_placeholder
+    );
+}
+
+#[tokio::test]
+async fn provider_request_overrides_inject_body_headers_and_effort_across_all_adapters() {
+    let ant_sse = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    );
+    let resp_sse = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ov1\"}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ov1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n"
+    );
+    let compat_sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+
+    let (base_url, seen, server) = spawn_mock_http_server_with_opts(vec![
+        MockResponse::sse_200(ant_sse),
+        MockResponse::sse_200(resp_sse),
+        MockResponse::sse_200(compat_sse),
+    ])
+    .await;
+
+    let mut extra_body = Map::new();
+    extra_body.insert("metadata".into(), json!({ "hook": "before_provider" }));
+    let overrides = ProviderRequestOverrides {
+        extra_body,
+        extra_headers: vec![("x-borril-hook".into(), "override-123".into())],
+        reasoning_effort: Some(ReasoningEffort::High),
+    };
+
+    let mut ant_cfg = AnthropicConfig::new("sk-ant-test");
+    ant_cfg.base_url = base_url.clone();
+    let mut ant_sess = AnthropicMessagesProvider::new(ant_cfg)
+        .open_session(SessionConfig {
+            model: "claude-opus-5-5".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::None,
+        })
+        .await
+        .unwrap();
+    let mut s1 = ant_sess
+        .stream_with_overrides(
+            sample_projected_request(),
+            overrides.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    while s1.next().await.is_some() {}
+
+    let mut resp_cfg = OpenAiResponsesConfig::new("sk-oai-test");
+    resp_cfg.base_url = format!("{base_url}/v1");
+    let mut resp_sess = OpenAiResponsesProvider::new(resp_cfg)
+        .open_session(SessionConfig {
+            model: "gpt-6.2-sol".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .unwrap();
+    let mut s2 = resp_sess
+        .stream_with_overrides(
+            sample_projected_request(),
+            overrides.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    while s2.next().await.is_some() {}
+
+    let mut compat_cfg = OpenAiCompatConfig::openai("sk-oai-test");
+    compat_cfg.base_url = format!("{base_url}/v1");
+    let mut compat_sess = OpenAiCompatProvider::new(compat_cfg)
+        .open_session(SessionConfig {
+            model: "gpt-6.2-sol".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .unwrap();
+    let mut s3 = compat_sess
+        .stream_with_overrides(
+            sample_projected_request(),
+            overrides,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    while s3.next().await.is_some() {}
+
+    server.await.unwrap();
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 3);
+
+    for req in captured.iter() {
+        assert_eq!(
+            req.headers.get("x-borril-hook").map(String::as_str),
+            Some("override-123")
+        );
+        assert_eq!(req.body["metadata"]["hook"], "before_provider");
+    }
+    assert_eq!(captured[0].body["thinking"]["type"], "adaptive");
+    assert_eq!(captured[0].body["output_config"]["effort"], "high");
+    assert_eq!(captured[1].body["reasoning"]["effort"], "high");
+    assert_eq!(captured[2].body["reasoning_effort"], "high");
+}

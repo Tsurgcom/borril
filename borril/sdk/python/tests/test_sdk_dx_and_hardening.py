@@ -1,0 +1,544 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import signal
+import tempfile
+import unittest
+import uuid
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Literal, Optional
+
+from test_borril_uds_e2e import (
+    BORRILD_BIN,
+    MockSseServer,
+    spawn_borrild,
+    with_fixture_docs,
+)
+
+from borril import (
+    Agent,
+    BorrilClient,
+    BorrilEvent,
+    Gap,
+    ModelPolicy,
+    ModelRef,
+    Port,
+    ProviderSpec,
+    RawEvent,
+    ReasoningDelta,
+    Retrying,
+    Suspended,
+    Template,
+    TextDelta,
+    ToolArgumentError,
+    ToolCall,
+    ToolContext,
+    ToolResult,
+    TurnCompleted,
+    TurnFailed,
+    Usage,
+    parse_wire_event,
+    tool,
+)
+
+
+class Units(str, Enum):
+    CELSIUS = "c"
+    FAHRENHEIT = "f"
+
+
+@dataclass
+class LocationFilter:
+    country: str
+    zip_code: Optional[str] = None
+
+
+class FakePydanticV2Model:
+    def __init__(self, query: str, limit: int = 5) -> None:
+        self.query = query
+        self.limit = limit
+
+    @classmethod
+    def model_json_schema(cls) -> dict:
+        return {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "default": 5},
+            },
+            "required": ["query"],
+        }
+
+    @classmethod
+    def model_validate(cls, data: dict) -> "FakePydanticV2Model":
+        if not isinstance(data, dict) or "query" not in data:
+            raise ValueError("missing required field 'query'")
+        return cls(query=str(data["query"]), limit=int(data.get("limit", 5)))
+
+
+class TestToolSchemaAndTypedEvents(unittest.TestCase):
+    def test_tool_schema_derivation_types_and_docstrings(self) -> None:
+        @tool
+        @with_fixture_docs("test_sdk_dx_and_hardening.get_weather")
+        async def get_weather(
+            city: str,
+            units: Literal["c", "f"] = "c",
+            days: Optional[int] = None,
+            tags: list[str] = (),
+            meta: dict[str, int] = {},
+            loc: Optional[LocationFilter] = None,
+            search: Optional[FakePydanticV2Model] = None,
+        ) -> dict:
+
+            return {"city": city, "units": units, "days": days}
+
+        self.assertEqual(get_weather.name, "get_weather")
+        self.assertEqual(get_weather.description, "Get current weather for a city.")
+        schema = get_weather.params_schema
+        self.assertEqual(schema["type"], "object")
+        self.assertEqual(schema["required"], ["city"])
+
+        props = schema["properties"]
+        self.assertEqual(props["city"]["type"], "string")
+        self.assertEqual(props["city"]["description"], "Name of the city to look up.")
+        self.assertEqual(props["units"]["enum"], ["c", "f"])
+        self.assertEqual(props["units"]["type"], "string")
+        self.assertEqual(props["units"]["description"], "Temperature scale.")
+        self.assertEqual(props["days"]["type"], "integer")
+        self.assertEqual(props["days"]["description"], "Optional forecast horizon.")
+        self.assertEqual(props["tags"], {"type": "array", "items": {"type": "string"}})
+        self.assertEqual(
+            props["meta"],
+            {"type": "object", "additionalProperties": {"type": "integer"}},
+        )
+        self.assertEqual(props["loc"]["type"], "object")
+        self.assertEqual(props["loc"]["required"], ["country"])
+        self.assertEqual(props["search"]["required"], ["query"])
+
+    def test_tool_argument_validation_and_coercion(self) -> None:
+        @tool
+        def lookup(
+            city: str,
+            count: int,
+            mode: Literal["fast", "accurate"] = "fast",
+            search: Optional[FakePydanticV2Model] = None,
+        ) -> dict:
+            return {}
+
+        ok = lookup.validate_and_coerce(
+            {
+                "city": "Paris",
+                "count": 3,
+                "mode": "accurate",
+                "search": {"query": "rain"},
+            }
+        )
+        self.assertEqual(ok["city"], "Paris")
+        self.assertEqual(ok["count"], 3)
+        self.assertIsInstance(ok["search"], FakePydanticV2Model)
+        self.assertEqual(ok["search"].query, "rain")
+
+        with self.assertRaises(ToolArgumentError):
+            lookup.validate_and_coerce({"city": "Paris"})
+
+        with self.assertRaises(ToolArgumentError):
+            lookup.validate_and_coerce({"city": "Paris", "count": 1, "extra": "nope"})
+
+        with self.assertRaises(ToolArgumentError):
+            lookup.validate_and_coerce({"city": "Paris", "count": True})
+
+        with self.assertRaises(ToolArgumentError):
+            lookup.validate_and_coerce({"city": "Paris", "count": 1, "mode": "invalid"})
+
+    def test_typed_events_match_friendly_and_unknown_to_raw_event(self) -> None:
+        samples = [
+            ("stream.delta", {"text_delta": "Hello", "stream_gen": 1, "event_seq": 0}),
+            ("stream.reasoning_delta", {"reasoning_delta": "Thinking", "event_seq": 0}),
+            (
+                "tool.started",
+                {"call_id": "c1", "tool_name": "get_weather", "event_seq": 0},
+            ),
+            (
+                "tool.finished",
+                {
+                    "call_id": "c1",
+                    "tool_name": "get_weather",
+                    "status": "ok",
+                    "is_error": False,
+                    "event_seq": 0,
+                },
+            ),
+            (
+                "gate.retrying",
+                {"attempt": 1, "diagnostics": "bad json", "event_seq": 0},
+            ),
+            (
+                "turn.suspended",
+                {
+                    "interaction": {
+                        "interaction_id": "i1",
+                        "kind": "approval",
+                        "prompt": "OK?",
+                        "payload": {},
+                    },
+                    "event_seq": 1,
+                },
+            ),
+            (
+                "turn.completed",
+                {
+                    "output": "Sunny",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                    "cost": {"total_usd": 0.001, "pricing_known": True},
+                    "event_seq": 2,
+                },
+            ),
+            ("turn.failed", {"code": "Cancelled", "detail": "stopped", "event_seq": 3}),
+            ("stream.gap", {"kind": "delta", "skipped": 4, "event_seq": 3}),
+            ("custom.future_event", {"foo": "bar", "event_seq": 4}),
+        ]
+
+        args_cache = {"c1": {"city": "Paris"}}
+        res_cache = {"c1": {"temp_c": 21}}
+        matched: list[str] = []
+
+        for etype, data in samples:
+            ev = parse_wire_event(
+                etype,
+                "tpl:u1",
+                "turn_1",
+                data,
+                tool_args_by_call=args_cache,
+                tool_results_by_call=res_cache,
+            )
+            match ev:
+                case TextDelta(text=t):
+                    self.assertEqual(t, "Hello")
+                    matched.append("text")
+                case ReasoningDelta(text=r):
+                    self.assertEqual(r, "Thinking")
+                    matched.append("reasoning")
+                case ToolCall(name=n, args=a):
+                    self.assertEqual(n, "get_weather")
+                    self.assertEqual(a, {"city": "Paris"})
+                    matched.append("tool_call")
+                case ToolResult(name=n, is_error=err, content=c):
+                    self.assertEqual(n, "get_weather")
+                    self.assertFalse(err)
+                    self.assertEqual(c, {"temp_c": 21})
+                    matched.append("tool_result")
+                case Retrying(attempt=att):
+                    self.assertEqual(att, 1)
+                    matched.append("retrying")
+                case Suspended(interaction_id=iid):
+                    self.assertEqual(iid, "i1")
+                    matched.append("suspended")
+                case TurnCompleted(
+                    text=txt, usage=Usage(input_tokens=inp, output_tokens=out)
+                ):
+                    self.assertEqual(txt, "Sunny")
+                    self.assertEqual((inp, out), (10, 5))
+                    matched.append("completed")
+                case TurnFailed(code=code):
+                    self.assertEqual(code, "Cancelled")
+                    matched.append("failed")
+                case Gap(kind=k, skipped=s):
+                    self.assertEqual((k, s), ("delta", 4))
+                    matched.append("gap")
+                case RawEvent(type=rt, data=rd):
+                    self.assertEqual(rt, "custom.future_event")
+                    self.assertEqual(rd["foo"], "bar")
+                    matched.append("raw")
+
+        self.assertEqual(
+            matched,
+            [
+                "text",
+                "reasoning",
+                "tool_call",
+                "tool_result",
+                "retrying",
+                "suspended",
+                "completed",
+                "failed",
+                "gap",
+                "raw",
+            ],
+        )
+
+
+class TestSdkHardeningAndAgentDxE2E(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_gate_handler_raises_at_connect_and_unknown_gate_fails_closed(
+        self,
+    ) -> None:
+        client = BorrilClient.local(db=":memory:", borrild_bin=BORRILD_BIN)
+        client.add_template(
+            Template(
+                id="gated_tpl",
+                persona="Test",
+                model_policy=ModelPolicy(
+                    primary=ModelRef(provider="anthropic", model="m1")
+                ),
+                ports=[Port(id="verify", has_verifier_gate=True, max_gate_retries=1)],
+            )
+        )
+
+        with self.assertRaises(ValueError) as ctx:
+            await client.connect()
+        self.assertIn("has_verifier_gate=True", str(ctx.exception))
+
+        replies: list[tuple[str, dict]] = []
+
+        async def fake_reply_ok(rpc_id, result):
+            replies.append((rpc_id, result))
+
+        client._reply_ok = fake_reply_ok
+        await client._handle_invoke_gate(
+            "cb_unknown",
+            {"instance_id": "unknown:1", "port_id": "verify", "draft_output": {"x": 1}},
+        )
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0][1]["verdict"], "fail")
+        self.assertFalse(replies[0][1]["retryable"])
+
+    async def test_agent_high_level_stream_run_and_tool_error_feedback_over_stdio(
+        self,
+    ) -> None:
+
+        t1_step1 = (
+            "event: message_start\n"
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":50}}}\n\n'
+            "event: content_block_start\n"
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_w1","name":"get_weather","input":{}}}\n\n'
+            "event: content_block_delta\n"
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"city\\":\\"Paris\\"}"}}\n\n'
+            "event: content_block_stop\n"
+            'data: {"type":"content_block_stop","index":0}\n\n'
+            "event: message_delta\n"
+            'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":10}}\n\n'
+            "event: message_stop\n"
+            'data: {"type":"message_stop"}\n\n'
+        )
+        t1_step2 = (
+            "event: message_start\n"
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":80}}}\n\n'
+            "event: content_block_start\n"
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+            "event: content_block_delta\n"
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"It is 21C in Paris."}}\n\n'
+            "event: message_delta\n"
+            'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8}}\n\n'
+            "event: message_stop\n"
+            'data: {"type":"message_stop"}\n\n'
+        )
+        t2_step1 = (
+            "event: message_start\n"
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":100}}}\n\n'
+            "event: content_block_start\n"
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_w2","name":"get_weather","input":{}}}\n\n'
+            "event: content_block_delta\n"
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"city\\":\\"Boom\\"}"}}\n\n'
+            "event: content_block_stop\n"
+            'data: {"type":"content_block_stop","index":0}\n\n'
+            "event: message_delta\n"
+            'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}\n\n'
+            "event: message_stop\n"
+            'data: {"type":"message_stop"}\n\n'
+        )
+        t2_step2 = (
+            "event: message_start\n"
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":120}}}\n\n'
+            "event: content_block_start\n"
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+            "event: content_block_delta\n"
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Sorry, weather service errored."}}\n\n'
+            "event: message_delta\n"
+            'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}\n\n'
+            "event: message_stop\n"
+            'data: {"type":"message_stop"}\n\n'
+        )
+
+        mock_llm = MockSseServer([t1_step1, t1_step2, t2_step1, t2_step2])
+        await mock_llm.start()
+
+        @tool
+        @with_fixture_docs("test_sdk_dx_and_hardening.get_weather.2")
+        async def get_weather(city: str) -> dict:
+
+            if city == "Boom":
+                raise RuntimeError("weather API unavailable")
+            return {"city": city, "temp_c": 21}
+
+        try:
+            async with Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                instructions="Be concise.",
+                tools=[get_weather],
+                provider=ProviderSpec(
+                    id="anthropic_mock",
+                    kind="anthropic",
+                    base_url=mock_llm.base_url,
+                    api_key="sk-mock",
+                ),
+                borrild_bin=BORRILD_BIN,
+            ) as agent:
+                session = agent.session("user-1")
+                deltas: list[str] = []
+                seen_tool_calls: list[tuple[str, dict]] = []
+                completed: Optional[TurnCompleted] = None
+
+                async for ev in session.stream("Weather in Paris?"):
+                    match ev:
+                        case TextDelta(text=t):
+                            deltas.append(t)
+                        case ToolCall(name=n, args=a):
+                            seen_tool_calls.append((n, a))
+                        case TurnCompleted() as tc:
+                            completed = tc
+
+                self.assertEqual("".join(deltas), "It is 21C in Paris.")
+                self.assertEqual(seen_tool_calls, [("get_weather", {"city": "Paris"})])
+                self.assertIsNotNone(completed)
+                assert completed is not None
+                self.assertEqual(completed.text, "It is 21C in Paris.")
+                self.assertGreater(completed.usage.input_tokens, 0)
+                self.assertEqual(completed.event_seq, 1)
+
+                reply = await session.run("And Boom?")
+                self.assertEqual(reply.text, "Sorry, weather service errored.")
+                self.assertGreater(reply.usage.output_tokens, 0)
+                self.assertTrue(reply.cost.pricing_known)
+
+                self.assertIn(
+                    "weather API unavailable", json.dumps(mock_llm.seen_bodies[-1])
+                )
+        finally:
+            await mock_llm.stop()
+
+    async def test_break_out_of_stream_cancels_inflight_turn(self) -> None:
+        step1_sse = (
+            "event: message_start\n"
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":50}}}\n\n'
+            "event: content_block_start\n"
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_brk","name":"slow_tool","input":{}}}\n\n'
+            "event: content_block_delta\n"
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}\n\n'
+            "event: content_block_stop\n"
+            'data: {"type":"content_block_stop","index":0}\n\n'
+            "event: message_delta\n"
+            'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}\n\n'
+            "event: message_stop\n"
+            'data: {"type":"message_stop"}\n\n'
+        )
+        mock_llm = MockSseServer([step1_sse])
+        await mock_llm.start()
+
+        tool_cancelled = asyncio.Event()
+
+        @tool(timeout_ms=10_000)
+        @with_fixture_docs("test_sdk_dx_and_hardening.slow_tool")
+        async def slow_tool(ctx: ToolContext) -> dict:
+
+            try:
+                await asyncio.sleep(10.0)
+                return {"done": True}
+            except asyncio.CancelledError:
+                tool_cancelled.set()
+                raise
+
+        try:
+            async with Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                instructions="Test cancel on break.",
+                tools=[slow_tool],
+                provider=ProviderSpec(
+                    id="anthropic_mock",
+                    kind="anthropic",
+                    base_url=mock_llm.base_url,
+                    api_key="sk-mock",
+                ),
+                borrild_bin=BORRILD_BIN,
+            ) as agent:
+                session = agent.session("break-user")
+
+                async for ev in session.stream("Run slow tool"):
+                    if isinstance(ev, ToolCall):
+                        break
+
+                await asyncio.wait_for(tool_cancelled.wait(), timeout=3.0)
+        finally:
+            await mock_llm.stop()
+
+    async def test_default_client_role_is_observer_and_does_not_hijack_host(
+        self,
+    ) -> None:
+        sock = (
+            Path(tempfile.gettempdir()) / f"borril_py_obs_def_{uuid.uuid4().hex}.sock"
+        )
+        proc = await spawn_borrild(sock)
+        try:
+            host = BorrilClient(socket=str(sock), host_id="primary-app", role="host")
+            async with host:
+                async with BorrilClient(socket=str(sock), host_id="debug-cli") as dbg:
+                    self.assertEqual(dbg.role, "observer")
+                    stats = await dbg.daemon_stats()
+                    self.assertEqual(stats["connected_peers"], 2)
+                    self.assertEqual(stats["callback_peer_id"], host.conn_id)
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+
+    async def test_uds_subscribe_stream_and_rpc_timeout(self) -> None:
+        step1_sse = (
+            "event: message_start\n"
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":40}}}\n\n'
+            "event: content_block_start\n"
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+            "event: content_block_delta\n"
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello UDS!"}}\n\n'
+            "event: message_delta\n"
+            'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}\n\n'
+            "event: message_stop\n"
+            'data: {"type":"message_stop"}\n\n'
+        )
+        mock_llm = MockSseServer([step1_sse])
+        await mock_llm.start()
+        sock = Path(tempfile.gettempdir()) / f"borril_py_sub_{uuid.uuid4().hex}.sock"
+        proc = await spawn_borrild(sock)
+        try:
+            async with Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                instructions="Be brief.",
+                name="uds_sub_agent",
+                socket=sock,
+                provider=ProviderSpec(
+                    id="anthropic_mock",
+                    kind="anthropic",
+                    base_url=mock_llm.base_url,
+                    api_key="sk-mock",
+                ),
+            ) as agent:
+                reply = await agent.session("u1").run("Hi")
+                self.assertEqual(reply.text, "Hello UDS!")
+                self.assertEqual(reply.event_seq, 1)
+
+                async with BorrilClient.connect_uds(sock, host_id="obs-sub") as obs:
+                    self.assertEqual(obs.role, "observer")
+                    replayed: list[BorrilEvent] = []
+                    async for ev in obs.subscribe_stream(
+                        "uds_sub_agent:u1",
+                        after_seq=0,
+                        turn_id=reply.turn_id,
+                        until_terminal=True,
+                    ):
+                        replayed.append(ev)
+                    self.assertEqual(len(replayed), 1)
+                    self.assertEqual(replayed[0].type, "turn.completed")
+                    self.assertEqual(replayed[0].event_seq, 1)
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+            await mock_llm.stop()

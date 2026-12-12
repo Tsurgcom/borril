@@ -1,0 +1,24 @@
+pub use crate::agent_def::{AgentDef, DEFAULT_PORT_ID};
+pub use crate::builder::RuntimeBuilder;
+pub use crate::events::{AgentEvent, GapChannel, ToolProgress};
+pub use crate::hooks::HookHandler;
+pub use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError};
+pub use crate::session::{Session, TurnInput, TurnResult, TurnStream};
+pub use crate::store::sqlite::SqliteStore;
+pub use crate::store::{GcStats, RetentionPolicy, SqliteOptions, SqliteSynchronous};
+pub use crate::tools::OutputHygiene;
+pub use crate::typed_tool::{
+    ApprovalPolicy, ProgressSink, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
+};
+pub use async_trait::async_trait;
+pub use borril_kernel::{
+    CancelScope, InstanceId, PendingInteraction, ResumeDecision, TokenUsage, TrustLevel,
+    TurnOutcome,
+};
+pub use borril_providers::{
+    ModelCatalog, ModelInfo, ModelProvider, ProviderInfo, RemoteCatalogFormat, RemoteCatalogSource,
+    build_provider, build_provider_from_env,
+};
+pub use futures::StreamExt;
+pub use schemars::JsonSchema;
+pub use serde_json::json;

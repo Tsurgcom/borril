@@ -1,0 +1,263 @@
+use crate::frame::{FrameEntry, ProjectedRequest};
+use crate::state::{PendingToolCall, SuspendedSnapshot};
+use crate::types::{
+    CancelReason, CompactionReason, ConcurrencyClass, Envelope, InstanceId, PendingInteraction,
+    ProfilePatch, ReasoningBlock, ResumeDecision, SteerMessage, StopReason, TokenUsage, TrustLevel,
+    TurnOutcome,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelResponse {
+    pub text: Option<String>,
+    pub structured_output: Option<Value>,
+    pub tool_calls: Vec<PendingToolCall>,
+    #[serde(default)]
+    pub reasoning_blocks: Vec<ReasoningBlock>,
+    pub stop_reason: StopReason,
+    pub usage: TokenUsage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelError {
+    TransientRateLimit { retry_after_ms: Option<u64> },
+    Overloaded { retry_after_ms: Option<u64> },
+    TransientNetwork { detail: String },
+    ContextOverflow { detail: String },
+    RunawayRepetition { detail: String },
+    ContentFiltered { detail: String },
+    InvalidRequest { detail: String },
+    Auth { detail: String },
+    Fatal { detail: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolExecutionOutcome {
+    Ok {
+        content: Value,
+        raw_byte_len: usize,
+        profile_patch: Option<ProfilePatch>,
+    },
+    Error {
+        message: String,
+    },
+    Suspend {
+        interaction: PendingInteraction,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GateVerdict {
+    Pass {
+        normalized_output: Option<Value>,
+    },
+    Fail {
+        diagnostics: String,
+        retryable: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutableToolCall {
+    pub call_id: String,
+    pub tool_name: String,
+    pub args: Value,
+    pub concurrency: ConcurrencyClass,
+    pub trust: TrustLevel,
+    pub approved: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostEvent {
+    TurnStarted {
+        turn_id: String,
+        port_id: String,
+    },
+    StreamFlushBarrier {
+        turn_id: String,
+        stream_gen: u64,
+    },
+    StreamReset {
+        turn_id: String,
+        stream_gen: u64,
+        reason: String,
+    },
+    ToolStarted {
+        turn_id: String,
+        call_id: String,
+        tool_name: String,
+    },
+    ToolFinished {
+        turn_id: String,
+        call_id: String,
+        tool_name: String,
+        is_error: bool,
+    },
+    SubagentProgress {
+        turn_id: String,
+        subagent_id: String,
+        status: String,
+    },
+    GateRetrying {
+        turn_id: String,
+        attempt: u8,
+        diagnostics: String,
+    },
+    TurnSuspended {
+        turn_id: String,
+        interaction: PendingInteraction,
+    },
+    TurnFinished {
+        turn_id: String,
+        outcome: TurnOutcome,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KernelEvent {
+    MailboxPop(Envelope),
+    SteeringArrived(SteerMessage),
+    HostResume {
+        interaction_id: String,
+        decision: ResumeDecision,
+        now_ms: u64,
+    },
+    CancelRequested {
+        reason: CancelReason,
+    },
+
+    ToolCallsPersisted {
+        batch_id: u64,
+    },
+    SuspensionPersisted {
+        interaction_id: String,
+    },
+    TurnCommitted {
+        turn_id: String,
+        now_ms: u64,
+    },
+    FenceLost {
+        expected: u64,
+        observed: u64,
+    },
+
+    ModelOutputStarted {
+        request_id: u64,
+    },
+    ModelPartialText {
+        request_id: u64,
+        accumulated_text: String,
+    },
+    ModelCompleted {
+        request_id: u64,
+        response: ModelResponse,
+    },
+    ModelFailed {
+        request_id: u64,
+        error: ModelError,
+        now_ms: u64,
+    },
+    BackoffElapsed {
+        turn_id: String,
+        generation: u64,
+    },
+
+    ToolCallFinished {
+        batch_id: u64,
+        call_id: String,
+        outcome: ToolExecutionOutcome,
+    },
+    PortGateResult {
+        turn_id: String,
+        generation: u64,
+        verdict: GateVerdict,
+    },
+
+    CompactionCompleted {
+        summary: String,
+        new_checkpoint_seq: u64,
+    },
+    CompactionFailed {
+        detail: String,
+    },
+
+    IdleTimerFired {
+        now_ms: u64,
+    },
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    PersistFrameAppend {
+        fence: u64,
+        entries: Vec<FrameEntry>,
+    },
+    PersistToolCalls {
+        fence: u64,
+        batch_id: u64,
+        assistant_entry: FrameEntry,
+    },
+    PersistSuspension {
+        fence: u64,
+        snapshot: SuspendedSnapshot,
+    },
+    ClearSuspension {
+        fence: u64,
+    },
+    CommitTurn {
+        fence: u64,
+        turn_id: String,
+        outcome: TurnOutcome,
+        profile_patches: Vec<ProfilePatch>,
+    },
+
+    CallModel {
+        request_id: u64,
+        request: ProjectedRequest,
+        use_fallback: bool,
+    },
+    CompactContext {
+        fence: u64,
+        reason: CompactionReason,
+        new_checkpoint_seq: u64,
+        entries_to_summarize: Vec<FrameEntry>,
+        previous_summary: Option<String>,
+    },
+    CancelModelStream {
+        request_id: u64,
+    },
+    ScheduleBackoff {
+        turn_id: String,
+        generation: u64,
+        retry_at_ms: u64,
+    },
+    ExecuteToolBatch {
+        batch_id: u64,
+        calls: Vec<ExecutableToolCall>,
+    },
+    CancelToolBatch {
+        batch_id: u64,
+    },
+    RunPortGate {
+        turn_id: String,
+        generation: u64,
+        port_id: String,
+        draft: Value,
+        attempt: u8,
+    },
+
+    EmitHostEvent(HostEvent),
+    SendBusMessage {
+        target: InstanceId,
+        port_id: String,
+        payload: Value,
+    },
+
+    SuspendAndEvict {
+        interaction: PendingInteraction,
+    },
+    EvictToHibernation,
+    AbortOnFenceLost,
+}
