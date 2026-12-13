@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use borril_eval::*;
 use borril_kernel::*;
-use borril_providers::{ProviderError, ProviderRequestOverrides};
+use borril_providers::{ProviderError, ProviderEvent, ProviderRequestOverrides};
 use borril_runtime::tools::{BorrilReadArtifactHandler, BorrilVaultRecallHandler};
 use borril_runtime::*;
 use serde_json::{Value, json};
@@ -2733,9 +2733,205 @@ async fn eval_27_neg_poison_pill_crash_loop_dead_letter() {
 async fn eval_28_pos_turn_aborted_fragment_projected() {
     assert_case_passed(run_case_28_pos_turn_aborted_fragment_projected().await);
 }
+async fn run_case_31_pos_prompt_cache_survives_every_turn_shape() -> CaseReport {
+    let started = Instant::now();
+    let expects = EvalExpects {
+        outcome_kind: Some("completed".into()),
+        response_contains: vec!["Still cached".into()],
+        ..Default::default()
+    };
+
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let id = InstanceId::new("tutor", "eval-31");
+    store
+        .vault_insert(&VaultEntry {
+            id: "v_metric".into(),
+            namespace: format!("vault:{}", id.canonical()),
+            category: "preference".into(),
+            content: "User prefers metric units in every answer".into(),
+            source_turn_id: "t_prior".into(),
+            confidence: 0.9,
+            citation_count: 0,
+            last_cited_at_ms: None,
+            created_at_ms: 1_000,
+        })
+        .await
+        .unwrap();
+
+    let small = TokenUsage {
+        input_tokens: 100,
+        output_tokens: 5,
+        ..Default::default()
+    };
+    let lookup = |id: &str| (id.to_string(), "lookup_note".to_string(), json!({"id": 1}));
+    let mut final_with_call = vec![ProviderEvent::TextDelta(
+        "Wrapping up with what I have.".into(),
+    )];
+    final_with_call.extend(RecordingProvider::tool_call_turn_with_usage(
+        vec![lookup("c_late")],
+        TokenUsage {
+            input_tokens: 1_600,
+            output_tokens: 8,
+            ..Default::default()
+        },
+    ));
+    let primary = Arc::new(RecordingProvider::new(
+        "primary",
+        vec![
+            RecordingProvider::tool_call_turn_with_usage(
+                vec![(
+                    "c_prof".into(),
+                    "update_profile".into(),
+                    json!({"goal": "exam"}),
+                )],
+                small,
+            ),
+            RecordingProvider::text_turn_with_usage("Turn one done.", small),
+            RecordingProvider::tool_call_turn_with_usage(vec![lookup("c_1")], small),
+            RecordingProvider::tool_call_turn_with_usage(vec![lookup("c_2")], small),
+            RecordingProvider::tool_call_turn_with_usage(vec![lookup("c_3")], small),
+            final_with_call,
+            RecordingProvider::text_turn_with_usage(
+                "<summary>Student wants metric units and is revising for an exam.</summary>",
+                small,
+            ),
+            RecordingProvider::text_turn_with_usage("After compaction.", small),
+            RecordingProvider::text_turn_with_usage("Still cached.", small),
+        ],
+    ));
+    let log = RecordingToolLog::new();
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    rt.register_tool(
+        "lookup_note",
+        Arc::new(RecordingTool::static_ok(
+            "lookup_note",
+            json!({"note": "F = ma"}),
+            log.clone(),
+        )),
+    )
+    .await;
+    rt.register_tool(
+        "update_profile",
+        Arc::new(RecordingTool::with_profile_patch(
+            "update_profile",
+            json!({"saved": true}),
+            ProfilePatch::Upsert {
+                slot: "goals".into(),
+                key: "exam".into(),
+                value: "A-level physics".into(),
+            },
+            log.clone(),
+        )),
+    )
+    .await;
+
+    let mut tpl = base_template("primary");
+    tpl.tools = vec![
+        tool_spec(
+            "lookup_note",
+            "Look up a note",
+            ConcurrencyClass::ReadOnlyParallel,
+            TrustLevel::Trusted,
+            false,
+        ),
+        tool_spec(
+            "update_profile",
+            "Save a student goal",
+            ConcurrencyClass::ReadOnlyParallel,
+            TrustLevel::Trusted,
+            false,
+        ),
+    ];
+    tpl.auto_recall_vault = true;
+    tpl.budget_policy = BudgetPolicy {
+        max_steps_per_turn: 4,
+        max_context_tokens: 2_000,
+        compact_reserve_tokens: 500,
+        compact_keep_recent_tokens: 10,
+        compaction_enabled: true,
+        idle_evict_ms: 5_000,
+        ..Default::default()
+    };
+    rt.register_template(tpl).await.unwrap();
+
+    let turns = [
+        (
+            json!({"q": "Which metric units for force?"}),
+            Some(json!({"unit": "kinematics"})),
+        ),
+        (
+            json!({"q": "More metric practice please"}),
+            Some(json!({"unit": "dynamics"})),
+        ),
+        (json!({"q": "Next topic"}), None),
+        (json!({"q": "And one more"}), None),
+    ];
+    let mut last_capture = None;
+    for (payload, host_truth) in turns {
+        let (_, mut rx) = rt
+            .dispatch(&id, "ask", payload, host_truth, None)
+            .await
+            .unwrap();
+        last_capture = Some(collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap());
+    }
+    let cap = last_capture.unwrap();
+
+    let requests = primary.seen_requests();
+    assert_eq!(requests.len(), 9);
+    let final_completion = &requests[5];
+    assert!(
+        !final_completion.layer1_direct_tools.is_empty(),
+        "final completion keeps the tool list"
+    );
+    for req in &requests[..7] {
+        assert!(
+            req.layer2_core_profile.slots.is_empty(),
+            "a profile edit reaches the system prompt only at compaction"
+        );
+    }
+    assert!(
+        !requests[7].layer2_core_profile.slots.is_empty(),
+        "compaction folds the profile edit into the new epoch"
+    );
+    let summary_instruction = requests[6].layer3_messages.last().unwrap();
+    assert!(matches!(
+        summary_instruction.blocks.as_slice(),
+        [ProjectedBlock::Text { text }] if text.starts_with("Context checkpoint")
+    ));
+    let insp = rt.inspect(&id).await.unwrap().expect("instance exists");
+    assert!(insp.checkpoint_seq > 0);
+    let frame = rt.list_frame_entries(&id, 0, 500).await.unwrap();
+    let recalls = frame
+        .iter()
+        .filter(|e| matches!(e.kind, FrameEntryKind::RecalledContext { .. }))
+        .count();
+    assert!(recalls >= 2, "each recall is appended to the log");
+    assert!(frame.iter().any(|e| matches!(
+        &e.kind,
+        FrameEntryKind::ToolResult(r) if r.call_id == "c_late" && r.is_error
+    )));
+
+    let record = build_run_record(&rt, &id, &cap, &primary, None, Some(&log))
+        .await
+        .unwrap();
+    grade_case(
+        "pos_prompt_cache_survives_every_turn_shape",
+        "Recall, profile edits, host-state changes, final completion and compaction all keep each request a prefix of the next",
+        &expects,
+        record,
+        started,
+    )
+}
+
 #[tokio::test]
 async fn eval_29_neg_guardrail_replay_cycle_halts() {
     assert_case_passed(run_case_29_neg_guardrail_replay_cycle_halts().await);
+}
+
+#[tokio::test]
+async fn eval_31_pos_prompt_cache_survives_every_turn_shape() {
+    assert_case_passed(run_case_31_pos_prompt_cache_survives_every_turn_shape().await);
 }
 
 #[tokio::test]
@@ -2770,20 +2966,21 @@ async fn ci_full_regression_suite_100_percent_gate() {
     suite.push(run_case_27_neg_poison_pill_crash_loop_dead_letter().await);
     suite.push(run_case_28_pos_turn_aborted_fragment_projected().await);
     suite.push(run_case_29_neg_guardrail_replay_cycle_halts().await);
+    suite.push(run_case_31_pos_prompt_cache_survives_every_turn_shape().await);
 
-    assert_eq!(suite.total_count(), 29);
-    assert_eq!(suite.passed_count(), 29);
+    assert_eq!(suite.total_count(), 30);
+    assert_eq!(suite.passed_count(), 30);
     assert_eq!(suite.failed_count(), 0);
     assert_eq!(suite.exit_code(), 0);
 
     let md = suite.to_markdown_table();
-    assert!(md.contains("29/29 passed (100.0%)"));
+    assert!(md.contains("30/30 passed (100.0%)"));
     assert!(md.contains("pos_basic_completion"));
     assert!(md.contains("pos_turn_aborted_fragment_projected"));
 
     let json_report = suite.to_json();
-    assert_eq!(json_report["total"], 29);
-    assert_eq!(json_report["passed"], 29);
+    assert_eq!(json_report["total"], 30);
+    assert_eq!(json_report["passed"], 30);
     assert_eq!(json_report["failed"], 0);
     assert_eq!(json_report["exit_code"], 0);
 }

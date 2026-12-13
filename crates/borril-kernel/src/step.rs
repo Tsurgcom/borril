@@ -371,6 +371,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         port_id,
         stream_gen,
         exceeded_local,
+        last_local_step,
         compactions_this_turn,
         compaction_stalled,
         using_fallback,
@@ -383,6 +384,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
             turn.port_id.clone(),
             turn.stream_gen,
             turn.step_index >= max_steps,
+            turn.step_index.saturating_add(1) >= max_steps,
             turn.compactions_this_turn,
             turn.compaction_stalled,
             turn.using_fallback,
@@ -445,7 +447,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
     }
 
     let is_final_completion = match state.tree_budget.reserve(role) {
-        BudgetReservation::Normal { .. } => false,
+        BudgetReservation::Normal { .. } => last_local_step,
         BudgetReservation::FinalCompletion => true,
         BudgetReservation::Exhausted => {
             return fail_active_turn(

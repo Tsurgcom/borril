@@ -924,6 +924,58 @@ fn invariant_10_root_final_completion_keeps_tools_and_refuses_calls() {
 }
 
 #[test]
+fn invariant_10b_last_local_step_is_a_final_completion_not_a_silent_failure() {
+    let mut template = (*sample_template()).clone();
+    template.budget_policy.max_steps_per_turn = 1;
+    let mut state = InstanceState::new(
+        InstanceId::new("subject_tutor", "steps"),
+        Arc::new(template),
+        1,
+        Arc::new(ExecutionTreeBudget::new(10)),
+        false,
+    );
+    let effects = step(
+        &mut state,
+        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
+    );
+    let request_id = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::CallModel { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .expect("the last allowed step still calls the model");
+    assert!(matches!(
+        state.active_turn.as_ref().map(|t| &t.phase),
+        Some(TurnPhase::CallingModel {
+            is_final_completion: true,
+            ..
+        })
+    ));
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            request_id,
+            response: ModelResponse {
+                text: Some("Here is what I can say now.".into()),
+                structured_output: None,
+                tool_calls: vec![PendingToolCall::new("c1", "check_sympy", json!({}))],
+                reasoning_blocks: vec![],
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        },
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::CommitTurn {
+            outcome: TurnOutcome::Completed { .. },
+            ..
+        }
+    )));
+}
+
+#[test]
 fn deterministic_uuidv5_crash_repair_and_idle_eviction() {
     let mut state = new_instance(10, false);
     state.frame.push(
