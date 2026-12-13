@@ -3019,12 +3019,119 @@ async fn run_case_32_pos_background_compaction_reuses_the_cache() -> CaseReport 
     )
 }
 
+async fn run_case_33_pos_idle_seal_reuses_the_cache_after_hibernation() -> CaseReport {
+    let started = Instant::now();
+    let expects = EvalExpects {
+        outcome_kind: Some("completed".into()),
+        response_contains: vec!["Answered after the seal".into()],
+        ..Default::default()
+    };
+    const SUMMARY: &str = "Student asked about orbital energy and wants short answers.";
+
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let id = InstanceId::new("tutor", "eval-33");
+    let primary = Arc::new(RecordingProvider::new(
+        "primary",
+        vec![
+            RecordingProvider::text_turn(
+                "Orbital energy is conserved because gravity is a central force. ".repeat(60),
+            ),
+            RecordingProvider::text_turn("In one line: no torque, no energy loss."),
+            RecordingProvider::text_turn(format!("<summary>{SUMMARY}</summary>")),
+            RecordingProvider::text_turn("Answered after the seal."),
+        ],
+    ));
+    let utility = Arc::new(RecordingProvider::new("utility", vec![]));
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    rt.register_provider(utility.clone()).await;
+
+    let mut tpl = base_template("primary");
+    tpl.model_policy.utility = Some(ModelRef {
+        provider: "utility".into(),
+        model: "mini".into(),
+        reasoning_effort: None,
+    });
+    tpl.budget_policy = BudgetPolicy {
+        max_context_tokens: 20_000,
+        compact_reserve_tokens: 100,
+        compact_keep_recent_tokens: 10,
+        compact_ahead_percent: 0,
+        compaction_enabled: true,
+        idle_evict_ms: 80,
+        idle_seal_min_tokens: Some(50),
+        ..Default::default()
+    };
+    rt.register_template(tpl).await.unwrap();
+
+    for q in ["Explain orbital energy", "And in one line?"] {
+        let (_, mut rx) = rt
+            .dispatch(&id, "ask", json!({ "q": q }), None, None)
+            .await
+            .unwrap();
+        collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+    }
+
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while rt.is_resident(&id).await {
+        assert!(Instant::now() < deadline, "instance never hibernated");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let due = rt
+        .inspect(&id)
+        .await
+        .unwrap()
+        .and_then(|insp| insp.idle_seal_due_at_ms)
+        .expect("idle seal armed");
+    assert_eq!(rt.sweep_idle_seals_at(due).await, 1);
+    while rt
+        .inspect(&id)
+        .await
+        .unwrap()
+        .is_none_or(|insp| insp.checkpoint_seq == 0)
+    {
+        assert!(Instant::now() < deadline, "idle seal never applied");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (_, mut rx) = rt
+        .dispatch(&id, "ask", json!({"q": "Quick follow-up"}), None, None)
+        .await
+        .unwrap();
+    let cap = collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+
+    let requests = primary.seen_requests();
+    assert_eq!(requests.len(), 4);
+    assert!(matches!(
+        requests[2].layer3_messages.last().unwrap().blocks.as_slice(),
+        [ProjectedBlock::Text { text }] if text.starts_with("Context checkpoint")
+    ));
+    assert_eq!(requests[3].compaction_summary.as_deref(), Some(SUMMARY));
+    assert!(utility.seen_requests().is_empty());
+
+    let record = build_run_record(&rt, &id, &cap, &primary, None, None)
+        .await
+        .unwrap();
+    grade_case(
+        "pos_idle_seal_reuses_the_cache_after_hibernation",
+        "An idle agent woken from hibernation shortly before its cache expires summarizes from the warm cache, and the next turn starts on the summary",
+        &expects,
+        record,
+        started,
+    )
+}
+
 const BG_EVAL_WINDOW: u32 = 440;
 const BG_EVAL_AHEAD: u8 = 25;
 
 #[tokio::test]
 async fn eval_32_pos_background_compaction_reuses_the_cache() {
     assert_case_passed(run_case_32_pos_background_compaction_reuses_the_cache().await);
+}
+
+#[tokio::test]
+async fn eval_33_pos_idle_seal_reuses_the_cache_after_hibernation() {
+    assert_case_passed(run_case_33_pos_idle_seal_reuses_the_cache_after_hibernation().await);
 }
 
 #[tokio::test]
@@ -3072,20 +3179,21 @@ async fn ci_full_regression_suite_100_percent_gate() {
     suite.push(run_case_30_pos_deferred_tool_bridge().await);
     suite.push(run_case_31_pos_prompt_cache_survives_every_turn_shape().await);
     suite.push(run_case_32_pos_background_compaction_reuses_the_cache().await);
+    suite.push(run_case_33_pos_idle_seal_reuses_the_cache_after_hibernation().await);
 
-    assert_eq!(suite.total_count(), 32);
-    assert_eq!(suite.passed_count(), 32);
+    assert_eq!(suite.total_count(), 33);
+    assert_eq!(suite.passed_count(), 33);
     assert_eq!(suite.failed_count(), 0);
     assert_eq!(suite.exit_code(), 0);
 
     let md = suite.to_markdown_table();
-    assert!(md.contains("32/32 passed (100.0%)"));
+    assert!(md.contains("33/33 passed (100.0%)"));
     assert!(md.contains("pos_basic_completion"));
     assert!(md.contains("pos_turn_aborted_fragment_projected"));
 
     let json_report = suite.to_json();
-    assert_eq!(json_report["total"], 32);
-    assert_eq!(json_report["passed"], 32);
+    assert_eq!(json_report["total"], 33);
+    assert_eq!(json_report["passed"], 33);
     assert_eq!(json_report["failed"], 0);
     assert_eq!(json_report["exit_code"], 0);
 }
