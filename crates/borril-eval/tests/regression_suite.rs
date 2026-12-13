@@ -2966,21 +2966,22 @@ async fn ci_full_regression_suite_100_percent_gate() {
     suite.push(run_case_27_neg_poison_pill_crash_loop_dead_letter().await);
     suite.push(run_case_28_pos_turn_aborted_fragment_projected().await);
     suite.push(run_case_29_neg_guardrail_replay_cycle_halts().await);
+    suite.push(run_case_30_pos_deferred_tool_bridge().await);
     suite.push(run_case_31_pos_prompt_cache_survives_every_turn_shape().await);
 
-    assert_eq!(suite.total_count(), 30);
-    assert_eq!(suite.passed_count(), 30);
+    assert_eq!(suite.total_count(), 31);
+    assert_eq!(suite.passed_count(), 31);
     assert_eq!(suite.failed_count(), 0);
     assert_eq!(suite.exit_code(), 0);
 
     let md = suite.to_markdown_table();
-    assert!(md.contains("30/30 passed (100.0%)"));
+    assert!(md.contains("31/31 passed (100.0%)"));
     assert!(md.contains("pos_basic_completion"));
     assert!(md.contains("pos_turn_aborted_fragment_projected"));
 
     let json_report = suite.to_json();
-    assert_eq!(json_report["total"], 30);
-    assert_eq!(json_report["passed"], 30);
+    assert_eq!(json_report["total"], 31);
+    assert_eq!(json_report["passed"], 31);
     assert_eq!(json_report["failed"], 0);
     assert_eq!(json_report["exit_code"], 0);
 }

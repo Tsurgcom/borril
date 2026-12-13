@@ -62,6 +62,12 @@ When a turn reaches its last allowed model call, through its step limit or the s
 
 A turn that fails silently at its step limit leaves the user with nothing for the work already done. Removing the tools to force an answer would rewrite the start of the request, which loses the prompt cache and, on models that preserve thinking, invalidates earlier thinking blocks.
 
+## Deferred tools run through a fixed bridge
+
+Deferred tools are listed by name in the system prompt. The model finds one with `search_tools` and runs it with `call_tool`, so the declared tool list never changes during a conversation. The kernel applies the deferred tool's own approval, taint, concurrency and guardrail rules, and the history keeps the call exactly as the model sent it.
+
+Adding a tool's definition when it is first needed would rewrite the start of every later request. That throws away the prompt cache and invalidates thinking blocks on models that check the history.
+
 ## Models are data
 
 Providers, models, capabilities and prices come from a JSON catalog that users can layer and override. Only the three wire adapters are code.
