@@ -383,9 +383,7 @@ pub fn build_anthropic_request_body_with_model(
         last_tool["cache_control"] = cc_val.clone();
     }
 
-    let (mut messages, overflow_system_blocks) =
-        build_anthropic_messages(req, caps.mid_convo_system);
-    system_blocks.extend(overflow_system_blocks);
+    let mut messages = build_anthropic_messages(req, caps.mid_convo_system);
 
     if let Some(ref cc_val) = cc {
         let cacheable_indices: Vec<usize> = messages
@@ -540,13 +538,54 @@ fn last_message_role(out: &[Value]) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-fn build_anthropic_messages(
-    req: &ProjectedRequest,
-    supports_mid_convo_system: bool,
-) -> (Vec<Value>, Vec<Value>) {
+struct NoticeQueue {
+    pending: Vec<String>,
+    mid_convo_system: bool,
+}
+
+impl NoticeQueue {
+    fn push(&mut self, text: &str) {
+        self.pending.push(text.to_string());
+    }
+
+    fn before_user_content(&mut self, out: &mut Vec<Value>) {
+        if !self.mid_convo_system {
+            self.flush(out);
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<Value>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let texts = std::mem::take(&mut self.pending);
+        if self.mid_convo_system && last_message_role(out) == Some("user") {
+            let blocks = texts
+                .into_iter()
+                .map(|text| json!({ "type": "text", "text": text }))
+                .collect();
+            push_anthropic_message(out, "system", blocks);
+        } else {
+            let blocks = texts
+                .into_iter()
+                .map(|text| {
+                    json!({
+                        "type": "text",
+                        "text": format!("<system_notice>\n{text}\n</system_notice>"),
+                    })
+                })
+                .collect();
+            push_anthropic_message(out, "user", blocks);
+        }
+    }
+}
+
+fn build_anthropic_messages(req: &ProjectedRequest, supports_mid_convo_system: bool) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
-    let mut overflow_system: Vec<Value> = Vec::new();
-    let mut pending_mid_system: Vec<Value> = Vec::new();
+    let mut notices = NoticeQueue {
+        pending: Vec::new(),
+        mid_convo_system: supports_mid_convo_system,
+    };
 
     for text in [
         render_recalled_context(&req.recalled_context),
@@ -564,18 +603,6 @@ fn build_anthropic_messages(
         );
     }
 
-    let flush_pending_before_assistant =
-        |out: &mut Vec<Value>, pending: &mut Vec<Value>, overflow: &mut Vec<Value>| {
-            if pending.is_empty() {
-                return;
-            }
-            if last_message_role(out) == Some("user") {
-                push_anthropic_message(out, "system", std::mem::take(pending));
-            } else {
-                overflow.append(pending);
-            }
-        };
-
     for msg in &req.layer3_messages {
         for block in &msg.blocks {
             match block {
@@ -585,22 +612,13 @@ fn build_anthropic_messages(
                     }
                     let wire = json!({ "type": "text", "text": text });
                     match msg.role {
-                        ProjectedRole::SystemDelta => {
-                            if supports_mid_convo_system {
-                                pending_mid_system.push(wire);
-                            } else {
-                                overflow_system.push(wire);
-                            }
-                        }
+                        ProjectedRole::SystemDelta => notices.push(text),
                         ProjectedRole::Assistant => {
-                            flush_pending_before_assistant(
-                                &mut out,
-                                &mut pending_mid_system,
-                                &mut overflow_system,
-                            );
+                            notices.flush(&mut out);
                             push_anthropic_message(&mut out, "assistant", vec![wire]);
                         }
                         ProjectedRole::User | ProjectedRole::Tool => {
+                            notices.before_user_content(&mut out);
                             push_anthropic_message(&mut out, "user", vec![wire]);
                         }
                     }
@@ -637,13 +655,10 @@ fn build_anthropic_messages(
                             }),
                         };
                     let role = if msg.role == ProjectedRole::Assistant {
-                        flush_pending_before_assistant(
-                            &mut out,
-                            &mut pending_mid_system,
-                            &mut overflow_system,
-                        );
+                        notices.flush(&mut out);
                         "assistant"
                     } else {
+                        notices.before_user_content(&mut out);
                         "user"
                     };
                     push_anthropic_message(&mut out, role, vec![wire_block]);
@@ -665,13 +680,10 @@ fn build_anthropic_messages(
                         })
                     };
                     let role = if msg.role == ProjectedRole::Assistant {
-                        flush_pending_before_assistant(
-                            &mut out,
-                            &mut pending_mid_system,
-                            &mut overflow_system,
-                        );
+                        notices.flush(&mut out);
                         "assistant"
                     } else {
+                        notices.before_user_content(&mut out);
                         "user"
                     };
                     push_anthropic_message(
@@ -684,11 +696,7 @@ fn build_anthropic_messages(
                     if rb.provider_kind == "anthropic_thinking"
                         && let (Some(thinking), Some(sig)) = (&rb.text, &rb.signature)
                     {
-                        flush_pending_before_assistant(
-                            &mut out,
-                            &mut pending_mid_system,
-                            &mut overflow_system,
-                        );
+                        notices.flush(&mut out);
                         push_anthropic_message(
                             &mut out,
                             "assistant",
@@ -701,11 +709,7 @@ fn build_anthropic_messages(
                     } else if rb.provider_kind == "anthropic_redacted"
                         && let Some(data) = &rb.encrypted_content
                     {
-                        flush_pending_before_assistant(
-                            &mut out,
-                            &mut pending_mid_system,
-                            &mut overflow_system,
-                        );
+                        notices.flush(&mut out);
                         push_anthropic_message(
                             &mut out,
                             "assistant",
@@ -721,11 +725,7 @@ fn build_anthropic_messages(
                     tool_name,
                     args,
                 } => {
-                    flush_pending_before_assistant(
-                        &mut out,
-                        &mut pending_mid_system,
-                        &mut overflow_system,
-                    );
+                    notices.flush(&mut out);
                     push_anthropic_message(
                         &mut out,
                         "assistant",
@@ -758,17 +758,15 @@ fn build_anthropic_messages(
                     if text.is_empty() {
                         continue;
                     }
-                    let wire = json!({ "type": "text", "text": text });
                     match frag.role {
-                        FragmentRole::System | FragmentRole::Developer => {
-                            if supports_mid_convo_system {
-                                pending_mid_system.push(wire);
-                            } else {
-                                overflow_system.push(wire);
-                            }
-                        }
+                        FragmentRole::System | FragmentRole::Developer => notices.push(&text),
                         FragmentRole::User => {
-                            push_anthropic_message(&mut out, "user", vec![wire]);
+                            notices.before_user_content(&mut out);
+                            push_anthropic_message(
+                                &mut out,
+                                "user",
+                                vec![json!({ "type": "text", "text": text })],
+                            );
                         }
                     }
                 }
@@ -776,15 +774,8 @@ fn build_anthropic_messages(
         }
     }
 
-    if !pending_mid_system.is_empty() {
-        if last_message_role(&out) == Some("user") {
-            push_anthropic_message(&mut out, "system", pending_mid_system);
-        } else {
-            overflow_system.extend(pending_mid_system);
-        }
-    }
-
-    (out, overflow_system)
+    notices.flush(&mut out);
+    out
 }
 
 #[derive(Default)]

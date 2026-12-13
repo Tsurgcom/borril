@@ -1,4 +1,11 @@
 use borril_kernel::{ProjectedBlock, ProjectedRequest, ProjectedRole};
+use borril_providers::anthropic::build_anthropic_request_body_with_model;
+use borril_providers::openai_compat::build_openai_compat_request_body_with_model;
+use borril_providers::openai_responses::build_openai_responses_request_body_with_model;
+use borril_providers::{
+    CacheRetention, ModelCatalog, OpenAiCompatConfig, OpenAiResponsesConfig, SessionConfig,
+};
+use serde_json::Value;
 use std::collections::HashSet;
 
 pub fn validate_wire_request(request: &ProjectedRequest) -> Vec<String> {
@@ -207,4 +214,244 @@ pub fn validate_prefix_stability(requests: &[ProjectedRequest]) -> Vec<String> {
         }
     }
     errors
+}
+
+struct WireTarget {
+    name: &'static str,
+    messages_key: &'static str,
+    render: fn(&ProjectedRequest) -> Value,
+}
+
+fn render_anthropic(model: &str, req: &ProjectedRequest) -> Value {
+    let info = ModelCatalog::builtin_shared().resolve_model(Some("anthropic"), model);
+    build_anthropic_request_body_with_model(
+        model,
+        8_192,
+        CacheRetention::Standard,
+        req,
+        &info,
+        None,
+        None,
+        false,
+    )
+}
+
+fn render_openai_responses(req: &ProjectedRequest) -> Value {
+    let config = OpenAiResponsesConfig::new("test-key");
+    let session = SessionConfig {
+        model: "gpt-5.5".into(),
+        prompt_cache_key: Some("instance".into()),
+        cache_retention: CacheRetention::Standard,
+    };
+    let info = ModelCatalog::builtin_shared().resolve_model(Some("openai"), &session.model);
+    build_openai_responses_request_body_with_model(
+        &config, &session, req, &info, None, 0, None, None,
+    )
+}
+
+fn render_openai_compat(req: &ProjectedRequest) -> Value {
+    let catalog = ModelCatalog::builtin_shared();
+    let Some(provider) = catalog.provider("deepseek") else {
+        return Value::Null;
+    };
+    let config = OpenAiCompatConfig::from_provider_info(&provider, Some("test-key".into()));
+    let session = SessionConfig {
+        model: "deepseek-v4-pro".into(),
+        prompt_cache_key: Some("instance".into()),
+        cache_retention: CacheRetention::Standard,
+    };
+    let info = catalog.resolve_model(Some("deepseek"), &session.model);
+    build_openai_compat_request_body_with_model(&config, &session, req, &info, None)
+}
+
+const WIRE_TARGETS: &[WireTarget] = &[
+    WireTarget {
+        name: "anthropic/claude-sonnet-4-5",
+        messages_key: "messages",
+        render: |req| render_anthropic("claude-sonnet-4-5", req),
+    },
+    WireTarget {
+        name: "anthropic/claude-opus-5-5",
+        messages_key: "messages",
+        render: |req| render_anthropic("claude-opus-5-5", req),
+    },
+    WireTarget {
+        name: "openai/gpt-5.5",
+        messages_key: "input",
+        render: render_openai_responses,
+    },
+    WireTarget {
+        name: "deepseek/deepseek-v4-pro",
+        messages_key: "messages",
+        render: render_openai_compat,
+    },
+];
+
+/// One projected request rendered into each adapter's request body, with cache markers removed.
+#[derive(Clone, Debug)]
+pub struct RenderedRequest {
+    compaction_summary: Option<String>,
+    bodies: Vec<Value>,
+}
+
+/// Renders a projected request through every provider adapter for [`validate_wire_prefix`].
+pub fn render_for_prefix_check(request: &ProjectedRequest) -> RenderedRequest {
+    RenderedRequest {
+        compaction_summary: request.compaction_summary.clone(),
+        bodies: WIRE_TARGETS
+            .iter()
+            .map(|target| {
+                let mut body = (target.render)(request);
+                strip_cache_markers(&mut body);
+                body
+            })
+            .collect(),
+    }
+}
+
+fn strip_cache_markers(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("cache_control");
+            for v in map.values_mut() {
+                strip_cache_markers(v);
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                strip_cache_markers(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Checks that `next` can be served from the provider prompt cache written by earlier requests.
+///
+/// `history` holds the earlier requests of the same conversation, oldest first. Outside a
+/// compaction, every adapter's body for `next` must repeat some earlier body byte for byte, with
+/// only new messages appended (or new blocks appended to its last message). Across a compaction,
+/// the tool definitions must stay identical.
+pub fn validate_wire_prefix(history: &[RenderedRequest], next: &RenderedRequest) -> Vec<String> {
+    let Some(latest) = history.last() else {
+        return Vec::new();
+    };
+    let mut errors = Vec::new();
+    let compaction_boundary = next.compaction_summary != latest.compaction_summary;
+    for (idx, target) in WIRE_TARGETS.iter().enumerate() {
+        let next_body = &next.bodies[idx];
+        if compaction_boundary {
+            if latest.bodies[idx].get("tools") != next_body.get("tools") {
+                errors.push(format!(
+                    "{}: tool definitions changed across compaction",
+                    target.name
+                ));
+            }
+            continue;
+        }
+        let extends_earlier = history
+            .iter()
+            .rev()
+            .any(|prev| body_extends(&prev.bodies[idx], next_body, target.messages_key).is_ok());
+        if !extends_earlier
+            && let Err(divergence) =
+                body_extends(&latest.bodies[idx], next_body, target.messages_key)
+        {
+            errors.push(format!(
+                "{}: request does not extend the previous one: {divergence}",
+                target.name
+            ));
+        }
+    }
+    errors
+}
+
+fn body_extends(prev: &Value, next: &Value, messages_key: &str) -> Result<(), String> {
+    let (Some(prev_map), Some(next_map)) = (prev.as_object(), next.as_object()) else {
+        return if prev == next {
+            Ok(())
+        } else {
+            Err("bodies are not objects".into())
+        };
+    };
+    let mut keys: Vec<&String> = prev_map.keys().chain(next_map.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        if key == messages_key {
+            continue;
+        }
+        let (a, b) = (prev_map.get(key), next_map.get(key));
+        if a != b {
+            return Err(format!(
+                "field `{key}` changed: {}",
+                first_difference(
+                    &a.map(Value::to_string).unwrap_or_default(),
+                    &b.map(Value::to_string).unwrap_or_default()
+                )
+            ));
+        }
+    }
+    let empty = Vec::new();
+    let prev_msgs = prev_map
+        .get(messages_key)
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let next_msgs = next_map
+        .get(messages_key)
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    if next_msgs.len() < prev_msgs.len() {
+        return Err(format!(
+            "{messages_key} shrank from {} to {}",
+            prev_msgs.len(),
+            next_msgs.len()
+        ));
+    }
+    for (i, (a, b)) in prev_msgs.iter().zip(next_msgs.iter()).enumerate() {
+        if a == b {
+            continue;
+        }
+        if i + 1 == prev_msgs.len() && message_extends(a, b) {
+            continue;
+        }
+        return Err(format!(
+            "{messages_key}[{i}] changed: {}",
+            first_difference(&a.to_string(), &b.to_string())
+        ));
+    }
+    Ok(())
+}
+
+fn message_extends(prev: &Value, next: &Value) -> bool {
+    let (Some(a), Some(b)) = (prev.as_object(), next.as_object()) else {
+        return false;
+    };
+    if a.len() != b.len() || a.iter().any(|(k, v)| k != "content" && b.get(k) != Some(v)) {
+        return false;
+    }
+    match (
+        a.get("content").and_then(Value::as_array),
+        b.get("content").and_then(Value::as_array),
+    ) {
+        (Some(pa), Some(pb)) => pb.len() >= pa.len() && pa.iter().zip(pb).all(|(x, y)| x == y),
+        _ => false,
+    }
+}
+
+fn first_difference(a: &str, b: &str) -> String {
+    let at = a
+        .char_indices()
+        .zip(b.chars())
+        .find(|((_, ca), cb)| ca != cb)
+        .map(|((i, _), _)| i)
+        .unwrap_or_else(|| a.len().min(b.len()));
+    let start = a[..at]
+        .char_indices()
+        .rev()
+        .nth(40)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let snippet = |s: &str| -> String { s.get(start..).unwrap_or("").chars().take(100).collect() };
+    format!("was `{}`, now `{}`", snippet(a), snippet(b))
 }

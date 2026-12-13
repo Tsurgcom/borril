@@ -158,7 +158,10 @@ pub struct RecordingProvider {
     fallback_called_flag: Arc<AtomicBool>,
     wire_violations: Arc<Mutex<Vec<String>>>,
     prefix_violations: Arc<Mutex<Vec<String>>>,
+    wire_history: Arc<Mutex<WireHistory>>,
 }
+
+type WireHistory = HashMap<(String, String), Vec<crate::wire::RenderedRequest>>;
 
 impl RecordingProvider {
     pub fn new(id: impl Into<String>, scripts: Vec<Vec<ProviderEvent>>) -> Self {
@@ -183,6 +186,7 @@ impl RecordingProvider {
             fallback_called_flag: Arc::new(AtomicBool::new(false)),
             wire_violations: Arc::new(Mutex::new(Vec::new())),
             prefix_violations: Arc::new(Mutex::new(Vec::new())),
+            wire_history: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -376,6 +380,8 @@ struct RecordingSession {
     wire_violations: Arc<Mutex<Vec<String>>>,
     prefix_violations: Arc<Mutex<Vec<String>>>,
     last_session_request: Option<ProjectedRequest>,
+    wire_history: Arc<Mutex<WireHistory>>,
+    cache_lineage: Option<(String, String)>,
 }
 
 #[async_trait]
@@ -393,6 +399,11 @@ impl ModelProvider for RecordingProvider {
         cfg: SessionConfig,
     ) -> Result<Box<dyn ProviderSession>, ProviderError> {
         self.open_session_count.fetch_add(1, Ordering::SeqCst);
+        let cache_lineage = cfg
+            .prompt_cache_key
+            .clone()
+            .filter(|_| cfg.cache_retention != borril_providers::CacheRetention::None)
+            .map(|key| (cfg.model.clone(), key));
         self.seen_session_configs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -408,6 +419,8 @@ impl ModelProvider for RecordingProvider {
             wire_violations: self.wire_violations.clone(),
             prefix_violations: self.prefix_violations.clone(),
             last_session_request: None,
+            wire_history: self.wire_history.clone(),
+            cache_lineage,
         }))
     }
 }
@@ -452,6 +465,22 @@ impl ProviderSession for RecordingSession {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 for err in p_errs {
+                    guard.push(format!("req[{req_index}]: {err}"));
+                }
+            }
+        }
+        if let Some(lineage) = &self.cache_lineage {
+            let rendered = crate::wire::render_for_prefix_check(&request);
+            let mut history = self.wire_history.lock().unwrap_or_else(|e| e.into_inner());
+            let earlier = history.entry(lineage.clone()).or_default();
+            let errors = crate::wire::validate_wire_prefix(earlier, &rendered);
+            earlier.push(rendered);
+            if !errors.is_empty() {
+                let mut guard = self
+                    .prefix_violations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for err in errors {
                     guard.push(format!("req[{req_index}]: {err}"));
                 }
             }

@@ -470,15 +470,8 @@ fn anthropic_c3_system_placement_and_empty_text_filtering_and_tool_id_normalizat
     let opus =
         build_anthropic_request_body("claude-opus-5-5", 16_384, CacheRetention::Standard, &req);
     let opus_sys = opus["system"].as_array().unwrap();
+    assert_eq!(opus_sys.len(), 2);
     assert!(opus_sys[1].get("cache_control").is_some());
-    let tail_sys_text: String = opus_sys[2..]
-        .iter()
-        .filter_map(|b| b["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(!tail_sys_text.contains("Student previously mastered SHM."));
-    assert!(!tail_sys_text.contains("Hooke's law"));
-    assert!(tail_sys_text.contains("Trailing notice after assistant."));
 
     let opus_msgs = opus["messages"].as_array().unwrap();
     assert_eq!(opus_msgs[0]["role"], "user");
@@ -506,20 +499,25 @@ fn anthropic_c3_system_placement_and_empty_text_filtering_and_tool_id_normalizat
     assert_eq!(opus_msgs[3]["role"], "user");
     assert_eq!(opus_msgs[3]["content"][0]["tool_use_id"], "call_bad_id_99");
     assert_eq!(opus_msgs[4]["role"], "assistant");
-    assert_eq!(opus_msgs.len(), 5);
+    assert_eq!(opus_msgs[5]["role"], "user");
+    assert_eq!(
+        opus_msgs[5]["content"][0]["text"],
+        "<system_notice>\nTrailing notice after assistant.\n</system_notice>"
+    );
+    assert_eq!(opus_msgs.len(), 6);
 
     let sonnet45 =
         build_anthropic_request_body("claude-sonnet-4-5", 16_384, CacheRetention::Standard, &req);
+    assert_eq!(sonnet45["system"].as_array().unwrap().len(), 2);
     let s45_msgs = sonnet45["messages"].as_array().unwrap();
     assert!(s45_msgs.iter().all(|m| m["role"] != "system"));
-    let s45_sys_text: String = sonnet45["system"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|b| b["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(s45_sys_text.contains("Previous turn interrupted."));
+    let first_user = s45_msgs[0]["content"].as_array().unwrap();
+    assert_eq!(
+        first_user.last().unwrap()["text"],
+        "<system_notice>\nPrevious turn interrupted.\n</system_notice>"
+    );
+    assert_eq!(s45_msgs[1]["role"], "assistant");
+    assert_eq!(s45_msgs.last().unwrap()["role"], "user");
 }
 
 #[test]

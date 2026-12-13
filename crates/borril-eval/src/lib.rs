@@ -15,4 +15,7 @@ pub use runner::{
     RecordingToolLog, RunRecord, ScriptedTurn, TurnCapture, build_run_record, collect_turn_events,
     collect_until_suspended, extract_tools_from_frame,
 };
-pub use wire::{validate_prefix_stability, validate_wire_request};
+pub use wire::{
+    RenderedRequest, render_for_prefix_check, validate_prefix_stability, validate_wire_prefix,
+    validate_wire_request,
+};
