@@ -9,7 +9,7 @@ cargo fmt --all --manifest-path borril/Cargo.toml -- --check
 cargo clippy --locked --workspace --all-features --all-targets --manifest-path borril/Cargo.toml -- -D warnings
 cargo test --locked --workspace --all-features --manifest-path borril/Cargo.toml
 cargo build --locked --manifest-path borril/Cargo.toml --bin borrild
-PYTHONPATH=borril/sdk/python python3 -m unittest discover -s borril/sdk/python/tests -v
+uv run --project borril/sdk/python python -m unittest discover -s borril/sdk/python/tests -v
 cargo run --locked --manifest-path borril/Cargo.toml -p borril-runtime --example hello_weather -- --demo
 ```
 

@@ -10,6 +10,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  UV_PYTHON: "3.12"
 
 jobs:
   borril-ci:
@@ -30,8 +31,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Ruff
-        run: python3 -m pip install ruff==0.17.5
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10
+        with:
+          version: "0.12.5"
+          enable-cache: true
+          cache-dependency-glob: borril/sdk/python/uv.lock
 
       - name: Cache Cargo registry, git, and target
         uses: actions/cache@v4
@@ -52,8 +57,8 @@ jobs:
 
       - name: Check Python formatting and lint
         run: |
-          ruff format --check borril/sdk/python
-          ruff check borril/sdk/python
+          uv run --locked --project borril/sdk/python ruff format --check borril/sdk/python
+          uv run --locked --project borril/sdk/python ruff check borril/sdk/python
 
       - name: Run cargo test (kernel, providers, runtime, borrild, eval)
         run: cargo test --locked --workspace --manifest-path borril/Cargo.toml
@@ -62,6 +67,7 @@ jobs:
         run: cargo build --locked --bin borrild --manifest-path borril/Cargo.toml
 
       - name: Run Python SDK tests
-        env:
-          PYTHONPATH: borril/sdk/python
-        run: python3 -m unittest discover -s borril/sdk/python/tests -v
+        run: uv run --locked --project borril/sdk/python python -m unittest discover -s borril/sdk/python/tests -v
+
+      - name: Run Python SDK tests on Python 3.10
+        run: uv run --locked --isolated --python 3.10 --project borril/sdk/python python -m unittest discover -s borril/sdk/python/tests -v

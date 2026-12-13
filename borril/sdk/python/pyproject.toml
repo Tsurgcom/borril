@@ -1,21 +1,20 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["uv_build>=0.12.5,<0.13"]
+build-backend = "uv_build"
 
 [project]
 name = "borril"
 version = "0.2.0"
 description = "Thin async Python SDK for the Borril embeddable AI agent core (stdio & local UDS)"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
 dependencies = []
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["borril*"]
+[dependency-groups]
+dev = ["ruff==0.17.5"]
 
-[tool.setuptools.package-data]
-borril = ["py.typed"]
+[tool.uv.build-backend]
+module-root = ""
 
 [tool.ruff]
 target-version = "py310"
