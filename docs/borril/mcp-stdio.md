@@ -7,7 +7,7 @@ Rust embedding applications can connect Borril to a host-configured MCP subproce
 This runs a scripted model, a local Python fixture, and a real MCP stdio round trip. Python 3 must be available on the host.
 
 ```sh
-cargo test --manifest-path borril/Cargo.toml -p borril-runtime --test mcp_stdio
+cargo test -p borril-runtime --test mcp_stdio
 ```
 
 The tests cover version negotiation, ping, paginated listing, host selection, schema validation, write approval, tool errors, timeout cancellation, late replies, and oversized frames.

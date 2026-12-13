@@ -26,17 +26,17 @@ Report verified solve rate, repeated-pass reliability (`pass^k` with `k` and est
 
 ## Comparative claim rule
 
-Freeze a minimum worthwhile improvement after the pilot and before the held-out runs. An initial proposed bar is either a five-percentage-point gain in verified completion at comparable cost, or at least a 15% decrease in cost per verified completion with completion noninferior within two percentage points. Use paired 95% confidence intervals to check the chosen comparison against the practical margin and to check noninferiority. Predeclare how multi-suite and multi-baseline comparisons are handled. Claim a win only for the eligible workload and comparator. Also require the stated recovery and authorization gates. Publish null, inconclusive and unfavorable results with the same protocol. The existing scripted evaluator and the capacity probe establish engineering baselines. Live comparative scores are pending. [Borril eval implementation](../../borril/crates/borril-eval/src)
+Freeze a minimum worthwhile improvement after the pilot and before the held-out runs. An initial proposed bar is either a five-percentage-point gain in verified completion at comparable cost, or at least a 15% decrease in cost per verified completion with completion noninferior within two percentage points. Use paired 95% confidence intervals to check the chosen comparison against the practical margin and to check noninferiority. Predeclare how multi-suite and multi-baseline comparisons are handled. Claim a win only for the eligible workload and comparator. Also require the stated recovery and authorization gates. Publish null, inconclusive and unfavorable results with the same protocol. The existing scripted evaluator and the capacity probe establish engineering baselines. Live comparative scores are pending. [Borril eval implementation](../../crates/borril-eval/src)
 
 ## Local capacity probe
 
-The probe runs a configurable number of distinct, single-turn sessions on a fresh SQLite file at bounded caller concurrency. It checks each scripted terminal reply, shuts down the runtime and reopens the file to inspect every instance and verify its queue is drained. Timed turn latency begins when each request enters the active concurrency window. Setup, shutdown and reopen are excluded from throughput. The probe uses a scripted provider and no tools or daemon transport. [Probe source](../../borril/crates/borril-eval/examples/capacity_probe.rs)
+The probe runs a configurable number of distinct, single-turn sessions on a fresh SQLite file at bounded caller concurrency. It checks each scripted terminal reply, shuts down the runtime and reopens the file to inspect every instance and verify its queue is drained. Timed turn latency begins when each request enters the active concurrency window. Setup, shutdown and reopen are excluded from throughput. The probe uses a scripted provider and no tools or daemon transport. [Probe source](../../crates/borril-eval/examples/capacity_probe.rs)
 
 ```sh
-cargo build --locked --manifest-path borril/Cargo.toml -p borril-eval --example capacity_probe
+cargo build --locked -p borril-eval --example capacity_probe
 probe_root=$(mktemp -d)
-borril/target/debug/examples/capacity_probe 1000 1 "$probe_root/serial"
-borril/target/debug/examples/capacity_probe 1000 32 "$probe_root/width32"
+target/debug/examples/capacity_probe 1000 1 "$probe_root/serial"
+target/debug/examples/capacity_probe 1000 32 "$probe_root/width32"
 ```
 
 Pass a fresh output directory for each run. The probe leaves each SQLite database available for inspection. Record build profile, CPU/affinity, filesystem, configuration and raw JSON. Repeat and alternate conditions before interpreting small differences. For future scale runs, independently sweep idle persisted IDs, queued work, active model and tool requests and child jobs. Measure completed jobs/s and provider quotas alongside saturation, queue latency, memory growth, fairness and recovery.

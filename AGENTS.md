@@ -11,27 +11,28 @@
 
 ## API documentation
 
-- Python: docstrings on names exported from `borril/__init__.py` and their public methods, Google style (`Args:`, `Returns:`, `Raises:`).
+- Python: docstrings on names exported from `sdk/python/borril/__init__.py` and their public methods, Google style (`Args:`, `Returns:`, `Raises:`).
 - Rust: `///` on items exported from `borril-runtime` and on the `borril-providers` types embedders build directly. Use `# Errors` and `# Examples`. Doctests run in `cargo test`, so use `ScriptedProvider` and no network.
 - The first line is what the item does, from the caller's side. IDEs show it alone.
 - Docstrings on `@tool` functions and `///` on `JsonSchema` argument fields become the model-facing tool and parameter descriptions.
 
 ## Commands
 
-The Cargo workspace is in `borril/`. From the repo root:
+From the repository root:
 
 ```sh
-cargo fmt --all --manifest-path borril/Cargo.toml -- --check
-cargo clippy --locked --workspace --all-targets --manifest-path borril/Cargo.toml -- -D warnings
-cargo test --locked --workspace --manifest-path borril/Cargo.toml
-cargo build --locked --bin borrild --manifest-path borril/Cargo.toml
-ruff format --check borril/sdk/python && ruff check borril/sdk/python
-PYTHONPATH=borril/sdk/python python3 -m unittest discover -s borril/sdk/python/tests -v
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo build --locked --bin borrild
+uv run --locked --project sdk/python ruff format --check sdk/python
+uv run --locked --project sdk/python ruff check sdk/python
+uv run --locked --project sdk/python python -m unittest discover -s sdk/python/tests -v
 ```
 
-Single test: `cargo test --manifest-path borril/Cargo.toml -p borril-runtime --test runtime_e2e -- <name> --exact`.
+Single test: `cargo test -p borril-runtime --test runtime_e2e -- <name> --exact`.
 
-- Python tests run `borril/target/debug/borrild`. Rebuild it after Rust changes.
+- Python tests run `target/debug/borrild`. Rebuild it after Rust changes.
 - `mcp_stdio.rs` needs `python3` on `PATH`.
 - Tests never call real model APIs. Use `ScriptedProvider` or `borril-eval`'s `RecordingProvider`.
 
@@ -66,7 +67,7 @@ Single test: `cargo test --manifest-path borril/Cargo.toml -p borril-runtime --t
   Then remove your worktree and delete the branch. Merge only branches you created.
 - **Off limits unless the user asks.** Pushing, force-pushing, tags, merging other agents' branches, `reset --hard`, `clean`, `stash` and `--no-verify`.
 - **Messages.** Commit subjects are imperative and in sentence case, with no prefix.
-- **Each worktree has its own `borril/target`.** Build `borrild` there before running the Python tests.
+- **Each worktree has its own `target`.** Build `borrild` there before running the Python tests.
 
 ### Commits or branches you didn't make
 

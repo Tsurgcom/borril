@@ -46,7 +46,7 @@ Resumes a suspended turn to completion and returns `TurnReply`.
 
 High-level ergonomic Borril agent backed by `borrild --stdio` (default) or local UDS.
 
-See the [runnable Python examples](../../borril/sdk/python/examples/README.md) for streaming, typed tools, and multi-turn sessions.
+See the [runnable Python examples](../../sdk/python/examples/README.md) for streaming, typed tools, and multi-turn sessions.
 
 ### `Agent.session`
 

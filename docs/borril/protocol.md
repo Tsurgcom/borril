@@ -144,7 +144,7 @@ Every live notification carries `event_seq` (the monotonic durable outbox waterm
 
 ---
 
-## 4. Host SDK Ergonomics (`borril/sdk/python`)
+## 4. Host SDK Ergonomics (`sdk/python`)
 
 ### 4.1 High-Level `Agent` + `@tool` API (Default `--stdio` Embedded Mode)
 Zero third-party dependencies, full PEP 561 typing (`py.typed`), Python >= 3.10. `@tool` derives JSON Schema from type hints (including `Optional`, `Literal`, `list`, `dict`, `Enum`, dataclasses, and Pydantic models if installed) plus docstrings, validates arguments, and feeds handler exceptions back to the model as tool errors. Breaking out of `session.stream(...)` automatically sends `instance.cancel`.

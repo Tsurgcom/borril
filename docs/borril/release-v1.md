@@ -5,12 +5,12 @@ This private source release is for developers evaluating Borril’s Rust runtime
 ## Verify locally
 
 ```sh
-cargo fmt --all --manifest-path borril/Cargo.toml -- --check
-cargo clippy --locked --workspace --all-features --all-targets --manifest-path borril/Cargo.toml -- -D warnings
-cargo test --locked --workspace --all-features --manifest-path borril/Cargo.toml
-cargo build --locked --manifest-path borril/Cargo.toml --bin borrild
-uv run --project borril/sdk/python python -m unittest discover -s borril/sdk/python/tests -v
-cargo run --locked --manifest-path borril/Cargo.toml -p borril-runtime --example hello_weather -- --demo
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+cargo test --locked --workspace --all-features
+cargo build --locked --bin borrild
+uv run --project sdk/python python -m unittest discover -s sdk/python/tests -v
+cargo run --locked -p borril-runtime --example hello_weather -- --demo
 ```
 
 ## Candidate evidence

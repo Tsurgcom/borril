@@ -4,7 +4,7 @@ Borril is an industrial harness that developers embed to build and operate agent
 
 ## What exists today
 
-Borril has a deterministic Rust kernel, streaming provider adapters, an embeddable actor runtime, a SQLite store, a local Unix socket and stdio daemon, a Python SDK, and scripted regression tests. The daemon executable accepts server options. It still needs a developer-facing CLI and a packaged, reproducible path from install to running and resuming a repository task. The current SQLite backend uses a single mutex-protected connection and the daemon uses a local DB lock. Treat it as one local trust domain. [Daemon entry point](../../borril/crates/borrild/src/main.rs) · [SQLite store](../../borril/crates/borril-runtime/src/store/sqlite.rs) · [Protocol](protocol.md)
+Borril has a deterministic Rust kernel, streaming provider adapters, an embeddable actor runtime, a SQLite store, a local Unix socket and stdio daemon, a Python SDK, and scripted regression tests. The daemon executable accepts server options. It still needs a developer-facing CLI and a packaged, reproducible path from install to running and resuming a repository task. The current SQLite backend uses a single mutex-protected connection and the daemon uses a local DB lock. Treat it as one local trust domain. [Daemon entry point](../../crates/borrild/src/main.rs) · [SQLite store](../../crates/borril-runtime/src/store/sqlite.rs) · [Protocol](protocol.md)
 
 | Boundary | Observed limitation | Required behavior |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ Borril has a deterministic Rust kernel, streaming provider adapters, an embeddab
 | Context failover | Root and child initialize the compaction threshold from the primary provider's context window. | Recompute usable context for the provider actually selected. Cover switching to a smaller model and restoring a suspended turn. |
 | Fleet accounting | Per-instance subscription state and per-root throttle maps can outlive activity. Provider concurrency, dormant identity count, and completed work are different load dimensions. | Bound cached state and track memory slope after idle eviction. Publish distinct capacity measurements with workload and configuration. |
 
-[Runtime and recovery](../../borril/crates/borril-runtime/src/runtime.rs) · [Mailbox and commits](../../borril/crates/borril-runtime/src/store/sqlite.rs) · [Event routing and connection roles](../../borril/crates/borrild/src/server.rs) · [Kernel model dispatch](../../borril/crates/borril-kernel/src/step.rs)
+[Runtime and recovery](../../crates/borril-runtime/src/runtime.rs) · [Mailbox and commits](../../crates/borril-runtime/src/store/sqlite.rs) · [Event routing and connection roles](../../crates/borrild/src/server.rs) · [Kernel model dispatch](../../crates/borril-kernel/src/step.rs)
 
 ## Target architecture
 

@@ -36,7 +36,7 @@ jobs:
         with:
           version: "0.12.5"
           enable-cache: true
-          cache-dependency-glob: borril/sdk/python/uv.lock
+          cache-dependency-glob: sdk/python/uv.lock
 
       - name: Cache Cargo registry, git, and target
         uses: actions/cache@v4
@@ -44,30 +44,30 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            borril/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('borril/Cargo.lock') }}
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
 
       - name: Check Rust formatting
-        run: cargo fmt --all --manifest-path borril/Cargo.toml -- --check
+        run: cargo fmt --all -- --check
 
       - name: Check Rust lint
-        run: cargo clippy --locked --workspace --all-targets --manifest-path borril/Cargo.toml -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Check Python formatting and lint
         run: |
-          uv run --locked --project borril/sdk/python ruff format --check borril/sdk/python
-          uv run --locked --project borril/sdk/python ruff check borril/sdk/python
+          uv run --locked --project sdk/python ruff format --check sdk/python
+          uv run --locked --project sdk/python ruff check sdk/python
 
       - name: Run cargo test (kernel, providers, runtime, borrild, eval)
-        run: cargo test --locked --workspace --manifest-path borril/Cargo.toml
+        run: cargo test --locked --workspace
 
       - name: Build borrild binary
-        run: cargo build --locked --bin borrild --manifest-path borril/Cargo.toml
+        run: cargo build --locked --bin borrild
 
       - name: Run Python SDK tests
-        run: uv run --locked --project borril/sdk/python python -m unittest discover -s borril/sdk/python/tests -v
+        run: uv run --locked --project sdk/python python -m unittest discover -s sdk/python/tests -v
 
       - name: Run Python SDK tests on Python 3.10
-        run: uv run --locked --isolated --python 3.10 --project borril/sdk/python python -m unittest discover -s borril/sdk/python/tests -v
+        run: uv run --locked --isolated --python 3.10 --project sdk/python python -m unittest discover -s sdk/python/tests -v
