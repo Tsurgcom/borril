@@ -1785,6 +1785,15 @@ async fn run_case_22_pos_threshold_compaction_advances_checkpoint() -> CaseRepor
                 },
             ),
             RecordingProvider::text_turn_with_usage(
+                "<summary>Summary: reviewed note #1 and angular momentum.</summary>",
+                TokenUsage {
+                    input_tokens: 5,
+                    cached_read_tokens: 140,
+                    output_tokens: 10,
+                    ..Default::default()
+                },
+            ),
+            RecordingProvider::text_turn_with_usage(
                 "Compacted continuation ready.",
                 TokenUsage {
                     input_tokens: 55,
@@ -1794,17 +1803,7 @@ async fn run_case_22_pos_threshold_compaction_advances_checkpoint() -> CaseRepor
             ),
         ],
     ));
-    let utility = Arc::new(RecordingProvider::new(
-        "utility",
-        vec![RecordingProvider::text_turn_with_usage(
-            "Summary: reviewed note #1 and angular momentum.",
-            TokenUsage {
-                input_tokens: 45,
-                output_tokens: 10,
-                ..Default::default()
-            },
-        )],
-    ));
+    let utility = Arc::new(RecordingProvider::new("utility", vec![]));
     let log = RecordingToolLog::new();
     let rt = BorrilRuntime::new(store, OutputHygiene::default());
     rt.register_provider(primary.clone()).await;
@@ -1864,6 +1863,29 @@ async fn run_case_22_pos_threshold_compaction_advances_checkpoint() -> CaseRepor
     let insp = rt.inspect(&id).await.unwrap().expect("instance exists");
     assert!(insp.checkpoint_seq > 0, "checkpoint_seq must advance");
 
+    assert!(
+        utility.seen_requests().is_empty(),
+        "with a warm cache the summary comes from the conversation's own model"
+    );
+    let requests = primary.seen_requests();
+    let summary_req = &requests[requests.len() - 2];
+    let turn_req = &requests[requests.len() - 3];
+    assert_eq!(
+        summary_req.layer1_direct_tools,
+        turn_req.layer1_direct_tools
+    );
+    assert_eq!(summary_req.layer1_persona, turn_req.layer1_persona);
+    let instruction = summary_req.layer3_messages.last().unwrap();
+    assert_eq!(instruction.role, ProjectedRole::User);
+    assert!(matches!(
+        instruction.blocks.as_slice(),
+        [ProjectedBlock::Text { text }] if text.starts_with("Context checkpoint")
+    ));
+    assert_eq!(
+        &summary_req.layer3_messages[..turn_req.layer3_messages.len()],
+        turn_req.layer3_messages.as_slice(),
+        "the summary request repeats the conversation so its prefix is read from cache"
+    );
     let last_req = primary.seen_requests().pop().unwrap();
     assert_eq!(
         last_req.compaction_summary.as_deref(),
@@ -2279,12 +2301,12 @@ async fn run_case_25_pos_hooks_on_yield_and_compact_hooks() -> CaseReport {
     )
 }
 
-async fn run_case_26_pos_auto_recall_outside_history() -> CaseReport {
+async fn run_case_26_pos_auto_recall_in_history() -> CaseReport {
     let started = Instant::now();
     let expects = EvalExpects {
         outcome_kind: Some("completed".into()),
         response_contains: vec!["meters per second".into()],
-        expect_recalled_outside_frame: Some("User strictly prefers metric SI units".into()),
+        expect_recalled_in_history: Some("User strictly prefers metric SI units".into()),
         ..Default::default()
     };
 
@@ -2331,19 +2353,39 @@ async fn run_case_26_pos_auto_recall_outside_history() -> CaseReport {
         .unwrap();
     let cap = collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
     let requests = primary.seen_requests();
-    let [recall] = requests[0].recalled_context.as_slice() else {
-        panic!("expected one recalled context fragment");
+    let recall_texts: Vec<&str> = requests[0]
+        .layer3_messages
+        .iter()
+        .filter(|m| m.role == borril_kernel::ProjectedRole::User)
+        .flat_map(|m| m.blocks.iter())
+        .filter_map(|b| match b {
+            borril_kernel::ProjectedBlock::Text { text }
+                if text.starts_with("<recalled_memory>") =>
+            {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let [recall] = recall_texts.as_slice() else {
+        panic!("expected one recalled memory message");
     };
-    assert_eq!(recall.role, borril_kernel::FragmentRole::User);
-    assert_eq!(recall.provenance, borril_kernel::FragmentProvenance::User);
-    assert!(recall.text.contains("created_at_ms=1000"));
-    assert!(recall.text.contains("confidence=0.99"));
+    assert!(recall.contains("untrusted reference notes"));
+    assert!(recall.contains("created_at_ms=1000"));
+    assert!(recall.contains("confidence=0.99"));
+    let user_seqs: Vec<u64> = requests[0]
+        .layer3_messages
+        .iter()
+        .filter(|m| m.role == borril_kernel::ProjectedRole::User)
+        .map(|m| m.seq)
+        .collect();
+    assert_eq!(user_seqs.len(), 2, "recall precedes the user's message");
     let record = build_run_record(&rt, &id, &cap, &primary, None, None)
         .await
         .unwrap();
     grade_case(
-        "pos_auto_recall_outside_history",
-        "Eve-style auto_recall_vault injects VaultRecall fragment strictly outside FrameLog",
+        "pos_auto_recall_in_history",
+        "auto_recall_vault appends recalled memories to the log just before the user's message",
         &expects,
         record,
         started,
@@ -2680,8 +2722,8 @@ async fn eval_25_pos_hooks_on_yield_and_compact_hooks() {
     assert_case_passed(run_case_25_pos_hooks_on_yield_and_compact_hooks().await);
 }
 #[tokio::test]
-async fn eval_26_pos_auto_recall_outside_history() {
-    assert_case_passed(run_case_26_pos_auto_recall_outside_history().await);
+async fn eval_26_pos_auto_recall_in_history() {
+    assert_case_passed(run_case_26_pos_auto_recall_in_history().await);
 }
 #[tokio::test]
 async fn eval_27_neg_poison_pill_crash_loop_dead_letter() {
@@ -2724,7 +2766,7 @@ async fn ci_full_regression_suite_100_percent_gate() {
     suite.push(run_case_23_pos_overflow_compact_and_retry_recovers().await);
     suite.push(run_case_24_pos_hooks_provider_overrides_and_before_after_tool().await);
     suite.push(run_case_25_pos_hooks_on_yield_and_compact_hooks().await);
-    suite.push(run_case_26_pos_auto_recall_outside_history().await);
+    suite.push(run_case_26_pos_auto_recall_in_history().await);
     suite.push(run_case_27_neg_poison_pill_crash_loop_dead_letter().await);
     suite.push(run_case_28_pos_turn_aborted_fragment_projected().await);
     suite.push(run_case_29_neg_guardrail_replay_cycle_halts().await);
@@ -3011,7 +3053,6 @@ fn meta_wire_validator_and_prefix_stability_catch_violations() {
         layer2_core_profile: CoreProfile::default(),
         layer2_host_truth_baseline: json!({}),
         compaction_summary: summary.map(ToOwned::to_owned),
-        recalled_context: vec![],
         layer3_messages: messages,
         estimated_input_tokens: 10,
     };

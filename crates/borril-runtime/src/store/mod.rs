@@ -114,6 +114,12 @@ pub struct HydratedInstance {
     pub compaction_summary: Option<String>,
     pub host_truth_baseline: Value,
     pub core_profile: CoreProfile,
+    #[serde(default)]
+    pub core_profile_baseline: Option<CoreProfile>,
+    #[serde(default)]
+    pub thinking_floor_seq: u64,
+    #[serde(default)]
+    pub last_active_at_ms: Option<u64>,
     pub suspended: Option<SuspendedSnapshot>,
     pub frame_entries: Vec<FrameEntry>,
     pub dirty_tokens: u32,
@@ -387,16 +393,21 @@ pub trait BorrilStore: Send + Sync {
         turn_id: &str,
         outcome: &TurnOutcome,
         core_profile: &CoreProfile,
+        core_profile_baseline: Option<&CoreProfile>,
         lease_ms: u64,
         now_ms: u64,
     ) -> Result<(), StoreError>;
 
+    #[allow(clippy::too_many_arguments)]
     async fn advance_checkpoint_fenced(
         &self,
         instance_id: &InstanceId,
         expected_fence: u64,
         new_checkpoint_seq: u64,
         summary: &str,
+        core_profile_baseline: &CoreProfile,
+        host_truth_baseline: &Value,
+        thinking_floor_seq: u64,
         now_ms: u64,
     ) -> Result<(), StoreError>;
 

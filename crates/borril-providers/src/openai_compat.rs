@@ -5,7 +5,7 @@ use crate::http_common::{
     format_value_text, insert_header_pairs, parse_tool_arguments, prepare_image_block,
     prepare_strict_json_schema, read_error_body, redact_headers, redact_secret,
     render_compaction_summary, render_fragment_text, render_layer1_system, render_layer2_epoch,
-    render_recalled_context, send_post_json, try_build_http_client,
+    send_post_json, try_build_http_client,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -390,13 +390,6 @@ pub fn build_openai_compat_request_body_with_model(
         messages.push(json!({
             "role": "system",
             "content": system_text,
-        }));
-    }
-
-    if let Some(recalled) = render_recalled_context(&req.recalled_context) {
-        messages.push(json!({
-            "role": "user",
-            "content": recalled,
         }));
     }
 

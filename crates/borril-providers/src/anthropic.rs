@@ -4,8 +4,8 @@ use crate::http_common::{
     build_auth_header_value, classify_http_error, classify_stream_error, drive_sse_stream,
     format_value_text, insert_header_pairs, prepare_image_block, prepare_strict_json_schema,
     read_error_body, redact_headers, redact_secret, render_compaction_summary,
-    render_fragment_text, render_layer1_system, render_layer2_epoch, render_recalled_context,
-    send_post_json, strip_data_url_base64, truncated_tool_args, try_build_http_client,
+    render_fragment_text, render_layer1_system, render_layer2_epoch, send_post_json,
+    strip_data_url_base64, truncated_tool_args, try_build_http_client,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -587,14 +587,10 @@ fn build_anthropic_messages(req: &ProjectedRequest, supports_mid_convo_system: b
         mid_convo_system: supports_mid_convo_system,
     };
 
-    for text in [
-        render_recalled_context(&req.recalled_context),
-        req.compaction_summary
-            .as_deref()
-            .and_then(render_compaction_summary),
-    ]
-    .into_iter()
-    .flatten()
+    if let Some(text) = req
+        .compaction_summary
+        .as_deref()
+        .and_then(render_compaction_summary)
     {
         push_anthropic_message(
             &mut out,

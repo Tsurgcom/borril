@@ -21,7 +21,7 @@ pub struct EvalExpects {
     pub used_fallback: Option<bool>,
     pub suspended_interaction_kind: Option<String>,
     pub expect_stream_reset: Option<bool>,
-    pub expect_recalled_outside_frame: Option<String>,
+    pub expect_recalled_in_history: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,7 +64,7 @@ impl EvalExpects {
             || self.used_fallback.is_some()
             || self.suspended_interaction_kind.is_some()
             || self.expect_stream_reset.is_some()
-            || self.expect_recalled_outside_frame.is_some()
+            || self.expect_recalled_in_history.is_some()
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -108,10 +108,10 @@ impl EvalExpects {
             }
         }
 
-        if let Some(needle) = &self.expect_recalled_outside_frame
+        if let Some(needle) = &self.expect_recalled_in_history
             && needle.trim().is_empty()
         {
-            return Err("expect_recalled_outside_frame needle must not be empty".into());
+            return Err("expect_recalled_in_history needle must not be empty".into());
         }
 
         for needle in &self.response_contains {

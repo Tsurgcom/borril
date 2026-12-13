@@ -1,7 +1,7 @@
 use crate::case::EvalExpects;
 use crate::runner::RunRecord;
 use async_trait::async_trait;
-use borril_kernel::{FragmentKind, ProjectedBlock};
+use borril_kernel::{ProjectedBlock, ProjectedRole};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,29 +190,26 @@ pub fn evaluate_expects(expects: &EvalExpects, record: &RunRecord) -> Vec<GradeC
         });
     }
 
-    if let Some(needle) = &expects.expect_recalled_outside_frame {
+    if let Some(needle) = &expects.expect_recalled_in_history {
         let recalled_in_projected = record.last_projected_requests.iter().any(|req| {
-            let in_recalled_vec = req
-                .recalled_context
-                .iter()
-                .any(|f| f.kind == FragmentKind::VaultRecall && f.text.contains(needle.as_str()));
-            let in_layer3_fragment = req.layer3_messages.iter().any(|m| {
-                m.blocks.iter().any(|b| match b {
-                    ProjectedBlock::Fragment(f) => {
-                        f.kind == FragmentKind::VaultRecall && f.text.contains(needle.as_str())
-                    }
-                    _ => false,
-                })
-            });
-            in_recalled_vec || in_layer3_fragment
+            req.layer3_messages.iter().any(|m| {
+                m.role == ProjectedRole::User
+                    && m.blocks.iter().any(|b| match b {
+                        ProjectedBlock::Text { text } => {
+                            text.starts_with("<recalled_memory>") && text.contains(needle.as_str())
+                        }
+                        _ => false,
+                    })
+            })
         });
-        let absent_from_frame = !record.frame_entries_json.contains(needle.as_str());
-        let passed = recalled_in_projected && absent_from_frame;
+        let persisted_in_frame = record.frame_entries_json.contains("RecalledContext")
+            && record.frame_entries_json.contains(needle.as_str());
+        let passed = recalled_in_projected && persisted_in_frame;
         checks.push(GradeCheck {
-            name: format!("expect_recalled_outside_frame:{needle}"),
+            name: format!("expect_recalled_in_history:{needle}"),
             passed,
             detail: format!(
-                "recalled_in_projected={recalled_in_projected}, absent_from_frame={absent_from_frame} for needle '{needle}'"
+                "recalled_in_projected={recalled_in_projected}, persisted_in_frame={persisted_in_frame} for needle '{needle}'"
             ),
         });
     }

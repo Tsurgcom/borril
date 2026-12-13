@@ -576,6 +576,7 @@ impl RuntimeInner {
             .await?;
 
         let initially_tainted = hydrated.tainted;
+        let last_active_at_ms = hydrated.last_active_at_ms;
         let tree_budget = fresh_turn_tree_budget(&template);
         let state = build_instance_state(hydrated, template, tree_budget, false);
 
@@ -624,6 +625,7 @@ impl RuntimeInner {
         self.tasks.spawn(run_instance_actor(
             state,
             initially_tainted,
+            last_active_at_ms,
             handles,
             residency_gate,
             cmd_rx,

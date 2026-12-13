@@ -473,30 +473,6 @@ pub fn render_compaction_summary(summary: &str) -> Option<String> {
     ))
 }
 
-pub fn render_recalled_context(fragments: &[ContextFragment]) -> Option<String> {
-    if fragments.is_empty() {
-        return None;
-    }
-    let mut out = String::from("<recalled_memory>\n");
-    let mut wrote_any = false;
-    for frag in fragments {
-        let text = render_fragment_text(frag);
-        if text.trim().is_empty() {
-            continue;
-        }
-        wrote_any = true;
-        out.push_str(&text);
-        if !text.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-    if !wrote_any {
-        return None;
-    }
-    out.push_str("</recalled_memory>");
-    Some(out)
-}
-
 pub fn render_layer1_system(req: &ProjectedRequest) -> String {
     let mut out = String::new();
     out.push_str(&req.layer1_persona);

@@ -293,6 +293,7 @@ impl BorrilStore for FaultyStore {
         turn_id: &str,
         outcome: &TurnOutcome,
         core_profile: &CoreProfile,
+        core_profile_baseline: Option<&CoreProfile>,
         lease_ms: u64,
         now_ms: u64,
     ) -> Result<(), StoreError> {
@@ -306,6 +307,7 @@ impl BorrilStore for FaultyStore {
                 turn_id,
                 outcome,
                 core_profile,
+                core_profile_baseline,
                 lease_ms,
                 now_ms,
             )
@@ -317,6 +319,9 @@ impl BorrilStore for FaultyStore {
         expected_fence: u64,
         new_checkpoint_seq: u64,
         summary: &str,
+        core_profile_baseline: &CoreProfile,
+        host_truth_baseline: &Value,
+        thinking_floor_seq: u64,
         now_ms: u64,
     ) -> Result<(), StoreError> {
         self.inner
@@ -325,6 +330,9 @@ impl BorrilStore for FaultyStore {
                 expected_fence,
                 new_checkpoint_seq,
                 summary,
+                core_profile_baseline,
+                host_truth_baseline,
+                thinking_floor_seq,
                 now_ms,
             )
             .await
@@ -1264,6 +1272,7 @@ async fn m6_compaction_overflow_retries_smaller_slice_and_fallback_keeps_newest(
             model: "mini".into(),
             reasoning_effort: None,
         },
+        None,
         &entries,
         None,
         CancellationToken::new(),
@@ -1691,7 +1700,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
         uuid::Uuid::new_v4().simple()
     ));
     let store_full = SqliteStore::open_file(&tmp).unwrap();
-    assert_eq!(store_full.schema_version().await.unwrap(), 3);
+    assert_eq!(store_full.schema_version().await.unwrap(), 4);
     assert_eq!(store_full.synchronous_mode().await.unwrap(), 2);
     drop(store_full);
 

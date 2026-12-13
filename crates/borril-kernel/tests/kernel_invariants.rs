@@ -811,19 +811,12 @@ fn invariant_9_untrusted_tool_latches_taint_and_blocks_core_profile_writes() {
     assert!(state.core_profile.slots.is_empty());
 }
 
-#[test]
-fn invariant_10_root_reserved_tree_budget_strips_tools_on_slot_one() {
+fn final_completion_root() -> (InstanceState, u64) {
     let shared = Arc::new(ExecutionTreeBudget::new(2));
-
     assert_eq!(
         shared.reserve(TreeRole::Child),
         BudgetReservation::Normal { remaining: 1 }
     );
-    assert_eq!(
-        shared.reserve(TreeRole::Child),
-        BudgetReservation::Exhausted
-    );
-
     let mut root = InstanceState::new(
         InstanceId::new("subject_tutor", "root"),
         sample_template(),
@@ -835,17 +828,99 @@ fn invariant_10_root_reserved_tree_budget_strips_tools_on_slot_one() {
         &mut root,
         KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
     );
-    let projected = effects
+    let (request_id, projected) = effects
         .iter()
         .find_map(|e| match e {
-            Effect::CallModel { request, .. } => Some(request),
+            Effect::CallModel {
+                request_id,
+                request,
+                ..
+            } => Some((*request_id, request.clone())),
             _ => None,
         })
         .expect("expected CallModel for Root FinalCompletion");
-    assert!(
-        projected.layer1_direct_tools.is_empty(),
-        "Root FinalCompletion MUST strip tools so the model wraps up cleanly"
+    assert_eq!(
+        projected.layer1_direct_tools.len(),
+        root.template.tools.iter().filter(|t| !t.deferred).count(),
+        "final completion keeps the tool list so the cached prefix survives"
     );
+    let persisted_notice = effects.iter().any(|e| {
+        matches!(e, Effect::PersistFrameAppend { entries, .. }
+            if entries.iter().any(|entry| matches!(&entry.kind, FrameEntryKind::SystemNotice { text } if text.contains("Do not call any more tools"))))
+    });
+    assert!(
+        persisted_notice,
+        "the wrap-up instruction is appended to the log"
+    );
+    let last = projected.layer3_messages.last().expect("messages");
+    assert_eq!(last.role, ProjectedRole::SystemDelta);
+    (root, request_id)
+}
+
+#[test]
+fn invariant_10_root_final_completion_keeps_tools_and_refuses_calls() {
+    let (mut root, request_id) = final_completion_root();
+    let effects = step(
+        &mut root,
+        KernelEvent::ModelCompleted {
+            request_id,
+            response: ModelResponse {
+                text: Some("Best answer so far.".into()),
+                structured_output: None,
+                tool_calls: vec![PendingToolCall::new("c1", "check_sympy", json!({}))],
+                reasoning_blocks: vec![],
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        },
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::CommitTurn {
+            outcome: TurnOutcome::Completed { .. },
+            ..
+        }
+    )));
+    assert!(
+        !effects.iter().any(|e| matches!(
+            e,
+            Effect::ExecuteToolBatch { .. } | Effect::PersistToolCalls { .. }
+        )),
+        "no tool runs during final completion"
+    );
+    let refused = root.frame.entries().iter().any(
+        |e| matches!(&e.kind, FrameEntryKind::ToolResult(r) if r.call_id == "c1" && r.is_error),
+    );
+    assert!(
+        refused,
+        "every emitted tool call is answered so the history stays valid"
+    );
+
+    let (mut root, request_id) = final_completion_root();
+    let effects = step(
+        &mut root,
+        KernelEvent::ModelCompleted {
+            request_id,
+            response: ModelResponse {
+                text: None,
+                structured_output: None,
+                tool_calls: vec![PendingToolCall::new("c2", "check_sympy", json!({}))],
+                reasoning_blocks: vec![],
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        },
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::CommitTurn {
+            outcome: TurnOutcome::Failed {
+                code: FailureCode::BudgetExhausted,
+                ..
+            },
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -869,9 +944,8 @@ fn deterministic_uuidv5_crash_repair_and_idle_eviction() {
         &state.frame,
         state.checkpoint_seq,
         state.compaction_summary.as_deref(),
-        &state.recalled_context,
         1,
-        false,
+        state.thinking_floor_seq,
     );
     let proj2 = project_request(
         &state.template,
@@ -881,9 +955,8 @@ fn deterministic_uuidv5_crash_repair_and_idle_eviction() {
         &state.frame,
         state.checkpoint_seq,
         state.compaction_summary.as_deref(),
-        &state.recalled_context,
         1,
-        false,
+        state.thinking_floor_seq,
     );
     assert_eq!(proj1, proj2);
     let repaired = proj1
@@ -1101,12 +1174,6 @@ fn invariant_11_refusal_non_blind_gate_and_persistent_taint_gate() {
 #[test]
 fn invariant_12_typed_projected_blocks_fragments_turn_aborted_and_append_only() {
     let mut state = new_instance(10, false);
-    state.recalled_context.push(ContextFragment {
-        kind: FragmentKind::VaultRecall,
-        role: FragmentRole::Developer,
-        provenance: FragmentProvenance::Harness,
-        text: "Student prefers visual derivations.".into(),
-    });
 
     state.frame.push(
         "t0",
@@ -1210,6 +1277,19 @@ fn invariant_12_typed_projected_blocks_fragments_turn_aborted_and_append_only() 
         EntryMetadata::default(),
     );
 
+    state.frame.push(
+        "t2",
+        FrameEntryKind::RecalledContext {
+            fragments: vec![ContextFragment {
+                kind: FragmentKind::VaultRecall,
+                role: FragmentRole::User,
+                provenance: FragmentProvenance::User,
+                text: "Student prefers visual derivations.".into(),
+            }],
+        },
+        EntryMetadata::default(),
+    );
+
     state.checkpoint_seq = 1;
     state.compaction_summary = Some("Prior summary.".into());
 
@@ -1221,13 +1301,11 @@ fn invariant_12_typed_projected_blocks_fragments_turn_aborted_and_append_only() 
         &state.frame,
         state.checkpoint_seq,
         state.compaction_summary.as_deref(),
-        &state.recalled_context,
         1,
-        false,
+        state.thinking_floor_seq,
     );
 
     assert_eq!(proj.compaction_summary.as_deref(), Some("Prior summary."));
-    assert_eq!(proj.recalled_context.len(), 1);
     assert!(proj.layer3_messages.iter().all(|m| m.seq > 1));
     assert_eq!(proj.layer3_messages[0].seq, 2);
     assert_eq!(proj.layer3_messages[0].role, ProjectedRole::User);
@@ -1308,6 +1386,14 @@ fn invariant_12_typed_projected_blocks_fragments_turn_aborted_and_append_only() 
         proj.layer3_messages[8].blocks,
         vec![ProjectedBlock::Text {
             text: r#"{"a":1,"b":2}"#.into()
+        }]
+    );
+    assert_eq!(proj.layer3_messages[9].role, ProjectedRole::User);
+    assert_eq!(
+        proj.layer3_messages[9].blocks,
+        vec![ProjectedBlock::Text {
+            text: "<recalled_memory>\nStudent prefers visual derivations.\n</recalled_memory>"
+                .into()
         }]
     );
 

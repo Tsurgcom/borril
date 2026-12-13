@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS instances (
     next_event_seq          INTEGER NOT NULL DEFAULT 1,
     host_truth_baseline     TEXT NOT NULL DEFAULT '{}',
     core_profile_json       TEXT NOT NULL DEFAULT '{}',
+    core_profile_baseline_json TEXT,
+    thinking_floor_seq      INTEGER NOT NULL DEFAULT 0,
     suspended_state_json    TEXT,
     dirty_tokens            INTEGER NOT NULL DEFAULT 0,
     dirty_turns             INTEGER NOT NULL DEFAULT 0,
@@ -434,6 +436,16 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
             [],
         )
         .map_err(map_sql_err)?;
+    }
+
+    if current_version < 4 {
+        add_column_if_missing(&tx, "instances", "core_profile_baseline_json", "TEXT")?;
+        add_column_if_missing(
+            &tx,
+            "instances",
+            "thinking_floor_seq",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
     }
 
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -863,39 +875,50 @@ impl BorrilStore for SqliteStore {
                 .query_row(
                     "SELECT template_id, fence, history_version, checkpoint_seq, compaction_summary,
                             host_truth_baseline, core_profile_json, suspended_state_json,
-                            dirty_tokens, dirty_turns, tainted
+                            dirty_tokens, dirty_turns, tainted, core_profile_baseline_json,
+                            thinking_floor_seq, last_active_at_ms
                      FROM instances WHERE instance_id = ?1",
                     params![id_str],
                     |r| {
                         Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, i64>(1)? as u64,
-                            r.get::<_, i64>(2)? as u64,
-                            r.get::<_, i64>(3)? as u64,
-                            r.get::<_, Option<String>>(4)?,
-                            r.get::<_, String>(5)?,
-                            r.get::<_, String>(6)?,
-                            r.get::<_, Option<String>>(7)?,
-                            r.get::<_, i64>(8)? as u32,
-                            r.get::<_, i64>(9)? as u32,
-                            r.get::<_, i64>(10)? != 0,
+                            (
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)? as u64,
+                                r.get::<_, i64>(2)? as u64,
+                                r.get::<_, i64>(3)? as u64,
+                                r.get::<_, Option<String>>(4)?,
+                                r.get::<_, String>(5)?,
+                                r.get::<_, String>(6)?,
+                                r.get::<_, Option<String>>(7)?,
+                                r.get::<_, i64>(8)? as u32,
+                                r.get::<_, i64>(9)? as u32,
+                                r.get::<_, i64>(10)? != 0,
+                            ),
+                            r.get::<_, Option<String>>(11)?,
+                            r.get::<_, i64>(12)? as u64,
+                            r.get::<_, i64>(13)? as u64,
                         ))
                     },
                 )
                 .map_err(map_sql_err)?;
 
             let (
-                template_id,
-                fence,
-                history_version,
-                checkpoint_seq,
-                compaction_summary,
-                host_truth_str,
-                core_profile_str,
-                suspended_str,
-                dirty_tokens,
-                dirty_turns,
-                tainted,
+                (
+                    template_id,
+                    fence,
+                    history_version,
+                    checkpoint_seq,
+                    compaction_summary,
+                    host_truth_str,
+                    core_profile_str,
+                    suspended_str,
+                    dirty_tokens,
+                    dirty_turns,
+                    tainted,
+                ),
+                core_profile_baseline_str,
+                thinking_floor_seq,
+                last_active_at_ms,
             ) = row;
 
             let mut stmt = tx
@@ -935,6 +958,9 @@ impl BorrilStore for SqliteStore {
 
             let host_truth_baseline: Value = serde_json::from_str(&host_truth_str)?;
             let core_profile: CoreProfile = serde_json::from_str(&core_profile_str)?;
+            let core_profile_baseline: Option<CoreProfile> = core_profile_baseline_str
+                .map(|raw| serde_json::from_str(&raw))
+                .transpose()?;
             let suspended: Option<SuspendedSnapshot> = match suspended_str {
                 Some(s) => Some(serde_json::from_str(&s)?),
                 None => None,
@@ -949,6 +975,9 @@ impl BorrilStore for SqliteStore {
                 compaction_summary,
                 host_truth_baseline,
                 core_profile,
+                core_profile_baseline,
+                thinking_floor_seq,
+                last_active_at_ms: Some(last_active_at_ms),
                 suspended,
                 frame_entries,
                 dirty_tokens,
@@ -1271,6 +1300,7 @@ impl BorrilStore for SqliteStore {
         turn_id: &str,
         outcome: &TurnOutcome,
         core_profile: &CoreProfile,
+        core_profile_baseline: Option<&CoreProfile>,
         lease_ms: u64,
         now_ms: u64,
     ) -> Result<(), StoreError> {
@@ -1278,6 +1308,9 @@ impl BorrilStore for SqliteStore {
         let turn_id = turn_id.to_string();
         let outcome = outcome.clone();
         let profile_json = serde_json::to_string(core_profile)?;
+        let baseline_json = core_profile_baseline
+            .map(serde_json::to_string)
+            .transpose()?;
 
         self.run_blocking(move |conn| {
             let tx = conn
@@ -1314,6 +1347,7 @@ impl BorrilStore for SqliteStore {
             tx.execute(
                 "UPDATE instances
                  SET core_profile_json = ?2,
+                     core_profile_baseline_json = COALESCE(?8, core_profile_baseline_json),
                      suspended_state_json = NULL,
                      dirty_tokens = dirty_tokens + ?3,
                      dirty_turns = dirty_turns + 1,
@@ -1329,7 +1363,8 @@ impl BorrilStore for SqliteStore {
                     next_event_seq as i64,
                     lease_exp as i64,
                     now_ms as i64,
-                    expected_fence as i64
+                    expected_fence as i64,
+                    baseline_json
                 ],
             )
             .map_err(map_sql_err)?;
@@ -1345,10 +1380,15 @@ impl BorrilStore for SqliteStore {
         expected_fence: u64,
         new_checkpoint_seq: u64,
         summary: &str,
+        core_profile_baseline: &CoreProfile,
+        host_truth_baseline: &Value,
+        thinking_floor_seq: u64,
         now_ms: u64,
     ) -> Result<(), StoreError> {
         let id_str = instance_id.canonical();
         let summary_str = summary.to_string();
+        let profile_baseline_json = serde_json::to_string(core_profile_baseline)?;
+        let host_truth_json = serde_json::to_string(host_truth_baseline)?;
         self.run_blocking(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1358,6 +1398,9 @@ impl BorrilStore for SqliteStore {
                 "UPDATE instances
                  SET checkpoint_seq = ?2,
                      compaction_summary = ?3,
+                     core_profile_baseline_json = ?6,
+                     host_truth_baseline = ?7,
+                     thinking_floor_seq = ?8,
                      dirty_tokens = 0,
                      dirty_turns = 0,
                      updated_at_ms = ?4
@@ -1367,7 +1410,10 @@ impl BorrilStore for SqliteStore {
                     new_checkpoint_seq as i64,
                     summary_str,
                     now_ms as i64,
-                    expected_fence as i64
+                    expected_fence as i64,
+                    profile_baseline_json,
+                    host_truth_json,
+                    thinking_floor_seq as i64
                 ],
             )
             .map_err(map_sql_err)?;
@@ -2231,7 +2277,7 @@ impl BorrilStore for SqliteStore {
                 .query_row(
                     "SELECT lifecycle, history_version, checkpoint_seq, compaction_summary,
                             next_frame_seq, host_truth_baseline, core_profile_json, dirty_tokens,
-                            dirty_turns
+                            dirty_turns, core_profile_baseline_json, thinking_floor_seq
                      FROM instances WHERE instance_id = ?1",
                     params![src_id],
                     |r| {
@@ -2245,6 +2291,8 @@ impl BorrilStore for SqliteStore {
                             r.get::<_, String>(6)?,
                             r.get::<_, i64>(7)?,
                             r.get::<_, i64>(8)?,
+                            r.get::<_, Option<String>>(9)?,
+                            r.get::<_, i64>(10)?,
                         ))
                     },
                 )
@@ -2262,6 +2310,8 @@ impl BorrilStore for SqliteStore {
                 core_profile,
                 dirty_tokens,
                 dirty_turns,
+                core_profile_baseline,
+                thinking_floor_seq,
             ) = src_row;
 
             if lifecycle == "sealing" || (lifecycle == "active" && !allow_idle_active) {
@@ -2291,8 +2341,10 @@ impl BorrilStore for SqliteStore {
                 "INSERT INTO instances
                  (instance_id, template_id, lifecycle, fence, history_version, checkpoint_seq,
                   compaction_summary, next_frame_seq, next_event_seq, host_truth_baseline,
-                  core_profile_json, dirty_tokens, dirty_turns, last_active_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, 'hibernated', 0, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, ?11)",
+                  core_profile_json, dirty_tokens, dirty_turns, last_active_at_ms, updated_at_ms,
+                  core_profile_baseline_json, thinking_floor_seq)
+                 VALUES (?1, ?2, 'hibernated', 0, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, ?11, ?12,
+                         ?13)",
                 params![
                     dst_id,
                     dst_tpl,
@@ -2304,7 +2356,9 @@ impl BorrilStore for SqliteStore {
                     core_profile,
                     dirty_tokens,
                     dirty_turns,
-                    now_ms as i64
+                    now_ms as i64,
+                    core_profile_baseline,
+                    thinking_floor_seq
                 ],
             )
             .map_err(map_sql_err)?;
@@ -3117,20 +3171,47 @@ mod tests {
                     },
                 },
                 &CoreProfile::default(),
+                None,
                 30_000,
                 1_200,
             )
             .await
             .expect("commit turn");
 
+        let mut baseline = CoreProfile::default();
+        baseline
+            .slots
+            .entry("goals".into())
+            .or_default()
+            .insert("exam".into(), "Pass mechanics".into());
+        let truth = json!({"course": "physics"});
+
         let err = store
-            .advance_checkpoint_fenced(&id, fence + 99, 3, "bad summary", 1_300)
+            .advance_checkpoint_fenced(
+                &id,
+                fence + 99,
+                3,
+                "bad summary",
+                &baseline,
+                &truth,
+                4,
+                1_300,
+            )
             .await
             .expect_err("stale fence must fail");
         assert!(matches!(err, StoreError::FenceLost { .. }));
 
         store
-            .advance_checkpoint_fenced(&id, fence, 3, "Summary of turns 1..2", 1_400)
+            .advance_checkpoint_fenced(
+                &id,
+                fence,
+                3,
+                "Summary of turns 1..2",
+                &baseline,
+                &truth,
+                4,
+                1_400,
+            )
             .await
             .expect("advance checkpoint");
 
@@ -3169,6 +3250,9 @@ mod tests {
         );
         assert_eq!(rehydrated.frame_entries.len(), 1);
         assert_eq!(rehydrated.frame_entries[0].seq, 3);
+        assert_eq!(rehydrated.core_profile_baseline.as_ref(), Some(&baseline));
+        assert_eq!(rehydrated.host_truth_baseline, truth);
+        assert_eq!(rehydrated.thinking_floor_seq, 4);
 
         let forked_hydrated = store
             .claim_and_hydrate(&forked_id, 2, "boot-2", 30_000, 1_700)
@@ -3181,5 +3265,7 @@ mod tests {
         );
         assert_eq!(forked_hydrated.frame_entries.len(), 1);
         assert_eq!(forked_hydrated.frame_entries[0].seq, 3);
+        assert_eq!(forked_hydrated.core_profile_baseline, Some(baseline));
+        assert_eq!(forked_hydrated.thinking_floor_seq, 4);
     }
 }

@@ -165,6 +165,8 @@ pub enum TurnPhase {
         slice_tokens: u32,
         #[serde(default)]
         attempt: u8,
+        #[serde(default)]
+        thinking_floor_seq: u64,
     },
     CallingModel {
         request_id: u64,
@@ -287,6 +289,8 @@ pub struct InstanceState {
     pub host_truth_baseline: Value,
     pub host_truth_current: Option<Value>,
     pub core_profile: CoreProfile,
+    pub core_profile_baseline: Option<CoreProfile>,
+    pub thinking_floor_seq: u64,
     pub active_turn: Option<TurnState>,
     pub suspended: Option<SuspendedSnapshot>,
     pub pending_steers: VecDeque<SteerMessage>,
@@ -323,6 +327,8 @@ impl InstanceState {
             host_truth_baseline: Value::Object(Default::default()),
             host_truth_current: None,
             core_profile: CoreProfile::default(),
+            core_profile_baseline: None,
+            thinking_floor_seq: 0,
             active_turn: None,
             suspended: None,
             pending_steers: VecDeque::new(),
@@ -386,6 +392,34 @@ impl InstanceState {
         if self.frame.last_tainted_seq() > self.taint_cleared_through_seq {
             self.tainted = true;
         }
+    }
+
+    pub fn epoch_core_profile(&self) -> &CoreProfile {
+        self.core_profile_baseline
+            .as_ref()
+            .unwrap_or(&self.core_profile)
+    }
+
+    pub fn baselines_after_compaction(&self, new_checkpoint_seq: u64) -> (Value, CoreProfile) {
+        let mut host_truth = self.host_truth_baseline.clone();
+        let mut profile = self.epoch_core_profile().clone();
+        for entry in self
+            .frame
+            .entries()
+            .iter()
+            .filter(|e| e.seq > self.checkpoint_seq && e.seq <= new_checkpoint_seq)
+        {
+            match &entry.kind {
+                FrameEntryKind::HostTruthDiff { diff } => {
+                    apply_host_truth_diff(&mut host_truth, diff)
+                }
+                FrameEntryKind::ProfilePatchNotice { patch } => {
+                    let _ = profile.apply_patch(&self.template.core_profile_schema, patch);
+                }
+                _ => {}
+            }
+        }
+        (host_truth, profile)
     }
 
     pub fn effective_host_truth(&self) -> Value {

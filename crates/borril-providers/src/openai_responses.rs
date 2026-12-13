@@ -5,7 +5,7 @@ use crate::http_common::{
     format_value_text, insert_header_pairs, parse_tool_arguments, prepare_image_block,
     prepare_strict_json_schema, read_error_body, redact_headers, redact_secret,
     render_compaction_summary, render_fragment_text, render_layer1_system, render_layer2_epoch,
-    render_recalled_context, send_post_json, try_build_http_client,
+    send_post_json, try_build_http_client,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -382,20 +382,6 @@ pub fn build_openai_responses_request_body_with_model(
         previous_response_id.is_some() && req.layer3_messages.iter().any(|m| m.seq > last_sent_seq);
 
     let mut input_items: Vec<Value> = Vec::new();
-
-    if (!use_incremental
-        || req
-            .layer3_messages
-            .iter()
-            .any(|message| message.seq > last_sent_seq && message.role == ProjectedRole::User))
-        && let Some(recalled) = render_recalled_context(&req.recalled_context)
-    {
-        input_items.push(json!({
-            "type": "message",
-            "role": "user",
-            "content": recalled,
-        }));
-    }
 
     if !use_incremental
         && let Some(summary) = req

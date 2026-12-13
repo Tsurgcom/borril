@@ -63,6 +63,9 @@ pub enum FrameEntryKind {
         target_seq: u64,
         replacement: Option<Value>,
     },
+    RecalledContext {
+        fragments: Vec<ContextFragment>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +334,9 @@ pub(crate) fn estimate_entry_tokens(entry: &FrameEntry) -> u32 {
         },
         FrameEntryKind::SystemNotice { text } => text.len(),
         FrameEntryKind::ContextEdit { .. } => 0,
+        FrameEntryKind::RecalledContext { fragments } => {
+            fragments.iter().map(|f| f.text.len() + 12).sum()
+        }
     };
     (bytes as u32).div_ceil(4).saturating_add(4)
 }
@@ -340,8 +346,6 @@ pub fn estimate_static_overhead_tokens(
     port_id: &str,
     core_profile: &CoreProfile,
     host_truth_baseline: &Value,
-    recalled_context: &[ContextFragment],
-    is_final_completion: bool,
 ) -> u32 {
     let mut bytes: usize = template.persona.len();
 
@@ -355,16 +359,12 @@ pub fn estimate_static_overhead_tokens(
         bytes += skill.id.len() + skill.summary.len();
     }
 
-    if !is_final_completion {
-        for tool in &template.tools {
-            if tool.deferred {
-                bytes += tool.name.len() + tool.description.len() + 4;
-            } else {
-                bytes += tool.name.len()
-                    + tool.description.len()
-                    + json_byte_len(&tool.params_schema)
-                    + 8;
-            }
+    for tool in &template.tools {
+        if tool.deferred {
+            bytes += tool.name.len() + tool.description.len() + 4;
+        } else {
+            bytes +=
+                tool.name.len() + tool.description.len() + json_byte_len(&tool.params_schema) + 8;
         }
     }
 
@@ -387,10 +387,6 @@ pub fn estimate_static_overhead_tokens(
             .is_none_or(|m| !m.is_empty())
     {
         bytes += json_byte_len(host_truth_baseline);
-    }
-
-    for frag in recalled_context {
-        bytes += frag.text.len() + 12;
     }
 
     if bytes == 0 {
@@ -472,8 +468,6 @@ pub struct ProjectedRequest {
     pub layer2_host_truth_baseline: Value,
     #[serde(default)]
     pub compaction_summary: Option<String>,
-    #[serde(default)]
-    pub recalled_context: Vec<ContextFragment>,
 
     pub layer3_messages: Vec<ProjectedMessage>,
     pub estimated_input_tokens: u32,
@@ -573,6 +567,24 @@ fn extract_user_text(payload: &Value) -> String {
     }
 }
 
+const RECALL_OPEN: &str = "<recalled_memory>";
+const RECALL_CLOSE: &str = "</recalled_memory>";
+
+pub fn render_recalled_fragments(fragments: &[ContextFragment]) -> Option<String> {
+    let body: Vec<&str> = fragments
+        .iter()
+        .map(|f| f.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if body.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{RECALL_OPEN}\n{}\n{RECALL_CLOSE}",
+        body.join("\n")
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn project_request(
     template: &TemplateSpec,
@@ -582,9 +594,8 @@ pub fn project_request(
     frame: &FrameLog,
     checkpoint_seq: u64,
     compaction_summary: Option<&str>,
-    recalled_context: &[ContextFragment],
     stream_gen: u64,
-    is_final_completion: bool,
+    thinking_floor_seq: u64,
 ) -> ProjectedRequest {
     let port = template.port(port_id);
     let stream_mode = port.map(|p| p.stream_mode).unwrap_or(StreamMode::LiveText);
@@ -593,26 +604,29 @@ pub fn project_request(
         .and_then(|p| p.reasoning_effort)
         .or(template.model_policy.primary.reasoning_effort);
 
-    let direct_tools = if is_final_completion {
-        Vec::new()
-    } else {
-        template
-            .tools
-            .iter()
-            .filter(|t| !t.deferred)
-            .cloned()
-            .collect()
-    };
-    let deferred_catalog: Vec<(String, String)> = if is_final_completion {
-        Vec::new()
-    } else {
-        template
-            .tools
-            .iter()
-            .filter(|t| t.deferred)
-            .map(|t| (t.name.clone(), t.description.clone()))
-            .collect()
-    };
+    let direct_tools: Vec<ToolSpec> = template
+        .tools
+        .iter()
+        .filter(|t| !t.deferred)
+        .cloned()
+        .collect();
+    let deferred_catalog: Vec<(String, String)> = template
+        .tools
+        .iter()
+        .filter(|t| t.deferred)
+        .map(|t| (t.name.clone(), t.description.clone()))
+        .collect();
+    let replayable_thinking =
+        |entry: &FrameEntry, blocks: &[ReasoningBlock]| -> Vec<ProjectedBlock> {
+            if entry.seq <= thinking_floor_seq {
+                return Vec::new();
+            }
+            blocks
+                .iter()
+                .cloned()
+                .map(ProjectedBlock::Thinking)
+                .collect()
+        };
 
     let mut settled_call_ids: HashSet<&str> = HashSet::new();
     for entry in frame.entries().iter().filter(|e| e.seq > checkpoint_seq) {
@@ -672,11 +686,7 @@ pub fn project_request(
                 text,
                 reasoning_blocks,
             } => {
-                let mut blocks: Vec<ProjectedBlock> = reasoning_blocks
-                    .iter()
-                    .cloned()
-                    .map(ProjectedBlock::Thinking)
-                    .collect();
+                let mut blocks = replayable_thinking(entry, reasoning_blocks);
                 if !text.is_empty() {
                     blocks.push(ProjectedBlock::Text { text: text.clone() });
                 }
@@ -718,11 +728,7 @@ pub fn project_request(
                 calls,
                 reasoning_blocks,
             } => {
-                let mut blocks: Vec<ProjectedBlock> = reasoning_blocks
-                    .iter()
-                    .cloned()
-                    .map(ProjectedBlock::Thinking)
-                    .collect();
+                let mut blocks = replayable_thinking(entry, reasoning_blocks);
                 if let Some(t) = text
                     && !t.is_empty()
                 {
@@ -836,17 +842,21 @@ pub fn project_request(
                 }
             }
             FrameEntryKind::ContextEdit { .. } => {}
+            FrameEntryKind::RecalledContext { fragments } => {
+                if let Some(text) = render_recalled_fragments(fragments) {
+                    messages.push(ProjectedMessage {
+                        seq: entry.seq,
+                        role: ProjectedRole::User,
+                        blocks: vec![ProjectedBlock::Text { text }],
+                        repair_id: None,
+                    });
+                }
+            }
         }
     }
 
-    let static_overhead = estimate_static_overhead_tokens(
-        template,
-        port_id,
-        core_profile,
-        host_truth_baseline,
-        recalled_context,
-        is_final_completion,
-    );
+    let static_overhead =
+        estimate_static_overhead_tokens(template, port_id, core_profile, host_truth_baseline);
 
     ProjectedRequest {
         layer1_persona: template.persona.clone(),
@@ -861,7 +871,6 @@ pub fn project_request(
         layer2_core_profile: core_profile.clone(),
         layer2_host_truth_baseline: host_truth_baseline.clone(),
         compaction_summary: compaction_summary.map(ToOwned::to_owned),
-        recalled_context: recalled_context.to_vec(),
         layer3_messages: messages,
         estimated_input_tokens: frame.estimated_tokens_with_overhead(
             checkpoint_seq,

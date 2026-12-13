@@ -4,13 +4,14 @@ use crate::events::{
     ToolExecutionOutcome,
 };
 use crate::frame::{
-    EntryMetadata, FrameEntry, FrameEntryKind, compute_host_truth_diff, estimate_entry_tokens,
-    estimate_static_overhead_tokens, project_request, select_compaction_cut,
+    EntryMetadata, FrameEntry, FrameEntryKind, ProjectedBlock, ProjectedMessage, ProjectedRequest,
+    ProjectedRole, compute_host_truth_diff, estimate_entry_tokens, estimate_static_overhead_tokens,
+    project_request, select_compaction_cut,
 };
 use crate::guardrails::{OutcomeObservation, PreExecVerdict, ResultStubDecision};
 use crate::state::{
     InstanceState, LifecycleState, ResumePoint, StreamState, SuspendedSnapshot, ToolCallResult,
-    ToolCallSlot, TurnPhase, TurnState, apply_host_truth_diff,
+    ToolCallSlot, TurnPhase, TurnState,
 };
 use crate::types::{
     CancelReason, CompactionReason, ConcurrencyClass, DenialSource, Envelope, FailureCode,
@@ -163,6 +164,26 @@ fn handle_mailbox_pop(state: &mut InstanceState, env: Envelope) -> Vec<Effect> {
         }
     }
 
+    let recalled = std::mem::take(&mut state.recalled_context);
+    if !already_has_user_input && !recalled.is_empty() {
+        let recall_entry = state.frame.push(
+            env.turn_id.clone(),
+            FrameEntryKind::RecalledContext {
+                fragments: recalled,
+            },
+            EntryMetadata {
+                timestamp_ms: Some(env.timestamp_ms),
+                ..Default::default()
+            },
+        );
+        new_entries.push(recall_entry);
+        state.history_version += 1;
+    }
+
+    if state.core_profile_baseline.is_none() {
+        state.core_profile_baseline = Some(state.core_profile.clone());
+    }
+
     if !already_has_user_input {
         let user_entry = state.frame.push(
             env.turn_id.clone(),
@@ -207,14 +228,100 @@ fn handle_mailbox_pop(state: &mut InstanceState, env: Envelope) -> Vec<Effect> {
     effects
 }
 
-fn estimate_current_tokens(state: &InstanceState, port_id: &str, is_final_completion: bool) -> u32 {
+const COMPACTION_INSTRUCTION: &str = "Context checkpoint: the conversation above is about to be compacted. Summarize it inside <summary></summary> tags so the work can continue in a new context window without redoing work or asking for anything again. The most recent messages stay visible after your summary. If the conversation began with an earlier summary, carry forward everything in it that still matters. Preserve: (1) anything the user asked for, decided, agreed, ruled out, or set as a preference, constraint or boundary, stated exactly; (2) exactly where things stand: what has been covered, settled or completed; (3) anything still open, unresolved, promised or expected next; (4) problems that came up and how they were handled; (5) approaches that were raised, tried or set aside, and why; (6) details that would be hard to reconstruct, such as names, numbers, dates, identifiers, paths, exact wording, links and tool results, kept exactly. Be complete on these even at the cost of length, and keep everything else concise. Keep what the user said close to their own words; condense your own explanations to what they concluded or produced. Leave out your standing instructions and the tool definitions, which stay available. Do not call any tools while writing this summary; respond with text only.";
+
+const FINAL_COMPLETION_NOTICE: &str = "This turn has reached its limit on model calls. Do not call any more tools. Reply to the user now with your best answer from what you already have, and say briefly what is left undone.";
+
+const FINAL_COMPLETION_TOOL_REFUSAL: &str =
+    "Not run: this turn had reached its limit on model calls.";
+
+fn model_request(
+    state: &InstanceState,
+    port_id: &str,
+    stream_gen: u64,
+    using_fallback: bool,
+) -> ProjectedRequest {
+    let mut projected = project_request(
+        &state.template,
+        port_id,
+        state.epoch_core_profile(),
+        &state.host_truth_baseline,
+        &state.frame,
+        state.checkpoint_seq,
+        state.compaction_summary.as_deref(),
+        stream_gen,
+        state.thinking_floor_seq,
+    );
+    if using_fallback
+        && state
+            .template
+            .port(port_id)
+            .and_then(|p| p.reasoning_effort)
+            .is_none()
+        && let Some(fb) = &state.template.model_policy.fallback
+    {
+        projected.reasoning_effort = fb.reasoning_effort;
+    }
+    projected
+}
+
+fn begin_compaction(
+    state: &mut InstanceState,
+    reason: CompactionReason,
+    port_id: &str,
+    cut_seq: u64,
+    slice: Vec<FrameEntry>,
+    estimated_before: u32,
+) -> Vec<Effect> {
+    let slice_tokens: u32 = slice.iter().map(estimate_entry_tokens).sum();
+    let thinking_floor_seq = state.frame.last_seq();
+    let (host_truth_baseline, core_profile_baseline) = state.baselines_after_compaction(cut_seq);
+    let (stream_gen, using_fallback) = state
+        .active_turn
+        .as_ref()
+        .map(|t| (t.stream_gen, t.using_fallback))
+        .unwrap_or((0, false));
+    let mut request = model_request(state, port_id, stream_gen, using_fallback);
+    request.layer1_output_schema = None;
+    request.layer3_messages.push(ProjectedMessage {
+        seq: thinking_floor_seq + 1,
+        role: ProjectedRole::User,
+        blocks: vec![ProjectedBlock::Text {
+            text: COMPACTION_INSTRUCTION.to_string(),
+        }],
+        repair_id: None,
+    });
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.activity_generation += 1;
+        turn.phase = TurnPhase::Compacting {
+            reason,
+            new_checkpoint_seq: cut_seq,
+            estimated_before,
+            slice_tokens,
+            attempt: 0,
+            thinking_floor_seq,
+        };
+    }
+    vec![Effect::CompactContext {
+        fence: state.fence,
+        reason,
+        new_checkpoint_seq: cut_seq,
+        entries_to_summarize: slice,
+        previous_summary: state.compaction_summary.clone(),
+        request,
+        use_fallback: using_fallback,
+        thinking_floor_seq,
+        host_truth_baseline,
+        core_profile_baseline,
+    }]
+}
+
+fn estimate_current_tokens(state: &InstanceState, port_id: &str) -> u32 {
     let overhead = estimate_static_overhead_tokens(
         &state.template,
         port_id,
-        &state.core_profile,
+        state.epoch_core_profile(),
         &state.host_truth_baseline,
-        &state.recalled_context,
-        is_final_completion,
     );
     state.frame.estimated_tokens_with_overhead(
         state.checkpoint_seq,
@@ -314,7 +421,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
     }
 
     let budget = &state.template.budget_policy;
-    let estimated_tokens = estimate_current_tokens(state, &port_id, false);
+    let estimated_tokens = estimate_current_tokens(state, &port_id);
     let threshold = budget.effective_compaction_threshold(state.context_window_for(using_fallback));
     if budget.compaction_enabled
         && !compaction_stalled
@@ -326,24 +433,14 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
             budget.compact_keep_recent_tokens,
         )
     {
-        let slice_tokens: u32 = slice.iter().map(estimate_entry_tokens).sum();
-        if let Some(turn) = state.active_turn.as_mut() {
-            turn.activity_generation += 1;
-            turn.phase = TurnPhase::Compacting {
-                reason: CompactionReason::Threshold,
-                new_checkpoint_seq: cut_seq,
-                estimated_before: estimated_tokens,
-                slice_tokens,
-                attempt: 0,
-            };
-        }
-        effects.push(Effect::CompactContext {
-            fence: state.fence,
-            reason: CompactionReason::Threshold,
-            new_checkpoint_seq: cut_seq,
-            entries_to_summarize: slice,
-            previous_summary: state.compaction_summary.clone(),
-        });
+        effects.extend(begin_compaction(
+            state,
+            CompactionReason::Threshold,
+            &port_id,
+            cut_seq,
+            slice,
+            estimated_tokens,
+        ));
         return effects;
     }
 
@@ -359,18 +456,31 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         }
     };
 
-    let mut projected = project_request(
-        &state.template,
-        &port_id,
-        &state.core_profile,
-        &state.host_truth_baseline,
-        &state.frame,
-        state.checkpoint_seq,
-        state.compaction_summary.as_deref(),
-        &state.recalled_context,
-        stream_gen,
-        is_final_completion,
-    );
+    if is_final_completion {
+        let already_noticed = state
+            .frame
+            .entries()
+            .iter()
+            .rev()
+            .take_while(|e| e.turn_id == turn_id)
+            .any(|e| matches!(&e.kind, FrameEntryKind::SystemNotice { text } if text == FINAL_COMPLETION_NOTICE));
+        if !already_noticed {
+            let notice = state.frame.push(
+                turn_id.clone(),
+                FrameEntryKind::SystemNotice {
+                    text: FINAL_COMPLETION_NOTICE.to_string(),
+                },
+                EntryMetadata::default(),
+            );
+            state.history_version += 1;
+            effects.push(Effect::PersistFrameAppend {
+                fence: state.fence,
+                entries: vec![notice],
+            });
+        }
+    }
+
+    let projected = model_request(state, &port_id, stream_gen, using_fallback);
     if using_fallback && let Some(window) = state.fallback_model_context_window {
         let context_window = state
             .template
@@ -386,17 +496,6 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
             return effects;
         }
     }
-    if using_fallback
-        && state
-            .template
-            .port(&port_id)
-            .and_then(|p| p.reasoning_effort)
-            .is_none()
-        && let Some(fb) = &state.template.model_policy.fallback
-    {
-        projected.reasoning_effort = fb.reasoning_effort;
-    }
-
     let request_id = state.alloc_request_id();
     if let Some(turn) = state.active_turn.as_mut() {
         turn.step_index += 1;
@@ -513,10 +612,8 @@ fn handle_model_completed(
     let static_overhead = estimate_static_overhead_tokens(
         &state.template,
         &port_id,
-        &state.core_profile,
+        state.epoch_core_profile(),
         &state.host_truth_baseline,
-        &state.recalled_context,
-        is_final_completion,
     );
     state.frame.record_provider_usage_with_overhead(
         &response.usage,
@@ -652,6 +749,10 @@ fn handle_model_completed(
         return fail_active_turn(state, FailureCode::ContentFiltered, detail);
     }
 
+    if is_final_completion && !response.tool_calls.is_empty() {
+        return refuse_final_completion_tool_calls(state, response);
+    }
+
     if !response.tool_calls.is_empty() {
         for call in &mut response.tool_calls {
             call.approved = false;
@@ -734,6 +835,58 @@ fn handle_model_completed(
     }
 
     commit_verified_output(state, turn_id, draft, response.reasoning_blocks)
+}
+
+fn refuse_final_completion_tool_calls(
+    state: &mut InstanceState,
+    response: ModelResponse,
+) -> Vec<Effect> {
+    let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
+    let text = response.text.filter(|t| !t.trim().is_empty());
+    let mut entries = vec![state.frame.push(
+        turn_id.clone(),
+        FrameEntryKind::AssistantToolCalls {
+            text: None,
+            calls: response.tool_calls.clone(),
+            reasoning_blocks: response.reasoning_blocks,
+        },
+        EntryMetadata::default(),
+    )];
+    state.history_version += 1;
+    for call in response.tool_calls {
+        entries.push(push_tool_result(
+            state,
+            &turn_id,
+            ToolCallResult {
+                call_id: call.call_id,
+                tool_name: call.tool_name,
+                content: json!(FINAL_COMPLETION_TOOL_REFUSAL),
+                is_error: true,
+                trust: TrustLevel::Trusted,
+                denial_source: Some(DenialSource::Policy),
+                raw_byte_len: FINAL_COMPLETION_TOOL_REFUSAL.len(),
+            },
+            false,
+        ));
+    }
+    let mut effects = vec![Effect::PersistFrameAppend {
+        fence: state.fence,
+        entries,
+    }];
+    match text {
+        Some(text) => effects.extend(commit_verified_output(
+            state,
+            turn_id,
+            json!(text),
+            Vec::new(),
+        )),
+        None => effects.extend(fail_active_turn(
+            state,
+            FailureCode::BudgetExhausted,
+            "execution tree budget exhausted",
+        )),
+    }
+    effects
 }
 
 fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<Effect> {
@@ -1717,25 +1870,15 @@ fn handle_model_failed(
                     budget.compact_keep_recent_tokens,
                 )
             {
-                let estimated_before = estimate_current_tokens(state, &port_id, false);
-                let slice_tokens: u32 = slice.iter().map(estimate_entry_tokens).sum();
-                if let Some(turn) = state.active_turn.as_mut() {
-                    turn.activity_generation += 1;
-                    turn.phase = TurnPhase::Compacting {
-                        reason: CompactionReason::Overflow,
-                        new_checkpoint_seq: cut_seq,
-                        estimated_before,
-                        slice_tokens,
-                        attempt: 0,
-                    };
-                }
-                return vec![Effect::CompactContext {
-                    fence: state.fence,
-                    reason: CompactionReason::Overflow,
-                    new_checkpoint_seq: cut_seq,
-                    entries_to_summarize: slice,
-                    previous_summary: state.compaction_summary.clone(),
-                }];
+                let estimated_before = estimate_current_tokens(state, &port_id);
+                return begin_compaction(
+                    state,
+                    CompactionReason::Overflow,
+                    &port_id,
+                    cut_seq,
+                    slice,
+                    estimated_before,
+                );
             }
             fail_active_turn(state, FailureCode::ModelFatal, detail)
         }
@@ -1782,37 +1925,37 @@ fn handle_compaction_completed(
     summary: String,
     new_checkpoint_seq: u64,
 ) -> Vec<Effect> {
-    let (port_id, reason, estimated_before) = match state.active_turn.as_ref() {
+    let (port_id, reason, estimated_before, thinking_floor_seq) = match state.active_turn.as_ref() {
         Some(t) => match t.phase {
             TurnPhase::Compacting {
                 reason,
                 new_checkpoint_seq: expected,
                 estimated_before,
+                thinking_floor_seq,
                 ..
-            } if expected == new_checkpoint_seq => (t.port_id.clone(), reason, estimated_before),
+            } if expected == new_checkpoint_seq => (
+                t.port_id.clone(),
+                reason,
+                estimated_before,
+                thinking_floor_seq,
+            ),
             _ => return Vec::new(),
         },
         None => return Vec::new(),
     };
 
     let old_checkpoint_seq = state.checkpoint_seq;
-
-    let mut new_baseline = state.host_truth_baseline.clone();
-    let mut slice_had_taint = false;
-    for entry in state
-        .frame
-        .entries()
-        .iter()
-        .filter(|e| e.seq > old_checkpoint_seq && e.seq <= new_checkpoint_seq)
-    {
-        if let FrameEntryKind::HostTruthDiff { diff } = &entry.kind {
-            apply_host_truth_diff(&mut new_baseline, diff);
-        }
-        if entry.metadata.tainted && entry.seq > state.taint_cleared_through_seq {
-            slice_had_taint = true;
-        }
-    }
-    state.host_truth_baseline = new_baseline;
+    let slice_had_taint = state.frame.entries().iter().any(|e| {
+        e.seq > old_checkpoint_seq
+            && e.seq <= new_checkpoint_seq
+            && e.metadata.tainted
+            && e.seq > state.taint_cleared_through_seq
+    });
+    let (host_truth_baseline, core_profile_baseline) =
+        state.baselines_after_compaction(new_checkpoint_seq);
+    state.host_truth_baseline = host_truth_baseline;
+    state.core_profile_baseline = Some(core_profile_baseline);
+    state.thinking_floor_seq = state.thinking_floor_seq.max(thinking_floor_seq);
 
     if state.summary_tainted || slice_had_taint {
         state.summary_tainted = true;
@@ -1823,7 +1966,7 @@ fn handle_compaction_completed(
     state.compaction_summary = Some(summary);
     state.frame.invalidate_usage_anchor();
 
-    let estimated_after = estimate_current_tokens(state, &port_id, false);
+    let estimated_after = estimate_current_tokens(state, &port_id);
     if let Some(turn) = state.active_turn.as_mut() {
         turn.compactions_this_turn = turn.compactions_this_turn.saturating_add(1);
         if reason == CompactionReason::Overflow {

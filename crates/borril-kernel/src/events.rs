@@ -1,9 +1,9 @@
 use crate::frame::{FrameEntry, ProjectedRequest};
 use crate::state::{PendingToolCall, SuspendedSnapshot};
 use crate::types::{
-    CancelReason, CompactionReason, ConcurrencyClass, Envelope, InstanceId, PendingInteraction,
-    ProfilePatch, ReasoningBlock, ResumeDecision, SteerMessage, StopReason, TokenUsage, TrustLevel,
-    TurnOutcome,
+    CancelReason, CompactionReason, ConcurrencyClass, CoreProfile, Envelope, InstanceId,
+    PendingInteraction, ProfilePatch, ReasoningBlock, ResumeDecision, SteerMessage, StopReason,
+    TokenUsage, TrustLevel, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -224,6 +224,11 @@ pub enum Effect {
         new_checkpoint_seq: u64,
         entries_to_summarize: Vec<FrameEntry>,
         previous_summary: Option<String>,
+        request: ProjectedRequest,
+        use_fallback: bool,
+        thinking_floor_seq: u64,
+        host_truth_baseline: Value,
+        core_profile_baseline: CoreProfile,
     },
     CancelModelStream {
         request_id: u64,

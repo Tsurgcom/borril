@@ -69,7 +69,6 @@ fn sample_projected_request() -> ProjectedRequest {
         layer2_core_profile: CoreProfile::default(),
         layer2_host_truth_baseline: json!({"subject": "physics", "level": "A-level"}),
         compaction_summary: None,
-        recalled_context: vec![],
         layer3_messages: vec![
             ProjectedMessage {
                 seq: 1,
@@ -391,14 +390,17 @@ fn anthropic_c1_adaptive_vs_legacy_thinking_driven_by_catalog() {
 #[test]
 fn anthropic_c3_system_placement_and_empty_text_filtering_and_tool_id_normalization() {
     let mut req = sample_projected_request();
-    req.recalled_context = vec![ContextFragment {
-        kind: FragmentKind::VaultRecall,
-        role: FragmentRole::User,
-        provenance: FragmentProvenance::User,
-        text: "Student previously mastered SHM.".into(),
-    }];
     req.compaction_summary = Some("Turns 1-4 covered Hooke's law.".into());
     req.layer3_messages = vec![
+        ProjectedMessage {
+            seq: 1,
+            role: ProjectedRole::User,
+            blocks: vec![ProjectedBlock::Text {
+                text: "<recalled_memory>\nStudent previously mastered SHM.\n</recalled_memory>"
+                    .into(),
+            }],
+            repair_id: None,
+        },
         ProjectedMessage {
             seq: 1,
             role: ProjectedRole::User,
@@ -481,13 +483,13 @@ fn anthropic_c3_system_placement_and_empty_text_filtering_and_tool_id_normalizat
         user_content[0]["text"]
             .as_str()
             .unwrap()
-            .contains("Student previously mastered SHM.")
+            .contains("Hooke's law")
     );
     assert!(
         user_content[1]["text"]
             .as_str()
             .unwrap()
-            .contains("Hooke's law")
+            .contains("Student previously mastered SHM.")
     );
     assert_eq!(opus_msgs[1]["role"], "system");
     assert_eq!(
@@ -521,15 +523,9 @@ fn anthropic_c3_system_placement_and_empty_text_filtering_and_tool_id_normalizat
 }
 
 #[test]
-fn openai_places_recalled_memory_and_compaction_summary_in_user_messages() {
+fn openai_places_compaction_summary_in_a_user_message() {
     let mut request = sample_projected_request();
     request.compaction_summary = Some("History reference".into());
-    request.recalled_context.push(ContextFragment {
-        kind: FragmentKind::VaultRecall,
-        role: FragmentRole::User,
-        provenance: FragmentProvenance::User,
-        text: "Memory reference".into(),
-    });
     let session = SessionConfig {
         model: "gpt-6.2-sol".into(),
         prompt_cache_key: None,
@@ -541,27 +537,19 @@ fn openai_places_recalled_memory_and_compaction_summary_in_user_messages() {
     let responses = build_openai_responses_request_body(&config, &session, &request, None, 0);
     for (body, messages_field) in [(&compat, "messages"), (&responses, "input")] {
         let messages = body[messages_field].as_array().unwrap();
-        for marker in ["Memory reference", "History reference"] {
-            assert!(!body["instructions"].to_string().contains(marker));
-            let containing: Vec<_> = messages
-                .iter()
-                .filter(|msg| msg.to_string().contains(marker))
-                .collect();
-            assert_eq!(containing.len(), 1);
-            assert_eq!(containing[0]["role"], "user");
-        }
+        let marker = "History reference";
+        assert!(!body["instructions"].to_string().contains(marker));
+        let containing: Vec<_> = messages
+            .iter()
+            .filter(|msg| msg.to_string().contains(marker))
+            .collect();
+        assert_eq!(containing.len(), 1);
+        assert_eq!(containing[0]["role"], "user");
     }
 
     let continued =
         build_openai_responses_request_body(&config, &session, &request, Some("prior"), 2);
     assert_eq!(continued["previous_response_id"], "prior");
-    assert_eq!(continued["input"][0]["role"], "user");
-    assert!(
-        continued["input"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("Memory reference")
-    );
     assert!(!continued.to_string().contains("History reference"));
 }
 
@@ -893,12 +881,6 @@ async fn openai_responses_stateful_continuation_recall_stale_retry_and_verbatim_
     assert_eq!(emitted_rb.encrypted_content.as_deref(), Some("enc_xyz"));
 
     let mut req2 = req.clone();
-    req2.recalled_context = vec![ContextFragment {
-        kind: FragmentKind::VaultRecall,
-        role: FragmentRole::User,
-        provenance: FragmentProvenance::User,
-        text: "Turn 2 fresh vault recall".into(),
-    }];
     req2.layer3_messages.push(ProjectedMessage {
         seq: 4,
         role: ProjectedRole::Assistant,
@@ -950,12 +932,6 @@ async fn openai_responses_stateful_continuation_recall_stale_retry_and_verbatim_
     assert!(captured[2].get("previous_response_id").is_none());
     let full_input = captured[2]["input"].as_array().unwrap();
     assert_eq!(full_input[0]["role"], "user");
-    assert!(
-        full_input[0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("Turn 2 fresh vault recall")
-    );
     let replayed_rs = full_input
         .iter()
         .find(|i| i["id"] == "rs_1")

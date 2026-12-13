@@ -1561,6 +1561,20 @@ async fn e2e_compaction_threshold_and_rehydration_advances_checkpoint_seq() {
                 },
             ],
             vec![
+                ProviderEvent::TextDelta(
+                    "<summary>Compacted summary: covered Newtonian orbital energy.</summary>".into(),
+                ),
+                ProviderEvent::Completed {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage {
+                        input_tokens: 10,
+                        cached_read_tokens: 110,
+                        output_tokens: 12,
+                        ..Default::default()
+                    },
+                },
+            ],
+            vec![
                 ProviderEvent::TextDelta("Second answer using compacted context.".into()),
                 ProviderEvent::Completed {
                     stop_reason: StopReason::EndTurn,
@@ -1584,20 +1598,7 @@ async fn e2e_compaction_threshold_and_rehydration_advances_checkpoint_seq() {
             ],
         ],
     ));
-    let utility = Arc::new(ScriptedProvider::new(
-        "utility",
-        vec![vec![
-            ProviderEvent::TextDelta("Compacted summary: covered Newtonian orbital energy.".into()),
-            ProviderEvent::Completed {
-                stop_reason: StopReason::EndTurn,
-                usage: TokenUsage {
-                    input_tokens: 55,
-                    output_tokens: 12,
-                    ..Default::default()
-                },
-            },
-        ]],
-    ));
+    let utility = Arc::new(ScriptedProvider::new("utility", vec![]));
 
     let rt = BorrilRuntime::new(store.clone(), OutputHygiene::default());
     rt.register_provider(primary.clone()).await;
@@ -1659,13 +1660,20 @@ async fn e2e_compaction_threshold_and_rehydration_advances_checkpoint_seq() {
     assert_eq!(t2, "Second answer using compacted context.");
     assert!(matches!(out2, TurnOutcome::Completed { .. }));
 
-    let util_cfgs = utility.seen_session_configs();
-    assert_eq!(util_cfgs.len(), 1);
-    assert_eq!(
-        util_cfgs[0].cache_retention,
-        borril_providers::CacheRetention::None
+    assert!(
+        utility.seen_session_configs().is_empty(),
+        "a warm cache keeps the summary on the conversation's model"
     );
-    assert_eq!(util_cfgs[0].prompt_cache_key, None);
+    let prim_cfgs = primary.seen_session_configs();
+    let summary_cfg = prim_cfgs.last().expect("summary session");
+    assert_eq!(
+        summary_cfg.prompt_cache_key.as_deref(),
+        Some(id.canonical().as_str())
+    );
+    assert_eq!(
+        summary_cfg.cache_retention,
+        borril_providers::CacheRetention::Standard
+    );
 
     let insp = rt.inspect(&id).await.unwrap().expect("instance exists");
     assert!(
@@ -1678,13 +1686,18 @@ async fn e2e_compaction_threshold_and_rehydration_advances_checkpoint_seq() {
     );
 
     let prim_reqs = primary.seen_requests();
-    assert_eq!(prim_reqs.len(), 2);
+    assert_eq!(prim_reqs.len(), 3);
     assert_eq!(
-        prim_reqs[1].compaction_summary.as_deref(),
+        &prim_reqs[1].layer3_messages[..prim_reqs[0].layer3_messages.len()],
+        prim_reqs[0].layer3_messages.as_slice(),
+        "the summary request extends the last turn's request"
+    );
+    assert_eq!(
+        prim_reqs[2].compaction_summary.as_deref(),
         Some("Compacted summary: covered Newtonian orbital energy.")
     );
     assert!(
-        prim_reqs[1]
+        prim_reqs[2]
             .layer3_messages
             .iter()
             .all(|m| m.seq > insp.checkpoint_seq),
@@ -1709,13 +1722,13 @@ async fn e2e_compaction_threshold_and_rehydration_advances_checkpoint_seq() {
     assert!(matches!(out3, TurnOutcome::Completed { .. }));
 
     let prim_reqs = primary.seen_requests();
-    assert_eq!(prim_reqs.len(), 3);
+    assert_eq!(prim_reqs.len(), 4);
     assert_eq!(
-        prim_reqs[2].compaction_summary.as_deref(),
+        prim_reqs[3].compaction_summary.as_deref(),
         Some("Compacted summary: covered Newtonian orbital energy.")
     );
     assert!(
-        prim_reqs[2]
+        prim_reqs[3]
             .layer3_messages
             .iter()
             .all(|m| m.seq > insp.checkpoint_seq)
@@ -2670,31 +2683,35 @@ async fn e2e_eve_auto_recall_outside_history_and_hermes_background_review() {
 
     let reqs = primary.seen_requests();
     let turn2_req = &reqs[2];
-    assert_eq!(turn2_req.recalled_context.len(), 1);
-    assert_eq!(
-        turn2_req.recalled_context[0].kind,
-        FragmentKind::VaultRecall
-    );
-    assert_eq!(turn2_req.recalled_context[0].role, FragmentRole::User);
-    assert_eq!(
-        turn2_req.recalled_context[0].provenance,
-        FragmentProvenance::User
-    );
+    let user_texts: Vec<&str> = turn2_req
+        .layer3_messages
+        .iter()
+        .filter(|m| m.role == ProjectedRole::User)
+        .flat_map(|m| m.blocks.iter())
+        .filter_map(|b| match b {
+            ProjectedBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let recall_pos = user_texts
+        .iter()
+        .position(|t| t.starts_with("<recalled_memory>"))
+        .expect("recalled memories are sent as a user message");
+    assert!(user_texts[recall_pos].contains("User strictly prefers metric SI units"));
     assert!(
-        turn2_req.recalled_context[0]
-            .text
-            .contains("User strictly prefers metric SI units")
+        user_texts[recall_pos + 1].contains("What metric units for physics velocity?"),
+        "recall sits just before the message it was recalled for"
     );
 
     let frame_entries = rt.list_frame_entries(&id, 0, 100).await.unwrap();
-    let serialized_frame = serde_json::to_string(&frame_entries).unwrap();
-    assert!(
-        !serialized_frame.contains("Relevant recalled memories from Vault"),
-        "auto-recalled vault memories must stay strictly outside FrameLog"
-    );
-    assert!(
-        !serialized_frame.contains("User strictly prefers metric SI units"),
-        "recalled memory text must never pollute FrameLog"
+    let recall_entries: Vec<_> = frame_entries
+        .iter()
+        .filter(|e| matches!(e.kind, FrameEntryKind::RecalledContext { .. }))
+        .collect();
+    assert_eq!(
+        recall_entries.len(),
+        1,
+        "recall is appended to the log once, so later requests repeat it byte for byte"
     );
 
     rt.shutdown().await;

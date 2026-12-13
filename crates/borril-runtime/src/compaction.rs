@@ -17,10 +17,121 @@ and remaining work / next steps. \
 Do not invent facts. Output plain text only.";
 
 const MAX_ENTRY_SNIPPET_CHARS: usize = 240;
-const MAX_TOOL_ARGS_SNIPPET_CHARS: usize = 200;
+const MAX_TOOL_ARGS_SNIPPET_CHARS: usize = 400;
+const MAX_TRANSCRIPT_ENTRY_CHARS: usize = 4_000;
 const MAX_FALLBACK_SUMMARY_CHARS: usize = 3_500;
-const MAX_COMPACTION_PROMPT_CHARS: usize = 48_000;
+const MIN_COMPACTION_PROMPT_CHARS: usize = 48_000;
+const MAX_COMPACTION_PROMPT_CHARS: usize = 1_600_000;
 const MAX_OVERFLOW_RETRIES: usize = 3;
+
+/// Why the cache-reusing summary request produced no summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CachedCompactionError {
+    ContextOverflow,
+    NoSummary(String),
+    Provider(String),
+    Cancelled,
+}
+
+impl std::fmt::Display for CachedCompactionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ContextOverflow => write!(f, "summary request exceeded the context window"),
+            Self::NoSummary(detail) => write!(f, "no summary in the response: {detail}"),
+            Self::Provider(detail) => write!(f, "provider error: {detail}"),
+            Self::Cancelled => write!(f, "cancelled"),
+        }
+    }
+}
+
+fn transcript_prompt_cap(context_window: Option<u32>) -> usize {
+    context_window
+        .map(|tokens| (tokens as usize).saturating_mul(2))
+        .unwrap_or(MIN_COMPACTION_PROMPT_CHARS)
+        .clamp(MIN_COMPACTION_PROMPT_CHARS, MAX_COMPACTION_PROMPT_CHARS)
+}
+
+fn extract_summary(text: &str) -> String {
+    let trimmed = text.trim();
+    if let Some(start) = trimmed.find("<summary>") {
+        let body = &trimmed[start + "<summary>".len()..];
+        let body = body.find("</summary>").map_or(body, |end| &body[..end]);
+        return body.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Summarizes the conversation by resending its own request with a summary instruction appended.
+///
+/// `session` must match the conversation's session (model, prompt cache key and retention) so
+/// that the provider serves everything before the instruction from its prompt cache.
+pub async fn run_cached_compaction(
+    provider: Arc<dyn ModelProvider>,
+    session: SessionConfig,
+    request: ProjectedRequest,
+    cancel: CancellationToken,
+) -> Result<CompactionSummaryOutput, CachedCompactionError> {
+    let provider_id = provider.id().to_string();
+    let model = session.model.clone();
+    let mut opened = provider
+        .open_session(session)
+        .await
+        .map_err(|e| CachedCompactionError::Provider(e.to_string()))?;
+    let mut stream = match opened.stream(request, cancel.clone()).await {
+        Ok(stream) => stream,
+        Err(borril_providers::ProviderError::ContextOverflow { .. }) => {
+            return Err(CachedCompactionError::ContextOverflow);
+        }
+        Err(e) => return Err(CachedCompactionError::Provider(e.to_string())),
+    };
+    let mut scrubber = FenceScrubber::with_reasoning_tags();
+    let mut collected = String::new();
+    let mut usage = TokenUsage::default();
+    let mut called_tool = false;
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(CachedCompactionError::Cancelled),
+            ev = stream.next() => ev,
+        };
+        let Some(ev) = next else {
+            break;
+        };
+        match ev {
+            ProviderEvent::TextDelta(chunk) => collected.push_str(&scrubber.push(&chunk)),
+            ProviderEvent::Usage(u) => usage = u,
+            ProviderEvent::Completed { usage: u, .. } => {
+                usage = u;
+                break;
+            }
+            ProviderEvent::Error(borril_providers::ProviderError::ContextOverflow { .. }) => {
+                return Err(CachedCompactionError::ContextOverflow);
+            }
+            ProviderEvent::Error(e) => return Err(CachedCompactionError::Provider(e.to_string())),
+            ProviderEvent::ToolCallStarted { .. } | ProviderEvent::ToolCallReady { .. } => {
+                called_tool = true;
+            }
+            _ => {}
+        }
+    }
+    collected.push_str(&scrubber.finish());
+    let summary = extract_summary(&collected);
+    if summary.is_empty() {
+        let detail = if called_tool {
+            "the model called a tool instead of writing a summary"
+        } else {
+            "the response was empty"
+        };
+        return Err(CachedCompactionError::NoSummary(detail.into()));
+    }
+    Ok(CompactionSummaryOutput {
+        summary,
+        provider_id,
+        model,
+        usage,
+        used_fallback_digest: false,
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct CompactionSummaryOutput {
@@ -34,6 +145,7 @@ pub struct CompactionSummaryOutput {
 pub async fn run_compaction_summary(
     provider: Arc<dyn ModelProvider>,
     model_ref: &ModelRef,
+    context_window: Option<u32>,
     entries_to_summarize: &[FrameEntry],
     previous_summary: Option<&str>,
     cancel: CancellationToken,
@@ -42,7 +154,7 @@ pub async fn run_compaction_summary(
     let model = model_ref.model.clone();
 
     let mut slice = entries_to_summarize;
-    let mut prompt_cap = MAX_COMPACTION_PROMPT_CHARS;
+    let mut prompt_cap = transcript_prompt_cap(context_window);
     let mut total_usage = TokenUsage::default();
 
     for attempt in 0..MAX_OVERFLOW_RETRIES {
@@ -64,7 +176,6 @@ pub async fn run_compaction_summary(
             layer2_core_profile: CoreProfile::default(),
             layer2_host_truth_baseline: Value::Object(Default::default()),
             compaction_summary: None,
-            recalled_context: Vec::new(),
             layer3_messages: vec![ProjectedMessage {
                 seq: 1,
                 role: ProjectedRole::User,
@@ -244,7 +355,7 @@ fn render_compaction_prompt_capped(
     let mut kept_chars = 0usize;
     let mut omitted = 0usize;
     for entry in entries.iter().rev() {
-        let Some(line) = format_entry_line(entry, 1_200) else {
+        let Some(line) = format_entry_line(entry, MAX_TRANSCRIPT_ENTRY_CHARS) else {
             continue;
         };
         let len = line.chars().count() + 1;
@@ -323,6 +434,13 @@ fn format_entry_line(entry: &FrameEntry, max_chars: usize) -> Option<String> {
             format!("notice: {}", truncate_chars(text.trim(), max_chars))
         }
         FrameEntryKind::ContextEdit { .. } => return None,
+        FrameEntryKind::RecalledContext { fragments } => {
+            let text: Vec<&str> = fragments.iter().map(|f| f.text.trim()).collect();
+            format!(
+                "recalled_memory: {}",
+                truncate_chars(&text.join(" "), max_chars)
+            )
+        }
     };
     Some(format!("#{} {}", entry.seq, body))
 }
@@ -410,6 +528,7 @@ mod tests {
         let out = run_compaction_summary(
             provider.clone(),
             &model_ref,
+            None,
             &sample_entries(),
             None,
             CancellationToken::new(),
@@ -443,6 +562,7 @@ mod tests {
         let out = run_compaction_summary(
             provider,
             &model_ref,
+            None,
             &sample_entries(),
             Some("Earlier goal: study mechanics."),
             CancellationToken::new(),
@@ -453,5 +573,145 @@ mod tests {
         assert!(out.summary.contains("Earlier goal: study mechanics."));
         assert!(out.summary.contains("Track projectile range formula"));
         assert!(out.summary.contains("Range is v^2 sin(2 theta) / g."));
+    }
+
+    fn conversation_request() -> ProjectedRequest {
+        ProjectedRequest {
+            layer1_persona: "Tutor".into(),
+            layer1_pinned_skills: Vec::new(),
+            layer1_available_skills: Vec::new(),
+            layer1_direct_tools: Vec::new(),
+            layer1_deferred_tool_catalog: Vec::new(),
+            layer1_output_schema: None,
+            layer2_core_profile: CoreProfile::default(),
+            layer2_host_truth_baseline: Value::Null,
+            compaction_summary: None,
+            layer3_messages: vec![ProjectedMessage {
+                seq: 1,
+                role: ProjectedRole::User,
+                blocks: vec![ProjectedBlock::Text {
+                    text: "Summarize please".into(),
+                }],
+                repair_id: None,
+            }],
+            stream_mode: StreamMode::LiveText,
+            stream_gen: 1,
+            reasoning_effort: None,
+            estimated_input_tokens: 0,
+        }
+    }
+
+    fn cached_session() -> SessionConfig {
+        SessionConfig {
+            model: "main-1".into(),
+            prompt_cache_key: Some("tutor:user42".into()),
+            cache_retention: CacheRetention::Standard,
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_compaction_reuses_the_conversation_session_and_extracts_the_summary() {
+        let provider = Arc::new(ScriptedProvider::new(
+            "main",
+            vec![vec![
+                ProviderEvent::TextDelta("Notes first.\n<summary>\nGoal: range formula.\n".into()),
+                ProviderEvent::TextDelta("</summary> trailing".into()),
+                ProviderEvent::Completed {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage {
+                        input_tokens: 900,
+                        cached_read_tokens: 880,
+                        output_tokens: 20,
+                        ..Default::default()
+                    },
+                },
+            ]],
+        ));
+        let request = conversation_request();
+        let out = run_cached_compaction(
+            provider.clone(),
+            cached_session(),
+            request.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("summary");
+
+        assert_eq!(out.summary, "Goal: range formula.");
+        assert_eq!(out.usage.cached_read_tokens, 880);
+        let cfgs = provider.seen_session_configs();
+        assert_eq!(cfgs.len(), 1);
+        assert_eq!(cfgs[0].model, "main-1");
+        assert_eq!(cfgs[0].prompt_cache_key.as_deref(), Some("tutor:user42"));
+        assert_eq!(cfgs[0].cache_retention, CacheRetention::Standard);
+        assert_eq!(provider.seen_requests(), vec![request]);
+    }
+
+    #[tokio::test]
+    async fn cached_compaction_reports_a_tool_call_without_text_as_no_summary() {
+        let provider = Arc::new(ScriptedProvider::new(
+            "main",
+            vec![vec![
+                ProviderEvent::ToolCallStarted {
+                    index: 0,
+                    call_id: "c1".into(),
+                    name: "lookup".into(),
+                },
+                ProviderEvent::Completed {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]],
+        ));
+        let err = run_cached_compaction(
+            provider,
+            cached_session(),
+            conversation_request(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("no summary");
+        assert!(matches!(err, CachedCompactionError::NoSummary(_)));
+    }
+
+    #[tokio::test]
+    async fn cached_compaction_reports_context_overflow() {
+        let provider = Arc::new(ScriptedProvider::new(
+            "main",
+            vec![vec![ProviderEvent::Error(ProviderError::ContextOverflow {
+                limit_tokens: None,
+                detail: "too long".into(),
+            })]],
+        ));
+        let err = run_cached_compaction(
+            provider,
+            cached_session(),
+            conversation_request(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("overflow");
+        assert_eq!(err, CachedCompactionError::ContextOverflow);
+    }
+
+    #[test]
+    fn summary_extraction_tolerates_missing_or_unclosed_tags() {
+        assert_eq!(extract_summary("plain text"), "plain text");
+        assert_eq!(extract_summary("<summary> open ended"), "open ended");
+        assert_eq!(extract_summary("x <summary>a</summary> y"), "a");
+    }
+
+    #[test]
+    fn transcript_cap_follows_the_model_window() {
+        assert_eq!(transcript_prompt_cap(None), MIN_COMPACTION_PROMPT_CHARS);
+        assert_eq!(
+            transcript_prompt_cap(Some(10_000)),
+            MIN_COMPACTION_PROMPT_CHARS
+        );
+        assert_eq!(transcript_prompt_cap(Some(200_000)), 400_000);
+        assert_eq!(
+            transcript_prompt_cap(Some(2_000_000)),
+            MAX_COMPACTION_PROMPT_CHARS
+        );
     }
 }

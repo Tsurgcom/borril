@@ -1,4 +1,4 @@
-use crate::compaction::run_compaction_summary;
+use crate::compaction::{CachedCompactionError, run_cached_compaction, run_compaction_summary};
 use crate::context::ActorContext;
 use crate::events::{AgentEvent, GapChannel, SequencedAgentEvent, host_event_turn_id};
 use crate::hooks::{
@@ -497,6 +497,8 @@ pub fn build_instance_state(
     state.compaction_summary = hydrated.compaction_summary;
     state.host_truth_baseline = hydrated.host_truth_baseline;
     state.core_profile = hydrated.core_profile;
+    state.core_profile_baseline = hydrated.core_profile_baseline;
+    state.thinking_floor_seq = hydrated.thinking_floor_seq;
     if let Some(susp) = hydrated.suspended {
         state.lifecycle = LifecycleState::Suspended;
         state.suspended = Some(susp);
@@ -650,6 +652,15 @@ enum CompactionTaskOutcome {
     FenceLost { expected: u64, observed: u64 },
 }
 
+const PROMPT_CACHE_EXPIRY_MARGIN_MS: u64 = 30_000;
+
+fn prompt_cache_cold(last_model_call_ms: Option<u64>, now_ms: u64, ttl_secs: u32) -> bool {
+    let ttl_ms = u64::from(ttl_secs) * 1_000;
+    last_model_call_ms.is_some_and(|t| {
+        now_ms.saturating_sub(t) > ttl_ms.saturating_sub(PROMPT_CACHE_EXPIRY_MARGIN_MS)
+    })
+}
+
 struct ActorExecutionState {
     active_stream: Option<ActiveStreamTask>,
     active_tool_cancel: Option<CancellationToken>,
@@ -660,6 +671,7 @@ struct ActorExecutionState {
     active_yield_cancel: Option<CancellationToken>,
     active_recall_cancel: Option<CancellationToken>,
     active_review_cancel: Option<CancellationToken>,
+    last_model_call_ms: Option<u64>,
     speculative_reads: Arc<Mutex<SpeculativeMap>>,
     speculative_cancel: CancellationToken,
     speculative_dedup: Arc<StdMutex<HashSet<String>>>,
@@ -684,6 +696,7 @@ impl ActorExecutionState {
             active_yield_cancel: None,
             active_recall_cancel: None,
             active_review_cancel: None,
+            last_model_call_ms: None,
             speculative_reads: Arc::new(Mutex::new(HashMap::new())),
             speculative_cancel: CancellationToken::new(),
             speculative_dedup: Arc::new(StdMutex::new(HashSet::new())),
@@ -745,6 +758,7 @@ impl ActorExecutionState {
 pub async fn run_instance_actor(
     state: InstanceState,
     initially_tainted: bool,
+    last_active_at_ms: Option<u64>,
     handles: ActorHandles,
     residency_gate: Arc<RwLock<()>>,
     cmd_rx: mpsc::Receiver<ActorCommand>,
@@ -771,6 +785,7 @@ pub async fn run_instance_actor(
     let res = AssertUnwindSafe(run_instance_actor_inner(
         state,
         initially_tainted,
+        last_active_at_ms,
         handles,
         residency_gate,
         cmd_rx,
@@ -794,6 +809,7 @@ pub async fn run_instance_actor(
 async fn run_instance_actor_inner(
     mut state: InstanceState,
     initially_tainted: bool,
+    last_active_at_ms: Option<u64>,
     handles: ActorHandles,
     residency_gate: Arc<RwLock<()>>,
     mut cmd_rx: mpsc::Receiver<ActorCommand>,
@@ -808,6 +824,7 @@ async fn run_instance_actor_inner(
             || state.frame.entries().iter().any(|e| e.metadata.tainted),
     );
     state.tainted = exec.instance_tainted;
+    exec.last_model_call_ms = last_active_at_ms;
     let primary_ctx_window = handles
         .provider
         .capabilities(&state.template.model_policy.primary.model)
@@ -1551,6 +1568,11 @@ async fn handle_actor_command(
                 frame: state.frame.clone(),
                 host_truth_baseline: state.host_truth_baseline.clone(),
                 core_profile: state.core_profile.clone(),
+                core_profile_baseline: state.core_profile_baseline.clone(),
+                checkpoint_seq: state.checkpoint_seq,
+                compaction_summary: state.compaction_summary.clone(),
+                thinking_floor_seq: state.thinking_floor_seq,
+                template: state.template.clone(),
                 prompt_cache_key: state.id.canonical(),
                 tainted: exec.instance_tainted
                     || state.active_turn.as_ref().is_some_and(|t| t.tainted),
@@ -1587,6 +1609,7 @@ async fn fail_turn_on_store_error(
                 &turn.turn_id,
                 &outcome,
                 &state.core_profile,
+                state.core_profile_baseline.as_ref(),
                 handles.lease_ms,
                 now_epoch_ms(),
             )
@@ -1625,6 +1648,7 @@ async fn fail_turn_on_fatal_error(
                 &turn.turn_id,
                 &outcome,
                 &state.core_profile,
+                state.core_profile_baseline.as_ref(),
                 handles.lease_ms,
                 now_epoch_ms(),
             )
@@ -1835,6 +1859,7 @@ async fn drive_effects(
                         &turn_id,
                         &outcome,
                         &state.core_profile,
+                        state.core_profile_baseline.as_ref(),
                         handles.lease_ms,
                         now,
                     )
@@ -1885,6 +1910,11 @@ async fn drive_effects(
                 new_checkpoint_seq,
                 entries_to_summarize,
                 previous_summary,
+                request,
+                use_fallback,
+                thinking_floor_seq,
+                host_truth_baseline,
+                core_profile_baseline,
             } => {
                 if let Some(prev) = exec.active_compaction_cancel.take() {
                     prev.cancel();
@@ -1899,13 +1929,36 @@ async fn drive_effects(
                     .map(|t| t.turn_id.clone())
                     .unwrap_or_default();
                 let instance_id = state.id.clone();
-                let model_ref = state
-                    .template
-                    .model_policy
-                    .utility
-                    .clone()
-                    .unwrap_or_else(|| state.template.model_policy.primary.clone());
-                let compact_provider = resolve_provider_for_id(&model_ref.provider, handles).await;
+                let conversation_model = match state.template.model_policy.fallback.as_ref() {
+                    Some(fb) if use_fallback => fb.clone(),
+                    _ => state.template.model_policy.primary.clone(),
+                };
+                let conversation_provider = if use_fallback {
+                    resolve_provider_for_id(&conversation_model.provider, handles).await
+                } else {
+                    handles.provider.clone()
+                };
+                let utility_model = state.template.model_policy.utility.clone();
+                let cache_cold = prompt_cache_cold(
+                    exec.last_model_call_ms,
+                    now_epoch_ms(),
+                    conversation_provider
+                        .capabilities(&conversation_model.model)
+                        .default_cache_ttl_secs,
+                );
+                let reuse_cache = reason != CompactionReason::Overflow
+                    && !(cache_cold && utility_model.is_some());
+                let transcript_model = utility_model.unwrap_or_else(|| conversation_model.clone());
+                let transcript_provider =
+                    resolve_provider_for_id(&transcript_model.provider, handles).await;
+                let transcript_window = transcript_provider
+                    .capabilities(&transcript_model.model)
+                    .max_context_tokens;
+                let cached_session = SessionConfig {
+                    model: conversation_model.model.clone(),
+                    prompt_cache_key: Some(state.id.canonical()),
+                    cache_retention: CacheRetention::Standard,
+                };
                 let hook = handles.hooks.read().await.clone();
                 let store = handles.store.clone();
                 let pricing = handles.pricing.clone();
@@ -1986,14 +2039,43 @@ async fn drive_effects(
                                 (summary, false, None, None, None, None)
                             }
                             BeforeCompactDecision::Proceed => {
-                                let out = run_compaction_summary(
-                                    compact_provider,
-                                    &model_ref,
-                                    &entries_to_summarize,
-                                    previous_summary.as_deref(),
-                                    compact_cancel.clone(),
-                                )
-                                .await;
+                                let cached = if reuse_cache {
+                                    match run_cached_compaction(
+                                        conversation_provider,
+                                        cached_session,
+                                        request,
+                                        compact_cancel.clone(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(out) => Some(out),
+                                        Err(CachedCompactionError::Cancelled) => return,
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                instance_id = %instance_id.canonical(),
+                                                error = %err,
+                                                "cache-reusing compaction failed; summarizing a transcript instead"
+                                            );
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let out = match cached {
+                                    Some(out) => out,
+                                    None => {
+                                        run_compaction_summary(
+                                            transcript_provider,
+                                            &transcript_model,
+                                            Some(transcript_window),
+                                            &entries_to_summarize,
+                                            previous_summary.as_deref(),
+                                            compact_cancel.clone(),
+                                        )
+                                        .await
+                                    }
+                                };
                                 if compact_cancel.is_cancelled() {
                                     return;
                                 }
@@ -2020,6 +2102,9 @@ async fn drive_effects(
                             fence,
                             new_checkpoint_seq,
                             &summary,
+                            &core_profile_baseline,
+                            &host_truth_baseline,
+                            thinking_floor_seq,
                             now_epoch_ms(),
                         )
                     })
@@ -2135,6 +2220,7 @@ async fn drive_effects(
                 request,
                 use_fallback,
             } => {
+                exec.last_model_call_ms = Some(now_epoch_ms());
                 if let Some(prev) = exec.active_stream.take() {
                     prev.cancel_gracefully().await;
                 }
@@ -3828,10 +3914,11 @@ fn spawn_background_review(
 ) {
     let instance_id = state.id.clone();
     let template = state.template.clone();
-    let core_profile = state.core_profile.clone();
+    let core_profile = state.epoch_core_profile().clone();
     let host_truth_baseline = state.host_truth_baseline.clone();
     let mut review_frame = state.frame.clone();
     let checkpoint_seq = state.checkpoint_seq;
+    let thinking_floor_seq = state.thinking_floor_seq;
     let compaction_summary = state.compaction_summary.clone();
     let prompt_cache_key = state.id.canonical();
     let provider = handles.provider.clone();
@@ -3864,9 +3951,8 @@ fn spawn_background_review(
             &review_frame,
             checkpoint_seq,
             compaction_summary.as_deref(),
-            &[],
             1,
-            true,
+            thinking_floor_seq,
         );
         let mut session = match provider
             .open_session(SessionConfig {
@@ -4037,5 +4123,22 @@ fn map_provider_error(err: ProviderError) -> ModelError {
         ProviderError::ContentFiltered { detail } => ModelError::ContentFiltered { detail },
         ProviderError::InvalidRequest { detail } => ModelError::InvalidRequest { detail },
         ProviderError::AuthFatal { detail } => ModelError::Auth { detail },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prompt_cache_cold;
+
+    #[test]
+    fn prompt_cache_counts_as_cold_shortly_before_its_ttl() {
+        assert!(!prompt_cache_cold(None, 1_000_000, 300));
+        assert!(!prompt_cache_cold(Some(1_000_000), 1_200_000, 300));
+        assert!(prompt_cache_cold(Some(1_000_000), 1_280_000, 300));
+        assert!(prompt_cache_cold(
+            Some(1_000_000),
+            1_000_000 + 3_600_000,
+            300
+        ));
     }
 }

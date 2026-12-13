@@ -14,7 +14,8 @@ pub use events::{
 pub use frame::{
     EntryMetadata, FrameEntry, FrameEntryKind, FrameLog, ProjectedBlock, ProjectedMessage,
     ProjectedRequest, ProjectedRole, compute_host_truth_diff, deterministic_repair_id,
-    estimate_static_overhead_tokens, project_request, select_compaction_cut,
+    estimate_static_overhead_tokens, project_request, render_recalled_fragments,
+    select_compaction_cut,
 };
 pub use guardrails::{
     GuardrailConfig, GuardrailState, OutcomeObservation, OutcomeReport, PreExecVerdict,

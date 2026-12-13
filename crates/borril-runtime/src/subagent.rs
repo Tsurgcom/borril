@@ -3,7 +3,7 @@ use crate::actor::{
     clear_speculative_reads, now_epoch_ms, run_tool_batch_with_speculative,
     spawn_model_stream_task,
 };
-use crate::compaction::run_compaction_summary;
+use crate::compaction::{run_cached_compaction, run_compaction_summary};
 use crate::context::ActorContext;
 use crate::hooks::HookHandler;
 use crate::runtime::{RuntimeConfig, RuntimeInner};
@@ -18,7 +18,7 @@ use borril_kernel::{
     InstanceId, InstanceState, KernelEvent, ResumeDecision, SenderRef, SpawnMode, TemplateSpec,
     TokenUsage, TurnOutcome,
 };
-use borril_providers::{ModelProvider, PricingRegistry};
+use borril_providers::{CacheRetention, ModelProvider, PricingRegistry, SessionConfig};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,6 +32,11 @@ pub struct WarmForkSnapshot {
     pub frame: FrameLog,
     pub host_truth_baseline: Value,
     pub core_profile: CoreProfile,
+    pub core_profile_baseline: Option<CoreProfile>,
+    pub checkpoint_seq: u64,
+    pub compaction_summary: Option<String>,
+    pub thinking_floor_seq: u64,
+    pub template: Arc<TemplateSpec>,
     pub prompt_cache_key: String,
     pub tainted: bool,
 }
@@ -300,9 +305,17 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
     }
 
     if let Some(fork) = warm_fork {
+        state.thinking_floor_seq = if *fork.template == *child_template {
+            fork.thinking_floor_seq
+        } else {
+            fork.frame.last_seq()
+        };
         state.frame = fork.frame;
         state.host_truth_baseline = fork.host_truth_baseline;
         state.core_profile = fork.core_profile;
+        state.core_profile_baseline = fork.core_profile_baseline;
+        state.checkpoint_seq = fork.checkpoint_seq;
+        state.compaction_summary = fork.compaction_summary;
     }
 
     if inherited_taint {
@@ -483,30 +496,59 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                     new_checkpoint_seq,
                     entries_to_summarize,
                     previous_summary,
+                    request,
+                    use_fallback,
                     ..
                 } => {
                     let start_ns = now_unix_nano();
-                    let model_ref = child_template
-                        .model_policy
-                        .utility
-                        .as_ref()
-                        .unwrap_or(&child_template.model_policy.primary);
-                    let compact_provider = if model_ref.provider == provider.id() {
-                        provider.clone()
-                    } else {
-                        runtime
-                            .get_provider(&model_ref.provider)
-                            .await
-                            .unwrap_or_else(|| provider.clone())
+                    let conversation_model = match child_template.model_policy.fallback.as_ref() {
+                        Some(fb) if use_fallback => fb,
+                        _ => &child_template.model_policy.primary,
                     };
-                    let out = run_compaction_summary(
-                        compact_provider,
-                        model_ref,
-                        &entries_to_summarize,
-                        previous_summary.as_deref(),
+                    let conversation_provider =
+                        resolve_child_provider(&runtime, &provider, &conversation_model.provider)
+                            .await;
+                    let cached = run_cached_compaction(
+                        conversation_provider,
+                        SessionConfig {
+                            model: conversation_model.model.clone(),
+                            prompt_cache_key: Some(prompt_cache_key.clone()),
+                            cache_retention: CacheRetention::Standard,
+                        },
+                        request,
                         child_cancel.child_token(),
                     )
                     .await;
+                    let out = match cached {
+                        Ok(out) => out,
+                        Err(err) => {
+                            tracing::warn!(
+                                subagent_id = %subagent_id,
+                                error = %err,
+                                "cache-reusing compaction failed; summarizing a transcript instead"
+                            );
+                            let model_ref = child_template
+                                .model_policy
+                                .utility
+                                .as_ref()
+                                .unwrap_or(conversation_model);
+                            let compact_provider =
+                                resolve_child_provider(&runtime, &provider, &model_ref.provider)
+                                    .await;
+                            let window = compact_provider
+                                .capabilities(&model_ref.model)
+                                .max_context_tokens;
+                            run_compaction_summary(
+                                compact_provider,
+                                model_ref,
+                                Some(window),
+                                &entries_to_summarize,
+                                previous_summary.as_deref(),
+                                child_cancel.child_token(),
+                            )
+                            .await
+                        }
+                    };
                     if let Some(session) = provider_session.lock().await.as_mut() {
                         session.reset_continuation("compacted").await;
                     }
@@ -872,4 +914,18 @@ fn emit_root_progress(
             status: status.to_string(),
         });
     }
+}
+
+async fn resolve_child_provider(
+    runtime: &Arc<RuntimeInner>,
+    default: &Arc<dyn ModelProvider>,
+    provider_id: &str,
+) -> Arc<dyn ModelProvider> {
+    if provider_id == default.id() {
+        return default.clone();
+    }
+    runtime
+        .get_provider(provider_id)
+        .await
+        .unwrap_or_else(|| default.clone())
 }
