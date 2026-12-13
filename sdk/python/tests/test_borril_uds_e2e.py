@@ -183,7 +183,7 @@ class TestBorrilPythonSdkE2E(unittest.IsolatedAsyncioTestCase):
         proc = await spawn_borrild(sock)
 
         try:
-            borril = BorrilClient(socket=str(sock), host_id="superstudy-fastapi")
+            borril = BorrilClient(socket=str(sock), host_id="example-fastapi")
             borril.add_provider(
                 ProviderSpec(
                     id="anthropic_local",
@@ -378,7 +378,7 @@ class TestBorrilPythonSdkE2E(unittest.IsolatedAsyncioTestCase):
         proc = await spawn_borrild(sock)
 
         try:
-            borril = BorrilClient(socket=str(sock), host_id="superstudy-fastapi")
+            borril = BorrilClient(socket=str(sock), host_id="example-fastapi")
             borril.add_provider(
                 ProviderSpec(
                     id="local_llama",

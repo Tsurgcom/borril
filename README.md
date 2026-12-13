@@ -1,7 +1,15 @@
 # Borril
 
-Borril is a Rust and Python harness for developers building AI agents. It includes an embeddable runtime, typed tools, a local daemon, streaming model adapters, and a Python SDK.
+Borril is a harness for developers building AI agents into their own applications. It has a durable Rust runtime with typed tools and streaming model adapters, a local daemon, and a Python SDK.
 
-Start with the [Borril quickstart and specifications](docs/borril/README.md). See the [v1 release candidate notes](docs/borril/release-v1.md) for verification, deployment scope, and open release gates.
+## Try it
 
-Moved from Superstudy at commit `7a41e06`.
+```sh
+cargo run -p borril-runtime --example hello_weather -- --demo
+```
+
+The demo runs offline. Without `--demo` and with `ANTHROPIC_API_KEY` set, it uses a live model. The Rust API starts at [`crates/borril-runtime`](crates/borril-runtime/README.md), and the Python examples are in [`sdk/python/examples`](sdk/python/examples/README.md).
+
+## Docs
+
+[`docs/`](docs/README.md) explains why Borril is designed the way it is and what still needs to be done.

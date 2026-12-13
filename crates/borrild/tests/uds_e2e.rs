@@ -118,7 +118,7 @@ async fn uds_e2e_registration_streaming_host_tool_heartbeat_and_verifier_gate() 
         &mut reader,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.1", "host_id": "superstudy-api" }),
+        json!({ "protocol_version": "0.1", "host_id": "example-api" }),
         &mut notes,
     )
     .await
@@ -440,7 +440,7 @@ async fn uds_e2e_suspend_zero_ram_evict_and_resume_over_uds() {
         &mut reader,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.1", "host_id": "superstudy-api" }),
+        json!({ "protocol_version": "0.1", "host_id": "example-api" }),
         &mut notes,
     )
     .await

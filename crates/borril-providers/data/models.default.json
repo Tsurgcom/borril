@@ -1,5 +1,5 @@
 {
- "$comment": "Borril built-in model catalog. Curated from a models.dev snapshot plus Claude API capability flags. Override any field with a user file (BORRIL_MODELS) or a remote source; see docs/borril/providers.md.",
+ "$comment": "Borril built-in model catalog. Curated from a models.dev snapshot plus Claude API capability flags. Override any field with a user file (BORRIL_MODELS) or a remote source.",
  "version": 1,
  "model_defaults": {
   "context_window": 128000,

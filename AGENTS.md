@@ -6,12 +6,12 @@ Borril is an agent harness that developers embed in their own applications. A ho
 
 The core idea is to keep decisions apart from I/O. A pure, deterministic kernel decides every turn transition, and a thin async runtime carries out the effects. That makes the agent loop testable without mocks and safe to recover after a crash. Rust hosts embed the runtime directly. Other languages, starting with Python, talk to the `borrild` daemon over stdio or a local Unix socket.
 
-The goal is a production harness for agent products: one persistent agent per user, a developer CLI, reliable restart recovery, per-workspace permissions, and measured fleet capacity. The first product integration is one persistent personal agent per learner in Superstudy. `docs/borril/roadmap.md` lists what is still missing.
+The goal is a production harness for agent products: one persistent agent per user, a developer CLI, reliable restart recovery, per-workspace permissions, and measured fleet capacity. `docs/design.md` explains the design decisions, and `docs/goals/` lists what still needs to be done.
 
 ```
 crates/       Rust workspace: kernel, providers, runtime, borrild daemon, eval
 sdk/python/   Python SDK (uv project)
-docs/borril/  Specs, research and roadmap
+docs/         Design decisions and goals
 ```
 
 ## Hard rules
@@ -54,7 +54,7 @@ Single test: `cargo test -p borril-runtime --test runtime_e2e -- <name> --exact`
 
 `borril-kernel` → `borril-providers` → `borril-runtime` → `borrild`, `borril-eval`. The Python SDK talks only to `borrild`.
 
-- **`borril-kernel`**: pure state machine, `step(&mut InstanceState, KernelEvent) -> Vec<Effect>`. All turn rules live here. Spec: `docs/borril/core-cycle.md`.
+- **`borril-kernel`**: pure state machine, `step(&mut InstanceState, KernelEvent) -> Vec<Effect>`. All turn rules live here.
 - **`borril-providers`**: `ModelProvider` trait, three SSE adapters, and `ModelCatalog`. Models are data in `data/models.default.json`.
 - **`borril-runtime`**: Tokio actor per `InstanceId` in `actor.rs`, which feeds events to `step` and executes effects. Embedder API in `builder.rs` and `runtime.rs`. `SqliteStore` behind the `BorrilStore` trait.
 - **`borrild`**: daemon over `--stdio` or a private Unix socket. Length-prefixed JSON-RPC in `wire.rs`, connections in `server.rs`, host callbacks in `bridge.rs`.
@@ -62,10 +62,10 @@ Single test: `cargo test -p borril-runtime --test runtime_e2e -- <name> --exact`
 
 ## Changes that span files
 
-- **Wire protocol**: `borrild` (`wire.rs`, `server.rs`, `bridge.rs`), the Python SDK, and `docs/borril/protocol.md`. `PROTOCOL_VERSION` is defined in both `wire.rs` and `wire.py` and must match.
-- **Store schema**: bump `SCHEMA_VERSION` in `store/sqlite.rs` with an upgrade step, and update `docs/borril/storage.md`.
+- **Wire protocol**: `borrild` (`wire.rs`, `server.rs`, `bridge.rs`), and the Python SDK. `PROTOCOL_VERSION` is defined in both `wire.rs` and `wire.py` and must match.
+- **Store schema**: bump `SCHEMA_VERSION` in `store/sqlite.rs` with an upgrade step.
 - **Kernel event or effect**: `events.rs`, `step.rs`, `actor.rs`, plus an invariant test.
-- **Docs**: keep the Active/Planned markers in `docs/borril/` accurate.
+- **Docs**: `docs/` records goals and the reasons behind decisions, never current behaviour or status. When you change a decision, update its entry in `docs/design.md`. When you reach a goal, delete its file in `docs/goals/`.
 
 ## Git
 
