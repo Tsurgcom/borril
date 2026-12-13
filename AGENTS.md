@@ -1,5 +1,19 @@
 # AGENTS.md
 
+## What Borril is
+
+Borril is an agent harness that developers embed in their own applications. A host app registers its agents, typed tools and models in code. Borril then runs each agent's turns durably: state persists across restarts, idle agents hibernate to zero memory, and suspended turns resume where they stopped. It works with any model provider.
+
+The core idea is to keep decisions apart from I/O. A pure, deterministic kernel decides every turn transition, and a thin async runtime carries out the effects. That makes the agent loop testable without mocks and safe to recover after a crash. Rust hosts embed the runtime directly. Other languages, starting with Python, talk to the `borrild` daemon over stdio or a local Unix socket.
+
+The goal is a production harness for agent products: one persistent agent per user, a developer CLI, reliable restart recovery, per-workspace permissions, and measured fleet capacity. The first product integration is one persistent personal agent per learner in Superstudy. `docs/borril/roadmap.md` lists what is still missing.
+
+```
+crates/       Rust workspace: kernel, providers, runtime, borrild daemon, eval
+sdk/python/   Python SDK (uv project)
+docs/borril/  Specs, research and roadmap
+```
+
 ## Hard rules
 
 - No implementation comments. Public SDK items get doc comments (see below).
