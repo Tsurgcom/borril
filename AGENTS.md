@@ -54,26 +54,23 @@ Single test: `cargo test --manifest-path borril/Cargo.toml -p borril-runtime --t
 
 ## Git
 
-- Work on a branch named `<prefix>/<topic>` (`feat/`, `fix/`, `docs/`, `refactor/`, `test/`, `chore/`) from up-to-date `master`. Never commit to `master`.
-- Commit on your own at each working step. Stage explicit paths only.
-- Push only when asked. Never merge PRs, force-push `master`, or touch tags.
-- Rebase onto `master` and don't merge it in. Ask before rebasing a pushed branch.
-- No `reset --hard`, `clean`, `stash` or `--no-verify` unless asked.
-- Commit subjects are imperative, sentence case, no prefix.
+`master` is the trunk and holds all finished work. Keep it current by merging each branch as soon as its task is done, so the next task never starts from stale code.
 
-## Parallel agents
+- **Where to work.** `/home/tsurg/Work/borril` stays on `master` and is for reading only. Do every task in your own worktree:
+  `git worktree add /home/tsurg/Work/worktrees/borril/<topic> -b <prefix>/<topic> master`
+  Use the prefixes `feat/`, `fix/`, `docs/`, `refactor/`, `test/` and `chore/`. Never run `git switch` in a checkout another agent may be using: every agent in that checkout moves to the new branch.
+- **Where to start.** Start from `master`. If the task needs work that isn't merged yet, start from that branch instead and merge the two in order. For a follow-up on the same work, keep committing on the current branch.
+- **Committing.** Commit on your own at each working step. Stage explicit paths only. Before each commit, check that `git branch --show-current` is your branch.
+- **Finishing.** When the task is done, rebase onto `master`, run every command in the Commands section, then fast-forward `master`:
+  `git -C /home/tsurg/Work/borril merge --ff-only <prefix>/<topic>`
+  Then remove your worktree and delete the branch. Merge only branches you created.
+- **Off limits unless the user asks.** Pushing, force-pushing, tags, merging other agents' branches, `reset --hard`, `clean`, `stash` and `--no-verify`.
+- **Messages.** Commit subjects are imperative and in sentence case, with no prefix.
+- **Each worktree has its own `borril/target`.** Build `borrild` there before running the Python tests.
 
-Several agents work in this repository at once. A checkout has one `HEAD`, so `git switch` in a shared checkout moves every agent in it to the new branch, and their next commits land there.
-
-- Never switch branches in `/home/tsurg/Work/borril`. Start each task in your own worktree and do all work there:
-  `git worktree add ../borril-<topic> -b <prefix>/<topic> master`
-- Each worktree has its own `borril/target`. Build `borrild` there before running the Python tests.
-- Before each commit, check that `git branch --show-current` is the branch you created. If it isn't, stop and investigate.
-- Remove your worktree with `git worktree remove ../borril-<topic>` once its branch is merged or abandoned.
-
-If you find commits, files or a branch you did not create:
+### Commits or branches you didn't make
 
 1. Don't reset, revert, move or delete anything.
-2. Read the shared history: `git reflog -30` lists every checkout and commit in this checkout in order, so it shows who switched branches and when. Then run `git worktree list` and `git log --oneline --graph --all -20`.
-3. Find out which commits each branch should hold. A commit belongs to the branch its author created, even if it landed on another one.
-4. Report this to the user: the reflog lines, the commits involved and the branch each belongs on. Repair it only once the user agrees and the other agent has stopped. To repair, cherry-pick onto a fresh branch from `master`.
+2. Run `git reflog -30`. It lists the checkouts and commits made in that checkout in order, so it shows who switched branches and when. Also run `git worktree list` and `git log --oneline --graph --all -20`.
+3. Work out which branch each commit belongs on: the branch its author created, even if the commit landed elsewhere.
+4. Report the reflog lines and your findings to the user. Repair only once the user agrees and the other agent has stopped, by cherry-picking onto a fresh branch from `master`.
