@@ -4,6 +4,7 @@ pub mod frame;
 pub mod guardrails;
 pub mod state;
 pub mod step;
+pub mod tool_call;
 pub mod types;
 
 pub use budget::{BudgetReservation, ExecutionTreeBudget, TreeRole};
@@ -26,6 +27,9 @@ pub use state::{
     apply_host_truth_diff,
 };
 pub use step::step;
+pub use tool_call::{
+    CALL_TOOL_NAME, ResolvedToolCall, SEARCH_TOOLS_NAME, closest_name, edit_distance,
+};
 pub use types::{
     BudgetPolicy, CancelReason, CancelScope, CompactionReason, ConcurrencyClass, ContentPart,
     ContextFragment, CoreProfile, CoreProfileSchema, CoreProfileSlotSpec, DenialSource, Envelope,

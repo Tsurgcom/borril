@@ -10,13 +10,14 @@ use crate::frame::{
 };
 use crate::guardrails::{OutcomeObservation, PreExecVerdict, ResultStubDecision};
 use crate::state::{
-    InstanceState, LifecycleState, ResumePoint, StreamState, SuspendedSnapshot, ToolCallResult,
-    ToolCallSlot, TurnPhase, TurnState,
+    InstanceState, LifecycleState, PendingToolCall, ResumePoint, StreamState, SuspendedSnapshot,
+    ToolCallResult, ToolCallSlot, TurnPhase, TurnState,
 };
+use crate::tool_call::ResolvedToolCall;
 use crate::types::{
     CancelReason, CompactionReason, ConcurrencyClass, DenialSource, Envelope, FailureCode,
-    OnSteerPolicy, PendingInteraction, ResumeDecision, StopReason, StreamMode, TokenUsage,
-    TrustLevel, TurnOutcome,
+    OnSteerPolicy, PendingInteraction, ResumeDecision, StopReason, StreamMode, TemplateSpec,
+    TokenUsage, TrustLevel, TurnOutcome,
 };
 use serde_json::{Value, json};
 
@@ -933,12 +934,29 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
             continue;
         }
 
+        let resolved = match resolve_call_policy(&state.template, &call) {
+            Ok(resolved) => resolved,
+            Err(msg) => {
+                let len = msg.len();
+                slots.push(ToolCallSlot::Settled(ToolCallResult {
+                    call_id: call.call_id,
+                    tool_name: call.tool_name,
+                    content: json!({ "error": msg }),
+                    is_error: true,
+                    trust: TrustLevel::Trusted,
+                    denial_source: None,
+                    raw_byte_len: len,
+                }));
+                continue;
+            }
+        };
+
         let verdict = state
             .active_turn
             .as_ref()
             .unwrap()
             .guardrails
-            .check_pre_exec(&call.tool_name, &call.args);
+            .check_pre_exec(&resolved.name, &resolved.args);
 
         match verdict {
             PreExecVerdict::RefuseAndSteer(reason) => {
@@ -954,24 +972,24 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
                 }));
             }
             PreExecVerdict::Allow => {
-                let (concurrency, trust) = state
-                    .template
-                    .tool(&call.tool_name)
-                    .map(|t| (t.concurrency.clone(), t.trust))
-                    .unwrap_or((ConcurrencyClass::Exclusive, TrustLevel::Trusted));
+                let ResolvedCallPolicy {
+                    name: effective_name,
+                    args: effective_args,
+                    concurrency,
+                    trust,
+                } = resolved;
 
                 if turn_tainted && concurrency.is_mutating() && !call.approved {
                     let interaction = PendingInteraction {
                         interaction_id: format!("taint_gate_{}", call.call_id),
                         kind: "tainted_tool_approval".into(),
                         prompt: format!(
-                            "Approve side-effecting tool '{}' while session contains untrusted external input?",
-                            call.tool_name
+                            "Approve side-effecting tool '{effective_name}' while session contains untrusted external input?"
                         ),
                         payload: json!({
                             "call_id": call.call_id,
-                            "tool_name": call.tool_name,
-                            "args": call.args,
+                            "tool_name": effective_name,
+                            "args": effective_args,
                         }),
                         on_steer: OnSteerPolicy::Cancel,
                     };
@@ -982,12 +1000,12 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
                 effects.push(Effect::EmitHostEvent(HostEvent::ToolStarted {
                     turn_id: turn_id.clone(),
                     call_id: call.call_id.clone(),
-                    tool_name: call.tool_name.clone(),
+                    tool_name: effective_name.clone(),
                 }));
                 to_execute.push(ExecutableToolCall {
                     call_id: call.call_id.clone(),
-                    tool_name: call.tool_name.clone(),
-                    args: call.args.clone(),
+                    tool_name: effective_name,
+                    args: effective_args,
                     concurrency,
                     trust,
                     approved: call.approved,
@@ -1056,11 +1074,17 @@ fn handle_tool_call_finished(
         return Vec::new();
     };
 
-    let (concurrency, trust) = state
-        .template
-        .tool(&call.tool_name)
-        .map(|t| (t.concurrency.clone(), t.trust))
-        .unwrap_or((ConcurrencyClass::Exclusive, TrustLevel::Trusted));
+    let ResolvedCallPolicy {
+        name: effective_name,
+        args: effective_args,
+        concurrency,
+        trust,
+    } = resolve_call_policy(&state.template, &call).unwrap_or_else(|_| ResolvedCallPolicy {
+        name: call.tool_name.clone(),
+        args: call.args.clone(),
+        concurrency: ConcurrencyClass::Exclusive,
+        trust: TrustLevel::Trusted,
+    });
 
     if let Some(turn) = state.active_turn.as_mut() {
         turn.activity_generation += 1;
@@ -1090,8 +1114,8 @@ fn handle_tool_call_finished(
             let turn = state.active_turn.as_mut().unwrap();
             let report = turn.guardrails.record_outcome(OutcomeObservation {
                 call_id: &call.call_id,
-                tool_name: &call.tool_name,
-                args: &call.args,
+                tool_name: &effective_name,
+                args: &effective_args,
                 is_mutating: concurrency.is_mutating(),
                 is_error: false,
                 result_value: &content,
@@ -1129,7 +1153,7 @@ fn handle_tool_call_finished(
             effects.push(Effect::EmitHostEvent(HostEvent::ToolFinished {
                 turn_id: turn_id.clone(),
                 call_id: call.call_id,
-                tool_name: call.tool_name,
+                tool_name: effective_name,
                 is_error: false,
             }));
         }
@@ -1139,8 +1163,8 @@ fn handle_tool_call_finished(
             let turn = state.active_turn.as_mut().unwrap();
             let report = turn.guardrails.record_outcome(OutcomeObservation {
                 call_id: &call.call_id,
-                tool_name: &call.tool_name,
-                args: &call.args,
+                tool_name: &effective_name,
+                args: &effective_args,
                 is_mutating: concurrency.is_mutating(),
                 is_error: true,
                 result_value: &err_val,
@@ -1163,7 +1187,7 @@ fn handle_tool_call_finished(
             effects.push(Effect::EmitHostEvent(HostEvent::ToolFinished {
                 turn_id: turn_id.clone(),
                 call_id: call.call_id,
-                tool_name: call.tool_name,
+                tool_name: effective_name,
                 is_error: true,
             }));
         }
@@ -1283,7 +1307,13 @@ fn try_settle_tool_batch(state: &mut InstanceState, batch_id: u64) -> Vec<Effect
             FrameEntryKind::AssistantToolCalls { calls, .. } => Some(
                 calls
                     .iter()
-                    .map(|c| (c.tool_name.clone(), c.args.clone()))
+                    .map(|c| {
+                        state
+                            .template
+                            .resolve_tool_call(&c.tool_name, &c.args)
+                            .map(ResolvedToolCall::into_owned)
+                            .unwrap_or_else(|_| (c.tool_name.clone(), c.args.clone()))
+                    })
                     .collect(),
             ),
             _ => None,
@@ -1466,40 +1496,34 @@ fn handle_host_resume(
                     ResumeDecision::Approve => {
                         let mut approved_call = call;
                         approved_call.approved = true;
-                        let (concurrency, trust) = state
-                            .template
-                            .tool(&approved_call.tool_name)
-                            .map(|t| (t.concurrency.clone(), t.trust))
-                            .unwrap_or((ConcurrencyClass::Exclusive, TrustLevel::Trusted));
-                        resume_call = Some(ExecutableToolCall {
-                            call_id: approved_call.call_id.clone(),
-                            tool_name: approved_call.tool_name.clone(),
-                            args: approved_call.args.clone(),
-                            concurrency,
-                            trust,
-                            approved: true,
-                        });
-                        *slot = ToolCallSlot::Running(approved_call);
+                        match resolve_call_policy(&state.template, &approved_call) {
+                            Ok(resolved) => {
+                                resume_call = Some(resolved.into_executable(&approved_call));
+                                *slot = ToolCallSlot::Running(approved_call);
+                            }
+                            Err(msg) => *slot = bridge_error_slot(approved_call, msg),
+                        }
                     }
                     ResumeDecision::Edit { new_args } => {
                         let mut edited_call = call;
-                        edited_call.args = new_args;
+                        edited_call.args = if state.template.is_bridge_call(&edited_call.tool_name)
+                        {
+                            json!({
+                                "name": edited_call.args.get("name").cloned().unwrap_or(Value::Null),
+                                "arguments": new_args,
+                            })
+                        } else {
+                            new_args
+                        };
                         edited_call.approved = true;
                         edited_call.args_error = None;
-                        let (concurrency, trust) = state
-                            .template
-                            .tool(&edited_call.tool_name)
-                            .map(|t| (t.concurrency.clone(), t.trust))
-                            .unwrap_or((ConcurrencyClass::Exclusive, TrustLevel::Trusted));
-                        resume_call = Some(ExecutableToolCall {
-                            call_id: edited_call.call_id.clone(),
-                            tool_name: edited_call.tool_name.clone(),
-                            args: edited_call.args.clone(),
-                            concurrency,
-                            trust,
-                            approved: true,
-                        });
-                        *slot = ToolCallSlot::Running(edited_call);
+                        match resolve_call_policy(&state.template, &edited_call) {
+                            Ok(resolved) => {
+                                resume_call = Some(resolved.into_executable(&edited_call));
+                                *slot = ToolCallSlot::Running(edited_call);
+                            }
+                            Err(msg) => *slot = bridge_error_slot(edited_call, msg),
+                        }
                     }
                     ResumeDecision::Reject { source, reason } => {
                         let len = reason.len();
@@ -2288,4 +2312,55 @@ fn fail_active_turn(
         outcome,
         profile_patches: Vec::new(),
     }]
+}
+
+struct ResolvedCallPolicy {
+    name: String,
+    args: Value,
+    concurrency: ConcurrencyClass,
+    trust: TrustLevel,
+}
+
+impl ResolvedCallPolicy {
+    fn into_executable(self, call: &PendingToolCall) -> ExecutableToolCall {
+        ExecutableToolCall {
+            call_id: call.call_id.clone(),
+            tool_name: self.name,
+            args: self.args,
+            concurrency: self.concurrency,
+            trust: self.trust,
+            approved: call.approved,
+        }
+    }
+}
+
+fn resolve_call_policy(
+    template: &TemplateSpec,
+    call: &PendingToolCall,
+) -> Result<ResolvedCallPolicy, String> {
+    let resolved = template.resolve_tool_call(&call.tool_name, &call.args)?;
+    let (concurrency, trust) = resolved
+        .spec
+        .map(|t| (t.concurrency.clone(), t.trust))
+        .unwrap_or((ConcurrencyClass::Exclusive, TrustLevel::Trusted));
+    let (name, args) = resolved.into_owned();
+    Ok(ResolvedCallPolicy {
+        name,
+        args,
+        concurrency,
+        trust,
+    })
+}
+
+fn bridge_error_slot(call: PendingToolCall, msg: String) -> ToolCallSlot {
+    let len = msg.len();
+    ToolCallSlot::Settled(ToolCallResult {
+        call_id: call.call_id,
+        tool_name: call.tool_name,
+        content: json!({ "error": msg }),
+        is_error: true,
+        trust: TrustLevel::Trusted,
+        denial_source: None,
+        raw_byte_len: len,
+    })
 }

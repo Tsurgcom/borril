@@ -3371,3 +3371,262 @@ fn failover_rejects_oversized_input_without_discardable_history() {
     )));
     assert_eq!(state.tree_budget.remaining(), 9);
 }
+
+fn bridge_instance() -> InstanceState {
+    let mut template = (*sample_template()).clone();
+    template.tools.push(ToolSpec {
+        name: "crm_lookup".into(),
+        description: "Look up a CRM record".into(),
+        params_schema: json!({"type": "object"}),
+        concurrency: ConcurrencyClass::ReadOnlyParallel,
+        trust: TrustLevel::UntrustedExternal,
+        deferred: true,
+    });
+    template.tools.push(ToolSpec {
+        name: "crm_update".into(),
+        description: "Update a CRM record".into(),
+        params_schema: json!({"type": "object"}),
+        concurrency: ConcurrencyClass::ResourceKeyed("crm".into()),
+        trust: TrustLevel::Trusted,
+        deferred: true,
+    });
+    template.tools.push(ToolSpec {
+        name: CALL_TOOL_NAME.into(),
+        description: "Run a deferred tool".into(),
+        params_schema: json!({"type": "object"}),
+        concurrency: ConcurrencyClass::ReadOnlyParallel,
+        trust: TrustLevel::Trusted,
+        deferred: false,
+    });
+    InstanceState::new(
+        InstanceId::new("subject_tutor", "user42:bridge"),
+        Arc::new(template),
+        7,
+        Arc::new(ExecutionTreeBudget::new(100)),
+        false,
+    )
+}
+
+fn executed_calls(effects: &[Effect]) -> Vec<ExecutableToolCall> {
+    effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::ExecuteToolBatch { calls, .. } => Some(calls.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn invariant_tool_bridge_executes_deferred_tool_with_its_own_policy() {
+    let mut s = bridge_instance();
+    let e = step(
+        &mut s,
+        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
+    );
+    let bridged = PendingToolCall::new(
+        "b1",
+        CALL_TOOL_NAME,
+        json!({"name": "crm_lookup", "arguments": {"id": 7}}),
+    );
+    let e = step(
+        &mut s,
+        KernelEvent::ModelCompleted {
+            request_id: first_call_model_id(&e),
+            response: tool_response(vec![bridged.clone()]),
+        },
+    );
+    let persisted_calls = e
+        .iter()
+        .find_map(|x| match x {
+            Effect::PersistToolCalls {
+                assistant_entry, ..
+            } => match &assistant_entry.kind {
+                FrameEntryKind::AssistantToolCalls { calls, .. } => Some(calls.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("expected PersistToolCalls");
+    assert_eq!(persisted_calls[0].tool_name, CALL_TOOL_NAME);
+    assert_eq!(persisted_calls[0].args, bridged.args);
+
+    let b = first_batch_id(&e);
+    let e = step(&mut s, KernelEvent::ToolCallsPersisted { batch_id: b });
+    let calls = executed_calls(&e);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool_name, "crm_lookup");
+    assert_eq!(calls[0].args, json!({"id": 7}));
+    assert_eq!(calls[0].concurrency, ConcurrencyClass::ReadOnlyParallel);
+    assert_eq!(calls[0].trust, TrustLevel::UntrustedExternal);
+    assert!(!s.tainted);
+
+    step(
+        &mut s,
+        KernelEvent::ToolCallFinished {
+            batch_id: b,
+            call_id: "b1".into(),
+            outcome: ToolExecutionOutcome::Ok {
+                content: json!("record body"),
+                raw_byte_len: 11,
+                profile_patch: None,
+            },
+        },
+    );
+    assert!(
+        s.tainted,
+        "trust of the deferred tool, not the bridge, decides taint"
+    );
+    let result = s
+        .frame
+        .entries()
+        .iter()
+        .find_map(|e| match &e.kind {
+            FrameEntryKind::ToolResult(r) => Some(r.clone()),
+            _ => None,
+        })
+        .expect("expected a ToolResult entry");
+    assert_eq!(result.tool_name, CALL_TOOL_NAME);
+    assert_eq!(result.trust, TrustLevel::UntrustedExternal);
+    let history_call = s
+        .frame
+        .entries()
+        .iter()
+        .find_map(|e| match &e.kind {
+            FrameEntryKind::AssistantToolCalls { calls, .. } => Some(calls[0].clone()),
+            _ => None,
+        })
+        .expect("expected AssistantToolCalls entry");
+    assert_eq!(history_call.tool_name, CALL_TOOL_NAME);
+    assert_eq!(history_call.args, bridged.args);
+}
+
+#[test]
+fn invariant_tool_bridge_settles_bad_targets_without_executing() {
+    let mut s = bridge_instance();
+    let e = step(
+        &mut s,
+        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
+    );
+    let e = step(
+        &mut s,
+        KernelEvent::ModelCompleted {
+            request_id: first_call_model_id(&e),
+            response: tool_response(vec![
+                PendingToolCall::new("u1", CALL_TOOL_NAME, json!({"name": "crm_lookpu"})),
+                PendingToolCall::new("u2", CALL_TOOL_NAME, json!({"name": "check_sympy"})),
+            ]),
+        },
+    );
+    let b = first_batch_id(&e);
+    let e = step(&mut s, KernelEvent::ToolCallsPersisted { batch_id: b });
+    assert!(executed_calls(&e).is_empty());
+    let errors: Vec<String> = s
+        .frame
+        .entries()
+        .iter()
+        .filter_map(|e| match &e.kind {
+            FrameEntryKind::ToolResult(r) if r.is_error => Some(r.content.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 2);
+    assert!(
+        errors[0].contains("Did you mean 'crm_lookup'?"),
+        "{}",
+        errors[0]
+    );
+    assert!(errors[1].contains("not deferred"), "{}", errors[1]);
+    assert!(
+        e.iter().any(|x| matches!(x, Effect::CallModel { .. })),
+        "the model gets the errors back and continues"
+    );
+}
+
+#[test]
+fn invariant_tool_bridge_taint_gate_names_the_deferred_tool_and_edit_rewraps_args() {
+    let mut s = bridge_instance();
+    let e = step(
+        &mut s,
+        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
+    );
+    let e = step(
+        &mut s,
+        KernelEvent::ModelCompleted {
+            request_id: first_call_model_id(&e),
+            response: tool_response(vec![PendingToolCall::new("w", "web_fetch", json!({}))]),
+        },
+    );
+    let b = first_batch_id(&e);
+    step(&mut s, KernelEvent::ToolCallsPersisted { batch_id: b });
+    let e = step(
+        &mut s,
+        KernelEvent::ToolCallFinished {
+            batch_id: b,
+            call_id: "w".into(),
+            outcome: ToolExecutionOutcome::Ok {
+                content: json!("untrusted"),
+                raw_byte_len: 9,
+                profile_patch: None,
+            },
+        },
+    );
+
+    let e = step(
+        &mut s,
+        KernelEvent::ModelCompleted {
+            request_id: first_call_model_id(&e),
+            response: tool_response(vec![PendingToolCall::new(
+                "u",
+                CALL_TOOL_NAME,
+                json!({"name": "crm_update", "arguments": {"id": 7, "stage": "won"}}),
+            )]),
+        },
+    );
+    let b2 = first_batch_id(&e);
+    let e = step(&mut s, KernelEvent::ToolCallsPersisted { batch_id: b2 });
+    assert!(
+        executed_calls(&e).is_empty(),
+        "a mutating deferred tool must not run unapproved while tainted"
+    );
+    let snapshot = e
+        .iter()
+        .find_map(|x| match x {
+            Effect::PersistSuspension { snapshot, .. } => Some(snapshot.clone()),
+            _ => None,
+        })
+        .expect("expected PersistSuspension for the bridged mutating tool");
+    assert_eq!(snapshot.interaction.kind, "tainted_tool_approval");
+    assert_eq!(snapshot.interaction.payload["tool_name"], "crm_update");
+    assert_eq!(
+        snapshot.interaction.payload["args"],
+        json!({"id": 7, "stage": "won"})
+    );
+
+    let interaction_id = snapshot.interaction.interaction_id.clone();
+    step(
+        &mut s,
+        KernelEvent::SuspensionPersisted {
+            interaction_id: interaction_id.clone(),
+        },
+    );
+    let e = step(
+        &mut s,
+        KernelEvent::HostResume {
+            interaction_id,
+            decision: ResumeDecision::Edit {
+                new_args: json!({"id": 7, "stage": "lost"}),
+            },
+            now_ms: 10_000,
+        },
+    );
+    let calls = executed_calls(&e);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool_name, "crm_update");
+    assert_eq!(calls[0].args, json!({"id": 7, "stage": "lost"}));
+    assert_eq!(
+        calls[0].concurrency,
+        ConcurrencyClass::ResourceKeyed("crm".into())
+    );
+    assert!(calls[0].approved);
+}
