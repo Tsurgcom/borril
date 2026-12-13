@@ -216,6 +216,7 @@ pub enum CompactionReason {
     Overflow,
     Manual,
     Background,
+    Idle,
 }
 
 fn default_compact_reserve() -> u32 {
@@ -232,6 +233,10 @@ fn default_true() -> bool {
 
 fn default_compact_ahead_percent() -> u8 {
     10
+}
+
+fn default_idle_seal_min_tokens() -> Option<u32> {
+    Some(100_000)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +261,11 @@ pub struct BudgetPolicy {
     /// background compaction off.
     #[serde(default = "default_compact_ahead_percent")]
     pub compact_ahead_percent: u8,
+    /// The smallest context, in estimated tokens, that an idle agent summarizes shortly before
+    /// the provider's prompt cache expires, so a user who returns later pays for a cold rewrite of
+    /// the summary instead of the whole history. `None` turns idle sealing off.
+    #[serde(default = "default_idle_seal_min_tokens")]
+    pub idle_seal_min_tokens: Option<u32>,
 }
 
 impl BudgetPolicy {
@@ -345,6 +355,7 @@ impl Default for BudgetPolicy {
             idle_evict_ms: 30_000,
             usable_context_percent: None,
             compact_ahead_percent: default_compact_ahead_percent(),
+            idle_seal_min_tokens: default_idle_seal_min_tokens(),
         }
     }
 }

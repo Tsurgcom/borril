@@ -278,6 +278,7 @@ impl TurnState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackgroundCompaction {
+    pub reason: CompactionReason,
     pub port_id: String,
     pub base_checkpoint_seq: u64,
     pub new_checkpoint_seq: u64,

@@ -189,6 +189,10 @@ pub enum KernelEvent {
     IdleTimerFired {
         now_ms: u64,
     },
+    IdleSealDue {
+        port_id: String,
+        use_fallback: bool,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -243,6 +247,11 @@ pub enum Effect {
         thinking_floor_seq: u64,
     },
     CancelBackgroundCompaction,
+    ArmIdleSeal {
+        fence: u64,
+        port_id: String,
+        use_fallback: bool,
+    },
     CancelModelStream {
         request_id: u64,
     },

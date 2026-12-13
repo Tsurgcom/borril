@@ -96,6 +96,10 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             result,
         } => handle_background_compaction_finished(state, new_checkpoint_seq, result),
         KernelEvent::IdleTimerFired { now_ms } => handle_idle_timer(state, now_ms),
+        KernelEvent::IdleSealDue {
+            port_id,
+            use_fallback,
+        } => handle_idle_seal_due(state, &port_id, use_fallback),
         KernelEvent::FenceLost { .. } => unreachable!(),
     }
 }
@@ -386,6 +390,7 @@ fn start_background_compaction(
         slice,
     );
     state.background_compaction = Some(BackgroundCompaction {
+        reason: CompactionReason::Background,
         port_id: port_id.to_string(),
         base_checkpoint_seq: state.checkpoint_seq,
         new_checkpoint_seq: cut_seq,
@@ -394,6 +399,72 @@ fn start_background_compaction(
         summary: None,
     });
     vec![effect]
+}
+
+fn idle_seal_cut(state: &InstanceState, port_id: &str) -> Option<(u64, Vec<FrameEntry>, u32)> {
+    let budget = &state.template.budget_policy;
+    if state.is_child_subagent
+        || state.lifecycle != LifecycleState::Active
+        || state.active_turn.is_some()
+        || state.background_compaction.is_some()
+        || !budget.compaction_enabled
+    {
+        return None;
+    }
+    let min_tokens = budget.idle_seal_min_tokens?;
+    let estimated = estimate_current_tokens(state, port_id);
+    if estimated < min_tokens {
+        return None;
+    }
+    let (cut_seq, slice) = select_compaction_cut(
+        &state.frame,
+        state.checkpoint_seq,
+        budget.compact_keep_recent_tokens,
+    )?;
+    let slice_tokens: u32 = slice.iter().map(estimate_entry_tokens).sum();
+    if u64::from(slice_tokens) * 2 < u64::from(estimated) {
+        return None;
+    }
+    Some((cut_seq, slice, estimated))
+}
+
+fn handle_idle_seal_due(
+    state: &mut InstanceState,
+    port_id: &str,
+    use_fallback: bool,
+) -> Vec<Effect> {
+    if state.template.port(port_id).is_none() {
+        return Vec::new();
+    }
+    let Some((cut_seq, slice, estimated_before)) = idle_seal_cut(state, port_id) else {
+        return Vec::new();
+    };
+    let effect = compaction_effect(
+        state,
+        CompactionReason::Idle,
+        port_id,
+        0,
+        use_fallback,
+        cut_seq,
+        slice,
+    );
+    state.background_compaction = Some(BackgroundCompaction {
+        reason: CompactionReason::Idle,
+        port_id: port_id.to_string(),
+        base_checkpoint_seq: state.checkpoint_seq,
+        new_checkpoint_seq: cut_seq,
+        thinking_floor_seq: state.frame.last_seq(),
+        estimated_before,
+        summary: None,
+    });
+    vec![effect]
+}
+
+fn is_background_reason(reason: CompactionReason) -> bool {
+    matches!(
+        reason,
+        CompactionReason::Background | CompactionReason::Idle
+    )
 }
 
 fn apply_compaction(
@@ -439,6 +510,7 @@ fn persist_checkpoint_effect(state: &InstanceState) -> Effect {
 fn apply_background_summary(state: &mut InstanceState) -> Vec<Effect> {
     let Some(BackgroundCompaction {
         port_id,
+        reason: _,
         base_checkpoint_seq,
         new_checkpoint_seq,
         thinking_floor_seq,
@@ -468,13 +540,14 @@ fn handle_background_compaction_finished(
     if bg.new_checkpoint_seq != new_checkpoint_seq || bg.summary.is_some() {
         return Vec::new();
     }
+    let bg_reason = bg.reason;
     let adopted = matches!(
         state.active_turn.as_ref().map(|t| &t.phase),
         Some(TurnPhase::Compacting {
-            reason: CompactionReason::Background,
+            reason,
             new_checkpoint_seq: expected,
             ..
-        }) if *expected == new_checkpoint_seq
+        }) if *expected == new_checkpoint_seq && *reason == bg_reason
     );
     match result {
         Err(detail) => {
@@ -622,12 +695,13 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
                 return effects;
             }
             Some(bg) => {
+                let bg_reason = bg.reason;
                 let new_checkpoint_seq = bg.new_checkpoint_seq;
                 let thinking_floor_seq = bg.thinking_floor_seq;
                 if let Some(turn) = state.active_turn.as_mut() {
                     turn.activity_generation += 1;
                     turn.phase = TurnPhase::Compacting {
-                        reason: CompactionReason::Background,
+                        reason: bg_reason,
                         new_checkpoint_seq,
                         estimated_before: estimated_tokens,
                         slice_tokens: 0,
@@ -2203,7 +2277,7 @@ fn handle_compaction_completed(
                 thinking_floor_seq,
                 ..
             } if expected == new_checkpoint_seq
-                && (reason == CompactionReason::Background) == from_background =>
+                && is_background_reason(reason) == from_background =>
             {
                 (
                     t.port_id.clone(),
@@ -2258,7 +2332,7 @@ fn handle_compaction_failed(
                 },
             using_fallback,
             ..
-        }) if (*reason == CompactionReason::Background) == from_background => {
+        }) if is_background_reason(*reason) == from_background => {
             (*reason, *estimated_before, *using_fallback)
         }
         _ => return Vec::new(),
@@ -2266,7 +2340,7 @@ fn handle_compaction_failed(
 
     if matches!(
         reason,
-        CompactionReason::Threshold | CompactionReason::Background
+        CompactionReason::Threshold | CompactionReason::Background | CompactionReason::Idle
     ) {
         let hard_window = state
             .template
@@ -2510,8 +2584,22 @@ fn handle_turn_committed(state: &mut InstanceState, turn_id: String, now_ms: u64
         .is_some_and(|bg| bg.summary.is_some())
     {
         effects.extend(apply_background_summary(state));
-    } else if completed {
-        effects.extend(start_background_compaction(state, &port_id, using_fallback));
+        return effects;
+    }
+    if !completed {
+        return effects;
+    }
+    let background = start_background_compaction(state, &port_id, using_fallback);
+    if !background.is_empty() {
+        effects.extend(background);
+        return effects;
+    }
+    if idle_seal_cut(state, &port_id).is_some() {
+        effects.push(Effect::ArmIdleSeal {
+            fence: state.fence,
+            port_id,
+            use_fallback: using_fallback,
+        });
     }
     effects
 }
