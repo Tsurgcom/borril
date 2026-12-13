@@ -3435,3 +3435,100 @@ fn meta_pass_pow_k_reporting_for_repeated_runs() {
     assert_eq!(json["max_trials_per_case"], 3);
     assert!((json["pass_pow_k"].as_f64().unwrap() - 0.5).abs() < 1e-9);
 }
+
+async fn run_case_30_pos_deferred_tool_bridge() -> CaseReport {
+    let started = Instant::now();
+    let expects = EvalExpects {
+        outcome_kind: Some("completed".into()),
+        response_contains: vec!["Archive row 42".into()],
+        tools_used: vec![
+            "search_tools".into(),
+            "call_tool".into(),
+            "deep_archive_query".into(),
+        ],
+        tool_args_contain: vec![("call_tool".into(), "deep_archive_query".into())],
+        ..Default::default()
+    };
+
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let primary = Arc::new(RecordingProvider::new(
+        "primary",
+        vec![
+            RecordingProvider::tool_call_turn(vec![(
+                "c_search".into(),
+                "search_tools".into(),
+                json!({"query": "archive records"}),
+            )]),
+            RecordingProvider::tool_call_turn(vec![(
+                "c_bridge".into(),
+                "call_tool".into(),
+                json!({"name": "deep_archive_query", "arguments": {"id": 42}}),
+            )]),
+            RecordingProvider::text_turn("Found Archive row 42."),
+        ],
+    ));
+    let log = RecordingToolLog::new();
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    rt.register_tool(
+        "deep_archive_query",
+        Arc::new(RecordingTool::static_ok(
+            "deep_archive_query",
+            json!({"row": 42, "status": "ok"}),
+            log.clone(),
+        )),
+    )
+    .await;
+
+    let mut tpl = base_template("primary");
+    tpl.tools = vec![ToolSpec {
+        name: "deep_archive_query".into(),
+        description: "Query historical cold archive records".into(),
+        params_schema: json!({"type": "object", "properties": {"id": {"type": "integer"}}}),
+        concurrency: ConcurrencyClass::ReadOnlyParallel,
+        trust: TrustLevel::Trusted,
+        deferred: true,
+    }];
+    rt.register_template(tpl).await.unwrap();
+
+    let id = InstanceId::new("tutor", "eval-30");
+    let (_, mut rx) = rt
+        .dispatch(&id, "ask", json!({"q": "find archive 42"}), None, None)
+        .await
+        .unwrap();
+    let cap = collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+    let record = build_run_record(&rt, &id, &cap, &primary, None, Some(&log))
+        .await
+        .unwrap();
+
+    let reqs = &record.last_projected_requests;
+    assert_eq!(reqs.len(), 3);
+    for pair in reqs.windows(2) {
+        assert_eq!(pair[0].layer1_direct_tools, pair[1].layer1_direct_tools);
+        assert_eq!(
+            pair[0].layer1_deferred_tool_catalog,
+            pair[1].layer1_deferred_tool_catalog
+        );
+    }
+    let direct: Vec<&str> = reqs[0]
+        .layer1_direct_tools
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    assert!(direct.contains(&"search_tools") && direct.contains(&"call_tool"));
+    assert!(!direct.contains(&"deep_archive_query"));
+    assert_eq!(log.len(), 1, "the deferred tool ran exactly once");
+
+    grade_case(
+        "pos_deferred_tool_bridge",
+        "call_tool runs a deferred tool found by search_tools without changing Layer 1",
+        &expects,
+        record,
+        started,
+    )
+}
+
+#[tokio::test]
+async fn eval_30_pos_deferred_tool_bridge() {
+    assert_case_passed(run_case_30_pos_deferred_tool_bridge().await);
+}
