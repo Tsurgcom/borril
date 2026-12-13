@@ -1938,7 +1938,6 @@ async fn drive_effects(
                 } else {
                     handles.provider.clone()
                 };
-                let utility_model = state.template.model_policy.utility.clone();
                 let cache_cold = prompt_cache_cold(
                     exec.last_model_call_ms,
                     now_epoch_ms(),
@@ -1946,9 +1945,13 @@ async fn drive_effects(
                         .capabilities(&conversation_model.model)
                         .default_cache_ttl_secs,
                 );
-                let reuse_cache = reason != CompactionReason::Overflow
-                    && !(cache_cold && utility_model.is_some());
-                let transcript_model = utility_model.unwrap_or_else(|| conversation_model.clone());
+                let reuse_cache = reason != CompactionReason::Overflow && !cache_cold;
+                let transcript_model = state
+                    .template
+                    .model_policy
+                    .utility
+                    .clone()
+                    .unwrap_or_else(|| conversation_model.clone());
                 let transcript_provider =
                     resolve_provider_for_id(&transcript_model.provider, handles).await;
                 let transcript_window = transcript_provider

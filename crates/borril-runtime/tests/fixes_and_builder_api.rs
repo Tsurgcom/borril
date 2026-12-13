@@ -176,6 +176,7 @@ struct FaultyStore {
     inner: Arc<SqliteStore>,
     busy_appends_left: AtomicUsize,
     fail_next_commit: AtomicBool,
+    idle_before_claim_ms: u64,
 }
 
 #[async_trait]
@@ -188,9 +189,14 @@ impl BorrilStore for FaultyStore {
         lease_ms: u64,
         now_ms: u64,
     ) -> Result<HydratedInstance, StoreError> {
-        self.inner
+        let mut hydrated = self
+            .inner
             .claim_and_hydrate(instance_id, owner_pid, owner_boot_id, lease_ms, now_ms)
-            .await
+            .await?;
+        hydrated.last_active_at_ms = hydrated
+            .last_active_at_ms
+            .map(|t| t.saturating_sub(self.idle_before_claim_ms));
+        Ok(hydrated)
     }
     async fn renew_lease_fenced(
         &self,
@@ -457,6 +463,7 @@ async fn c3_transient_busy_retries_and_io_error_releases_lease_cleanly() {
         inner: inner.clone(),
         busy_appends_left: AtomicUsize::new(2),
         fail_next_commit: AtomicBool::new(false),
+        idle_before_claim_ms: 0,
     });
 
     let provider = Arc::new(ScriptedProvider::new(
@@ -493,6 +500,108 @@ async fn c3_transient_busy_retries_and_io_error_releases_lease_cleanly() {
     let res3 = session.run("after db err").await.unwrap();
     assert_eq!(res3.text, "next-turn-works-immediately");
     rt.shutdown().await;
+}
+
+fn large_turn(text: &str) -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::TextDelta(text.into()),
+        ProviderEvent::Completed {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage {
+                input_tokens: 120,
+                output_tokens: 40,
+                ..Default::default()
+            },
+        },
+    ]
+}
+
+fn ends_with_summary_instruction(request: &borril_kernel::ProjectedRequest) -> bool {
+    request.layer3_messages.last().is_some_and(|m| {
+        m.blocks.iter().any(|b| {
+            matches!(b, borril_kernel::ProjectedBlock::Text { text } if text.starts_with("Context checkpoint"))
+        })
+    })
+}
+
+#[tokio::test]
+async fn cold_cache_compaction_summarizes_a_capped_transcript_instead_of_resending_history() {
+    for with_utility in [true, false] {
+        let store = Arc::new(FaultyStore {
+            inner: Arc::new(SqliteStore::open_in_memory().unwrap()),
+            busy_appends_left: AtomicUsize::new(0),
+            fail_next_commit: AtomicBool::new(false),
+            idle_before_claim_ms: 3_600_000,
+        });
+        let mut primary_script = vec![large_turn(
+            &"Orbital energy is conserved because gravity is a central force. ".repeat(12),
+        )];
+        if !with_utility {
+            primary_script.push(completed_turn("Summary written from the transcript."));
+        }
+        primary_script.push(completed_turn("Second answer after compaction."));
+        let primary = Arc::new(ScriptedProvider::new("primary", primary_script));
+        let utility = Arc::new(ScriptedProvider::new(
+            "utility",
+            vec![completed_turn("Summary written from the transcript.")],
+        ));
+
+        let mut agent = AgentDef::new("cold_compact")
+            .model("primary/main-1")
+            .budget_policy(BudgetPolicy {
+                max_context_tokens: 150,
+                compact_reserve_tokens: 50,
+                compact_keep_recent_tokens: 10,
+                compaction_enabled: true,
+                idle_evict_ms: 80,
+                ..Default::default()
+            });
+        if with_utility {
+            agent = agent.utility_model("utility/mini-1");
+        }
+        let rt = BorrilRuntime::builder()
+            .store(store)
+            .provider(primary.clone())
+            .provider(utility.clone())
+            .agent(agent)
+            .build()
+            .await
+            .unwrap();
+        let session = rt.session("cold_compact", "u1");
+        let id = session.instance_id().clone();
+
+        session.run("Explain orbital energy").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!rt.is_resident(&id).await, "the instance hibernated");
+
+        let second = session.run("Now derive escape velocity").await.unwrap();
+        assert_eq!(second.text, "Second answer after compaction.");
+
+        let insp = rt.inspect(&id).await.unwrap().expect("instance exists");
+        assert_eq!(
+            insp.compaction_summary.as_deref(),
+            Some("Summary written from the transcript.")
+        );
+        let primary_requests = primary.seen_requests();
+        assert!(
+            !primary_requests.iter().any(ends_with_summary_instruction),
+            "an expired cache never resends the whole history (with_utility={with_utility})"
+        );
+        let summarizer = if with_utility { &utility } else { &primary };
+        let transcript_cfg = summarizer
+            .seen_session_configs()
+            .into_iter()
+            .find(|c| c.cache_retention == borril_providers::CacheRetention::None)
+            .expect("the transcript request writes no cache");
+        assert_eq!(transcript_cfg.prompt_cache_key, None);
+        if with_utility {
+            assert_eq!(primary_requests.len(), 2);
+        } else {
+            assert_eq!(primary_requests.len(), 3);
+            assert!(primary_requests[1].layer1_direct_tools.is_empty());
+        }
+        rt.shutdown().await;
+    }
 }
 
 #[tokio::test]

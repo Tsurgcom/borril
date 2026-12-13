@@ -3,7 +3,7 @@ use crate::actor::{
     clear_speculative_reads, now_epoch_ms, run_tool_batch_with_speculative,
     spawn_model_stream_task,
 };
-use crate::compaction::{run_cached_compaction, run_compaction_summary};
+use crate::compaction::{CachedCompactionError, run_cached_compaction, run_compaction_summary};
 use crate::context::ActorContext;
 use crate::hooks::HookHandler;
 use crate::runtime::{RuntimeConfig, RuntimeInner};
@@ -14,9 +14,9 @@ use crate::telemetry::{
 use crate::tools::{OutputHygiene, ScopedToolRegistry, VerifierGateHandler};
 use crate::typed_tool::ApprovalPolicy;
 use borril_kernel::{
-    CancelReason, CancelScope, CoreProfile, Effect, Envelope, FailureCode, FrameLog, HostEvent,
-    InstanceId, InstanceState, KernelEvent, ResumeDecision, SenderRef, SpawnMode, TemplateSpec,
-    TokenUsage, TurnOutcome,
+    CancelReason, CancelScope, CompactionReason, CoreProfile, Effect, Envelope, FailureCode,
+    FrameLog, HostEvent, InstanceId, InstanceState, KernelEvent, ResumeDecision, SenderRef,
+    SpawnMode, TemplateSpec, TokenUsage, TurnOutcome,
 };
 use borril_providers::{CacheRetention, ModelProvider, PricingRegistry, SessionConfig};
 use serde_json::Value;
@@ -493,6 +493,7 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                     ));
                 }
                 Effect::CompactContext {
+                    reason,
                     new_checkpoint_seq,
                     entries_to_summarize,
                     previous_summary,
@@ -508,17 +509,21 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                     let conversation_provider =
                         resolve_child_provider(&runtime, &provider, &conversation_model.provider)
                             .await;
-                    let cached = run_cached_compaction(
-                        conversation_provider,
-                        SessionConfig {
-                            model: conversation_model.model.clone(),
-                            prompt_cache_key: Some(prompt_cache_key.clone()),
-                            cache_retention: CacheRetention::Standard,
-                        },
-                        request,
-                        child_cancel.child_token(),
-                    )
-                    .await;
+                    let cached = if reason == CompactionReason::Overflow {
+                        Err(CachedCompactionError::ContextOverflow)
+                    } else {
+                        run_cached_compaction(
+                            conversation_provider,
+                            SessionConfig {
+                                model: conversation_model.model.clone(),
+                                prompt_cache_key: Some(prompt_cache_key.clone()),
+                                cache_retention: CacheRetention::Standard,
+                            },
+                            request,
+                            child_cancel.child_token(),
+                        )
+                        .await
+                    };
                     let out = match cached {
                         Ok(out) => out,
                         Err(err) => {

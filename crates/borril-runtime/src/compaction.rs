@@ -21,7 +21,7 @@ const MAX_TOOL_ARGS_SNIPPET_CHARS: usize = 400;
 const MAX_TRANSCRIPT_ENTRY_CHARS: usize = 4_000;
 const MAX_FALLBACK_SUMMARY_CHARS: usize = 3_500;
 const MIN_COMPACTION_PROMPT_CHARS: usize = 48_000;
-const MAX_COMPACTION_PROMPT_CHARS: usize = 1_600_000;
+const MAX_COMPACTION_PROMPT_CHARS: usize = 300_000;
 const MAX_OVERFLOW_RETRIES: usize = 3;
 
 /// Why the cache-reusing summary request produced no summary.
@@ -708,9 +708,9 @@ mod tests {
             transcript_prompt_cap(Some(10_000)),
             MIN_COMPACTION_PROMPT_CHARS
         );
-        assert_eq!(transcript_prompt_cap(Some(200_000)), 400_000);
+        assert_eq!(transcript_prompt_cap(Some(100_000)), 200_000);
         assert_eq!(
-            transcript_prompt_cap(Some(2_000_000)),
+            transcript_prompt_cap(Some(1_000_000)),
             MAX_COMPACTION_PROMPT_CHARS
         );
     }
