@@ -570,7 +570,7 @@ fn extract_user_text(payload: &Value) -> String {
 const RECALL_OPEN: &str = "<recalled_memory>";
 const RECALL_CLOSE: &str = "</recalled_memory>";
 
-pub fn render_recalled_fragments(fragments: &[ContextFragment]) -> Option<String> {
+fn render_recalled_fragments(fragments: &[ContextFragment]) -> Option<String> {
     let body: Vec<&str> = fragments
         .iter()
         .map(|f| f.text.trim())

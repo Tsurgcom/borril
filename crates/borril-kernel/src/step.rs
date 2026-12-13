@@ -802,6 +802,14 @@ fn handle_model_completed(
     let draft = response
         .structured_output
         .unwrap_or_else(|| json!(response.text.clone().unwrap_or_default()));
+    finish_with_draft(state, draft, response.reasoning_blocks)
+}
+
+fn finish_with_draft(
+    state: &mut InstanceState,
+    draft: Value,
+    reasoning_blocks: Vec<crate::types::ReasoningBlock>,
+) -> Vec<Effect> {
     let (turn_id, port_id, has_gate, gate_attempt) = {
         let turn = state.active_turn.as_ref().unwrap();
         let has_gate = state
@@ -823,7 +831,7 @@ fn handle_model_completed(
             turn.activity_generation += 1;
             turn.phase = TurnPhase::CheckingPortGate {
                 draft_output: draft.clone(),
-                reasoning_blocks: response.reasoning_blocks,
+                reasoning_blocks,
             };
             turn.activity_generation
         };
@@ -836,7 +844,7 @@ fn handle_model_completed(
         }];
     }
 
-    commit_verified_output(state, turn_id, draft, response.reasoning_blocks)
+    commit_verified_output(state, turn_id, draft, reasoning_blocks)
 }
 
 fn refuse_final_completion_tool_calls(
@@ -844,7 +852,12 @@ fn refuse_final_completion_tool_calls(
     response: ModelResponse,
 ) -> Vec<Effect> {
     let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
-    let text = response.text.filter(|t| !t.trim().is_empty());
+    let draft = response.structured_output.or_else(|| {
+        response
+            .text
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| json!(t))
+    });
     let mut entries = vec![state.frame.push(
         turn_id.clone(),
         FrameEntryKind::AssistantToolCalls {
@@ -875,13 +888,8 @@ fn refuse_final_completion_tool_calls(
         fence: state.fence,
         entries,
     }];
-    match text {
-        Some(text) => effects.extend(commit_verified_output(
-            state,
-            turn_id,
-            json!(text),
-            Vec::new(),
-        )),
+    match draft {
+        Some(draft) => effects.extend(finish_with_draft(state, draft, Vec::new())),
         None => effects.extend(fail_active_turn(
             state,
             FailureCode::BudgetExhausted,
@@ -1745,6 +1753,8 @@ fn handle_model_failed(
             let turn = state.active_turn.as_mut().unwrap();
             if turn.model_retries < max {
                 turn.model_retries += 1;
+                turn.step_index = turn.step_index.saturating_sub(1);
+                state.tree_budget.refund();
                 turn.activity_generation += 1;
                 let exp_backoff = 1_000u64
                     .saturating_mul(1u64 << turn.model_retries.min(20))
@@ -1772,6 +1782,8 @@ fn handle_model_failed(
             let turn = state.active_turn.as_mut().unwrap();
             if turn.model_retries < max {
                 turn.model_retries += 1;
+                turn.step_index = turn.step_index.saturating_sub(1);
+                state.tree_budget.refund();
                 turn.activity_generation += 1;
                 let exp_backoff = 2_000u64
                     .saturating_mul(1u64 << turn.model_retries.min(20))
@@ -1799,6 +1811,8 @@ fn handle_model_failed(
             let turn = state.active_turn.as_mut().unwrap();
             if turn.model_retries < max {
                 turn.model_retries += 1;
+                turn.step_index = turn.step_index.saturating_sub(1);
+                state.tree_budget.refund();
                 turn.activity_generation += 1;
                 let backoff = 500u64
                     .saturating_mul(1u64 << turn.model_retries.min(20))

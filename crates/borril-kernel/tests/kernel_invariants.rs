@@ -923,6 +923,109 @@ fn invariant_10_root_final_completion_keeps_tools_and_refuses_calls() {
     )));
 }
 
+fn single_step_state(gated: bool) -> InstanceState {
+    let mut template = (*sample_template()).clone();
+    template.budget_policy.max_steps_per_turn = 1;
+    for port in &mut template.ports {
+        port.has_verifier_gate = gated;
+    }
+    InstanceState::new(
+        InstanceId::new("subject_tutor", "steps"),
+        Arc::new(template),
+        1,
+        Arc::new(ExecutionTreeBudget::new(10)),
+        false,
+    )
+}
+
+fn final_answer_with_tool_call(state: &mut InstanceState) -> Vec<Effect> {
+    let effects = step(state, KernelEvent::MailboxPop(sample_envelope("t1", "ask")));
+    let request_id = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::CallModel { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .expect("the last allowed step still calls the model");
+    step(
+        state,
+        KernelEvent::ModelCompleted {
+            request_id,
+            response: ModelResponse {
+                text: Some("Here is what I can say now.".into()),
+                structured_output: None,
+                tool_calls: vec![PendingToolCall::new("c1", "check_sympy", json!({}))],
+                reasoning_blocks: vec![],
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        },
+    )
+}
+
+#[test]
+fn invariant_10d_a_retried_model_call_does_not_use_up_a_step() {
+    let mut state = single_step_state(false);
+    let effects = step(
+        &mut state,
+        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
+    );
+    let request_id = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::CallModel { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .unwrap();
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelFailed {
+            request_id,
+            error: ModelError::TransientRateLimit {
+                retry_after_ms: Some(10),
+            },
+            now_ms: 1_000,
+        },
+    );
+    let generation = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::ScheduleBackoff { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .expect("rate limit schedules a retry");
+    let effects = step(
+        &mut state,
+        KernelEvent::BackoffElapsed {
+            turn_id: "t1".into(),
+            generation,
+        },
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::CallModel { .. })),
+        "the retry calls the model again instead of failing the turn"
+    );
+}
+
+#[test]
+fn invariant_10c_refused_final_answer_still_passes_the_port_gate() {
+    let mut state = single_step_state(true);
+    let effects = final_answer_with_tool_call(&mut state);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::RunPortGate { .. })),
+        "a gated port checks the final answer like any other"
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::CommitTurn { .. }))
+    );
+}
+
 #[test]
 fn invariant_10b_last_local_step_is_a_final_completion_not_a_silent_failure() {
     let mut template = (*sample_template()).clone();
