@@ -12,8 +12,9 @@ use crate::telemetry::{
 use crate::typed_tool::{ApprovalPolicy, FATAL_TOOL_ERROR_PREFIX};
 use async_trait::async_trait;
 use borril_kernel::{
-    ConcurrencyClass, ExecutableToolCall, GateVerdict, OnSteerPolicy, PendingInteraction,
-    SpawnMode, TemplateSpec, ToolExecutionOutcome, ToolSpec, TrustLevel,
+    CALL_TOOL_NAME, ConcurrencyClass, ExecutableToolCall, GateVerdict, OnSteerPolicy,
+    PendingInteraction, SEARCH_TOOLS_NAME, SpawnMode, TemplateSpec, ToolExecutionOutcome, ToolSpec,
+    TrustLevel, closest_name,
 };
 use futures::stream::{FuturesOrdered, StreamExt};
 use serde_json::{Value, json};
@@ -110,6 +111,10 @@ impl ScopedToolRegistry {
     }
 }
 
+const DEFAULT_SEARCH_LIMIT: usize = 8;
+const MAX_SEARCH_LIMIT: usize = 50;
+const MAX_LISTED_TOOL_NAMES: usize = 40;
+
 pub struct BorrilToolSearchHandler {
     deferred_specs: Arc<Vec<ToolSpec>>,
 }
@@ -123,14 +128,22 @@ impl BorrilToolSearchHandler {
 
     pub fn tool_spec() -> ToolSpec {
         ToolSpec {
-            name: "search_tools".into(),
-            description: "Discover and load full parameter schemas for deferred tools listed in <deferred_tools>.".into(),
+            name: SEARCH_TOOLS_NAME.into(),
+            description: format!(
+                "Find deferred tools listed in <deferred_tools> and get their parameter schemas. Search with keywords, or fetch exact tools with \"select:name1,name2\". Then run a tool with {CALL_TOOL_NAME}."
+            ),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Substring or keyword to filter deferred tools (empty returns all deferred tools)."
+                        "description": "Keywords describing the tool you need, or \"select:name1,name2\" to fetch tools by exact name. Empty lists deferred tools."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SEARCH_LIMIT,
+                        "description": "Most tools to return. Defaults to 8."
                     }
                 }
             }),
@@ -139,6 +152,141 @@ impl BorrilToolSearchHandler {
             deferred: false,
         }
     }
+
+    fn search(&self, query: &str, limit: usize) -> Value {
+        let query = query.trim();
+        if let Some(names) = query.strip_prefix("select:") {
+            return self.select(names);
+        }
+        let terms = search_terms(query);
+        let mut ranked: Vec<(u32, &ToolSpec)> = self
+            .deferred_specs
+            .iter()
+            .map(|spec| (search_score(spec, query, &terms), spec))
+            .filter(|(score, _)| terms.is_empty() || *score > 0)
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        let total_matches = ranked.len();
+        let tools: Vec<Value> = ranked
+            .into_iter()
+            .take(limit)
+            .map(|(_, spec)| describe_deferred(spec))
+            .collect();
+        if tools.is_empty() {
+            return json!({
+                "tools": [],
+                "count": 0,
+                "message": format!(
+                    "No deferred tool matches '{query}'. Try other words, or fetch tools by name with select:<name>. Deferred tools include: {}.",
+                    self.sample_names()
+                ),
+            });
+        }
+        let mut out = json!({
+            "tools": tools,
+            "count": tools.len(),
+            "usage": run_hint(),
+        });
+        if total_matches > tools.len() {
+            out["more_matches"] = json!(total_matches - tools.len());
+        }
+        out
+    }
+
+    fn select(&self, names: &str) -> Value {
+        let mut tools = Vec::new();
+        let mut missing = Vec::new();
+        for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            match self.deferred_specs.iter().find(|s| s.name == name) {
+                Some(spec) => tools.push(describe_deferred(spec)),
+                None => {
+                    let hint =
+                        closest_name(name, self.deferred_specs.iter().map(|s| s.name.as_str()))
+                            .map(|n| format!("{name} (did you mean {n}?)"))
+                            .unwrap_or_else(|| name.to_string());
+                    missing.push(hint);
+                }
+            }
+        }
+        let mut out = json!({
+            "tools": tools,
+            "count": tools.len(),
+            "usage": run_hint(),
+        });
+        if !missing.is_empty() {
+            out["not_found"] = json!(missing);
+            out["message"] = json!(format!(
+                "Not deferred tools: {}. Deferred tools include: {}.",
+                missing.join(", "),
+                self.sample_names()
+            ));
+        }
+        out
+    }
+
+    fn sample_names(&self) -> String {
+        let mut names: Vec<&str> = self
+            .deferred_specs
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        names.sort_unstable();
+        list_names(&names, 12)
+    }
+}
+
+fn run_hint() -> String {
+    format!(
+        "Run a tool with {CALL_TOOL_NAME}: {{\"name\": \"<tool>\", \"arguments\": {{...its parameters}}}}."
+    )
+}
+
+fn describe_deferred(spec: &ToolSpec) -> Value {
+    json!({
+        "name": spec.name,
+        "description": spec.description,
+        "parameters": spec.params_schema,
+    })
+}
+
+fn search_terms(query: &str) -> Vec<String> {
+    query
+        .split(|c: char| c.is_whitespace() || c == '_' || c == '-' || c == ',' || c == '.')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn search_score(spec: &ToolSpec, query: &str, terms: &[String]) -> u32 {
+    let name = spec.name.to_ascii_lowercase();
+    let name_words = search_terms(&name);
+    let description = spec.description.to_ascii_lowercase();
+    let description_words = search_terms(&description);
+    let mut score = 0;
+    if !query.is_empty() && name == query.to_ascii_lowercase() {
+        score += 20;
+    }
+    for term in terms {
+        if name_words.iter().any(|w| w == term) {
+            score += 6;
+        } else if name.contains(term.as_str()) {
+            score += 3;
+        }
+        if description_words.iter().any(|w| w == term) {
+            score += 2;
+        } else if description.contains(term.as_str()) {
+            score += 1;
+        }
+    }
+    score
+}
+
+fn list_names(names: &[&str], cap: usize) -> String {
+    if names.len() <= cap {
+        return names.join(", ");
+    }
+    format!("{} and {} more", names[..cap].join(", "), names.len() - cap)
 }
 
 #[async_trait]
@@ -149,29 +297,13 @@ impl ToolHandler for BorrilToolSearchHandler {
         args: Value,
         _approved: bool,
     ) -> ToolExecutionOutcome {
-        let q = args
-            .get("query")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let matches: Vec<Value> = self
-            .deferred_specs
-            .iter()
-            .filter(|t| {
-                q.is_empty()
-                    || t.name.to_ascii_lowercase().contains(&q)
-                    || t.description.to_ascii_lowercase().contains(&q)
-            })
-            .map(|t| {
-                json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.params_schema,
-                })
-            })
-            .collect();
-        let out = json!({ "tools": matches, "count": matches.len() });
+        let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| (n as usize).clamp(1, MAX_SEARCH_LIMIT))
+            .unwrap_or(DEFAULT_SEARCH_LIMIT);
+        let out = self.search(query, limit);
         let raw_byte_len = out.to_string().len();
         ToolExecutionOutcome::Ok {
             content: out,
@@ -179,6 +311,113 @@ impl ToolHandler for BorrilToolSearchHandler {
             profile_patch: None,
         }
     }
+}
+
+pub struct BorrilCallToolHandler;
+
+impl BorrilCallToolHandler {
+    pub fn tool_spec() -> ToolSpec {
+        ToolSpec {
+            name: CALL_TOOL_NAME.into(),
+            description: format!(
+                "Run a deferred tool listed in <deferred_tools>. Get its parameter schema with {SEARCH_TOOLS_NAME} first, then pass the tool's name and its parameters."
+            ),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Exact name of the deferred tool to run."
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "The deferred tool's parameters, matching the schema search_tools returned."
+                    }
+                },
+                "required": ["name", "arguments"]
+            }),
+            concurrency: ConcurrencyClass::Exclusive,
+            trust: TrustLevel::Trusted,
+            deferred: false,
+        }
+    }
+}
+
+#[async_trait]
+impl ToolHandler for BorrilCallToolHandler {
+    async fn execute(
+        &self,
+        _ctx: &ActorContext,
+        args: Value,
+        _approved: bool,
+    ) -> ToolExecutionOutcome {
+        let target = args.get("name").and_then(Value::as_str).unwrap_or("");
+        ToolExecutionOutcome::Error {
+            message: format!(
+                "{CALL_TOOL_NAME} could not run '{target}'. Use {SEARCH_TOOLS_NAME} to find deferred tools and their parameters."
+            ),
+        }
+    }
+}
+
+fn lookup_handler(
+    registry: &ScopedToolRegistry,
+    opts: &ToolBatchOptions,
+    name: &str,
+) -> Result<Arc<dyn ToolHandler>, String> {
+    registry
+        .get(name)
+        .cloned()
+        .ok_or_else(|| unknown_tool_message(name, registry, &opts.tool_specs))
+}
+
+fn unknown_tool_message(
+    name: &str,
+    registry: &ScopedToolRegistry,
+    specs: &HashMap<String, ToolSpec>,
+) -> String {
+    if specs.contains_key(name) {
+        return format!("Tool '{name}' is not available in this session.");
+    }
+    let mut direct: Vec<&str> = if specs.is_empty() {
+        registry.handlers.keys().map(String::as_str).collect()
+    } else {
+        specs
+            .values()
+            .filter(|s| !s.deferred)
+            .map(|s| s.name.as_str())
+            .collect()
+    };
+    direct.sort_unstable();
+    let has_deferred = specs.values().any(|s| s.deferred);
+    let candidates = direct.iter().copied().chain(
+        specs
+            .values()
+            .filter(|s| s.deferred)
+            .map(|s| s.name.as_str()),
+    );
+    let mut message = format!("Tool '{name}' does not exist.");
+    if let Some(close) = closest_name(name, candidates) {
+        if specs.get(close).is_some_and(|s| s.deferred) {
+            message.push_str(&format!(
+                " Did you mean '{close}'? It is a deferred tool: run it with {CALL_TOOL_NAME}."
+            ));
+        } else {
+            message.push_str(&format!(" Did you mean '{close}'?"));
+        }
+    }
+    if !direct.is_empty() {
+        message.push_str(&format!(
+            " Available tools: {}.",
+            list_names(&direct, MAX_LISTED_TOOL_NAMES)
+        ));
+    }
+    if has_deferred {
+        message.push_str(&format!(
+            " More tools can be found with {SEARCH_TOOLS_NAME}."
+        ));
+    }
+    message
 }
 
 pub struct BorrilSpawnSubagentHandler {
@@ -839,7 +1078,7 @@ pub async fn execute_tool_batch_with_options(
                 results.extend(seg_res);
             }
             let one = run_single_tool_call(
-                registry.get(&call.tool_name).cloned(),
+                lookup_handler(registry, &opts, &call.tool_name),
                 store.clone(),
                 hygiene.clone(),
                 hooks.clone(),
@@ -892,7 +1131,7 @@ async fn run_parallel_segment(
 ) -> Vec<(String, ToolExecutionOutcome)> {
     let mut ordered = FuturesOrdered::new();
     for call in calls {
-        let handler = registry.get(&call.tool_name).cloned();
+        let handler = lookup_handler(registry, opts, &call.tool_name);
         ordered.push_back(run_single_tool_call(
             handler,
             store.clone(),
@@ -915,7 +1154,7 @@ async fn run_parallel_segment(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_single_tool_call(
-    handler: Option<Arc<dyn ToolHandler>>,
+    handler: Result<Arc<dyn ToolHandler>, String>,
     store: Arc<dyn BorrilStore>,
     hygiene: Arc<OutputHygiene>,
     hooks: Option<Arc<dyn HookHandler>>,
@@ -942,41 +1181,41 @@ async fn run_single_tool_call(
         });
     }
 
-    let Some(handler) = handler else {
-        let message = format!(
-            "tool '{}' is not permitted in this Instance's ScopedToolRegistry",
-            call.tool_name
-        );
-        finish_tool_telemetry(
-            &store,
-            telemetry.as_ref(),
-            opts.event_bus.as_ref(),
-            &hygiene,
-            &call_ctx,
-            &call.tool_name,
-            &call.call_id,
-            &item_id,
-            &redacted_initial_args,
-            opts.step_index,
-            start_ns,
-            started,
-            now_ms,
-            &ToolExecutionOutcome::Error {
-                message: message.clone(),
-            },
-        )
-        .await;
-        return (call.call_id, ToolExecutionOutcome::Error { message });
+    let handler = match handler {
+        Ok(handler) => handler,
+        Err(message) => {
+            finish_tool_telemetry(
+                &store,
+                telemetry.as_ref(),
+                opts.event_bus.as_ref(),
+                &hygiene,
+                &call_ctx,
+                &call.tool_name,
+                &call.call_id,
+                &item_id,
+                &redacted_initial_args,
+                opts.step_index,
+                start_ns,
+                started,
+                now_ms,
+                &ToolExecutionOutcome::Error {
+                    message: message.clone(),
+                },
+            )
+            .await;
+            return (call.call_id, ToolExecutionOutcome::Error { message });
+        }
     };
 
     let schema_err = if let Some(spec) = opts.tool_specs.get(&call.tool_name) {
         validate_json_schema(&spec.params_schema, &call.args)
             .err()
-            .map(|errs| format_validation_error(&call.tool_name, &errs))
+            .map(|errs| format_validation_error(&call.tool_name, &errs, &call.args))
     } else if call.args.get("_truncated_raw").is_some() {
         Some(format_validation_error(
             &call.tool_name,
             &["malformed or truncated JSON arguments; please re-send valid JSON".into()],
+            &call.args,
         ))
     } else {
         None
@@ -1319,5 +1558,120 @@ pub async fn run_cancellable_tool_with_timeout(
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deferred(name: &str, description: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            description: description.into(),
+            params_schema: json!({"type": "object", "properties": {"id": {"type": "integer"}}}),
+            concurrency: ConcurrencyClass::ReadOnlyParallel,
+            trust: TrustLevel::Trusted,
+            deferred: true,
+        }
+    }
+
+    fn handler() -> BorrilToolSearchHandler {
+        BorrilToolSearchHandler::new(vec![
+            deferred("calendar_create_event", "Create a calendar event"),
+            deferred("crm_update_deal", "Change the stage of a sales deal"),
+            deferred("crm_lookup", "Read a deal and its notes"),
+            deferred("send_email", "Send an email to a contact"),
+            deferred("archive_query", "Query cold archive records"),
+        ])
+    }
+
+    fn names(out: &Value) -> Vec<String> {
+        out["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn search_ranks_name_word_hits_above_description_hits() {
+        let out = handler().search("update deal", 8);
+        let found = names(&out);
+        assert_eq!(found[0], "crm_update_deal");
+        assert!(found.contains(&"crm_lookup".to_string()));
+        assert!(!found.contains(&"send_email".to_string()));
+        assert!(out["tools"][0]["parameters"]["properties"]["id"].is_object());
+        assert!(out["usage"].as_str().unwrap().contains("call_tool"));
+    }
+
+    #[test]
+    fn search_treats_separators_as_word_breaks() {
+        assert_eq!(names(&handler().search("send-email", 8))[0], "send_email");
+        assert_eq!(names(&handler().search("crm_lookup", 8))[0], "crm_lookup");
+        assert_eq!(
+            names(&handler().search("Calendar", 8))[0],
+            "calendar_create_event"
+        );
+    }
+
+    #[test]
+    fn search_respects_limit_and_reports_more_matches() {
+        let out = handler().search("crm", 1);
+        assert_eq!(names(&out), vec!["crm_lookup"]);
+        assert_eq!(out["more_matches"], 1);
+        assert_eq!(names(&handler().search("", 2)).len(), 2);
+    }
+
+    #[test]
+    fn select_fetches_exact_tools_and_flags_unknown_names() {
+        let out = handler().search("select:send_email, crm_lookpu", 8);
+        assert_eq!(names(&out), vec!["send_email"]);
+        assert_eq!(out["not_found"][0], "crm_lookpu (did you mean crm_lookup?)");
+    }
+
+    #[test]
+    fn search_without_matches_lists_some_deferred_tools() {
+        let out = handler().search("kubernetes", 8);
+        assert_eq!(out["count"], 0);
+        let message = out["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("No deferred tool matches 'kubernetes'."),
+            "{message}"
+        );
+        assert!(
+            message.contains("archive_query, calendar_create_event"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn unknown_tool_message_suggests_and_lists_tools() {
+        let registry = ScopedToolRegistry {
+            handlers: Arc::new(HashMap::new()),
+        };
+        let mut specs = HashMap::new();
+        for spec in [
+            deferred("send_email", "Send an email"),
+            ToolSpec {
+                deferred: false,
+                ..deferred("read_file", "Read a file")
+            },
+            ToolSpec {
+                deferred: false,
+                ..deferred("write_file", "Write a file")
+            },
+        ] {
+            specs.insert(spec.name.clone(), spec);
+        }
+        assert_eq!(
+            unknown_tool_message("read_flie", &registry, &specs),
+            "Tool 'read_flie' does not exist. Did you mean 'read_file'? Available tools: read_file, write_file. More tools can be found with search_tools."
+        );
+        assert_eq!(
+            unknown_tool_message("deploy", &registry, &HashMap::new()),
+            "Tool 'deploy' does not exist."
+        );
     }
 }

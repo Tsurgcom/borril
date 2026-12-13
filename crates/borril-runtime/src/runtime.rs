@@ -20,15 +20,15 @@ use crate::subagent::{
 };
 use crate::telemetry::TelemetryExporter;
 use crate::tools::{
-    BorrilLoadSkillHandler, BorrilReadArtifactHandler, BorrilSpawnSubagentHandler,
-    BorrilToolSearchHandler, BorrilVaultRecallHandler, DEFAULT_HOOK_TIMEOUT,
-    DEFAULT_MAX_TOOL_ERROR_BYTES, DEFAULT_TOOL_TIMEOUT, OutputHygiene, ScopedToolRegistry,
-    ToolHandler, VerifierGateHandler,
+    BorrilCallToolHandler, BorrilLoadSkillHandler, BorrilReadArtifactHandler,
+    BorrilSpawnSubagentHandler, BorrilToolSearchHandler, BorrilVaultRecallHandler,
+    DEFAULT_HOOK_TIMEOUT, DEFAULT_MAX_TOOL_ERROR_BYTES, DEFAULT_TOOL_TIMEOUT, OutputHygiene,
+    ScopedToolRegistry, ToolHandler, VerifierGateHandler,
 };
 use crate::typed_tool::{ApprovalPolicy, Tool, ToolRegistrationMeta, TypedToolAdapter};
 use borril_kernel::{
-    CancelReason, CancelScope, ContentPart, Envelope, FrameEntry, InstanceId, ResumeDecision,
-    SenderRef, SpawnMode, SteerMessage, TemplateSpec, ToolSpec,
+    CALL_TOOL_NAME, CancelReason, CancelScope, ContentPart, Envelope, FrameEntry, InstanceId,
+    ResumeDecision, SEARCH_TOOLS_NAME, SenderRef, SpawnMode, SteerMessage, TemplateSpec, ToolSpec,
 };
 use borril_providers::{
     ModelCatalog, ModelPricing, ModelProvider, PricingEntry, PricingRegistry, ProviderCapabilities,
@@ -1200,12 +1200,22 @@ impl BorrilRuntime {
             .filter(|t| t.deferred)
             .cloned()
             .collect();
-        if !deferred_specs.is_empty() && !template.tools.iter().any(|t| t.name == "search_tools") {
-            template.tools.push(BorrilToolSearchHandler::tool_spec());
-            builtins.insert(
-                "search_tools".into(),
-                Arc::new(BorrilToolSearchHandler::new(deferred_specs)),
-            );
+        if !deferred_specs.is_empty() {
+            if template.tools.iter().any(|t| t.name == CALL_TOOL_NAME) {
+                return Err(RuntimeError::Validation(format!(
+                    "template '{}' has deferred tools and conflicts with built-in tool '{CALL_TOOL_NAME}'",
+                    template.id
+                )));
+            }
+            if !template.tools.iter().any(|t| t.name == SEARCH_TOOLS_NAME) {
+                template.tools.push(BorrilToolSearchHandler::tool_spec());
+                builtins.insert(
+                    SEARCH_TOOLS_NAME.into(),
+                    Arc::new(BorrilToolSearchHandler::new(deferred_specs)),
+                );
+            }
+            template.tools.push(BorrilCallToolHandler::tool_spec());
+            builtins.insert(CALL_TOOL_NAME.into(), Arc::new(BorrilCallToolHandler));
         }
 
         if !template.available_skills.is_empty()

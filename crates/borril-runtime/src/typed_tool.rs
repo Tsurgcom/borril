@@ -281,15 +281,15 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
     ) -> ToolExecutionOutcome {
         if let Err(errors) = validate_json_schema(&self.schema, &args) {
             return ToolExecutionOutcome::Error {
-                message: format_validation_error(self.tool.name(), &errors),
+                message: format_validation_error(self.tool.name(), &errors, &args),
             };
         }
 
-        let typed_args: T::Args = match serde_json::from_value(args) {
+        let typed_args: T::Args = match T::Args::deserialize(&args) {
             Ok(parsed) => parsed,
             Err(e) => {
                 return ToolExecutionOutcome::Error {
-                    message: format!("invalid arguments for tool '{}': {e}", self.tool.name()),
+                    message: format_validation_error(self.tool.name(), &[e.to_string()], &args),
                 };
             }
         };

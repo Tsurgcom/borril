@@ -501,7 +501,7 @@ pub fn render_layer1_system(req: &ProjectedRequest) -> String {
     }
 
     if !req.layer1_deferred_tool_catalog.is_empty() {
-        out.push_str("\n\n<deferred_tools>\nThe following tools are available on demand via `search_tools`:\n");
+        out.push_str("\n\n<deferred_tools>\nThese tools are not loaded yet. To use one, call `search_tools` to get its parameter schema, then run it with `call_tool`, passing its `name` and `arguments`:\n");
         for (name, desc) in &req.layer1_deferred_tool_catalog {
             out.push_str(&format!("- {name}: {desc}\n"));
         }

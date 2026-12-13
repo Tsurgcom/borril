@@ -17,11 +17,48 @@ pub fn validate_json_schema(schema: &Value, instance: &Value) -> Result<(), Vec<
     }
 }
 
-pub fn format_validation_error(tool_name: &str, errors: &[String]) -> String {
+const MAX_ECHOED_ARGS_BYTES: usize = 1024;
+
+/// Formats schema validation errors into the tool error the model sees.
+///
+/// The message lists each failing path and echoes the arguments the model sent,
+/// truncated to about 1 KB, so the model can correct the call.
+///
+/// # Examples
+///
+/// ```
+/// use borril_runtime::format_validation_error;
+/// use serde_json::json;
+///
+/// let msg = format_validation_error(
+///     "read_file",
+///     &["missing required property 'path'".into()],
+///     &json!({"file": "a.rs"}),
+/// );
+/// assert!(msg.starts_with("invalid arguments for tool 'read_file': missing required property 'path'"));
+/// assert!(msg.ends_with("Received arguments: {\"file\":\"a.rs\"}"));
+/// ```
+pub fn format_validation_error(tool_name: &str, errors: &[String], received: &Value) -> String {
+    let echoed = match received.get("_truncated_raw") {
+        Some(Value::String(raw)) => raw.clone(),
+        _ => received.to_string(),
+    };
     format!(
-        "invalid arguments for tool '{tool_name}': {}",
-        errors.join("; ")
+        "invalid arguments for tool '{tool_name}': {}\nReceived arguments: {}",
+        errors.join("; "),
+        truncate_echo(&echoed, MAX_ECHOED_ARGS_BYTES)
     )
+}
+
+fn truncate_echo(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut cut = max_bytes;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}... ({} more bytes)", &text[..cut], text.len() - cut)
 }
 
 fn resolve_ref<'a>(root: &'a Value, ref_str: &str) -> Option<&'a Value> {
@@ -386,6 +423,29 @@ mod tests {
         )
         .unwrap_err();
         assert!(bad_nested.iter().any(|e| e.contains("nested.count")));
+    }
+
+    #[test]
+    fn validation_error_echoes_received_arguments_truncated() {
+        let msg = format_validation_error(
+            "t",
+            &["a: expected string".into(), "b: missing".into()],
+            &json!({"a": 1}),
+        );
+        assert_eq!(
+            msg,
+            "invalid arguments for tool 't': a: expected string; b: missing\nReceived arguments: {\"a\":1}"
+        );
+
+        let big = json!({"body": "é".repeat(2_000)});
+        let msg = format_validation_error("t", &["x".into()], &big);
+        let echoed = msg.split("Received arguments: ").nth(1).unwrap();
+        assert!(echoed.len() < 1_100, "{}", echoed.len());
+        assert!(echoed.ends_with("more bytes)"));
+
+        let raw =
+            format_validation_error("t", &["x".into()], &json!({"_truncated_raw": "{\"a\":"}));
+        assert!(raw.ends_with("Received arguments: {\"a\":"));
     }
 
     #[test]
