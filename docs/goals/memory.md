@@ -8,7 +8,7 @@ A personal agent remembers its user across visits, correctly, and forgets on req
 - Support deletion and export per user, and confirm that deletion also removes recall.
 - Add provenance, consent and conflict handling before the model may write learned memory in a managed product.
 - Add hybrid vector and keyword search to the vault, with expiry.
-- Flush unsaved memory before sealing, and abort the seal if the flush fails.
+- Flush unsaved memory before compacting, and abort the compaction if the flush fails.
 
 ## Why
 

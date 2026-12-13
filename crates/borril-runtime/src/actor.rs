@@ -403,7 +403,7 @@ pub enum ActorCommand {
     Prewarm {
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
-    IdleSeal {
+    IdleCompaction {
         port_id: String,
         use_fallback: bool,
         cache_expires_at_ms: u64,
@@ -660,9 +660,9 @@ enum CompactionTaskOutcome {
 
 const PROMPT_CACHE_EXPIRY_MARGIN_MS: u64 = 30_000;
 
-pub(crate) const IDLE_SEAL_MISSED_MARGIN_MS: u64 = 10_000;
+pub(crate) const IDLE_COMPACTION_MISSED_MARGIN_MS: u64 = 10_000;
 
-fn idle_seal_deadline(last_model_call_ms: u64, ttl_secs: u32) -> (u64, u64) {
+fn idle_compaction_deadline(last_model_call_ms: u64, ttl_secs: u32) -> (u64, u64) {
     let ttl_ms = u64::from(ttl_secs) * 1_000;
     let cache_expires_at_ms = last_model_call_ms.saturating_add(ttl_ms);
     let lead_ms = (ttl_ms / 5).clamp(15_000, 60_000);
@@ -701,7 +701,7 @@ struct ActorExecutionState {
     instance_tainted: bool,
     pending_mailbox_item: Option<crate::store::QueuedMailboxItem>,
     pending_commands: std::collections::VecDeque<ActorCommand>,
-    idle_seal_maybe_stored: bool,
+    idle_compaction_maybe_stored: bool,
 }
 
 impl ActorExecutionState {
@@ -728,7 +728,7 @@ impl ActorExecutionState {
             instance_tainted: initially_tainted,
             pending_mailbox_item: None,
             pending_commands: std::collections::VecDeque::new(),
-            idle_seal_maybe_stored: true,
+            idle_compaction_maybe_stored: true,
         }
     }
 
@@ -1378,13 +1378,13 @@ async fn start_mailbox_turn(
     cleanup: &mut ResidentPanicCleanup,
     cmd_rx: &mut mpsc::Receiver<ActorCommand>,
 ) -> bool {
-    if exec.idle_seal_maybe_stored {
-        match handles.store.clear_idle_seal(&state.id).await {
-            Ok(()) => exec.idle_seal_maybe_stored = false,
+    if exec.idle_compaction_maybe_stored {
+        match handles.store.clear_idle_compaction(&state.id).await {
+            Ok(()) => exec.idle_compaction_maybe_stored = false,
             Err(err) => tracing::warn!(
                 instance_id = %state.id.canonical(),
                 error = %err,
-                "could not clear the idle seal deadline"
+                "could not clear the idle compaction deadline"
             ),
         }
     }
@@ -1631,18 +1631,20 @@ async fn handle_actor_command(
             state.idle_since_ms = Some(now_epoch_ms());
             false
         }
-        ActorCommand::IdleSeal {
+        ActorCommand::IdleCompaction {
             port_id,
             use_fallback,
             cache_expires_at_ms,
             ..
         } => {
-            if now_epoch_ms().saturating_add(IDLE_SEAL_MISSED_MARGIN_MS) >= cache_expires_at_ms {
+            if now_epoch_ms().saturating_add(IDLE_COMPACTION_MISSED_MARGIN_MS)
+                >= cache_expires_at_ms
+            {
                 return false;
             }
             let effects = borril_kernel::step(
                 state,
-                KernelEvent::IdleSealDue {
+                KernelEvent::IdleCompactionDue {
                     port_id,
                     use_fallback,
                 },
@@ -1954,7 +1956,7 @@ async fn drive_effects(
                     c.cancel();
                 }
             }
-            Effect::ArmIdleSeal {
+            Effect::ArmIdleCompaction {
                 fence,
                 port_id,
                 use_fallback,
@@ -1971,12 +1973,14 @@ async fn drive_effects(
                 } else {
                     handles.provider.clone()
                 };
-                let Some(ttl_secs) = provider.capabilities(&model.model).idle_seal_ttl_secs else {
+                let Some(ttl_secs) = provider.capabilities(&model.model).idle_compaction_ttl_secs
+                else {
                     continue;
                 };
-                let (due_at_ms, cache_expires_at_ms) = idle_seal_deadline(last_call_ms, ttl_secs);
+                let (due_at_ms, cache_expires_at_ms) =
+                    idle_compaction_deadline(last_call_ms, ttl_secs);
                 let res = retry_store_op(|| {
-                    handles.store.arm_idle_seal_fenced(
+                    handles.store.arm_idle_compaction_fenced(
                         &state.id,
                         fence,
                         due_at_ms,
@@ -1988,7 +1992,7 @@ async fn drive_effects(
                 })
                 .await;
                 match res {
-                    Ok(()) => exec.idle_seal_maybe_stored = true,
+                    Ok(()) => exec.idle_compaction_maybe_stored = true,
                     Err(StoreError::FenceLost {
                         expected, observed, ..
                     }) => {
@@ -2002,7 +2006,7 @@ async fn drive_effects(
                         tracing::warn!(
                             instance_id = %state.id.canonical(),
                             error = %err,
-                            "could not arm the idle seal"
+                            "could not arm idle compaction"
                         );
                     }
                 }

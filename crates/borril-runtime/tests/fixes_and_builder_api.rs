@@ -14,10 +14,11 @@ use borril_runtime::hooks::{
 };
 use borril_runtime::prelude::*;
 use borril_runtime::{
-    ActorContext, ArtifactRecord, BorrilStore, DueIdleSeal, DurableEventRecord, EnqueueResult,
-    FenceScrubber, HydratedInstance, InstanceInspection, InstanceListQuery, LiveStreamItem,
-    MetricsQuery, MetricsSummary, StoreError, SubagentRequest, TelemetryExporter, ToolHandler,
-    TraceQuery, TraceRecord, VaultEntry, deterministic_fallback_digest, run_compaction_summary,
+    ActorContext, ArtifactRecord, BorrilStore, DueIdleCompaction, DurableEventRecord,
+    EnqueueResult, FenceScrubber, HydratedInstance, InstanceInspection, InstanceListQuery,
+    LiveStreamItem, MetricsQuery, MetricsSummary, StoreError, SubagentRequest, TelemetryExporter,
+    ToolHandler, TraceQuery, TraceRecord, VaultEntry, deterministic_fallback_digest,
+    run_compaction_summary,
 };
 use futures::stream::{self, BoxStream};
 use serde::Deserialize;
@@ -65,7 +66,7 @@ fn mock_caps() -> ProviderCapabilities {
         supports_ws_continuation: false,
         cache_mode: CacheMode::ImplicitPrefix,
         default_cache_ttl_secs: 300,
-        idle_seal_ttl_secs: Some(300),
+        idle_compaction_ttl_secs: Some(300),
         max_cache_breakpoints: 4,
         supports_mid_convo_system_deltas: false,
         supports_incremental_tools: false,
@@ -183,7 +184,7 @@ struct FaultyStore {
 #[async_trait]
 impl BorrilStore for FaultyStore {
     #[allow(clippy::too_many_arguments)]
-    async fn arm_idle_seal_fenced(
+    async fn arm_idle_compaction_fenced(
         &self,
         instance_id: &InstanceId,
         expected_fence: u64,
@@ -194,7 +195,7 @@ impl BorrilStore for FaultyStore {
         now_ms: u64,
     ) -> Result<(), StoreError> {
         self.inner
-            .arm_idle_seal_fenced(
+            .arm_idle_compaction_fenced(
                 instance_id,
                 expected_fence,
                 due_at_ms,
@@ -206,16 +207,16 @@ impl BorrilStore for FaultyStore {
             .await
     }
 
-    async fn clear_idle_seal(&self, instance_id: &InstanceId) -> Result<(), StoreError> {
-        self.inner.clear_idle_seal(instance_id).await
+    async fn clear_idle_compaction(&self, instance_id: &InstanceId) -> Result<(), StoreError> {
+        self.inner.clear_idle_compaction(instance_id).await
     }
 
-    async fn take_due_idle_seals(
+    async fn take_due_idle_compactions(
         &self,
         now_ms: u64,
         limit: usize,
-    ) -> Result<Vec<DueIdleSeal>, StoreError> {
-        self.inner.take_due_idle_seals(now_ms, limit).await
+    ) -> Result<Vec<DueIdleCompaction>, StoreError> {
+        self.inner.take_due_idle_compactions(now_ms, limit).await
     }
 
     async fn claim_and_hydrate(
@@ -1883,7 +1884,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
         uuid::Uuid::new_v4().simple()
     ));
     let store_full = SqliteStore::open_file(&tmp).unwrap();
-    assert_eq!(store_full.schema_version().await.unwrap(), 5);
+    assert_eq!(store_full.schema_version().await.unwrap(), 6);
     assert_eq!(store_full.synchronous_mode().await.unwrap(), 2);
     drop(store_full);
 

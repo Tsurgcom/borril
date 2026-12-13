@@ -5,7 +5,7 @@
 Make one honest, reproducible claim: on a named workload, Borril completes verified work faster or cheaper than Pi, Hermes Agent and Codex, and recovers from interruptions.
 
 - Run matched-model comparisons (same model snapshots, effort, tools, task image and limits) separately from each harness's native defaults.
-- Use pinned Terminal-Bench and SWE-bench Pro releases, plus sealed Borril tasks for cumulative edits, approval and resume, duplicate delivery and handoffs.
+- Use pinned Terminal-Bench and SWE-bench Pro releases, plus held-out Borril tasks for cumulative edits, approval and resume, duplicate delivery and handoffs.
 - Grade the final state with a grader the agent can't edit, and inject faults around claims, effect dispatch, commits and reconnection.
 - Compare a single agent with delegation at the same total budget.
 

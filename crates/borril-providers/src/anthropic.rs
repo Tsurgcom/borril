@@ -146,12 +146,13 @@ impl ModelProvider for AnthropicMessagesProvider {
 
     fn capabilities(&self, model: &str) -> ProviderCapabilities {
         let info = self.catalog.resolve_model(Some(&self.config.id), model);
-        let (default_cache_ttl_secs, idle_seal_ttl_secs) = self.catalog.cache_ttls(&self.config.id);
+        let (default_cache_ttl_secs, idle_compaction_ttl_secs) =
+            self.catalog.cache_ttls(&self.config.id);
         ProviderCapabilities {
             supports_ws_continuation: false,
             cache_mode: CacheMode::ExplicitBreakpoints,
             default_cache_ttl_secs,
-            idle_seal_ttl_secs,
+            idle_compaction_ttl_secs,
             max_cache_breakpoints: 4,
             supports_mid_convo_system_deltas: info.capabilities.mid_convo_system,
             supports_incremental_tools: true,

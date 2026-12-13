@@ -29,7 +29,7 @@
     "max_cache_breakpoints": 4,
     "utility_model": "claude-haiku-5-5",
     "cache_ttl_secs": 300,
-    "idle_seal_ttl_secs": 300
+    "idle_compaction_ttl_secs": 300
    },
    "model_defaults": {
     "context_window": 1000000,
@@ -622,7 +622,7 @@
     "max_tokens_field": "max_completion_tokens",
     "utility_model": "gpt-6-luna",
     "cache_ttl_secs": 1800,
-    "idle_seal_ttl_secs": 1800
+    "idle_compaction_ttl_secs": 1800
    },
    "model_defaults": {
     "capabilities": {

@@ -3927,7 +3927,7 @@ fn invariant_15e_overflow_cancels_an_unfinished_background_compaction() {
     assert_eq!(s.checkpoint_seq, 0);
 }
 
-fn idle_seal_instance(is_child: bool, min_tokens: Option<u32>) -> (InstanceState, u32) {
+fn idle_compaction_instance(is_child: bool, min_tokens: Option<u32>) -> (InstanceState, u32) {
     let mut tpl = (*sample_template()).clone();
     let overhead = estimate_static_overhead_tokens(
         &tpl,
@@ -3939,7 +3939,7 @@ fn idle_seal_instance(is_child: bool, min_tokens: Option<u32>) -> (InstanceState
     tpl.budget_policy.compact_reserve_tokens = 100;
     tpl.budget_policy.compact_keep_recent_tokens = 5;
     tpl.budget_policy.compact_ahead_percent = 0;
-    tpl.budget_policy.idle_seal_min_tokens = min_tokens.map(|m| m + overhead);
+    tpl.budget_policy.idle_compaction_min_tokens = min_tokens.map(|m| m + overhead);
     let s = InstanceState::new(
         InstanceId::new("subject_tutor", "idle"),
         Arc::new(tpl),
@@ -3954,9 +3954,9 @@ fn long_idle_answer(overhead: u32) -> String {
     "a".repeat(overhead as usize * 8 + 8_000)
 }
 
-fn armed_seal(effects: &[Effect]) -> Option<(&str, bool)> {
+fn armed_idle_compaction(effects: &[Effect]) -> Option<(&str, bool)> {
     effects.iter().find_map(|e| match e {
-        Effect::ArmIdleSeal {
+        Effect::ArmIdleCompaction {
             port_id,
             use_fallback,
             ..
@@ -3979,17 +3979,17 @@ fn idle_compaction(effects: &[Effect]) -> Option<(u64, &ProjectedRequest, bool)>
 }
 
 fn armed_idle_instance() -> InstanceState {
-    let (mut s, overhead) = idle_seal_instance(false, Some(1_000));
+    let (mut s, overhead) = idle_compaction_instance(false, Some(1_000));
     complete_turn(&mut s, "t1", &long_idle_answer(overhead));
     let e = complete_turn(&mut s, "t2", "short");
-    assert_eq!(armed_seal(&e), Some(("ask", false)), "{e:?}");
+    assert_eq!(armed_idle_compaction(&e), Some(("ask", false)), "{e:?}");
     s
 }
 
-fn seal_due(s: &mut InstanceState, use_fallback: bool) -> Vec<Effect> {
+fn idle_compaction_due(s: &mut InstanceState, use_fallback: bool) -> Vec<Effect> {
     step(
         s,
-        KernelEvent::IdleSealDue {
+        KernelEvent::IdleCompactionDue {
             port_id: "ask".into(),
             use_fallback,
         },
@@ -3997,12 +3997,13 @@ fn seal_due(s: &mut InstanceState, use_fallback: bool) -> Vec<Effect> {
 }
 
 #[test]
-fn invariant_16_a_large_completed_turn_arms_the_idle_seal() {
+fn invariant_16_a_large_completed_turn_arms_the_idle_compaction() {
     let mut s = armed_idle_instance();
     assert!(s.background_compaction.is_none());
     let e = complete_turn(&mut s, "t3", "short");
-    let Some(Effect::ArmIdleSeal { fence, .. }) =
-        e.iter().find(|x| matches!(x, Effect::ArmIdleSeal { .. }))
+    let Some(Effect::ArmIdleCompaction { fence, .. }) = e
+        .iter()
+        .find(|x| matches!(x, Effect::ArmIdleCompaction { .. }))
     else {
         panic!("{e:?}")
     };
@@ -4011,17 +4012,17 @@ fn invariant_16_a_large_completed_turn_arms_the_idle_seal() {
 
 #[test]
 fn invariant_16b_small_child_failed_disabled_and_background_commits_do_not_arm() {
-    let (mut small, overhead) = idle_seal_instance(false, Some(1_000_000));
+    let (mut small, overhead) = idle_compaction_instance(false, Some(1_000_000));
     complete_turn(&mut small, "t1", &long_idle_answer(overhead));
-    assert!(armed_seal(&complete_turn(&mut small, "t2", "short")).is_none());
+    assert!(armed_idle_compaction(&complete_turn(&mut small, "t2", "short")).is_none());
 
-    let (mut child, overhead) = idle_seal_instance(true, Some(1_000));
+    let (mut child, overhead) = idle_compaction_instance(true, Some(1_000));
     complete_turn(&mut child, "t1", &long_idle_answer(overhead));
-    assert!(armed_seal(&complete_turn(&mut child, "t2", "short")).is_none());
+    assert!(armed_idle_compaction(&complete_turn(&mut child, "t2", "short")).is_none());
 
-    let (mut off, overhead) = idle_seal_instance(false, None);
+    let (mut off, overhead) = idle_compaction_instance(false, None);
     complete_turn(&mut off, "t1", &long_idle_answer(overhead));
-    assert!(armed_seal(&complete_turn(&mut off, "t2", "short")).is_none());
+    assert!(armed_idle_compaction(&complete_turn(&mut off, "t2", "short")).is_none());
 
     let mut failed = armed_idle_instance();
     let e = step(
@@ -4049,22 +4050,22 @@ fn invariant_16b_small_child_failed_disabled_and_background_commits_do_not_arm()
             now_ms: 20,
         },
     );
-    assert!(armed_seal(&e).is_none(), "{e:?}");
+    assert!(armed_idle_compaction(&e).is_none(), "{e:?}");
 
     let mut bg = background_instance(false);
     Arc::make_mut(&mut bg.template)
         .budget_policy
-        .idle_seal_min_tokens = Some(1);
+        .idle_compaction_min_tokens = Some(1);
     complete_turn(&mut bg, "t1", &"a".repeat(LONG_ANSWER_CHARS));
     let e = complete_turn(&mut bg, "t2", "short");
     assert!(background_compaction(&e).is_some());
-    assert!(armed_seal(&e).is_none(), "{e:?}");
+    assert!(armed_idle_compaction(&e).is_none(), "{e:?}");
 }
 
 #[test]
-fn invariant_16c_a_due_seal_compacts_while_idle_and_persists_the_checkpoint() {
+fn invariant_16c_a_due_idle_compaction_runs_while_idle_and_persists_the_checkpoint() {
     let mut s = armed_idle_instance();
-    let e = seal_due(&mut s, false);
+    let e = idle_compaction_due(&mut s, false);
     let (cut, request, use_fallback) = idle_compaction(&e).expect("idle compaction");
     assert!(!use_fallback);
     assert!(request.layer3_messages.last().is_some_and(|m| {
@@ -4087,7 +4088,7 @@ fn invariant_16c_a_due_seal_compacts_while_idle_and_persists_the_checkpoint() {
     assert_eq!(
         next.layer3_messages[..shared],
         last_turn.layer3_messages[..],
-        "the seal reads the cached prefix of the last turn"
+        "idle compaction reads the cached prefix of the last turn"
     );
 
     assert!(step(&mut s, KernelEvent::IdleTimerFired { now_ms: u64::MAX }).is_empty());
@@ -4102,8 +4103,8 @@ fn invariant_16c_a_due_seal_compacts_while_idle_and_persists_the_checkpoint() {
     assert_eq!(s.checkpoint_seq, cut);
     assert!(s.background_compaction.is_none());
     assert!(
-        seal_due(&mut s, false).is_empty(),
-        "after a seal the context is under the floor"
+        idle_compaction_due(&mut s, false).is_empty(),
+        "after idle compaction the context is under the floor"
     );
     assert!(
         step(&mut s, KernelEvent::IdleTimerFired { now_ms: u64::MAX })
@@ -4113,30 +4114,33 @@ fn invariant_16c_a_due_seal_compacts_while_idle_and_persists_the_checkpoint() {
 }
 
 #[test]
-fn invariant_16d_a_due_seal_is_ignored_during_a_turn_or_when_no_longer_eligible() {
+fn invariant_16d_a_due_idle_compaction_is_ignored_during_a_turn_or_when_no_longer_eligible() {
     let mut s = armed_idle_instance();
     step(
         &mut s,
         KernelEvent::MailboxPop(sample_envelope("t3", "ask")),
     );
-    assert!(seal_due(&mut s, false).is_empty());
+    assert!(idle_compaction_due(&mut s, false).is_empty());
 
     let mut s = armed_idle_instance();
     Arc::make_mut(&mut s.template)
         .budget_policy
-        .idle_seal_min_tokens = None;
-    assert!(seal_due(&mut s, false).is_empty());
+        .idle_compaction_min_tokens = None;
+    assert!(idle_compaction_due(&mut s, false).is_empty());
 
     let mut s = armed_idle_instance();
-    let first = seal_due(&mut s, false);
+    let first = idle_compaction_due(&mut s, false);
     assert!(idle_compaction(&first).is_some());
-    assert!(seal_due(&mut s, false).is_empty(), "one seal at a time");
+    assert!(
+        idle_compaction_due(&mut s, false).is_empty(),
+        "one idle compaction at a time"
+    );
 }
 
 #[test]
-fn invariant_16e_a_turn_during_a_seal_runs_uncompacted_and_applies_it_at_commit() {
+fn invariant_16e_a_turn_during_an_idle_compaction_runs_uncompacted_and_applies_it_at_commit() {
     let mut s = armed_idle_instance();
-    let (cut, _, _) = idle_compaction(&seal_due(&mut s, false))
+    let (cut, _, _) = idle_compaction(&idle_compaction_due(&mut s, false))
         .map(|(c, r, f)| (c, r.clone(), f))
         .unwrap();
     let e = step(
@@ -4168,18 +4172,20 @@ fn invariant_16e_a_turn_during_a_seal_runs_uncompacted_and_applies_it_at_commit(
         },
     );
     assert_eq!(persisted_checkpoint(&e), Some((cut, "S1")));
-    assert!(armed_seal(&e).is_none());
+    assert!(armed_idle_compaction(&e).is_none());
     assert_eq!(s.checkpoint_seq, cut);
 }
 
 #[test]
-fn invariant_16f_a_turn_past_the_threshold_waits_for_the_seal_in_flight() {
+fn invariant_16f_a_turn_past_the_threshold_waits_for_the_idle_compaction_in_flight() {
     let mut s = armed_idle_instance();
     let threshold = s
         .template
         .budget_policy
         .effective_compaction_threshold(None);
-    let cut = idle_compaction(&seal_due(&mut s, false)).unwrap().0;
+    let cut = idle_compaction(&idle_compaction_due(&mut s, false))
+        .unwrap()
+        .0;
     let mut big = sample_envelope("t3", "ask");
     big.payload = json!({"question": "q".repeat(threshold as usize * 4)});
     let e = step(&mut s, KernelEvent::MailboxPop(big));
@@ -4208,21 +4214,26 @@ fn invariant_16f_a_turn_past_the_threshold_waits_for_the_seal_in_flight() {
 }
 
 #[test]
-fn invariant_16g_a_due_seal_honors_the_fallback_flag() {
+fn invariant_16g_a_due_idle_compaction_honors_the_fallback_flag() {
     let mut s = armed_idle_instance();
-    let (_, _, use_fallback) = idle_compaction(&seal_due(&mut s, true))
+    let (_, _, use_fallback) = idle_compaction(&idle_compaction_due(&mut s, true))
         .map(|(c, r, f)| (c, r.clone(), f))
         .unwrap();
     assert!(use_fallback);
 }
 
 #[test]
-fn invariant_16h_idle_seal_policy_defaults_on_and_deserializes_missing_as_default() {
-    assert_eq!(BudgetPolicy::default().idle_seal_min_tokens, Some(100_000));
+fn invariant_16h_idle_compaction_policy_defaults_on_and_deserializes_missing_as_default() {
+    assert_eq!(
+        BudgetPolicy::default().idle_compaction_min_tokens,
+        Some(100_000)
+    );
     let mut v = serde_json::to_value(BudgetPolicy::default()).unwrap();
-    v.as_object_mut().unwrap().remove("idle_seal_min_tokens");
+    v.as_object_mut()
+        .unwrap()
+        .remove("idle_compaction_min_tokens");
     let p: BudgetPolicy = serde_json::from_value(v).unwrap();
-    assert_eq!(p.idle_seal_min_tokens, Some(100_000));
+    assert_eq!(p.idle_compaction_min_tokens, Some(100_000));
     assert_eq!(
         serde_json::to_value(CompactionReason::Idle).unwrap(),
         json!("idle")
@@ -4230,15 +4241,15 @@ fn invariant_16h_idle_seal_policy_defaults_on_and_deserializes_missing_as_defaul
 }
 
 #[test]
-fn invariant_16i_no_seal_while_summaries_are_not_shrinking_the_context() {
-    let (mut s, overhead) = idle_seal_instance(false, Some(1_000));
+fn invariant_16i_no_idle_compaction_while_summaries_are_not_shrinking_the_context() {
+    let (mut s, overhead) = idle_compaction_instance(false, Some(1_000));
     s.background_compaction_stalled = true;
     complete_turn(&mut s, "t1", &long_idle_answer(overhead));
     let e = complete_turn(&mut s, "t2", "short");
-    assert!(armed_seal(&e).is_none(), "{e:?}");
+    assert!(armed_idle_compaction(&e).is_none(), "{e:?}");
 
     let mut s = armed_idle_instance();
     s.background_compaction_stalled = true;
-    assert!(seal_due(&mut s, false).is_empty());
+    assert!(idle_compaction_due(&mut s, false).is_empty());
     assert!(s.background_compaction.is_none());
 }

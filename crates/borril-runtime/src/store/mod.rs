@@ -292,14 +292,14 @@ pub struct InstanceInspection {
     pub active_subagents: usize,
     pub usage_summary: MetricsSummary,
     #[serde(default)]
-    pub idle_seal_due_at_ms: Option<u64>,
+    pub idle_compaction_due_at_ms: Option<u64>,
     #[serde(default)]
-    pub idle_seal_cache_expires_at_ms: Option<u64>,
+    pub idle_compaction_cache_expires_at_ms: Option<u64>,
 }
 
-/// An idle seal whose deadline has passed, taken from the store by the runtime's sweeper.
+/// An idle compaction whose deadline has passed, taken from the store by the runtime's sweeper.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DueIdleSeal {
+pub struct DueIdleCompaction {
     pub instance_id: InstanceId,
     pub cache_expires_at_ms: u64,
     pub port_id: String,
@@ -554,7 +554,7 @@ pub trait BorrilStore: Send + Sync {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn arm_idle_seal_fenced(
+    async fn arm_idle_compaction_fenced(
         &self,
         _instance_id: &InstanceId,
         _expected_fence: u64,
@@ -567,15 +567,15 @@ pub trait BorrilStore: Send + Sync {
         Ok(())
     }
 
-    async fn clear_idle_seal(&self, _instance_id: &InstanceId) -> Result<(), StoreError> {
+    async fn clear_idle_compaction(&self, _instance_id: &InstanceId) -> Result<(), StoreError> {
         Ok(())
     }
 
-    async fn take_due_idle_seals(
+    async fn take_due_idle_compactions(
         &self,
         _now_ms: u64,
         _limit: usize,
-    ) -> Result<Vec<DueIdleSeal>, StoreError> {
+    ) -> Result<Vec<DueIdleCompaction>, StoreError> {
         Ok(Vec::new())
     }
 }

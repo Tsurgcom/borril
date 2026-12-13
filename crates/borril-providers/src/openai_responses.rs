@@ -139,7 +139,8 @@ impl ModelProvider for OpenAiResponsesProvider {
 
     fn capabilities(&self, model: &str) -> ProviderCapabilities {
         let info = self.catalog.resolve_model(Some(&self.config.id), model);
-        let (default_cache_ttl_secs, idle_seal_ttl_secs) = self.catalog.cache_ttls(&self.config.id);
+        let (default_cache_ttl_secs, idle_compaction_ttl_secs) =
+            self.catalog.cache_ttls(&self.config.id);
         let max_output = self
             .config
             .max_output_tokens
@@ -149,7 +150,7 @@ impl ModelProvider for OpenAiResponsesProvider {
             supports_ws_continuation: self.config.stateful_continuation,
             cache_mode: CacheMode::ImplicitPrefix,
             default_cache_ttl_secs,
-            idle_seal_ttl_secs,
+            idle_compaction_ttl_secs,
             max_cache_breakpoints: 0,
             supports_mid_convo_system_deltas: info.capabilities.mid_convo_system,
             supports_incremental_tools: true,

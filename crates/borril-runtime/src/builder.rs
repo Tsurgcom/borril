@@ -188,8 +188,8 @@ impl RuntimeBuilder {
     }
 
     /// Sets how often the runtime looks for idle agents whose prompt cache is about to expire.
-    pub fn idle_seal_sweep_interval(mut self, interval: Duration) -> Self {
-        self.config.idle_seal_sweep_interval = interval;
+    pub fn idle_compaction_sweep_interval(mut self, interval: Duration) -> Self {
+        self.config.idle_compaction_sweep_interval = interval;
         self
     }
 

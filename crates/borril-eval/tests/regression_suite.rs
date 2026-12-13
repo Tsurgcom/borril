@@ -3019,11 +3019,11 @@ async fn run_case_32_pos_background_compaction_reuses_the_cache() -> CaseReport 
     )
 }
 
-async fn run_case_33_pos_idle_seal_reuses_the_cache_after_hibernation() -> CaseReport {
+async fn run_case_33_pos_idle_compaction_reuses_the_cache_after_hibernation() -> CaseReport {
     let started = Instant::now();
     let expects = EvalExpects {
         outcome_kind: Some("completed".into()),
-        response_contains: vec!["Answered after the seal".into()],
+        response_contains: vec!["Answered after idle compaction".into()],
         ..Default::default()
     };
     const SUMMARY: &str = "Student asked about orbital energy and wants short answers.";
@@ -3038,7 +3038,7 @@ async fn run_case_33_pos_idle_seal_reuses_the_cache_after_hibernation() -> CaseR
             ),
             RecordingProvider::text_turn("In one line: no torque, no energy loss."),
             RecordingProvider::text_turn(format!("<summary>{SUMMARY}</summary>")),
-            RecordingProvider::text_turn("Answered after the seal."),
+            RecordingProvider::text_turn("Answered after idle compaction."),
         ],
     ));
     let utility = Arc::new(RecordingProvider::new("utility", vec![]));
@@ -3059,7 +3059,7 @@ async fn run_case_33_pos_idle_seal_reuses_the_cache_after_hibernation() -> CaseR
         compact_ahead_percent: 0,
         compaction_enabled: true,
         idle_evict_ms: 80,
-        idle_seal_min_tokens: Some(50),
+        idle_compaction_min_tokens: Some(50),
         ..Default::default()
     };
     rt.register_template(tpl).await.unwrap();
@@ -3081,16 +3081,16 @@ async fn run_case_33_pos_idle_seal_reuses_the_cache_after_hibernation() -> CaseR
         .inspect(&id)
         .await
         .unwrap()
-        .and_then(|insp| insp.idle_seal_due_at_ms)
-        .expect("idle seal armed");
-    assert_eq!(rt.sweep_idle_seals_at(due).await, 1);
+        .and_then(|insp| insp.idle_compaction_due_at_ms)
+        .expect("idle compaction armed");
+    assert_eq!(rt.sweep_idle_compactions_at(due).await, 1);
     while rt
         .inspect(&id)
         .await
         .unwrap()
         .is_none_or(|insp| insp.checkpoint_seq == 0)
     {
-        assert!(Instant::now() < deadline, "idle seal never applied");
+        assert!(Instant::now() < deadline, "idle compaction never applied");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
@@ -3113,7 +3113,7 @@ async fn run_case_33_pos_idle_seal_reuses_the_cache_after_hibernation() -> CaseR
         .await
         .unwrap();
     grade_case(
-        "pos_idle_seal_reuses_the_cache_after_hibernation",
+        "pos_idle_compaction_reuses_the_cache_after_hibernation",
         "An idle agent woken from hibernation shortly before its cache expires summarizes from the warm cache, and the next turn starts on the summary",
         &expects,
         record,
@@ -3130,8 +3130,8 @@ async fn eval_32_pos_background_compaction_reuses_the_cache() {
 }
 
 #[tokio::test]
-async fn eval_33_pos_idle_seal_reuses_the_cache_after_hibernation() {
-    assert_case_passed(run_case_33_pos_idle_seal_reuses_the_cache_after_hibernation().await);
+async fn eval_33_pos_idle_compaction_reuses_the_cache_after_hibernation() {
+    assert_case_passed(run_case_33_pos_idle_compaction_reuses_the_cache_after_hibernation().await);
 }
 
 #[tokio::test]
@@ -3179,7 +3179,7 @@ async fn ci_full_regression_suite_100_percent_gate() {
     suite.push(run_case_30_pos_deferred_tool_bridge().await);
     suite.push(run_case_31_pos_prompt_cache_survives_every_turn_shape().await);
     suite.push(run_case_32_pos_background_compaction_reuses_the_cache().await);
-    suite.push(run_case_33_pos_idle_seal_reuses_the_cache_after_hibernation().await);
+    suite.push(run_case_33_pos_idle_compaction_reuses_the_cache_after_hibernation().await);
 
     assert_eq!(suite.total_count(), 33);
     assert_eq!(suite.passed_count(), 33);

@@ -1,5 +1,5 @@
 use crate::store::{
-    ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleSeal,
+    ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceInspection,
     InstanceListQuery, MetricsGroup, MetricsQuery, MetricsSummary, QueuedMailboxItem,
     RetentionPolicy, SqliteOptions, SqliteSynchronous, StoreError, TraceQuery, TraceRecord,
@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -55,16 +55,16 @@ CREATE TABLE IF NOT EXISTS instances (
     last_active_at_ms       INTEGER NOT NULL,
     wake_at_ms              INTEGER,
     seal_at_ms              INTEGER,
-    idle_seal_due_at_ms     INTEGER,
-    idle_seal_cache_expires_at_ms INTEGER,
-    idle_seal_port_id       TEXT,
-    idle_seal_use_fallback  INTEGER NOT NULL DEFAULT 0,
+    idle_compaction_due_at_ms     INTEGER,
+    idle_compaction_cache_expires_at_ms INTEGER,
+    idle_compaction_port_id       TEXT,
+    idle_compaction_use_fallback  INTEGER NOT NULL DEFAULT 0,
     updated_at_ms           INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_instances_wake  ON instances (wake_at_ms)          WHERE wake_at_ms IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_instances_seal  ON instances (seal_at_ms)          WHERE seal_at_ms IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_instances_idle_seal ON instances (idle_seal_due_at_ms) WHERE idle_seal_due_at_ms IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_instances_idle_compaction ON instances (idle_compaction_due_at_ms) WHERE idle_compaction_due_at_ms IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_instances_lease ON instances (lease_expires_at_ms) WHERE lifecycle IN ('active', 'sealing');
 
 CREATE TABLE IF NOT EXISTS frame_entries (
@@ -455,18 +455,53 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     }
 
     if current_version < 5 {
-        add_column_if_missing(&tx, "instances", "idle_seal_due_at_ms", "INTEGER")?;
-        add_column_if_missing(&tx, "instances", "idle_seal_cache_expires_at_ms", "INTEGER")?;
-        add_column_if_missing(&tx, "instances", "idle_seal_port_id", "TEXT")?;
+        add_column_if_missing(&tx, "instances", "idle_compaction_due_at_ms", "INTEGER")?;
         add_column_if_missing(
             &tx,
             "instances",
-            "idle_seal_use_fallback",
+            "idle_compaction_cache_expires_at_ms",
+            "INTEGER",
+        )?;
+        add_column_if_missing(&tx, "instances", "idle_compaction_port_id", "TEXT")?;
+        add_column_if_missing(
+            &tx,
+            "instances",
+            "idle_compaction_use_fallback",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         tx.execute(
-            "CREATE INDEX IF NOT EXISTS idx_instances_idle_seal ON instances (idle_seal_due_at_ms)
-             WHERE idle_seal_due_at_ms IS NOT NULL",
+            "CREATE INDEX IF NOT EXISTS idx_instances_idle_compaction ON instances (idle_compaction_due_at_ms)
+             WHERE idle_compaction_due_at_ms IS NOT NULL",
+            [],
+        )
+        .map_err(map_sql_err)?;
+    }
+
+    if current_version < 6 {
+        tx.execute("DROP INDEX IF EXISTS idx_instances_idle_seal", [])
+            .map_err(map_sql_err)?;
+        for (old, new) in [
+            ("idle_seal_due_at_ms", "idle_compaction_due_at_ms"),
+            (
+                "idle_seal_cache_expires_at_ms",
+                "idle_compaction_cache_expires_at_ms",
+            ),
+            ("idle_seal_port_id", "idle_compaction_port_id"),
+            ("idle_seal_use_fallback", "idle_compaction_use_fallback"),
+        ] {
+            if table_has_column(&tx, "instances", old)? && !table_has_column(&tx, "instances", new)?
+            {
+                tx.execute(
+                    &format!("ALTER TABLE instances RENAME COLUMN {old} TO {new}"),
+                    [],
+                )
+                .map_err(map_sql_err)?;
+            }
+        }
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_instances_idle_compaction
+             ON instances (idle_compaction_due_at_ms)
+             WHERE idle_compaction_due_at_ms IS NOT NULL",
             [],
         )
         .map_err(map_sql_err)?;
@@ -795,9 +830,12 @@ fn load_inspection_for_row(
         )
         .unwrap_or(0) as u64;
     let usage_summary = query_instance_metrics(conn, &id_str)?;
-    let (idle_seal_due_at_ms, idle_seal_cache_expires_at_ms): (Option<i64>, Option<i64>) = conn
+    let (idle_compaction_due_at_ms, idle_compaction_cache_expires_at_ms): (
+        Option<i64>,
+        Option<i64>,
+    ) = conn
         .query_row(
-            "SELECT idle_seal_due_at_ms, idle_seal_cache_expires_at_ms
+            "SELECT idle_compaction_due_at_ms, idle_compaction_cache_expires_at_ms
              FROM instances WHERE instance_id = ?1",
             params![id_str],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -826,8 +864,8 @@ fn load_inspection_for_row(
         active_turn: None,
         active_subagents: 0,
         usage_summary,
-        idle_seal_due_at_ms: idle_seal_due_at_ms.map(|v| v as u64),
-        idle_seal_cache_expires_at_ms: idle_seal_cache_expires_at_ms.map(|v| v as u64),
+        idle_compaction_due_at_ms: idle_compaction_due_at_ms.map(|v| v as u64),
+        idle_compaction_cache_expires_at_ms: idle_compaction_cache_expires_at_ms.map(|v| v as u64),
     })
 }
 
@@ -2613,7 +2651,7 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
-    async fn arm_idle_seal_fenced(
+    async fn arm_idle_compaction_fenced(
         &self,
         instance_id: &InstanceId,
         expected_fence: u64,
@@ -2632,10 +2670,10 @@ impl BorrilStore for SqliteStore {
             let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
             tx.execute(
                 "UPDATE instances
-                 SET idle_seal_due_at_ms = ?2,
-                     idle_seal_cache_expires_at_ms = ?3,
-                     idle_seal_port_id = ?4,
-                     idle_seal_use_fallback = ?5,
+                 SET idle_compaction_due_at_ms = ?2,
+                     idle_compaction_cache_expires_at_ms = ?3,
+                     idle_compaction_port_id = ?4,
+                     idle_compaction_use_fallback = ?5,
                      updated_at_ms = ?6
                  WHERE instance_id = ?1 AND fence = ?7 AND lifecycle = 'active'",
                 params![
@@ -2655,16 +2693,16 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
-    async fn clear_idle_seal(&self, instance_id: &InstanceId) -> Result<(), StoreError> {
+    async fn clear_idle_compaction(&self, instance_id: &InstanceId) -> Result<(), StoreError> {
         let id_str = instance_id.canonical();
         self.run_blocking(move |conn| {
             conn.execute(
                 "UPDATE instances
-                 SET idle_seal_due_at_ms = NULL,
-                     idle_seal_cache_expires_at_ms = NULL,
-                     idle_seal_port_id = NULL,
-                     idle_seal_use_fallback = 0
-                 WHERE instance_id = ?1 AND idle_seal_due_at_ms IS NOT NULL",
+                 SET idle_compaction_due_at_ms = NULL,
+                     idle_compaction_cache_expires_at_ms = NULL,
+                     idle_compaction_port_id = NULL,
+                     idle_compaction_use_fallback = 0
+                 WHERE instance_id = ?1 AND idle_compaction_due_at_ms IS NOT NULL",
                 params![id_str],
             )
             .map_err(map_sql_err)?;
@@ -2673,11 +2711,11 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
-    async fn take_due_idle_seals(
+    async fn take_due_idle_compactions(
         &self,
         now_ms: u64,
         limit: usize,
-    ) -> Result<Vec<DueIdleSeal>, StoreError> {
+    ) -> Result<Vec<DueIdleCompaction>, StoreError> {
         let lim = limit.clamp(1, 1000) as i64;
         self.run_blocking(move |conn| {
             let tx = conn
@@ -2686,13 +2724,13 @@ impl BorrilStore for SqliteStore {
             let rows: Vec<(String, i64, Option<String>, i64)> = {
                 let mut stmt = tx
                     .prepare(
-                        "SELECT instance_id, idle_seal_cache_expires_at_ms, idle_seal_port_id,
-                                idle_seal_use_fallback
+                        "SELECT instance_id, idle_compaction_cache_expires_at_ms, idle_compaction_port_id,
+                                idle_compaction_use_fallback
                          FROM instances
-                         WHERE idle_seal_due_at_ms IS NOT NULL
-                           AND idle_seal_due_at_ms <= ?1
+                         WHERE idle_compaction_due_at_ms IS NOT NULL
+                           AND idle_compaction_due_at_ms <= ?1
                            AND lifecycle != 'suspended'
-                         ORDER BY idle_seal_due_at_ms ASC
+                         ORDER BY idle_compaction_due_at_ms ASC
                          LIMIT ?2",
                     )
                     .map_err(map_sql_err)?;
@@ -2712,10 +2750,10 @@ impl BorrilStore for SqliteStore {
             for (canonical, expires, port_id, use_fallback) in rows {
                 tx.execute(
                     "UPDATE instances
-                     SET idle_seal_due_at_ms = NULL,
-                         idle_seal_cache_expires_at_ms = NULL,
-                         idle_seal_port_id = NULL,
-                         idle_seal_use_fallback = 0
+                     SET idle_compaction_due_at_ms = NULL,
+                         idle_compaction_cache_expires_at_ms = NULL,
+                         idle_compaction_port_id = NULL,
+                         idle_compaction_use_fallback = 0
                      WHERE instance_id = ?1",
                     params![canonical],
                 )
@@ -2723,7 +2761,7 @@ impl BorrilStore for SqliteStore {
                 let Some((tpl, key)) = canonical.split_once(':') else {
                     continue;
                 };
-                out.push(DueIdleSeal {
+                out.push(DueIdleCompaction {
                     instance_id: InstanceId::new(tpl, key),
                     cache_expires_at_ms: expires.max(0) as u64,
                     port_id: port_id.unwrap_or_default(),
@@ -3016,6 +3054,56 @@ mod tests {
         assert!(matches!(&events[0].event, HostEvent::TurnFinished {
             turn_id, outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. },
         } if turn_id == "legacy-turn"));
+    }
+
+    #[tokio::test]
+    async fn schema_5_idle_compaction_columns_are_renamed_with_their_data() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("assistant", "renamed-columns");
+        store
+            .claim_and_hydrate(&id, 10, "boot", 30_000, 1_000)
+            .await
+            .unwrap();
+        let (due, port, indexes) = store
+            .run_blocking(|conn| {
+                conn.execute_batch(
+                    "DROP INDEX idx_instances_idle_compaction;
+                     ALTER TABLE instances RENAME COLUMN idle_compaction_due_at_ms TO idle_seal_due_at_ms;
+                     ALTER TABLE instances RENAME COLUMN idle_compaction_cache_expires_at_ms TO idle_seal_cache_expires_at_ms;
+                     ALTER TABLE instances RENAME COLUMN idle_compaction_port_id TO idle_seal_port_id;
+                     ALTER TABLE instances RENAME COLUMN idle_compaction_use_fallback TO idle_seal_use_fallback;
+                     CREATE INDEX idx_instances_idle_seal ON instances (idle_seal_due_at_ms)
+                         WHERE idle_seal_due_at_ms IS NOT NULL;
+                     UPDATE instances SET idle_seal_due_at_ms = 42, idle_seal_port_id = 'ask';
+                     PRAGMA user_version = 5;",
+                )
+                .map_err(map_sql_err)?;
+                run_migrations(conn)?;
+                let (due, port): (Option<i64>, Option<String>) = conn
+                    .query_row(
+                        "SELECT idle_compaction_due_at_ms, idle_compaction_port_id FROM instances",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(map_sql_err)?;
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT name FROM sqlite_master
+                         WHERE type = 'index' AND name LIKE 'idx_instances_idle%' ORDER BY name",
+                    )
+                    .map_err(map_sql_err)?;
+                let indexes = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(map_sql_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_sql_err)?;
+                Ok((due, port, indexes))
+            })
+            .await
+            .unwrap();
+        assert_eq!(due, Some(42));
+        assert_eq!(port.as_deref(), Some("ask"));
+        assert_eq!(indexes, vec!["idx_instances_idle_compaction".to_string()]);
     }
 
     #[tokio::test]

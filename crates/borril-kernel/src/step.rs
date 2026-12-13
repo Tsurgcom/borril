@@ -96,10 +96,10 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             result,
         } => handle_background_compaction_finished(state, new_checkpoint_seq, result),
         KernelEvent::IdleTimerFired { now_ms } => handle_idle_timer(state, now_ms),
-        KernelEvent::IdleSealDue {
+        KernelEvent::IdleCompactionDue {
             port_id,
             use_fallback,
-        } => handle_idle_seal_due(state, &port_id, use_fallback),
+        } => handle_idle_compaction_due(state, &port_id, use_fallback),
         KernelEvent::FenceLost { .. } => unreachable!(),
     }
 }
@@ -401,7 +401,10 @@ fn start_background_compaction(
     vec![effect]
 }
 
-fn idle_seal_cut(state: &InstanceState, port_id: &str) -> Option<(u64, Vec<FrameEntry>, u32)> {
+fn idle_compaction_cut(
+    state: &InstanceState,
+    port_id: &str,
+) -> Option<(u64, Vec<FrameEntry>, u32)> {
     let budget = &state.template.budget_policy;
     if state.is_child_subagent
         || state.lifecycle != LifecycleState::Active
@@ -412,7 +415,7 @@ fn idle_seal_cut(state: &InstanceState, port_id: &str) -> Option<(u64, Vec<Frame
     {
         return None;
     }
-    let min_tokens = budget.idle_seal_min_tokens?;
+    let min_tokens = budget.idle_compaction_min_tokens?;
     let estimated = estimate_current_tokens(state, port_id);
     if estimated < min_tokens {
         return None;
@@ -429,7 +432,7 @@ fn idle_seal_cut(state: &InstanceState, port_id: &str) -> Option<(u64, Vec<Frame
     Some((cut_seq, slice, estimated))
 }
 
-fn handle_idle_seal_due(
+fn handle_idle_compaction_due(
     state: &mut InstanceState,
     port_id: &str,
     use_fallback: bool,
@@ -437,7 +440,7 @@ fn handle_idle_seal_due(
     if state.template.port(port_id).is_none() {
         return Vec::new();
     }
-    let Some((cut_seq, slice, estimated_before)) = idle_seal_cut(state, port_id) else {
+    let Some((cut_seq, slice, estimated_before)) = idle_compaction_cut(state, port_id) else {
         return Vec::new();
     };
     let effect = compaction_effect(
@@ -2595,8 +2598,8 @@ fn handle_turn_committed(state: &mut InstanceState, turn_id: String, now_ms: u64
         effects.extend(background);
         return effects;
     }
-    if idle_seal_cut(state, &port_id).is_some() {
-        effects.push(Effect::ArmIdleSeal {
+    if idle_compaction_cut(state, &port_id).is_some() {
+        effects.push(Effect::ArmIdleCompaction {
             fence: state.fence,
             port_id,
             use_fallback: using_fallback,

@@ -49,10 +49,10 @@ pub struct ProviderCapabilities {
     pub supports_ws_continuation: bool,
     pub cache_mode: CacheMode,
     pub default_cache_ttl_secs: u32,
-    /// The prompt cache lifetime, counted from the start of the last request, that idle sealing
-    /// is timed against. `None` means the provider's cache cannot be timed, and idle agents are
-    /// not sealed.
-    pub idle_seal_ttl_secs: Option<u32>,
+    /// The prompt cache lifetime, counted from the start of the last request, that idle
+    /// compaction is timed against. `None` means the provider's cache cannot be timed, and idle
+    /// agents are not compacted.
+    pub idle_compaction_ttl_secs: Option<u32>,
     pub max_cache_breakpoints: u8,
     pub supports_mid_convo_system_deltas: bool,
     pub supports_incremental_tools: bool,
@@ -234,7 +234,7 @@ impl ModelProvider for ScriptedProvider {
             supports_ws_continuation: true,
             cache_mode: CacheMode::ExplicitBreakpoints,
             default_cache_ttl_secs: 300,
-            idle_seal_ttl_secs: Some(300),
+            idle_compaction_ttl_secs: Some(300),
             max_cache_breakpoints: 4,
             supports_mid_convo_system_deltas: true,
             supports_incremental_tools: true,

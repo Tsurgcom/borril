@@ -44,10 +44,10 @@ pub use schema::{format_validation_error, validate_json_schema};
 pub use session::{Session, TurnInput, TurnResult, TurnStream};
 pub use store::sqlite::SqliteStore;
 pub use store::{
-    ArtifactRecord, ArtifactSummary, BorrilStore, DueIdleSeal, DurableEventRecord, EnqueueResult,
-    GcStats, HydratedInstance, InstanceInspection, InstanceListQuery, LiveTurnStatus, MetricsGroup,
-    MetricsQuery, MetricsSummary, RetentionPolicy, SqliteOptions, SqliteSynchronous, StoreError,
-    TraceQuery, TraceRecord, VaultEntry,
+    ArtifactRecord, ArtifactSummary, BorrilStore, DueIdleCompaction, DurableEventRecord,
+    EnqueueResult, GcStats, HydratedInstance, InstanceInspection, InstanceListQuery,
+    LiveTurnStatus, MetricsGroup, MetricsQuery, MetricsSummary, RetentionPolicy, SqliteOptions,
+    SqliteSynchronous, StoreError, TraceQuery, TraceRecord, VaultEntry,
 };
 pub use stream::{FenceScrubber, RunawayStreamWatch};
 pub use subagent::{SubagentRequest, SubagentResult, WarmForkSnapshot};

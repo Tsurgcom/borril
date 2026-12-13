@@ -864,7 +864,7 @@ impl ModelCatalog {
         };
         (
             ttl("cache_ttl_secs").unwrap_or(300),
-            ttl("idle_seal_ttl_secs"),
+            ttl("idle_compaction_ttl_secs"),
         )
     }
 

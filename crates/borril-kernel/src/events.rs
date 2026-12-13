@@ -189,7 +189,7 @@ pub enum KernelEvent {
     IdleTimerFired {
         now_ms: u64,
     },
-    IdleSealDue {
+    IdleCompactionDue {
         port_id: String,
         use_fallback: bool,
     },
@@ -247,7 +247,7 @@ pub enum Effect {
         thinking_floor_seq: u64,
     },
     CancelBackgroundCompaction,
-    ArmIdleSeal {
+    ArmIdleCompaction {
         fence: u64,
         port_id: String,
         use_fallback: bool,
