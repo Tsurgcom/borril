@@ -10,7 +10,7 @@ use crate::wire::{
 use borril_kernel::{
     BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart, CoreProfileSchema, DenialSource,
     HostEvent, InstanceId, ModelPolicy, ModelRef, PortSpec, ReasoningEffort, ResumeDecision,
-    SealPolicy, SkillSummary, StreamMode, TemplateSpec, ToolSpec, TrustLevel, TurnOutcome,
+    SkillSummary, StreamMode, TemplateSpec, ToolSpec, TrustLevel, TurnOutcome,
 };
 use borril_providers::{
     AnthropicConfig, AnthropicMessagesProvider, ModelPricing, ModelProvider, OpenAiCompatConfig,
@@ -1316,8 +1316,6 @@ struct RegisterTemplateParams {
     max_subagent_depth: u8,
     #[serde(default)]
     core_profile_schema: CoreProfileSchema,
-    #[serde(default = "default_seal_policy")]
-    seal_policy: SealPolicy,
     #[serde(default)]
     budget_policy: BudgetPolicy,
     ports: Vec<PortSpec>,
@@ -1333,10 +1331,6 @@ struct RegisterTemplateParams {
 
 fn default_depth() -> u8 {
     3
-}
-
-fn default_seal_policy() -> SealPolicy {
-    SealPolicy::PruneOnly
 }
 
 fn default_gate_timeout_ms() -> u64 {
@@ -1495,7 +1489,6 @@ async fn handle_register_template(
         max_subagent_depth: p.max_subagent_depth,
         ports: p.ports,
         core_profile_schema: p.core_profile_schema,
-        seal_policy: p.seal_policy,
         budget_policy: p.budget_policy,
         auto_recall_vault: p.auto_recall_vault,
         auto_recall_limit: p.auto_recall_limit,
@@ -1663,7 +1656,6 @@ async fn handle_upsert_template(
             reasoning_effort: p.reasoning_effort,
         }],
         core_profile_schema: CoreProfileSchema::default(),
-        seal_policy: SealPolicy::PruneOnly,
         budget_policy: budget,
         auto_recall_vault: false,
         auto_recall_limit: 5,

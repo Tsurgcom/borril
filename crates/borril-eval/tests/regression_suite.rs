@@ -48,7 +48,6 @@ fn base_template(provider_id: &str) -> TemplateSpec {
                 max_entry_chars: 128,
             }],
         },
-        seal_policy: SealPolicy::PruneOnly,
         budget_policy: BudgetPolicy {
             idle_evict_ms: 5_000,
             ..Default::default()

@@ -142,7 +142,6 @@ fn build_template() -> TemplateSpec {
             },
         ],
         core_profile_schema: CoreProfileSchema::default(),
-        seal_policy: SealPolicy::PruneOnly,
         budget_policy: BudgetPolicy {
             idle_evict_ms: 80,
             ..Default::default()
@@ -634,7 +633,6 @@ fn build_critic_template(provider_id: &str) -> TemplateSpec {
             reasoning_effort: None,
         }],
         core_profile_schema: CoreProfileSchema::default(),
-        seal_policy: SealPolicy::PruneOnly,
         budget_policy: BudgetPolicy {
             max_steps_per_turn: 5,
             idle_evict_ms: 80,

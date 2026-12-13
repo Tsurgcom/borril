@@ -1,7 +1,7 @@
 use crate::runtime::RuntimeError;
 use crate::skills::{FileSkillCatalog, FileSkillError, SkillResources};
 use borril_kernel::{
-    BudgetPolicy, CoreProfileSchema, ModelPolicy, ModelRef, PortSpec, ReasoningEffort, SealPolicy,
+    BudgetPolicy, CoreProfileSchema, ModelPolicy, ModelRef, PortSpec, ReasoningEffort,
     SkillSummary, StreamMode, TemplateSpec, ToolSpec,
 };
 use std::collections::{HashMap, HashSet};
@@ -372,7 +372,6 @@ impl AgentDef {
             max_subagent_depth: self.max_subagent_depth,
             ports,
             core_profile_schema: self.core_profile_schema,
-            seal_policy: SealPolicy::PruneOnly,
             budget_policy: self.budget_policy,
             auto_recall_vault: self.auto_recall_vault,
             auto_recall_limit: self.auto_recall_limit,

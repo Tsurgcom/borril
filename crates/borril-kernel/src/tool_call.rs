@@ -122,8 +122,7 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
 mod tests {
     use super::*;
     use crate::types::{
-        BudgetPolicy, ConcurrencyClass, CoreProfileSchema, ModelPolicy, ModelRef, SealPolicy,
-        TrustLevel,
+        BudgetPolicy, ConcurrencyClass, CoreProfileSchema, ModelPolicy, ModelRef, TrustLevel,
     };
     use serde_json::json;
 
@@ -159,7 +158,6 @@ mod tests {
             max_subagent_depth: 1,
             ports: Vec::new(),
             core_profile_schema: CoreProfileSchema::default(),
-            seal_policy: SealPolicy::PruneOnly,
             budget_policy: BudgetPolicy::default(),
             auto_recall_vault: false,
             auto_recall_limit: 0,

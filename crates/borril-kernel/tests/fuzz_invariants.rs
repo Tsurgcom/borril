@@ -107,7 +107,6 @@ fn fuzz_template() -> Arc<TemplateSpec> {
                 max_entry_chars: 100,
             }],
         },
-        seal_policy: SealPolicy::PruneOnly,
         budget_policy: BudgetPolicy {
             max_steps_per_turn: 8,
             max_model_retries: 2,

@@ -161,16 +161,6 @@ pub struct ModelPolicy {
     pub fallback: Option<ModelRef>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SealPolicy {
-    PruneOnly,
-    PruneThenSeal {
-        min_dirty_tokens: u32,
-        min_dirty_turns: u32,
-        cache_ttl_margin_secs: u32,
-    },
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FragmentRole {
@@ -507,7 +497,6 @@ pub struct TemplateSpec {
     pub max_subagent_depth: u8,
     pub ports: Vec<PortSpec>,
     pub core_profile_schema: CoreProfileSchema,
-    pub seal_policy: SealPolicy,
     pub budget_policy: BudgetPolicy,
     #[serde(default)]
     pub auto_recall_vault: bool,

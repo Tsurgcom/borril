@@ -1,9 +1,9 @@
 use borril_kernel::{
     BudgetPolicy, ConcurrencyClass, CoreProfile, CoreProfileSchema, EntryMetadata, Envelope,
     FailureCode, FrameEntry, FrameEntryKind, HostEvent, InstanceId, ModelPolicy, ModelRef,
-    OnSteerPolicy, PendingInteraction, PortSpec, SealPolicy, SenderRef, SpawnMode, StopReason,
-    StreamMode, SuspendedSnapshot, TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolSpec,
-    TrustLevel, TurnOutcome,
+    OnSteerPolicy, PendingInteraction, PortSpec, SenderRef, SpawnMode, StopReason, StreamMode,
+    SuspendedSnapshot, TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolSpec, TrustLevel,
+    TurnOutcome,
 };
 use borril_providers::{
     CacheMode, ModelProvider, ProviderCapabilities, ProviderError, ProviderEvent, ProviderSession,
@@ -1822,7 +1822,6 @@ async fn m9_cancel_non_resident_suspended_instance_and_late_registered_tool() {
                 reasoning_effort: None,
             }],
             core_profile_schema: CoreProfileSchema::default(),
-            seal_policy: SealPolicy::PruneOnly,
             budget_policy: BudgetPolicy::default(),
             auto_recall_vault: false,
             auto_recall_limit: 5,

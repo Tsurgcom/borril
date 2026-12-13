@@ -90,7 +90,6 @@ fn sample_template() -> Arc<TemplateSpec> {
                 max_entry_chars: 120,
             }],
         },
-        seal_policy: SealPolicy::PruneOnly,
         budget_policy: BudgetPolicy::default(),
         auto_recall_vault: false,
         auto_recall_limit: 5,

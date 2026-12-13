@@ -35,6 +35,6 @@ pub use types::{
     ContextFragment, CoreProfile, CoreProfileSchema, CoreProfileSlotSpec, DenialSource, Envelope,
     FailureCode, FragmentKind, FragmentProvenance, FragmentRole, InstanceId, ModelPolicy, ModelRef,
     OnSteerPolicy, PendingInteraction, PortSpec, ProfilePatch, ReasoningBlock, ReasoningEffort,
-    ResumeDecision, SealPolicy, SenderRef, SkillSummary, SpawnMode, SteerMessage, StopReason,
-    StreamMode, TemplateSpec, TokenUsage, ToolSpec, TrustLevel, TurnOutcome,
+    ResumeDecision, SenderRef, SkillSummary, SpawnMode, SteerMessage, StopReason, StreamMode,
+    TemplateSpec, TokenUsage, ToolSpec, TrustLevel, TurnOutcome,
 };
