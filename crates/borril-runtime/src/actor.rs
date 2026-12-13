@@ -403,6 +403,12 @@ pub enum ActorCommand {
     Prewarm {
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
+    IdleSeal {
+        port_id: String,
+        use_fallback: bool,
+        cache_expires_at_ms: u64,
+        _residency_guard: OwnedRwLockReadGuard<()>,
+    },
     SnapshotForWarmFork {
         reply: oneshot::Sender<WarmForkSnapshot>,
         _residency_guard: OwnedRwLockReadGuard<()>,
@@ -654,6 +660,18 @@ enum CompactionTaskOutcome {
 
 const PROMPT_CACHE_EXPIRY_MARGIN_MS: u64 = 30_000;
 
+pub(crate) const IDLE_SEAL_MISSED_MARGIN_MS: u64 = 10_000;
+
+fn idle_seal_deadline(last_model_call_ms: u64, ttl_secs: u32) -> (u64, u64) {
+    let ttl_ms = u64::from(ttl_secs) * 1_000;
+    let cache_expires_at_ms = last_model_call_ms.saturating_add(ttl_ms);
+    let lead_ms = (ttl_ms / 5).clamp(15_000, 60_000);
+    (
+        cache_expires_at_ms.saturating_sub(lead_ms),
+        cache_expires_at_ms,
+    )
+}
+
 fn prompt_cache_cold(last_model_call_ms: Option<u64>, now_ms: u64, ttl_secs: u32) -> bool {
     let ttl_ms = u64::from(ttl_secs) * 1_000;
     last_model_call_ms.is_some_and(|t| {
@@ -683,6 +701,7 @@ struct ActorExecutionState {
     instance_tainted: bool,
     pending_mailbox_item: Option<crate::store::QueuedMailboxItem>,
     pending_commands: std::collections::VecDeque<ActorCommand>,
+    idle_seal_maybe_stored: bool,
 }
 
 impl ActorExecutionState {
@@ -709,6 +728,7 @@ impl ActorExecutionState {
             instance_tainted: initially_tainted,
             pending_mailbox_item: None,
             pending_commands: std::collections::VecDeque::new(),
+            idle_seal_maybe_stored: true,
         }
     }
 
@@ -1143,7 +1163,7 @@ async fn run_instance_actor_inner(
             }
             ActorInternalEvent::CompactionTaskDone {
                 turn_id,
-                reason: CompactionReason::Background,
+                reason: reason @ (CompactionReason::Background | CompactionReason::Idle),
                 new_checkpoint_seq,
                 outcome,
             } => {
@@ -1152,7 +1172,7 @@ async fn run_instance_actor_inner(
                     CompactionTaskOutcome::Completed { summary, degraded } => {
                         handles.events.emit_agent_event(AgentEvent::Compaction {
                             turn_id,
-                            reason: CompactionReason::Background,
+                            reason,
                             new_checkpoint_seq,
                             degraded,
                             summary_chars: summary.chars().count(),
@@ -1358,6 +1378,16 @@ async fn start_mailbox_turn(
     cleanup: &mut ResidentPanicCleanup,
     cmd_rx: &mut mpsc::Receiver<ActorCommand>,
 ) -> bool {
+    if exec.idle_seal_maybe_stored {
+        match handles.store.clear_idle_seal(&state.id).await {
+            Ok(()) => exec.idle_seal_maybe_stored = false,
+            Err(err) => tracing::warn!(
+                instance_id = %state.id.canonical(),
+                error = %err,
+                "could not clear the idle seal deadline"
+            ),
+        }
+    }
     exec.cancel_background_review();
     exec.yield_continuations = 0;
     exec.speculative_dedup
@@ -1600,6 +1630,38 @@ async fn handle_actor_command(
             }
             state.idle_since_ms = Some(now_epoch_ms());
             false
+        }
+        ActorCommand::IdleSeal {
+            port_id,
+            use_fallback,
+            cache_expires_at_ms,
+            ..
+        } => {
+            if now_epoch_ms().saturating_add(IDLE_SEAL_MISSED_MARGIN_MS) >= cache_expires_at_ms {
+                return false;
+            }
+            let effects = borril_kernel::step(
+                state,
+                KernelEvent::IdleSealDue {
+                    port_id,
+                    use_fallback,
+                },
+            );
+            drive_effects(
+                state,
+                effects,
+                handles,
+                residency_gate,
+                kernel_bridge_tx,
+                internal_tx,
+                exec,
+                provider_session,
+                fallback_session,
+                cleanup,
+                cmd_rx,
+                false,
+            )
+            .await
         }
         ActorCommand::SnapshotForWarmFork { reply, .. } => {
             let _ = reply.send(WarmForkSnapshot {
@@ -1892,6 +1954,57 @@ async fn drive_effects(
                     c.cancel();
                 }
             }
+            Effect::ArmIdleSeal {
+                fence,
+                port_id,
+                use_fallback,
+            } => {
+                let Some(last_call_ms) = exec.last_model_call_ms else {
+                    continue;
+                };
+                let model = match state.template.model_policy.fallback.as_ref() {
+                    Some(fb) if use_fallback => fb.clone(),
+                    _ => state.template.model_policy.primary.clone(),
+                };
+                let provider = if use_fallback {
+                    resolve_provider_for_id(&model.provider, handles).await
+                } else {
+                    handles.provider.clone()
+                };
+                let ttl_secs = provider.capabilities(&model.model).default_cache_ttl_secs;
+                let (due_at_ms, cache_expires_at_ms) = idle_seal_deadline(last_call_ms, ttl_secs);
+                let res = retry_store_op(|| {
+                    handles.store.arm_idle_seal_fenced(
+                        &state.id,
+                        fence,
+                        due_at_ms,
+                        cache_expires_at_ms,
+                        &port_id,
+                        use_fallback,
+                        now_epoch_ms(),
+                    )
+                })
+                .await;
+                match res {
+                    Ok(()) => exec.idle_seal_maybe_stored = true,
+                    Err(StoreError::FenceLost {
+                        expected, observed, ..
+                    }) => {
+                        effects.truncate(idx);
+                        effects.extend(borril_kernel::step(
+                            state,
+                            KernelEvent::FenceLost { expected, observed },
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            instance_id = %state.id.canonical(),
+                            error = %err,
+                            "could not arm the idle seal"
+                        );
+                    }
+                }
+            }
             Effect::ClearSuspension { fence } => {
                 let res = retry_store_op(|| {
                     handles
@@ -2006,7 +2119,11 @@ async fn drive_effects(
                 host_truth_baseline,
                 core_profile_baseline,
             } => {
-                let background = reason == CompactionReason::Background;
+                let idle = reason == CompactionReason::Idle;
+                let background = matches!(
+                    reason,
+                    CompactionReason::Background | CompactionReason::Idle
+                );
                 let slot = if background {
                     &mut exec.background_compaction_cancel
                 } else {
@@ -2041,7 +2158,7 @@ async fn drive_effects(
                         .capabilities(&conversation_model.model)
                         .default_cache_ttl_secs,
                 );
-                let reuse_cache = reason != CompactionReason::Overflow && !cache_cold;
+                let reuse_cache = idle || (reason != CompactionReason::Overflow && !cache_cold);
                 let transcript_model = state
                     .template
                     .model_policy
@@ -2158,6 +2275,19 @@ async fn drive_effects(
                                     {
                                         Ok(out) => Some(out),
                                         Err(CachedCompactionError::Cancelled) => return,
+                                        Err(err) if idle => {
+                                            let _ = tx
+                                                .send(ActorInternalEvent::CompactionTaskDone {
+                                                    turn_id,
+                                                    reason,
+                                                    new_checkpoint_seq,
+                                                    outcome: CompactionTaskOutcome::Failed {
+                                                        detail: err.to_string(),
+                                                    },
+                                                })
+                                                .await;
+                                            return;
+                                        }
                                         Err(err) => {
                                             tracing::warn!(
                                                 instance_id = %instance_id.canonical(),

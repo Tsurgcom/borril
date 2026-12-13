@@ -1,7 +1,7 @@
 use crate::actor::{
     ActorCommand, ActorControlCommand, ActorHandles, AgentEventSubscription, EventBus,
-    EventSubscription, ResidentEntry, TurnEventSubscription, build_instance_state,
-    fresh_turn_tree_budget, now_epoch_ms, run_instance_actor,
+    EventSubscription, IDLE_SEAL_MISSED_MARGIN_MS, ResidentEntry, TurnEventSubscription,
+    build_instance_state, fresh_turn_tree_budget, now_epoch_ms, run_instance_actor,
 };
 use crate::builder::RuntimeBuilder;
 use crate::context::ActorContext;
@@ -59,6 +59,7 @@ pub struct RuntimeConfig {
     pub hitl_proxy_timeout: Duration,
     pub max_subagent_fanout: usize,
     pub max_tool_error_bytes: usize,
+    pub idle_seal_sweep_interval: Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -72,6 +73,7 @@ impl Default for RuntimeConfig {
             hitl_proxy_timeout: Duration::from_secs(300),
             max_subagent_fanout: 8,
             max_tool_error_bytes: DEFAULT_MAX_TOOL_ERROR_BYTES,
+            idle_seal_sweep_interval: Duration::from_secs(5),
         }
     }
 }
@@ -929,6 +931,76 @@ impl BorrilRuntime {
                 }
             }
         });
+        self.start_idle_seal_sweeper();
+    }
+
+    fn start_idle_seal_sweeper(&self) {
+        let weak = Arc::downgrade(&self.inner);
+        let cancel = self.inner.recovery_cancel.clone();
+        let cadence = self
+            .inner
+            .config_snapshot()
+            .idle_seal_sweep_interval
+            .max(Duration::from_millis(10));
+        self.inner.spawn_background_task(async move {
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    _ = tick.tick() => {},
+                }
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let runtime = Self { inner };
+                runtime.sweep_idle_seals_at(now_epoch_ms()).await;
+            }
+        });
+    }
+
+    #[doc(hidden)]
+    pub async fn sweep_idle_seals_at(&self, now_ms: u64) -> usize {
+        const PAGE_SIZE: usize = 64;
+        const MAX_CONCURRENT_WAKES: usize = 4;
+        if self.inner.is_shutting_down() {
+            return 0;
+        }
+        let due = match self
+            .inner
+            .store
+            .take_due_idle_seals(now_ms, PAGE_SIZE)
+            .await
+        {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!(%error, "idle seal sweep failed");
+                return 0;
+            }
+        };
+        let inner = &self.inner;
+        stream::iter(due)
+            .filter(|seal| {
+                std::future::ready(
+                    now_ms.saturating_add(IDLE_SEAL_MISSED_MARGIN_MS) < seal.cache_expires_at_ms,
+                )
+            })
+            .map(|seal| async move {
+                inner
+                    .send_command_with_retry(&seal.instance_id, |guard| ActorCommand::IdleSeal {
+                        port_id: seal.port_id.clone(),
+                        use_fallback: seal.use_fallback,
+                        cache_expires_at_ms: seal.cache_expires_at_ms,
+                        _residency_guard: guard,
+                    })
+                    .await
+                    .is_ok()
+            })
+            .buffer_unordered(MAX_CONCURRENT_WAKES)
+            .filter(|woken| std::future::ready(*woken))
+            .count()
+            .await
     }
 
     pub fn session(&self, agent_id: impl Into<String>, key: impl Into<String>) -> Session {

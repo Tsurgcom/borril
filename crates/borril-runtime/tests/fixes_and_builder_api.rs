@@ -14,10 +14,10 @@ use borril_runtime::hooks::{
 };
 use borril_runtime::prelude::*;
 use borril_runtime::{
-    ActorContext, ArtifactRecord, BorrilStore, DurableEventRecord, EnqueueResult, FenceScrubber,
-    HydratedInstance, InstanceInspection, InstanceListQuery, LiveStreamItem, MetricsQuery,
-    MetricsSummary, StoreError, SubagentRequest, TelemetryExporter, ToolHandler, TraceQuery,
-    TraceRecord, VaultEntry, deterministic_fallback_digest, run_compaction_summary,
+    ActorContext, ArtifactRecord, BorrilStore, DueIdleSeal, DurableEventRecord, EnqueueResult,
+    FenceScrubber, HydratedInstance, InstanceInspection, InstanceListQuery, LiveStreamItem,
+    MetricsQuery, MetricsSummary, StoreError, SubagentRequest, TelemetryExporter, ToolHandler,
+    TraceQuery, TraceRecord, VaultEntry, deterministic_fallback_digest, run_compaction_summary,
 };
 use futures::stream::{self, BoxStream};
 use serde::Deserialize;
@@ -181,6 +181,42 @@ struct FaultyStore {
 
 #[async_trait]
 impl BorrilStore for FaultyStore {
+    #[allow(clippy::too_many_arguments)]
+    async fn arm_idle_seal_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        due_at_ms: u64,
+        cache_expires_at_ms: u64,
+        port_id: &str,
+        use_fallback: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .arm_idle_seal_fenced(
+                instance_id,
+                expected_fence,
+                due_at_ms,
+                cache_expires_at_ms,
+                port_id,
+                use_fallback,
+                now_ms,
+            )
+            .await
+    }
+
+    async fn clear_idle_seal(&self, instance_id: &InstanceId) -> Result<(), StoreError> {
+        self.inner.clear_idle_seal(instance_id).await
+    }
+
+    async fn take_due_idle_seals(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<DueIdleSeal>, StoreError> {
+        self.inner.take_due_idle_seals(now_ms, limit).await
+    }
+
     async fn claim_and_hydrate(
         &self,
         instance_id: &InstanceId,
@@ -1846,7 +1882,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
         uuid::Uuid::new_v4().simple()
     ));
     let store_full = SqliteStore::open_file(&tmp).unwrap();
-    assert_eq!(store_full.schema_version().await.unwrap(), 4);
+    assert_eq!(store_full.schema_version().await.unwrap(), 5);
     assert_eq!(store_full.synchronous_mode().await.unwrap(), 2);
     drop(store_full);
 

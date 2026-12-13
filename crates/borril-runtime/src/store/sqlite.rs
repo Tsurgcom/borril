@@ -1,8 +1,9 @@
 use crate::store::{
-    ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DurableEventRecord,
-    EnqueueResult, GcStats, HydratedInstance, InstanceInspection, InstanceListQuery, MetricsGroup,
-    MetricsQuery, MetricsSummary, QueuedMailboxItem, RetentionPolicy, SqliteOptions,
-    SqliteSynchronous, StoreError, TraceQuery, TraceRecord, VaultEntry,
+    ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleSeal,
+    DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceInspection,
+    InstanceListQuery, MetricsGroup, MetricsQuery, MetricsSummary, QueuedMailboxItem,
+    RetentionPolicy, SqliteOptions, SqliteSynchronous, StoreError, TraceQuery, TraceRecord,
+    VaultEntry,
 };
 use async_trait::async_trait;
 use borril_kernel::{
@@ -16,7 +17,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -54,11 +55,16 @@ CREATE TABLE IF NOT EXISTS instances (
     last_active_at_ms       INTEGER NOT NULL,
     wake_at_ms              INTEGER,
     seal_at_ms              INTEGER,
+    idle_seal_due_at_ms     INTEGER,
+    idle_seal_cache_expires_at_ms INTEGER,
+    idle_seal_port_id       TEXT,
+    idle_seal_use_fallback  INTEGER NOT NULL DEFAULT 0,
     updated_at_ms           INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_instances_wake  ON instances (wake_at_ms)          WHERE wake_at_ms IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_instances_seal  ON instances (seal_at_ms)          WHERE seal_at_ms IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_instances_idle_seal ON instances (idle_seal_due_at_ms) WHERE idle_seal_due_at_ms IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_instances_lease ON instances (lease_expires_at_ms) WHERE lifecycle IN ('active', 'sealing');
 
 CREATE TABLE IF NOT EXISTS frame_entries (
@@ -448,6 +454,24 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         )?;
     }
 
+    if current_version < 5 {
+        add_column_if_missing(&tx, "instances", "idle_seal_due_at_ms", "INTEGER")?;
+        add_column_if_missing(&tx, "instances", "idle_seal_cache_expires_at_ms", "INTEGER")?;
+        add_column_if_missing(&tx, "instances", "idle_seal_port_id", "TEXT")?;
+        add_column_if_missing(
+            &tx,
+            "instances",
+            "idle_seal_use_fallback",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_instances_idle_seal ON instances (idle_seal_due_at_ms)
+             WHERE idle_seal_due_at_ms IS NOT NULL",
+            [],
+        )
+        .map_err(map_sql_err)?;
+    }
+
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(map_sql_err)?;
 
@@ -771,6 +795,14 @@ fn load_inspection_for_row(
         )
         .unwrap_or(0) as u64;
     let usage_summary = query_instance_metrics(conn, &id_str)?;
+    let (idle_seal_due_at_ms, idle_seal_cache_expires_at_ms): (Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT idle_seal_due_at_ms, idle_seal_cache_expires_at_ms
+             FROM instances WHERE instance_id = ?1",
+            params![id_str],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(map_sql_err)?;
 
     Ok(InstanceInspection {
         instance_id: id_str,
@@ -794,6 +826,8 @@ fn load_inspection_for_row(
         active_turn: None,
         active_subagents: 0,
         usage_summary,
+        idle_seal_due_at_ms: idle_seal_due_at_ms.map(|v| v as u64),
+        idle_seal_cache_expires_at_ms: idle_seal_cache_expires_at_ms.map(|v| v as u64),
     })
 }
 
@@ -2575,6 +2609,129 @@ impl BorrilStore for SqliteStore {
             .map_err(map_sql_err)?;
             tx.commit().map_err(map_sql_err)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn arm_idle_seal_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        due_at_ms: u64,
+        cache_expires_at_ms: u64,
+        port_id: &str,
+        use_fallback: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let port_id = port_id.to_string();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
+            tx.execute(
+                "UPDATE instances
+                 SET idle_seal_due_at_ms = ?2,
+                     idle_seal_cache_expires_at_ms = ?3,
+                     idle_seal_port_id = ?4,
+                     idle_seal_use_fallback = ?5,
+                     updated_at_ms = ?6
+                 WHERE instance_id = ?1 AND fence = ?7 AND lifecycle = 'active'",
+                params![
+                    id_str,
+                    due_at_ms as i64,
+                    cache_expires_at_ms as i64,
+                    port_id,
+                    i64::from(use_fallback),
+                    now_ms as i64,
+                    expected_fence as i64
+                ],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn clear_idle_seal(&self, instance_id: &InstanceId) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "UPDATE instances
+                 SET idle_seal_due_at_ms = NULL,
+                     idle_seal_cache_expires_at_ms = NULL,
+                     idle_seal_port_id = NULL,
+                     idle_seal_use_fallback = 0
+                 WHERE instance_id = ?1 AND idle_seal_due_at_ms IS NOT NULL",
+                params![id_str],
+            )
+            .map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn take_due_idle_seals(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<DueIdleSeal>, StoreError> {
+        let lim = limit.clamp(1, 1000) as i64;
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let rows: Vec<(String, i64, Option<String>, i64)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT instance_id, idle_seal_cache_expires_at_ms, idle_seal_port_id,
+                                idle_seal_use_fallback
+                         FROM instances
+                         WHERE idle_seal_due_at_ms IS NOT NULL
+                           AND idle_seal_due_at_ms <= ?1
+                           AND lifecycle != 'suspended'
+                         ORDER BY idle_seal_due_at_ms ASC
+                         LIMIT ?2",
+                    )
+                    .map_err(map_sql_err)?;
+                stmt.query_map(params![now_ms as i64, lim], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        r.get(2)?,
+                        r.get(3)?,
+                    ))
+                })
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for (canonical, expires, port_id, use_fallback) in rows {
+                tx.execute(
+                    "UPDATE instances
+                     SET idle_seal_due_at_ms = NULL,
+                         idle_seal_cache_expires_at_ms = NULL,
+                         idle_seal_port_id = NULL,
+                         idle_seal_use_fallback = 0
+                     WHERE instance_id = ?1",
+                    params![canonical],
+                )
+                .map_err(map_sql_err)?;
+                let Some((tpl, key)) = canonical.split_once(':') else {
+                    continue;
+                };
+                out.push(DueIdleSeal {
+                    instance_id: InstanceId::new(tpl, key),
+                    cache_expires_at_ms: expires.max(0) as u64,
+                    port_id: port_id.unwrap_or_default(),
+                    use_fallback: use_fallback != 0,
+                });
+            }
+            tx.commit().map_err(map_sql_err)?;
+            Ok(out)
         })
         .await
     }

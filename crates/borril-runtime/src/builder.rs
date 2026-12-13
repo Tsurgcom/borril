@@ -187,6 +187,12 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Sets how often the runtime looks for idle agents whose prompt cache is about to expire.
+    pub fn idle_seal_sweep_interval(mut self, interval: Duration) -> Self {
+        self.config.idle_seal_sweep_interval = interval;
+        self
+    }
+
     pub fn max_tool_error_bytes(mut self, bytes: usize) -> Self {
         self.config.max_tool_error_bytes = bytes.max(256);
         self

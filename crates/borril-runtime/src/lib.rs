@@ -44,8 +44,8 @@ pub use schema::{format_validation_error, validate_json_schema};
 pub use session::{Session, TurnInput, TurnResult, TurnStream};
 pub use store::sqlite::SqliteStore;
 pub use store::{
-    ArtifactRecord, ArtifactSummary, BorrilStore, DurableEventRecord, EnqueueResult, GcStats,
-    HydratedInstance, InstanceInspection, InstanceListQuery, LiveTurnStatus, MetricsGroup,
+    ArtifactRecord, ArtifactSummary, BorrilStore, DueIdleSeal, DurableEventRecord, EnqueueResult,
+    GcStats, HydratedInstance, InstanceInspection, InstanceListQuery, LiveTurnStatus, MetricsGroup,
     MetricsQuery, MetricsSummary, RetentionPolicy, SqliteOptions, SqliteSynchronous, StoreError,
     TraceQuery, TraceRecord, VaultEntry,
 };

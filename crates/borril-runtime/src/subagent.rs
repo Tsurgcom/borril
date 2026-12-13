@@ -839,6 +839,7 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                 Effect::ClearSuspension { .. }
                 | Effect::PersistCheckpoint { .. }
                 | Effect::CancelBackgroundCompaction
+                | Effect::ArmIdleSeal { .. }
                 | Effect::SuspendAndEvict { .. }
                 | Effect::EvictToHibernation
                 | Effect::AbortOnFenceLost => {}

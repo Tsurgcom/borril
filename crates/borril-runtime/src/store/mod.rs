@@ -291,6 +291,19 @@ pub struct InstanceInspection {
     pub active_turn: Option<LiveTurnStatus>,
     pub active_subagents: usize,
     pub usage_summary: MetricsSummary,
+    #[serde(default)]
+    pub idle_seal_due_at_ms: Option<u64>,
+    #[serde(default)]
+    pub idle_seal_cache_expires_at_ms: Option<u64>,
+}
+
+/// An idle seal whose deadline has passed, taken from the store by the runtime's sweeper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DueIdleSeal {
+    pub instance_id: InstanceId,
+    pub cache_expires_at_ms: u64,
+    pub port_id: String,
+    pub use_fallback: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -538,5 +551,31 @@ pub trait BorrilStore: Send + Sync {
 
     async fn gc(&self, _policy: &RetentionPolicy) -> Result<GcStats, StoreError> {
         Ok(GcStats::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn arm_idle_seal_fenced(
+        &self,
+        _instance_id: &InstanceId,
+        _expected_fence: u64,
+        _due_at_ms: u64,
+        _cache_expires_at_ms: u64,
+        _port_id: &str,
+        _use_fallback: bool,
+        _now_ms: u64,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn clear_idle_seal(&self, _instance_id: &InstanceId) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn take_due_idle_seals(
+        &self,
+        _now_ms: u64,
+        _limit: usize,
+    ) -> Result<Vec<DueIdleSeal>, StoreError> {
+        Ok(Vec::new())
     }
 }
