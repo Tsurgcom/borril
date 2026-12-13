@@ -3121,3 +3121,293 @@ async fn e2e_failover_rejects_a_request_larger_than_the_fallback_window() {
     assert_eq!(fallback.0.open_session_count(), 0);
     runtime.shutdown().await;
 }
+
+const IDLE_SEAL_SUMMARY: &str = "Idle seal summary of orbital energy.";
+
+fn idle_seal_template(min_tokens: Option<u32>) -> TemplateSpec {
+    let mut tpl = build_template();
+    tpl.tools.clear();
+    tpl.allowed_subagents.clear();
+    tpl.model_policy = ModelPolicy {
+        primary: ModelRef {
+            provider: "primary".into(),
+            model: "mock-primary".into(),
+            reasoning_effort: None,
+        },
+        utility: Some(ModelRef {
+            provider: "utility".into(),
+            model: "mock-mini".into(),
+            reasoning_effort: None,
+        }),
+        fallback: None,
+    };
+    tpl.budget_policy = BudgetPolicy {
+        max_context_tokens: 20_000,
+        compact_reserve_tokens: 100,
+        compact_keep_recent_tokens: 10,
+        compact_ahead_percent: 0,
+        compaction_enabled: true,
+        idle_evict_ms: 80,
+        idle_seal_min_tokens: min_tokens,
+        ..Default::default()
+    };
+    tpl
+}
+
+fn idle_seal_primary() -> Arc<ScriptedProvider> {
+    Arc::new(ScriptedProvider::new(
+        "primary",
+        vec![
+            scripted_answer(&"Orbital energy is conserved under a central force. ".repeat(60)),
+            scripted_answer("In one line: no torque, no loss."),
+        ],
+    ))
+}
+
+async fn idle_seal_runtime(
+    store: Arc<SqliteStore>,
+    primary: Arc<ScriptedProvider>,
+    utility: Arc<ScriptedProvider>,
+    min_tokens: Option<u32>,
+) -> BorrilRuntime {
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(primary).await;
+    rt.register_provider(utility).await;
+    rt.register_template(idle_seal_template(min_tokens))
+        .await
+        .unwrap();
+    rt
+}
+
+async fn run_idle_seal_turns(rt: &BorrilRuntime, id: &InstanceId, messages: &[&str]) {
+    for message in messages {
+        let (_, mut rx) = rt
+            .dispatch(id, "ask", json!({ "message": message }), None, None)
+            .await
+            .unwrap();
+        let (_, outcome) = wait_for_turn_finished(&mut rx).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    }
+}
+
+async fn wait_until_hibernated(rt: &BorrilRuntime, id: &InstanceId) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.is_resident(id).await {
+        assert!(Instant::now() < deadline, "instance never hibernated");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_checkpoint(rt: &BorrilRuntime, id: &InstanceId) -> InstanceInspection {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let insp = rt.inspect(id).await.unwrap().expect("instance exists");
+        if insp.checkpoint_seq > 0 {
+            return insp;
+        }
+        assert!(Instant::now() < deadline, "idle seal never applied");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn armed_deadline(rt: &BorrilRuntime, id: &InstanceId) -> (u64, u64) {
+    let insp = rt.inspect(id).await.unwrap().expect("instance exists");
+    (
+        insp.idle_seal_due_at_ms.expect("idle seal armed"),
+        insp.idle_seal_cache_expires_at_ms
+            .expect("cache expiry stored"),
+    )
+}
+
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[tokio::test]
+async fn e2e_idle_seal_wakes_a_hibernated_instance_before_its_cache_expires() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let primary = idle_seal_primary();
+    let utility = Arc::new(ScriptedProvider::new("utility", vec![]));
+    let rt = idle_seal_runtime(store, primary.clone(), utility.clone(), Some(50)).await;
+    let id = InstanceId::new("tutor", "idle-seal-1");
+
+    let before = wall_ms();
+    run_idle_seal_turns(&rt, &id, &["Explain orbital energy", "And in one line?"]).await;
+    let after = wall_ms();
+    let (due, expiry) = armed_deadline(&rt, &id).await;
+    assert_eq!(due, expiry - 60_000, "a 300s cache is sealed 60s early");
+    assert!(
+        (before + 300_000..=after + 300_000).contains(&expiry),
+        "the cache expires one TTL after the last model call"
+    );
+    assert_eq!(primary.seen_requests().len(), 2);
+
+    wait_until_hibernated(&rt, &id).await;
+    primary.push_script(scripted_answer(&format!(
+        "<summary>{IDLE_SEAL_SUMMARY}</summary>"
+    )));
+    primary.push_script(scripted_answer("Third answer on the summary."));
+    let sessions_before = primary.seen_session_configs().len();
+    assert_eq!(rt.sweep_idle_seals_at(due).await, 1);
+
+    let checkpoint = wait_for_checkpoint(&rt, &id).await;
+    assert_eq!(
+        checkpoint.compaction_summary.as_deref(),
+        Some(IDLE_SEAL_SUMMARY)
+    );
+    assert_eq!(checkpoint.idle_seal_due_at_ms, None);
+    let reqs = primary.seen_requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(
+        &reqs[2].layer3_messages[..reqs[1].layer3_messages.len()],
+        reqs[1].layer3_messages.as_slice(),
+        "the seal extends the cached prefix of the last turn"
+    );
+    let seal_cfg = primary.seen_session_configs()[sessions_before..]
+        .last()
+        .cloned()
+        .expect("seal session");
+    assert_eq!(
+        seal_cfg.prompt_cache_key.as_deref(),
+        Some(id.canonical().as_str())
+    );
+    assert_eq!(
+        seal_cfg.cache_retention,
+        borril_providers::CacheRetention::Standard
+    );
+    wait_until_hibernated(&rt, &id).await;
+    assert_eq!(rt.sweep_idle_seals_at(due + 1).await, 0);
+
+    let (_, mut rx) = rt
+        .dispatch(&id, "ask", json!({"message": "Back again"}), None, None)
+        .await
+        .unwrap();
+    let (text, _) = wait_for_turn_finished(&mut rx).await;
+    assert_eq!(text, "Third answer on the summary.");
+    let reqs = primary.seen_requests();
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(
+        reqs[3].compaction_summary.as_deref(),
+        Some(IDLE_SEAL_SUMMARY)
+    );
+    assert!(
+        reqs[3]
+            .layer3_messages
+            .iter()
+            .all(|m| m.seq > checkpoint.checkpoint_seq)
+    );
+    assert!(utility.seen_session_configs().is_empty());
+    assert!(utility.seen_requests().is_empty());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_idle_seal_skips_a_missed_deadline_without_a_model_call() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let primary = idle_seal_primary();
+    let utility = Arc::new(ScriptedProvider::new("utility", vec![]));
+    let rt = idle_seal_runtime(store, primary.clone(), utility.clone(), Some(50)).await;
+    let id = InstanceId::new("tutor", "idle-seal-missed");
+
+    run_idle_seal_turns(&rt, &id, &["Explain orbital energy", "And in one line?"]).await;
+    let (_, expiry) = armed_deadline(&rt, &id).await;
+    wait_until_hibernated(&rt, &id).await;
+
+    assert_eq!(rt.sweep_idle_seals_at(expiry - 10_000).await, 0);
+    let insp = rt.inspect(&id).await.unwrap().unwrap();
+    assert_eq!(insp.idle_seal_due_at_ms, None);
+    assert_eq!(insp.idle_seal_cache_expires_at_ms, None);
+    assert_eq!(insp.checkpoint_seq, 0);
+    assert!(!rt.is_resident(&id).await);
+    assert_eq!(primary.seen_requests().len(), 2);
+    assert!(utility.seen_requests().is_empty());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_idle_seal_is_cleared_by_a_message_before_the_deadline() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let primary = idle_seal_primary();
+    primary.push_script(vec![ProviderEvent::Error(
+        borril_providers::ProviderError::AuthFatal {
+            detail: "key revoked".into(),
+        },
+    )]);
+    let utility = Arc::new(ScriptedProvider::new("utility", vec![]));
+    let rt = idle_seal_runtime(store, primary.clone(), utility, Some(50)).await;
+    let id = InstanceId::new("tutor", "idle-seal-early");
+
+    run_idle_seal_turns(&rt, &id, &["Explain orbital energy", "And in one line?"]).await;
+    let (due, _) = armed_deadline(&rt, &id).await;
+
+    let (_, mut rx) = rt
+        .dispatch(&id, "ask", json!({"message": "Early"}), None, None)
+        .await
+        .unwrap();
+    let (_, outcome) = wait_for_turn_finished(&mut rx).await;
+    assert!(
+        matches!(outcome, TurnOutcome::Failed { .. }),
+        "a failed turn does not arm a new seal: {outcome:?}"
+    );
+    let insp = rt.inspect(&id).await.unwrap().unwrap();
+    assert_eq!(
+        insp.idle_seal_due_at_ms, None,
+        "the new turn cleared the seal"
+    );
+    assert_eq!(insp.idle_seal_cache_expires_at_ms, None);
+
+    let requests = primary.seen_requests().len();
+    assert_eq!(rt.sweep_idle_seals_at(due).await, 0);
+    assert_eq!(primary.seen_requests().len(), requests);
+    assert_eq!(rt.inspect(&id).await.unwrap().unwrap().checkpoint_seq, 0);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_idle_seal_survives_a_runtime_restart() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let primary = idle_seal_primary();
+    let utility = Arc::new(ScriptedProvider::new("utility", vec![]));
+    let rt = idle_seal_runtime(store.clone(), primary.clone(), utility.clone(), Some(50)).await;
+    let id = InstanceId::new("tutor", "idle-seal-restart");
+    run_idle_seal_turns(&rt, &id, &["Explain orbital energy", "And in one line?"]).await;
+    let (due, _) = armed_deadline(&rt, &id).await;
+    rt.shutdown().await;
+
+    let primary2 = Arc::new(ScriptedProvider::new(
+        "primary",
+        vec![scripted_answer(&format!(
+            "<summary>{IDLE_SEAL_SUMMARY}</summary>"
+        ))],
+    ));
+    let rt2 = idle_seal_runtime(store, primary2.clone(), utility.clone(), Some(50)).await;
+    assert_eq!(armed_deadline(&rt2, &id).await.0, due);
+    assert_eq!(rt2.sweep_idle_seals_at(due).await, 1);
+    let checkpoint = wait_for_checkpoint(&rt2, &id).await;
+    assert_eq!(
+        checkpoint.compaction_summary.as_deref(),
+        Some(IDLE_SEAL_SUMMARY)
+    );
+    assert_eq!(primary2.seen_requests().len(), 1);
+    assert!(utility.seen_requests().is_empty());
+    rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_idle_seal_is_never_armed_when_the_policy_is_off() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let primary = idle_seal_primary();
+    let utility = Arc::new(ScriptedProvider::new("utility", vec![]));
+    let rt = idle_seal_runtime(store, primary.clone(), utility, None).await;
+    let id = InstanceId::new("tutor", "idle-seal-off");
+    run_idle_seal_turns(&rt, &id, &["Explain orbital energy", "And in one line?"]).await;
+    let insp = rt.inspect(&id).await.unwrap().unwrap();
+    assert_eq!(insp.idle_seal_due_at_ms, None);
+    assert_eq!(insp.idle_seal_cache_expires_at_ms, None);
+    assert_eq!(rt.sweep_idle_seals_at(u64::MAX / 2).await, 0);
+    assert_eq!(primary.seen_requests().len(), 2);
+    rt.shutdown().await;
+}
