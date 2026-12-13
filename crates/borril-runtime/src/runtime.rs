@@ -28,7 +28,8 @@ use crate::tools::{
 use crate::typed_tool::{ApprovalPolicy, Tool, ToolRegistrationMeta, TypedToolAdapter};
 use borril_kernel::{
     CALL_TOOL_NAME, CancelReason, CancelScope, ContentPart, Envelope, FrameEntry, InstanceId,
-    ResumeDecision, SEARCH_TOOLS_NAME, SenderRef, SpawnMode, SteerMessage, TemplateSpec, ToolSpec,
+    ModelRef, ResumeDecision, SEARCH_TOOLS_NAME, SenderRef, SpawnMode, SteerMessage, TemplateSpec,
+    ToolSpec,
 };
 use borril_providers::{
     ModelCatalog, ModelPricing, ModelProvider, PricingEntry, PricingRegistry, ProviderCapabilities,
@@ -1076,6 +1077,30 @@ impl BorrilRuntime {
         self.inner.pricing.catalog()
     }
 
+    fn suggested_utility_model(&self, primary: &ModelRef) -> Option<ModelRef> {
+        let model = self
+            .catalog()
+            .provider(&primary.provider)?
+            .option_str("utility_model")?
+            .to_string();
+        if model == primary.model {
+            return None;
+        }
+        let pricing = &self.inner.pricing;
+        if let (Some(serving), Some(utility)) = (
+            pricing.lookup(&primary.provider, &primary.model),
+            pricing.lookup(&primary.provider, &model),
+        ) && serving.input_per_mtok_usd <= utility.input_per_mtok_usd
+        {
+            return None;
+        }
+        Some(ModelRef {
+            provider: primary.provider.clone(),
+            model,
+            reasoning_effort: None,
+        })
+    }
+
     pub fn register_pricing(&self, model_pattern: impl Into<String>, pricing: ModelPricing) {
         self.inner.pricing.register(model_pattern, pricing);
     }
@@ -1171,6 +1196,10 @@ impl BorrilRuntime {
         let provider_id = &template.model_policy.primary.provider;
         if !self.inner.providers.read().await.contains_key(provider_id) {
             return Err(RuntimeError::UnknownProvider(provider_id.clone()));
+        }
+        if template.model_policy.utility.is_none() {
+            template.model_policy.utility =
+                self.suggested_utility_model(&template.model_policy.primary);
         }
 
         let mut builtins: HashMap<String, Arc<dyn ToolHandler>> = HashMap::new();

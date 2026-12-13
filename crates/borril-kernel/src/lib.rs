@@ -22,9 +22,9 @@ pub use guardrails::{
     ResultStubDecision, hash_tool_call, hash_tool_result,
 };
 pub use state::{
-    InstanceState, LEGACY_TRUNCATED_ARGS_KEY, LifecycleState, PendingToolCall, ResumePoint,
-    StreamState, SuspendedSnapshot, ToolCallResult, ToolCallSlot, TurnPhase, TurnState,
-    apply_host_truth_diff,
+    BackgroundCompaction, InstanceState, LEGACY_TRUNCATED_ARGS_KEY, LifecycleState,
+    PendingToolCall, ResumePoint, StreamState, SuspendedSnapshot, ToolCallResult, ToolCallSlot,
+    TurnPhase, TurnState, apply_host_truth_diff,
 };
 pub use step::step;
 pub use tool_call::{

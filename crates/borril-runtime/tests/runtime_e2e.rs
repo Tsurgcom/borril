@@ -5,7 +5,7 @@ use borril_runtime::*;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct BigSecretTool;
 
@@ -1624,6 +1624,7 @@ async fn e2e_compaction_threshold_and_rehydration_advances_checkpoint_seq() {
         max_context_tokens: 150,
         compact_reserve_tokens: 50,
         compact_keep_recent_tokens: 10,
+        compact_ahead_percent: 0,
         compaction_enabled: true,
         idle_evict_ms: 80,
         ..Default::default()
@@ -1735,6 +1736,144 @@ async fn e2e_compaction_threshold_and_rehydration_advances_checkpoint_seq() {
     );
 }
 
+fn scripted_answer(text: &str) -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::TextDelta(text.into()),
+        ProviderEvent::Completed {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn e2e_background_compaction_summarizes_a_warm_turn_and_survives_hibernation() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let long_answer = "Orbital energy is conserved because gravity is a central force. ".repeat(12);
+    let primary = Arc::new(ScriptedProvider::new(
+        "primary",
+        vec![
+            scripted_answer(&long_answer),
+            scripted_answer(&"In one line: no torque, no energy loss. ".repeat(5)),
+            scripted_answer("<summary>Background summary of orbital energy.</summary>"),
+            scripted_answer("Third answer on the summary."),
+        ],
+    ));
+    let utility = Arc::new(ScriptedProvider::new("utility", vec![]));
+
+    let rt = BorrilRuntime::new(store.clone(), OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    rt.register_provider(utility.clone()).await;
+
+    let mut tpl = build_template();
+    tpl.tools.clear();
+    tpl.allowed_subagents.clear();
+    tpl.model_policy = ModelPolicy {
+        primary: ModelRef {
+            provider: "primary".into(),
+            model: "mock-primary".into(),
+            reasoning_effort: None,
+        },
+        utility: Some(ModelRef {
+            provider: "utility".into(),
+            model: "mock-mini".into(),
+            reasoning_effort: None,
+        }),
+        fallback: None,
+    };
+    tpl.budget_policy = BudgetPolicy {
+        max_context_tokens: 400,
+        compact_reserve_tokens: 50,
+        compact_keep_recent_tokens: 10,
+        compact_ahead_percent: 30,
+        compaction_enabled: true,
+        idle_evict_ms: 80,
+        ..Default::default()
+    };
+    rt.register_template(tpl).await.unwrap();
+    let id = InstanceId::new("tutor", "background-compaction-1");
+
+    for message in ["Explain orbital energy", "And in one line?"] {
+        let (_, mut rx) = rt
+            .dispatch(&id, "ask", json!({ "message": message }), None, None)
+            .await
+            .unwrap();
+        let (_, outcome) = wait_for_turn_finished(&mut rx).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let checkpoint = loop {
+        let insp = rt.inspect(&id).await.unwrap().expect("instance exists");
+        if insp.checkpoint_seq > 0 {
+            break insp;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background summary never applied"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        checkpoint.compaction_summary.as_deref(),
+        Some("Background summary of orbital energy.")
+    );
+    assert!(utility.seen_session_configs().is_empty());
+
+    let reqs = primary.seen_requests();
+    assert_eq!(reqs.len(), 3);
+    assert!(
+        reqs[1].compaction_summary.is_none(),
+        "the second turn never waited"
+    );
+    assert_eq!(
+        &reqs[2].layer3_messages[..reqs[1].layer3_messages.len()],
+        reqs[1].layer3_messages.as_slice(),
+        "the background summary request extends the turn that just ran"
+    );
+    let summary_cfg = primary
+        .seen_session_configs()
+        .pop()
+        .expect("summary session");
+    assert_eq!(
+        summary_cfg.prompt_cache_key.as_deref(),
+        Some(id.canonical().as_str())
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.is_resident(&id).await {
+        assert!(Instant::now() < deadline, "instance never hibernated");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (_, mut rx) = rt
+        .dispatch(
+            &id,
+            "ask",
+            json!({"message": "Quick follow-up"}),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let (text, _) = wait_for_turn_finished(&mut rx).await;
+    assert_eq!(text, "Third answer on the summary.");
+    let reqs = primary.seen_requests();
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(
+        reqs[3].compaction_summary.as_deref(),
+        Some("Background summary of orbital energy."),
+        "the summary was persisted before the instance hibernated"
+    );
+    assert!(
+        reqs[3]
+            .layer3_messages
+            .iter()
+            .all(|m| m.seq > checkpoint.checkpoint_seq)
+    );
+    rt.shutdown().await;
+}
+
 #[tokio::test]
 async fn e2e_compaction_overflow_one_shot_compact_and_retry() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
@@ -1756,6 +1895,11 @@ async fn e2e_compaction_overflow_one_shot_compact_and_retry() {
                 borril_providers::ProviderError::ContextOverflow {
                     limit_tokens: Some(4096),
                     detail: "prompt too long".into(),
+                },
+            )],
+            vec![ProviderEvent::Error(
+                borril_providers::ProviderError::TransientNetwork {
+                    detail: "primary also unavailable".into(),
                 },
             )],
             vec![
@@ -1804,6 +1948,7 @@ async fn e2e_compaction_overflow_one_shot_compact_and_retry() {
         max_context_tokens: 128_000,
         compact_reserve_tokens: 16_000,
         compact_keep_recent_tokens: 10,
+        compact_ahead_percent: 0,
         compaction_enabled: true,
         idle_evict_ms: 5_000,
         ..Default::default()
@@ -1844,6 +1989,20 @@ async fn e2e_compaction_overflow_one_shot_compact_and_retry() {
         .compaction_summary
         .expect("deterministic fallback summary persisted");
     assert!(summary.contains("Initial question about waves"));
+    assert_eq!(utility.seen_session_configs().len(), 1);
+    assert_eq!(
+        primary.seen_requests().len(),
+        4,
+        "the conversation model retries the transcript"
+    );
+    let transcript_cfg = primary
+        .seen_session_configs()
+        .pop()
+        .expect("transcript session");
+    assert_eq!(
+        transcript_cfg.cache_retention,
+        borril_providers::CacheRetention::None
+    );
 }
 
 #[tokio::test]

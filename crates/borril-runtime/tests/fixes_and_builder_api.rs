@@ -605,6 +605,43 @@ async fn cold_cache_compaction_summarizes_a_capped_transcript_instead_of_resendi
 }
 
 #[tokio::test]
+async fn agents_default_to_the_catalog_utility_model_of_their_provider() {
+    let rt = BorrilRuntime::builder()
+        .provider(Arc::new(ScriptedProvider::new("anthropic", vec![])))
+        .provider(Arc::new(ScriptedProvider::new("mock", vec![])))
+        .agent(AgentDef::new("opus").model("anthropic/claude-opus-5-5"))
+        .agent(AgentDef::new("haiku").model("anthropic/claude-haiku-5-5"))
+        .agent(
+            AgentDef::new("pinned")
+                .model("anthropic/claude-opus-5-5")
+                .utility_model("anthropic/claude-opus-5-5"),
+        )
+        .agent(AgentDef::new("custom").model("mock/demo-1"))
+        .build()
+        .await
+        .unwrap();
+    let utility_of = |templates: &[TemplateSpec], id: &str| {
+        templates
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.model_policy.utility.clone())
+            .map(|m| format!("{}/{}", m.provider, m.model))
+    };
+    let templates = rt.list_templates().await;
+    assert_eq!(
+        utility_of(&templates, "opus").as_deref(),
+        Some("anthropic/claude-haiku-5-5")
+    );
+    assert_eq!(utility_of(&templates, "haiku"), None);
+    assert_eq!(
+        utility_of(&templates, "pinned").as_deref(),
+        Some("anthropic/claude-opus-5-5")
+    );
+    assert_eq!(utility_of(&templates, "custom"), None);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn c3_claim_and_hydrate_requeues_expired_claimed_rows_and_dead_letters_poison_pills() {
     let store = SqliteStore::open_in_memory().unwrap().with_max_attempts(2);
     let id = InstanceId::new("a", "k1");

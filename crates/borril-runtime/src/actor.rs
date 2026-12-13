@@ -668,6 +668,7 @@ struct ActorExecutionState {
     active_gate_cancel: Option<CancellationToken>,
     active_backoff_cancel: Option<CancellationToken>,
     active_compaction_cancel: Option<CancellationToken>,
+    background_compaction_cancel: Option<CancellationToken>,
     active_yield_cancel: Option<CancellationToken>,
     active_recall_cancel: Option<CancellationToken>,
     active_review_cancel: Option<CancellationToken>,
@@ -693,6 +694,7 @@ impl ActorExecutionState {
             active_gate_cancel: None,
             active_backoff_cancel: None,
             active_compaction_cancel: None,
+            background_compaction_cancel: None,
             active_yield_cancel: None,
             active_recall_cancel: None,
             active_review_cancel: None,
@@ -719,6 +721,9 @@ impl ActorExecutionState {
     async fn cancel_all_inflight(&mut self) {
         self.cancel_background_review();
         if let Some(c) = self.active_compaction_cancel.take() {
+            c.cancel();
+        }
+        if let Some(c) = self.background_compaction_cancel.take() {
             c.cancel();
         }
         if let Some(c) = self.active_yield_cancel.take() {
@@ -1133,6 +1138,39 @@ async fn run_instance_actor_inner(
                             return;
                         }
                         None
+                    }
+                }
+            }
+            ActorInternalEvent::CompactionTaskDone {
+                turn_id,
+                reason: CompactionReason::Background,
+                new_checkpoint_seq,
+                outcome,
+            } => {
+                exec.background_compaction_cancel = None;
+                match outcome {
+                    CompactionTaskOutcome::Completed { summary, degraded } => {
+                        handles.events.emit_agent_event(AgentEvent::Compaction {
+                            turn_id,
+                            reason: CompactionReason::Background,
+                            new_checkpoint_seq,
+                            degraded,
+                            summary_chars: summary.chars().count(),
+                        });
+                        Some(KernelEvent::BackgroundCompactionFinished {
+                            new_checkpoint_seq,
+                            result: Ok(summary),
+                        })
+                    }
+                    CompactionTaskOutcome::Declined { detail }
+                    | CompactionTaskOutcome::Failed { detail } => {
+                        Some(KernelEvent::BackgroundCompactionFinished {
+                            new_checkpoint_seq,
+                            result: Err(detail),
+                        })
+                    }
+                    CompactionTaskOutcome::FenceLost { expected, observed } => {
+                        Some(KernelEvent::FenceLost { expected, observed })
                     }
                 }
             }
@@ -1802,6 +1840,58 @@ async fn drive_effects(
                 };
                 effects.extend(borril_kernel::step(state, ack_ev));
             }
+            Effect::PersistCheckpoint {
+                fence,
+                checkpoint_seq,
+                summary,
+                core_profile_baseline,
+                host_truth_baseline,
+                thinking_floor_seq,
+            } => {
+                if let Some(session) = provider_session.lock().await.as_mut() {
+                    session.reset_continuation("compacted").await;
+                }
+                if let Some(session) = fallback_session.lock().await.as_mut() {
+                    session.reset_continuation("compacted").await;
+                }
+                let res = retry_store_op(|| {
+                    handles.store.advance_checkpoint_fenced(
+                        &state.id,
+                        fence,
+                        checkpoint_seq,
+                        &summary,
+                        &core_profile_baseline,
+                        &host_truth_baseline,
+                        thinking_floor_seq,
+                        now_epoch_ms(),
+                    )
+                })
+                .await;
+                match res {
+                    Ok(()) => {}
+                    Err(StoreError::FenceLost {
+                        expected, observed, ..
+                    }) => {
+                        effects.truncate(idx);
+                        effects.extend(borril_kernel::step(
+                            state,
+                            KernelEvent::FenceLost { expected, observed },
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            instance_id = %state.id.canonical(),
+                            error = %err,
+                            "could not persist a background compaction; it will be redone"
+                        );
+                    }
+                }
+            }
+            Effect::CancelBackgroundCompaction => {
+                if let Some(c) = exec.background_compaction_cancel.take() {
+                    c.cancel();
+                }
+            }
             Effect::ClearSuspension { fence } => {
                 let res = retry_store_op(|| {
                     handles
@@ -1916,11 +2006,17 @@ async fn drive_effects(
                 host_truth_baseline,
                 core_profile_baseline,
             } => {
-                if let Some(prev) = exec.active_compaction_cancel.take() {
+                let background = reason == CompactionReason::Background;
+                let slot = if background {
+                    &mut exec.background_compaction_cancel
+                } else {
+                    &mut exec.active_compaction_cancel
+                };
+                if let Some(prev) = slot.take() {
                     prev.cancel();
                 }
                 let compact_cancel = CancellationToken::new();
-                exec.active_compaction_cancel = Some(compact_cancel.clone());
+                *slot = Some(compact_cancel.clone());
 
                 let start_ns = now_unix_nano();
                 let turn_id = state
@@ -1957,6 +2053,15 @@ async fn drive_effects(
                 let transcript_window = transcript_provider
                     .capabilities(&transcript_model.model)
                     .max_context_tokens;
+                let retry_transcript = (transcript_model != conversation_model).then(|| {
+                    (
+                        conversation_provider.clone(),
+                        conversation_model.clone(),
+                        conversation_provider
+                            .capabilities(&conversation_model.model)
+                            .max_context_tokens,
+                    )
+                });
                 let cached_session = SessionConfig {
                     model: conversation_model.model.clone(),
                     prompt_cache_key: Some(state.id.canonical()),
@@ -2068,7 +2173,7 @@ async fn drive_effects(
                                 let out = match cached {
                                     Some(out) => out,
                                     None => {
-                                        run_compaction_summary(
+                                        let out = run_compaction_summary(
                                             transcript_provider,
                                             &transcript_model,
                                             Some(transcript_window),
@@ -2076,7 +2181,29 @@ async fn drive_effects(
                                             previous_summary.as_deref(),
                                             compact_cancel.clone(),
                                         )
-                                        .await
+                                        .await;
+                                        match retry_transcript {
+                                            Some((provider, model, window))
+                                                if out.used_fallback_digest
+                                                    && !compact_cancel.is_cancelled() =>
+                                            {
+                                                tracing::warn!(
+                                                    instance_id = %instance_id.canonical(),
+                                                    utility_model = %transcript_model.model,
+                                                    "utility model could not summarize; using the conversation model"
+                                                );
+                                                run_compaction_summary(
+                                                    provider,
+                                                    &model,
+                                                    Some(window),
+                                                    &entries_to_summarize,
+                                                    previous_summary.as_deref(),
+                                                    compact_cancel.clone(),
+                                                )
+                                                .await
+                                            }
+                                            _ => out,
+                                        }
                                     }
                                 };
                                 if compact_cancel.is_cancelled() {
@@ -2099,19 +2226,23 @@ async fn drive_effects(
                         return;
                     }
 
-                    let persist_res = retry_store_op(|| {
-                        store.advance_checkpoint_fenced(
-                            &instance_id,
-                            fence,
-                            new_checkpoint_seq,
-                            &summary,
-                            &core_profile_baseline,
-                            &host_truth_baseline,
-                            thinking_floor_seq,
-                            now_epoch_ms(),
-                        )
-                    })
-                    .await;
+                    let persist_res = if background {
+                        Ok(())
+                    } else {
+                        retry_store_op(|| {
+                            store.advance_checkpoint_fenced(
+                                &instance_id,
+                                fence,
+                                new_checkpoint_seq,
+                                &summary,
+                                &core_profile_baseline,
+                                &host_truth_baseline,
+                                thinking_floor_seq,
+                                now_epoch_ms(),
+                            )
+                        })
+                        .await
+                    };
 
                     match persist_res {
                         Ok(()) => {

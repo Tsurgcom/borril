@@ -26,7 +26,8 @@
    "options": {
     "api_version": "2026-10-21",
     "cache_mode": "ExplicitBreakpoints",
-    "max_cache_breakpoints": 4
+    "max_cache_breakpoints": 4,
+    "utility_model": "claude-haiku-5-5"
    },
    "model_defaults": {
     "context_window": 1000000,
@@ -616,7 +617,8 @@
    "options": {
     "cache_mode": "ImplicitPrefix",
     "send_prompt_cache_key": true,
-    "max_tokens_field": "max_completion_tokens"
+    "max_tokens_field": "max_completion_tokens",
+    "utility_model": "gpt-6-luna"
    },
    "model_defaults": {
     "capabilities": {
@@ -1912,7 +1914,8 @@
    ],
    "options": {
     "cache_mode": "ImplicitPrefix",
-    "max_tokens_field": "max_completion_tokens"
+    "max_tokens_field": "max_completion_tokens",
+    "utility_model": "gemini-3.5-flash-lite"
    },
    "model_defaults": {
     "context_window": 1048576
@@ -2534,7 +2537,8 @@
    ],
    "options": {
     "cache_mode": "ImplicitPrefix",
-    "replay_reasoning_content": true
+    "replay_reasoning_content": true,
+    "utility_model": "deepseek-v4-flash"
    },
    "models": {
     "deepseek-flash": {

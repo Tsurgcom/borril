@@ -2628,6 +2628,7 @@ fn regression_h6_taint_persists_across_compaction_and_rehydration_until_explicit
     tpl.budget_policy.max_context_tokens = 380;
     tpl.budget_policy.compact_reserve_tokens = 80;
     tpl.budget_policy.compact_keep_recent_tokens = 20;
+    tpl.budget_policy.compact_ahead_percent = 0;
     let mut s = InstanceState::new(
         InstanceId::new("subject_tutor", "h6"),
         Arc::new(tpl),
@@ -3629,4 +3630,299 @@ fn invariant_tool_bridge_taint_gate_names_the_deferred_tool_and_edit_rewraps_arg
         ConcurrencyClass::ResourceKeyed("crm".into())
     );
     assert!(calls[0].approved);
+}
+
+fn background_instance(is_child: bool) -> InstanceState {
+    let mut tpl = (*sample_template()).clone();
+    let overhead = estimate_static_overhead_tokens(
+        &tpl,
+        "ask",
+        &CoreProfile::default(),
+        &json!({"mastery": {"pendulum": 0.4}}),
+    );
+    tpl.budget_policy.max_context_tokens = overhead + 1_000;
+    tpl.budget_policy.compact_reserve_tokens = 100;
+    tpl.budget_policy.compact_keep_recent_tokens = 5;
+    tpl.budget_policy.compact_ahead_percent = 40;
+    InstanceState::new(
+        InstanceId::new("subject_tutor", "bg"),
+        Arc::new(tpl),
+        3,
+        Arc::new(ExecutionTreeBudget::new(50)),
+        is_child,
+    )
+}
+
+const LONG_ANSWER_CHARS: usize = 2_000;
+
+fn complete_turn(state: &mut InstanceState, turn_id: &str, answer: &str) -> Vec<Effect> {
+    let e = step(
+        state,
+        KernelEvent::MailboxPop(sample_envelope(turn_id, "ask")),
+    );
+    let e = step(
+        state,
+        KernelEvent::ModelCompleted {
+            request_id: first_call_model_id(&e),
+            response: text_response(answer),
+        },
+    );
+    assert!(
+        e.iter().any(|x| matches!(x, Effect::CommitTurn { .. })),
+        "{e:?}"
+    );
+    step(
+        state,
+        KernelEvent::TurnCommitted {
+            turn_id: turn_id.into(),
+            now_ms: 10,
+        },
+    )
+}
+
+fn start_background(state: &mut InstanceState) -> u64 {
+    let e = complete_turn(state, "t1", &"a".repeat(LONG_ANSWER_CHARS));
+    assert!(
+        background_compaction(&e).is_none(),
+        "a cut that keeps the context past the threshold is not worth a background summary"
+    );
+    let e = complete_turn(state, "t2", "short");
+    background_compaction(&e)
+        .map(|(cut, _)| cut)
+        .expect("background compaction started")
+}
+
+fn background_compaction(effects: &[Effect]) -> Option<(u64, &ProjectedRequest)> {
+    effects.iter().find_map(|e| match e {
+        Effect::CompactContext {
+            reason: CompactionReason::Background,
+            new_checkpoint_seq,
+            request,
+            ..
+        } => Some((*new_checkpoint_seq, request)),
+        _ => None,
+    })
+}
+
+fn persisted_checkpoint(effects: &[Effect]) -> Option<(u64, &str)> {
+    effects.iter().find_map(|e| match e {
+        Effect::PersistCheckpoint {
+            checkpoint_seq,
+            summary,
+            ..
+        } => Some((*checkpoint_seq, summary.as_str())),
+        _ => None,
+    })
+}
+
+#[test]
+fn invariant_15_background_compaction_starts_after_a_warm_turn_and_applies_when_idle() {
+    let mut s = background_instance(false);
+    complete_turn(&mut s, "t1", &"a".repeat(LONG_ANSWER_CHARS));
+    let e = complete_turn(&mut s, "t2", "short");
+    let finished_at = e
+        .iter()
+        .position(|x| matches!(x, Effect::EmitHostEvent(HostEvent::TurnFinished { .. })))
+        .expect("turn finished");
+    let compact_at = e
+        .iter()
+        .position(|x| matches!(x, Effect::CompactContext { .. }))
+        .expect("a warm turn near the threshold compacts in the background");
+    assert!(finished_at < compact_at, "the host hears the answer first");
+    let (cut, request) = background_compaction(&e).unwrap();
+    assert!(request.layer3_messages.last().is_some_and(|m| {
+        m.blocks.iter().any(
+            |b| matches!(b, ProjectedBlock::Text { text } if text.starts_with("Context checkpoint")),
+        )
+    }));
+    assert_eq!(s.checkpoint_seq, 0);
+    assert!(s.background_compaction.is_some());
+
+    assert!(
+        step(&mut s, KernelEvent::IdleTimerFired { now_ms: u64::MAX }).is_empty(),
+        "an instance never hibernates with a summary in flight"
+    );
+
+    let e = step(
+        &mut s,
+        KernelEvent::BackgroundCompactionFinished {
+            new_checkpoint_seq: cut,
+            result: Ok("S1".into()),
+        },
+    );
+    assert_eq!(persisted_checkpoint(&e), Some((cut, "S1")));
+    assert_eq!(s.checkpoint_seq, cut);
+    assert_eq!(s.compaction_summary.as_deref(), Some("S1"));
+    assert!(s.background_compaction.is_none());
+    assert!(
+        step(&mut s, KernelEvent::IdleTimerFired { now_ms: u64::MAX })
+            .iter()
+            .any(|x| matches!(x, Effect::EvictToHibernation))
+    );
+}
+
+#[test]
+fn invariant_15b_a_turn_during_background_compaction_runs_uncompacted_and_applies_at_commit() {
+    let mut s = background_instance(false);
+    let cut = start_background(&mut s);
+
+    let e = step(
+        &mut s,
+        KernelEvent::MailboxPop(sample_envelope("t3", "ask")),
+    );
+    let request_id = first_call_model_id(&e);
+    let call = e
+        .iter()
+        .find_map(|x| match x {
+            Effect::CallModel { request, .. } => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        call.compaction_summary.is_none(),
+        "the next message never waits"
+    );
+
+    let e = step(
+        &mut s,
+        KernelEvent::BackgroundCompactionFinished {
+            new_checkpoint_seq: cut,
+            result: Ok("S1".into()),
+        },
+    );
+    assert!(e.is_empty(), "a summary is not swapped in mid-turn: {e:?}");
+    assert_eq!(s.checkpoint_seq, 0);
+
+    let e = step(
+        &mut s,
+        KernelEvent::ModelCompleted {
+            request_id,
+            response: text_response("short"),
+        },
+    );
+    assert!(e.iter().any(|x| matches!(x, Effect::CommitTurn { .. })));
+    let e = step(
+        &mut s,
+        KernelEvent::TurnCommitted {
+            turn_id: "t3".into(),
+            now_ms: 20,
+        },
+    );
+    assert_eq!(persisted_checkpoint(&e), Some((cut, "S1")));
+    assert!(background_compaction(&e).is_none());
+    assert_eq!(s.checkpoint_seq, cut);
+}
+
+#[test]
+fn invariant_15c_a_turn_past_the_threshold_waits_for_the_background_summary() {
+    let mut s = background_instance(false);
+    let cut = start_background(&mut s);
+
+    let mut big = sample_envelope("t3", "ask");
+    big.payload = json!({"question": "q".repeat(2_400)});
+    let e = step(&mut s, KernelEvent::MailboxPop(big));
+    assert!(
+        !e.iter()
+            .any(|x| matches!(x, Effect::CallModel { .. } | Effect::CompactContext { .. })),
+        "the turn adopts the summary already being written: {e:?}"
+    );
+    assert!(matches!(
+        s.active_turn.as_ref().map(|t| &t.phase),
+        Some(TurnPhase::Compacting {
+            reason: CompactionReason::Background,
+            ..
+        })
+    ));
+
+    let e = step(
+        &mut s,
+        KernelEvent::BackgroundCompactionFinished {
+            new_checkpoint_seq: cut,
+            result: Ok("S1".into()),
+        },
+    );
+    let persist_at = e
+        .iter()
+        .position(|x| matches!(x, Effect::PersistCheckpoint { .. }))
+        .expect("checkpoint persisted");
+    let call_at = e
+        .iter()
+        .position(|x| matches!(x, Effect::CallModel { .. }))
+        .unwrap_or_else(|| panic!("turn continues: {e:#?}"));
+    assert!(persist_at < call_at);
+    let Effect::CallModel { request, .. } = &e[call_at] else {
+        unreachable!()
+    };
+    assert_eq!(request.compaction_summary.as_deref(), Some("S1"));
+    assert!(s.background_compaction.is_none());
+}
+
+#[test]
+fn invariant_15d_failed_background_compaction_is_not_retried_every_turn_and_children_skip_it() {
+    let mut s = background_instance(false);
+    let cut = start_background(&mut s);
+    let e = step(
+        &mut s,
+        KernelEvent::BackgroundCompactionFinished {
+            new_checkpoint_seq: cut,
+            result: Err("rate limited".into()),
+        },
+    );
+    assert!(e.is_empty());
+    assert!(s.background_compaction.is_none());
+    assert_eq!(s.checkpoint_seq, 0);
+    assert!(background_compaction(&complete_turn(&mut s, "t3", "short")).is_none());
+
+    let mut child = background_instance(true);
+    complete_turn(&mut child, "t1", &"a".repeat(LONG_ANSWER_CHARS));
+    assert!(background_compaction(&complete_turn(&mut child, "t2", "short")).is_none());
+}
+
+#[test]
+fn invariant_15e_overflow_cancels_an_unfinished_background_compaction() {
+    let mut s = background_instance(false);
+    let cut = start_background(&mut s);
+    let e = step(
+        &mut s,
+        KernelEvent::MailboxPop(sample_envelope("t3", "ask")),
+    );
+    let e = step(
+        &mut s,
+        KernelEvent::ModelFailed {
+            request_id: first_call_model_id(&e),
+            error: ModelError::ContextOverflow {
+                detail: "too long".into(),
+            },
+            now_ms: 30,
+        },
+    );
+    let cancel_at = e
+        .iter()
+        .position(|x| matches!(x, Effect::CancelBackgroundCompaction))
+        .expect("background compaction cancelled");
+    let overflow_at = e
+        .iter()
+        .position(|x| {
+            matches!(
+                x,
+                Effect::CompactContext {
+                    reason: CompactionReason::Overflow,
+                    ..
+                }
+            )
+        })
+        .expect("overflow compaction");
+    assert!(cancel_at < overflow_at);
+    assert!(s.background_compaction.is_none());
+    assert!(
+        step(
+            &mut s,
+            KernelEvent::BackgroundCompactionFinished {
+                new_checkpoint_seq: cut,
+                result: Ok("late".into()),
+            },
+        )
+        .is_empty()
+    );
+    assert_eq!(s.checkpoint_seq, 0);
 }

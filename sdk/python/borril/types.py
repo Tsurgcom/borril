@@ -146,6 +146,18 @@ class ModelRef:
 
 @dataclass(frozen=True)
 class ModelPolicy:
+    """Chooses the models an agent runs on.
+
+    Attributes:
+        primary: The model that serves every turn.
+        utility: The model that summarizes a transcript when the prompt cache has
+            expired or the context overflowed. When omitted, the daemon uses the
+            cheap model its catalog names for the primary's provider, such as
+            ``claude-haiku-5-5`` on ``anthropic``. Pass the primary model to
+            summarize on it instead.
+        fallback: The model a turn switches to when the primary fails.
+    """
+
     primary: ModelRef
     utility: Optional[ModelRef] = None
     fallback: Optional[ModelRef] = None
@@ -270,6 +282,25 @@ class Port:
 
 @dataclass(frozen=True)
 class BudgetPolicy:
+    """Limits how much one agent's turns may spend and how its context is compacted.
+
+    Attributes:
+        max_steps_per_turn: Model calls allowed in one turn. The last one must answer.
+        max_model_retries: Retries after a transient model error.
+        max_context_tokens: The most context the agent uses, even on larger models.
+        max_turn_tokens: Reserved; the daemon does not enforce it yet.
+        collapse_tools_older_than_turns: Reserved; the daemon does not use it yet.
+        idle_evict_ms: Idle time before the agent hibernates.
+        compact_reserve_tokens: Room kept free below the context limit. A turn
+            compacts before any model call that would go past it.
+        compact_keep_recent_tokens: Recent history kept verbatim when compacting.
+        compaction_enabled: Whether the context is compacted at all.
+        compact_ahead_percent: How far below the compaction threshold, as a
+            percentage of the context window, a finished turn starts summarizing
+            in the background while the prompt cache is still warm. 0 turns
+            background compaction off.
+    """
+
     max_steps_per_turn: int = 20
     max_model_retries: int = 3
     max_context_tokens: int = 128_000
@@ -279,6 +310,7 @@ class BudgetPolicy:
     compact_reserve_tokens: int = 16_384
     compact_keep_recent_tokens: int = 20_000
     compaction_enabled: bool = True
+    compact_ahead_percent: int = 10
 
     def to_wire(self) -> dict[str, Any]:
         return {
@@ -291,6 +323,7 @@ class BudgetPolicy:
             "compact_keep_recent_tokens": self.compact_keep_recent_tokens,
             "compaction_enabled": self.compaction_enabled,
             "idle_evict_ms": self.idle_evict_ms,
+            "compact_ahead_percent": self.compact_ahead_percent,
         }
 
 

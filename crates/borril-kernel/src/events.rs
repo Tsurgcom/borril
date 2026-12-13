@@ -181,6 +181,10 @@ pub enum KernelEvent {
     CompactionFailed {
         detail: String,
     },
+    BackgroundCompactionFinished {
+        new_checkpoint_seq: u64,
+        result: Result<String, String>,
+    },
 
     IdleTimerFired {
         now_ms: u64,
@@ -230,6 +234,15 @@ pub enum Effect {
         host_truth_baseline: Value,
         core_profile_baseline: CoreProfile,
     },
+    PersistCheckpoint {
+        fence: u64,
+        checkpoint_seq: u64,
+        summary: String,
+        core_profile_baseline: CoreProfile,
+        host_truth_baseline: Value,
+        thinking_floor_seq: u64,
+    },
+    CancelBackgroundCompaction,
     CancelModelStream {
         request_id: u64,
     },

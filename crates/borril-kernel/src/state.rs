@@ -276,6 +276,16 @@ impl TurnState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackgroundCompaction {
+    pub port_id: String,
+    pub base_checkpoint_seq: u64,
+    pub new_checkpoint_seq: u64,
+    pub thinking_floor_seq: u64,
+    pub estimated_before: u32,
+    pub summary: Option<String>,
+}
+
 pub struct InstanceState {
     pub id: InstanceId,
     pub template: Arc<TemplateSpec>,
@@ -291,6 +301,8 @@ pub struct InstanceState {
     pub core_profile: CoreProfile,
     pub core_profile_baseline: Option<CoreProfile>,
     pub thinking_floor_seq: u64,
+    pub background_compaction: Option<BackgroundCompaction>,
+    pub background_compaction_stalled: bool,
     pub active_turn: Option<TurnState>,
     pub suspended: Option<SuspendedSnapshot>,
     pub pending_steers: VecDeque<SteerMessage>,
@@ -329,6 +341,8 @@ impl InstanceState {
             core_profile: CoreProfile::default(),
             core_profile_baseline: None,
             thinking_floor_seq: 0,
+            background_compaction: None,
+            background_compaction_stalled: false,
             active_turn: None,
             suspended: None,
             pending_steers: VecDeque::new(),

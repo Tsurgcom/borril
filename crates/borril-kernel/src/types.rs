@@ -215,6 +215,7 @@ pub enum CompactionReason {
     Threshold,
     Overflow,
     Manual,
+    Background,
 }
 
 fn default_compact_reserve() -> u32 {
@@ -227,6 +228,10 @@ fn default_compact_keep_recent() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_compact_ahead_percent() -> u8 {
+    10
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +251,11 @@ pub struct BudgetPolicy {
     pub idle_evict_ms: u64,
     #[serde(default)]
     pub usable_context_percent: Option<u8>,
+    /// How far below the compaction threshold, as a percentage of the context window, a finished
+    /// turn starts summarizing in the background while the prompt cache is still warm. 0 turns
+    /// background compaction off.
+    #[serde(default = "default_compact_ahead_percent")]
+    pub compact_ahead_percent: u8,
 }
 
 impl BudgetPolicy {
@@ -276,6 +286,12 @@ impl BudgetPolicy {
                 "budget_policy.usable_context_percent ({pct}) must be within 1..=100"
             ));
         }
+        if self.compact_ahead_percent > 50 {
+            return Err(format!(
+                "budget_policy.compact_ahead_percent ({}) must be within 0..=50",
+                self.compact_ahead_percent
+            ));
+        }
         Ok(())
     }
 
@@ -298,6 +314,21 @@ impl BudgetPolicy {
             None => hard,
         }
     }
+
+    pub fn background_compaction_threshold(
+        &self,
+        model_context_window: Option<u32>,
+    ) -> Option<u32> {
+        if !self.compaction_enabled || self.compact_ahead_percent == 0 {
+            return None;
+        }
+        let window = u64::from(self.effective_context_window(model_context_window));
+        let ahead = (window * u64::from(self.compact_ahead_percent.min(50)) / 100) as u32;
+        Some(
+            self.effective_compaction_threshold(model_context_window)
+                .saturating_sub(ahead),
+        )
+    }
 }
 
 impl Default for BudgetPolicy {
@@ -313,6 +344,7 @@ impl Default for BudgetPolicy {
             compaction_enabled: default_true(),
             idle_evict_ms: 30_000,
             usable_context_percent: None,
+            compact_ahead_percent: default_compact_ahead_percent(),
         }
     }
 }

@@ -103,6 +103,12 @@ impl AgentDef {
         self
     }
 
+    /// Sets the model that summarizes a transcript when the prompt cache has expired or the
+    /// context overflowed.
+    ///
+    /// Without one, the runtime uses the cheap model the catalog names for the primary model's
+    /// provider, such as `claude-haiku-5-5` on `anthropic`. Pass the primary model to summarize on
+    /// it instead.
     pub fn utility_model(mut self, model: impl Into<String>) -> Self {
         self.utility_model = Some(model.into());
         self

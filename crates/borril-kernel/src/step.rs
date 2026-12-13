@@ -10,8 +10,8 @@ use crate::frame::{
 };
 use crate::guardrails::{OutcomeObservation, PreExecVerdict, ResultStubDecision};
 use crate::state::{
-    InstanceState, LifecycleState, PendingToolCall, ResumePoint, StreamState, SuspendedSnapshot,
-    ToolCallResult, ToolCallSlot, TurnPhase, TurnState,
+    BackgroundCompaction, InstanceState, LifecycleState, PendingToolCall, ResumePoint, StreamState,
+    SuspendedSnapshot, ToolCallResult, ToolCallSlot, TurnPhase, TurnState,
 };
 use crate::tool_call::ResolvedToolCall;
 use crate::types::{
@@ -89,8 +89,12 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
         KernelEvent::CompactionCompleted {
             summary,
             new_checkpoint_seq,
-        } => handle_compaction_completed(state, summary, new_checkpoint_seq),
-        KernelEvent::CompactionFailed { detail } => handle_compaction_failed(state, detail),
+        } => handle_compaction_completed(state, summary, new_checkpoint_seq, false),
+        KernelEvent::CompactionFailed { detail } => handle_compaction_failed(state, detail, false),
+        KernelEvent::BackgroundCompactionFinished {
+            new_checkpoint_seq,
+            result,
+        } => handle_background_compaction_finished(state, new_checkpoint_seq, result),
         KernelEvent::IdleTimerFired { now_ms } => handle_idle_timer(state, now_ms),
         KernelEvent::FenceLost { .. } => unreachable!(),
     }
@@ -266,22 +270,17 @@ fn model_request(
     projected
 }
 
-fn begin_compaction(
-    state: &mut InstanceState,
+fn compaction_effect(
+    state: &InstanceState,
     reason: CompactionReason,
     port_id: &str,
+    stream_gen: u64,
+    using_fallback: bool,
     cut_seq: u64,
     slice: Vec<FrameEntry>,
-    estimated_before: u32,
-) -> Vec<Effect> {
-    let slice_tokens: u32 = slice.iter().map(estimate_entry_tokens).sum();
+) -> Effect {
     let thinking_floor_seq = state.frame.last_seq();
     let (host_truth_baseline, core_profile_baseline) = state.baselines_after_compaction(cut_seq);
-    let (stream_gen, using_fallback) = state
-        .active_turn
-        .as_ref()
-        .map(|t| (t.stream_gen, t.using_fallback))
-        .unwrap_or((0, false));
     let mut request = model_request(state, port_id, stream_gen, using_fallback);
     request.layer1_output_schema = None;
     request.layer3_messages.push(ProjectedMessage {
@@ -292,6 +291,44 @@ fn begin_compaction(
         }],
         repair_id: None,
     });
+    Effect::CompactContext {
+        fence: state.fence,
+        reason,
+        new_checkpoint_seq: cut_seq,
+        entries_to_summarize: slice,
+        previous_summary: state.compaction_summary.clone(),
+        request,
+        use_fallback: using_fallback,
+        thinking_floor_seq,
+        host_truth_baseline,
+        core_profile_baseline,
+    }
+}
+
+fn begin_compaction(
+    state: &mut InstanceState,
+    reason: CompactionReason,
+    port_id: &str,
+    cut_seq: u64,
+    slice: Vec<FrameEntry>,
+    estimated_before: u32,
+) -> Vec<Effect> {
+    let slice_tokens: u32 = slice.iter().map(estimate_entry_tokens).sum();
+    let thinking_floor_seq = state.frame.last_seq();
+    let (stream_gen, using_fallback) = state
+        .active_turn
+        .as_ref()
+        .map(|t| (t.stream_gen, t.using_fallback))
+        .unwrap_or((0, false));
+    let effect = compaction_effect(
+        state,
+        reason,
+        port_id,
+        stream_gen,
+        using_fallback,
+        cut_seq,
+        slice,
+    );
     if let Some(turn) = state.active_turn.as_mut() {
         turn.activity_generation += 1;
         turn.phase = TurnPhase::Compacting {
@@ -303,18 +340,165 @@ fn begin_compaction(
             thinking_floor_seq,
         };
     }
-    vec![Effect::CompactContext {
-        fence: state.fence,
-        reason,
+    vec![effect]
+}
+
+fn start_background_compaction(
+    state: &mut InstanceState,
+    port_id: &str,
+    using_fallback: bool,
+) -> Vec<Effect> {
+    if state.is_child_subagent
+        || state.lifecycle != LifecycleState::Active
+        || state.background_compaction.is_some()
+        || state.background_compaction_stalled
+    {
+        return Vec::new();
+    }
+    let budget = &state.template.budget_policy;
+    let Some(trigger) =
+        budget.background_compaction_threshold(state.context_window_for(using_fallback))
+    else {
+        return Vec::new();
+    };
+    let estimated_before = estimate_current_tokens(state, port_id);
+    if estimated_before <= trigger {
+        return Vec::new();
+    }
+    let Some((cut_seq, slice)) = select_compaction_cut(
+        &state.frame,
+        state.checkpoint_seq,
+        budget.compact_keep_recent_tokens,
+    ) else {
+        return Vec::new();
+    };
+    let slice_tokens: u32 = slice.iter().map(estimate_entry_tokens).sum();
+    if estimated_before.saturating_sub(slice_tokens) >= trigger {
+        return Vec::new();
+    }
+    let effect = compaction_effect(
+        state,
+        CompactionReason::Background,
+        port_id,
+        0,
+        using_fallback,
+        cut_seq,
+        slice,
+    );
+    state.background_compaction = Some(BackgroundCompaction {
+        port_id: port_id.to_string(),
+        base_checkpoint_seq: state.checkpoint_seq,
         new_checkpoint_seq: cut_seq,
-        entries_to_summarize: slice,
-        previous_summary: state.compaction_summary.clone(),
-        request,
-        use_fallback: using_fallback,
+        thinking_floor_seq: state.frame.last_seq(),
+        estimated_before,
+        summary: None,
+    });
+    vec![effect]
+}
+
+fn apply_compaction(
+    state: &mut InstanceState,
+    summary: String,
+    new_checkpoint_seq: u64,
+    thinking_floor_seq: u64,
+) {
+    let old_checkpoint_seq = state.checkpoint_seq;
+    let slice_had_taint = state.frame.entries().iter().any(|e| {
+        e.seq > old_checkpoint_seq
+            && e.seq <= new_checkpoint_seq
+            && e.metadata.tainted
+            && e.seq > state.taint_cleared_through_seq
+    });
+    let (host_truth_baseline, core_profile_baseline) =
+        state.baselines_after_compaction(new_checkpoint_seq);
+    state.host_truth_baseline = host_truth_baseline;
+    state.core_profile_baseline = Some(core_profile_baseline);
+    state.thinking_floor_seq = state.thinking_floor_seq.max(thinking_floor_seq);
+
+    if state.summary_tainted || slice_had_taint {
+        state.summary_tainted = true;
+        state.tainted = true;
+    }
+
+    state.checkpoint_seq = new_checkpoint_seq;
+    state.compaction_summary = Some(summary);
+    state.frame.invalidate_usage_anchor();
+}
+
+fn persist_checkpoint_effect(state: &InstanceState) -> Effect {
+    Effect::PersistCheckpoint {
+        fence: state.fence,
+        checkpoint_seq: state.checkpoint_seq,
+        summary: state.compaction_summary.clone().unwrap_or_default(),
+        core_profile_baseline: state.epoch_core_profile().clone(),
+        host_truth_baseline: state.host_truth_baseline.clone(),
+        thinking_floor_seq: state.thinking_floor_seq,
+    }
+}
+
+fn apply_background_summary(state: &mut InstanceState) -> Vec<Effect> {
+    let Some(BackgroundCompaction {
+        port_id,
+        base_checkpoint_seq,
+        new_checkpoint_seq,
         thinking_floor_seq,
-        host_truth_baseline,
-        core_profile_baseline,
-    }]
+        estimated_before,
+        summary: Some(summary),
+    }) = state.background_compaction.take()
+    else {
+        return Vec::new();
+    };
+    if base_checkpoint_seq != state.checkpoint_seq {
+        return Vec::new();
+    }
+    apply_compaction(state, summary, new_checkpoint_seq, thinking_floor_seq);
+    state.background_compaction_stalled =
+        estimate_current_tokens(state, &port_id) >= estimated_before;
+    vec![persist_checkpoint_effect(state)]
+}
+
+fn handle_background_compaction_finished(
+    state: &mut InstanceState,
+    new_checkpoint_seq: u64,
+    result: Result<String, String>,
+) -> Vec<Effect> {
+    let Some(bg) = state.background_compaction.as_mut() else {
+        return Vec::new();
+    };
+    if bg.new_checkpoint_seq != new_checkpoint_seq || bg.summary.is_some() {
+        return Vec::new();
+    }
+    let adopted = matches!(
+        state.active_turn.as_ref().map(|t| &t.phase),
+        Some(TurnPhase::Compacting {
+            reason: CompactionReason::Background,
+            new_checkpoint_seq: expected,
+            ..
+        }) if *expected == new_checkpoint_seq
+    );
+    match result {
+        Err(detail) => {
+            state.background_compaction = None;
+            state.background_compaction_stalled = true;
+            if adopted {
+                handle_compaction_failed(state, detail, true)
+            } else {
+                Vec::new()
+            }
+        }
+        Ok(summary) if adopted => {
+            state.background_compaction = None;
+            handle_compaction_completed(state, summary, new_checkpoint_seq, true)
+        }
+        Ok(summary) => {
+            bg.summary = Some(summary);
+            if state.active_turn.is_some() {
+                Vec::new()
+            } else {
+                apply_background_summary(state)
+            }
+        }
+    }
 }
 
 fn estimate_current_tokens(state: &InstanceState, port_id: &str) -> u32 {
@@ -430,21 +614,47 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         && !compaction_stalled
         && compactions_this_turn < MAX_COMPACTIONS_PER_TURN
         && estimated_tokens > threshold
-        && let Some((cut_seq, slice)) = select_compaction_cut(
-            &state.frame,
-            state.checkpoint_seq,
-            budget.compact_keep_recent_tokens,
-        )
     {
-        effects.extend(begin_compaction(
-            state,
-            CompactionReason::Threshold,
-            &port_id,
-            cut_seq,
-            slice,
-            estimated_tokens,
-        ));
-        return effects;
+        match state.background_compaction.as_ref() {
+            Some(bg) if bg.summary.is_some() => {
+                effects.extend(apply_background_summary(state));
+                effects.extend(advance_from_preparing(state));
+                return effects;
+            }
+            Some(bg) => {
+                let new_checkpoint_seq = bg.new_checkpoint_seq;
+                let thinking_floor_seq = bg.thinking_floor_seq;
+                if let Some(turn) = state.active_turn.as_mut() {
+                    turn.activity_generation += 1;
+                    turn.phase = TurnPhase::Compacting {
+                        reason: CompactionReason::Background,
+                        new_checkpoint_seq,
+                        estimated_before: estimated_tokens,
+                        slice_tokens: 0,
+                        attempt: 0,
+                        thinking_floor_seq,
+                    };
+                }
+                return effects;
+            }
+            None => {
+                if let Some((cut_seq, slice)) = select_compaction_cut(
+                    &state.frame,
+                    state.checkpoint_seq,
+                    budget.compact_keep_recent_tokens,
+                ) {
+                    effects.extend(begin_compaction(
+                        state,
+                        CompactionReason::Threshold,
+                        &port_id,
+                        cut_seq,
+                        slice,
+                        estimated_tokens,
+                    ));
+                    return effects;
+                }
+            }
+        }
     }
 
     let is_final_completion = match state.tree_budget.reserve(role) {
@@ -1889,6 +2099,19 @@ fn handle_model_failed(
             effects
         }
         ModelError::ContextOverflow { detail } => {
+            if state
+                .background_compaction
+                .as_ref()
+                .is_some_and(|bg| bg.summary.is_some())
+            {
+                let mut effects = apply_background_summary(state);
+                if let Some(turn) = state.active_turn.as_mut() {
+                    turn.activity_generation += 1;
+                    turn.phase = TurnPhase::Preparing;
+                }
+                effects.extend(advance_from_preparing(state));
+                return effects;
+            }
             let budget = &state.template.budget_policy;
             let (port_id, already_overflow_compacted, compaction_stalled) = state
                 .active_turn
@@ -1911,14 +2134,19 @@ fn handle_model_failed(
                 )
             {
                 let estimated_before = estimate_current_tokens(state, &port_id);
-                return begin_compaction(
+                let mut effects = Vec::new();
+                if state.background_compaction.take().is_some() {
+                    effects.push(Effect::CancelBackgroundCompaction);
+                }
+                effects.extend(begin_compaction(
                     state,
                     CompactionReason::Overflow,
                     &port_id,
                     cut_seq,
                     slice,
                     estimated_before,
-                );
+                ));
+                return effects;
             }
             fail_active_turn(state, FailureCode::ModelFatal, detail)
         }
@@ -1964,6 +2192,7 @@ fn handle_compaction_completed(
     state: &mut InstanceState,
     summary: String,
     new_checkpoint_seq: u64,
+    from_background: bool,
 ) -> Vec<Effect> {
     let (port_id, reason, estimated_before, thinking_floor_seq) = match state.active_turn.as_ref() {
         Some(t) => match t.phase {
@@ -1973,55 +2202,52 @@ fn handle_compaction_completed(
                 estimated_before,
                 thinking_floor_seq,
                 ..
-            } if expected == new_checkpoint_seq => (
-                t.port_id.clone(),
-                reason,
-                estimated_before,
-                thinking_floor_seq,
-            ),
+            } if expected == new_checkpoint_seq
+                && (reason == CompactionReason::Background) == from_background =>
+            {
+                (
+                    t.port_id.clone(),
+                    reason,
+                    estimated_before,
+                    thinking_floor_seq,
+                )
+            }
             _ => return Vec::new(),
         },
         None => return Vec::new(),
     };
 
-    let old_checkpoint_seq = state.checkpoint_seq;
-    let slice_had_taint = state.frame.entries().iter().any(|e| {
-        e.seq > old_checkpoint_seq
-            && e.seq <= new_checkpoint_seq
-            && e.metadata.tainted
-            && e.seq > state.taint_cleared_through_seq
-    });
-    let (host_truth_baseline, core_profile_baseline) =
-        state.baselines_after_compaction(new_checkpoint_seq);
-    state.host_truth_baseline = host_truth_baseline;
-    state.core_profile_baseline = Some(core_profile_baseline);
-    state.thinking_floor_seq = state.thinking_floor_seq.max(thinking_floor_seq);
-
-    if state.summary_tainted || slice_had_taint {
-        state.summary_tainted = true;
-        state.tainted = true;
+    apply_compaction(state, summary, new_checkpoint_seq, thinking_floor_seq);
+    let mut effects = Vec::new();
+    if from_background {
+        effects.push(persist_checkpoint_effect(state));
     }
 
-    state.checkpoint_seq = new_checkpoint_seq;
-    state.compaction_summary = Some(summary);
-    state.frame.invalidate_usage_anchor();
-
     let estimated_after = estimate_current_tokens(state, &port_id);
+    let shrank = estimated_before == 0 || estimated_after < estimated_before;
+    if shrank {
+        state.background_compaction_stalled = false;
+    }
     if let Some(turn) = state.active_turn.as_mut() {
         turn.compactions_this_turn = turn.compactions_this_turn.saturating_add(1);
         if reason == CompactionReason::Overflow {
             turn.overflow_compacted_this_turn = true;
         }
-        if estimated_before > 0 && estimated_after >= estimated_before {
+        if !shrank {
             turn.compaction_stalled = true;
         }
         turn.activity_generation += 1;
         turn.phase = TurnPhase::Preparing;
     }
-    advance_from_preparing(state)
+    effects.extend(advance_from_preparing(state));
+    effects
 }
 
-fn handle_compaction_failed(state: &mut InstanceState, detail: String) -> Vec<Effect> {
+fn handle_compaction_failed(
+    state: &mut InstanceState,
+    detail: String,
+    from_background: bool,
+) -> Vec<Effect> {
     let (reason, estimated_before, using_fallback) = match state.active_turn.as_ref() {
         Some(TurnState {
             phase:
@@ -2032,11 +2258,16 @@ fn handle_compaction_failed(state: &mut InstanceState, detail: String) -> Vec<Ef
                 },
             using_fallback,
             ..
-        }) => (*reason, *estimated_before, *using_fallback),
+        }) if (*reason == CompactionReason::Background) == from_background => {
+            (*reason, *estimated_before, *using_fallback)
+        }
         _ => return Vec::new(),
     };
 
-    if reason == CompactionReason::Threshold {
+    if matches!(
+        reason,
+        CompactionReason::Threshold | CompactionReason::Background
+    ) {
         let hard_window = state
             .template
             .budget_policy
@@ -2252,9 +2483,11 @@ fn handle_cancel(state: &mut InstanceState, reason: CancelReason) -> Vec<Effect>
 }
 
 fn handle_turn_committed(state: &mut InstanceState, turn_id: String, now_ms: u64) -> Vec<Effect> {
-    let (outcome, using_fallback) = match state.active_turn.as_ref() {
+    let (outcome, using_fallback, port_id) = match state.active_turn.as_ref() {
         Some(t) if t.turn_id == turn_id => match &t.phase {
-            TurnPhase::CommittingTurn { outcome } => (outcome.clone(), t.using_fallback),
+            TurnPhase::CommittingTurn { outcome } => {
+                (outcome.clone(), t.using_fallback, t.port_id.clone())
+            }
             _ => return Vec::new(),
         },
         _ => return Vec::new(),
@@ -2266,10 +2499,21 @@ fn handle_turn_committed(state: &mut InstanceState, turn_id: String, now_ms: u64
     state.active_turn = None;
     state.idle_since_ms = Some(now_ms);
     state.reset_turn_budget();
-    vec![Effect::EmitHostEvent(HostEvent::TurnFinished {
+    let completed = matches!(outcome, TurnOutcome::Completed { .. });
+    let mut effects = vec![Effect::EmitHostEvent(HostEvent::TurnFinished {
         turn_id,
         outcome,
-    })]
+    })];
+    if state
+        .background_compaction
+        .as_ref()
+        .is_some_and(|bg| bg.summary.is_some())
+    {
+        effects.extend(apply_background_summary(state));
+    } else if completed {
+        effects.extend(start_background_compaction(state, &port_id, using_fallback));
+    }
+    effects
 }
 
 fn handle_idle_timer(state: &mut InstanceState, now_ms: u64) -> Vec<Effect> {
@@ -2279,6 +2523,9 @@ fn handle_idle_timer(state: &mut InstanceState, now_ms: u64) -> Vec<Effect> {
             LifecycleState::Active | LifecycleState::Suspended
         )
     {
+        return Vec::new();
+    }
+    if state.background_compaction.is_some() {
         return Vec::new();
     }
     if let Some(idle_since) = state.idle_since_ms

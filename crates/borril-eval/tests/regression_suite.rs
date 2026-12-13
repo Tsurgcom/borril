@@ -2924,6 +2924,109 @@ async fn run_case_31_pos_prompt_cache_survives_every_turn_shape() -> CaseReport 
     )
 }
 
+async fn run_case_32_pos_background_compaction_reuses_the_cache() -> CaseReport {
+    let started = Instant::now();
+    let expects = EvalExpects {
+        outcome_kind: Some("completed".into()),
+        response_contains: vec!["Answered on the summary".into()],
+        ..Default::default()
+    };
+    const SUMMARY: &str = "Student is learning orbital energy and prefers short answers.";
+
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let id = InstanceId::new("tutor", "eval-32");
+    let primary = Arc::new(RecordingProvider::new(
+        "primary",
+        vec![
+            RecordingProvider::text_turn(
+                "Orbital energy is conserved because gravity is a central force. ".repeat(14),
+            ),
+            RecordingProvider::text_turn("In one line: no torque, no energy loss. ".repeat(5)),
+            RecordingProvider::text_turn(format!("<summary>{SUMMARY}</summary>")),
+            RecordingProvider::text_turn("Answered on the summary."),
+        ],
+    ));
+    let utility = Arc::new(RecordingProvider::new("utility", vec![]));
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    rt.register_provider(utility.clone()).await;
+
+    let mut tpl = base_template("primary");
+    tpl.model_policy.utility = Some(ModelRef {
+        provider: "utility".into(),
+        model: "mini".into(),
+        reasoning_effort: None,
+    });
+    tpl.budget_policy = BudgetPolicy {
+        max_context_tokens: BG_EVAL_WINDOW,
+        compact_reserve_tokens: 50,
+        compact_keep_recent_tokens: 10,
+        compact_ahead_percent: BG_EVAL_AHEAD,
+        compaction_enabled: true,
+        idle_evict_ms: 5_000,
+        ..Default::default()
+    };
+    rt.register_template(tpl).await.unwrap();
+
+    for q in ["Explain orbital energy", "And in one line?"] {
+        let (_, mut rx) = rt
+            .dispatch(&id, "ask", json!({ "q": q }), None, None)
+            .await
+            .unwrap();
+        collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+    }
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while rt
+        .inspect(&id)
+        .await
+        .unwrap()
+        .is_none_or(|insp| insp.checkpoint_seq == 0)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "background summary never applied"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (_, mut rx) = rt
+        .dispatch(&id, "ask", json!({"q": "Quick follow-up"}), None, None)
+        .await
+        .unwrap();
+    let cap = collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+
+    let requests = primary.seen_requests();
+    assert_eq!(requests.len(), 4);
+    assert!(
+        requests[1].compaction_summary.is_none(),
+        "turn two never waited"
+    );
+    assert!(matches!(
+        requests[2].layer3_messages.last().unwrap().blocks.as_slice(),
+        [ProjectedBlock::Text { text }] if text.starts_with("Context checkpoint")
+    ));
+    assert_eq!(requests[3].compaction_summary.as_deref(), Some(SUMMARY));
+    assert!(utility.seen_requests().is_empty());
+
+    let record = build_run_record(&rt, &id, &cap, &primary, None, None)
+        .await
+        .unwrap();
+    grade_case(
+        "pos_background_compaction_reuses_the_cache",
+        "A turn that ends near the threshold is summarized in the background from the warm cache, and the next turn starts on the summary",
+        &expects,
+        record,
+        started,
+    )
+}
+
+const BG_EVAL_WINDOW: u32 = 440;
+const BG_EVAL_AHEAD: u8 = 25;
+
+#[tokio::test]
+async fn eval_32_pos_background_compaction_reuses_the_cache() {
+    assert_case_passed(run_case_32_pos_background_compaction_reuses_the_cache().await);
+}
+
 #[tokio::test]
 async fn eval_29_neg_guardrail_replay_cycle_halts() {
     assert_case_passed(run_case_29_neg_guardrail_replay_cycle_halts().await);
@@ -2968,20 +3071,21 @@ async fn ci_full_regression_suite_100_percent_gate() {
     suite.push(run_case_29_neg_guardrail_replay_cycle_halts().await);
     suite.push(run_case_30_pos_deferred_tool_bridge().await);
     suite.push(run_case_31_pos_prompt_cache_survives_every_turn_shape().await);
+    suite.push(run_case_32_pos_background_compaction_reuses_the_cache().await);
 
-    assert_eq!(suite.total_count(), 31);
-    assert_eq!(suite.passed_count(), 31);
+    assert_eq!(suite.total_count(), 32);
+    assert_eq!(suite.passed_count(), 32);
     assert_eq!(suite.failed_count(), 0);
     assert_eq!(suite.exit_code(), 0);
 
     let md = suite.to_markdown_table();
-    assert!(md.contains("31/31 passed (100.0%)"));
+    assert!(md.contains("32/32 passed (100.0%)"));
     assert!(md.contains("pos_basic_completion"));
     assert!(md.contains("pos_turn_aborted_fragment_projected"));
 
     let json_report = suite.to_json();
-    assert_eq!(json_report["total"], 31);
-    assert_eq!(json_report["passed"], 31);
+    assert_eq!(json_report["total"], 32);
+    assert_eq!(json_report["passed"], 32);
     assert_eq!(json_report["failed"], 0);
     assert_eq!(json_report["exit_code"], 0);
 }
