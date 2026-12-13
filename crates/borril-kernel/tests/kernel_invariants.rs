@@ -4228,3 +4228,17 @@ fn invariant_16h_idle_seal_policy_defaults_on_and_deserializes_missing_as_defaul
         json!("idle")
     );
 }
+
+#[test]
+fn invariant_16i_no_seal_while_summaries_are_not_shrinking_the_context() {
+    let (mut s, overhead) = idle_seal_instance(false, Some(1_000));
+    s.background_compaction_stalled = true;
+    complete_turn(&mut s, "t1", &long_idle_answer(overhead));
+    let e = complete_turn(&mut s, "t2", "short");
+    assert!(armed_seal(&e).is_none(), "{e:?}");
+
+    let mut s = armed_idle_instance();
+    s.background_compaction_stalled = true;
+    assert!(seal_due(&mut s, false).is_empty());
+    assert!(s.background_compaction.is_none());
+}

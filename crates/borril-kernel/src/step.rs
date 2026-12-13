@@ -407,6 +407,7 @@ fn idle_seal_cut(state: &InstanceState, port_id: &str) -> Option<(u64, Vec<Frame
         || state.lifecycle != LifecycleState::Active
         || state.active_turn.is_some()
         || state.background_compaction.is_some()
+        || state.background_compaction_stalled
         || !budget.compaction_enabled
     {
         return None;
