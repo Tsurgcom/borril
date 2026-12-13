@@ -490,15 +490,23 @@ class Agent:
         for t in self.tools:
             self.client.add_tool(t)
 
-        if self._owns_client:
-            await self.client.connect()
-        else:
-            for prov in self._providers:
-                await self.client.register_provider(prov)
-            for t in self.tools:
-                await self.client.register_tool(t)
+        try:
+            if self._owns_client:
+                await self.client.connect()
+            else:
+                for prov in self._providers:
+                    await self.client.register_provider(prov)
+                for t in self.tools:
+                    await self.client.register_tool(t)
 
-        await self._upsert_template(self.template_id, self.model)
+            await self._upsert_template(self.template_id, self.model)
+        except BaseException:
+            if self._owns_client:
+                try:
+                    await self.client.close()
+                except Exception:
+                    pass
+            raise
         self._started = True
         return self
 
@@ -662,6 +670,14 @@ class Agent:
             if self._started:
                 loop.run_until_complete(self.close())
         finally:
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                loop.run_until_complete(
+                    asyncio.gather(*pending, return_exceptions=True)
+                )
+            loop.run_until_complete(loop.shutdown_asyncgens())
             loop.close()
 
     def __enter__(self) -> "Agent":

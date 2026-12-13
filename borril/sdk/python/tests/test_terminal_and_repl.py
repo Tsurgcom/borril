@@ -4,6 +4,8 @@ import asyncio
 import contextlib
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import textwrap
 import threading
@@ -134,6 +136,31 @@ class TestAskSync(unittest.TestCase):
             "Bring a jacket.\n",
         )
         self.assertIn("Best picnic city?", json.dumps(mock.server.seen_bodies[1]))
+
+    def test_failed_start_closes_the_daemon_without_pending_tasks(self) -> None:
+        script = textwrap.dedent(
+            f"""
+            from borril import Agent
+            agent = Agent(model="unregistered_provider/x", borrild_bin={str(BORRILD_BIN)!r})
+            try:
+                agent.ask("hi")
+            except Exception as err:
+                print("failed:", err)
+            print("closed:", agent.client._managed_proc is None)
+            """
+        )
+        sdk_root = Path(__file__).resolve().parents[1]
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=sdk_root,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("not registered", result.stdout)
+        self.assertIn("closed: True", result.stdout)
+        self.assertNotIn("Task was destroyed", result.stderr)
 
     def test_sync_helpers_refuse_a_running_loop(self) -> None:
         agent = Agent(model="m/x", borrild_bin=BORRILD_BIN)
