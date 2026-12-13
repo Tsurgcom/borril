@@ -27,7 +27,9 @@
     "api_version": "2026-10-21",
     "cache_mode": "ExplicitBreakpoints",
     "max_cache_breakpoints": 4,
-    "utility_model": "claude-haiku-5-5"
+    "utility_model": "claude-haiku-5-5",
+    "cache_ttl_secs": 300,
+    "idle_seal_ttl_secs": 300
    },
    "model_defaults": {
     "context_window": 1000000,
@@ -618,7 +620,9 @@
     "cache_mode": "ImplicitPrefix",
     "send_prompt_cache_key": true,
     "max_tokens_field": "max_completion_tokens",
-    "utility_model": "gpt-6-luna"
+    "utility_model": "gpt-6-luna",
+    "cache_ttl_secs": 1800,
+    "idle_seal_ttl_secs": 1800
    },
    "model_defaults": {
     "capabilities": {
@@ -1915,7 +1919,8 @@
    "options": {
     "cache_mode": "ImplicitPrefix",
     "max_tokens_field": "max_completion_tokens",
-    "utility_model": "gemini-3.5-flash-lite"
+    "utility_model": "gemini-3.5-flash-lite",
+    "cache_ttl_secs": 300
    },
    "model_defaults": {
     "context_window": 1048576
@@ -2538,7 +2543,8 @@
    "options": {
     "cache_mode": "ImplicitPrefix",
     "replay_reasoning_content": true,
-    "utility_model": "deepseek-v4-flash"
+    "utility_model": "deepseek-v4-flash",
+    "cache_ttl_secs": 3600
    },
    "models": {
     "deepseek-flash": {

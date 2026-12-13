@@ -1493,7 +1493,33 @@ fn configs_redact_secrets_in_debug_and_capabilities_consult_catalog() {
             .supports_mid_convo_system_deltas
     );
 
+    assert_eq!(
+        ant.capabilities("claude-opus-5-5").default_cache_ttl_secs,
+        300
+    );
+    assert_eq!(
+        ant.capabilities("claude-opus-5-5").idle_seal_ttl_secs,
+        Some(300)
+    );
+
     let oai = OpenAiResponsesProvider::with_catalog(resp_cfg, catalog.clone());
+    assert_eq!(oai.capabilities("gpt-6.2-sol").default_cache_ttl_secs, 1800);
+    assert_eq!(
+        oai.capabilities("gpt-6.2-sol").idle_seal_ttl_secs,
+        Some(1800)
+    );
+
+    let gemini = OpenAiCompatProvider::with_catalog(compat_cfg, catalog.clone());
+    assert_eq!(
+        gemini
+            .capabilities("gemini-3.5-flash")
+            .default_cache_ttl_secs,
+        300
+    );
+    assert_eq!(
+        gemini.capabilities("gemini-3.5-flash").idle_seal_ttl_secs,
+        None
+    );
     assert_eq!(oai.capabilities("gpt-4o").max_context_tokens, 128_000);
     assert_eq!(
         oai.capabilities("gpt-6.2-sol").max_context_tokens,
@@ -1527,6 +1553,11 @@ fn configs_redact_secrets_in_debug_and_capabilities_consult_catalog() {
         262_144
     );
     assert_eq!(built.capabilities("qwen3-coder").max_output_tokens, 32_768);
+    assert_eq!(
+        built.capabilities("qwen3-coder").default_cache_ttl_secs,
+        300
+    );
+    assert_eq!(built.capabilities("qwen3-coder").idle_seal_ttl_secs, None);
 }
 
 #[test]

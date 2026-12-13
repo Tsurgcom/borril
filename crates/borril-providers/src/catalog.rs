@@ -854,6 +854,20 @@ impl ModelCatalog {
         Some(guard.materialize_provider(key, patch))
     }
 
+    pub(crate) fn cache_ttls(&self, provider_id: &str) -> (u32, Option<u32>) {
+        let Some(info) = self.provider(provider_id) else {
+            return (300, None);
+        };
+        let ttl = |key| {
+            info.option_u64(key)
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+        };
+        (
+            ttl("cache_ttl_secs").unwrap_or(300),
+            ttl("idle_seal_ttl_secs"),
+        )
+    }
+
     pub fn providers(&self) -> Vec<ProviderInfo> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard

@@ -1971,7 +1971,9 @@ async fn drive_effects(
                 } else {
                     handles.provider.clone()
                 };
-                let ttl_secs = provider.capabilities(&model.model).default_cache_ttl_secs;
+                let Some(ttl_secs) = provider.capabilities(&model.model).idle_seal_ttl_secs else {
+                    continue;
+                };
                 let (due_at_ms, cache_expires_at_ms) = idle_seal_deadline(last_call_ms, ttl_secs);
                 let res = retry_store_op(|| {
                     handles.store.arm_idle_seal_fenced(

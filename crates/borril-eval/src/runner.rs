@@ -361,6 +361,7 @@ fn default_capabilities() -> ProviderCapabilities {
         supports_ws_continuation: true,
         cache_mode: CacheMode::ExplicitBreakpoints,
         default_cache_ttl_secs: 300,
+        idle_seal_ttl_secs: Some(300),
         max_cache_breakpoints: 4,
         supports_mid_convo_system_deltas: true,
         supports_incremental_tools: true,

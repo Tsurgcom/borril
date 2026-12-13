@@ -1125,6 +1125,7 @@ impl borril_providers::ModelProvider for DelayedLeaderProvider {
             supports_ws_continuation: false,
             cache_mode: borril_providers::CacheMode::ExplicitBreakpoints,
             default_cache_ttl_secs: 300,
+            idle_seal_ttl_secs: Some(300),
             max_cache_breakpoints: 4,
             supports_mid_convo_system_deltas: true,
             supports_incremental_tools: true,
@@ -2131,6 +2132,7 @@ async fn e2e_hooks_provider_overrides_tool_edit_deny_suspend_and_after_tool() {
                 supports_ws_continuation: false,
                 cache_mode: CacheMode::ExplicitBreakpoints,
                 default_cache_ttl_secs: 300,
+                idle_seal_ttl_secs: Some(300),
                 max_cache_breakpoints: 4,
                 supports_mid_convo_system_deltas: true,
                 supports_incremental_tools: true,
@@ -3409,5 +3411,55 @@ async fn e2e_idle_seal_is_never_armed_when_the_policy_is_off() {
     assert_eq!(insp.idle_seal_cache_expires_at_ms, None);
     assert_eq!(rt.sweep_idle_seals_at(u64::MAX / 2).await, 0);
     assert_eq!(primary.seen_requests().len(), 2);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_idle_seal_is_never_armed_when_the_provider_cache_cannot_be_timed() {
+    use borril_providers::{
+        ModelProvider, ProviderCapabilities, ProviderError, ProviderSession, SessionConfig,
+    };
+
+    struct UntimedCacheProvider(Arc<ScriptedProvider>);
+
+    #[async_trait]
+    impl ModelProvider for UntimedCacheProvider {
+        fn id(&self) -> &str {
+            self.0.id()
+        }
+
+        fn capabilities(&self, model: &str) -> ProviderCapabilities {
+            ProviderCapabilities {
+                idle_seal_ttl_secs: None,
+                ..self.0.capabilities(model)
+            }
+        }
+
+        async fn open_session(
+            &self,
+            config: SessionConfig,
+        ) -> Result<Box<dyn ProviderSession>, ProviderError> {
+            self.0.open_session(config).await
+        }
+    }
+
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let primary = idle_seal_primary();
+    let utility = Arc::new(ScriptedProvider::new("utility", vec![]));
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(Arc::new(UntimedCacheProvider(primary.clone())))
+        .await;
+    rt.register_provider(utility.clone()).await;
+    rt.register_template(idle_seal_template(Some(50)))
+        .await
+        .unwrap();
+    let id = InstanceId::new("tutor", "idle-seal-untimed");
+    run_idle_seal_turns(&rt, &id, &["Explain orbital energy", "And in one line?"]).await;
+    let insp = rt.inspect(&id).await.unwrap().unwrap();
+    assert_eq!(insp.idle_seal_due_at_ms, None);
+    assert_eq!(insp.idle_seal_cache_expires_at_ms, None);
+    assert_eq!(rt.sweep_idle_seals_at(u64::MAX / 2).await, 0);
+    assert_eq!(primary.seen_requests().len(), 2);
+    assert!(utility.seen_requests().is_empty());
     rt.shutdown().await;
 }
