@@ -90,6 +90,8 @@ pub struct ModelInfo {
     pub family: Option<String>,
     pub aliases: Vec<String>,
     pub context_window: u32,
+    /// The most prompt tokens the provider accepts, when it is smaller than the context window.
+    pub max_input_tokens: Option<u32>,
     pub max_output_tokens: u32,
     pub pricing: Option<ModelPricing>,
     pub capabilities: ModelCapabilities,
@@ -98,6 +100,15 @@ pub struct ModelInfo {
     pub deprecated: bool,
     pub known: bool,
     pub extra: Value,
+}
+
+impl ModelInfo {
+    /// Returns the most prompt tokens a request may carry: the context window, or the provider's
+    /// smaller input limit when it has one.
+    pub fn input_window(&self) -> u32 {
+        self.max_input_tokens
+            .map_or(self.context_window, |limit| limit.min(self.context_window))
+    }
 }
 
 impl Default for ModelInfo {
@@ -109,6 +120,7 @@ impl Default for ModelInfo {
             family: None,
             aliases: Vec::new(),
             context_window: default_context_window(),
+            max_input_tokens: None,
             max_output_tokens: default_max_output_tokens(),
             pricing: None,
             capabilities: ModelCapabilities::default(),
@@ -345,6 +357,7 @@ pub struct ModelPatch {
     pub family: Option<String>,
     pub aliases: Option<Vec<String>>,
     pub context_window: Option<u32>,
+    pub max_input_tokens: Option<u32>,
     pub max_output_tokens: Option<u32>,
     pub pricing: Option<PricingPatch>,
     pub capabilities: Option<CapabilitiesPatch>,
@@ -370,6 +383,9 @@ impl ModelPatch {
         }
         if other.context_window.is_some() {
             self.context_window = other.context_window;
+        }
+        if other.max_input_tokens.is_some() {
+            self.max_input_tokens = other.max_input_tokens;
         }
         if other.max_output_tokens.is_some() {
             self.max_output_tokens = other.max_output_tokens;
@@ -405,6 +421,7 @@ impl ModelPatch {
             family: info.family.clone(),
             aliases: Some(info.aliases.clone()),
             context_window: Some(info.context_window),
+            max_input_tokens: info.max_input_tokens,
             max_output_tokens: Some(info.max_output_tokens),
             pricing: info.pricing.map(PricingPatch::from_model_pricing),
             capabilities: Some(CapabilitiesPatch {
@@ -461,6 +478,7 @@ impl ModelPatch {
             context_window: combined
                 .context_window
                 .unwrap_or_else(default_context_window),
+            max_input_tokens: combined.max_input_tokens,
             max_output_tokens: combined
                 .max_output_tokens
                 .unwrap_or_else(default_max_output_tokens),
@@ -1350,6 +1368,10 @@ pub fn parse_models_dev(raw: &str) -> Result<CatalogDocument, CatalogError> {
                     .pointer("/limit/context")
                     .and_then(Value::as_u64)
                     .map(|v| v as u32);
+                let max_input_tokens = mval
+                    .pointer("/limit/input")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32);
                 let max_output_tokens = mval
                     .pointer("/limit/output")
                     .and_then(Value::as_u64)
@@ -1437,6 +1459,7 @@ pub fn parse_models_dev(raw: &str) -> Result<CatalogDocument, CatalogError> {
                         family: mobj.get("family").and_then(Value::as_str).map(String::from),
                         aliases: None,
                         context_window,
+                        max_input_tokens,
                         max_output_tokens,
                         pricing,
                         capabilities: Some(capabilities),

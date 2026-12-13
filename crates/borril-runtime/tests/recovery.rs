@@ -65,7 +65,7 @@ async fn expired_work_recovers_with_late_template_beyond_first_queue_page() {
         .await
         .unwrap();
     let lease = store
-        .claim_and_hydrate(&future, 100, "previous-boot", 60_000, now)
+        .claim_and_hydrate(&future, "previous-boot", 60_000, now)
         .await
         .unwrap();
     store
@@ -136,7 +136,7 @@ async fn recovery_required_is_durable_and_the_protected_turn_is_not_replayed() {
         .await
         .unwrap();
     let lease = store
-        .claim_and_hydrate(&id, 101, "previous-boot", 60_000, now)
+        .claim_and_hydrate(&id, "previous-boot", 60_000, now)
         .await
         .unwrap();
     store

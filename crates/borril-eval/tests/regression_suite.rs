@@ -33,7 +33,6 @@ fn base_template(provider_id: &str) -> TemplateSpec {
         max_subagent_depth: 2,
         ports: vec![PortSpec {
             id: "ask".into(),
-            input_schema: None,
             output_schema: None,
             stream_mode: StreamMode::LiveText,
             has_verifier_gate: false,
@@ -1135,7 +1134,6 @@ async fn run_case_13_pos_verifier_gate_non_blind_retry() -> CaseReport {
     let mut tpl = base_template("primary");
     tpl.ports.push(PortSpec {
         id: "draft_dag".into(),
-        input_schema: None,
         output_schema: Some(json!({"type": "object"})),
         stream_mode: StreamMode::LiveWithRollback,
         has_verifier_gate: true,
@@ -1193,7 +1191,6 @@ async fn run_case_14_neg_verifier_gate_exhaustion() -> CaseReport {
     let mut tpl = base_template("primary");
     tpl.ports.push(PortSpec {
         id: "draft_dag".into(),
-        input_schema: None,
         output_schema: Some(json!({"type": "object"})),
         stream_mode: StreamMode::LiveWithRollback,
         has_verifier_gate: true,
@@ -2420,7 +2417,7 @@ async fn run_case_27_neg_poison_pill_crash_loop_dead_letter() -> CaseReport {
         let boot = format!("boot-{cycle}");
         let base_ts = 100_000 * u64::from(cycle);
         let hydrated = store
-            .claim_and_hydrate(&id, 100 + cycle, &boot, 30_000, base_ts)
+            .claim_and_hydrate(&id, &boot, 30_000, base_ts)
             .await
             .unwrap();
         let popped = store
@@ -3490,7 +3487,6 @@ fn meta_wire_validator_and_prefix_stability_catch_violations() {
                 blocks: vec![ProjectedBlock::Fragment(ContextFragment {
                     kind: FragmentKind::Custom("system_notice".into()),
                     role: FragmentRole::Developer,
-                    provenance: FragmentProvenance::Harness,
                     text: "advisory".into(),
                 })],
                 repair_id: None,

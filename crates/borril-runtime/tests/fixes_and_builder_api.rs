@@ -222,14 +222,13 @@ impl BorrilStore for FaultyStore {
     async fn claim_and_hydrate(
         &self,
         instance_id: &InstanceId,
-        owner_pid: u32,
         owner_boot_id: &str,
         lease_ms: u64,
         now_ms: u64,
     ) -> Result<HydratedInstance, StoreError> {
         let mut hydrated = self
             .inner
-            .claim_and_hydrate(instance_id, owner_pid, owner_boot_id, lease_ms, now_ms)
+            .claim_and_hydrate(instance_id, owner_boot_id, lease_ms, now_ms)
             .await?;
         hydrated.last_active_at_ms = hydrated
             .last_active_at_ms
@@ -702,7 +701,7 @@ async fn c3_claim_and_hydrate_requeues_expired_claimed_rows_and_dead_letters_poi
         .unwrap();
 
     let h1 = store
-        .claim_and_hydrate(&id, 1, "b1", 10_000, 1_000)
+        .claim_and_hydrate(&id, "b1", 10_000, 1_000)
         .await
         .unwrap();
     let popped1 = store
@@ -713,7 +712,7 @@ async fn c3_claim_and_hydrate_requeues_expired_claimed_rows_and_dead_letters_poi
     assert_eq!(popped1.attempts, 0);
 
     let h2 = store
-        .claim_and_hydrate(&id, 2, "b2", 10_000, 20_000)
+        .claim_and_hydrate(&id, "b2", 10_000, 20_000)
         .await
         .unwrap();
     let popped2 = store
@@ -724,7 +723,7 @@ async fn c3_claim_and_hydrate_requeues_expired_claimed_rows_and_dead_letters_poi
     assert_eq!(popped2.attempts, 1);
 
     let h3 = store
-        .claim_and_hydrate(&id, 3, "b3", 10_000, 40_000)
+        .claim_and_hydrate(&id, "b3", 10_000, 40_000)
         .await
         .unwrap();
     assert!(
@@ -1171,12 +1170,12 @@ async fn h8_and_h9_reaper_only_reaps_expired_leases_and_builder_wakes_queued_mai
         .unwrap()
         .as_millis() as u64;
     let _live = store
-        .claim_and_hydrate(&live_id, 5555, "other-live-boot", 120_000, now_ms)
+        .claim_and_hydrate(&live_id, "other-live-boot", 120_000, now_ms)
         .await
         .unwrap();
 
     let dead = store
-        .claim_and_hydrate(&expired_id, 4444, "dead-boot", 1_000, 1_000)
+        .claim_and_hydrate(&expired_id, "dead-boot", 1_000, 1_000)
         .await
         .unwrap();
     store
@@ -1814,7 +1813,6 @@ async fn m9_cancel_non_resident_suspended_instance_and_late_registered_tool() {
             max_subagent_depth: 0,
             ports: vec![PortSpec {
                 id: "ask".into(),
-                input_schema: None,
                 output_schema: None,
                 stream_mode: StreamMode::LiveText,
                 has_verifier_gate: false,
@@ -1883,7 +1881,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
         uuid::Uuid::new_v4().simple()
     ));
     let store_full = SqliteStore::open_file(&tmp).unwrap();
-    assert_eq!(store_full.schema_version().await.unwrap(), 6);
+    assert_eq!(store_full.schema_version().await.unwrap(), 7);
     assert_eq!(store_full.synchronous_mode().await.unwrap(), 2);
     drop(store_full);
 

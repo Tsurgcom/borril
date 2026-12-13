@@ -338,7 +338,6 @@ impl AgentDef {
         let ports = if self.ports.is_empty() {
             vec![PortSpec {
                 id: DEFAULT_PORT_ID.into(),
-                input_schema: None,
                 output_schema: None,
                 stream_mode: StreamMode::LiveText,
                 has_verifier_gate: false,

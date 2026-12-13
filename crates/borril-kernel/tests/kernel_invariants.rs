@@ -65,7 +65,6 @@ fn sample_template() -> Arc<TemplateSpec> {
         ports: vec![
             PortSpec {
                 id: "ask".into(),
-                input_schema: None,
                 output_schema: None,
                 stream_mode: StreamMode::LiveText,
                 has_verifier_gate: false,
@@ -74,7 +73,6 @@ fn sample_template() -> Arc<TemplateSpec> {
             },
             PortSpec {
                 id: "draft_curriculum".into(),
-                input_schema: None,
                 output_schema: Some(json!({"type": "object"})),
                 stream_mode: StreamMode::LiveWithRollback,
                 has_verifier_gate: true,
@@ -384,41 +382,6 @@ fn invariant_4_hard_stop_preserves_partial_text_and_pairs_unfinished_tool_calls(
         })
         .collect();
     assert_eq!(result_ids, vec!["c1", "c2"]);
-}
-
-#[test]
-fn invariant_5_stale_watchdog_cas_is_ignored() {
-    let mut state = new_instance(10, false);
-    step(
-        &mut state,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
-    let current_gen = state.active_turn.as_ref().unwrap().activity_generation;
-
-    let effects = step(
-        &mut state,
-        KernelEvent::CancelRequested {
-            reason: CancelReason::WatchdogStall {
-                require_generation: current_gen - 1,
-            },
-        },
-    );
-    assert!(effects.is_empty());
-    assert!(state.active_turn.is_some());
-
-    let effects = step(
-        &mut state,
-        KernelEvent::CancelRequested {
-            reason: CancelReason::WatchdogStall {
-                require_generation: current_gen,
-            },
-        },
-    );
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::CommitTurn { .. }))
-    );
 }
 
 #[test]
@@ -1437,7 +1400,6 @@ fn invariant_12_typed_projected_blocks_fragments_turn_aborted_and_append_only() 
             fragments: vec![ContextFragment {
                 kind: FragmentKind::VaultRecall,
                 role: FragmentRole::User,
-                provenance: FragmentProvenance::User,
                 text: "Student prefers visual derivations.".into(),
             }],
         },
@@ -1494,7 +1456,6 @@ fn invariant_12_typed_projected_blocks_fragments_turn_aborted_and_append_only() 
         ProjectedBlock::Fragment(ContextFragment {
             kind: FragmentKind::TurnAborted,
             role: FragmentRole::Developer,
-            provenance: FragmentProvenance::Harness,
             text,
         }) if text.contains("interrupted on purpose")
     ));
@@ -1503,7 +1464,6 @@ fn invariant_12_typed_projected_blocks_fragments_turn_aborted_and_append_only() 
         &proj.layer3_messages[3].blocks[0],
         ProjectedBlock::Fragment(ContextFragment {
             kind: FragmentKind::HostTruthDiff,
-            provenance: FragmentProvenance::Host,
             ..
         })
     ));
@@ -1908,7 +1868,7 @@ fn invariant_14_model_policy_fallback_failover_on_fatal_exhausted_and_refusal() 
         &mut s1,
         KernelEvent::ModelFailed {
             request_id: req1,
-            error: ModelError::Fatal {
+            error: ModelError::ContentFiltered {
                 detail: "primary down".into(),
             },
             now_ms: 1_000,
@@ -1924,7 +1884,7 @@ fn invariant_14_model_policy_fallback_failover_on_fatal_exhausted_and_refusal() 
             } => Some((*request_id, *use_fallback, request.reasoning_effort)),
             _ => None,
         })
-        .expect("expected CallModel failover on Fatal");
+        .expect("expected CallModel failover on a filtered response");
     assert!(fb2);
     assert_eq!(effort2, Some(ReasoningEffort::Medium));
 
@@ -1932,7 +1892,7 @@ fn invariant_14_model_policy_fallback_failover_on_fatal_exhausted_and_refusal() 
         &mut s1,
         KernelEvent::ModelFailed {
             request_id: req2,
-            error: ModelError::Fatal {
+            error: ModelError::ContentFiltered {
                 detail: "fallback down".into(),
             },
             now_ms: 2_000,
@@ -1942,7 +1902,7 @@ fn invariant_14_model_policy_fallback_failover_on_fatal_exhausted_and_refusal() 
         e,
         Effect::CommitTurn {
             outcome: TurnOutcome::Failed {
-                code: FailureCode::ModelFatal,
+                code: FailureCode::ContentFiltered,
                 ..
             },
             ..
@@ -2529,19 +2489,6 @@ fn regression_h3_hard_stop_cancels_suspended_turn_and_clears_suspension() {
     assert_eq!(s.lifecycle, LifecycleState::Suspended);
     assert!(s.suspended.is_some());
 
-    assert!(
-        step(
-            &mut s,
-            KernelEvent::CancelRequested {
-                reason: CancelReason::WatchdogStall {
-                    require_generation: 1
-                }
-            }
-        )
-        .is_empty()
-    );
-    assert_eq!(s.lifecycle, LifecycleState::Suspended);
-
     let e = step(
         &mut s,
         KernelEvent::CancelRequested {
@@ -2761,7 +2708,7 @@ fn regression_h7_resume_restores_full_turn_state_and_serde_roundtrips() {
         &mut s,
         KernelEvent::ModelFailed {
             request_id: req1,
-            error: ModelError::Fatal {
+            error: ModelError::ContentFiltered {
                 detail: "primary down".into(),
             },
             now_ms: 100,
@@ -4032,7 +3979,7 @@ fn invariant_16b_small_child_failed_disabled_and_background_commits_do_not_arm()
         &mut failed,
         KernelEvent::ModelFailed {
             request_id: first_call_model_id(&e),
-            error: ModelError::Fatal {
+            error: ModelError::InvalidRequest {
                 detail: "boom".into(),
             },
             now_ms: 10,

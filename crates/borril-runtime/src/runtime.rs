@@ -140,7 +140,6 @@ impl ResumeHandle {
 pub(crate) struct RuntimeInner {
     pub(crate) store: Arc<dyn BorrilStore>,
     boot_id: String,
-    pid: u32,
     config: Arc<StdMutex<RuntimeConfig>>,
     hygiene: Arc<OutputHygiene>,
     pricing: Arc<PricingRegistry>,
@@ -569,13 +568,7 @@ impl RuntimeInner {
         let cfg = self.config_snapshot();
         let hydrated = self
             .store
-            .claim_and_hydrate(
-                instance_id,
-                self.pid,
-                &self.boot_id,
-                cfg.lease_ms,
-                now_epoch_ms(),
-            )
+            .claim_and_hydrate(instance_id, &self.boot_id, cfg.lease_ms, now_epoch_ms())
             .await?;
 
         let initially_tainted = hydrated.tainted;
@@ -876,7 +869,6 @@ impl BorrilRuntime {
             inner: Arc::new(RuntimeInner {
                 store,
                 boot_id: Uuid::new_v4().to_string(),
-                pid: std::process::id(),
                 config: Arc::new(StdMutex::new(config)),
                 hygiene: Arc::new(hygiene),
                 pricing: Arc::new(pricing),
@@ -1406,7 +1398,7 @@ impl BorrilRuntime {
             let queued = self
                 .inner
                 .store
-                .list_recovery_queue_page(now_epoch_ms(), PAGE_SIZE, cursor.as_ref())
+                .list_recovery_queue_page(PAGE_SIZE, cursor.as_ref())
                 .await?;
             let page_len = queued.len();
             cursor = queued.last().cloned();

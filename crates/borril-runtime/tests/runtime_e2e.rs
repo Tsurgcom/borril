@@ -124,7 +124,6 @@ fn build_template() -> TemplateSpec {
         ports: vec![
             PortSpec {
                 id: "ask".into(),
-                input_schema: None,
                 output_schema: None,
                 stream_mode: StreamMode::LiveText,
                 has_verifier_gate: false,
@@ -133,7 +132,6 @@ fn build_template() -> TemplateSpec {
             },
             PortSpec {
                 id: "draft_dag".into(),
-                input_schema: None,
                 output_schema: Some(json!({"type": "object"})),
                 stream_mode: StreamMode::LiveWithRollback,
                 has_verifier_gate: true,
@@ -490,7 +488,7 @@ async fn e2e_boot_crash_reaper_and_isolated_fts5_vault_with_citation_boost() {
     let id_b = InstanceId::new("tutor", "bob:physics");
 
     let hydrated_dead = store
-        .claim_and_hydrate(&id_a, 99999, "dead-boot-000", 60_000, 1_000)
+        .claim_and_hydrate(&id_a, "dead-boot-000", 60_000, 1_000)
         .await
         .unwrap();
     store
@@ -523,7 +521,7 @@ async fn e2e_boot_crash_reaper_and_isolated_fts5_vault_with_citation_boost() {
     ));
 
     let fresh = store
-        .claim_and_hydrate(&id_a, 123, rt.boot_id(), 60_000, 2_000)
+        .claim_and_hydrate(&id_a, rt.boot_id(), 60_000, 2_000)
         .await
         .unwrap();
     let recovered_msg = store.pop_mailbox_fenced(&id_a, fresh.fence).await.unwrap();
@@ -625,7 +623,6 @@ fn build_critic_template(provider_id: &str) -> TemplateSpec {
         max_subagent_depth: 2,
         ports: vec![PortSpec {
             id: "review".into(),
-            input_schema: None,
             output_schema: None,
             stream_mode: StreamMode::BufferedGated,
             has_verifier_gate: false,

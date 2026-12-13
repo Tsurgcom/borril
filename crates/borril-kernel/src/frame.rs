@@ -1,8 +1,8 @@
 use crate::state::{PendingToolCall, ToolCallResult};
 use crate::types::{
-    ContentPart, ContextFragment, CoreProfile, DenialSource, FragmentKind, FragmentProvenance,
-    FragmentRole, ProfilePatch, ReasoningBlock, ReasoningEffort, SkillSummary, StreamMode,
-    TemplateSpec, TokenUsage, ToolSpec,
+    ContentPart, ContextFragment, CoreProfile, DenialSource, FragmentKind, FragmentRole,
+    ProfilePatch, ReasoningBlock, ReasoningEffort, SkillSummary, StreamMode, TemplateSpec,
+    TokenUsage, ToolSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -706,7 +706,6 @@ pub fn project_request(
                         blocks: vec![ProjectedBlock::Fragment(ContextFragment {
                             kind: FragmentKind::TurnAborted,
                             role: FragmentRole::Developer,
-                            provenance: FragmentProvenance::Harness,
                             text: TURN_ABORTED_NOTICE.into(),
                         })],
                         repair_id: None,
@@ -788,7 +787,6 @@ pub fn project_request(
                     blocks: vec![ProjectedBlock::Fragment(ContextFragment {
                         kind: FragmentKind::HostTruthDiff,
                         role: FragmentRole::Developer,
-                        provenance: FragmentProvenance::Host,
                         text: diff.to_string(),
                     })],
                     repair_id: None,
@@ -801,7 +799,6 @@ pub fn project_request(
                     blocks: vec![ProjectedBlock::Fragment(ContextFragment {
                         kind: FragmentKind::ProfileUpdate,
                         role: FragmentRole::Developer,
-                        provenance: FragmentProvenance::Harness,
                         text: serde_json::to_string(patch).unwrap_or_default(),
                     })],
                     repair_id: None,
@@ -822,7 +819,6 @@ pub fn project_request(
                         blocks: vec![ProjectedBlock::Fragment(ContextFragment {
                             kind: FragmentKind::GateFeedback,
                             role: FragmentRole::Developer,
-                            provenance: FragmentProvenance::Harness,
                             text: text.clone(),
                         })],
                         repair_id: None,
@@ -834,7 +830,6 @@ pub fn project_request(
                         blocks: vec![ProjectedBlock::Fragment(ContextFragment {
                             kind: FragmentKind::Custom("system_notice".into()),
                             role: FragmentRole::Developer,
-                            provenance: FragmentProvenance::Harness,
                             text: text.clone(),
                         })],
                         repair_id: None,

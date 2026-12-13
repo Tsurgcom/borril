@@ -29,7 +29,6 @@ pub enum ModelError {
     ContentFiltered { detail: String },
     InvalidRequest { detail: String },
     Auth { detail: String },
-    Fatal { detail: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

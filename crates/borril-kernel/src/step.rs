@@ -2237,12 +2237,6 @@ fn handle_model_failed(
         ModelError::InvalidRequest { detail } | ModelError::Auth { detail } => {
             fail_active_turn(state, FailureCode::ModelFatal, detail)
         }
-        ModelError::Fatal { detail } => {
-            if let Some(effects) = try_failover_to_fallback(state) {
-                return effects;
-            }
-            fail_active_turn(state, FailureCode::ModelFatal, detail)
-        }
     }
 }
 
@@ -2471,12 +2465,6 @@ fn handle_cancel(state: &mut InstanceState, reason: CancelReason) -> Vec<Effect>
         }
         return Vec::new();
     };
-
-    if let CancelReason::WatchdogStall { require_generation } = reason
-        && require_generation != turn.activity_generation
-    {
-        return Vec::new();
-    }
 
     let turn_id = turn.turn_id.clone();
     let mut effects = Vec::new();

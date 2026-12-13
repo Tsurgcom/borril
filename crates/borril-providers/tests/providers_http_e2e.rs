@@ -1,7 +1,7 @@
 use borril_kernel::{
-    ConcurrencyClass, ContextFragment, CoreProfile, FragmentKind, FragmentProvenance, FragmentRole,
-    ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole, ReasoningBlock,
-    ReasoningEffort, SkillSummary, StopReason, StreamMode, ToolSpec, TrustLevel,
+    ConcurrencyClass, ContextFragment, CoreProfile, FragmentKind, FragmentRole, ProjectedBlock,
+    ProjectedMessage, ProjectedRequest, ProjectedRole, ReasoningBlock, ReasoningEffort,
+    SkillSummary, StopReason, StreamMode, ToolSpec, TrustLevel,
 };
 use borril_providers::anthropic::build_anthropic_request_body;
 use borril_providers::http_common::{
@@ -418,7 +418,6 @@ fn anthropic_c3_system_placement_and_empty_text_filtering_and_tool_id_normalizat
             blocks: vec![ProjectedBlock::Fragment(ContextFragment {
                 kind: FragmentKind::TurnAborted,
                 role: FragmentRole::Developer,
-                provenance: FragmentProvenance::Harness,
                 text: "Previous turn interrupted.".into(),
             })],
             repair_id: None,
@@ -462,7 +461,6 @@ fn anthropic_c3_system_placement_and_empty_text_filtering_and_tool_id_normalizat
             blocks: vec![ProjectedBlock::Fragment(ContextFragment {
                 kind: FragmentKind::Custom("notice".into()),
                 role: FragmentRole::Developer,
-                provenance: FragmentProvenance::Harness,
                 text: "Trailing notice after assistant.".into(),
             })],
             repair_id: None,
@@ -783,7 +781,6 @@ async fn openai_responses_stateful_continuation_recall_stale_retry_and_verbatim_
             blocks: vec![ProjectedBlock::Fragment(ContextFragment {
                 kind: FragmentKind::Custom("system_notice".into()),
                 role: FragmentRole::Developer,
-                provenance: FragmentProvenance::Harness,
                 text: "Use exact fractions.".into(),
             })],
             repair_id: None,
@@ -1525,8 +1522,10 @@ fn configs_redact_secrets_in_debug_and_capabilities_consult_catalog() {
     assert_eq!(oai.capabilities("gpt-4o").max_context_tokens, 128_000);
     assert_eq!(
         oai.capabilities("gpt-6.2-sol").max_context_tokens,
-        1_050_000
+        922_000,
+        "the input limit, not the context window, bounds a request"
     );
+    assert_eq!(oai.capabilities("gpt-5.4-mini").max_context_tokens, 272_000);
 
     catalog
         .merge_json_str(

@@ -822,8 +822,6 @@ struct ClientCapabilities {
     ordered_requests: bool,
     #[serde(default)]
     opt_out_notifications: Vec<String>,
-    #[serde(default)]
-    _supports_host_cancel: bool,
 }
 
 #[derive(Deserialize)]
@@ -1648,7 +1646,6 @@ async fn handle_upsert_template(
         max_subagent_depth: 3,
         ports: vec![PortSpec {
             id: p.port_id.clone(),
-            input_schema: None,
             output_schema: p.output_schema,
             stream_mode: p.stream_mode,
             has_verifier_gate: false,

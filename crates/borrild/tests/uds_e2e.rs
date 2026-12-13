@@ -210,7 +210,6 @@ async fn uds_e2e_registration_streaming_host_tool_heartbeat_and_verifier_gate() 
             "allowed_tools": ["sympy_verify"],
             "ports": [{
                 "id": "solve",
-                "input_schema": null,
                 "output_schema": { "type": "object" },
                 "stream_mode": "LiveWithRollback",
                 "has_verifier_gate": true,

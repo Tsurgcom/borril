@@ -122,8 +122,6 @@ pub struct HydratedInstance {
     pub last_active_at_ms: Option<u64>,
     pub suspended: Option<SuspendedSnapshot>,
     pub frame_entries: Vec<FrameEntry>,
-    pub dirty_tokens: u32,
-    pub dirty_turns: u32,
     #[serde(default)]
     pub tainted: bool,
 }
@@ -278,8 +276,6 @@ pub struct InstanceInspection {
     #[serde(default)]
     pub compaction_summary: Option<String>,
     pub core_profile: CoreProfile,
-    pub dirty_tokens: u32,
-    pub dirty_turns: u32,
     pub last_active_at_ms: u64,
     pub mailbox_queued: u64,
     pub mailbox_claimed: u64,
@@ -335,7 +331,6 @@ pub trait BorrilStore: Send + Sync {
     async fn claim_and_hydrate(
         &self,
         instance_id: &InstanceId,
-        owner_pid: u32,
         owner_boot_id: &str,
         lease_ms: u64,
         now_ms: u64,
@@ -510,24 +505,12 @@ pub trait BorrilStore: Send + Sync {
             .await
     }
 
-    async fn list_instances_with_queued_mail(
-        &self,
-        _now_ms: u64,
-        _limit: usize,
-    ) -> Result<Vec<InstanceId>, StoreError> {
-        Ok(Vec::new())
-    }
-
     async fn list_recovery_queue_page(
         &self,
-        now_ms: u64,
-        limit: usize,
-        after_instance: Option<&InstanceId>,
+        _limit: usize,
+        _after_instance: Option<&InstanceId>,
     ) -> Result<Vec<InstanceId>, StoreError> {
-        if after_instance.is_some() {
-            return Ok(Vec::new());
-        }
-        self.list_instances_with_queued_mail(now_ms, limit).await
+        Ok(Vec::new())
     }
 
     async fn cancel_suspended_instance(

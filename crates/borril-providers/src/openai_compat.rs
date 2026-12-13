@@ -267,7 +267,7 @@ impl ModelProvider for OpenAiCompatProvider {
             max_cache_breakpoints: 0,
             supports_mid_convo_system_deltas: info.capabilities.mid_convo_system,
             supports_incremental_tools: true,
-            max_context_tokens: info.context_window,
+            max_context_tokens: info.input_window(),
             max_output_tokens: max_output,
         }
     }

@@ -19,11 +19,11 @@ use crate::tools::{
 use crate::typed_tool::{ApprovalPolicy, extract_fatal_tool_error};
 use borril_kernel::{
     CancelReason, CancelScope, CompactionReason, ConcurrencyClass, ContextFragment, Effect,
-    EntryMetadata, Envelope, ExecutionTreeBudget, FailureCode, FragmentKind, FragmentProvenance,
-    FragmentRole, FrameEntryKind, FrameLog, HostEvent, InstanceId, InstanceState, KernelEvent,
-    LifecycleState, ModelError, ModelResponse, PendingToolCall, ProjectedRequest, ReasoningBlock,
-    ResumeDecision, SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage,
-    ToolExecutionOutcome, TurnOutcome, TurnPhase, project_request,
+    EntryMetadata, Envelope, ExecutionTreeBudget, FailureCode, FragmentKind, FragmentRole,
+    FrameEntryKind, FrameLog, HostEvent, InstanceId, InstanceState, KernelEvent, LifecycleState,
+    ModelError, ModelResponse, PendingToolCall, ProjectedRequest, ReasoningBlock, ResumeDecision,
+    SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage, ToolExecutionOutcome,
+    TurnOutcome, TurnPhase, project_request,
 };
 use borril_providers::{
     CacheRetention, ModelProvider, PricingRegistry, ProviderError, ProviderEvent, ProviderSession,
@@ -3943,7 +3943,6 @@ fn spawn_auto_recall_task(
                 recalled.push(ContextFragment {
                     kind: FragmentKind::VaultRecall,
                     role: FragmentRole::User,
-                    provenance: FragmentProvenance::User,
                     text: lines.join("\n"),
                 });
             }

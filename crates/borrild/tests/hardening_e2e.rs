@@ -636,7 +636,7 @@ async fn p0_4_dedup_replay_works_with_more_than_500_durable_events() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let inst = InstanceId::new("big", "u1");
     let hydrated = store
-        .claim_and_hydrate(&inst, 1, "boot0", 60_000, 1_000)
+        .claim_and_hydrate(&inst, "boot0", 60_000, 1_000)
         .await
         .unwrap();
 
@@ -807,7 +807,7 @@ async fn p0_4_subscriber_lag_emits_gap_and_delivers_terminal_via_outbox() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let inst = InstanceId::new("lag", "u1");
     let hydrated = store
-        .claim_and_hydrate(&inst, 1, "boot0", 60_000, 1_000)
+        .claim_and_hydrate(&inst, "boot0", 60_000, 1_000)
         .await
         .unwrap();
     store
@@ -917,7 +917,7 @@ async fn subscription_catches_new_outbox_records_without_a_turn_pump() {
         .unwrap()
         .as_millis() as u64;
     let loaded = store
-        .claim_and_hydrate(&inst, 1, "outbox-test", 60_000, now)
+        .claim_and_hydrate(&inst, "outbox-test", 60_000, now)
         .await
         .unwrap();
     let turn = "recovered-turn";

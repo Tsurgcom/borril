@@ -169,15 +169,6 @@ pub enum FragmentRole {
     User,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FragmentProvenance {
-    Harness,
-    Host,
-    Tool,
-    User,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FragmentKind {
@@ -195,7 +186,6 @@ pub enum FragmentKind {
 pub struct ContextFragment {
     pub kind: FragmentKind,
     pub role: FragmentRole,
-    pub provenance: FragmentProvenance,
     pub text: String,
 }
 
@@ -204,7 +194,6 @@ pub struct ContextFragment {
 pub enum CompactionReason {
     Threshold,
     Overflow,
-    Manual,
     Background,
     Idle,
 }
@@ -234,9 +223,6 @@ pub struct BudgetPolicy {
     pub max_steps_per_turn: u32,
     pub max_model_retries: u8,
     pub max_context_tokens: u32,
-    pub max_turn_tokens: Option<u32>,
-    #[serde(default)]
-    pub collapse_tools_older_than_turns: Option<u32>,
     #[serde(default = "default_compact_reserve")]
     pub compact_reserve_tokens: u32,
     #[serde(default = "default_compact_keep_recent")]
@@ -337,8 +323,6 @@ impl Default for BudgetPolicy {
             max_steps_per_turn: 20,
             max_model_retries: 3,
             max_context_tokens: 128_000,
-            max_turn_tokens: None,
-            collapse_tools_older_than_turns: None,
             compact_reserve_tokens: default_compact_reserve(),
             compact_keep_recent_tokens: default_compact_keep_recent(),
             compaction_enabled: default_true(),
@@ -370,7 +354,6 @@ pub struct SkillSummary {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortSpec {
     pub id: String,
-    pub input_schema: Option<Value>,
     pub output_schema: Option<Value>,
     pub stream_mode: StreamMode,
     pub has_verifier_gate: bool,
@@ -588,7 +571,6 @@ pub enum CancelScope {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CancelReason {
     UserStop { scope: CancelScope },
-    WatchdogStall { require_generation: u64 },
     DaemonHandoff,
 }
 
@@ -601,7 +583,6 @@ pub enum FailureCode {
     ModelFatal,
     ContentFiltered,
     Cancelled,
-    TaintedMemoryWriteBlocked,
     PoisonMessage,
     RecoveryRequired,
     TruncatedOutput,

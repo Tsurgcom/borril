@@ -82,7 +82,6 @@ fn fuzz_template() -> Arc<TemplateSpec> {
         ports: vec![
             PortSpec {
                 id: "ask".into(),
-                input_schema: None,
                 output_schema: None,
                 stream_mode: StreamMode::LiveText,
                 has_verifier_gate: false,
@@ -91,7 +90,6 @@ fn fuzz_template() -> Arc<TemplateSpec> {
             },
             PortSpec {
                 id: "gated".into(),
-                input_schema: None,
                 output_schema: Some(json!({"type": "object"})),
                 stream_mode: StreamMode::LiveWithRollback,
                 has_verifier_gate: true,
@@ -360,8 +358,8 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                         4 => ModelError::InvalidRequest {
                             detail: "400".into(),
                         },
-                        _ => ModelError::Fatal {
-                            detail: "boom".into(),
+                        _ => ModelError::Auth {
+                            detail: "401".into(),
                         },
                     };
                     KernelEvent::ModelFailed {
@@ -441,20 +439,11 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                     }
                 }
                 13 => {
-                    let reason = match rng.range(3) {
+                    let reason = match rng.range(2) {
                         0 => CancelReason::UserStop {
                             scope: CancelScope::Turn,
                         },
-                        1 => CancelReason::WatchdogStall {
-                            require_generation: state
-                                .active_turn
-                                .as_ref()
-                                .map(|t| t.activity_generation)
-                                .unwrap_or(0),
-                        },
-                        _ => CancelReason::WatchdogStall {
-                            require_generation: 999_999,
-                        },
+                        _ => CancelReason::DaemonHandoff,
                     };
                     KernelEvent::CancelRequested { reason }
                 }

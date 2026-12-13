@@ -260,7 +260,6 @@ def _extract_json_schema(schema: Any) -> Optional[dict[str, Any]]:
 class Port:
     id: str
     stream_mode: StreamMode = StreamMode.LIVE_TEXT
-    input_schema: Any = None
     output_schema: Any = None
     has_verifier_gate: bool = False
     max_gate_retries: int = 0
@@ -269,7 +268,6 @@ class Port:
     def to_wire(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "id": self.id,
-            "input_schema": _extract_json_schema(self.input_schema),
             "output_schema": _extract_json_schema(self.output_schema),
             "stream_mode": self.stream_mode.value,
             "has_verifier_gate": self.has_verifier_gate,
@@ -288,8 +286,6 @@ class BudgetPolicy:
         max_steps_per_turn: Model calls allowed in one turn. The last one must answer.
         max_model_retries: Retries after a transient model error.
         max_context_tokens: The most context the agent uses, even on larger models.
-        max_turn_tokens: Reserved; the daemon does not enforce it yet.
-        collapse_tools_older_than_turns: Reserved; the daemon does not use it yet.
         idle_evict_ms: Idle time before the agent hibernates.
         compact_reserve_tokens: Room kept free below the context limit. A turn
             compacts before any model call that would go past it.
@@ -307,8 +303,6 @@ class BudgetPolicy:
     max_steps_per_turn: int = 20
     max_model_retries: int = 3
     max_context_tokens: int = 128_000
-    max_turn_tokens: Optional[int] = None
-    collapse_tools_older_than_turns: Optional[int] = 6
     idle_evict_ms: int = 30_000
     compact_reserve_tokens: int = 16_384
     compact_keep_recent_tokens: int = 20_000
@@ -321,8 +315,6 @@ class BudgetPolicy:
             "max_steps_per_turn": self.max_steps_per_turn,
             "max_model_retries": self.max_model_retries,
             "max_context_tokens": self.max_context_tokens,
-            "max_turn_tokens": self.max_turn_tokens,
-            "collapse_tools_older_than_turns": self.collapse_tools_older_than_turns,
             "compact_reserve_tokens": self.compact_reserve_tokens,
             "compact_keep_recent_tokens": self.compact_keep_recent_tokens,
             "compaction_enabled": self.compaction_enabled,

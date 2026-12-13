@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -36,7 +36,6 @@ CREATE TABLE IF NOT EXISTS instances (
     template_id             TEXT NOT NULL,
     lifecycle               TEXT NOT NULL,
     fence                   INTEGER NOT NULL DEFAULT 0,
-    owner_pid               INTEGER,
     owner_boot_id           TEXT,
     lease_expires_at_ms     INTEGER,
     history_version         INTEGER NOT NULL DEFAULT 0,
@@ -49,12 +48,8 @@ CREATE TABLE IF NOT EXISTS instances (
     core_profile_baseline_json TEXT,
     thinking_floor_seq      INTEGER NOT NULL DEFAULT 0,
     suspended_state_json    TEXT,
-    dirty_tokens            INTEGER NOT NULL DEFAULT 0,
-    dirty_turns             INTEGER NOT NULL DEFAULT 0,
     tainted                 INTEGER NOT NULL DEFAULT 0,
     last_active_at_ms       INTEGER NOT NULL,
-    wake_at_ms              INTEGER,
-    seal_at_ms              INTEGER,
     idle_compaction_due_at_ms     INTEGER,
     idle_compaction_cache_expires_at_ms INTEGER,
     idle_compaction_port_id       TEXT,
@@ -62,10 +57,8 @@ CREATE TABLE IF NOT EXISTS instances (
     updated_at_ms           INTEGER NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_instances_wake  ON instances (wake_at_ms)          WHERE wake_at_ms IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_instances_seal  ON instances (seal_at_ms)          WHERE seal_at_ms IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_instances_idle_compaction ON instances (idle_compaction_due_at_ms) WHERE idle_compaction_due_at_ms IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_instances_lease ON instances (lease_expires_at_ms) WHERE lifecycle IN ('active', 'sealing');
+CREATE INDEX IF NOT EXISTS idx_instances_lease ON instances (lease_expires_at_ms) WHERE lifecycle = 'active';
 
 CREATE TABLE IF NOT EXISTS frame_entries (
     instance_id          TEXT NOT NULL REFERENCES instances(instance_id) ON DELETE CASCADE,
@@ -73,7 +66,6 @@ CREATE TABLE IF NOT EXISTS frame_entries (
     turn_id              TEXT NOT NULL,
     kind_json            TEXT NOT NULL,
     metadata_json        TEXT NOT NULL DEFAULT '{}',
-    sealed               INTEGER NOT NULL DEFAULT 0,
     created_at_ms        INTEGER NOT NULL,
     PRIMARY KEY (instance_id, seq)
 );
@@ -507,6 +499,30 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         .map_err(map_sql_err)?;
     }
 
+    if current_version < 7 {
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_instances_wake;
+             DROP INDEX IF EXISTS idx_instances_seal;
+             DROP INDEX IF EXISTS idx_instances_lease;
+             CREATE INDEX idx_instances_lease ON instances (lease_expires_at_ms)
+                 WHERE lifecycle = 'active';",
+        )
+        .map_err(map_sql_err)?;
+        for (table, column) in [
+            ("instances", "owner_pid"),
+            ("instances", "wake_at_ms"),
+            ("instances", "seal_at_ms"),
+            ("instances", "dirty_tokens"),
+            ("instances", "dirty_turns"),
+            ("frame_entries", "sealed"),
+        ] {
+            if table_has_column(&tx, table, column)? {
+                tx.execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), [])
+                    .map_err(map_sql_err)?;
+            }
+        }
+    }
+
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(map_sql_err)?;
 
@@ -769,8 +785,6 @@ struct InspectionRow {
     compaction_summary: Option<String>,
     profile_json: String,
     suspended_json: Option<String>,
-    dirty_tokens: u32,
-    dirty_turns: u32,
     last_active_at_ms: u64,
     next_event_seq: u64,
 }
@@ -789,8 +803,6 @@ fn load_inspection_for_row(
         compaction_summary,
         profile_json,
         suspended_json,
-        dirty_tokens,
-        dirty_turns,
         last_active_at_ms,
         next_event_seq,
     } = row;
@@ -852,8 +864,6 @@ fn load_inspection_for_row(
         checkpoint_seq,
         compaction_summary,
         core_profile,
-        dirty_tokens,
-        dirty_turns,
         last_active_at_ms,
         mailbox_queued,
         mailbox_claimed,
@@ -874,7 +884,6 @@ impl BorrilStore for SqliteStore {
     async fn claim_and_hydrate(
         &self,
         instance_id: &InstanceId,
-        owner_pid: u32,
         owner_boot_id: &str,
         lease_ms: u64,
         now_ms: u64,
@@ -905,7 +914,7 @@ impl BorrilStore for SqliteStore {
                 )
                 .map_err(map_sql_err)?;
             let (prev_lifecycle, prev_lease_exp, prev_susp, prev_next_event_seq) = prev_state;
-            let taking_over_expired_lease = matches!(prev_lifecycle.as_str(), "active" | "sealing")
+            let taking_over_expired_lease = prev_lifecycle == "active"
                 && prev_lease_exp.is_none_or(|exp| exp < now_ms as i64);
 
             let mut next_event_seq = prev_next_event_seq.max(1) as u64;
@@ -919,16 +928,14 @@ impl BorrilStore for SqliteStore {
                     "UPDATE instances
                      SET lifecycle = 'active',
                          fence = fence + 1,
-                         owner_pid = ?2,
-                         owner_boot_id = ?3,
-                         lease_expires_at_ms = ?4,
-                         next_event_seq = ?6,
-                         updated_at_ms = ?5
+                         owner_boot_id = ?2,
+                         lease_expires_at_ms = ?3,
+                         next_event_seq = ?5,
+                         updated_at_ms = ?4
                      WHERE instance_id = ?1
-                       AND (lifecycle IN ('hibernated', 'suspended') OR lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?5)",
+                       AND (lifecycle IN ('hibernated', 'suspended') OR lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?4)",
                     params![
                         id_str,
-                        owner_pid as i64,
                         boot_id,
                         lease_exp as i64,
                         now_ms as i64,
@@ -947,8 +954,8 @@ impl BorrilStore for SqliteStore {
                 .query_row(
                     "SELECT template_id, fence, history_version, checkpoint_seq, compaction_summary,
                             host_truth_baseline, core_profile_json, suspended_state_json,
-                            dirty_tokens, dirty_turns, tainted, core_profile_baseline_json,
-                            thinking_floor_seq, last_active_at_ms
+                            tainted, core_profile_baseline_json, thinking_floor_seq,
+                            last_active_at_ms
                      FROM instances WHERE instance_id = ?1",
                     params![id_str],
                     |r| {
@@ -962,13 +969,11 @@ impl BorrilStore for SqliteStore {
                                 r.get::<_, String>(5)?,
                                 r.get::<_, String>(6)?,
                                 r.get::<_, Option<String>>(7)?,
-                                r.get::<_, i64>(8)? as u32,
-                                r.get::<_, i64>(9)? as u32,
-                                r.get::<_, i64>(10)? != 0,
+                                r.get::<_, i64>(8)? != 0,
                             ),
-                            r.get::<_, Option<String>>(11)?,
-                            r.get::<_, i64>(12)? as u64,
-                            r.get::<_, i64>(13)? as u64,
+                            r.get::<_, Option<String>>(9)?,
+                            r.get::<_, i64>(10)? as u64,
+                            r.get::<_, i64>(11)? as u64,
                         ))
                     },
                 )
@@ -984,8 +989,6 @@ impl BorrilStore for SqliteStore {
                     host_truth_str,
                     core_profile_str,
                     suspended_str,
-                    dirty_tokens,
-                    dirty_turns,
                     tainted,
                 ),
                 core_profile_baseline_str,
@@ -1052,8 +1055,6 @@ impl BorrilStore for SqliteStore {
                 last_active_at_ms: Some(last_active_at_ms),
                 suspended,
                 frame_entries,
-                dirty_tokens,
-                dirty_turns,
                 tainted,
             })
         })
@@ -1317,7 +1318,6 @@ impl BorrilStore for SqliteStore {
                 "UPDATE instances
                  SET lifecycle = 'suspended',
                      fence = fence + 1,
-                     owner_pid = NULL,
                      owner_boot_id = NULL,
                      lease_expires_at_ms = NULL,
                      suspended_state_json = ?2,
@@ -1406,32 +1406,20 @@ impl BorrilStore for SqliteStore {
             )
             .map_err(map_sql_err)?;
 
-            let added_tokens = match &outcome {
-                TurnOutcome::Completed { usage, .. }
-                | TurnOutcome::Suspended { usage, .. }
-                | TurnOutcome::GateFailed { usage, .. }
-                | TurnOutcome::Failed { usage, .. } => {
-                    usage.input_tokens.saturating_add(usage.output_tokens) as i64
-                }
-            };
-
             let lease_exp = now_ms.saturating_add(lease_ms);
             tx.execute(
                 "UPDATE instances
                  SET core_profile_json = ?2,
-                     core_profile_baseline_json = COALESCE(?8, core_profile_baseline_json),
+                     core_profile_baseline_json = COALESCE(?7, core_profile_baseline_json),
                      suspended_state_json = NULL,
-                     dirty_tokens = dirty_tokens + ?3,
-                     dirty_turns = dirty_turns + 1,
-                     next_event_seq = ?4,
-                     lease_expires_at_ms = ?5,
-                     last_active_at_ms = ?6,
-                     updated_at_ms = ?6
-                 WHERE instance_id = ?1 AND fence = ?7 AND lifecycle = 'active'",
+                     next_event_seq = ?3,
+                     lease_expires_at_ms = ?4,
+                     last_active_at_ms = ?5,
+                     updated_at_ms = ?5
+                 WHERE instance_id = ?1 AND fence = ?6 AND lifecycle = 'active'",
                 params![
                     id_str,
                     profile_json,
-                    added_tokens,
                     next_event_seq as i64,
                     lease_exp as i64,
                     now_ms as i64,
@@ -1473,8 +1461,6 @@ impl BorrilStore for SqliteStore {
                      core_profile_baseline_json = ?6,
                      host_truth_baseline = ?7,
                      thinking_floor_seq = ?8,
-                     dirty_tokens = 0,
-                     dirty_turns = 0,
                      updated_at_ms = ?4
                  WHERE instance_id = ?1 AND fence = ?5 AND lifecycle = 'active'",
                 params![
@@ -1513,7 +1499,6 @@ impl BorrilStore for SqliteStore {
                 "UPDATE instances
                  SET lifecycle = ?2,
                      fence = fence + 1,
-                     owner_pid = NULL,
                      owner_boot_id = NULL,
                      lease_expires_at_ms = NULL,
                      updated_at_ms = ?3
@@ -1593,7 +1578,7 @@ impl BorrilStore for SqliteStore {
             let mut stmt = tx
                 .prepare(
                     "SELECT instance_id, suspended_state_json, next_event_seq FROM instances
-                     WHERE lifecycle IN ('active', 'sealing')
+                     WHERE lifecycle = 'active'
                        AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?1)
                        AND (owner_boot_id IS NULL OR owner_boot_id != ?2)",
                 )
@@ -1624,7 +1609,6 @@ impl BorrilStore for SqliteStore {
                     "UPDATE instances
                      SET lifecycle = ?2,
                          fence = fence + 1,
-                         owner_pid = NULL,
                          owner_boot_id = NULL,
                          lease_expires_at_ms = NULL,
                          next_event_seq = ?3,
@@ -1648,7 +1632,6 @@ impl BorrilStore for SqliteStore {
 
     async fn list_recovery_queue_page(
         &self,
-        now_ms: u64,
         limit: usize,
         after_instance: Option<&InstanceId>,
     ) -> Result<Vec<InstanceId>, StoreError> {
@@ -1662,15 +1645,12 @@ impl BorrilStore for SqliteStore {
                     "SELECT DISTINCT m.instance_id
                  FROM mailbox m LEFT JOIN instances i ON i.instance_id = m.instance_id
                  WHERE m.status = 'queued' AND m.instance_id > ?1
-                   AND (i.instance_id IS NULL OR (i.lifecycle = 'hibernated'
-                            AND (i.wake_at_ms IS NULL OR i.wake_at_ms <= ?2)))
-                 ORDER BY m.instance_id LIMIT ?3",
+                   AND (i.instance_id IS NULL OR i.lifecycle = 'hibernated')
+                 ORDER BY m.instance_id LIMIT ?2",
                 )
                 .map_err(map_sql_err)?;
             let rows = stmt
-                .query_map(params![after, now_ms as i64, limit], |row| {
-                    row.get::<_, String>(0)
-                })
+                .query_map(params![after, limit], |row| row.get::<_, String>(0))
                 .map_err(map_sql_err)?;
             let mut page = Vec::new();
             for row in rows {
@@ -2189,7 +2169,7 @@ impl BorrilStore for SqliteStore {
                 .query_row(
                     "SELECT template_id, lifecycle, fence, history_version, checkpoint_seq,
                             compaction_summary, core_profile_json, suspended_state_json,
-                            dirty_tokens, dirty_turns, last_active_at_ms, next_event_seq
+                            last_active_at_ms, next_event_seq
                      FROM instances WHERE instance_id = ?1",
                     params![id_str],
                     |r| {
@@ -2203,10 +2183,8 @@ impl BorrilStore for SqliteStore {
                             compaction_summary: r.get(5)?,
                             profile_json: r.get(6)?,
                             suspended_json: r.get(7)?,
-                            dirty_tokens: r.get::<_, i64>(8)? as u32,
-                            dirty_turns: r.get::<_, i64>(9)? as u32,
-                            last_active_at_ms: r.get::<_, i64>(10)? as u64,
-                            next_event_seq: r.get::<_, i64>(11)? as u64,
+                            last_active_at_ms: r.get::<_, i64>(8)? as u64,
+                            next_event_seq: r.get::<_, i64>(9)? as u64,
                         })
                     },
                 )
@@ -2232,8 +2210,7 @@ impl BorrilStore for SqliteStore {
             let mut sql = String::from(
                 "SELECT instance_id, template_id, lifecycle, fence, history_version,
                         checkpoint_seq, compaction_summary, core_profile_json,
-                        suspended_state_json, dirty_tokens, dirty_turns, last_active_at_ms,
-                        next_event_seq
+                        suspended_state_json, last_active_at_ms, next_event_seq
                  FROM instances WHERE 1=1",
             );
             let mut vals: Vec<SqlVal> = Vec::new();
@@ -2266,10 +2243,8 @@ impl BorrilStore for SqliteStore {
                         compaction_summary: r.get(6)?,
                         profile_json: r.get(7)?,
                         suspended_json: r.get(8)?,
-                        dirty_tokens: r.get::<_, i64>(9)? as u32,
-                        dirty_turns: r.get::<_, i64>(10)? as u32,
-                        last_active_at_ms: r.get::<_, i64>(11)? as u64,
-                        next_event_seq: r.get::<_, i64>(12)? as u64,
+                        last_active_at_ms: r.get::<_, i64>(9)? as u64,
+                        next_event_seq: r.get::<_, i64>(10)? as u64,
                     })
                 })
                 .map_err(map_sql_err)?
@@ -2348,8 +2323,8 @@ impl BorrilStore for SqliteStore {
             let src_row = tx
                 .query_row(
                     "SELECT lifecycle, history_version, checkpoint_seq, compaction_summary,
-                            next_frame_seq, host_truth_baseline, core_profile_json, dirty_tokens,
-                            dirty_turns, core_profile_baseline_json, thinking_floor_seq
+                            next_frame_seq, host_truth_baseline, core_profile_json,
+                            core_profile_baseline_json, thinking_floor_seq
                      FROM instances WHERE instance_id = ?1",
                     params![src_id],
                     |r| {
@@ -2361,10 +2336,8 @@ impl BorrilStore for SqliteStore {
                             r.get::<_, i64>(4)?,
                             r.get::<_, String>(5)?,
                             r.get::<_, String>(6)?,
-                            r.get::<_, i64>(7)?,
+                            r.get::<_, Option<String>>(7)?,
                             r.get::<_, i64>(8)?,
-                            r.get::<_, Option<String>>(9)?,
-                            r.get::<_, i64>(10)?,
                         ))
                     },
                 )
@@ -2380,13 +2353,11 @@ impl BorrilStore for SqliteStore {
                 next_frame_seq,
                 host_truth,
                 core_profile,
-                dirty_tokens,
-                dirty_turns,
                 core_profile_baseline,
                 thinking_floor_seq,
             ) = src_row;
 
-            if lifecycle == "sealing" || (lifecycle == "active" && !allow_idle_active) {
+            if lifecycle == "active" && !allow_idle_active {
                 return Err(StoreError::AlreadyLeased {
                     instance_id: src_id,
                 });
@@ -2413,10 +2384,9 @@ impl BorrilStore for SqliteStore {
                 "INSERT INTO instances
                  (instance_id, template_id, lifecycle, fence, history_version, checkpoint_seq,
                   compaction_summary, next_frame_seq, next_event_seq, host_truth_baseline,
-                  core_profile_json, dirty_tokens, dirty_turns, last_active_at_ms, updated_at_ms,
-                  core_profile_baseline_json, thinking_floor_seq)
-                 VALUES (?1, ?2, 'hibernated', 0, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, ?11, ?12,
-                         ?13)",
+                  core_profile_json, last_active_at_ms, updated_at_ms, core_profile_baseline_json,
+                  thinking_floor_seq)
+                 VALUES (?1, ?2, 'hibernated', 0, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?9, ?10, ?11)",
                 params![
                     dst_id,
                     dst_tpl,
@@ -2426,8 +2396,6 @@ impl BorrilStore for SqliteStore {
                     next_frame_seq,
                     host_truth,
                     core_profile,
-                    dirty_tokens,
-                    dirty_turns,
                     now_ms as i64,
                     core_profile_baseline,
                     thinking_floor_seq
@@ -2479,7 +2447,6 @@ impl BorrilStore for SqliteStore {
                 "UPDATE instances
                  SET lifecycle = ?5,
                      fence = fence + 1,
-                     owner_pid = NULL,
                      owner_boot_id = NULL,
                      lease_expires_at_ms = NULL,
                      next_event_seq = ?2,
@@ -2496,45 +2463,6 @@ impl BorrilStore for SqliteStore {
             .map_err(map_sql_err)?;
             tx.commit().map_err(map_sql_err)?;
             Ok(())
-        })
-        .await
-    }
-
-    async fn list_instances_with_queued_mail(
-        &self,
-        now_ms: u64,
-        limit: usize,
-    ) -> Result<Vec<InstanceId>, StoreError> {
-        let lim = limit.clamp(1, 1000) as i64;
-        self.run_blocking(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT m.instance_id
-                     FROM mailbox m
-                     LEFT JOIN instances i ON i.instance_id = m.instance_id
-                     WHERE m.status = 'queued'
-                       AND (i.instance_id IS NULL
-                            OR (i.lifecycle != 'suspended'
-                                AND (i.wake_at_ms IS NULL OR i.wake_at_ms <= ?1)))
-                     GROUP BY m.instance_id
-                     ORDER BY MIN(m.id) ASC
-                     LIMIT ?2",
-                )
-                .map_err(map_sql_err)?;
-            let ids: Vec<String> = stmt
-                .query_map(params![now_ms as i64, lim], |r| r.get::<_, String>(0))
-                .map_err(map_sql_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(map_sql_err)?;
-            let out = ids
-                .into_iter()
-                .filter_map(|canonical| {
-                    canonical
-                        .split_once(':')
-                        .map(|(tpl, key)| InstanceId::new(tpl, key))
-                })
-                .collect();
-            Ok(out)
         })
         .await
     }
@@ -2604,7 +2532,6 @@ impl BorrilStore for SqliteStore {
                  SET lifecycle = 'hibernated',
                      suspended_state_json = NULL,
                      fence = fence + 1,
-                     owner_pid = NULL,
                      owner_boot_id = NULL,
                      lease_expires_at_ms = NULL,
                      next_event_seq = ?2,
@@ -2929,7 +2856,7 @@ mod tests {
         assert_eq!(repeated.row_id, first.row_id);
         assert_eq!(repeated.turn_id, original.turn_id);
         let claim = store
-            .claim_and_hydrate(&id, 10, "boot", 30_000, 9_001)
+            .claim_and_hydrate(&id, "boot", 30_000, 9_001)
             .await
             .unwrap();
         assert_eq!(
@@ -2960,7 +2887,7 @@ mod tests {
             .await
             .unwrap();
         let hydrated = store
-            .claim_and_hydrate(&id, 10, "first-boot", 30_000, 1_000)
+            .claim_and_hydrate(&id, "first-boot", 30_000, 1_000)
             .await
             .unwrap();
         store
@@ -3032,7 +2959,7 @@ mod tests {
             .await
             .unwrap();
         let claim = store
-            .claim_and_hydrate(&id, 10, "next-boot", 30_000, 1_100)
+            .claim_and_hydrate(&id, "next-boot", 30_000, 1_100)
             .await
             .unwrap();
         assert!(
@@ -3061,7 +2988,7 @@ mod tests {
         let store = SqliteStore::open_in_memory().unwrap();
         let id = InstanceId::new("assistant", "renamed-columns");
         store
-            .claim_and_hydrate(&id, 10, "boot", 30_000, 1_000)
+            .claim_and_hydrate(&id, "boot", 30_000, 1_000)
             .await
             .unwrap();
         let (due, port, indexes) = store
@@ -3107,6 +3034,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schema_6_unused_columns_are_dropped() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (instance_columns, frame_columns, lease_index) = store
+            .run_blocking(|conn| {
+                conn.execute_batch(
+                    "ALTER TABLE instances ADD COLUMN owner_pid INTEGER;
+                     ALTER TABLE instances ADD COLUMN dirty_tokens INTEGER NOT NULL DEFAULT 0;
+                     ALTER TABLE instances ADD COLUMN dirty_turns INTEGER NOT NULL DEFAULT 0;
+                     ALTER TABLE instances ADD COLUMN wake_at_ms INTEGER;
+                     ALTER TABLE instances ADD COLUMN seal_at_ms INTEGER;
+                     ALTER TABLE frame_entries ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0;
+                     CREATE INDEX idx_instances_wake ON instances (wake_at_ms)
+                         WHERE wake_at_ms IS NOT NULL;
+                     CREATE INDEX idx_instances_seal ON instances (seal_at_ms)
+                         WHERE seal_at_ms IS NOT NULL;
+                     DROP INDEX idx_instances_lease;
+                     CREATE INDEX idx_instances_lease ON instances (lease_expires_at_ms)
+                         WHERE lifecycle IN ('active', 'sealing');
+                     PRAGMA user_version = 6;",
+                )
+                .map_err(map_sql_err)?;
+                run_migrations(conn)?;
+                let columns = |table: &str| -> Result<Vec<String>, StoreError> {
+                    let mut stmt = conn
+                        .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                        .map_err(map_sql_err)?;
+                    stmt.query_map([], |r| r.get::<_, String>(0))
+                        .map_err(map_sql_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(map_sql_err)
+                };
+                let lease_index: String = conn
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE name = 'idx_instances_lease'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(map_sql_err)?;
+                Ok((
+                    columns("instances")?,
+                    columns("frame_entries")?,
+                    lease_index,
+                ))
+            })
+            .await
+            .unwrap();
+        for gone in [
+            "owner_pid",
+            "dirty_tokens",
+            "dirty_turns",
+            "wake_at_ms",
+            "seal_at_ms",
+        ] {
+            assert!(
+                !instance_columns.iter().any(|c| c == gone),
+                "{gone} survived"
+            );
+        }
+        assert!(!frame_columns.iter().any(|c| c == "sealed"));
+        assert!(!lease_index.contains("sealing"), "{lease_index}");
+    }
+
+    #[tokio::test]
     async fn approval_snapshot_survives_interruption_until_cleared() {
         let store = SqliteStore::open_in_memory().unwrap();
         let id = InstanceId::new("assistant", "interrupted-approval");
@@ -3116,7 +3106,7 @@ mod tests {
             .await
             .unwrap();
         let claimed = store
-            .claim_and_hydrate(&id, 10, "boot-1", 30_000, 1_000)
+            .claim_and_hydrate(&id, "boot-1", 30_000, 1_000)
             .await
             .unwrap();
         store
@@ -3187,7 +3177,7 @@ mod tests {
             .await
             .unwrap();
         let before_approval = store
-            .claim_and_hydrate(&id, 10, "boot-1", 30_000, 1_003)
+            .claim_and_hydrate(&id, "boot-1", 30_000, 1_003)
             .await
             .unwrap();
         store
@@ -3201,7 +3191,7 @@ mod tests {
         assert!(store.events_since(&id, 0, 10).await.unwrap().is_empty());
 
         let after_approval = store
-            .claim_and_hydrate(&id, 10, "boot-1", 30_000, 1_005)
+            .claim_and_hydrate(&id, "boot-1", 30_000, 1_005)
             .await
             .unwrap();
         store
@@ -3240,7 +3230,7 @@ mod tests {
             let boot = format!("boot-{cycle}");
             let base_ts = 100_000 * u64::from(cycle);
             let hydrated = store
-                .claim_and_hydrate(&id, 100 + cycle, &boot, 30_000, base_ts)
+                .claim_and_hydrate(&id, &boot, 30_000, base_ts)
                 .await
                 .expect("claim");
             let popped = store
@@ -3274,7 +3264,7 @@ mod tests {
         }
 
         let hydrated = store
-            .claim_and_hydrate(&id, 103, "boot-3", 30_000, 300_000)
+            .claim_and_hydrate(&id, "boot-3", 30_000, 300_000)
             .await
             .expect("claim 3");
         let popped = store
@@ -3292,7 +3282,7 @@ mod tests {
         assert_eq!(reaped, vec![id.canonical()]);
 
         let hydrated4 = store
-            .claim_and_hydrate(&id, 104, "boot-4", 30_000, 340_000)
+            .claim_and_hydrate(&id, "boot-4", 30_000, 340_000)
             .await
             .expect("claim 4");
         assert!(
@@ -3360,7 +3350,7 @@ mod tests {
         let id = InstanceId::new("assistant", "compact-test");
 
         let hydrated = store
-            .claim_and_hydrate(&id, 1, "boot-1", 30_000, 1_000)
+            .claim_and_hydrate(&id, "boot-1", 30_000, 1_000)
             .await
             .expect("claim");
         let fence = hydrated.fence;
@@ -3470,8 +3460,6 @@ mod tests {
             insp.compaction_summary.as_deref(),
             Some("Summary of turns 1..2")
         );
-        assert_eq!(insp.dirty_tokens, 0);
-        assert_eq!(insp.dirty_turns, 0);
 
         store
             .release_lease_fenced(&id, fence, "hibernated", 1_500)
@@ -3485,7 +3473,7 @@ mod tests {
             .expect("fork");
 
         let rehydrated = store
-            .claim_and_hydrate(&id, 2, "boot-2", 30_000, 1_600)
+            .claim_and_hydrate(&id, "boot-2", 30_000, 1_600)
             .await
             .expect("rehydrate");
         assert_eq!(rehydrated.checkpoint_seq, 3);
@@ -3500,7 +3488,7 @@ mod tests {
         assert_eq!(rehydrated.thinking_floor_seq, 4);
 
         let forked_hydrated = store
-            .claim_and_hydrate(&forked_id, 2, "boot-2", 30_000, 1_700)
+            .claim_and_hydrate(&forked_id, "boot-2", 30_000, 1_700)
             .await
             .expect("hydrate fork");
         assert_eq!(forked_hydrated.checkpoint_seq, 3);

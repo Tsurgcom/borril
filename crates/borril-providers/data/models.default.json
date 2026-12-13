@@ -26,7 +26,6 @@
    "options": {
     "api_version": "2026-10-21",
     "cache_mode": "ExplicitBreakpoints",
-    "max_cache_breakpoints": 4,
     "utility_model": "claude-haiku-5-5",
     "cache_ttl_secs": 300,
     "idle_compaction_ttl_secs": 300

@@ -556,7 +556,6 @@ class BorrilClient:
             "capabilities": {
                 "ordered_requests": self.ordered_requests,
                 "opt_out_notifications": self.opt_out_notifications,
-                "supports_host_cancel": True,
             },
         }
         hello = await self._rpc("host.hello", hello_params)
