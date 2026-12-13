@@ -860,11 +860,11 @@ impl BorrilRuntime {
     ) -> Self {
         let mut builtin_tools: HashMap<String, Arc<dyn ToolHandler>> = HashMap::new();
         builtin_tools.insert(
-            "borril_read_artifact".into(),
+            "read_artifact".into(),
             Arc::new(BorrilReadArtifactHandler::new(store.clone())),
         );
         builtin_tools.insert(
-            "borril_vault_recall".into(),
+            "recall_vault".into(),
             Arc::new(BorrilVaultRecallHandler::new(store.clone())),
         );
         let rt = Self {
@@ -1198,21 +1198,16 @@ impl BorrilRuntime {
             .filter(|t| t.deferred)
             .cloned()
             .collect();
-        if !deferred_specs.is_empty()
-            && !template
-                .tools
-                .iter()
-                .any(|t| t.name == "borril_tool_search")
-        {
+        if !deferred_specs.is_empty() && !template.tools.iter().any(|t| t.name == "search_tools") {
             template.tools.push(BorrilToolSearchHandler::tool_spec());
             builtins.insert(
-                "borril_tool_search".into(),
+                "search_tools".into(),
                 Arc::new(BorrilToolSearchHandler::new(deferred_specs)),
             );
         }
 
         if !template.available_skills.is_empty()
-            && !template.tools.iter().any(|t| t.name == "borril_load_skill")
+            && !template.tools.iter().any(|t| t.name == "load_skill")
         {
             let skill_map: HashMap<String, (String, Option<String>)> = template
                 .available_skills
@@ -1221,7 +1216,7 @@ impl BorrilRuntime {
                 .collect();
             template.tools.push(BorrilLoadSkillHandler::tool_spec());
             builtins.insert(
-                "borril_load_skill".into(),
+                "load_skill".into(),
                 Arc::new(BorrilLoadSkillHandler::new(skill_map)),
             );
         }

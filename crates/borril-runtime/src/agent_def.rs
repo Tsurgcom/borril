@@ -317,9 +317,9 @@ impl AgentDef {
             }
             if let Some(spec) = registered_specs.get(&name) {
                 tools.push(spec.clone());
-            } else if name == "borril_read_artifact" {
+            } else if name == "read_artifact" {
                 tools.push(crate::tools::BorrilReadArtifactHandler::tool_spec());
-            } else if name == "borril_vault_recall" {
+            } else if name == "recall_vault" {
                 tools.push(crate::tools::BorrilVaultRecallHandler::tool_spec());
             } else {
                 return Err(RuntimeError::Validation(format!(

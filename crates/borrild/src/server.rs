@@ -1452,9 +1452,9 @@ async fn handle_register_template(
     for tname in &p.allowed_tools {
         if let Some((spec, _)) = tools_map.get(tname) {
             tools.push(spec.clone());
-        } else if tname == "borril_read_artifact" {
+        } else if tname == "read_artifact" {
             tools.push(borril_runtime::tools::BorrilReadArtifactHandler::tool_spec());
-        } else if tname == "borril_vault_recall" {
+        } else if tname == "recall_vault" {
             tools.push(borril_runtime::tools::BorrilVaultRecallHandler::tool_spec());
         } else {
             return Err(RpcError::validation(format!(
@@ -1612,9 +1612,9 @@ async fn handle_upsert_template(
     for tname in &p.tools {
         if let Some((spec, _)) = tools_map.get(tname) {
             resolved_specs.push(spec.clone());
-        } else if tname == "borril_read_artifact" {
+        } else if tname == "read_artifact" {
             resolved_specs.push(borril_runtime::tools::BorrilReadArtifactHandler::tool_spec());
-        } else if tname == "borril_vault_recall" {
+        } else if tname == "recall_vault" {
             resolved_specs.push(borril_runtime::tools::BorrilVaultRecallHandler::tool_spec());
         } else {
             return Err(RpcError::validation(format!(

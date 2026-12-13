@@ -18,7 +18,7 @@ const MAX_SCANNED_ENTRIES: usize = 8192;
 const MAX_RESOURCE_FILES: usize = 64;
 const MAX_RESOURCE_DEPTH: usize = 4;
 const RESOURCE_PAGE_BYTES: usize = 4 * 1024;
-pub(crate) const RESOURCE_TOOL_NAME: &str = "borril_read_skill_resource";
+pub(crate) const RESOURCE_TOOL_NAME: &str = "read_skill_resource";
 
 type Resources = BTreeMap<String, Arc<str>>;
 pub(crate) type SkillResources = BTreeMap<String, Resources>;
@@ -117,7 +117,7 @@ impl FileSkillCatalog {
                 && !resources.is_empty()
             {
                 body.push_str(
-                    "\n\nFor listed paths, use `borril_read_skill_resource` with this skill ID. Omit the path to list available text resources.",
+                    "\n\nFor listed paths, use `read_skill_resource` with this skill ID. Omit the path to list available text resources.",
                 );
             }
             catalog

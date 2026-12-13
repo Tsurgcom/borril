@@ -123,7 +123,7 @@ impl BorrilToolSearchHandler {
 
     pub fn tool_spec() -> ToolSpec {
         ToolSpec {
-            name: "borril_tool_search".into(),
+            name: "search_tools".into(),
             description: "Discover and load full parameter schemas for deferred tools listed in <deferred_tools>.".into(),
             params_schema: json!({
                 "type": "object",
@@ -314,7 +314,7 @@ impl BorrilReadArtifactHandler {
 
     pub fn tool_spec() -> ToolSpec {
         ToolSpec {
-            name: "borril_read_artifact".into(),
+            name: "read_artifact".into(),
             description:
                 "Read a chunk of a spilled artifact (`art_...` handle) from the Artifact store."
                     .into(),
@@ -416,7 +416,7 @@ impl BorrilLoadSkillHandler {
 
     pub fn tool_spec() -> ToolSpec {
         ToolSpec {
-            name: "borril_load_skill".into(),
+            name: "load_skill".into(),
             description:
                 "Load the full instructions for an on-demand skill listed in <available_skills>."
                     .into(),
@@ -477,7 +477,7 @@ impl BorrilVaultRecallHandler {
 
     pub fn tool_spec() -> ToolSpec {
         ToolSpec {
-            name: "borril_vault_recall".into(),
+            name: "recall_vault".into(),
             description:
                 "Search this instance's isolated episodic Vault memory (0-LLM FTS5 recall).".into(),
             params_schema: json!({
@@ -638,7 +638,7 @@ impl OutputHygiene {
                 "spilled_to_artifact": artifact_id,
                 "call_id": call_id,
                 "original_bytes": byte_len,
-                "read_hint": format!("borril_read_artifact(artifact_id=\"{artifact_id}\", byte_offset=0)"),
+                "read_hint": format!("read_artifact(artifact_id=\"{artifact_id}\", byte_offset=0)"),
                 "shape": json_shape(&final_val, 2),
                 "head_preview": safe_utf8_prefix(&redacted_str, 512),
                 "tail_preview": safe_utf8_suffix(&redacted_str, 512),

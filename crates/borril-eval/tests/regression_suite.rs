@@ -431,7 +431,7 @@ async fn run_case_05_pos_artifact_spill_and_read_artifact_tool() -> CaseReport {
         outcome_kind: Some("completed".into()),
         response_contains: vec!["REDACTED".into()],
         response_not_contains: vec!["sk-super-secret-token-999".into()],
-        tools_used: vec!["big_secret_read".into(), "borril_read_artifact".into()],
+        tools_used: vec!["big_secret_read".into(), "read_artifact".into()],
         exact_tool_calls: Some(2),
         ..Default::default()
     };
@@ -461,7 +461,7 @@ async fn run_case_05_pos_artifact_spill_and_read_artifact_tool() -> CaseReport {
                     .to_string();
                 RecordingProvider::tool_call_turn(vec![(
                     "c_read_art".into(),
-                    "borril_read_artifact".into(),
+                    "read_artifact".into(),
                     json!({"artifact_id": art_id, "byte_offset": 0, "max_bytes": 256}),
                 )])
             })),
@@ -479,7 +479,7 @@ async fn run_case_05_pos_artifact_spill_and_read_artifact_tool() -> CaseReport {
                         }
                         _ => None,
                     })
-                    .expect("expected borril_read_artifact content");
+                    .expect("expected read_artifact content");
                 assert!(chunk_str.contains("[REDACTED]"));
                 assert!(!chunk_str.contains("sk-super-secret-token-999"));
                 RecordingProvider::text_turn("Artifact verified with [REDACTED] secret.")
@@ -537,7 +537,7 @@ async fn run_case_05_pos_artifact_spill_and_read_artifact_tool() -> CaseReport {
         .unwrap();
     grade_case(
         "pos_artifact_spill_and_read_artifact_tool",
-        "Oversized secret-redacted spill + built-in borril_read_artifact readback",
+        "Oversized secret-redacted spill + built-in read_artifact readback",
         &expects,
         record,
         started,
@@ -549,9 +549,9 @@ async fn run_case_06_pos_deferred_tool_search() -> CaseReport {
     let expects = EvalExpects {
         outcome_kind: Some("completed".into()),
         response_contains: vec!["Archive row 42".into()],
-        tools_used: vec!["borril_tool_search".into(), "deep_archive_query".into()],
+        tools_used: vec!["search_tools".into(), "deep_archive_query".into()],
         exact_tool_calls: Some(2),
-        tool_args_contain: vec![("borril_tool_search".into(), "archive".into())],
+        tool_args_contain: vec![("search_tools".into(), "archive".into())],
         ..Default::default()
     };
 
@@ -561,7 +561,7 @@ async fn run_case_06_pos_deferred_tool_search() -> CaseReport {
         vec![
             RecordingProvider::tool_call_turn(vec![(
                 "c_search".into(),
-                "borril_tool_search".into(),
+                "search_tools".into(),
                 json!({"query": "archive"}),
             )]),
             RecordingProvider::tool_call_turn(vec![(
@@ -623,7 +623,7 @@ async fn run_case_06_pos_deferred_tool_search() -> CaseReport {
 
     grade_case(
         "pos_deferred_tool_search",
-        "Built-in borril_tool_search hydrates deferred schema without mutating Layer 1",
+        "Built-in search_tools hydrates deferred schema without mutating Layer 1",
         &expects,
         record,
         started,
@@ -635,9 +635,9 @@ async fn run_case_07_pos_lazy_load_skill() -> CaseReport {
     let expects = EvalExpects {
         outcome_kind: Some("completed".into()),
         response_contains: vec!["boxed".into()],
-        tools_used: vec!["borril_load_skill".into()],
+        tools_used: vec!["load_skill".into()],
         exact_tool_calls: Some(1),
-        tool_args_contain: vec![("borril_load_skill".into(), "latex_derivation".into())],
+        tool_args_contain: vec![("load_skill".into(), "latex_derivation".into())],
         ..Default::default()
     };
 
@@ -647,7 +647,7 @@ async fn run_case_07_pos_lazy_load_skill() -> CaseReport {
         vec![
             RecordingProvider::tool_call_turn(vec![(
                 "c_skill".into(),
-                "borril_load_skill".into(),
+                "load_skill".into(),
                 json!({"skill_id": "latex_derivation"}),
             )]),
             RecordingProvider::text_turn("Final answer formatted as \\boxed{E = mc^2}."),
@@ -686,7 +686,7 @@ async fn run_case_07_pos_lazy_load_skill() -> CaseReport {
 
     grade_case(
         "pos_lazy_load_skill",
-        "Built-in borril_load_skill hydrates lazy <available_skills> body into Layer 3",
+        "Built-in load_skill hydrates lazy <available_skills> body into Layer 3",
         &expects,
         record,
         started,
@@ -698,9 +698,9 @@ async fn run_case_08_pos_vault_recall_tool() -> CaseReport {
     let expects = EvalExpects {
         outcome_kind: Some("completed".into()),
         response_contains: vec!["Hamiltonian".into()],
-        tools_used: vec!["borril_vault_recall".into()],
+        tools_used: vec!["recall_vault".into()],
         exact_tool_calls: Some(1),
-        tool_args_contain: vec![("borril_vault_recall".into(), "Hamiltonian".into())],
+        tool_args_contain: vec![("recall_vault".into(), "Hamiltonian".into())],
         ..Default::default()
     };
 
@@ -726,7 +726,7 @@ async fn run_case_08_pos_vault_recall_tool() -> CaseReport {
         vec![
             RecordingProvider::tool_call_turn(vec![(
                 "c_vault".into(),
-                "borril_vault_recall".into(),
+                "recall_vault".into(),
                 json!({"query": "Hamiltonian", "limit": 3}),
             )]),
             RecordingProvider::text_turn("Recalled your Hamiltonian mechanics milestone."),
@@ -760,7 +760,7 @@ async fn run_case_08_pos_vault_recall_tool() -> CaseReport {
 
     grade_case(
         "pos_vault_recall_tool",
-        "Built-in borril_vault_recall FTS5 episodic memory search",
+        "Built-in recall_vault FTS5 episodic memory search",
         &expects,
         record,
         started,

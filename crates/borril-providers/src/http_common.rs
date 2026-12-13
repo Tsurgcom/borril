@@ -525,7 +525,7 @@ pub fn render_layer1_system(req: &ProjectedRequest) -> String {
     }
 
     if !req.layer1_deferred_tool_catalog.is_empty() {
-        out.push_str("\n\n<deferred_tools>\nThe following tools are available on demand via `borril_tool_search`:\n");
+        out.push_str("\n\n<deferred_tools>\nThe following tools are available on demand via `search_tools`:\n");
         for (name, desc) in &req.layer1_deferred_tool_catalog {
             out.push_str(&format!("- {name}: {desc}\n"));
         }

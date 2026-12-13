@@ -154,20 +154,20 @@ async fn a_file_skill_and_its_snapshot_are_accessible_only_on_the_selected_agent
     let provider = Arc::new(ScriptedProvider::new(
         "demo",
         vec![
-            tool_turn("load", "borril_load_skill", json!({"skill_id": "selected"})),
+            tool_turn("load", "load_skill", json!({"skill_id": "selected"})),
             tool_turn(
                 "list",
-                "borril_read_skill_resource",
+                "read_skill_resource",
                 json!({"skill_id": "selected"}),
             ),
             tool_turn(
                 "read",
-                "borril_read_skill_resource",
+                "read_skill_resource",
                 json!({"skill_id": "selected", "path": "references/example.md"}),
             ),
             tool_turn(
                 "denied",
-                "borril_read_skill_resource",
+                "read_skill_resource",
                 json!({"skill_id": "separate", "path": "references/example.md"}),
             ),
             vec![
@@ -213,7 +213,7 @@ async fn a_file_skill_and_its_snapshot_are_accessible_only_on_the_selected_agent
             .iter()
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>(),
-        ["borril_read_skill_resource", "borril_load_skill"]
+        ["read_skill_resource", "load_skill"]
     );
     let last = requests.last().unwrap();
     let results = last
