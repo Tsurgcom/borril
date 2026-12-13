@@ -299,6 +299,9 @@ class BudgetPolicy:
             percentage of the context window, a finished turn starts summarizing
             in the background while the prompt cache is still warm. 0 turns
             background compaction off.
+        idle_seal_min_tokens: Smallest context, in estimated tokens, that an idle
+            agent summarizes shortly before the prompt cache expires. None turns
+            idle sealing off.
     """
 
     max_steps_per_turn: int = 20
@@ -311,6 +314,7 @@ class BudgetPolicy:
     compact_keep_recent_tokens: int = 20_000
     compaction_enabled: bool = True
     compact_ahead_percent: int = 10
+    idle_seal_min_tokens: Optional[int] = 100_000
 
     def to_wire(self) -> dict[str, Any]:
         return {
@@ -324,6 +328,7 @@ class BudgetPolicy:
             "compaction_enabled": self.compaction_enabled,
             "idle_evict_ms": self.idle_evict_ms,
             "compact_ahead_percent": self.compact_ahead_percent,
+            "idle_seal_min_tokens": self.idle_seal_min_tokens,
         }
 
 
