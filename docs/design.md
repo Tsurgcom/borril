@@ -28,15 +28,15 @@ Borril is a component inside a product, not a product. The host already knows wh
 
 ## The conversation log is append-only
 
-History entries are never edited. Requests are projected in three layers: a static prefix per template version, an epoch snapshot frozen at hydration or compaction, and an append-only tail. Compaction moves a checkpoint forward and leaves older entries in place.
+History entries are never edited. Requests are projected in three layers: a static prefix per template version, an epoch snapshot, and an append-only tail. The snapshot is frozen at the first turn and replaced only at compaction, and it is persisted so that hibernation doesn't change it. Anything that arrives later, such as recalled memories, notices, profile edits, host-state diffs or an instruction to wrap up, is appended as a new message, never written into the system prompt. The tool list stays the same for the whole conversation. Compaction moves a checkpoint forward and leaves older entries in place. Thinking blocks written before a checkpoint are dropped from the history kept after it.
 
-Provider prompt caches only pay off when the request prefix stays byte-identical, so anything that rewrites earlier context, even a timestamp, throws the cache away. Keeping old entries also keeps every turn auditable and replayable.
+Provider prompt caches only pay off when the request prefix stays byte-identical, so anything that rewrites earlier context, even a timestamp, throws the cache away. Models that preserve thinking also check that each replayed thinking block still sits after the exact prefix that produced it, and they can reject a request that edited it. Keeping old entries also keeps every turn auditable and replayable. The regression suite renders every request for each wire adapter and fails if a request doesn't extend the one before it.
 
 ## The model never owns the truth
 
-Memory has three lanes. Host truth is read-only data supplied by the application and sent as diffs. The core profile is a small typed record the model may patch within fixed bounds. The vault is searchable long-term history, recalled outside the conversation log.
+Memory has three lanes. Host truth is read-only data supplied by the application and sent as diffs. The core profile is a small typed record the model may patch within fixed bounds. The vault is searchable long-term history. Memories recalled from it are appended to the log just before the message they were recalled for, marked as untrusted reference notes.
 
-A model that can write authoritative state will eventually write a hallucination into it. Bounded slots stop contradictions from piling up, and recall that sits outside the log stays out of the cached prefix.
+A model that can write authoritative state will eventually write a hallucination into it. Bounded slots stop contradictions from piling up. Recall is appended once and then becomes part of the cached prefix. Placed at the front of every request, it would change that front every turn. It is sent as user-side text, never as a system message, because it can contain text that came from untrusted sources.
 
 ## Untrusted input taints the instance
 
@@ -52,9 +52,15 @@ Task-local state is silently lost across `tokio::spawn`, and ambient state has l
 
 ## Two model roles and a fallback
 
-A template has a primary model, an optional utility model for compaction and background review, and an optional fallback.
+A template has a primary model, an optional utility model, and an optional fallback. Compaction runs on whichever model is serving the conversation: it resends the conversation's own request on the same cache key, with one instruction to summarize appended. The utility model handles background review. It also summarizes a transcript of the history when the conversation's cache has probably expired or the cached summary fails.
 
-Harnesses that add a hidden model slot for every helper task become impossible to reason about for cost or behaviour. Any further model use belongs outside the kernel, in something that subscribes to events.
+Harnesses that add a hidden model slot for every helper task become impossible to reason about for cost or behaviour. Any further model use belongs outside the kernel, in something that subscribes to events. A cached read costs about a tenth of fresh input. So the serving model reading a cached history is usually cheaper and faster than a smaller model reading it from scratch, and its summary sees the whole conversation instead of a truncated transcript. Overflow can't reuse the cache, because the conversation no longer fits, so it always goes to the transcript.
+
+## A turn ends with an answer
+
+When a turn reaches its last allowed model call, through its step limit or the shared tree budget, the model keeps its tools and is told to answer now. Any tool call it makes anyway gets an error result, and the turn ends with the text it wrote.
+
+A turn that fails silently at its step limit leaves the user with nothing for the work already done. Removing the tools to force an answer would rewrite the start of the request, which loses the prompt cache and, on models that preserve thinking, invalidates earlier thinking blocks.
 
 ## Models are data
 
