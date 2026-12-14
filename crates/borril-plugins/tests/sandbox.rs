@@ -283,6 +283,41 @@ async fn bash_runs_isolated_in_the_workspace() {
 }
 
 #[tokio::test]
+async fn bash_reads_a_read_only_path_under_tmp() {
+    if !bwrap_works() {
+        eprintln!("skipping: bwrap cannot create namespaces here");
+        return;
+    }
+    let root = TempRoot::new();
+    let project = TempRoot::new();
+    assert!(
+        project.path().starts_with("/tmp"),
+        "{}",
+        project.path().display()
+    );
+    std::fs::write(project.path().join("README"), "from the host\n").unwrap();
+    let sandbox = SandboxPlugin::new(root.path()).read_only_path(project.path());
+    let command = format!(
+        "cat {dir}/README; touch {dir}/new 2>&1; echo scratch > /tmp/s && cat /tmp/s",
+        dir = project.path().display()
+    );
+    let requests = run_turns(
+        sandbox,
+        "u",
+        vec![vec![("read", "bash", json!({ "command": command }))]],
+    )
+    .await;
+
+    let (read, is_error) = result(&requests, "read");
+    assert!(!is_error, "{read}");
+    let output = read["output"].as_str().unwrap();
+    assert!(output.contains("from the host"), "{output}");
+    assert!(output.contains("Read-only file system"), "{output}");
+    assert!(output.contains("scratch"), "{output}");
+    assert!(!project.path().join("new").exists());
+}
+
+#[tokio::test]
 async fn bash_stops_commands_that_time_out() {
     if !bwrap_works() {
         eprintln!("skipping: bwrap cannot create namespaces here");

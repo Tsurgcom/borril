@@ -199,9 +199,21 @@ impl SandboxPlugin {
     /// Mounts another host path read-only at the same place inside the sandbox.
     ///
     /// `/usr` and the libraries and configuration that programs in it need are always
-    /// mounted. Use this for toolchains installed elsewhere, such as `/opt`.
+    /// mounted. Use this for toolchains installed elsewhere, such as `/opt`, or to show the
+    /// agent a project it may read but not change. Paths under `/tmp` work too: they are
+    /// mounted over the sandbox's own empty `/tmp`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `path` is relative, or is `/`, `/tmp`, or `/proc`, `/dev` or `/workspace`
+    /// or a path under them, which the sandbox mounts itself. [`check_read_only_path`] tells
+    /// whether a path can be mounted without panicking.
     pub fn read_only_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.config.read_only_paths.push(path.into());
+        let path = path.into();
+        if let Err(problem) = check_read_only_path(&path) {
+            panic!("{problem}");
+        }
+        self.config.read_only_paths.push(path);
         self
     }
 
@@ -304,6 +316,38 @@ impl SandboxPlugin {
             None => Ok(SweepReport::default()),
         }
     }
+}
+
+/// Checks that a host path can be mounted with [`SandboxPlugin::read_only_path`].
+///
+/// # Errors
+///
+/// Returns why the path can't be mounted: it is relative, or is `/`, `/tmp`, or `/proc`,
+/// `/dev` or `/workspace` or a path under them, which the sandbox mounts itself.
+pub fn check_read_only_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err(format!(
+            "sandbox read-only path '{}' must be absolute",
+            path.display()
+        ));
+    }
+    if path == Path::new("/") || path == Path::new("/tmp") {
+        return Err(format!(
+            "sandbox read-only path '{}' would hide the sandbox's own files; mount a \
+             directory below it instead",
+            path.display()
+        ));
+    }
+    if let Some(owned) = ["/proc", "/dev", "/workspace"]
+        .into_iter()
+        .find(|dir| path.starts_with(dir))
+    {
+        return Err(format!(
+            "sandbox read-only path '{}' is under {owned}, which the sandbox mounts itself",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 impl Plugin for SandboxPlugin {
@@ -668,13 +712,6 @@ impl Sandbox {
         for file in SYSTEM_FILES.iter().chain(network_files) {
             args.extend(["--ro-bind-try".into(), (*file).into(), (*file).into()]);
         }
-        for path in &self.config.read_only_paths {
-            args.extend([
-                "--ro-bind".into(),
-                path.clone().into_os_string(),
-                path.clone().into_os_string(),
-            ]);
-        }
         args.extend(["--proc", "/proc", "--dev", "/dev"].map(OsString::from));
         let tmpfs_size = self
             .config
@@ -690,6 +727,13 @@ impl Sandbox {
             if dest == "/dev/shm" {
                 args.extend(["--remount-ro", "/dev"].map(OsString::from));
             }
+        }
+        for path in &self.config.read_only_paths {
+            args.extend([
+                "--ro-bind".into(),
+                path.clone().into_os_string(),
+                path.clone().into_os_string(),
+            ]);
         }
         args
     }
@@ -1168,6 +1212,41 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.parent(), Some(root));
         assert_eq!(a.file_name().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn read_only_paths_are_mounted_after_the_sandbox_tmp() {
+        let plugin = SandboxPlugin::new("/r").read_only_path("/tmp/project");
+        let sandbox = Sandbox {
+            config: plugin.config.clone(),
+            prepared: OnceCell::new(),
+            cgroup_counter: AtomicU64::new(0),
+        };
+        let args = sandbox.base_args(true);
+        let position = |flag: &str, value: &str| {
+            args.windows(2)
+                .position(|pair| pair[0] == flag && pair[1] == value)
+                .unwrap_or_else(|| panic!("no {flag} {value} in {args:?}"))
+        };
+        assert!(position("--tmpfs", "/tmp") < position("--ro-bind", "/tmp/project"));
+    }
+
+    #[test]
+    fn read_only_paths_the_sandbox_owns_are_refused() {
+        assert!(check_read_only_path(Path::new("/opt/tools")).is_ok());
+        assert!(check_read_only_path(Path::new("/tmp/project")).is_ok());
+        for bad in [
+            "relative",
+            "/",
+            "/tmp",
+            "/proc/1",
+            "/dev/null",
+            "/workspace/a",
+        ] {
+            assert!(check_read_only_path(Path::new(bad)).is_err(), "{bad}");
+        }
+        let refused = std::panic::catch_unwind(|| SandboxPlugin::new("/r").read_only_path("/dev"));
+        assert!(refused.is_err());
     }
 
     #[test]
