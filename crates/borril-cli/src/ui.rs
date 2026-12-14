@@ -816,6 +816,14 @@ impl<W: Write> Ui<W> {
             AgentEvent::Gap { missed, .. } => {
                 self.say(format!("(missed {missed} events)"), Tone::Dim)
             }
+            AgentEvent::TurnsUndone { report } => self.say(
+                format!("↶ undid {} turn(s)", report.turn_ids.len()),
+                Tone::Dim,
+            ),
+            AgentEvent::TurnsRedone { report } => self.say(
+                format!("↷ redid {} turn(s)", report.turn_ids.len()),
+                Tone::Dim,
+            ),
             AgentEvent::ToolCallProgress { .. } | AgentEvent::Usage { .. } => {}
         }
     }
