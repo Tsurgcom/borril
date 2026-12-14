@@ -387,7 +387,7 @@ async fn concurrent_registration_never_mixes_snapshots() {
         churn.push(tokio::spawn(async move {
             let mut n = 0usize;
             while !done.load(Ordering::SeqCst) {
-                let version = if n % 2 == 0 { "v2" } else { "v1" };
+                let version = if n.is_multiple_of(2) { "v2" } else { "v1" };
                 rt.register_template_with_plugins(
                     stress_template(version, &flip),
                     &[format!("tools_{version}")],
@@ -419,7 +419,7 @@ async fn concurrent_registration_never_mixes_snapshots() {
         churn.push(tokio::spawn(async move {
             let mut n = 0usize;
             while !done.load(Ordering::SeqCst) {
-                if n % 2 == 0 {
+                if n.is_multiple_of(2) {
                     rt.register_typed_tool(tool_fn("flip", flip_open)).await;
                 } else {
                     rt.register_typed_tool(guarded_flip(runs.clone())).await;
@@ -461,5 +461,81 @@ async fn concurrent_registration_never_mixes_snapshots() {
     assert_eq!(checks.probes.load(Ordering::SeqCst), 8 * 12 * 2);
     assert_eq!(checks.mixed.load(Ordering::SeqCst), 0);
     assert_eq!(unapproved_runs.load(Ordering::SeqCst), 0);
+    rt.shutdown().await;
+}
+
+fn boss_template(subagents: &[&str], persona: &str) -> borril_kernel::TemplateSpec {
+    AgentDef::new("boss")
+        .model("mock/m1")
+        .instructions(persona)
+        .tool_spec(pause_spec())
+        .subagents(subagents.iter().copied())
+        .into_template_spec(&HashMap::new(), None)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_subagent_spawned_mid_turn_uses_the_parent_snapshot() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            call("c_pause", "pause"),
+            vec![
+                ProviderEvent::ToolCallReady {
+                    index: 0,
+                    call_id: "c_spawn".into(),
+                    name: "spawn_subagent".into(),
+                    args: json!({"template_id": "helper", "brief": "help"}),
+                },
+                ProviderEvent::Completed {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ],
+            text("helped"),
+            text("boss done"),
+        ],
+    ));
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .raw_tool(
+            "pause",
+            Arc::new(Pause {
+                entered: entered_tx,
+                release: release.clone(),
+            }),
+        )
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m1")
+                .instructions("HELPER"),
+        )
+        .template(boss_template(&["helper"], "BOSS-v1"))
+        .build()
+        .await
+        .unwrap();
+
+    let stream = rt.session("boss", "alice").send("go").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    rt.register_template(boss_template(&[], "BOSS-v2"))
+        .await
+        .unwrap();
+    release.notify_one();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), stream.collect_result())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.text, "boss done");
+    let requests = provider.seen_requests();
+    let spawned = tool_result(&requests, "c_spawn");
+    assert_eq!(spawned["template_id"], json!("helper"), "{spawned}");
+    assert_eq!(requests[2].layer1_persona, "HELPER");
+    assert_eq!(requests[3].layer1_persona, "BOSS-v1");
     rt.shutdown().await;
 }

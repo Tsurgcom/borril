@@ -490,19 +490,11 @@ impl ToolHandler for BorrilSpawnSubagentHandler {
                 message: format!("subagent template '{template_id}' is not in allowed_subagents"),
             };
         }
-        let port_id = match args.get("port_id").and_then(|v| v.as_str()) {
-            Some(p) if !p.is_empty() => p.to_string(),
-            _ => match rt.default_port_for_template(template_id).await {
-                Some(p) => p,
-                None => {
-                    return ToolExecutionOutcome::Error {
-                        message: format!(
-                            "subagent template '{template_id}' is not registered or has no ports"
-                        ),
-                    };
-                }
-            },
-        };
+        let port_id = args
+            .get("port_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
         let brief = args.get("brief").cloned().unwrap_or_else(|| json!(""));
         let warm_fork = args
             .get("warm_fork")

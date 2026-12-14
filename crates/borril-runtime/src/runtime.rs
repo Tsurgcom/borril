@@ -744,6 +744,20 @@ impl RuntimeInner {
 
         let child_entry = self.template_entry(&req.template_id).await?;
         let child_template_arc = child_entry.spec.clone();
+        let port_id = if req.port_id.is_empty() {
+            child_template_arc
+                .ports
+                .first()
+                .map(|p| p.id.clone())
+                .ok_or_else(|| {
+                    RuntimeError::Validation(format!(
+                        "subagent template '{}' has no ports",
+                        req.template_id
+                    ))
+                })?
+        } else {
+            req.port_id
+        };
         let (child_scoped_tools, speculative_safe_tools, approval_policies) =
             child_entry.resolve_tools(&self.tools).await;
 
@@ -836,7 +850,7 @@ impl RuntimeInner {
             config: self.config_snapshot(),
             speculative_safe_tools,
             approval_policies,
-            port_id: req.port_id,
+            port_id,
             brief,
             warm_fork,
             prefix_gate,
