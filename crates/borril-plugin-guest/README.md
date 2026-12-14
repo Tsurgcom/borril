@@ -35,7 +35,7 @@ borril_plugin_guest::export!(plugin);
 crate-type = ["cdylib"]
 
 [dependencies]
-borril-plugin-guest = "0.1"
+borril-plugin-guest = { path = "path/to/borril/crates/borril-plugin-guest" }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 ```

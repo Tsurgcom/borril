@@ -46,9 +46,11 @@ Proactive assistants interrupt too often: even fine-tuned models raise false ala
 
 ## Plugins are loaded once and enabled per template
 
-A plugin bundles tools, skills, hooks and an instruction fragment under one name. It is loaded once per process and shared by every instance that uses it. Templates enable plugins by name, and the set is fixed for each template version, never changed during a conversation. A plugin can be written in Rust or in the host's language through the SDK.
+A plugin bundles tools, skills, hooks and an instruction fragment under one name. It is loaded once per process and shared by every instance that uses it. Templates enable plugins by name, and the set is fixed for each template version, never changed during a conversation. A plugin can be written in Rust, in the host's language through the SDK, or in any language that compiles to WebAssembly. A WebAssembly plugin is compiled once, runs in a fresh instance for every call under fuel, memory, time and output limits, and gets no imports.
 
 Capabilities such as a sandbox, a browser or a code runner are reused across many agents, and wiring their tools, skills and prompts one by one is where embedding a harness gets tedious and error prone. Loading a plugin per instance would multiply its memory by the number of agents, which is exactly the cost hibernation exists to avoid, so per-instance state is created only when a call needs it. Fixing the set per template version keeps the tool list and the static prefix stable, which the prompt cache depends on.
+
+WebAssembly lets plugins be written in any language and shipped as one file without trusting them with the process. A fresh instance per call means no guest state survives a call or passes between agents, and an idle plugin holds only its compiled code. The modules run in an interpreter, wasmi, rather than a JIT, because plugin tools are short computations and an interpreter keeps the build small and portable. Without imports a plugin cannot reach files, the network or the clock, so its output depends only on its arguments and its tools can be trusted.
 
 ## The conversation log is append-only
 
