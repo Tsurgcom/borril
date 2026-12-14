@@ -155,9 +155,9 @@ async fn uds_e2e_registration_streaming_host_tool_heartbeat_and_verifier_gate() 
         &mut notes,
     )
     .await;
-    assert!(
-        sk_mut.is_err(),
-        "immutable global skills must reject mutation"
+    assert_eq!(
+        sk_mut.expect("a changed skill becomes a new version")["changed"],
+        json!(true)
     );
 
     send_rpc(

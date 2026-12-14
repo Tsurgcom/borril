@@ -181,14 +181,54 @@ impl Default for DaemonConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct RegisteredSkill {
     id: String,
     version: String,
     summary: String,
     body_md: String,
     sha256: String,
+    digest: String,
     resources: Resources,
+}
+
+impl RegisteredSkill {
+    fn summary(&self) -> SkillSummary {
+        let mut summary = SkillSummary {
+            id: self.id.clone(),
+            summary: self.summary.clone(),
+            body_md: Some(self.body_md.clone()),
+        };
+        if !self.resources.is_empty() {
+            add_resource_hint(&mut summary);
+        }
+        summary
+    }
+}
+
+fn skill_digest(
+    version: &str,
+    summary: &str,
+    body_md: &str,
+    sha256: &str,
+    resources: &Resources,
+) -> String {
+    let resources: std::collections::BTreeMap<&String, &str> =
+        resources.iter().map(|(k, v)| (k, v.as_ref())).collect();
+    let canonical = json!({
+        "version": version,
+        "summary": summary,
+        "body_sha256": sha256,
+        "body_len": body_md.len(),
+        "resources": resources,
+    });
+    format!("{:x}", Sha256::digest(canonical.to_string().as_bytes()))
+}
+
+struct ResolvedSkills {
+    pinned: Vec<SkillSummary>,
+    available: Vec<SkillSummary>,
+    resources: SkillResources,
 }
 
 #[derive(Clone)]
@@ -322,7 +362,7 @@ pub struct DaemonState {
     pub tasks: TaskTracker,
     pub daemon_shutdown: CancellationToken,
     providers_meta: RwLock<HashMap<String, RegisteredProviderMeta>>,
-    skills: RwLock<HashMap<String, RegisteredSkill>>,
+    skills: RwLock<HashMap<String, Arc<RegisteredSkill>>>,
     tool_specs: RwLock<HashMap<String, (ToolSpec, u64)>>,
     host_tool_handlers: RwLock<HashMap<String, Arc<dyn ToolHandler>>>,
     host_plugins: RwLock<HashMap<String, HostPluginRecord>>,
@@ -1243,31 +1283,31 @@ async fn handle_register_skill(state: &DaemonState, params: Value) -> Result<Val
 
     let resources = skill_resources_from_text(&p.id, p.resources)
         .map_err(|e| RpcError::validation(e.to_string()))?;
+    let digest = skill_digest(&p.version, &p.summary, &p.body_md, &computed, &resources);
 
     let mut skills = state.skills.write().await;
-    if let Some(existing) = skills.get(&p.id)
-        && (existing.sha256 != computed
-            || existing.version != p.version
-            || existing.resources != resources)
-    {
-        return Err(RpcError::validation(format!(
-            "skill '{}' is immutable and already registered with version '{}' (sha256 {})",
-            p.id, existing.version, existing.sha256
-        )));
+    let changed = skills.get(&p.id).is_none_or(|existing| existing.digest != digest);
+    if changed {
+        skills.insert(
+            p.id.clone(),
+            Arc::new(RegisteredSkill {
+                id: p.id.clone(),
+                version: p.version,
+                summary: p.summary,
+                body_md: p.body_md,
+                sha256: computed.clone(),
+                digest: digest.clone(),
+                resources,
+            }),
+        );
     }
-
-    skills.insert(
-        p.id.clone(),
-        RegisteredSkill {
-            id: p.id.clone(),
-            version: p.version,
-            summary: p.summary,
-            body_md: p.body_md,
-            sha256: computed.clone(),
-            resources,
-        },
-    );
-    Ok(json!({ "ok": true, "id": p.id, "sha256": computed }))
+    Ok(json!({
+        "ok": true,
+        "id": p.id,
+        "sha256": computed,
+        "digest": digest,
+        "changed": changed,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1588,53 +1628,44 @@ async fn handle_register_hooks(
 
 async fn resolve_skills(
     state: &DaemonState,
-    template_id: &str,
-    ids: &[String],
-    kind: &str,
-) -> Result<Vec<SkillSummary>, RpcError> {
-    let skills_map = state.skills.read().await;
-    ids.iter()
-        .map(|sid| {
-            let sk = skills_map.get(sid).ok_or_else(|| {
-                RpcError::validation(format!(
-                    "template '{template_id}' references unregistered {kind} skill '{sid}'"
-                ))
-            })?;
-            let mut summary = SkillSummary {
-                id: sk.id.clone(),
-                summary: sk.summary.clone(),
-                body_md: Some(sk.body_md.clone()),
-            };
-            if !sk.resources.is_empty() {
-                add_resource_hint(&mut summary);
-            }
-            Ok(summary)
-        })
-        .collect()
-}
-
-async fn skill_resources_for<'a>(
-    state: &DaemonState,
-    ids: impl IntoIterator<Item = &'a String>,
-) -> SkillResources {
-    let skills = state.skills.read().await;
-    ids.into_iter()
-        .filter_map(|id| {
-            skills
-                .get(id)
-                .filter(|sk| !sk.resources.is_empty())
-                .map(|sk| (id.clone(), sk.resources.clone()))
-        })
-        .collect()
+    owner: &str,
+    pinned: &[String],
+    available: &[String],
+) -> Result<ResolvedSkills, RpcError> {
+    let current = state.skills.read().await;
+    let pick = |ids: &[String], kind: &str| -> Result<Vec<Arc<RegisteredSkill>>, RpcError> {
+        ids.iter()
+            .map(|sid| {
+                current.get(sid).cloned().ok_or_else(|| {
+                    RpcError::validation(format!(
+                        "{owner} references unregistered {kind}skill '{sid}'"
+                    ))
+                })
+            })
+            .collect()
+    };
+    let pinned = pick(pinned, "pinned ")?;
+    let available = pick(available, "")?;
+    drop(current);
+    let resources = pinned
+        .iter()
+        .chain(&available)
+        .filter(|sk| !sk.resources.is_empty())
+        .map(|sk| (sk.id.clone(), sk.resources.clone()))
+        .collect();
+    Ok(ResolvedSkills {
+        pinned: pinned.iter().map(|sk| sk.summary()).collect(),
+        available: available.iter().map(|sk| sk.summary()).collect(),
+        resources,
+    })
 }
 
 async fn register_template_with_plugins(
     state: &DaemonState,
     template: TemplateSpec,
-    skill_ids: &[String],
+    resources: SkillResources,
     plugins: &[String],
 ) -> Result<Vec<String>, RpcError> {
-    let resources = skill_resources_for(state, skill_ids).await;
     state
         .runtime
         .register_template_with_plugins(template, plugins, resources)
@@ -1683,9 +1714,17 @@ async fn handle_register_plugin(state: &DaemonState, params: Value) -> Result<Va
             }
         }
     }
-    let skills = resolve_skills(state, &p.name, &p.skills, "plugin").await?;
-    let pinned_skills = resolve_skills(state, &p.name, &p.pinned_skills, "pinned plugin").await?;
-    let resources = skill_resources_for(state, p.skills.iter().chain(&p.pinned_skills)).await;
+    let ResolvedSkills {
+        pinned: pinned_skills,
+        available: skills,
+        resources,
+    } = resolve_skills(
+        state,
+        &format!("plugin '{}'", p.name),
+        &p.pinned_skills,
+        &p.skills,
+    )
+    .await?;
     let fingerprint = json!({
         "description": p.description,
         "tools": tools.iter().map(|(spec, _)| spec).collect::<Vec<_>>(),
@@ -1703,37 +1742,33 @@ async fn handle_register_plugin(state: &DaemonState, params: Value) -> Result<Va
     });
 
     let mut host_plugins = state.host_plugins.write().await;
-    if let Some(existing) = host_plugins.get(&p.name) {
-        if existing.fingerprint == fingerprint {
-            return Ok(json!({ "ok": true, "name": p.name }));
-        }
-        return Err(RpcError::validation(format!(
-            "plugin '{}' is immutable and already registered with different contents",
-            p.name
-        )));
+    let existing = host_plugins.get(&p.name);
+    if existing.is_some_and(|record| record.fingerprint == fingerprint) {
+        return Ok(json!({ "ok": true, "name": p.name, "changed": false }));
     }
-    let tool_names = p.tools.clone();
-    state
-        .runtime
-        .register_plugin(HostPlugin {
-            name: p.name.clone(),
-            description: p.description,
-            tools,
-            skills,
-            pinned_skills,
-            resources,
-            instructions: p.instructions,
-        })
-        .await
-        .map_err(|e| RpcError::validation(e.to_string()))?;
+    let plugin = HostPlugin {
+        name: p.name.clone(),
+        description: p.description,
+        tools,
+        skills,
+        pinned_skills,
+        resources,
+        instructions: p.instructions,
+    };
+    let loaded = if existing.is_some() {
+        state.runtime.replace_plugin(plugin).await
+    } else {
+        state.runtime.register_plugin(plugin).await
+    };
+    loaded.map_err(|e| RpcError::validation(e.to_string()))?;
     host_plugins.insert(
         p.name.clone(),
         HostPluginRecord {
             fingerprint,
-            tools: tool_names,
+            tools: p.tools,
         },
     );
-    Ok(json!({ "ok": true, "name": p.name }))
+    Ok(json!({ "ok": true, "name": p.name, "changed": true }))
 }
 
 async fn handle_register_template(
@@ -1744,8 +1779,13 @@ async fn handle_register_template(
     let p: RegisterTemplateParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
 
-    let pinned = resolve_skills(state, &p.id, &p.pinned_skills, "pinned").await?;
-    let available = resolve_skills(state, &p.id, &p.available_skills, "available").await?;
+    let skills = resolve_skills(
+        state,
+        &format!("template '{}'", p.id),
+        &p.pinned_skills,
+        &p.available_skills,
+    )
+    .await?;
 
     let tools_map = state.tool_specs.read().await;
     let mut tools = Vec::with_capacity(p.allowed_tools.len());
@@ -1792,8 +1832,8 @@ async fn handle_register_template(
         version: p.version,
         persona: p.persona,
         model_policy: p.model_policy,
-        pinned_skills: pinned,
-        available_skills: available,
+        pinned_skills: skills.pinned,
+        available_skills: skills.available,
         tools,
         allowed_subagents: p.allowed_subagents,
         max_subagent_depth: p.max_subagent_depth,
@@ -1806,14 +1846,8 @@ async fn handle_register_template(
         time,
     };
 
-    let skill_ids: Vec<String> = p
-        .pinned_skills
-        .iter()
-        .chain(&p.available_skills)
-        .cloned()
-        .collect();
     let plugin_tools =
-        register_template_with_plugins(state, template, &skill_ids, &p.plugins).await?;
+        register_template_with_plugins(state, template, skills.resources, &p.plugins).await?;
     let mut owned_tools = p.allowed_tools.clone();
     owned_tools.extend(plugin_tools);
 
@@ -1927,8 +1961,13 @@ async fn handle_upsert_template(
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
 
     let primary = parse_provider_model(&p.model, p.reasoning_effort)?;
-    let pinned_skills = resolve_skills(state, &p.id, &p.pinned_skills, "pinned").await?;
-    let available_skills = resolve_skills(state, &p.id, &p.available_skills, "available").await?;
+    let skills = resolve_skills(
+        state,
+        &format!("template '{}'", p.id),
+        &p.pinned_skills,
+        &p.available_skills,
+    )
+    .await?;
     let fallback = match p.fallback_model.as_deref() {
         Some(fb) => Some(parse_provider_model(fb, p.reasoning_effort)?),
         None => None,
@@ -1979,8 +2018,8 @@ async fn handle_upsert_template(
             utility: None,
             fallback,
         },
-        pinned_skills,
-        available_skills,
+        pinned_skills: skills.pinned,
+        available_skills: skills.available,
         tools: resolved_specs,
         allowed_subagents: Vec::new(),
         max_subagent_depth: 3,
@@ -2000,14 +2039,8 @@ async fn handle_upsert_template(
         time,
     };
 
-    let skill_ids: Vec<String> = p
-        .pinned_skills
-        .iter()
-        .chain(&p.available_skills)
-        .cloned()
-        .collect();
     let plugin_tools =
-        register_template_with_plugins(state, template, &skill_ids, &p.plugins).await?;
+        register_template_with_plugins(state, template, skills.resources, &p.plugins).await?;
     let mut owned_tools = p.tools.clone();
     owned_tools.extend(plugin_tools);
 
@@ -2070,6 +2103,7 @@ async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Valu
                     "version": s.version,
                     "summary": s.summary,
                     "sha256": s.sha256,
+                    "digest": s.digest,
                     "resources": s.resources.keys().collect::<Vec<_>>(),
                 })
             })

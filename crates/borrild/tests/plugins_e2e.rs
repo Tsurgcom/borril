@@ -160,12 +160,11 @@ async fn templates_enable_builtin_and_host_plugins_by_name() {
     conn.rpc("registry.register_skill", skill.clone())
         .await
         .unwrap();
-    let mut changed = skill.clone();
-    changed["resources"]["references/format.md"] = json!("OTHER");
-    assert!(
-        conn.rpc("registry.register_skill", changed).await.is_err(),
-        "a skill's resources are immutable like its body"
-    );
+    let same = conn
+        .rpc("registry.register_skill", skill.clone())
+        .await
+        .unwrap();
+    assert_eq!(same["changed"], json!(false));
     conn.rpc(
         "registry.register_tool",
         json!({
@@ -199,16 +198,11 @@ async fn templates_enable_builtin_and_host_plugins_by_name() {
     conn.rpc("registry.register_plugin", plugin.clone())
         .await
         .unwrap();
-    conn.rpc("registry.register_plugin", plugin.clone())
+    let again = conn
+        .rpc("registry.register_plugin", plugin.clone())
         .await
         .expect("registering the same plugin again is a no-op");
-    let mut different = plugin.clone();
-    different["instructions"] = json!("Something else.");
-    assert!(
-        conn.rpc("registry.register_plugin", different)
-            .await
-            .is_err()
-    );
+    assert_eq!(again["changed"], json!(false));
 
     let unknown = conn
         .rpc(

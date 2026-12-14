@@ -105,7 +105,7 @@ pub(crate) struct TemplateEntry {
     builtins: HashMap<String, Arc<dyn ToolHandler>>,
     plugin_tool_meta: std::collections::BTreeMap<String, (ApprovalPolicy, bool)>,
     plugin_hooks: Option<Arc<dyn HookHandler>>,
-    plugins: Vec<String>,
+    plugins: Vec<Arc<LoadedPlugin>>,
 }
 
 #[derive(Default)]
@@ -1438,12 +1438,11 @@ impl BorrilRuntime {
             })?;
             template.time.timezone = Some(canonical);
         }
-        let mut enabled: Vec<String> = Vec::with_capacity(plugins.len());
         let loaded = {
             let registry = self.inner.plugins.read().await;
-            let mut loaded = Vec::with_capacity(plugins.len());
+            let mut loaded: Vec<Arc<LoadedPlugin>> = Vec::with_capacity(plugins.len());
             for name in plugins {
-                if enabled.contains(name) {
+                if loaded.iter().any(|plugin| &plugin.info.name == name) {
                     continue;
                 }
                 let plugin = registry.get(name).ok_or_else(|| {
@@ -1452,7 +1451,6 @@ impl BorrilRuntime {
                         template.id
                     ))
                 })?;
-                enabled.push(name.clone());
                 loaded.push(plugin.clone());
             }
             loaded
@@ -1553,7 +1551,7 @@ impl BorrilRuntime {
             builtins,
             plugin_tool_meta: expansion.meta,
             plugin_hooks: expansion.hooks,
-            plugins: enabled,
+            plugins: loaded,
         });
         self.inner.templates.write().await.insert(id, entry);
         self.inner.recovery_notify.notify_one();
@@ -1567,9 +1565,10 @@ impl BorrilRuntime {
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError::Validation`] when a plugin of that name is already registered,
-    /// the name is invalid, a tool or skill is declared twice, a tool uses a built-in tool's
-    /// name, or a registrar method rejected its input.
+    /// Returns [`RuntimeError::Validation`] when a plugin of that name is already registered
+    /// (use [`replace_plugin`](Self::replace_plugin) to load a new version), the name is
+    /// invalid, a tool or skill is declared twice, a tool uses a built-in tool's name, or a
+    /// registrar method rejected its input.
     pub async fn register_plugin(&self, plugin: impl Plugin) -> Result<PluginInfo, RuntimeError> {
         self.register_shared_plugin(Arc::new(plugin)).await
     }
@@ -1599,6 +1598,61 @@ impl BorrilRuntime {
             )));
         }
         registry.insert(info.name.clone(), loaded);
+        Ok(info)
+    }
+
+    /// Loads a new version of a plugin, which templates registered afterwards enable by its name.
+    ///
+    /// A plugin is immutable, so a changed one is a new version rather than an edit. Templates
+    /// registered before keep the version they were registered with, and so do the instances
+    /// loaded from them, until the template is registered again and the instance hibernates.
+    /// A version stays loaded while any template or loaded instance still uses it, and is
+    /// dropped with the last of them. With no plugin of that name this is
+    /// [`register_plugin`](Self::register_plugin).
+    ///
+    /// # Errors
+    ///
+    /// The same as [`register_plugin`](Self::register_plugin), except that an existing plugin
+    /// of the same name is not an error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::prelude::*;
+    ///
+    /// struct Notes(&'static str);
+    ///
+    /// impl Plugin for Notes {
+    ///     fn name(&self) -> &str {
+    ///         "notes"
+    ///     }
+    ///
+    ///     fn register(&self, plugin: &mut PluginRegistrar) {
+    ///         plugin.instructions(self.0);
+    ///     }
+    /// }
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let provider = std::sync::Arc::new(borril_providers::ScriptedProvider::new("mock", vec![]));
+    /// let rt = BorrilRuntime::builder()
+    /// #   .provider(provider)
+    ///     .plugin(Notes("Write notes."))
+    ///     .build()
+    ///     .await?;
+    /// rt.replace_plugin(Notes("Write short notes.")).await?;
+    /// assert_eq!(rt.list_plugins().await[0].instructions, "Write short notes.");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn replace_plugin(&self, plugin: impl Plugin) -> Result<PluginInfo, RuntimeError> {
+        let loaded = Arc::new(load_plugin(self, Arc::new(plugin))?);
+        let info = loaded.info.clone();
+        self.inner
+            .plugins
+            .write()
+            .await
+            .insert(info.name.clone(), loaded);
         Ok(info)
     }
 
@@ -1634,7 +1688,7 @@ impl BorrilRuntime {
             .read()
             .await
             .get(template_id)
-            .map(|e| e.plugins.clone())
+            .map(|e| e.plugins.iter().map(|p| p.info.name.clone()).collect())
     }
 
     pub async fn list_templates(&self) -> Vec<TemplateSpec> {
