@@ -347,6 +347,12 @@ impl FrameLog {
         entry
     }
 
+    pub fn forget_before(&mut self, seq: u64) {
+        if self.entries.first().is_some_and(|e| e.seq < seq) {
+            Arc::make_mut(&mut self.entries).retain(|e| e.seq >= seq);
+        }
+    }
+
     pub fn invalidate_usage_anchor(&mut self) {
         self.usage_anchor = None;
     }

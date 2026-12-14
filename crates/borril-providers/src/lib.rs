@@ -212,6 +212,8 @@ pub struct ScriptedProvider {
     seen_overrides: Arc<Mutex<Vec<ProviderRequestOverrides>>>,
     open_session_count: Arc<AtomicUsize>,
     reset_reasons: Arc<Mutex<Vec<String>>>,
+    token_delay: std::time::Duration,
+    quiet: bool,
 }
 
 impl ScriptedProvider {
@@ -226,6 +228,8 @@ impl ScriptedProvider {
             seen_overrides: Arc::new(Mutex::new(Vec::new())),
             open_session_count: Arc::new(AtomicUsize::new(0)),
             reset_reasons: Arc::new(Mutex::new(Vec::new())),
+            token_delay: std::time::Duration::ZERO,
+            quiet: false,
         }
     }
 
@@ -249,6 +253,38 @@ impl ScriptedProvider {
     /// Returns the permission-judge requests seen so far, kept apart from [`Self::seen_requests`].
     pub fn seen_judge_requests(&self) -> Vec<ProjectedRequest> {
         self.seen_judge_requests.lock().unwrap().clone()
+    }
+
+    /// Waits `delay` before each streamed event, to simulate a model producing tokens.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_providers::ScriptedProvider;
+    /// use std::time::Duration;
+    ///
+    /// let provider = ScriptedProvider::new("scripted", vec![ScriptedProvider::text("Hi")])
+    ///     .with_token_delay(Duration::from_millis(20));
+    /// ```
+    pub fn with_token_delay(mut self, delay: std::time::Duration) -> Self {
+        self.token_delay = delay;
+        self
+    }
+
+    /// Stops keeping the requests and session configs the provider sees, so long load runs
+    /// use flat memory. [`seen_requests`](Self::seen_requests) then stays empty.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_providers::ScriptedProvider;
+    ///
+    /// let provider = ScriptedProvider::new("scripted", vec![]).without_recording();
+    /// assert!(provider.seen_requests().is_empty());
+    /// ```
+    pub fn without_recording(mut self) -> Self {
+        self.quiet = true;
+        self
     }
 
     /// Returns one scripted model reply that answers with `text` and ends the turn.
@@ -339,6 +375,8 @@ struct ScriptedSession {
     seen_judge_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
     seen_overrides: Arc<Mutex<Vec<ProviderRequestOverrides>>>,
     reset_reasons: Arc<Mutex<Vec<String>>>,
+    token_delay: std::time::Duration,
+    quiet: bool,
 }
 
 #[async_trait]
@@ -366,7 +404,9 @@ impl ModelProvider for ScriptedProvider {
         cfg: SessionConfig,
     ) -> Result<Box<dyn ProviderSession>, ProviderError> {
         self.open_session_count.fetch_add(1, Ordering::SeqCst);
-        self.seen_session_configs.lock().unwrap().push(cfg);
+        if !self.quiet {
+            self.seen_session_configs.lock().unwrap().push(cfg);
+        }
         Ok(Box::new(ScriptedSession {
             scripts: self.scripts.clone(),
             judge_scripts: self.judge_scripts.clone(),
@@ -374,6 +414,8 @@ impl ModelProvider for ScriptedProvider {
             seen_judge_requests: self.seen_judge_requests.clone(),
             seen_overrides: self.seen_overrides.clone(),
             reset_reasons: self.reset_reasons.clone(),
+            token_delay: self.token_delay,
+            quiet: self.quiet,
         }))
     }
 }
@@ -396,7 +438,9 @@ impl ProviderSession for ScriptedSession {
         _cancel: CancellationToken,
     ) -> Result<ProviderEventStream, ProviderError> {
         if overrides.purpose == RequestPurpose::Judge {
-            self.seen_judge_requests.lock().unwrap().push(request);
+            if !self.quiet {
+                self.seen_judge_requests.lock().unwrap().push(request);
+            }
             let events = self
                 .judge_scripts
                 .lock()
@@ -407,15 +451,27 @@ impl ProviderSession for ScriptedSession {
                 })?;
             return Ok(Box::pin(futures::stream::iter(events)));
         }
-        self.seen_overrides.lock().unwrap().push(overrides);
-        self.seen_requests.lock().unwrap().push(request);
+        if !self.quiet {
+            self.seen_overrides.lock().unwrap().push(overrides);
+            self.seen_requests.lock().unwrap().push(request);
+        }
         let events = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| {
             vec![ProviderEvent::Completed {
                 stop_reason: StopReason::EndTurn,
                 usage: TokenUsage::default(),
             }]
         });
-        Ok(Box::pin(futures::stream::iter(events)))
+        let delay = self.token_delay;
+        if delay.is_zero() {
+            return Ok(Box::pin(futures::stream::iter(events)));
+        }
+        Ok(Box::pin(futures::StreamExt::then(
+            futures::stream::iter(events),
+            move |event| async move {
+                tokio::time::sleep(delay).await;
+                event
+            },
+        )))
     }
 
     async fn reset_continuation(&mut self, reason: &str) {

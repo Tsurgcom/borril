@@ -5407,6 +5407,34 @@ fn invariant_17_a_requested_compaction_summarizes_once_with_the_host_instruction
 }
 
 #[test]
+fn invariant_17c_a_resident_instance_keeps_only_what_hydration_would_load_after_compaction() {
+    let mut s = manual_compaction_instance();
+    let before = s.frame.len();
+    let e = compact_requested(&mut s, None);
+    let cut = e
+        .iter()
+        .find_map(|x| match x {
+            Effect::CompactContext {
+                new_checkpoint_seq, ..
+            } => Some(*new_checkpoint_seq),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("manual compaction: {e:?}"));
+    step(
+        &mut s,
+        KernelEvent::BackgroundCompactionFinished {
+            new_checkpoint_seq: cut,
+            result: Ok("S1".into()),
+        },
+    );
+    assert!(s.frame.len() < before);
+    assert_eq!(s.frame.entries().first().map(|e| e.seq), Some(cut));
+    complete_turn(&mut s, "t3", "after the summary");
+    assert!(s.frame.entries().iter().all(|e| e.seq >= cut));
+    assert!(s.frame.last_seq() > cut);
+}
+
+#[test]
 fn invariant_17b_a_requested_compaction_is_ignored_when_busy_suspended_child_or_empty() {
     let mut fresh = new_instance(10, false);
     assert!(

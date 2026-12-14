@@ -769,7 +769,9 @@ fn apply_compaction(
     state.checkpoint_seq = new_checkpoint_seq;
     state.compaction_summary = Some(summary);
     state.frame.invalidate_usage_anchor();
-    carry_loaded_skills(state, old_checkpoint_seq)
+    let carried = carry_loaded_skills(state, old_checkpoint_seq);
+    state.frame.forget_before(new_checkpoint_seq);
+    carried
 }
 
 fn persist_carried(state: &InstanceState, carried: Vec<FrameEntry>) -> Option<Effect> {

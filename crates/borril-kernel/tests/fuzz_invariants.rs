@@ -231,6 +231,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
         let mut pending_gate: Option<(String, u64)> = None;
         let mut pending_backoff: Option<(String, u64)> = None;
         let mut accepted_steers: usize = 0;
+        let mut summarized_steers: usize = 0;
         let mut steers_evicted = false;
         let mut turn_counter: u64 = 0;
         let mut call_counter: u64 = 0;
@@ -598,7 +599,21 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
             ) {
                 steers_evicted = true;
             }
+            let steers_before: Vec<u64> = state
+                .frame
+                .entries()
+                .iter()
+                .filter(|e| e.metadata.is_steer)
+                .map(|e| e.seq)
+                .collect();
             let effects = step(&mut state, event);
+            summarized_steers += steers_before
+                .iter()
+                .filter(|seq| {
+                    **seq < state.checkpoint_seq
+                        && !state.frame.entries().iter().any(|e| e.seq == **seq)
+                })
+                .count();
             assert!(
                 state.active_turn.is_some() || state.pending_steers.is_empty(),
                 "seed={seed} step={step_num}: a steer outlived its turn"
@@ -610,6 +625,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                     .iter()
                     .filter(|e| e.metadata.is_steer)
                     .count()
+                    + summarized_steers
                     + state.pending_steers.len()
                     + state
                         .suspended

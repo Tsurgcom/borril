@@ -1226,6 +1226,32 @@ pub(super) fn event_turn_id(ev: &HostEvent) -> &str {
     }
 }
 
+fn extend_lease_if_due(
+    tx: &rusqlite::Transaction<'_>,
+    id_str: &str,
+    expected_fence: u64,
+    lease_ms: u64,
+    now_ms: u64,
+) -> Result<(), StoreError> {
+    let renew_below = now_ms.saturating_add(lease_ms - lease_ms / 3);
+    tx.execute(
+        "UPDATE instances
+         SET lease_expires_at_ms = ?2,
+             updated_at_ms = ?3
+         WHERE instance_id = ?1 AND fence = ?4 AND lifecycle = 'active'
+           AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?5 OR lease_expires_at_ms > ?2)",
+        params![
+            id_str,
+            now_ms.saturating_add(lease_ms) as i64,
+            now_ms as i64,
+            expected_fence as i64,
+            renew_below as i64
+        ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
 fn insert_outbox_events(
     tx: &rusqlite::Transaction<'_>,
     id_str: &str,
@@ -1666,19 +1692,13 @@ impl BorrilStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
             let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
-            tx.execute(
-                "UPDATE instances
-                 SET lease_expires_at_ms = ?2,
-                     updated_at_ms = ?3
-                 WHERE instance_id = ?1 AND fence = ?4 AND lifecycle = 'active'",
-                params![
-                    id_str,
-                    new_lease_expires_at_ms as i64,
-                    now_ms as i64,
-                    expected_fence as i64
-                ],
-            )
-            .map_err(map_sql_err)?;
+            extend_lease_if_due(
+                &tx,
+                &id_str,
+                expected_fence,
+                new_lease_expires_at_ms.saturating_sub(now_ms),
+                now_ms,
+            )?;
             tx.commit().map_err(map_sql_err)?;
             Ok(())
         })
@@ -1819,57 +1839,30 @@ impl BorrilStore for SqliteStore {
             insert_outbox_events(&tx, &id_str, &mut next_event_seq, &events, now_ms)?;
 
             let next_frame_seq = max_seq + 1;
-            let lease_exp = now_ms.saturating_add(lease_ms);
             let taint_inc: i64 = i64::from(any_tainted);
-            if let Some(ref b_json) = baseline_json {
-                tx.execute(
-                    "UPDATE instances
-                     SET next_frame_seq = MAX(next_frame_seq, ?2),
-                         next_event_seq = ?3,
-                         history_version = ?4,
-                         host_truth_baseline = ?5,
-                         lease_expires_at_ms = ?6,
-                         last_active_at_ms = ?7,
-                         updated_at_ms = ?7,
-                         tainted = MAX(tainted, ?9)
-                     WHERE instance_id = ?1 AND fence = ?8 AND lifecycle = 'active'",
-                    params![
-                        id_str,
-                        next_frame_seq as i64,
-                        next_event_seq as i64,
-                        history_version as i64,
-                        b_json,
-                        lease_exp as i64,
-                        now_ms as i64,
-                        expected_fence as i64,
-                        taint_inc
-                    ],
-                )
-                .map_err(map_sql_err)?;
-            } else {
-                tx.execute(
-                    "UPDATE instances
-                     SET next_frame_seq = MAX(next_frame_seq, ?2),
-                         next_event_seq = ?3,
-                         history_version = ?4,
-                         lease_expires_at_ms = ?5,
-                         last_active_at_ms = ?6,
-                         updated_at_ms = ?6,
-                         tainted = MAX(tainted, ?8)
-                     WHERE instance_id = ?1 AND fence = ?7 AND lifecycle = 'active'",
-                    params![
-                        id_str,
-                        next_frame_seq as i64,
-                        next_event_seq as i64,
-                        history_version as i64,
-                        lease_exp as i64,
-                        now_ms as i64,
-                        expected_fence as i64,
-                        taint_inc
-                    ],
-                )
-                .map_err(map_sql_err)?;
-            }
+            tx.execute(
+                "UPDATE instances
+                 SET next_frame_seq = MAX(next_frame_seq, ?2),
+                     next_event_seq = ?3,
+                     history_version = ?4,
+                     host_truth_baseline = COALESCE(?5, host_truth_baseline),
+                     last_active_at_ms = ?6,
+                     updated_at_ms = ?6,
+                     tainted = MAX(tainted, ?8)
+                 WHERE instance_id = ?1 AND fence = ?7 AND lifecycle = 'active'",
+                params![
+                    id_str,
+                    next_frame_seq as i64,
+                    next_event_seq as i64,
+                    history_version as i64,
+                    baseline_json,
+                    now_ms as i64,
+                    expected_fence as i64,
+                    taint_inc
+                ],
+            )
+            .map_err(map_sql_err)?;
+            extend_lease_if_due(&tx, &id_str, expected_fence, lease_ms, now_ms)?;
 
             tx.commit().map_err(map_sql_err)?;
             Ok(())
@@ -2117,28 +2110,26 @@ impl BorrilStore for SqliteStore {
             )
             .map_err(map_sql_err)?;
 
-            let lease_exp = now_ms.saturating_add(lease_ms);
             tx.execute(
                 "UPDATE instances
                  SET core_profile_json = ?2,
-                     core_profile_baseline_json = COALESCE(?7, core_profile_baseline_json),
+                     core_profile_baseline_json = COALESCE(?6, core_profile_baseline_json),
                      suspended_state_json = NULL,
                      next_event_seq = ?3,
-                     lease_expires_at_ms = ?4,
-                     last_active_at_ms = ?5,
-                     updated_at_ms = ?5
-                 WHERE instance_id = ?1 AND fence = ?6 AND lifecycle = 'active'",
+                     last_active_at_ms = ?4,
+                     updated_at_ms = ?4
+                 WHERE instance_id = ?1 AND fence = ?5 AND lifecycle = 'active'",
                 params![
                     id_str,
                     profile_json,
                     next_event_seq as i64,
-                    lease_exp as i64,
                     now_ms as i64,
                     expected_fence as i64,
                     baseline_json
                 ],
             )
             .map_err(map_sql_err)?;
+            extend_lease_if_due(&tx, &id_str, expected_fence, lease_ms, now_ms)?;
             tx.commit().map_err(map_sql_err)?;
             Ok(())
         })
