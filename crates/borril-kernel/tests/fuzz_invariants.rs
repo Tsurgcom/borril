@@ -519,6 +519,11 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                         now_ms: now_ms + rng.range(3_000) as u64,
                     }
                 }
+                19 if rng.range(2) == 0 => KernelEvent::CompactRequested {
+                    port_id: "ask".into(),
+                    use_fallback: false,
+                    instructions: Some(format!("focus {step_num}")),
+                },
                 _ => KernelEvent::IdleTimerFired { now_ms },
             };
 
@@ -532,6 +537,10 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
             );
 
             let effects = step(&mut state, event);
+            assert!(
+                state.active_turn.is_some() || state.pending_steers.is_empty(),
+                "seed={seed} step={step_num}: a steer outlived its turn"
+            );
 
             let out_of_time = match (budget_ms, state.active_turn.as_ref()) {
                 (Some(budget), Some(turn)) => turn.time_used_ms() >= budget,

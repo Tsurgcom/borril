@@ -30,6 +30,7 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
     if let KernelEvent::FenceLost { .. } = event {
         state.lifecycle = LifecycleState::Evicted;
         state.active_turn = None;
+        state.pending_steers.clear();
         return vec![Effect::AbortOnFenceLost];
     }
 
@@ -122,6 +123,11 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             port_id,
             use_fallback,
         } => handle_idle_compaction_due(state, &port_id, use_fallback),
+        KernelEvent::CompactRequested {
+            port_id,
+            use_fallback,
+            instructions,
+        } => handle_compact_requested(state, &port_id, use_fallback, instructions),
         KernelEvent::FenceLost { .. } => unreachable!(),
     }
 }
@@ -336,17 +342,22 @@ fn compaction_effect(
     using_fallback: bool,
     cut_seq: u64,
     slice: Vec<FrameEntry>,
+    instructions: Option<String>,
 ) -> Effect {
     let thinking_floor_seq = state.frame.last_seq();
     let (host_truth_baseline, core_profile_baseline) = state.baselines_after_compaction(cut_seq);
     let mut request = model_request(state, port_id, stream_gen, using_fallback);
     request.layer1_output_schema = None;
+    let text = match instructions.as_deref() {
+        Some(extra) => format!(
+            "{COMPACTION_INSTRUCTION}\n\nThe user asked for this summary with these instructions: {extra}"
+        ),
+        None => COMPACTION_INSTRUCTION.to_string(),
+    };
     request.layer3_messages.push(ProjectedMessage {
         seq: thinking_floor_seq + 1,
         role: ProjectedRole::User,
-        blocks: vec![ProjectedBlock::Text {
-            text: COMPACTION_INSTRUCTION.to_string(),
-        }],
+        blocks: vec![ProjectedBlock::Text { text }],
         repair_id: None,
     });
     Effect::CompactContext {
@@ -355,6 +366,7 @@ fn compaction_effect(
         new_checkpoint_seq: cut_seq,
         entries_to_summarize: slice,
         previous_summary: state.compaction_summary.clone(),
+        instructions,
         request,
         use_fallback: using_fallback,
         thinking_floor_seq,
@@ -386,6 +398,7 @@ fn begin_compaction(
         using_fallback,
         cut_seq,
         slice,
+        None,
     );
     if let Some(turn) = state.active_turn.as_mut() {
         turn.activity_generation += 1;
@@ -442,6 +455,7 @@ fn start_background_compaction(
         using_fallback,
         cut_seq,
         slice,
+        None,
     );
     state.background_compaction = Some(BackgroundCompaction {
         reason: CompactionReason::Background,
@@ -505,6 +519,7 @@ fn handle_idle_compaction_due(
         use_fallback,
         cut_seq,
         slice,
+        None,
     );
     state.background_compaction = Some(BackgroundCompaction {
         reason: CompactionReason::Idle,
@@ -518,10 +533,58 @@ fn handle_idle_compaction_due(
     vec![effect]
 }
 
+fn handle_compact_requested(
+    state: &mut InstanceState,
+    port_id: &str,
+    use_fallback: bool,
+    instructions: Option<String>,
+) -> Vec<Effect> {
+    if state.template.port(port_id).is_none()
+        || state.is_child_subagent
+        || state.lifecycle != LifecycleState::Active
+        || state.active_turn.is_some()
+        || state.background_compaction.is_some()
+    {
+        return Vec::new();
+    }
+    let Some((cut_seq, slice)) = select_compaction_cut(
+        &state.frame,
+        state.checkpoint_seq,
+        state.template.budget_policy.compact_keep_recent_tokens,
+    ) else {
+        return Vec::new();
+    };
+    let estimated_before = estimate_current_tokens(state, port_id);
+    let instructions = instructions
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let effect = compaction_effect(
+        state,
+        CompactionReason::Manual,
+        port_id,
+        0,
+        use_fallback,
+        cut_seq,
+        slice,
+        instructions,
+    );
+    state.background_compaction_stalled = false;
+    state.background_compaction = Some(BackgroundCompaction {
+        reason: CompactionReason::Manual,
+        port_id: port_id.to_string(),
+        base_checkpoint_seq: state.checkpoint_seq,
+        new_checkpoint_seq: cut_seq,
+        thinking_floor_seq: state.frame.last_seq(),
+        estimated_before,
+        summary: None,
+    });
+    vec![effect]
+}
+
 fn is_background_reason(reason: CompactionReason) -> bool {
     matches!(
         reason,
-        CompactionReason::Background | CompactionReason::Idle
+        CompactionReason::Background | CompactionReason::Idle | CompactionReason::Manual
     )
 }
 
@@ -882,13 +945,15 @@ fn handle_steering(state: &mut InstanceState, steer: crate::types::SteerMessage)
     {
         match suspended.interaction.on_steer {
             OnSteerPolicy::Keep => {
-                state.pending_steers.push_back(steer);
                 return Vec::new();
             }
             OnSteerPolicy::Cancel => {
                 return cancel_suspended_turn(state, "cancelled by new steering message");
             }
         }
+    }
+    if !state.accepts_steer() {
+        return Vec::new();
     }
 
     let cancel_req_id = match state.active_turn.as_ref().map(|t| &t.phase) {
@@ -1161,10 +1226,51 @@ fn handle_model_completed(
         return effects;
     }
 
+    if !is_final_completion && !state.pending_steers.is_empty() {
+        return continue_for_steers(state, response);
+    }
+
     let draft = response
         .structured_output
         .unwrap_or_else(|| json!(response.text.clone().unwrap_or_default()));
     finish_with_draft(state, draft, response.reasoning_blocks)
+}
+
+fn continue_for_steers(state: &mut InstanceState, response: ModelResponse) -> Vec<Effect> {
+    let (turn_id, stream_gen) = {
+        let turn = state.active_turn.as_ref().unwrap();
+        (turn.turn_id.clone(), turn.stream_gen)
+    };
+    let text = response
+        .text
+        .filter(|t| !t.is_empty())
+        .or_else(|| response.structured_output.map(|v| v.to_string()));
+    let mut effects = Vec::new();
+    if let Some(text) = text {
+        let entry = state.frame.push(
+            turn_id.clone(),
+            FrameEntryKind::AssistantText {
+                text,
+                reasoning_blocks: response.reasoning_blocks,
+            },
+            EntryMetadata::default(),
+        );
+        state.history_version += 1;
+        effects.push(Effect::EmitHostEvent(HostEvent::StreamFlushBarrier {
+            turn_id,
+            stream_gen,
+        }));
+        effects.push(Effect::PersistFrameAppend {
+            fence: state.fence,
+            entries: vec![entry],
+        });
+    }
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.activity_generation += 1;
+        turn.phase = TurnPhase::Preparing;
+    }
+    effects.extend(advance_from_preparing(state));
+    effects
 }
 
 fn finish_with_draft(
@@ -2540,7 +2646,10 @@ fn handle_compaction_failed(
 
     if matches!(
         reason,
-        CompactionReason::Threshold | CompactionReason::Background | CompactionReason::Idle
+        CompactionReason::Threshold
+            | CompactionReason::Background
+            | CompactionReason::Idle
+            | CompactionReason::Manual
     ) {
         let hard_window = state
             .template
@@ -2655,6 +2764,7 @@ fn handle_cancel(state: &mut InstanceState, reason: CancelReason) -> Vec<Effect>
             }
         }
         state.active_turn = None;
+        state.pending_steers.clear();
         effects.push(Effect::EvictToHibernation);
         return effects;
     }
@@ -2765,6 +2875,7 @@ fn handle_turn_committed(state: &mut InstanceState, turn_id: String, now_ms: u64
         state.frame.invalidate_usage_anchor();
     }
     state.active_turn = None;
+    state.pending_steers.clear();
     state.idle_since_ms = Some(now_ms);
     state.reset_turn_budget();
     let completed = matches!(outcome, TurnOutcome::Completed { .. });

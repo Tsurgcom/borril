@@ -4962,3 +4962,454 @@ fn invariant_18e_tools_running_when_the_budget_expires_are_stopped() {
         }
     )));
 }
+
+fn steer(text: &str) -> KernelEvent {
+    KernelEvent::SteeringArrived(SteerMessage {
+        content: text.into(),
+        timestamp_ms: 2_000,
+    })
+}
+
+fn steer_entries(state: &InstanceState, text: &str) -> usize {
+    state
+        .frame
+        .entries()
+        .iter()
+        .filter(|e| {
+            e.metadata.is_steer
+                && matches!(&e.kind, FrameEntryKind::SystemNotice { text: t } if t == text)
+        })
+        .count()
+}
+
+fn request_mentions(request: &ProjectedRequest, needle: &str) -> bool {
+    request.layer3_messages.iter().any(|m| {
+        m.blocks
+            .iter()
+            .any(|b| matches!(b, ProjectedBlock::Text { text } if text.contains(needle)))
+    })
+}
+
+fn call_request(effects: &[Effect]) -> Option<&ProjectedRequest> {
+    effects.iter().find_map(|e| match e {
+        Effect::CallModel { request, .. } => Some(request),
+        _ => None,
+    })
+}
+
+fn tool_turn_executing(state: &mut InstanceState) -> u64 {
+    let e = step(state, pop(sample_envelope("t1", "ask")));
+    let e = step(
+        state,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id: first_call_model_id(&e),
+            response: tool_response(vec![PendingToolCall::new(
+                "c1",
+                "check_sympy",
+                json!({"x": 1}),
+            )]),
+        },
+    );
+    let batch_id = first_batch_id(&e);
+    step(state, KernelEvent::ToolCallsPersisted { batch_id });
+    assert!(matches!(
+        state.active_turn.as_ref().map(|t| &t.phase),
+        Some(TurnPhase::ExecutingTools { .. })
+    ));
+    batch_id
+}
+
+fn ok_outcome() -> ToolExecutionOutcome {
+    ToolExecutionOutcome::Ok {
+        content: json!({"valid": true}),
+        raw_byte_len: 14,
+        profile_patch: None,
+        trust: TrustLevel::Trusted,
+    }
+}
+
+#[test]
+fn busy_a_steer_before_output_restarts_the_call_and_after_output_continues_the_turn() {
+    let mut s = new_instance(10, false);
+    let e = step(&mut s, pop(sample_envelope("t1", "ask")));
+    let first = first_call_model_id(&e);
+    assert!(s.accepts_steer());
+    let e = step(&mut s, steer("use radians"));
+    let restarted = call_request(&e).expect("restarted call");
+    assert!(request_mentions(restarted, "use radians"));
+    assert_ne!(first_call_model_id(&e), first);
+    assert_eq!(steer_entries(&s, "use radians"), 1);
+
+    let req = first_call_model_id(&e);
+    step(&mut s, KernelEvent::ModelOutputStarted { request_id: req });
+    assert!(step(&mut s, steer("and be brief")).is_empty());
+    let e = step(
+        &mut s,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id: req,
+            response: text_response("first answer"),
+        },
+    );
+    assert!(
+        !e.iter().any(|x| matches!(x, Effect::CommitTurn { .. })),
+        "a final answer with an unread steer does not end the turn: {e:?}"
+    );
+    let flush_at = e
+        .iter()
+        .position(|x| matches!(x, Effect::EmitHostEvent(HostEvent::StreamFlushBarrier { .. })))
+        .expect("the streamed answer is flushed");
+    let call_at = e
+        .iter()
+        .position(|x| matches!(x, Effect::CallModel { .. }))
+        .expect("the model is called again");
+    assert!(flush_at < call_at);
+    let next = call_request(&e).unwrap();
+    assert!(request_mentions(next, "first answer"));
+    assert!(request_mentions(next, "and be brief"));
+    assert_eq!(steer_entries(&s, "and be brief"), 1);
+    assert!(s.pending_steers.is_empty());
+
+    let e = step(
+        &mut s,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id: first_call_model_id(&e),
+            response: text_response("brief answer"),
+        },
+    );
+    assert!(e.iter().any(|x| matches!(x, Effect::CommitTurn { .. })));
+    assert_eq!(steer_entries(&s, "and be brief"), 1);
+}
+
+#[test]
+fn busy_a_a_forced_final_completion_refuses_a_steer_once_output_started() {
+    let mut s = single_step_state(false);
+    let e = step(&mut s, pop(sample_envelope("t1", "ask")));
+    let req = first_call_model_id(&e);
+    step(&mut s, KernelEvent::ModelOutputStarted { request_id: req });
+    assert!(!s.accepts_steer());
+    assert!(step(&mut s, steer("too late")).is_empty());
+    assert!(s.pending_steers.is_empty());
+    let e = step(
+        &mut s,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id: req,
+            response: text_response("done"),
+        },
+    );
+    assert!(e.iter().any(|x| matches!(x, Effect::CommitTurn { .. })));
+    assert_eq!(steer_entries(&s, "too late"), 0);
+}
+
+#[test]
+fn busy_b_a_steer_during_tool_execution_reaches_the_next_call_once() {
+    let mut s = new_instance(10, false);
+    let batch_id = tool_turn_executing(&mut s);
+    assert!(s.accepts_steer());
+    assert!(step(&mut s, steer("check units")).is_empty());
+    assert_eq!(steer_entries(&s, "check units"), 0);
+    let e = step(
+        &mut s,
+        KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
+            batch_id,
+            call_id: "c1".into(),
+            outcome: ok_outcome(),
+        },
+    );
+    let next = call_request(&e).expect("next model call");
+    assert!(request_mentions(next, "check units"));
+    assert_eq!(steer_entries(&s, "check units"), 1);
+    let results_at = s
+        .frame
+        .entries()
+        .iter()
+        .position(|x| matches!(x.kind, FrameEntryKind::ToolResult(_)))
+        .unwrap();
+    let steer_at = s
+        .frame
+        .entries()
+        .iter()
+        .position(|x| x.metadata.is_steer)
+        .unwrap();
+    assert!(results_at < steer_at, "a steer never splits a tool call from its result");
+
+    let mut d = new_instance(10, false);
+    tool_turn_executing(&mut d);
+    assert!(
+        step(&mut d, pop(sample_envelope("t2", "ask"))).is_empty(),
+        "a dispatch waits in the mailbox until the running turn ends"
+    );
+    assert_eq!(d.active_turn.as_ref().unwrap().turn_id, "t1");
+}
+
+#[test]
+fn busy_c_a_steer_during_in_turn_compaction_is_appended_after_the_summary() {
+    let mut s = background_instance(false);
+    Arc::make_mut(&mut s.template)
+        .budget_policy
+        .compact_ahead_percent = 0;
+    complete_turn(&mut s, "t1", &"a".repeat(LONG_ANSWER_CHARS));
+    let mut big = sample_envelope("t2", "ask");
+    big.payload = json!({"question": "q".repeat(2_400)});
+    let e = step(&mut s, pop(big));
+    let cut = e
+        .iter()
+        .find_map(|x| match x {
+            Effect::CompactContext {
+                reason: CompactionReason::Threshold,
+                new_checkpoint_seq,
+                ..
+            } => Some(*new_checkpoint_seq),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("threshold compaction: {e:?}"));
+    assert!(s.accepts_steer());
+    assert!(step(&mut s, steer("keep the formula")).is_empty());
+    assert!(
+        step(&mut s, pop(sample_envelope("t3", "ask"))).is_empty(),
+        "a dispatch waits for the compacting turn"
+    );
+    let e = step(
+        &mut s,
+        KernelEvent::CompactionCompleted {
+            summary: "S1".into(),
+            new_checkpoint_seq: cut,
+        },
+    );
+    let next = call_request(&e).expect("turn continues");
+    assert_eq!(next.compaction_summary.as_deref(), Some("S1"));
+    assert!(request_mentions(next, "keep the formula"));
+    assert_eq!(steer_entries(&s, "keep the formula"), 1);
+    let steer_seq = s
+        .frame
+        .entries()
+        .iter()
+        .find(|x| x.metadata.is_steer)
+        .unwrap()
+        .seq;
+    assert!(steer_seq > cut, "the steer is not summarized away");
+}
+
+#[test]
+fn busy_d_background_compaction_does_not_take_steers_but_runs_dispatches() {
+    let mut s = background_instance(false);
+    let cut = start_background(&mut s);
+    assert!(s.active_turn.is_none());
+    assert!(!s.accepts_steer(), "no turn is running, so a steer would not be read");
+    assert!(step(&mut s, steer("idle steer")).is_empty());
+    assert!(s.pending_steers.is_empty());
+
+    let e = step(&mut s, pop(sample_envelope("t3", "ask")));
+    assert!(call_request(&e).is_some(), "a dispatch starts a turn: {e:?}");
+    assert!(s.accepts_steer());
+    step(&mut s, steer("mid turn"));
+    let e = step(
+        &mut s,
+        KernelEvent::BackgroundCompactionFinished {
+            new_checkpoint_seq: cut,
+            result: Ok("S1".into()),
+        },
+    );
+    assert!(e.is_empty(), "the summary waits for the turn boundary: {e:?}");
+    assert_eq!(steer_entries(&s, "mid turn"), 1);
+}
+
+#[test]
+fn busy_e_a_suspended_turn_refuses_kept_steers_and_cancels_on_cancel_policy() {
+    for policy in [OnSteerPolicy::Keep, OnSteerPolicy::Cancel] {
+        let mut s = new_instance(10, false);
+        let batch_id = tool_turn_executing(&mut s);
+        let e = step(
+            &mut s,
+            KernelEvent::ToolCallFinished {
+                now_ms: 1_000,
+                batch_id,
+                call_id: "c1".into(),
+                outcome: ToolExecutionOutcome::Suspend {
+                    interaction: PendingInteraction {
+                        interaction_id: "int_1".into(),
+                        kind: "approval".into(),
+                        prompt: "ok?".into(),
+                        payload: json!({}),
+                        on_steer: policy,
+                    },
+                },
+            },
+        );
+        assert!(
+            e.iter()
+                .any(|x| matches!(x, Effect::PersistSuspension { .. }))
+        );
+        assert!(
+            !s.accepts_steer(),
+            "a steer during PersistingSuspension would miss the snapshot"
+        );
+        assert!(step(&mut s, steer("early")).is_empty());
+        step(
+            &mut s,
+            KernelEvent::SuspensionPersisted {
+                interaction_id: "int_1".into(),
+            },
+        );
+        assert_eq!(s.lifecycle, LifecycleState::Suspended);
+        assert!(!s.accepts_steer());
+        assert!(
+            step(&mut s, pop(sample_envelope("t2", "ask"))).is_empty(),
+            "a dispatch waits until the suspended turn is resolved"
+        );
+        let e = step(&mut s, steer("while waiting"));
+        assert!(s.pending_steers.is_empty());
+        match policy {
+            OnSteerPolicy::Keep => {
+                assert!(e.is_empty());
+                assert_eq!(s.lifecycle, LifecycleState::Suspended);
+            }
+            OnSteerPolicy::Cancel => {
+                assert_ne!(s.lifecycle, LifecycleState::Suspended);
+                assert!(s.suspended.is_none());
+            }
+        }
+        assert_eq!(steer_entries(&s, "while waiting"), 0);
+        assert_eq!(steer_entries(&s, "early"), 0);
+    }
+}
+
+fn manual_compaction_instance() -> InstanceState {
+    let (mut s, overhead) = idle_compaction_instance(false, None);
+    complete_turn(&mut s, "t1", &long_idle_answer(overhead));
+    complete_turn(&mut s, "t2", "short");
+    assert!(s.background_compaction.is_none());
+    s
+}
+
+fn compact_requested(s: &mut InstanceState, instructions: Option<&str>) -> Vec<Effect> {
+    step(
+        s,
+        KernelEvent::CompactRequested {
+            port_id: "ask".into(),
+            use_fallback: false,
+            instructions: instructions.map(Into::into),
+        },
+    )
+}
+
+#[test]
+fn invariant_17_a_requested_compaction_summarizes_once_with_the_host_instructions() {
+    let mut s = manual_compaction_instance();
+    let e = compact_requested(&mut s, Some("  keep every number  "));
+    let (cut, request, instructions) = e
+        .iter()
+        .find_map(|x| match x {
+            Effect::CompactContext {
+                reason: CompactionReason::Manual,
+                new_checkpoint_seq,
+                request,
+                instructions,
+                ..
+            } => Some((*new_checkpoint_seq, request, instructions.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("manual compaction: {e:?}"));
+    assert_eq!(instructions.as_deref(), Some("keep every number"));
+    assert!(request_mentions(request, "Context checkpoint"));
+    assert!(request_mentions(request, "keep every number"));
+    assert!(
+        compact_requested(&mut s, None).is_empty(),
+        "a second request never starts a second summary"
+    );
+    assert!(step(&mut s, KernelEvent::IdleTimerFired { now_ms: u64::MAX }).is_empty());
+
+    let e = step(
+        &mut s,
+        KernelEvent::BackgroundCompactionFinished {
+            new_checkpoint_seq: cut,
+            result: Ok("S1".into()),
+        },
+    );
+    assert_eq!(persisted_checkpoint(&e), Some((cut, "S1")));
+    assert_eq!(s.checkpoint_seq, cut);
+    assert!(s.background_compaction.is_none());
+}
+
+#[test]
+fn invariant_17b_a_requested_compaction_is_ignored_when_busy_suspended_child_or_empty() {
+    let mut fresh = new_instance(10, false);
+    assert!(compact_requested(&mut fresh, None).is_empty(), "nothing to compact");
+
+    let mut busy = manual_compaction_instance();
+    step(&mut busy, pop(sample_envelope("t3", "ask")));
+    assert!(compact_requested(&mut busy, None).is_empty());
+    assert!(busy.background_compaction.is_none());
+
+    let (mut child, overhead) = idle_compaction_instance(true, None);
+    complete_turn(&mut child, "t1", &long_idle_answer(overhead));
+    complete_turn(&mut child, "t2", "short");
+    assert!(compact_requested(&mut child, None).is_empty());
+
+    let mut unknown = manual_compaction_instance();
+    assert!(
+        step(
+            &mut unknown,
+            KernelEvent::CompactRequested {
+                port_id: "nope".into(),
+                use_fallback: false,
+                instructions: None,
+            },
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn invariant_17c_a_turn_past_the_threshold_adopts_a_requested_compaction() {
+    let mut s = background_instance(false);
+    Arc::make_mut(&mut s.template)
+        .budget_policy
+        .compact_ahead_percent = 0;
+    complete_turn(&mut s, "t1", &"a".repeat(LONG_ANSWER_CHARS));
+    complete_turn(&mut s, "t2", "short");
+    let e = compact_requested(&mut s, None);
+    let cut = e
+        .iter()
+        .find_map(|x| match x {
+            Effect::CompactContext {
+                new_checkpoint_seq, ..
+            } => Some(*new_checkpoint_seq),
+            _ => None,
+        })
+        .expect("manual compaction");
+    let mut big = sample_envelope("t3", "ask");
+    big.payload = json!({"question": "q".repeat(2_400)});
+    let e = step(&mut s, pop(big));
+    assert!(
+        !e.iter()
+            .any(|x| matches!(x, Effect::CompactContext { .. } | Effect::CallModel { .. })),
+        "{e:?}"
+    );
+    assert!(matches!(
+        s.active_turn.as_ref().map(|t| &t.phase),
+        Some(TurnPhase::Compacting {
+            reason: CompactionReason::Manual,
+            ..
+        })
+    ));
+    let e = step(
+        &mut s,
+        KernelEvent::BackgroundCompactionFinished {
+            new_checkpoint_seq: cut,
+            result: Ok("S1".into()),
+        },
+    );
+    assert_eq!(
+        call_request(&e).and_then(|r| r.compaction_summary.as_deref()),
+        Some("S1")
+    );
+    assert_eq!(
+        serde_json::to_value(CompactionReason::Manual).unwrap(),
+        json!("manual")
+    );
+}

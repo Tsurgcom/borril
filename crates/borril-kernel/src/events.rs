@@ -215,6 +215,11 @@ pub enum KernelEvent {
         port_id: String,
         use_fallback: bool,
     },
+    CompactRequested {
+        port_id: String,
+        use_fallback: bool,
+        instructions: Option<String>,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -254,6 +259,7 @@ pub enum Effect {
         new_checkpoint_seq: u64,
         entries_to_summarize: Vec<FrameEntry>,
         previous_summary: Option<String>,
+        instructions: Option<String>,
         request: ProjectedRequest,
         use_fallback: bool,
         thinking_floor_seq: u64,

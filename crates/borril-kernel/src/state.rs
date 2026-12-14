@@ -440,6 +440,35 @@ impl InstanceState {
         }
     }
 
+    /// Whether a steer arriving now would be read by the model within the running turn.
+    ///
+    /// A steer is refused when no turn is running, when the turn is suspended or about to
+    /// suspend, and once the final answer is being checked, committed, or streamed as a
+    /// forced final completion: none of those reach another model call.
+    pub fn accepts_steer(&self) -> bool {
+        if self.lifecycle != LifecycleState::Active {
+            return false;
+        }
+        match self.active_turn.as_ref().map(|t| &t.phase) {
+            Some(
+                TurnPhase::Preparing
+                | TurnPhase::Compacting { .. }
+                | TurnPhase::BackoffWait { .. }
+                | TurnPhase::PersistingToolCalls { .. }
+                | TurnPhase::ExecutingTools { .. },
+            ) => true,
+            Some(TurnPhase::CallingModel {
+                stream_state,
+                is_final_completion,
+                ..
+            }) => !is_final_completion || *stream_state == StreamState::BeforeOutput,
+            Some(TurnPhase::PersistingSuspension { .. })
+            | Some(TurnPhase::CheckingPortGate { .. })
+            | Some(TurnPhase::CommittingTurn { .. })
+            | None => false,
+        }
+    }
+
     pub fn reset_turn_budget(&mut self) {
         if !self.is_child_subagent {
             self.tree_budget.reset();

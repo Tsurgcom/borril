@@ -196,6 +196,7 @@ pub enum CompactionReason {
     Overflow,
     Background,
     Idle,
+    Manual,
 }
 
 fn default_compact_reserve() -> u32 {
