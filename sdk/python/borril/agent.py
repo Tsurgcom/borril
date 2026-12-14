@@ -21,6 +21,7 @@ from .plugins import Plugin, PluginSource, WasmPlugin, resolve_plugins
 from .sandbox import Sandbox
 from .schedules import Interval, Schedule
 from .skills import SkillSource, resolve_skills
+from .subagents import Subagent, SubagentResult
 from .terminal import TerminalPrinter
 from .timekeeping import TimeSettings
 from .tools import Tool
@@ -509,6 +510,75 @@ class Session:
         """
         return await self._agent.client.proactive_check(self.template_id, self.key)
 
+    async def subagents(self) -> list[Subagent]:
+        """Lists the subagents this session's agent spawned, oldest first.
+
+        Returns:
+            Each subagent with its task, status and latest outcome. A subagent
+            whose run was interrupted, by a cancelled turn or a daemon restart,
+            is reported as `"stopped"` and keeps its work.
+        """
+        return await self._agent.client.subagent_list(self.template_id, self.key)
+
+    async def resume_subagent(
+        self,
+        subagent_id: str,
+        message: Optional[str] = None,
+        *,
+        timeout: Optional[float] = None,
+    ) -> SubagentResult:
+        """Continues one of this session's subagents and waits for the run to end.
+
+        Args:
+            subagent_id: ID of the subagent, as in `Subagent.id`.
+            message: Instructions for a new turn after the subagent's history.
+                Without one, a stopped subagent continues its task, a waiting one
+                asks for its approval again on this session, and a completed one
+                returns its stored result.
+            timeout: Seconds to wait for the run, or `None` to wait until it ends.
+
+        Returns:
+            How the run ended.
+
+        Raises:
+            BorrilRpcError: This session has no such subagent, it is already
+                running, or the message is too long.
+        """
+        return await self._agent.client.subagent_resume(
+            self.template_id, self.key, subagent_id, message, timeout=timeout
+        )
+
+    async def stop_subagent(self, subagent_id: str) -> bool:
+        """Stops a running subagent of this session and keeps its work.
+
+        Args:
+            subagent_id: ID of the subagent.
+
+        Returns:
+            True if the subagent was running and has stopped, False if it was not
+            running.
+
+        Raises:
+            BorrilRpcError: This session has no such subagent.
+        """
+        return await self._agent.client.subagent_stop(
+            self.template_id, self.key, subagent_id
+        )
+
+    async def discard_subagent(self, subagent_id: str) -> bool:
+        """Deletes a subagent of this session, its own subagents and all their work.
+
+        Args:
+            subagent_id: ID of the subagent.
+
+        Returns:
+            True if the subagent was deleted, False if this session has no such
+            subagent.
+        """
+        return await self._agent.client.subagent_discard(
+            self.template_id, self.key, subagent_id
+        )
+
     async def fork(self, new_key: str) -> "Session":
         target = Session(
             self._agent, new_key, template_id=self.template_id, model=self.model
@@ -596,6 +666,12 @@ class Agent:
             built-in sandbox. `None` keeps the daemon's defaults, with no
             network.
         daemon_args: Extra command-line flags for the private daemon.
+        subagents: Agents, or their template ids, that the model may delegate
+            to with the built-in `spawn_subagent` tool. Each subagent is
+            durable: it keeps its work when it is stopped and can be resumed.
+        manage_subagents: Also give the model `list_subagents`,
+            `resume_subagent` and `discard_subagent` for the subagents it
+            spawned. Needs `subagents`.
 
     Raises:
         ValueError: A skill or plugin path holds no valid skill or plugin, two
@@ -646,6 +722,8 @@ class Agent:
         time: Optional[TimeSettings] = None,
         sandbox: Optional[Sandbox] = None,
         daemon_args: Sequence[str] = (),
+        subagents: Sequence["str | Agent"] = (),
+        manage_subagents: bool = False,
     ) -> None:
         if (client is not None or socket is not None) and (
             sandbox is not None or daemon_args
@@ -669,6 +747,10 @@ class Agent:
         self.max_context_tokens = max_context_tokens
         self.idle_evict_ms = idle_evict_ms
         self.time = time
+        self.subagents = [
+            s.template_id if isinstance(s, Agent) else str(s) for s in subagents
+        ]
+        self.manage_subagents = manage_subagents
 
         self._providers: list[ProviderSpec] = list(providers)
         if provider is not None:
@@ -775,6 +857,8 @@ class Agent:
             idle_evict_ms=self.idle_evict_ms,
             time=self.time,
             plugins=[p if isinstance(p, str) else p.name for p in self.plugins],
+            subagents=self.subagents,
+            manage_subagents=self.manage_subagents,
         )
 
     async def _model_template(self, model: str) -> str:

@@ -22,6 +22,7 @@ from .proactive import ProactiveEvent
 from .repl import Repl
 from .sandbox import Sandbox
 from .schedules import Schedule
+from .subagents import Subagent, SubagentResult
 from .terminal import TerminalPrinter
 from .timekeeping import Proactive, TimeSettings
 from .tools import Tool, ToolArgumentError, infer_tool_params_schema, tool
@@ -90,6 +91,8 @@ __all__ = [
     "Session",
     "Skill",
     "StreamMode",
+    "Subagent",
+    "SubagentResult",
     "SuspendResult",
     "Suspended",
     "Template",
