@@ -3214,13 +3214,19 @@ async fn wait_for_checkpoint(rt: &BorrilRuntime, id: &InstanceId) -> InstanceIns
 }
 
 async fn armed_deadline(rt: &BorrilRuntime, id: &InstanceId) -> (u64, u64) {
-    let insp = rt.inspect(id).await.unwrap().expect("instance exists");
-    (
-        insp.idle_compaction_due_at_ms
-            .expect("idle compaction armed"),
-        insp.idle_compaction_cache_expires_at_ms
-            .expect("cache expiry stored"),
-    )
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let insp = rt.inspect(id).await.unwrap().expect("instance exists");
+        if let Some(due) = insp.idle_compaction_due_at_ms {
+            return (
+                due,
+                insp.idle_compaction_cache_expires_at_ms
+                    .expect("cache expiry stored"),
+            );
+        }
+        assert!(Instant::now() < deadline, "idle compaction armed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn wall_ms() -> u64 {
