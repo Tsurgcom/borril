@@ -706,7 +706,7 @@ const SUBAGENT_COLUMNS: &str = "subagent_id, template_id, parent_id, root_id, pa
      updated_at_ms";
 
 const SUBAGENT_TAINT: &str = "COALESCE((SELECT tainted FROM instances
-     WHERE instances.instance_id = subagents.instance_id), 0)";
+     WHERE instances.instance_id = subagents.instance_id), 1)";
 
 type SubagentRow = (
     SubagentRecord,

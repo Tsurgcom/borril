@@ -506,6 +506,7 @@ pub struct SubagentRecord {
     /// Whether the subagent's instance has read untrusted input.
     ///
     /// Read from the instance, and ignored when the record is written.
+    #[serde(default)]
     pub tainted: bool,
 }
 
