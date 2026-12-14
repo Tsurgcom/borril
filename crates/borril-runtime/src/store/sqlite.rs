@@ -2998,7 +2998,7 @@ impl BorrilStore for SqliteStore {
                 let mut stmt = tx
                     .prepare(
                         "SELECT schedule_id, instance_id, kind, next_fire_at_ms, interval_ms, port_id,
-                                message, fire_count
+                                message, fire_count, last_dispatch_id
                          FROM schedules
                          WHERE next_fire_at_ms IS NOT NULL AND next_fire_at_ms <= ?1
                            AND cancelled_at_ms IS NULL AND dispatch_pending = 0
@@ -3016,17 +3016,25 @@ impl BorrilStore for SqliteStore {
                         r.get::<_, String>(5)?,
                         r.get::<_, String>(6)?,
                         r.get::<_, i64>(7)?,
+                        r.get::<_, Option<String>>(8)?,
                     ))
                 })
                 .map_err(map_sql_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_sql_err)?
             };
-            for (schedule_id, canonical, kind, due_at, interval, port_id, message, fire_count) in
-                due
+            for (
+                schedule_id,
+                canonical,
+                kind,
+                due_at,
+                interval,
+                port_id,
+                message,
+                fire_count,
+                last_dispatch_id,
+            ) in due
             {
-                let fire_count = fire_count.max(0) as u64 + 1;
-                let dispatch_id = format!("sched:{schedule_id}:{fire_count}");
                 let next_fire_at = match (kind.as_str(), interval) {
                     ("every", Some(interval)) if interval > 0 => Some(next_interval_fire(
                         due_at.max(0) as u64,
@@ -3035,6 +3043,29 @@ impl BorrilStore for SqliteStore {
                     ) as i64),
                     _ => None,
                 };
+                if next_fire_at.is_some()
+                    && let Some(previous) = last_dispatch_id.as_deref()
+                {
+                    let previous_still_queued: bool = tx
+                        .query_row(
+                            "SELECT EXISTS (SELECT 1 FROM mailbox
+                             WHERE instance_id = ?1 AND idempotency_key = ?2
+                               AND status = 'queued')",
+                            params![canonical, previous],
+                            |r| r.get(0),
+                        )
+                        .map_err(map_sql_err)?;
+                    if previous_still_queued {
+                        tx.execute(
+                            "UPDATE schedules SET next_fire_at_ms = ?2 WHERE schedule_id = ?1",
+                            params![schedule_id, next_fire_at],
+                        )
+                        .map_err(map_sql_err)?;
+                        continue;
+                    }
+                }
+                let fire_count = fire_count.max(0) as u64 + 1;
+                let dispatch_id = format!("sched:{schedule_id}:{fire_count}");
                 tx.execute(
                     "UPDATE schedules
                      SET fire_count = ?2, last_dispatch_id = ?3, dispatch_pending = 1,
@@ -3126,6 +3157,144 @@ impl BorrilStore for SqliteStore {
                 .optional()
                 .map_err(map_sql_err)?
                 .flatten())
+        })
+        .await
+    }
+
+    async fn arm_schedule(&self, schedule: &Schedule) -> Result<(), StoreError> {
+        let out_of_range = |v: Option<u64>| v.is_some_and(|v| v > i64::MAX as u64);
+        if out_of_range(schedule.next_fire_at_ms) || out_of_range(schedule.interval_ms) {
+            return Err(StoreError::Db("schedule time out of range".into()));
+        }
+        let schedule = schedule.clone();
+        let message = serde_json::to_string(&schedule.message)?;
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "INSERT INTO schedules
+                 (schedule_id, instance_id, kind, next_fire_at_ms, interval_ms, port_id, message,
+                  created_by, fire_count, last_dispatch_id, dispatch_pending, cancelled_at_ms,
+                  created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, 0, NULL, ?9)
+                 ON CONFLICT(schedule_id) DO UPDATE SET
+                    interval_ms = excluded.interval_ms,
+                    port_id = excluded.port_id,
+                    next_fire_at_ms = CASE
+                        WHEN schedules.cancelled_at_ms IS NOT NULL
+                             OR schedules.next_fire_at_ms IS NULL
+                        THEN excluded.next_fire_at_ms
+                        ELSE schedules.next_fire_at_ms
+                    END,
+                    cancelled_at_ms = NULL
+                 WHERE schedules.instance_id = excluded.instance_id
+                   AND (schedules.cancelled_at_ms IS NOT NULL
+                        OR schedules.next_fire_at_ms IS NULL
+                        OR schedules.interval_ms IS NOT excluded.interval_ms
+                        OR schedules.port_id IS NOT excluded.port_id)",
+                params![
+                    schedule.schedule_id,
+                    schedule.instance_id,
+                    schedule.kind.as_str(),
+                    schedule.next_fire_at_ms.map(|v| v as i64),
+                    schedule.interval_ms.map(|v| v as i64),
+                    schedule.port_id,
+                    message,
+                    schedule.created_by.as_str(),
+                    schedule.created_at_ms as i64,
+                ],
+            )
+            .map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_schedule(&self, schedule_id: &str) -> Result<Option<Schedule>, StoreError> {
+        let schedule_id = schedule_id.to_string();
+        self.run_blocking(move |conn| {
+            conn.query_row(
+                &format!("SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE schedule_id = ?1"),
+                params![schedule_id],
+                schedule_from_row,
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .map(parse_schedule_row)
+            .transpose()
+        })
+        .await
+    }
+
+    async fn record_schedule_use(
+        &self,
+        schedule_id: &str,
+        period: i64,
+        limit: u32,
+    ) -> Result<bool, StoreError> {
+        let schedule_id = schedule_id.to_string();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let Some(raw) = tx
+                .query_row(
+                    "SELECT message FROM schedules WHERE schedule_id = ?1",
+                    params![schedule_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+            else {
+                return Ok(false);
+            };
+            let mut message: Value = serde_json::from_str(&raw)?;
+            let used = match (
+                message.get("period").and_then(Value::as_i64),
+                message.get("uses").and_then(Value::as_u64),
+            ) {
+                (Some(p), Some(uses)) if p == period => uses,
+                _ => 0,
+            };
+            if used >= u64::from(limit) {
+                return Ok(false);
+            }
+            if !message.is_object() {
+                message = Value::Object(Default::default());
+            }
+            message["period"] = Value::from(period);
+            message["uses"] = Value::from(used + 1);
+            tx.execute(
+                "UPDATE schedules SET message = ?2 WHERE schedule_id = ?1",
+                params![schedule_id, serde_json::to_string(&message)?],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn rearm_failed_schedule(
+        &self,
+        schedule_id: &str,
+        dispatch_id: &str,
+        next_fire_at_ms: u64,
+        max_fire_count: u64,
+    ) -> Result<bool, StoreError> {
+        let schedule_id = schedule_id.to_string();
+        let dispatch_id = dispatch_id.to_string();
+        let next = next_fire_at_ms.min(i64::MAX as u64) as i64;
+        let max = max_fire_count.min(i64::MAX as u64) as i64;
+        self.run_blocking(move |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE schedules SET next_fire_at_ms = ?3
+                     WHERE schedule_id = ?1 AND last_dispatch_id = ?2 AND kind = 'once'
+                       AND cancelled_at_ms IS NULL AND next_fire_at_ms IS NULL
+                       AND fire_count < ?4",
+                    params![schedule_id, dispatch_id, next, max],
+                )
+                .map_err(map_sql_err)?;
+            Ok(changed > 0)
         })
         .await
     }

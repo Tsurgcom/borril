@@ -5,6 +5,9 @@ use crate::hooks::{
     AfterCompactInput, BeforeCompactDecision, BeforeCompactInput, BeforeProviderRequestInput,
     HookHandler, OnYieldDecision, OnYieldInput,
 };
+use crate::proactive::{
+    ProactivePrep, ProactiveReply, ProactiveRequest, proactive_event_for_host_event,
+};
 use crate::runtime::{GlobalTools, RuntimeConfig, RuntimeInner, TemplateEntry};
 use crate::store::{BorrilStore, LiveTurnStatus, StoreError, TraceRecord, VaultEntry};
 use crate::stream::{FenceScrubber, RunawayStreamWatch};
@@ -88,12 +91,15 @@ pub enum LiveStreamEvent {
     Host(HostEvent),
 }
 
+pub(crate) type HostEventObserver = Arc<dyn Fn(&HostEvent) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct EventBus {
     seq: Arc<AtomicU64>,
     pub host_tx: broadcast::Sender<SequencedHostEvent>,
     pub delta_tx: broadcast::Sender<TextDeltaEvent>,
     pub agent_tx: broadcast::Sender<SequencedAgentEvent>,
+    observer: Option<HostEventObserver>,
 }
 
 impl EventBus {
@@ -106,6 +112,14 @@ impl EventBus {
             host_tx,
             delta_tx,
             agent_tx,
+            observer: None,
+        }
+    }
+
+    pub(crate) fn with_observer(observer: HostEventObserver) -> Self {
+        Self {
+            observer: Some(observer),
+            ..Self::new()
         }
     }
 
@@ -132,6 +146,9 @@ impl EventBus {
     }
 
     pub fn emit_host(&self, event: HostEvent) {
+        if let Some(observer) = &self.observer {
+            observer(&event);
+        }
         if let Some(rich) = AgentEvent::from_host_event(&event) {
             self.emit_agent_event(rich);
         }
@@ -413,6 +430,32 @@ pub enum ActorCommand {
         reply: oneshot::Sender<WarmForkSnapshot>,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
+    ProactiveCheck {
+        instruction: String,
+        port_id: String,
+        now_ms: u64,
+        reply: ProactiveReply,
+        _residency_guard: OwnedRwLockReadGuard<()>,
+    },
+}
+
+pub(crate) fn turn_observer(instance_id: InstanceId, runtime: Weak<RuntimeInner>) -> HostEventObserver {
+    Arc::new(move |event: &HostEvent| {
+        let Some(rt) = runtime.upgrade() else {
+            return;
+        };
+        if let Some(proactive) = proactive_event_for_host_event(&instance_id, event) {
+            rt.publish_proactive(proactive);
+        }
+        if let HostEvent::TurnFinished { turn_id, outcome } = event
+            && let Some(retry) = crate::schedules::retry_for_failed_turn(turn_id, outcome, now_epoch_ms())
+        {
+            let store = rt.store.clone();
+            rt.spawn_background_task(async move {
+                retry.apply(store.as_ref()).await;
+            });
+        }
+    })
 }
 
 pub struct ResidentEntry {
@@ -693,6 +736,7 @@ struct ActorExecutionState {
     active_yield_cancel: Option<CancellationToken>,
     active_recall_cancel: Option<CancellationToken>,
     active_review_cancel: Option<CancellationToken>,
+    active_proactive_cancel: Option<CancellationToken>,
     last_model_call_ms: Option<u64>,
     speculative_reads: Arc<Mutex<SpeculativeMap>>,
     speculative_cancel: CancellationToken,
@@ -720,6 +764,7 @@ impl ActorExecutionState {
             active_yield_cancel: None,
             active_recall_cancel: None,
             active_review_cancel: None,
+            active_proactive_cancel: None,
             last_model_call_ms: None,
             speculative_reads: Arc::new(Mutex::new(HashMap::new())),
             speculative_cancel: CancellationToken::new(),
@@ -739,6 +784,15 @@ impl ActorExecutionState {
         if let Some(c) = self.active_review_cancel.take() {
             c.cancel();
         }
+        if let Some(c) = self.active_proactive_cancel.take() {
+            c.cancel();
+        }
+    }
+
+    fn proactive_check_running(&self) -> bool {
+        self.active_proactive_cancel
+            .as_ref()
+            .is_some_and(|c| !c.is_cancelled())
     }
 
     async fn cancel_all_inflight(&mut self) {
@@ -1705,6 +1759,42 @@ async fn handle_actor_command(
                 false,
             )
             .await
+        }
+        ActorCommand::ProactiveCheck {
+            instruction,
+            port_id,
+            now_ms,
+            reply,
+            ..
+        } => {
+            let prep = if state.lifecycle == LifecycleState::Suspended {
+                ProactivePrep::Suspended
+            } else if state.lifecycle != LifecycleState::Active
+                || state.active_turn.is_some()
+                || exec.auto_recall_in_flight
+                || exec.pending_mailbox_item.is_some()
+                || exec.proactive_check_running()
+            {
+                ProactivePrep::Busy
+            } else {
+                let cancel = CancellationToken::new();
+                exec.active_proactive_cancel = Some(cancel.clone());
+                ProactivePrep::Ready(Box::new(proactive_request(
+                    state,
+                    handles,
+                    instruction,
+                    port_id,
+                    now_ms,
+                    cancel,
+                )))
+            };
+            let sender = reply.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(sender) = sender
+                && let Err(ProactivePrep::Ready(request)) = sender.send(prep)
+            {
+                request.cancel.cancel();
+            }
+            false
         }
         ActorCommand::SnapshotForWarmFork { reply, .. } => {
             let _ = reply.send(WarmForkSnapshot {
@@ -4205,6 +4295,47 @@ async fn apply_on_yield_decision(
             expected, observed, ..
         }) => Ok(KernelEvent::FenceLost { expected, observed }),
         Err(err) => Err(err),
+    }
+}
+
+fn proactive_request(
+    state: &InstanceState,
+    handles: &ActorHandles,
+    instruction: String,
+    port_id: String,
+    now_ms: u64,
+    cancel: CancellationToken,
+) -> ProactiveRequest {
+    let mut frame = state.frame.clone();
+    frame.push(
+        format!("proactive_check_{now_ms}"),
+        FrameEntryKind::UserInput {
+            port_id: port_id.clone(),
+            payload: serde_json::json!(instruction),
+            attachments: Vec::new(),
+        },
+        EntryMetadata {
+            timestamp_ms: Some(now_ms),
+            ..Default::default()
+        },
+    );
+    let request = project_request(
+        &state.template,
+        &port_id,
+        state.epoch_core_profile(),
+        &state.host_truth_baseline,
+        &frame,
+        state.checkpoint_seq,
+        state.compaction_summary.as_deref(),
+        1,
+        state.thinking_floor_seq,
+    );
+    ProactiveRequest {
+        request,
+        provider: handles.provider.clone(),
+        model: state.template.model_policy.primary.model.clone(),
+        prompt_cache_key: state.id.canonical(),
+        cancel,
     }
 }
 

@@ -1,0 +1,751 @@
+use crate::actor::{ActorCommand, now_epoch_ms};
+use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
+use crate::store::{DueSchedule, Schedule, ScheduleCreator, ScheduleKind, StoreError};
+use crate::stream::FenceScrubber;
+use borril_kernel::{
+    ClockTime, Envelope, HostEvent, InstanceId, PendingInteraction, ProactiveSettings,
+    ProjectedRequest, SenderRef, TemplateSpec, TokenUsage, TurnOutcome, ZoneOffset,
+    render_message_stamp,
+};
+use borril_providers::{CacheRetention, ModelProvider, ProviderEvent, SessionConfig};
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{broadcast, oneshot};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const PROACTIVE_TURN_PREFIX: &str = "turn_proactive_";
+const PROACTIVE_SCHEDULE_PREFIX: &str = "proactive:";
+const MAX_PROACTIVE_MESSAGE_CHARS: usize = 4_000;
+const MS_PER_DAY: i64 = 86_400_000;
+
+/// Returns whether a turn was started by a proactive wake.
+///
+/// Proactive turns carry a recognisable turn ID, so the marker survives restarts and event
+/// replay.
+///
+/// # Examples
+///
+/// ```
+/// use borril_runtime::is_proactive_turn;
+///
+/// assert!(is_proactive_turn("turn_proactive_0c4f"));
+/// assert!(!is_proactive_turn("turn_0c4f"));
+/// ```
+pub fn is_proactive_turn(turn_id: &str) -> bool {
+    turn_id.starts_with(PROACTIVE_TURN_PREFIX)
+}
+
+pub(crate) fn proactive_schedule_id(instance_id: &InstanceId) -> String {
+    format!("{PROACTIVE_SCHEDULE_PREFIX}{}", instance_id.canonical())
+}
+
+pub(crate) fn is_proactive_schedule(schedule_id: &str) -> bool {
+    schedule_id.starts_with(PROACTIVE_SCHEDULE_PREFIX)
+}
+
+/// Why a proactive check ended before asking the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProactiveSkip {
+    /// The template has no proactive settings, or isn't registered.
+    Disabled,
+    /// The instance's local time is outside the active hours.
+    OutsideActiveHours,
+    /// The instance already acted `max_per_day` times on its local day.
+    DailyLimit,
+    /// A turn is running or about to start, or another check is running.
+    Busy,
+    /// The instance is suspended, waiting for the host.
+    Suspended,
+}
+
+/// How a proactive check ended.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ProactiveOutcome {
+    /// The check ended without a model request.
+    Skipped {
+        /// Why the check was skipped.
+        reason: ProactiveSkip,
+    },
+    /// The model decided not to act. Nothing was added to the history.
+    Declined {
+        /// Tokens the side request used.
+        usage: TokenUsage,
+        /// `false` when the decision could not be parsed and was counted as not acting.
+        well_formed: bool,
+    },
+    /// The model decided to act, and a turn was queued.
+    Acted {
+        /// The queued turn's ID, recognised by [`is_proactive_turn`].
+        turn_id: String,
+        /// What the model said it would do.
+        message: String,
+        /// Tokens the side request used.
+        usage: TokenUsage,
+    },
+    /// The check failed, for example because the provider returned an error.
+    Failed {
+        /// What went wrong.
+        error: String,
+    },
+}
+
+/// Something a host may want to know about proactive wakes, from
+/// [`BorrilRuntime::subscribe_proactive`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProactiveEvent {
+    /// A check finished. Checks that skip or decline leave no trace anywhere else.
+    Checked {
+        /// The instance that was checked.
+        instance_id: InstanceId,
+        /// How the check ended.
+        outcome: ProactiveOutcome,
+    },
+    /// A proactive turn started.
+    TurnStarted {
+        /// The instance running the turn.
+        instance_id: InstanceId,
+        /// The turn's ID.
+        turn_id: String,
+    },
+    /// A proactive turn stopped to wait for the host, for example for a tool approval.
+    TurnSuspended {
+        /// The instance running the turn.
+        instance_id: InstanceId,
+        /// The turn's ID.
+        turn_id: String,
+        /// What the turn is waiting for.
+        interaction: PendingInteraction,
+    },
+    /// A proactive turn finished.
+    TurnFinished {
+        /// The instance that ran the turn.
+        instance_id: InstanceId,
+        /// The turn's ID.
+        turn_id: String,
+        /// How the turn ended, with its answer when it completed.
+        outcome: TurnOutcome,
+    },
+}
+
+impl ProactiveEvent {
+    /// Returns the instance the event belongs to.
+    pub fn instance_id(&self) -> &InstanceId {
+        match self {
+            Self::Checked { instance_id, .. }
+            | Self::TurnStarted { instance_id, .. }
+            | Self::TurnSuspended { instance_id, .. }
+            | Self::TurnFinished { instance_id, .. } => instance_id,
+        }
+    }
+}
+
+/// A live feed of [`ProactiveEvent`]s for every instance in the runtime.
+pub struct ProactiveSubscription {
+    rx: broadcast::Receiver<ProactiveEvent>,
+    missed: u64,
+}
+
+impl ProactiveSubscription {
+    /// Waits for the next event. Returns `None` once the runtime is dropped.
+    ///
+    /// A subscriber that falls behind skips the oldest events; [`missed_events`](Self::missed_events)
+    /// counts them.
+    pub async fn recv(&mut self) -> Option<ProactiveEvent> {
+        loop {
+            match self.rx.recv().await {
+                Ok(event) => return Some(event),
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    self.missed = self.missed.saturating_add(n);
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+
+    /// Returns how many events this subscriber skipped because it fell behind.
+    pub fn missed_events(&self) -> u64 {
+        self.missed
+    }
+}
+
+pub(crate) fn proactive_channel() -> broadcast::Sender<ProactiveEvent> {
+    broadcast::channel(256).0
+}
+
+#[doc(hidden)]
+pub type ProactiveReply = Arc<StdMutex<Option<oneshot::Sender<ProactivePrep>>>>;
+
+#[doc(hidden)]
+pub enum ProactivePrep {
+    Busy,
+    Suspended,
+    Ready(Box<ProactiveRequest>),
+}
+
+#[doc(hidden)]
+pub struct ProactiveRequest {
+    pub(crate) request: ProjectedRequest,
+    pub(crate) provider: Arc<dyn ModelProvider>,
+    pub(crate) model: String,
+    pub(crate) prompt_cache_key: String,
+    pub(crate) cancel: CancellationToken,
+}
+
+pub(crate) fn proactive_event_for_host_event(
+    instance_id: &InstanceId,
+    event: &HostEvent,
+) -> Option<ProactiveEvent> {
+    let instance_id = instance_id.clone();
+    match event {
+        HostEvent::TurnStarted { turn_id, .. } if is_proactive_turn(turn_id) => {
+            Some(ProactiveEvent::TurnStarted {
+                instance_id,
+                turn_id: turn_id.clone(),
+            })
+        }
+        HostEvent::TurnSuspended {
+            turn_id,
+            interaction,
+        } if is_proactive_turn(turn_id) => Some(ProactiveEvent::TurnSuspended {
+            instance_id,
+            turn_id: turn_id.clone(),
+            interaction: interaction.clone(),
+        }),
+        HostEvent::TurnFinished { turn_id, outcome } if is_proactive_turn(turn_id) => {
+            Some(ProactiveEvent::TurnFinished {
+                instance_id,
+                turn_id: turn_id.clone(),
+                outcome: outcome.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Act(String),
+    Hold,
+    Malformed,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDecision {
+    act: bool,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+fn parse_decision(raw: &str) -> Decision {
+    let trimmed = raw.trim();
+    let body = match trimmed.strip_prefix("```") {
+        Some(fenced) => {
+            let Some(inner) = fenced.strip_suffix("```") else {
+                return Decision::Malformed;
+            };
+            let inner = inner.strip_prefix("json").unwrap_or(inner);
+            if !inner.starts_with('\n') {
+                return Decision::Malformed;
+            }
+            inner.trim()
+        }
+        None => trimmed,
+    };
+    let Ok(parsed) = serde_json::from_str::<RawDecision>(body) else {
+        return Decision::Malformed;
+    };
+    match (parsed.act, parsed.message) {
+        (false, None) => Decision::Hold,
+        (false, Some(_)) => Decision::Malformed,
+        (true, Some(message)) => {
+            let message = message.trim();
+            if message.is_empty() || message.chars().count() > MAX_PROACTIVE_MESSAGE_CHARS {
+                Decision::Malformed
+            } else {
+                Decision::Act(message.to_string())
+            }
+        }
+        (true, None) => Decision::Malformed,
+    }
+}
+
+pub(crate) fn resolve_zone(name: Option<&str>, at_ms: u64) -> Result<ZoneOffset, String> {
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+        return Ok(ZoneOffset::utc());
+    };
+    let tz = jiff::tz::TimeZone::get(name).map_err(|e| format!("unknown time zone '{name}': {e}"))?;
+    let at = jiff::Timestamp::from_millisecond(i64::try_from(at_ms).unwrap_or(i64::MAX))
+        .map_err(|e| format!("time out of range: {e}"))?;
+    let seconds = tz.to_offset(at).seconds();
+    Ok(ZoneOffset {
+        name: name.to_string(),
+        utc_offset_minutes: seconds / 60,
+    })
+}
+
+fn local_day_and_time(now_ms: u64, zone: &ZoneOffset) -> (i64, ClockTime) {
+    let local_ms = i64::try_from(now_ms).unwrap_or(i64::MAX)
+        + i64::from(zone.utc_offset_minutes) * 60_000;
+    let day = local_ms.div_euclid(MS_PER_DAY);
+    let minute = local_ms.rem_euclid(MS_PER_DAY) / 60_000;
+    let time = ClockTime::new((minute / 60) as u8, (minute % 60) as u8)
+        .unwrap_or_else(|| ClockTime::new(0, 0).expect("midnight is a valid time"));
+    (day, time)
+}
+
+fn uses_today(schedule: &Schedule, day: i64) -> u64 {
+    match (
+        schedule.message.get("period").and_then(Value::as_i64),
+        schedule.message.get("uses").and_then(Value::as_u64),
+    ) {
+        (Some(period), Some(uses)) if period == day => uses,
+        _ => 0,
+    }
+}
+
+fn check_instruction(settings: &ProactiveSettings, stamp: &str) -> String {
+    format!(
+        "{stamp} Proactive check. This is a private check, not a message from the user, and \
+         nothing you write here is shown to anyone.\n\nStanding instructions:\n{}\n\n\
+         Decide whether anything in these instructions needs doing right now. Act only when \
+         doing it now clearly helps the user; when in doubt, don't act. Do not call tools. \
+         Reply with JSON only, either {{\"act\": false}} or {{\"act\": true, \"message\": \
+         \"<what to do now, written to yourself>\"}}.",
+        settings.instructions.trim()
+    )
+}
+
+fn acting_payload(message: &str) -> Value {
+    json!({
+        "message": format!(
+            "Proactive wake-up. You decided to act on your standing instructions: {message}"
+        )
+    })
+}
+
+pub(crate) fn proactive_schedule_record(
+    instance_id: &InstanceId,
+    settings: &ProactiveSettings,
+    port_id: String,
+    now_ms: u64,
+) -> Schedule {
+    let interval_ms = u64::try_from(settings.every.as_millis()).unwrap_or(u64::MAX);
+    Schedule {
+        schedule_id: proactive_schedule_id(instance_id),
+        instance_id: instance_id.canonical(),
+        kind: ScheduleKind::Every,
+        next_fire_at_ms: Some(now_ms.saturating_add(interval_ms)),
+        interval_ms: Some(interval_ms),
+        port_id,
+        message: json!({ "proactive": true }),
+        created_by: ScheduleCreator::Host,
+        fire_count: 0,
+        last_dispatch_id: None,
+        cancelled_at_ms: None,
+        created_at_ms: now_ms,
+    }
+}
+
+impl RuntimeInner {
+    pub(crate) async fn arm_proactive(&self, instance_id: &InstanceId, template: &TemplateSpec) {
+        let Some(settings) = template.time.proactive.as_ref() else {
+            return;
+        };
+        let Some(port) = template.ports.first() else {
+            return;
+        };
+        let record =
+            proactive_schedule_record(instance_id, settings, port.id.clone(), now_epoch_ms());
+        if let Err(error) = self.store.arm_schedule(&record).await {
+            tracing::warn!(%error, instance_id = %instance_id.canonical(), "could not arm proactive wakes");
+        }
+    }
+
+    pub(crate) fn publish_proactive(&self, event: ProactiveEvent) {
+        let _ = self.proactive_events.send(event);
+    }
+
+    pub(crate) fn try_begin_proactive(&self, schedule_id: &str) -> bool {
+        self.proactive_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(schedule_id.to_string())
+    }
+
+    pub(crate) fn end_proactive(&self, schedule_id: &str) {
+        self.proactive_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(schedule_id);
+    }
+
+    pub(crate) async fn deliver_proactive_firing(self: &Arc<Self>, firing: DueSchedule, now_ms: u64) {
+        if !self.try_begin_proactive(&firing.schedule_id) {
+            return;
+        }
+        let inner = self.clone();
+        self.spawn_background_task(async move {
+            let dispatch_id = format!(
+                "{PROACTIVE_SCHEDULE_PREFIX}{}:{}",
+                firing.instance_id.canonical(),
+                firing.fire_count
+            );
+            inner
+                .run_proactive_check(&firing.instance_id, now_ms, dispatch_id, true)
+                .await;
+            if let Err(error) = inner
+                .store
+                .ack_schedule_dispatch(&firing.schedule_id, &firing.dispatch_id)
+                .await
+            {
+                tracing::warn!(%error, schedule_id = %firing.schedule_id, "proactive firing not acknowledged");
+            }
+            inner.end_proactive(&firing.schedule_id);
+        });
+    }
+
+    pub(crate) async fn run_proactive_check(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+        now_ms: u64,
+        dispatch_id: String,
+        from_schedule: bool,
+    ) -> ProactiveOutcome {
+        let outcome = self
+            .proactive_check_inner(instance_id, now_ms, dispatch_id, from_schedule)
+            .await;
+        match &outcome {
+            ProactiveOutcome::Failed { error } => {
+                tracing::warn!(instance_id = %instance_id.canonical(), %error, "proactive check failed");
+            }
+            other => {
+                tracing::debug!(instance_id = %instance_id.canonical(), outcome = ?other, "proactive check finished");
+            }
+        }
+        self.publish_proactive(ProactiveEvent::Checked {
+            instance_id: instance_id.clone(),
+            outcome: outcome.clone(),
+        });
+        outcome
+    }
+
+    async fn proactive_check_inner(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+        now_ms: u64,
+        dispatch_id: String,
+        from_schedule: bool,
+    ) -> ProactiveOutcome {
+        let skipped = |reason| ProactiveOutcome::Skipped { reason };
+        let Some(template) = self.template_spec(&instance_id.template_id).await else {
+            return skipped(ProactiveSkip::Disabled);
+        };
+        let schedule_id = proactive_schedule_id(instance_id);
+        let Some(settings) = template.time.proactive.clone() else {
+            if from_schedule {
+                let _ = self
+                    .store
+                    .cancel_schedule(instance_id, &schedule_id, None, now_ms)
+                    .await;
+            }
+            return skipped(ProactiveSkip::Disabled);
+        };
+        let zone = match resolve_zone(self.instance_timezone(instance_id, &template).as_deref(), now_ms)
+        {
+            Ok(zone) => zone,
+            Err(error) => return ProactiveOutcome::Failed { error },
+        };
+        let (day, local_time) = local_day_and_time(now_ms, &zone);
+        if let Some(hours) = settings.active_hours
+            && !hours.contains(local_time)
+        {
+            return skipped(ProactiveSkip::OutsideActiveHours);
+        }
+        let schedule = match self.store.get_schedule(&schedule_id).await {
+            Ok(Some(schedule)) => schedule,
+            Ok(None) => {
+                self.arm_proactive(instance_id, &template).await;
+                match self.store.get_schedule(&schedule_id).await {
+                    Ok(Some(schedule)) => schedule,
+                    Ok(None) => {
+                        return ProactiveOutcome::Failed {
+                            error: "the store does not keep proactive schedules".into(),
+                        };
+                    }
+                    Err(error) => return ProactiveOutcome::Failed { error: error.to_string() },
+                }
+            }
+            Err(error) => return ProactiveOutcome::Failed { error: error.to_string() },
+        };
+        if uses_today(&schedule, day) >= u64::from(settings.max_per_day) {
+            return skipped(ProactiveSkip::DailyLimit);
+        }
+
+        let instruction = check_instruction(&settings, &render_message_stamp(now_ms, &zone, None));
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let reply: ProactiveReply = Arc::new(StdMutex::new(Some(reply_tx)));
+        let port_id = schedule.port_id.clone();
+        let sent = self
+            .send_command_with_retry(instance_id, |guard| ActorCommand::ProactiveCheck {
+                instruction: instruction.clone(),
+                port_id: port_id.clone(),
+                now_ms,
+                reply: reply.clone(),
+                _residency_guard: guard,
+            })
+            .await;
+        drop(reply);
+        if let Err(error) = sent {
+            return ProactiveOutcome::Failed { error: error.to_string() };
+        }
+        let prep = match reply_rx.await {
+            Ok(prep) => prep,
+            Err(_) => {
+                return ProactiveOutcome::Failed {
+                    error: "the instance stopped before the check started".into(),
+                };
+            }
+        };
+        let request = match prep {
+            ProactivePrep::Busy => return skipped(ProactiveSkip::Busy),
+            ProactivePrep::Suspended => return skipped(ProactiveSkip::Suspended),
+            ProactivePrep::Ready(request) => request,
+        };
+        let cancel = request.cancel.clone();
+        let _done = cancel.clone().drop_guard();
+        let (text, usage, called_tools) = match stream_decision(*request).await {
+            Ok(Some(result)) => result,
+            Ok(None) => return skipped(ProactiveSkip::Busy),
+            Err(error) => return ProactiveOutcome::Failed { error },
+        };
+        let decision = if called_tools {
+            Decision::Malformed
+        } else {
+            parse_decision(&text)
+        };
+        let message = match decision {
+            Decision::Act(message) => message,
+            Decision::Hold => {
+                return ProactiveOutcome::Declined {
+                    usage,
+                    well_formed: true,
+                };
+            }
+            Decision::Malformed => {
+                return ProactiveOutcome::Declined {
+                    usage,
+                    well_formed: false,
+                };
+            }
+        };
+        if cancel.is_cancelled() {
+            return skipped(ProactiveSkip::Busy);
+        }
+        let envelope = Envelope {
+            turn_id: format!("{PROACTIVE_TURN_PREFIX}{}", Uuid::new_v4().simple()),
+            port_id,
+            sender: SenderRef::Host,
+            payload: acting_payload(&message),
+            attachments: Vec::new(),
+            host_truth: None,
+            timestamp_ms: now_epoch_ms(),
+        };
+        let turn_id = match self
+            .store
+            .enqueue_mailbox(instance_id, &envelope, Some(&dispatch_id))
+            .await
+        {
+            Ok(enqueued) => {
+                if !enqueued.deduplicated
+                    && let Err(error) = self
+                        .store
+                        .record_schedule_use(&schedule_id, day, u32::MAX)
+                        .await
+                {
+                    tracing::warn!(%error, %schedule_id, "proactive act not counted");
+                }
+                enqueued.turn_id
+            }
+            Err(StoreError::IdempotencyConflict { .. }) => {
+                return skipped(ProactiveSkip::Busy);
+            }
+            Err(error) => return ProactiveOutcome::Failed { error: error.to_string() },
+        };
+        if let Err(error) = self.wake_instance(instance_id).await {
+            tracing::warn!(%error, instance_id = %instance_id.canonical(), "proactive turn queued but the instance did not wake");
+        }
+        ProactiveOutcome::Acted {
+            turn_id,
+            message,
+            usage,
+        }
+    }
+}
+
+async fn stream_decision(
+    request: ProactiveRequest,
+) -> Result<Option<(String, TokenUsage, bool)>, String> {
+    let ProactiveRequest {
+        request,
+        provider,
+        model,
+        prompt_cache_key,
+        cancel,
+    } = request;
+    let mut session = provider
+        .open_session(SessionConfig {
+            model,
+            prompt_cache_key: Some(prompt_cache_key),
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .map_err(|e| format!("could not open a model session: {e}"))?;
+    let mut stream = session
+        .stream(request, cancel.clone())
+        .await
+        .map_err(|e| format!("the model request failed: {e}"))?;
+    let mut scrubber = FenceScrubber::default();
+    let mut text = String::new();
+    let mut usage = TokenUsage::default();
+    let mut called_tools = false;
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(None),
+            ev = stream.next() => ev,
+        };
+        match next {
+            None => break,
+            Some(ProviderEvent::TextDelta(chunk)) => text.push_str(&scrubber.push(&chunk)),
+            Some(ProviderEvent::ToolCallReady { .. }) => called_tools = true,
+            Some(ProviderEvent::Completed { usage: u, .. }) => {
+                usage = u;
+                break;
+            }
+            Some(ProviderEvent::Error(error)) => {
+                return Err(format!("the model request failed: {error}"));
+            }
+            Some(_) => {}
+        }
+    }
+    text.push_str(&scrubber.finish());
+    Ok(Some((text, usage, called_tools)))
+}
+
+impl BorrilRuntime {
+    /// Subscribes to proactive wakes across every instance: each check's outcome, and the start,
+    /// suspension and end of each turn a wake started.
+    ///
+    /// Proactive turns also reach per-instance subscribers like any other turn;
+    /// [`is_proactive_turn`] tells them apart there.
+    pub fn subscribe_proactive(&self) -> ProactiveSubscription {
+        ProactiveSubscription {
+            rx: self.inner().proactive_events.subscribe(),
+            missed: 0,
+        }
+    }
+
+    /// Runs a proactive check for one instance now, outside its schedule.
+    ///
+    /// The check follows the same rules as a scheduled one: it respects active hours and the
+    /// daily cap, skips while a turn is running or the instance is suspended, and starts a turn
+    /// only if the model decides to act.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::UnknownTemplate`] if the instance's template isn't registered.
+    /// A failed model request is reported as [`ProactiveOutcome::Failed`], not as an error.
+    pub async fn check_proactive(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<ProactiveOutcome, RuntimeError> {
+        self.check_proactive_at(instance_id, now_epoch_ms()).await
+    }
+
+    #[doc(hidden)]
+    pub async fn check_proactive_at(
+        &self,
+        instance_id: &InstanceId,
+        now_ms: u64,
+    ) -> Result<ProactiveOutcome, RuntimeError> {
+        let inner = self.inner();
+        if inner.template_spec(&instance_id.template_id).await.is_none() {
+            return Err(RuntimeError::UnknownTemplate(instance_id.template_id.clone()));
+        }
+        let schedule_id = proactive_schedule_id(instance_id);
+        if !inner.try_begin_proactive(&schedule_id) {
+            return Ok(ProactiveOutcome::Skipped {
+                reason: ProactiveSkip::Busy,
+            });
+        }
+        let dispatch_id = format!(
+            "{PROACTIVE_SCHEDULE_PREFIX}{}:host_{}",
+            instance_id.canonical(),
+            Uuid::new_v4().simple()
+        );
+        let outcome = inner
+            .run_proactive_check(instance_id, now_ms, dispatch_id, false)
+            .await;
+        inner.end_proactive(&schedule_id);
+        Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decisions_parse_strictly() {
+        assert_eq!(parse_decision(r#"{"act": false}"#), Decision::Hold);
+        assert_eq!(
+            parse_decision(" {\"act\": true, \"message\": \" Remind them \"} "),
+            Decision::Act("Remind them".into())
+        );
+        assert_eq!(
+            parse_decision("```json\n{\"act\": true, \"message\": \"go\"}\n```"),
+            Decision::Act("go".into())
+        );
+        for bad in [
+            "",
+            "yes",
+            "Sure! {\"act\": true, \"message\": \"go\"}",
+            "{\"act\": true}",
+            "{\"act\": true, \"message\": \"  \"}",
+            "{\"act\": \"true\", \"message\": \"go\"}",
+            "{\"act\": false, \"message\": \"go\"}",
+            "{\"act\": true, \"message\": \"go\", \"why\": \"x\"}",
+            "{\"act\": true, \"message\": \"go\"} and more",
+            "```{\"act\": false}```",
+            "[{\"act\": false}]",
+        ] {
+            assert_eq!(parse_decision(bad), Decision::Malformed, "{bad}");
+        }
+        let long = format!(
+            "{{\"act\": true, \"message\": \"{}\"}}",
+            "x".repeat(MAX_PROACTIVE_MESSAGE_CHARS + 1)
+        );
+        assert_eq!(parse_decision(&long), Decision::Malformed);
+    }
+
+    #[test]
+    fn zones_resolve_offsets_and_local_days() {
+        let dec_14_2026_0805_utc = 1_797_235_500_000;
+        let berlin = resolve_zone(Some("Europe/Berlin"), dec_14_2026_0805_utc).unwrap();
+        assert_eq!(berlin.utc_offset_minutes, 60);
+        let (_, time) = local_day_and_time(dec_14_2026_0805_utc, &berlin);
+        assert_eq!(time.to_string(), "09:05");
+        let honolulu = resolve_zone(Some("Pacific/Honolulu"), dec_14_2026_0805_utc).unwrap();
+        let (utc_day, _) = local_day_and_time(dec_14_2026_0805_utc, &ZoneOffset::utc());
+        let (local_day, time) = local_day_and_time(dec_14_2026_0805_utc, &honolulu);
+        assert_eq!((local_day, time.to_string()), (utc_day - 1, "22:05".into()));
+        assert_eq!(resolve_zone(None, 0).unwrap(), ZoneOffset::utc());
+        assert!(resolve_zone(Some("Mars/Olympus"), 0).is_err());
+    }
+}

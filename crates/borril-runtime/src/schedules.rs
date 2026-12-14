@@ -1,11 +1,15 @@
 use crate::actor::now_epoch_ms;
 use crate::context::ActorContext;
+use crate::proactive::is_proactive_schedule;
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
-use crate::store::{DueSchedule, Schedule, ScheduleCreator, ScheduleKind, StoreError};
+use crate::store::{
+    BorrilStore, DueSchedule, Schedule, ScheduleCreator, ScheduleKind, StoreError,
+};
 use crate::tools::ToolHandler;
 use async_trait::async_trait;
 use borril_kernel::{
-    ConcurrencyClass, Envelope, InstanceId, SenderRef, ToolExecutionOutcome, ToolSpec, TrustLevel,
+    ConcurrencyClass, Envelope, FailureCode, InstanceId, SenderRef, ToolExecutionOutcome, ToolSpec,
+    TrustLevel, TurnOutcome,
 };
 use futures::stream::{self, StreamExt};
 use serde_json::{Value, json};
@@ -29,7 +33,13 @@ pub const DEFAULT_MAX_AGENT_SCHEDULES: usize = 32;
 /// Default minimum delay of a wake-up an agent schedules for itself.
 pub const DEFAULT_MIN_AGENT_SCHEDULE_DELAY: Duration = Duration::from_secs(60);
 
+/// How many times a one-off schedule whose turn failed is fired again.
+pub const ONE_OFF_SCHEDULE_RETRIES: u64 = 3;
+/// Delay before the first retry of a failed one-off schedule. Each later retry waits twice as long.
+pub const ONE_OFF_SCHEDULE_RETRY_DELAY: Duration = Duration::from_secs(60);
+
 const MAX_AGENT_MESSAGE_CHARS: usize = 4_000;
+const SCHEDULED_TURN_PREFIX: &str = "turn_sched_";
 const SWEEP_PAGE_SIZE: usize = 64;
 const MAX_CONCURRENT_WAKES: usize = 4;
 
@@ -91,6 +101,69 @@ fn new_schedule_id() -> String {
 
 fn turn_id_for_dispatch(dispatch_id: &str) -> String {
     format!("turn_{}", dispatch_id.replace(':', "_"))
+}
+
+pub(crate) struct ScheduleRetry {
+    schedule_id: String,
+    dispatch_id: String,
+    next_fire_at_ms: u64,
+}
+
+impl ScheduleRetry {
+    pub(crate) async fn apply(self, store: &dyn BorrilStore) {
+        match store
+            .rearm_failed_schedule(
+                &self.schedule_id,
+                &self.dispatch_id,
+                self.next_fire_at_ms,
+                ONE_OFF_SCHEDULE_RETRIES + 1,
+            )
+            .await
+        {
+            Ok(true) => tracing::info!(
+                schedule_id = %self.schedule_id,
+                retry_at_ms = self.next_fire_at_ms,
+                "scheduled turn failed; firing it again later"
+            ),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, schedule_id = %self.schedule_id, "failed scheduled turn not re-armed");
+            }
+        }
+    }
+}
+
+pub(crate) fn retry_for_failed_turn(
+    turn_id: &str,
+    outcome: &TurnOutcome,
+    now_ms: u64,
+) -> Option<ScheduleRetry> {
+    let TurnOutcome::Failed { code, .. } = outcome else {
+        return None;
+    };
+    if matches!(
+        code,
+        FailureCode::Cancelled
+            | FailureCode::UnknownPort
+            | FailureCode::GuardrailHalted
+            | FailureCode::ContentFiltered
+            | FailureCode::PoisonMessage
+    ) {
+        return None;
+    }
+    let (schedule_id, fire_count) = turn_id
+        .strip_prefix(SCHEDULED_TURN_PREFIX)?
+        .rsplit_once('_')?;
+    let fire_count: u64 = fire_count.parse().ok()?;
+    if schedule_id.is_empty() || fire_count == 0 || fire_count > ONE_OFF_SCHEDULE_RETRIES {
+        return None;
+    }
+    let delay = duration_ms(ONE_OFF_SCHEDULE_RETRY_DELAY).saturating_mul(1 << (fire_count - 1).min(16));
+    Some(ScheduleRetry {
+        schedule_id: schedule_id.to_string(),
+        dispatch_id: format!("sched:{schedule_id}:{fire_count}"),
+        next_fire_at_ms: now_ms.saturating_add(delay),
+    })
 }
 
 impl BorrilRuntime {
@@ -159,7 +232,9 @@ impl BorrilRuntime {
     ///
     /// Returns [`RuntimeError::Store`] if the store cannot be read.
     pub async fn schedules(&self, instance_id: &InstanceId) -> Result<Vec<Schedule>, RuntimeError> {
-        Ok(self.store().list_schedules(instance_id).await?)
+        let mut schedules = self.store().list_schedules(instance_id).await?;
+        schedules.retain(|s| !is_proactive_schedule(&s.schedule_id));
+        Ok(schedules)
     }
 
     /// Cancels one of the instance's schedules so it never fires again.
@@ -198,7 +273,14 @@ impl BorrilRuntime {
             }
         };
         stream::iter(due)
-            .map(|firing| async move { deliver_firing(inner, firing).await })
+            .map(|firing| async move {
+                if is_proactive_schedule(&firing.schedule_id) {
+                    inner.deliver_proactive_firing(firing, now_ms).await;
+                    false
+                } else {
+                    deliver_firing(inner, firing).await
+                }
+            })
             .buffer_unordered(MAX_CONCURRENT_WAKES)
             .filter(|delivered| std::future::ready(*delivered))
             .count()
@@ -387,6 +469,7 @@ impl ToolHandler for SchedulingToolHandler {
                     "now": format_rfc3339(now_ms),
                     "schedules": schedules
                         .iter()
+                        .filter(|s| !is_proactive_schedule(&s.schedule_id))
                         .map(|s| describe_schedule(s, now_ms))
                         .collect::<Vec<_>>(),
                 })),

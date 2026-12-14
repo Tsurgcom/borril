@@ -713,4 +713,33 @@ pub trait BorrilStore: Send + Sync {
     ) -> Result<Option<String>, StoreError> {
         Ok(None)
     }
+
+    async fn arm_schedule(&self, _schedule: &Schedule) -> Result<(), StoreError> {
+        Err(StoreError::Db(
+            "this store does not support schedules".into(),
+        ))
+    }
+
+    async fn get_schedule(&self, _schedule_id: &str) -> Result<Option<Schedule>, StoreError> {
+        Ok(None)
+    }
+
+    async fn record_schedule_use(
+        &self,
+        _schedule_id: &str,
+        _period: i64,
+        _limit: u32,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    async fn rearm_failed_schedule(
+        &self,
+        _schedule_id: &str,
+        _dispatch_id: &str,
+        _next_fire_at_ms: u64,
+        _max_fire_count: u64,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
 }

@@ -6,6 +6,7 @@ use crate::actor::{
 use crate::builder::RuntimeBuilder;
 use crate::context::ActorContext;
 use crate::events::AgentEvent;
+use crate::proactive::ProactiveEvent;
 use crate::hooks::{HookHandler, HookSlot};
 use crate::plugin::{LoadedPlugin, Plugin, PluginInfo, expand_plugins, load_plugin};
 use crate::session::Session;
@@ -44,7 +45,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{
-    Mutex, Notify, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock, Semaphore, mpsc, oneshot,
+    Mutex, Notify, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock, Semaphore, broadcast, mpsc,
+    oneshot,
 };
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -222,6 +224,8 @@ pub(crate) struct RuntimeInner {
     pub(crate) proxied_interactions: ProxiedInteractionMap,
     session_approved_tools: Arc<StdMutex<HashMap<String, HashSet<String>>>>,
     subagent_semaphores: Arc<StdMutex<HashMap<String, Arc<Semaphore>>>>,
+    pub(crate) proactive_events: broadcast::Sender<ProactiveEvent>,
+    pub(crate) proactive_in_flight: StdMutex<HashSet<String>>,
 }
 
 impl RuntimeInner {
@@ -510,7 +514,23 @@ impl RuntimeInner {
         }
     }
 
-    async fn send_command_with_retry<F>(
+    pub(crate) async fn template_spec(&self, template_id: &str) -> Option<Arc<TemplateSpec>> {
+        self.templates
+            .read()
+            .await
+            .get(template_id)
+            .map(|e| e.spec.clone())
+    }
+
+    pub(crate) fn instance_timezone(
+        &self,
+        _instance_id: &InstanceId,
+        template: &TemplateSpec,
+    ) -> Option<String> {
+        template.time.timezone.clone()
+    }
+
+    pub(crate) async fn send_command_with_retry<F>(
         self: &Arc<Self>,
         instance_id: &InstanceId,
         make_cmd: F,
@@ -635,7 +655,16 @@ impl RuntimeInner {
         let initial_guard = residency_gate.clone().read_owned().await;
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
-        let events = EventBus::new();
+        let events = EventBus::with_observer(crate::actor::turn_observer(
+            instance_id.clone(),
+            Arc::downgrade(self),
+        ));
+        let arm_proactive = state
+            .template
+            .time
+            .proactive
+            .is_some()
+            .then(|| state.template.clone());
         let sub = events.subscribe();
         let agent_sub = events.subscribe_agent_events();
         let live_turn = Arc::new(StdMutex::new(None));
@@ -684,6 +713,10 @@ impl RuntimeInner {
             cmd_rx,
             ctrl_rx,
         ));
+
+        if let Some(template) = arm_proactive {
+            self.arm_proactive(instance_id, &template).await;
+        }
 
         Ok((cmd_tx, initial_guard, sub, agent_sub))
     }
@@ -955,6 +988,8 @@ impl BorrilRuntime {
                     proxied_interactions: Arc::new(StdMutex::new(HashMap::new())),
                     session_approved_tools: Arc::new(StdMutex::new(HashMap::new())),
                     subagent_semaphores: Arc::new(StdMutex::new(HashMap::new())),
+                    proactive_events: crate::proactive::proactive_channel(),
+                    proactive_in_flight: StdMutex::new(HashSet::new()),
                 }
             }),
         };
