@@ -1,7 +1,7 @@
 use crate::actor::{
     ActiveStreamTask, EventBus, ModelStreamParams, SharedProviderSession, SpeculativeMap,
     clear_speculative_reads, now_epoch_ms, run_tool_batch_with_speculative,
-    spawn_model_stream_task,
+    run_tool_batch_within_budget, spawn_model_stream_task,
 };
 use crate::compaction::{CachedCompactionError, run_cached_compaction, run_compaction_summary};
 use crate::context::ActorContext;
@@ -740,6 +740,9 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                     });
                 }
                 Effect::ExecuteToolBatch { batch_id, calls } => {
+                    let budget_deadline = state
+                        .turn_budget_deadline_ms()
+                        .map(|deadline_ms| (subagent_id.clone(), deadline_ms));
                     let tool_cancel = child_cancel.child_token();
                     active_tool_cancel = Some(tool_cancel.clone());
                     let spec_c = speculative_cancel.clone();
@@ -761,7 +764,8 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                     let telemetry_c = telemetry.clone();
                     let tx = internal_tx.clone();
                     let spec_map = speculative_reads.clone();
-                    tokio::spawn(async move {
+                    let budget_tx = tx.clone();
+                    tokio::spawn(run_tool_batch_within_budget(
                         run_tool_batch_with_speculative(
                             batch_id,
                             calls,
@@ -774,9 +778,11 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                             spec_map,
                             spec_c,
                             tx,
-                        )
-                        .await;
-                    });
+                        ),
+                        batch_id,
+                        budget_deadline,
+                        budget_tx,
+                    ));
                 }
                 Effect::CancelToolBatch { .. } => {
                     speculative_cancel.cancel();

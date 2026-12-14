@@ -175,6 +175,11 @@ pub enum KernelEvent {
         outcome: ToolExecutionOutcome,
         now_ms: u64,
     },
+    TimeBudgetElapsed {
+        turn_id: String,
+        batch_id: u64,
+        now_ms: u64,
+    },
     PortGateResult {
         turn_id: String,
         generation: u64,

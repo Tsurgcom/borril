@@ -2785,6 +2785,9 @@ async fn drive_effects(
                     .as_ref()
                     .map(|t| t.turn_id.clone())
                     .unwrap_or_default();
+                let budget_deadline = state
+                    .turn_budget_deadline_ms()
+                    .map(|deadline_ms| (turn_id.clone(), deadline_ms));
                 let step_index = state
                     .active_turn
                     .as_ref()
@@ -2833,7 +2836,8 @@ async fn drive_effects(
                 let fatal_tx = internal_tx.clone();
                 let spec_map = exec.speculative_reads.clone();
 
-                let handle = tokio::spawn(async move {
+                let budget_tx = tx.clone();
+                let handle = tokio::spawn(run_tool_batch_within_budget(
                     run_tool_batch_with_speculative_opts(
                         batch_id,
                         calls,
@@ -2848,9 +2852,11 @@ async fn drive_effects(
                         tx,
                         Some(fatal_tx),
                         batch_opts,
-                    )
-                    .await;
-                });
+                    ),
+                    batch_id,
+                    budget_deadline,
+                    budget_tx,
+                ));
                 exec.active_tool_handle = Some(handle);
             }
             Effect::CancelToolBatch { .. } => {
@@ -3123,6 +3129,43 @@ pub(crate) async fn run_tool_batch_with_speculative(
         ToolBatchOptions::default(),
     )
     .await;
+}
+
+async fn wait_until_epoch_ms(deadline_ms: u64) -> u64 {
+    loop {
+        let now_ms = now_epoch_ms();
+        if now_ms >= deadline_ms {
+            return now_ms;
+        }
+        tokio::time::sleep(Duration::from_millis(deadline_ms - now_ms)).await;
+    }
+}
+
+pub(crate) async fn run_tool_batch_within_budget(
+    batch: impl Future<Output = ()>,
+    batch_id: u64,
+    budget_deadline: Option<(String, u64)>,
+    tx: mpsc::Sender<KernelEvent>,
+) {
+    let Some((turn_id, deadline_ms)) = budget_deadline else {
+        batch.await;
+        return;
+    };
+    tokio::pin!(batch);
+    tokio::select! {
+        biased;
+        () = &mut batch => {}
+        now_ms = wait_until_epoch_ms(deadline_ms) => {
+            let _ = tx
+                .send(KernelEvent::TimeBudgetElapsed {
+                    turn_id,
+                    batch_id,
+                    now_ms,
+                })
+                .await;
+            batch.await;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

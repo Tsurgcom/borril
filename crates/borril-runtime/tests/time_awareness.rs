@@ -13,8 +13,8 @@ use borril_runtime::{
     VaultEntry,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -323,14 +323,9 @@ async fn agents_reject_unknown_zones_and_out_of_bounds_settings() {
     );
 }
 
-/// Waits before answering.
+/// Takes no arguments.
 #[derive(serde::Deserialize, JsonSchema)]
 struct WaitArgs {}
-
-async fn slow(_args: WaitArgs, _cx: ToolCx) -> Result<String, ToolError> {
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    Ok("waited".into())
-}
 
 async fn quick(_args: WaitArgs, _cx: ToolCx) -> Result<String, ToolError> {
     Ok("done".into())
@@ -339,7 +334,6 @@ async fn quick(_args: WaitArgs, _cx: ToolCx) -> Result<String, ToolError> {
 fn budget_agent(budget: Duration) -> AgentDef {
     AgentDef::new("worker")
         .model("scripted/model")
-        .with_tool(tool_fn("slow", slow))
         .with_tool(tool_fn("quick", quick))
         .time(TimeSettings {
             timestamps: false,
@@ -375,11 +369,25 @@ async fn tool_results_carry_the_turn_budget() {
 }
 
 #[tokio::test]
-async fn a_turn_out_of_time_answers_with_what_it_has() {
+async fn a_tool_still_running_when_the_budget_expires_is_stopped() {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let seen = cancelled.clone();
+    let stuck = tool_fn("stuck", move |_args: WaitArgs, cx: ToolCx| {
+        let seen = seen.clone();
+        async move {
+            tokio::select! {
+                () = cx.cancel.cancelled() => {
+                    seen.store(true, Ordering::SeqCst);
+                    Ok::<_, ToolError>("cancelled".to_string())
+                }
+                () = tokio::time::sleep(Duration::from_secs(30)) => Ok("finished".to_string()),
+            }
+        }
+    });
     let provider = Arc::new(ScriptedProvider::new(
         "scripted",
         vec![
-            call("c1", "slow"),
+            call("c1", "stuck"),
             vec![
                 ProviderEvent::TextDelta("Partial answer.".into()),
                 ProviderEvent::ToolCallReady {
@@ -397,23 +405,29 @@ async fn a_turn_out_of_time_answers_with_what_it_has() {
     ));
     let rt = BorrilRuntime::builder()
         .provider(provider.clone())
-        .agent(budget_agent(Duration::from_secs(1)))
+        .agent(budget_agent(Duration::from_secs(1)).with_tool(stuck))
         .build()
         .await
         .unwrap();
+    let started = Instant::now();
     let result = rt.session("worker", "u1").run("go").await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
     assert!(
         matches!(result.outcome, TurnOutcome::Completed { .. }),
         "{:?}",
         result.outcome
     );
     assert_eq!(result.text, "Partial answer.");
+    assert!(cancelled.load(Ordering::SeqCst));
     let requests = provider.seen_requests();
     assert_eq!(requests.len(), 2);
     let results = tool_results(&requests[1]);
     assert_eq!(results.len(), 1);
     let text = results[0].as_str().unwrap();
-    assert!(text.starts_with("waited\n\n[time: "), "{text}");
+    assert!(
+        text.starts_with("Stopped: this turn used up its time budget while the tool was running."),
+        "{text}"
+    );
     assert!(text.ends_with(" used, 0s left]"), "{text}");
     assert!(
         notices(&requests[1])
@@ -422,6 +436,7 @@ async fn a_turn_out_of_time_answers_with_what_it_has() {
         "{:?}",
         notices(&requests[1])
     );
+    rt.shutdown().await;
 }
 
 #[tokio::test]

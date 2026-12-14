@@ -4695,3 +4695,156 @@ fn invariant_18d_a_redelivered_turn_keeps_the_time_it_already_used() {
     let (state, _) = redeliver(&crashed, envelope, start + 5_000, start + 9_000);
     assert_eq!(state.active_turn.as_ref().unwrap().time_used_ms(), 0);
 }
+
+#[test]
+fn invariant_18e_tools_running_when_the_budget_expires_are_stopped() {
+    let mut state = budget_state(std::time::Duration::from_secs(600));
+    let start = 2_000_000;
+    let effects = step(
+        &mut state,
+        pop_in(timed_envelope("t1", "Work", start), None),
+    );
+    let (req, _) = model_request_of(&effects);
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            request_id: req,
+            response: tool_response(vec![
+                PendingToolCall::new("fast", "check_sympy", json!({})),
+                PendingToolCall::new("slow", "check_sympy", json!({})),
+                PendingToolCall::new("ask", "propose_plan", json!({})),
+            ]),
+            now_ms: start + 10_000,
+        },
+    );
+    let batch_id = first_batch_id(&effects);
+    let effects = step(&mut state, KernelEvent::ToolCallsPersisted { batch_id });
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::ExecuteToolBatch { .. }))
+    );
+    assert_eq!(state.turn_budget_deadline_ms(), Some(start + 600_000));
+    step(
+        &mut state,
+        KernelEvent::ToolCallFinished {
+            batch_id,
+            call_id: "fast".into(),
+            outcome: ToolExecutionOutcome::Ok {
+                content: json!("fast done"),
+                raw_byte_len: 9,
+                profile_patch: None,
+            },
+            now_ms: start + 20_000,
+        },
+    );
+    step(
+        &mut state,
+        KernelEvent::ToolCallFinished {
+            batch_id,
+            call_id: "ask".into(),
+            outcome: ToolExecutionOutcome::Suspend {
+                interaction: PendingInteraction {
+                    interaction_id: "approve".into(),
+                    kind: "approval".into(),
+                    prompt: "ok?".into(),
+                    payload: json!({}),
+                    on_steer: OnSteerPolicy::Keep,
+                },
+            },
+            now_ms: start + 30_000,
+        },
+    );
+
+    for event in [
+        KernelEvent::TimeBudgetElapsed {
+            turn_id: "t1".into(),
+            batch_id,
+            now_ms: start + 599_000,
+        },
+        KernelEvent::TimeBudgetElapsed {
+            turn_id: "t1".into(),
+            batch_id: batch_id + 1,
+            now_ms: start + 700_000,
+        },
+        KernelEvent::TimeBudgetElapsed {
+            turn_id: "other".into(),
+            batch_id,
+            now_ms: start + 700_000,
+        },
+    ] {
+        assert!(step(&mut state, event).is_empty());
+        assert!(matches!(
+            state.active_turn.as_ref().unwrap().phase,
+            TurnPhase::ExecutingTools { .. }
+        ));
+    }
+
+    let effects = step(
+        &mut state,
+        KernelEvent::TimeBudgetElapsed {
+            turn_id: "t1".into(),
+            batch_id,
+            now_ms: start + 600_000,
+        },
+    );
+    assert!(effects.contains(&Effect::CancelToolBatch { batch_id }));
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::EmitHostEvent(HostEvent::ToolFinished { call_id, is_error: true, .. })
+            if call_id == "slow"
+    )));
+    assert!(!effects.iter().any(|e| matches!(
+        e,
+        Effect::PersistSuspension { .. } | Effect::ExecuteToolBatch { .. }
+    )));
+    assert!(state.suspended.is_none());
+    let (req, request) = model_request_of(&effects);
+    assert_eq!(
+        tool_result_texts(&request),
+        vec![
+            json!("fast done\n\n[time: 10m used, 0s left]"),
+            json!(
+                "Stopped: this turn used up its time budget while the tool was running. It may have partly run.\n\n[time: 10m used, 0s left]"
+            ),
+            json!("Not run: this turn had used up its time budget.\n\n[time: 10m used, 0s left]"),
+        ]
+    );
+    assert!(matches!(
+        state.active_turn.as_ref().unwrap().phase,
+        TurnPhase::CallingModel {
+            is_final_completion: true,
+            ..
+        }
+    ));
+    assert!(notices(&state).iter().any(|n| n.contains("time budget")));
+
+    let late = step(
+        &mut state,
+        KernelEvent::ToolCallFinished {
+            batch_id,
+            call_id: "slow".into(),
+            outcome: ToolExecutionOutcome::Error {
+                message: "Cancelled during execution".into(),
+            },
+            now_ms: start + 600_400,
+        },
+    );
+    assert!(late.is_empty());
+
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            request_id: req,
+            response: text_response("Here is what I found before time ran out."),
+            now_ms: start + 610_000,
+        },
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::CommitTurn {
+            outcome: TurnOutcome::Completed { .. },
+            ..
+        }
+    )));
+}

@@ -92,6 +92,11 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             observe_clock(state, now_ms);
             handle_tool_call_finished(state, batch_id, call_id, outcome)
         }
+        KernelEvent::TimeBudgetElapsed {
+            turn_id,
+            batch_id,
+            now_ms,
+        } => handle_time_budget_elapsed(state, &turn_id, batch_id, now_ms),
         KernelEvent::SuspensionPersisted { interaction_id } => {
             handle_suspension_persisted(state, interaction_id)
         }
@@ -127,16 +132,8 @@ fn observe_clock(state: &mut InstanceState, now_ms: u64) {
     }
 }
 
-fn turn_budget_ms(state: &InstanceState) -> Option<u64> {
-    state
-        .template
-        .time
-        .turn_budget
-        .map(|b| u64::try_from(b.as_millis()).unwrap_or(u64::MAX))
-}
-
 fn time_budget_exhausted(state: &InstanceState) -> bool {
-    match (turn_budget_ms(state), state.active_turn.as_ref()) {
+    match (state.turn_budget_ms(), state.active_turn.as_ref()) {
         (Some(budget), Some(turn)) => turn.time_used_ms() >= budget,
         _ => false,
     }
@@ -298,6 +295,8 @@ const FINAL_COMPLETION_TOOL_REFUSAL: &str =
 const TIME_BUDGET_NOTICE: &str = "This turn has used up its time budget. Do not call any more tools. Reply to the user now with your best answer from what you already have, and say briefly what is left undone.";
 
 const TIME_BUDGET_TOOL_REFUSAL: &str = "Not run: this turn had used up its time budget.";
+
+const TIME_BUDGET_TOOL_STOPPED: &str = "Stopped: this turn used up its time budget while the tool was running. It may have partly run.";
 
 fn model_request(
     state: &InstanceState,
@@ -660,7 +659,7 @@ fn push_tool_result(
             turn.tainted = true;
         }
     }
-    let stamp = turn_budget_ms(state).and_then(|budget| {
+    let stamp = state.turn_budget_ms().and_then(|budget| {
         state
             .active_turn
             .as_ref()
@@ -1623,6 +1622,68 @@ fn handle_tool_call_finished(
         return effects;
     }
 
+    effects.extend(try_settle_tool_batch(state, batch_id));
+    effects
+}
+
+fn handle_time_budget_elapsed(
+    state: &mut InstanceState,
+    turn_id: &str,
+    batch_id: u64,
+    now_ms: u64,
+) -> Vec<Effect> {
+    let executing = state.active_turn.as_ref().is_some_and(|turn| {
+        turn.turn_id == turn_id
+            && matches!(
+                turn.phase,
+                TurnPhase::ExecutingTools { batch_id: active, .. } if active == batch_id
+            )
+    });
+    if !executing {
+        return Vec::new();
+    }
+    observe_clock(state, now_ms);
+    if !time_budget_exhausted(state) {
+        return Vec::new();
+    }
+
+    let template = state.template.clone();
+    let turn = state.active_turn.as_mut().unwrap();
+    let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase else {
+        return Vec::new();
+    };
+    let mut effects = Vec::new();
+    if slots.iter().any(ToolCallSlot::is_running) {
+        effects.push(Effect::CancelToolBatch { batch_id });
+    }
+    for slot in slots.iter_mut() {
+        let (call, text) = match slot {
+            ToolCallSlot::Settled(_) => continue,
+            ToolCallSlot::Running(call) => {
+                let tool_name = resolve_call_policy(&template, call)
+                    .map_or_else(|_| call.tool_name.clone(), |resolved| resolved.name);
+                effects.push(Effect::EmitHostEvent(HostEvent::ToolFinished {
+                    turn_id: turn_id.to_string(),
+                    call_id: call.call_id.clone(),
+                    tool_name,
+                    is_error: true,
+                }));
+                (call, TIME_BUDGET_TOOL_STOPPED)
+            }
+            ToolCallSlot::AwaitingResume { call, .. } => (call, TIME_BUDGET_TOOL_REFUSAL),
+        };
+        let stopped = ToolCallResult {
+            call_id: call.call_id.clone(),
+            tool_name: call.tool_name.clone(),
+            content: json!(text),
+            is_error: true,
+            trust: TrustLevel::Trusted,
+            denial_source: Some(DenialSource::Policy),
+            raw_byte_len: text.len(),
+        };
+        *slot = ToolCallSlot::Settled(stopped);
+    }
+    turn.activity_generation += 1;
     effects.extend(try_settle_tool_batch(state, batch_id));
     effects
 }

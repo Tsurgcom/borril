@@ -506,6 +506,14 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                         generation,
                     }
                 }
+                18 if !known_batches.is_empty() => {
+                    let (bid, _) = known_batches.last().unwrap();
+                    KernelEvent::TimeBudgetElapsed {
+                        turn_id: format!("t{turn_counter}"),
+                        batch_id: *bid,
+                        now_ms: now_ms + rng.range(3_000) as u64,
+                    }
+                }
                 _ => KernelEvent::IdleTimerFired { now_ms },
             };
 

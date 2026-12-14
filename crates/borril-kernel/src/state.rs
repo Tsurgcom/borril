@@ -346,6 +346,22 @@ pub struct InstanceState {
 }
 
 impl InstanceState {
+    pub fn turn_budget_ms(&self) -> Option<u64> {
+        self.template
+            .time
+            .turn_budget
+            .map(|b| u64::try_from(b.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    pub fn turn_budget_deadline_ms(&self) -> Option<u64> {
+        let budget = self.turn_budget_ms()?;
+        let turn = self.active_turn.as_ref()?;
+        Some(
+            turn.started_at_ms
+                .saturating_add(budget.saturating_sub(turn.time_used_before_ms)),
+        )
+    }
+
     pub fn new(
         id: InstanceId,
         template: Arc<TemplateSpec>,
