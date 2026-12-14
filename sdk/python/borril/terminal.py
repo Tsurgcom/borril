@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from typing import Any, Optional, TextIO
 
@@ -28,6 +29,17 @@ _YELLOW = "\033[33m"
 _CYAN = "\033[36m"
 _BOLD = "\033[1m"
 
+_ESCAPE_SEQUENCE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])"
+)
+_CONTROL = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def strip_controls(text: str) -> str:
+    return _CONTROL.sub("", _ESCAPE_SEQUENCE.sub("", text))
+
 
 def _use_color(out: TextIO) -> bool:
     if os.environ.get("NO_COLOR"):
@@ -47,7 +59,7 @@ def _json(value: Any) -> str:
 
 def _short(value: Any, limit: int) -> str:
     text = value if isinstance(value, str) else _json(value)
-    text = " ".join(text.split())
+    text = " ".join(strip_controls(text).split())
     if len(text) > limit:
         return text[: limit - 1] + "…"
     return text
@@ -56,6 +68,11 @@ def _short(value: Any, limit: int) -> str:
 def format_call(name: str, args: dict[str, Any], limit: int = 120) -> str:
     parts = [f"{k}={_short(_json(v), 60)}" for k, v in args.items()]
     return _short(f"{name}({', '.join(parts)})", limit)
+
+
+def _full_call(name: str, args: dict[str, Any]) -> str:
+    parts = [f"{k}={_json(v)}" for k, v in args.items()]
+    return strip_controls(f"{name}({', '.join(parts)})")
 
 
 def format_usage(usage: Optional[Usage], cost: Optional[Cost]) -> str:
@@ -127,12 +144,12 @@ class TerminalPrinter:
         if isinstance(event, ReasoningDelta):
             if self.reasoning and event.text:
                 self._enter("reasoning")
-                self.write(self.style(event.text, _DIM, _ITALIC))
+                self.write(self.style(strip_controls(event.text), _DIM, _ITALIC))
         elif isinstance(event, TextDelta):
             if event.text:
                 self._enter("text")
                 self._text_seen = True
-                self.write(event.text)
+                self.write(strip_controls(event.text))
         elif isinstance(event, ToolCall):
             if self.tools:
                 self.line(
@@ -159,7 +176,7 @@ class TerminalPrinter:
         elif isinstance(event, TurnCompleted):
             if not self._text_seen and event.text:
                 self._enter("text")
-                self.write(event.text)
+                self.write(strip_controls(event.text))
             self.end_line()
             if self.usage:
                 summary = format_usage(event.usage, event.cost)
@@ -167,7 +184,11 @@ class TerminalPrinter:
                     self.line(self.style(summary, _DIM))
             self._mode = None
         elif isinstance(event, TurnFailed):
-            self.line(self.style(f"error ({event.code}): {event.detail}", _RED))
+            self.line(
+                self.style(
+                    f"error ({event.code}): {strip_controls(str(event.detail))}", _RED
+                )
+            )
         elif isinstance(event, Suspended):
             self.line(self.style(f"⏸ {describe_suspension(event)}", _YELLOW))
 
@@ -176,11 +197,13 @@ def describe_suspension(event: Suspended) -> str:
     payload = event.payload if isinstance(event.payload, dict) else {}
     tool_name = payload.get("tool") or payload.get("tool_name")
     args = payload.get("args")
-    call = format_call(str(tool_name), args if isinstance(args, dict) else {})
+    call = _full_call(str(tool_name), args if isinstance(args, dict) else {})
     if tool_name and event.kind == "tool_approval":
         return f"Allow {call}?"
+    if tool_name and event.prompt:
+        return f"{strip_controls(event.prompt)}\n  {call}"
     if event.prompt:
-        return event.prompt
+        return strip_controls(event.prompt)
     if tool_name:
         return f"approval needed to run {call}"
     if event.payload not in (None, {}):
@@ -190,10 +213,10 @@ def describe_suspension(event: Suspended) -> str:
 
 def _user_text(payload: Any) -> str:
     if isinstance(payload, dict) and set(payload) == {"message"}:
-        return str(payload["message"])
+        return strip_controls(str(payload["message"]))
     if isinstance(payload, str):
-        return payload
-    return _json(payload)
+        return strip_controls(payload)
+    return strip_controls(_json(payload))
 
 
 def print_history(printer: TerminalPrinter, entries: list[dict[str, Any]]) -> None:
@@ -216,10 +239,10 @@ def print_history(printer: TerminalPrinter, entries: list[dict[str, Any]]) -> No
                 printer.style("> ", _BOLD, _CYAN) + _user_text(body.get("payload"))
             )
         elif tag == "AssistantText":
-            printer.line(str(body.get("text") or "") + suffix)
+            printer.line(strip_controls(str(body.get("text") or "")) + suffix)
         elif tag == "AssistantToolCalls":
             if body.get("text"):
-                printer.line(str(body["text"]))
+                printer.line(strip_controls(str(body["text"])))
             for call in body.get("calls") or []:
                 if not isinstance(call, dict):
                     continue
@@ -247,4 +270,6 @@ def print_history(printer: TerminalPrinter, entries: list[dict[str, Any]]) -> No
                     + printer.style(_short(body.get("content"), 160), _DIM)
                 )
         elif tag == "SystemNotice":
-            printer.line(printer.style(f"· {body.get('text', '')}", _DIM))
+            printer.line(
+                printer.style(f"· {strip_controls(str(body.get('text', '')))}", _DIM)
+            )

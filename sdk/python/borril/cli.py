@@ -32,7 +32,7 @@ from .agent import Agent, Session, _collect, _slugify
 from .client import BorrilClient, _find_borrild_bin
 from .events import Suspended, TurnFailed, TurnReply
 from .repl import _sigint
-from .terminal import TerminalPrinter
+from .terminal import TerminalPrinter, strip_controls
 from .types import (
     BorrilRpcError,
     BorrilSuspendedError,
@@ -341,7 +341,9 @@ def _cmd_run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             usage=_plain(outcome.usage),
             cost=_plain(outcome.cost),
         )
-        err.write(f"borril: turn failed ({outcome.code}): {outcome.detail}\n")
+        err.write(
+            f"borril: turn failed ({outcome.code}): {strip_controls(str(outcome.detail))}\n"
+        )
     elif isinstance(outcome, Suspended):
         code = EXIT_SUSPENDED
         report.update(
