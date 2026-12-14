@@ -539,6 +539,19 @@ def _source_list(entries: Any) -> list[Any]:
     return list(entries)
 
 
+def _reread(entries: list[Any]) -> list[Any]:
+    out: list[Any] = []
+    for entry in entries:
+        path = getattr(entry, "_path", None)
+        if isinstance(entry, Skill) and path is not None:
+            out.append(Skill.from_path(path))
+        elif isinstance(entry, Plugin) and path is not None:
+            out.append(Plugin.from_path(path))
+        else:
+            out.append(entry)
+    return out
+
+
 class Agent:
     """A persistent agent with its own model, instructions, tools and skills.
 
@@ -721,10 +734,11 @@ class Agent:
         Registers the agent's providers, tools, skills and plugins, then
         creates its template. `async with Agent(...)` calls this for you.
 
-        Skills and plugins given as paths are read from disk again here,
-        and again whenever the client reconnects to the daemon, so edits
-        made since are registered. `Skill` and `Plugin` objects built in
-        code are registered as they are.
+        Skills and plugins given as paths, or loaded with `Skill.from_path`
+        or `Plugin.from_path`, are read from disk again here and whenever
+        the client reconnects to the daemon, so edits made since are
+        registered. `Skill` and `Plugin` objects built in code are
+        registered as they are.
 
         Against a daemon that is already running, skills and plugins that
         changed since it last saw them are registered as new versions, and
@@ -743,9 +757,9 @@ class Agent:
                 template.
         """
         self.skills, self.pinned_skills = resolve_skills(
-            self._skill_sources, self._pinned_skill_sources
+            _reread(self._skill_sources), _reread(self._pinned_skill_sources)
         )
-        self.plugins = resolve_plugins(self._plugin_sources)
+        self.plugins = resolve_plugins(_reread(self._plugin_sources))
         for prov in self._providers:
             self.client.add_provider(prov)
         for t in self.tools:

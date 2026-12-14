@@ -450,13 +450,7 @@ class BorrilClient:
         if self._plugin_contents.get(plugin.name) != content:
             self._plugin_contents[plugin.name] = content
             self._plugins_sent.discard(plugin.name)
-        previous = self._plugins.get(plugin.name)
         self._plugins[plugin.name] = plugin
-        if previous is not None and previous is not plugin:
-            kept = {t.name for t in plugin.tools}
-            for t in previous.tools:
-                if t.name not in kept and self._tools.get(t.name) is t:
-                    del self._tools[t.name]
         for t in plugin.tools:
             self._tools[t.name] = t
         for sk in [*plugin.skills, *plugin.pinned_skills]:

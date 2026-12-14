@@ -106,9 +106,10 @@ class Plugin:
         `plugin.py` is imported as a regular module, so it runs with the
         host's permissions. Load only plugins you trust.
 
-        The plugin remembers its directory. When a client reconnects to the
-        daemon it loads the plugin from there again, importing `plugin.py`
-        anew, so edits made since are registered as a new version.
+        The plugin remembers its directory. An `Agent` loads it from there
+        again when it starts, and a client when it reconnects to the
+        daemon, importing `plugin.py` anew, so edits made since are
+        registered as a new version.
 
         Args:
             path: The plugin directory.

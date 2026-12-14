@@ -525,7 +525,10 @@ class TestReconnectRereadsSkillAndPluginPaths(unittest.IsolatedAsyncioTestCase):
                 agent = Agent(
                     model="anthropic_mock/claude-sonnet-4-5",
                     name="rereader",
-                    pinned_skills=[root / "pinned", inline],
+                    pinned_skills=[
+                        Skill.from_path(root / "pinned" / "house-style"),
+                        inline,
+                    ],
                     plugins=[root / "notes"],
                     idle_evict_ms=600_000,
                     socket=sock,

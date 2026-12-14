@@ -522,8 +522,8 @@ class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
                     model="anthropic_mock/claude-sonnet-4-5",
                     name="noter",
                     skills=[root / "skills"],
-                    pinned_skills=[root / "pinned"],
-                    plugins=[root / "notes"],
+                    pinned_skills=[Skill.from_path(root / "pinned" / "house-style")],
+                    plugins=[Plugin.from_path(root / "notes")],
                     provider=mock_provider(mock_llm),
                     client=client,
                 )

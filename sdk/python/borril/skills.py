@@ -111,9 +111,9 @@ class Skill:
         limits match Borril's Rust loader. The frontmatter parser handles
         plain, quoted and block scalars but is not a full YAML parser.
 
-        The skill remembers its directory. When a client reconnects to the
-        daemon it reads the skill from there again, so edits made since are
-        registered as a new version.
+        The skill remembers its directory. An `Agent` reads it from there
+        again when it starts, and a client when it reconnects to the
+        daemon, so edits made since are registered as a new version.
 
         Text files under `assets/` and `references/` become the skill's
         resources, with the same rules as Borril's Rust loader: files ending
