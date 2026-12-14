@@ -813,17 +813,23 @@ class BorrilClient:
     async def register_skill(self, skill: Skill) -> dict[str, Any]:
         """Registers a skill with the connected daemon.
 
-        Registering the same skill again is a no-op.
+        Registering the same skill again does nothing. A changed skill under
+        the same name becomes a new version: templates registered afterwards
+        use it, and templates registered before keep the version they were
+        registered with. Sessions already loaded keep theirs until they
+        hibernate.
 
         Args:
             skill: The skill. Templates refer to it by `skill.name`.
 
         Returns:
-            The daemon's reply, with the skill's `id` and `sha256`.
+            The daemon's reply, with the skill's `id`, the `sha256` of its
+            instructions, the `digest` of the whole version and whether it
+            `changed` the current version.
 
         Raises:
-            BorrilRpcError: A different skill is already registered under
-                the same name.
+            BorrilRpcError: The daemon rejected the skill, for example because
+                a resource path is invalid.
         """
         self._skills[skill.name] = skill
         return await self._rpc("registry.register_skill", skill.to_wire())
@@ -838,7 +844,11 @@ class BorrilClient:
         """Registers a plugin, with its tools and skills, on the connected daemon.
 
         A plugin is sent once per connection: registering it again, for
-        example from a second agent sharing this client, does nothing.
+        example from a second agent sharing this client, does nothing. A
+        plugin that changed since the daemon last saw it, such as one loaded
+        again from an edited directory by a new client, becomes a new
+        version: templates registered afterwards enable it, and templates
+        and sessions loaded before keep the version they have.
 
         Args:
             plugin: The plugin. Templates enable it by `plugin.name`.
@@ -850,7 +860,8 @@ class BorrilClient:
             ValueError: A different plugin with the same name was already
                 added to this client.
             BorrilRpcError: The daemon rejected a tool, a skill or the plugin,
-                for example because a different plugin has that name.
+                for example because a plugin built into the daemon or loaded
+                from WebAssembly has that name.
         """
         self.add_plugin(plugin)
         if plugin.name in self._plugins_sent:

@@ -685,6 +685,12 @@ class Agent:
         Registers the agent's providers, tools, skills and plugins, then
         creates its template. `async with Agent(...)` calls this for you.
 
+        Against a daemon that is already running, skills and plugins that
+        changed since it last saw them are registered as new versions, and
+        the template replaces the previous one under the same name, so new
+        sessions use the new versions. Sessions the daemon still holds
+        loaded keep the versions they started with until they hibernate.
+
         Returns:
             The agent itself.
 

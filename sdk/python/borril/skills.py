@@ -45,9 +45,15 @@ class Skill:
     not put in the prompt: when the model loads the skill it sees their
     paths, and it reads one with the built-in `read_skill_resource` tool.
 
-    A skill is immutable once registered with a daemon: registering a
-    different body or version under the same name fails until that daemon
-    restarts.
+    Registering a changed skill under the same name, for example after
+    editing its `SKILL.md`, adds a new version on the daemon instead of
+    changing the old one. Agents started afterwards use the new version.
+    A session already loaded in the daemon keeps the versions it loaded
+    with until it hibernates. Instructions the model already loaded with
+    `load_skill` stay in the conversation as they were. A pinned skill is
+    part of the prompt prefix, so a session first sees its new version
+    when it loads again after hibernating. Earlier messages are never
+    rewritten, but that one request can't reuse the cached prefix.
 
     Args:
         name: Identifier the model uses to load the skill.

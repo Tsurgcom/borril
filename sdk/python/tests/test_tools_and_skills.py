@@ -1,18 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import signal
 import tempfile
 import threading
 import unittest
+import uuid
 from pathlib import Path
 from typing import Annotated, Optional
 
-from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
+from test_borril_uds_e2e import BORRILD_BIN, MockSseServer, spawn_borrild
 
 from borril import (
     Agent,
     BorrilClient,
     Concurrency,
+    Plugin,
     ProviderSpec,
     Skill,
     Tool,
@@ -404,6 +408,95 @@ class TestAgentSkillsOverStdio(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("Fill in PDF forms.", last)
             finally:
                 await mock_llm.stop()
+
+
+class TestEditedSkillsAgainstOneSocketDaemon(unittest.IsolatedAsyncioTestCase):
+    async def test_a_restarted_agent_registers_edited_skills_as_new_versions(
+        self,
+    ) -> None:
+        mock_llm = MockSseServer(
+            [
+                text_reply("One."),
+                tool_use("toolu_v2", "load_skill", {"skill_id": "guide"}),
+                text_reply("Two."),
+                text_reply("Three."),
+            ]
+        )
+        await mock_llm.start()
+        sock = Path(tempfile.gettempdir()) / f"borril_skillver_{uuid.uuid4().hex}.sock"
+        proc = await spawn_borrild(sock)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+
+                def write(version: str) -> None:
+                    for path, text in {
+                        "skills/guide/SKILL.md": "---\nname: guide\n"
+                        f"description: Guides.\n---\nLAZY-{version}",
+                        "pinned/house-style/SKILL.md": "---\nname: house-style\n"
+                        f"description: Style.\n---\nPINNED-{version}",
+                        "notes/INSTRUCTIONS.md": f"NOTES-{version}",
+                        "notes/skills/note-tips/SKILL.md": "---\nname: note-tips\n"
+                        f"description: Note tips.\n---\nTIPS-{version}",
+                    }.items():
+                        (root / path).parent.mkdir(parents=True, exist_ok=True)
+                        (root / path).write_text(text, encoding="utf-8")
+
+                def agent() -> Agent:
+                    return Agent(
+                        model="anthropic_mock/claude-sonnet-4-5",
+                        name="versioned-writer",
+                        skills=[root / "skills"],
+                        pinned_skills=[root / "pinned"],
+                        plugins=[root / "notes"],
+                        idle_evict_ms=600_000,
+                        socket=sock,
+                        provider=ProviderSpec(
+                            id="anthropic_mock",
+                            kind="anthropic",
+                            base_url=mock_llm.base_url,
+                            api_key="sk-mock",
+                        ),
+                    )
+
+                write("v1")
+                async with agent() as first:
+                    self.assertIsInstance(first.plugins[0], Plugin)
+                    reply = await first.session("u1").run("Hi")
+                    self.assertEqual(reply.text, "One.")
+                old = json.dumps(mock_llm.seen_bodies[0])
+                for marker in ("PINNED-v1", "NOTES-v1"):
+                    self.assertIn(marker, old)
+
+                write("v2")
+                async with agent() as second:
+                    reply = await second.session("u2").run("Hi")
+                    self.assertEqual(reply.text, "Two.")
+                    new = json.dumps(mock_llm.seen_bodies[1])
+                    for marker in ("PINNED-v2", "NOTES-v2", "Note tips."):
+                        self.assertIn(marker, new)
+                    self.assertNotIn("PINNED-v1", new)
+                    self.assertNotIn("NOTES-v1", new)
+                    self.assertIn("LAZY-v2", json.dumps(mock_llm.seen_bodies[2]))
+
+                    listed = await second.client.registry_list(include=["skills"])
+                    pinned = next(
+                        s for s in listed["skills"] if s["id"] == "house-style"
+                    )
+                    self.assertEqual(
+                        pinned["sha256"],
+                        Skill.from_path(root / "pinned" / "house-style").sha256,
+                    )
+
+                    reply = await second.session("u1").run("Again")
+                    self.assertEqual(reply.text, "Three.")
+                    loaded = json.dumps(mock_llm.seen_bodies[3])
+                    self.assertIn("PINNED-v1", loaded)
+                    self.assertNotIn("PINNED-v2", loaded)
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+            await mock_llm.stop()
 
 
 if __name__ == "__main__":

@@ -26,6 +26,11 @@ class Plugin:
     Plugins built into the daemon, such as `sandbox`, are enabled by name
     instead: `Agent(plugins=["sandbox"])`.
 
+    The daemon never changes a registered plugin. A changed plugin under
+    the same name, including one whose skills changed, is loaded as a new
+    version that agents started afterwards enable. Sessions already loaded
+    keep the version they started with until they hibernate.
+
     Args:
         name: Name the plugin is registered under: 1 to 64 lowercase letters,
             digits, `-` or `_`.
