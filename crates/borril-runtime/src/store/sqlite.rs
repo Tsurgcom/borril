@@ -3,7 +3,7 @@ use crate::store::{
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceInspection,
     InstanceListQuery, MetricsGroup, MetricsQuery, MetricsSummary, QueuedMailboxItem,
     RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind, SqliteOptions, SqliteSynchronous,
-    StoreError, TraceQuery, TraceRecord, VaultEntry,
+    StoreError, SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
 };
 use async_trait::async_trait;
 use borril_kernel::{
@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -188,6 +188,34 @@ CREATE TABLE IF NOT EXISTS schedules (
 CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules (next_fire_at_ms) WHERE next_fire_at_ms IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_schedules_pending ON schedules (schedule_id) WHERE dispatch_pending = 1;
 CREATE INDEX IF NOT EXISTS idx_schedules_instance ON schedules (instance_id);
+"#;
+
+const SUBAGENTS_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS subagents (
+    subagent_id        TEXT PRIMARY KEY,
+    instance_id        TEXT NOT NULL UNIQUE,
+    template_id        TEXT NOT NULL,
+    parent_id          TEXT NOT NULL,
+    root_id            TEXT NOT NULL,
+    parent_turn_id     TEXT NOT NULL,
+    parent_call_id     TEXT,
+    depth              INTEGER NOT NULL,
+    port_id            TEXT NOT NULL,
+    task_json          TEXT NOT NULL,
+    warm_fork          INTEGER NOT NULL DEFAULT 0,
+    allowed_tools_json TEXT,
+    max_steps          INTEGER NOT NULL,
+    max_depth          INTEGER NOT NULL,
+    prompt_cache_key   TEXT NOT NULL,
+    seed_seq           INTEGER NOT NULL DEFAULT 0,
+    status             TEXT NOT NULL CHECK (status IN ('running', 'waiting', 'stopped', 'completed', 'failed')),
+    outcome_json       TEXT,
+    runs               INTEGER NOT NULL DEFAULT 0,
+    created_at_ms      INTEGER NOT NULL,
+    updated_at_ms      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_subagents_parent ON subagents (parent_id, created_at_ms);
 "#;
 
 #[derive(Clone)]
@@ -573,6 +601,10 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         add_column_if_missing(&tx, "mailbox", "turn_started_at_ms", "INTEGER")?;
     }
 
+    if current_version < 11 {
+        tx.execute_batch(SUBAGENTS_SQL).map_err(map_sql_err)?;
+    }
+
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(map_sql_err)?;
 
@@ -642,6 +674,108 @@ fn interrupted_tool_outcome() -> TurnOutcome {
         usage: TokenUsage::default(),
     }
 }
+
+const SUBAGENT_COLUMNS: &str = "subagent_id, template_id, parent_id, root_id, parent_turn_id,
+     parent_call_id, depth, port_id, task_json, warm_fork, allowed_tools_json, max_steps,
+     max_depth, prompt_cache_key, seed_seq, status, outcome_json, runs, created_at_ms,
+     updated_at_ms";
+
+type SubagentRow = (
+    SubagentRecord,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
+fn subagent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRow> {
+    Ok((
+        SubagentRecord {
+            subagent_id: row.get(0)?,
+            template_id: row.get(1)?,
+            parent_id: row.get(2)?,
+            root_id: row.get(3)?,
+            parent_turn_id: row.get(4)?,
+            parent_call_id: row.get(5)?,
+            depth: row.get::<_, i64>(6)?.clamp(0, i64::from(u8::MAX)) as u8,
+            port_id: row.get(7)?,
+            task: Value::Null,
+            warm_fork: row.get::<_, i64>(9)? != 0,
+            allowed_tools: None,
+            max_steps: row.get::<_, i64>(11)?.clamp(0, i64::from(u32::MAX)) as u32,
+            max_depth: row.get::<_, i64>(12)?.clamp(0, i64::from(u8::MAX)) as u8,
+            prompt_cache_key: row.get(13)?,
+            seed_seq: row.get::<_, i64>(14)?.max(0) as u64,
+            status: SubagentStatus::Stopped,
+            outcome: None,
+            runs: row.get::<_, i64>(17)?.clamp(0, i64::from(u32::MAX)) as u32,
+            created_at_ms: row.get::<_, i64>(18)?.max(0) as u64,
+            updated_at_ms: row.get::<_, i64>(19)?.max(0) as u64,
+        },
+        row.get(8)?,
+        row.get(10)?,
+        row.get(15)?,
+        row.get(16)?,
+    ))
+}
+
+fn parse_subagent_row(row: SubagentRow) -> Result<SubagentRecord, StoreError> {
+    let (mut record, task, allowed_tools, status, outcome) = row;
+    record.task = serde_json::from_str(&task)?;
+    record.allowed_tools = allowed_tools
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?;
+    record.status = SubagentStatus::parse(&status)
+        .ok_or_else(|| StoreError::Db(format!("unknown subagent status '{status}'")))?;
+    record.outcome = outcome.as_deref().map(serde_json::from_str).transpose()?;
+    Ok(record)
+}
+
+fn load_subagent(
+    conn: &Connection,
+    subagent_id: &str,
+) -> Result<Option<SubagentRecord>, StoreError> {
+    conn.query_row(
+        &format!("SELECT {SUBAGENT_COLUMNS} FROM subagents WHERE subagent_id = ?1"),
+        params![subagent_id],
+        subagent_from_row,
+    )
+    .optional()
+    .map_err(map_sql_err)?
+    .map(parse_subagent_row)
+    .transpose()
+}
+
+fn record_subagent_outcome(
+    tx: &rusqlite::Transaction<'_>,
+    id_str: &str,
+    outcome: &TurnOutcome,
+    now_ms: u64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE subagents SET status = ?2, outcome_json = ?3, updated_at_ms = ?4
+         WHERE instance_id = ?1",
+        params![
+            id_str,
+            SubagentStatus::from_outcome(outcome).as_str(),
+            serde_json::to_string(outcome)?,
+            now_ms as i64
+        ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+const INSTANCE_DATA_TABLES: [&str; 7] = [
+    "frame_entries",
+    "mailbox",
+    "durable_events",
+    "artifacts",
+    "traces",
+    "schedules",
+    "instances",
+];
 
 fn reconcile_queued_tool_intents(
     tx: &rusqlite::Transaction<'_>,
@@ -1437,6 +1571,7 @@ impl BorrilStore for SqliteStore {
     ) -> Result<(), StoreError> {
         let id_str = instance_id.canonical();
         let snap_json = serde_json::to_string(snapshot)?;
+        let suspended_interaction = snapshot.interaction.clone();
         let events = events.to_vec();
 
         self.run_blocking(move |conn| {
@@ -1465,6 +1600,15 @@ impl BorrilStore for SqliteStore {
                 ],
             )
             .map_err(map_sql_err)?;
+            record_subagent_outcome(
+                &tx,
+                &id_str,
+                &TurnOutcome::Suspended {
+                    interaction: suspended_interaction,
+                    usage: TokenUsage::default(),
+                },
+                now_ms,
+            )?;
             tx.commit().map_err(map_sql_err)?;
             Ok(())
         })
@@ -1489,6 +1633,12 @@ impl BorrilStore for SqliteStore {
                      updated_at_ms = ?2
                  WHERE instance_id = ?1 AND fence = ?3 AND lifecycle = 'active'",
                 params![id_str, now_ms as i64, expected_fence as i64],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE subagents SET status = 'running', updated_at_ms = ?2
+                 WHERE instance_id = ?1 AND status = 'waiting'",
+                params![id_str, now_ms as i64],
             )
             .map_err(map_sql_err)?;
             tx.commit().map_err(map_sql_err)?;
@@ -1526,6 +1676,8 @@ impl BorrilStore for SqliteStore {
                 outcome: outcome.clone(),
             };
             insert_outbox_events(&tx, &id_str, &mut next_event_seq, &[ev], now_ms)?;
+
+            record_subagent_outcome(&tx, &id_str, &outcome, now_ms)?;
 
             let mb_status = match &outcome {
                 TurnOutcome::Completed { .. } => "done",
@@ -3308,6 +3460,246 @@ impl BorrilStore for SqliteStore {
                 )
                 .map_err(map_sql_err)?;
             Ok(changed > 0)
+        })
+        .await
+    }
+
+    async fn create_subagent(
+        &self,
+        record: &SubagentRecord,
+        seed: &SubagentSeed,
+    ) -> Result<(SubagentRecord, bool), StoreError> {
+        let record = record.clone();
+        let seed = seed.clone();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            if let Some(existing) = load_subagent(&tx, &record.subagent_id)? {
+                if existing.parent_id != record.parent_id
+                    || existing.template_id != record.template_id
+                {
+                    return Err(StoreError::Db(format!(
+                        "subagent '{}' belongs to another parent",
+                        record.subagent_id
+                    )));
+                }
+                return Ok((existing, false));
+            }
+            let id_str = record.instance_id().canonical();
+            let taken: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM instances WHERE instance_id = ?1)",
+                    params![id_str],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            if taken {
+                return Err(StoreError::Db(format!(
+                    "instance '{id_str}' already exists and is not a subagent"
+                )));
+            }
+            let next_frame_seq = seed
+                .frame_entries
+                .iter()
+                .map(|e| e.seq)
+                .max()
+                .unwrap_or(0)
+                .max(seed.checkpoint_seq)
+                + 1;
+            tx.execute(
+                "INSERT INTO instances
+                 (instance_id, template_id, lifecycle, fence, history_version, checkpoint_seq,
+                  compaction_summary, next_frame_seq, next_event_seq, host_truth_baseline,
+                  core_profile_json, core_profile_baseline_json, thinking_floor_seq, tainted,
+                  last_active_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'hibernated', 0, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                params![
+                    id_str,
+                    record.template_id,
+                    seed.frame_entries.len() as i64,
+                    seed.checkpoint_seq as i64,
+                    seed.compaction_summary,
+                    next_frame_seq as i64,
+                    serde_json::to_string(&seed.host_truth_baseline)?,
+                    serde_json::to_string(&seed.core_profile)?,
+                    seed.core_profile_baseline
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
+                    seed.thinking_floor_seq as i64,
+                    i64::from(seed.tainted),
+                    record.created_at_ms as i64
+                ],
+            )
+            .map_err(map_sql_err)?;
+            for entry in &seed.frame_entries {
+                tx.execute(
+                    "INSERT INTO frame_entries
+                     (instance_id, seq, turn_id, kind_json, metadata_json, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        id_str,
+                        entry.seq as i64,
+                        entry.turn_id,
+                        serde_json::to_string(&entry.kind)?,
+                        serde_json::to_string(&entry.metadata)?,
+                        record.created_at_ms as i64
+                    ],
+                )
+                .map_err(map_sql_err)?;
+            }
+            tx.execute(
+                &format!(
+                    "INSERT INTO subagents ({SUBAGENT_COLUMNS}, instance_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                             ?16, ?17, ?18, ?19, ?20, ?21)"
+                ),
+                params![
+                    record.subagent_id,
+                    record.template_id,
+                    record.parent_id,
+                    record.root_id,
+                    record.parent_turn_id,
+                    record.parent_call_id,
+                    i64::from(record.depth),
+                    record.port_id,
+                    serde_json::to_string(&record.task)?,
+                    i64::from(record.warm_fork),
+                    record
+                        .allowed_tools
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
+                    i64::from(record.max_steps),
+                    i64::from(record.max_depth),
+                    record.prompt_cache_key,
+                    record.seed_seq as i64,
+                    record.status.as_str(),
+                    record
+                        .outcome
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
+                    i64::from(record.runs),
+                    record.created_at_ms as i64,
+                    record.updated_at_ms as i64,
+                    id_str
+                ],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok((record, true))
+        })
+        .await
+    }
+
+    async fn subagent(&self, subagent_id: &str) -> Result<Option<SubagentRecord>, StoreError> {
+        let subagent_id = subagent_id.to_string();
+        self.run_blocking(move |conn| load_subagent(conn, &subagent_id))
+            .await
+    }
+
+    async fn list_subagents(
+        &self,
+        parent_id: &InstanceId,
+    ) -> Result<Vec<SubagentRecord>, StoreError> {
+        let parent = parent_id.canonical();
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {SUBAGENT_COLUMNS} FROM subagents
+                     WHERE parent_id = ?1 ORDER BY created_at_ms ASC, subagent_id ASC"
+                ))
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![parent], subagent_from_row)
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            rows.into_iter().map(parse_subagent_row).collect()
+        })
+        .await
+    }
+
+    async fn begin_subagent_run(&self, subagent_id: &str, now_ms: u64) -> Result<u32, StoreError> {
+        let subagent_id = subagent_id.to_string();
+        self.run_blocking(move |conn| {
+            let runs: Option<i64> = conn
+                .query_row(
+                    "UPDATE subagents SET status = 'running', runs = runs + 1, updated_at_ms = ?2
+                     WHERE subagent_id = ?1 RETURNING runs",
+                    params![subagent_id, now_ms as i64],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            runs.map(|r| r.clamp(0, i64::from(u32::MAX)) as u32)
+                .ok_or_else(|| StoreError::Db(format!("unknown subagent '{subagent_id}'")))
+        })
+        .await
+    }
+
+    async fn discard_subagent(
+        &self,
+        subagent_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<String>, StoreError> {
+        let subagent_id = subagent_id.to_string();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let Some(first) = load_subagent(&tx, &subagent_id)? else {
+                return Ok(Vec::new());
+            };
+            let mut doomed = vec![(first.subagent_id.clone(), first.instance_id().canonical())];
+            let mut cursor = 0;
+            while cursor < doomed.len() {
+                let parent = doomed[cursor].1.clone();
+                cursor += 1;
+                let mut stmt = tx
+                    .prepare("SELECT subagent_id, instance_id FROM subagents WHERE parent_id = ?1")
+                    .map_err(map_sql_err)?;
+                let children = stmt
+                    .query_map(params![parent], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(map_sql_err)?
+                    .collect::<Result<Vec<(String, String)>, _>>()
+                    .map_err(map_sql_err)?;
+                doomed.extend(children);
+            }
+            for (_, id_str) in &doomed {
+                let leased: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM instances
+                         WHERE instance_id = ?1 AND lifecycle = 'active'
+                           AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms >= ?2)",
+                        params![id_str, now_ms as i64],
+                        |r| r.get(0),
+                    )
+                    .map_err(map_sql_err)?;
+                if leased {
+                    return Err(StoreError::AlreadyLeased {
+                        instance_id: id_str.clone(),
+                    });
+                }
+            }
+            for (sub_id, id_str) in &doomed {
+                for table in INSTANCE_DATA_TABLES {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE instance_id = ?1"),
+                        params![id_str],
+                    )
+                    .map_err(map_sql_err)?;
+                }
+                tx.execute(
+                    "DELETE FROM subagents WHERE subagent_id = ?1",
+                    params![sub_id],
+                )
+                .map_err(map_sql_err)?;
+            }
+            tx.commit().map_err(map_sql_err)?;
+            Ok(doomed.into_iter().map(|(id, _)| id).collect())
         })
         .await
     }

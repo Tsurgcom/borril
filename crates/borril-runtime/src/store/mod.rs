@@ -2,7 +2,7 @@ pub mod sqlite;
 
 use async_trait::async_trait;
 use borril_kernel::{
-    CoreProfile, Envelope, FrameEntry, HostEvent, InstanceId, PendingInteraction,
+    CoreProfile, Envelope, FailureCode, FrameEntry, HostEvent, InstanceId, PendingInteraction,
     SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
@@ -385,6 +385,136 @@ pub struct DueSchedule {
     pub fire_count: u64,
 }
 
+/// Where a durable subagent stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    /// A run is in progress, or was when the process stopped.
+    Running,
+    /// The subagent is suspended on an approval or other interaction.
+    Waiting,
+    /// The subagent was stopped before it finished. Its history is kept and it can be resumed.
+    Stopped,
+    /// The last run finished with an answer, which is kept as the result.
+    Completed,
+    /// The last run ended in an error other than a stop.
+    Failed,
+}
+
+impl SubagentStatus {
+    /// Returns the status as stored and sent over the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Stopped => "stopped",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Parses a stored status, or returns `None` for an unknown value.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "running" => Self::Running,
+            "waiting" => Self::Waiting,
+            "stopped" => Self::Stopped,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            _ => return None,
+        })
+    }
+
+    /// Returns the status a run that ended with `outcome` leaves the subagent in.
+    ///
+    /// A cancelled run counts as stopped, not failed, because its work is kept.
+    pub fn from_outcome(outcome: &TurnOutcome) -> Self {
+        match outcome {
+            TurnOutcome::Completed { .. } => Self::Completed,
+            TurnOutcome::Suspended { .. } => Self::Waiting,
+            TurnOutcome::Failed {
+                code: FailureCode::Cancelled | FailureCode::RecoveryRequired,
+                ..
+            } => Self::Stopped,
+            TurnOutcome::Failed { .. } | TurnOutcome::GateFailed { .. } => Self::Failed,
+        }
+    }
+
+    /// Returns whether the subagent has a final result that a reattaching parent reuses.
+    pub fn is_settled(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed)
+    }
+}
+
+/// The durable link between a parent instance and a subagent it spawned, with the task and result.
+///
+/// The subagent itself is an instance whose ID is `(template_id, subagent_id)`. The record is
+/// written before the subagent first runs, so a parent that spawns again with the same
+/// subagent ID reattaches instead of starting over.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubagentRecord {
+    /// Stable ID, also the key of the subagent's instance.
+    pub subagent_id: String,
+    /// Template the subagent runs.
+    pub template_id: String,
+    /// Canonical ID of the instance that spawned it.
+    pub parent_id: String,
+    /// Canonical ID of the top-level instance of the tree.
+    pub root_id: String,
+    /// Parent turn that spawned it.
+    pub parent_turn_id: String,
+    /// Parent tool call that spawned it, when it was spawned by a tool call.
+    pub parent_call_id: Option<String>,
+    /// Nesting depth: 1 for a child of a top-level instance.
+    pub depth: u8,
+    /// Port the task is delivered to.
+    pub port_id: String,
+    /// The task as the parent gave it.
+    pub task: Value,
+    /// Whether the subagent started from a copy of the parent's conversation.
+    pub warm_fork: bool,
+    /// Tools the subagent is narrowed to, or `None` for its template's full set.
+    pub allowed_tools: Option<Vec<String>>,
+    /// Model calls allowed per run.
+    pub max_steps: u32,
+    /// Deepest nesting the subagent's own children may reach.
+    pub max_depth: u8,
+    /// Prompt cache key its model requests use.
+    pub prompt_cache_key: String,
+    /// Last frame sequence number copied from the parent at spawn, or 0.
+    pub seed_seq: u64,
+    /// Where the subagent stands.
+    pub status: SubagentStatus,
+    /// Outcome of the last run, including the answer of a completed one.
+    pub outcome: Option<TurnOutcome>,
+    /// Runs started so far.
+    pub runs: u32,
+    /// When the subagent was spawned, in milliseconds since the Unix epoch.
+    pub created_at_ms: u64,
+    /// When the record last changed, in milliseconds since the Unix epoch.
+    pub updated_at_ms: u64,
+}
+
+impl SubagentRecord {
+    /// Returns the ID of the subagent's own instance.
+    pub fn instance_id(&self) -> InstanceId {
+        InstanceId::new(self.template_id.clone(), self.subagent_id.clone())
+    }
+}
+
+/// The state a new subagent instance starts from, written together with its [`SubagentRecord`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SubagentSeed {
+    pub frame_entries: Vec<FrameEntry>,
+    pub checkpoint_seq: u64,
+    pub compaction_summary: Option<String>,
+    pub host_truth_baseline: Value,
+    pub core_profile: CoreProfile,
+    pub core_profile_baseline: Option<CoreProfile>,
+    pub thinking_floor_seq: u64,
+    pub tainted: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct InstanceListQuery {
     pub template_id: Option<String>,
@@ -742,5 +872,76 @@ pub trait BorrilStore: Send + Sync {
         _max_fire_count: u64,
     ) -> Result<bool, StoreError> {
         Ok(false)
+    }
+
+    /// Records a new subagent and creates its instance from `seed`, or returns the existing record.
+    ///
+    /// Returns the stored record and whether this call created it. Creation writes the
+    /// instance, its starting frame and the record in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot write, or when the subagent ID belongs to
+    /// another parent or names an instance that is not a subagent.
+    async fn create_subagent(
+        &self,
+        _record: &SubagentRecord,
+        _seed: &SubagentSeed,
+    ) -> Result<(SubagentRecord, bool), StoreError> {
+        Err(StoreError::Db(
+            "this store does not support durable subagents".into(),
+        ))
+    }
+
+    /// Returns the subagent with this ID, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn subagent(&self, _subagent_id: &str) -> Result<Option<SubagentRecord>, StoreError> {
+        Ok(None)
+    }
+
+    /// Lists the subagents an instance spawned, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn list_subagents(
+        &self,
+        _parent_id: &InstanceId,
+    ) -> Result<Vec<SubagentRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Marks a subagent as running and returns the number of the run that starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the subagent does not exist or the store cannot write.
+    async fn begin_subagent_run(
+        &self,
+        _subagent_id: &str,
+        _now_ms: u64,
+    ) -> Result<u32, StoreError> {
+        Err(StoreError::Db(
+            "this store does not support durable subagents".into(),
+        ))
+    }
+
+    /// Deletes a subagent, its descendants and all of their instance data.
+    ///
+    /// Returns the IDs of the deleted subagents, or an empty list if none had this ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyLeased`] when one of them holds a live lease, and
+    /// [`StoreError`] when the store cannot write.
+    async fn discard_subagent(
+        &self,
+        _subagent_id: &str,
+        _now_ms: u64,
+    ) -> Result<Vec<String>, StoreError> {
+        Ok(Vec::new())
     }
 }
