@@ -3180,6 +3180,7 @@ impl BorrilStore for SqliteStore {
                     interval_ms = excluded.interval_ms,
                     port_id = excluded.port_id,
                     next_fire_at_ms = CASE
+                        WHEN excluded.next_fire_at_ms IS NULL THEN NULL
                         WHEN schedules.cancelled_at_ms IS NOT NULL
                              OR schedules.next_fire_at_ms IS NULL
                         THEN excluded.next_fire_at_ms
@@ -3363,7 +3364,9 @@ impl BorrilStore for SqliteStore {
                 let (sql, vals) = build_delete(
                     "schedules",
                     Some(
-                        "next_fire_at_ms IS NULL AND dispatch_pending = 0 AND NOT EXISTS (
+                        "next_fire_at_ms IS NULL AND dispatch_pending = 0
+                         AND NOT (schedule_id LIKE 'proactive:%' AND cancelled_at_ms IS NULL)
+                         AND NOT EXISTS (
                              SELECT 1 FROM mailbox m
                              WHERE m.instance_id = schedules.instance_id
                                AND m.idempotency_key = schedules.last_dispatch_id

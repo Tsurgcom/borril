@@ -1061,3 +1061,187 @@ async fn gc_keeps_a_fired_one_off_schedule_until_its_turn_leaves_the_mailbox() {
     assert_eq!(store.gc(&policy).await.unwrap().schedules_deleted, 0);
     assert!(store.get_schedule("sched_gc").await.unwrap().is_some());
 }
+
+fn on_demand_agent(settings: ProactiveSettings) -> AgentDef {
+    agent(None, settings)
+}
+
+#[tokio::test]
+async fn on_demand_settings_arm_no_wakes_and_drop_an_existing_interval() {
+    let dir = std::env::temp_dir().join(format!("borril-proactive-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("borril.db");
+    let id = InstanceId::new("assistant", "lin");
+    let schedule_id = format!("proactive:{}", id.canonical());
+
+    let due = {
+        let store = Arc::new(SqliteStore::open_file(&db).unwrap());
+        let provider = Arc::new(ScriptedProvider::new(
+            "scripted",
+            vec![completed_turn("Hi.")],
+        ));
+        let rt = build_runtime(store.clone(), provider, agent(None, proactive(None, 4))).await;
+        rt.session("assistant", "lin").run("Hello").await.unwrap();
+        let due = proactive_due(&store, &id).await;
+        rt.shutdown().await;
+        due
+    };
+
+    {
+        let store = Arc::new(SqliteStore::open_file(&db).unwrap());
+        let provider = Arc::new(ScriptedProvider::new(
+            "scripted",
+            vec![completed_turn("Hi again.")],
+        ));
+        let rt = build_runtime(
+            store.clone(),
+            provider.clone(),
+            on_demand_agent(ProactiveSettings::on_demand(INSTRUCTIONS)),
+        )
+        .await;
+        let session = rt.session("assistant", "lin");
+        session.run("Hello again").await.unwrap();
+        let dormant = store.get_schedule(&schedule_id).await.unwrap().unwrap();
+        assert_eq!(dormant.next_fire_at_ms, None);
+        assert_eq!(dormant.interval_ms, None);
+        assert_eq!(dormant.cancelled_at_ms, None);
+        assert_eq!(rt.sweep_schedules_at(due + DAY_MS).await, 0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(provider.seen_requests().len(), 1);
+        let policy = RetentionPolicy {
+            older_than_ms: Some(now_ms() + DAY_MS),
+            instance_id: None,
+            prune_artifacts: false,
+            prune_traces: false,
+            prune_durable_events: false,
+            prune_done_mailbox: false,
+            prune_compacted_frames: false,
+            prune_finished_schedules: true,
+        };
+        store.gc(&policy).await.unwrap();
+        assert!(store.get_schedule(&schedule_id).await.unwrap().is_some());
+
+        let fresh = rt.session("assistant", "mo");
+        rt.prewarm(fresh.instance_id()).await.unwrap();
+        let fresh_schedule = store
+            .get_schedule(&format!("proactive:{}", fresh.instance_id().canonical()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh_schedule.next_fire_at_ms, None);
+        rt.shutdown().await;
+    }
+
+    let store = Arc::new(SqliteStore::open_file(&db).unwrap());
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![completed_turn("Back on a timer.")],
+    ));
+    let rt = build_runtime(store.clone(), provider, agent(None, proactive(None, 4))).await;
+    rt.session("assistant", "lin").run("Hello").await.unwrap();
+    assert!(proactive_due(&store, &id).await >= now_ms() + HOUR_MS - 60_000);
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn event_context_reaches_the_check_and_the_acting_turn() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![
+            completed_turn(r#"{"act": true, "message": "Warn them about the delay."}"#),
+            completed_turn("Your flight is 40 minutes late."),
+        ],
+    ));
+    let rt = build_runtime(
+        store.clone(),
+        provider.clone(),
+        on_demand_agent(ProactiveSettings::on_demand(INSTRUCTIONS)),
+    )
+    .await;
+    let session = rt.session("assistant", "nia");
+    let id = session.instance_id().clone();
+    let event = "Flight LH 454 is delayed by 40 minutes.";
+
+    let too_long = "x".repeat(borril_runtime::MAX_PROACTIVE_CONTEXT_CHARS + 1);
+    assert!(matches!(
+        session.check_proactive_with(too_long, false).await,
+        Err(borril_runtime::RuntimeError::Validation(_))
+    ));
+    assert!(provider.seen_requests().is_empty());
+
+    let outcome = session.check_proactive_with(event, false).await.unwrap();
+    assert!(
+        matches!(outcome, ProactiveOutcome::Acted { .. }),
+        "{outcome:?}"
+    );
+    wait_for_finished(&rt, &id, 1).await;
+
+    let requests = provider.seen_requests();
+    let check = serde_json::to_string(requests[0].layer3_messages.last().unwrap()).unwrap();
+    assert!(check.contains(INSTRUCTIONS), "{check}");
+    assert!(check.contains(event), "{check}");
+    let inputs = user_inputs(&rt, &id).await;
+    assert_eq!(inputs.len(), 1);
+    let message = inputs[0]["message"].as_str().unwrap();
+    assert!(message.contains("Warn them about the delay."), "{message}");
+    assert!(message.contains(event), "{message}");
+}
+
+#[tokio::test]
+async fn force_bypasses_active_hours_and_the_daily_cap() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let act = r#"{"act": true, "message": "Check in."}"#;
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![
+            completed_turn(act),
+            completed_turn("Checking in."),
+            completed_turn(act),
+            completed_turn("Checking in again."),
+        ],
+    ));
+    let settings = ProactiveSettings::on_demand(INSTRUCTIONS)
+        .max_per_day(1)
+        .active_hours(ActiveHours::parse("08:00", "21:00").unwrap());
+    let rt = build_runtime(store.clone(), provider.clone(), on_demand_agent(settings)).await;
+    let session = rt.session("assistant", "oli");
+    let id = session.instance_id().clone();
+    let midnight = next_utc_midnight();
+
+    let night = midnight + 2 * HOUR_MS;
+    assert_eq!(
+        rt.check_proactive_with_at(&id, night, "", false)
+            .await
+            .unwrap(),
+        ProactiveOutcome::Skipped {
+            reason: ProactiveSkip::OutsideActiveHours
+        }
+    );
+    assert!(matches!(
+        rt.check_proactive_with_at(&id, night, "", true)
+            .await
+            .unwrap(),
+        ProactiveOutcome::Acted { .. }
+    ));
+    wait_for_finished(&rt, &id, 1).await;
+
+    let morning = midnight + 10 * HOUR_MS;
+    assert_eq!(
+        rt.check_proactive_with_at(&id, morning, "Package delivered.", false)
+            .await
+            .unwrap(),
+        ProactiveOutcome::Skipped {
+            reason: ProactiveSkip::DailyLimit
+        }
+    );
+    assert!(matches!(
+        rt.check_proactive_with_at(&id, morning, "Package delivered.", true)
+            .await
+            .unwrap(),
+        ProactiveOutcome::Acted { .. }
+    ));
+    wait_for_finished(&rt, &id, 2).await;
+    assert_eq!(provider.seen_requests().len(), 4);
+}

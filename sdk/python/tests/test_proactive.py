@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 
 from borril import (
     Agent,
+    BorrilRpcError,
     Proactive,
     ProactiveEvent,
     ProviderSpec,
@@ -165,6 +166,95 @@ class TestProactive(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(wire["timezone"], "Asia/Kolkata")
+
+    async def test_event_checks_carry_context_and_force_past_the_limits(
+        self,
+    ) -> None:
+        hour = datetime.now(timezone.utc).hour
+        closed = (f"{(hour + 2) % 24:02d}:00", f"{(hour + 3) % 24:02d}:00")
+        mock_llm = MockSseServer(
+            [
+                text_sse('{"act": true, "message": "Warn them about the delay."}'),
+                text_sse("Your flight is 40 minutes late."),
+                text_sse('{"act": true, "message": "Tell them it landed."}'),
+                text_sse("Your flight has landed."),
+                text_sse('{"act": true, "message": "Tell them the gate."}'),
+                text_sse("Your flight leaves from gate B12."),
+            ]
+        )
+        await mock_llm.start()
+
+        def on_demand_agent(**limits) -> Agent:
+            return Agent(
+                model="anthropic_mock/claude-sonnet-5-5",
+                instructions="You are a helpful assistant.",
+                provider=ProviderSpec(
+                    id="anthropic_mock",
+                    kind="anthropic",
+                    base_url=mock_llm.base_url,
+                    api_key="sk-mock",
+                ),
+                borrild_bin=BORRILD_BIN,
+                time=TimeSettings(
+                    proactive=Proactive(
+                        instructions="Tell the user about delays to their trips.",
+                        max_per_day=1,
+                        **limits,
+                    ),
+                ),
+            )
+
+        try:
+            async with on_demand_agent(active_hours=closed) as agent:
+                events: list[ProactiveEvent] = []
+                agent.on_proactive(events.append)
+                session = agent.session("pia")
+                event = "Flight LH 454 is delayed by 40 minutes."
+
+                skipped = await session.check_proactive(event)
+                self.assertEqual(skipped["outcome"], "skipped")
+                self.assertEqual(skipped["reason"], "outside_active_hours")
+                self.assertEqual(mock_llm.seen_bodies, [])
+
+                acted = await session.check_proactive(event, force=True)
+                self.assertEqual(acted["outcome"], "acted")
+                finished = await wait_for(events, "turn_finished")
+                self.assertEqual(finished.text, "Your flight is 40 minutes late.")
+                check = json.dumps(mock_llm.seen_bodies[0]["messages"][-1])
+                self.assertIn(event, check)
+                self.assertIn("Tell the user about delays to their trips.", check)
+                turn = json.dumps(mock_llm.seen_bodies[1]["messages"][-1])
+                self.assertIn(event, turn)
+                self.assertIn("Warn them about the delay.", turn)
+
+                with self.assertRaises(BorrilRpcError):
+                    await session.check_proactive("x" * 4001, force=True)
+
+            async with on_demand_agent() as agent:
+                events = []
+                agent.on_proactive(events.append)
+                session = agent.session("pia")
+                first = await session.check_proactive("LH 454 landed.")
+                self.assertEqual(first["outcome"], "acted")
+                await wait_for(events, "turn_finished")
+                capped = await session.check_proactive("Gate B12 assigned.")
+                self.assertEqual(capped["outcome"], "skipped")
+                self.assertEqual(capped["reason"], "daily_limit")
+                events.clear()
+                forced = await session.check_proactive("Gate B12 assigned.", force=True)
+                self.assertEqual(forced["outcome"], "acted")
+                finished = await wait_for(events, "turn_finished")
+                self.assertEqual(finished.text, "Your flight leaves from gate B12.")
+                self.assertEqual(len(mock_llm.seen_bodies), 6)
+        finally:
+            await mock_llm.stop()
+
+    def test_on_demand_settings_leave_out_the_interval(self) -> None:
+        wire = Proactive(instructions="Watch for delays.").to_wire()
+        self.assertNotIn("every_ms", wire)
+        self.assertEqual(wire["instructions"], "Watch for delays.")
+        with self.assertRaises(TypeError):
+            Proactive(timedelta(hours=2), "Watch for delays.").to_wire()
 
 
 if __name__ == "__main__":

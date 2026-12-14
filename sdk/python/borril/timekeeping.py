@@ -21,15 +21,17 @@ def _duration_ms(value: Duration, name: str) -> int:
 
 @dataclass(frozen=True)
 class Proactive:
-    """A standing instruction the agent checks on an interval.
+    """A standing instruction the agent checks on an interval or on demand.
 
     The daemon checks proactive wakes only inside the active hours, in the
-    session's time zone, and at most `max_per_day` times a day.
+    session's time zone, and at most `max_per_day` times a day. With no
+    `every`, nothing is checked on a timer: the host calls
+    `Session.check_proactive`, usually with the event that prompted it.
 
     Attributes:
-        every: How often to check, as a timedelta or seconds. At least one
-            hour.
         instructions: What the agent checks for on each wake.
+        every: How often to check, as a timedelta or seconds. At least one
+            hour. `None` checks only when the host asks.
         active_hours: Local start and end time as `("HH:MM", "HH:MM")`, such
             as `("08:00", "21:00")`. An end before the start wraps past
             midnight. `None` allows any time.
@@ -42,11 +44,12 @@ class Proactive:
             instructions="Remind the user of overdue tasks.",
             active_hours=("08:00", "21:00"),
         )
+        Proactive(instructions="Tell the user when a flight they booked is delayed.")
         ```
     """
 
-    every: Duration
     instructions: str
+    every: Optional[Duration] = None
     active_hours: Optional[tuple[str, str]] = None
     max_per_day: int = 4
 
@@ -57,15 +60,19 @@ class Proactive:
             The settings in the daemon's wire format.
 
         Raises:
-            TypeError: `every` is not a timedelta or number, or `active_hours`
-                is not a pair of strings.
+            TypeError: `instructions` is not a string, `every` is not a
+                timedelta or number, or `active_hours` is not a pair of
+                strings.
             ValueError: `every` is not positive.
         """
+        if not isinstance(self.instructions, str):
+            raise TypeError("instructions must be a string")
         wire: dict[str, Any] = {
-            "every_ms": _duration_ms(self.every, "every"),
             "instructions": self.instructions,
             "max_per_day": self.max_per_day,
         }
+        if self.every is not None:
+            wire["every_ms"] = _duration_ms(self.every, "every")
         if self.active_hours is not None:
             if len(self.active_hours) != 2 or not all(
                 isinstance(t, str) for t in self.active_hours

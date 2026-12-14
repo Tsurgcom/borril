@@ -21,6 +21,8 @@ use uuid::Uuid;
 const PROACTIVE_TURN_PREFIX: &str = "turn_proactive_";
 const PROACTIVE_SCHEDULE_PREFIX: &str = "proactive:";
 const MAX_PROACTIVE_MESSAGE_CHARS: usize = 4_000;
+/// Longest event context, in characters, that a host may pass to a proactive check.
+pub const MAX_PROACTIVE_CONTEXT_CHARS: usize = 4_000;
 const MS_PER_DAY: i64 = 86_400_000;
 
 /// Returns whether a turn was started by a proactive wake.
@@ -298,11 +300,19 @@ fn uses_today(schedule: &Schedule, day: i64) -> u64 {
     }
 }
 
-pub(crate) fn check_instruction(instructions: &str, stamp: &str) -> String {
+pub(crate) fn check_instruction(instructions: &str, stamp: &str, context: Option<&str>) -> String {
+    let event = context
+        .map(|context| format!("Event reported by the application:\n{context}\n\n"))
+        .unwrap_or_default();
+    let subject = if context.is_some() {
+        "this event or these instructions"
+    } else {
+        "these instructions"
+    };
     format!(
         "{stamp} Proactive check. This is a private check, not a message from the user, and \
-         nothing you write here is shown to anyone.\n\nStanding instructions:\n{}\n\n\
-         Decide whether anything in these instructions needs doing right now. Act only when \
+         nothing you write here is shown to anyone.\n\nStanding instructions:\n{}\n\n{event}\
+         Decide whether anything in {subject} needs doing right now. Act only when \
          doing it now clearly helps the user; when in doubt, don't act. Do not call tools. \
          Reply with JSON only, either {{\"act\": false}} or {{\"act\": true, \"message\": \
          \"<what to do now, written to yourself>\"}}.",
@@ -310,12 +320,25 @@ pub(crate) fn check_instruction(instructions: &str, stamp: &str) -> String {
     )
 }
 
-fn acting_payload(message: &str) -> Value {
+fn acting_payload(message: &str, context: Option<&str>) -> Value {
+    let event = context
+        .map(|context| format!("\n\nEvent reported by the application:\n{context}"))
+        .unwrap_or_default();
     json!({
         "message": format!(
-            "Proactive wake-up. You decided to act on your standing instructions: {message}"
+            "Proactive wake-up. You decided to act on your standing instructions: {message}{event}"
         )
     })
+}
+
+fn check_context(context: String) -> Result<Option<String>, RuntimeError> {
+    let context = context.trim();
+    if context.chars().count() > MAX_PROACTIVE_CONTEXT_CHARS {
+        return Err(RuntimeError::Validation(format!(
+            "proactive check context must be at most {MAX_PROACTIVE_CONTEXT_CHARS} characters"
+        )));
+    }
+    Ok((!context.is_empty()).then(|| context.to_string()))
 }
 
 pub(crate) fn proactive_schedule_record(
@@ -324,13 +347,15 @@ pub(crate) fn proactive_schedule_record(
     port_id: String,
     now_ms: u64,
 ) -> Schedule {
-    let interval_ms = u64::try_from(settings.every.as_millis()).unwrap_or(u64::MAX);
+    let interval_ms = settings
+        .every
+        .map(|every| u64::try_from(every.as_millis()).unwrap_or(u64::MAX));
     Schedule {
         schedule_id: proactive_schedule_id(instance_id),
         instance_id: instance_id.canonical(),
         kind: ScheduleKind::Every,
-        next_fire_at_ms: Some(now_ms.saturating_add(interval_ms)),
-        interval_ms: Some(interval_ms),
+        next_fire_at_ms: interval_ms.map(|interval_ms| now_ms.saturating_add(interval_ms)),
+        interval_ms,
         port_id,
         message: json!({ "proactive": true }),
         created_by: ScheduleCreator::Host,
@@ -339,6 +364,11 @@ pub(crate) fn proactive_schedule_record(
         cancelled_at_ms: None,
         created_at_ms: now_ms,
     }
+}
+
+pub(crate) struct HostCheck {
+    context: Option<String>,
+    force: bool,
 }
 
 pub(crate) struct ProactiveInFlight {
@@ -405,7 +435,7 @@ impl RuntimeInner {
                 firing.fire_count
             );
             let outcome = inner
-                .run_proactive_check(&firing.instance_id, now_ms, dispatch_id, true)
+                .run_proactive_check(&firing.instance_id, now_ms, dispatch_id, None)
                 .await;
             if let Err(error) = inner
                 .store
@@ -427,10 +457,10 @@ impl RuntimeInner {
         instance_id: &InstanceId,
         now_ms: u64,
         dispatch_id: String,
-        from_schedule: bool,
+        host_check: Option<HostCheck>,
     ) -> ProactiveOutcome {
         let outcome = self
-            .proactive_check_inner(instance_id, now_ms, dispatch_id, from_schedule)
+            .proactive_check_inner(instance_id, now_ms, dispatch_id, host_check)
             .await;
         match &outcome {
             ProactiveOutcome::Failed { error } => {
@@ -448,9 +478,12 @@ impl RuntimeInner {
         instance_id: &InstanceId,
         now_ms: u64,
         dispatch_id: String,
-        from_schedule: bool,
+        host_check: Option<HostCheck>,
     ) -> ProactiveOutcome {
         let skipped = |reason| ProactiveOutcome::Skipped { reason };
+        let from_schedule = host_check.is_none();
+        let force = host_check.as_ref().is_some_and(|check| check.force);
+        let context = host_check.and_then(|check| check.context);
         let Some(template) = self.template_spec(&instance_id.template_id).await else {
             return skipped(ProactiveSkip::Disabled);
         };
@@ -464,6 +497,9 @@ impl RuntimeInner {
             }
             return skipped(ProactiveSkip::Disabled);
         };
+        if from_schedule && settings.every.is_none() {
+            return skipped(ProactiveSkip::Disabled);
+        }
         let zone_name = match self.store.instance_timezone(instance_id).await {
             Ok(stored) => stored.or_else(|| template.time.timezone.clone()),
             Err(error) => {
@@ -474,7 +510,8 @@ impl RuntimeInner {
         };
         let zone = zone_offset_at(zone_name.as_deref(), now_ms);
         let (day, local_time) = local_day_and_time(now_ms, &zone);
-        if let Some(hours) = settings.active_hours
+        if !force
+            && let Some(hours) = settings.active_hours
             && !hours.contains(local_time)
         {
             return skipped(ProactiveSkip::OutsideActiveHours);
@@ -503,7 +540,7 @@ impl RuntimeInner {
                 };
             }
         };
-        if uses_today(&schedule, day) >= u64::from(settings.max_per_day) {
+        if !force && uses_today(&schedule, day) >= u64::from(settings.max_per_day) {
             return skipped(ProactiveSkip::DailyLimit);
         }
 
@@ -513,6 +550,7 @@ impl RuntimeInner {
         let sent = self
             .send_command_with_retry(instance_id, |guard| ActorCommand::ProactiveCheck {
                 instructions: settings.instructions.clone(),
+                context: context.clone(),
                 zone: zone.clone(),
                 port_id: port_id.clone(),
                 now_ms,
@@ -606,7 +644,7 @@ impl RuntimeInner {
             turn_id: format!("{PROACTIVE_TURN_PREFIX}{}", Uuid::new_v4().simple()),
             port_id,
             sender: SenderRef::Host,
-            payload: acting_payload(&message),
+            payload: acting_payload(&message, context.as_deref()),
             attachments: Vec::new(),
             host_truth: None,
             timestamp_ms: now_epoch_ms(),
@@ -771,12 +809,77 @@ impl BorrilRuntime {
         self.check_proactive_at(instance_id, now_epoch_ms()).await
     }
 
+    /// Runs a proactive check for one instance now, with an event the host just observed.
+    ///
+    /// The model sees `context` next to the standing instructions, and a turn started by the
+    /// check gets it too. An empty `context` checks the instructions alone. With `force` the
+    /// check ignores active hours and the daily cap; it still skips a busy or suspended
+    /// instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] if `context` is longer than
+    /// [`MAX_PROACTIVE_CONTEXT_CHARS`], and [`RuntimeError::UnknownTemplate`] if the instance's
+    /// template isn't registered.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use borril_kernel::{ProactiveSettings, StopReason, TimeSettings, TokenUsage};
+    /// # use borril_providers::{ProviderEvent, ScriptedProvider};
+    /// # use borril_runtime::{AgentDef, BorrilRuntime, ProactiveOutcome};
+    /// # use std::sync::Arc;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let provider = ScriptedProvider::new("scripted", vec![vec![
+    ///     ProviderEvent::TextDelta(r#"{"act": false}"#.into()),
+    ///     ProviderEvent::Completed { stop_reason: StopReason::EndTurn, usage: TokenUsage::default() },
+    /// ]]);
+    /// let runtime = BorrilRuntime::builder()
+    ///     .provider(Arc::new(provider))
+    ///     .agent(AgentDef::new("assistant").model("scripted/model").time(TimeSettings {
+    ///         proactive: Some(ProactiveSettings::on_demand("Tell the user about delayed flights.")),
+    ///         ..TimeSettings::default()
+    ///     }))
+    ///     .build()
+    ///     .await?;
+    /// let session = runtime.session("assistant", "user-42");
+    /// let outcome = session
+    ///     .check_proactive_with("Flight LH 454 is delayed by 40 minutes.", false)
+    ///     .await?;
+    /// assert!(matches!(outcome, ProactiveOutcome::Declined { .. }));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn check_proactive_with(
+        &self,
+        instance_id: &InstanceId,
+        context: impl Into<String>,
+        force: bool,
+    ) -> Result<ProactiveOutcome, RuntimeError> {
+        self.check_proactive_with_at(instance_id, now_epoch_ms(), context, force)
+            .await
+    }
+
     #[doc(hidden)]
     pub async fn check_proactive_at(
         &self,
         instance_id: &InstanceId,
         now_ms: u64,
     ) -> Result<ProactiveOutcome, RuntimeError> {
+        self.check_proactive_with_at(instance_id, now_ms, String::new(), false)
+            .await
+    }
+
+    #[doc(hidden)]
+    pub async fn check_proactive_with_at(
+        &self,
+        instance_id: &InstanceId,
+        now_ms: u64,
+        context: impl Into<String>,
+        force: bool,
+    ) -> Result<ProactiveOutcome, RuntimeError> {
+        let context = check_context(context.into())?;
         let inner = self.inner();
         if inner
             .template_spec(&instance_id.template_id)
@@ -799,7 +902,12 @@ impl BorrilRuntime {
             Uuid::new_v4().simple()
         );
         let outcome = inner
-            .run_proactive_check(instance_id, now_ms, dispatch_id, false)
+            .run_proactive_check(
+                instance_id,
+                now_ms,
+                dispatch_id,
+                Some(HostCheck { context, force }),
+            )
             .await;
         drop(in_flight);
         inner.publish_proactive(ProactiveEvent::Checked {

@@ -1451,7 +1451,8 @@ struct TimeParams {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProactiveParams {
-    every_ms: u64,
+    #[serde(default)]
+    every_ms: Option<u64>,
     instructions: String,
     #[serde(default)]
     active_hours: Option<ActiveHoursParams>,
@@ -1494,7 +1495,7 @@ fn time_settings(params: Option<TimeParams>) -> Result<TimeSettings, RpcError> {
                 .transpose()
                 .map_err(|e| RpcError::validation(format!("time.proactive.active_hours: {e}")))?;
             Some(ProactiveSettings {
-                every: Duration::from_millis(pro.every_ms),
+                every: pro.every_ms.map(Duration::from_millis),
                 instructions: pro.instructions,
                 active_hours,
                 max_per_day: pro.max_per_day,
@@ -2419,16 +2420,28 @@ async fn handle_schedule_list(state: &DaemonState, params: Value) -> Result<Valu
     Ok(json!({ "schedules": schedules }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProactiveCheckParams {
+    template_id: String,
+    key: String,
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
 async fn handle_proactive_check(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let p: ScheduleTargetParams =
+    let p: ProactiveCheckParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = schedule_instance(&p.template_id, &p.key)?;
     let outcome = state
         .runtime
-        .check_proactive(&id)
+        .check_proactive_with(&id, p.context.unwrap_or_default(), p.force)
         .await
         .map_err(|e| match e {
             RuntimeError::UnknownTemplate(_) => RpcError::validation(e.to_string()),
+            RuntimeError::Validation(message) => RpcError::validation(message),
             other => RpcError::internal(other.to_string()),
         })?;
     let mut out = serde_json::to_value(&outcome).map_err(|e| RpcError::internal(e.to_string()))?;

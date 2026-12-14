@@ -1603,7 +1603,14 @@ class BorrilClient:
         )
         return res.get("timezone")
 
-    async def proactive_check(self, template_id: str, key: str) -> dict[str, Any]:
+    async def proactive_check(
+        self,
+        template_id: str,
+        key: str,
+        *,
+        context: Optional[str] = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
         """Runs a proactive check for a session now, outside its schedule.
 
         The check follows the same rules as a scheduled one: active hours, the daily
@@ -1612,18 +1619,28 @@ class BorrilClient:
         Args:
             template_id: Template of the session.
             key: Key of the session.
+            context: An event the host just observed, at most 4000 characters.
+                The model sees it next to the standing instructions, and a turn
+                the check starts gets it too.
+            force: Ignore active hours and the daily cap. A busy or suspended
+                session is still skipped.
 
         Returns:
             The daemon's reply. `outcome` is `"acted"` (with `turn_id` and
             `message`), `"declined"` (with `well_formed`), `"skipped"` (with
-            `reason`) or `"failed"` (with `error`).
+            `reason`: `"outside_active_hours"`, `"daily_limit"`, `"busy"`,
+            `"suspended"` or `"disabled"`) or `"failed"` (with `error`).
 
         Raises:
-            BorrilRpcError: If the template is not registered.
+            BorrilRpcError: If the template is not registered or `context` is
+                too long.
         """
-        return await self._rpc(
-            "proactive.check", {"template_id": template_id, "key": key}
-        )
+        params: dict[str, Any] = {"template_id": template_id, "key": key}
+        if context is not None:
+            params["context"] = context
+        if force:
+            params["force"] = True
+        return await self._rpc("proactive.check", params)
 
     def on_proactive(self, template_id: str, callback: ProactiveCallback) -> None:
         """Calls `callback` for each proactive event of a template's sessions.

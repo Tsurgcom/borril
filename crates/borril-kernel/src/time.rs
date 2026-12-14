@@ -82,11 +82,14 @@ impl TimeSettings {
     }
 }
 
-/// Settings for proactive wakes: a standing instruction checked on an interval.
+/// Settings for proactive wakes: a standing instruction checked on an interval or when the host
+/// asks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProactiveSettings {
-    /// How often the instruction is checked. At least one hour.
-    pub every: Duration,
+    /// How often the instruction is checked. At least one hour. `None` checks only when the host
+    /// asks.
+    #[serde(default)]
+    pub every: Option<Duration>,
     /// What the agent checks for on each wake.
     pub instructions: String,
     /// The local hours, in the instance's time zone, when wakes may happen. `None` means any time.
@@ -102,10 +105,20 @@ fn default_max_per_day() -> u32 {
 }
 
 impl ProactiveSettings {
-    /// Creates proactive settings with no active hours and the default daily cap.
+    /// Creates proactive settings checked every `every`, with no active hours and the default
+    /// daily cap.
     pub fn new(every: Duration, instructions: impl Into<String>) -> Self {
         Self {
-            every,
+            every: Some(every),
+            ..Self::on_demand(instructions)
+        }
+    }
+
+    /// Creates proactive settings that are checked only when the host asks, for example when
+    /// an event arrives.
+    pub fn on_demand(instructions: impl Into<String>) -> Self {
+        Self {
+            every: None,
             instructions: instructions.into(),
             active_hours: None,
             max_per_day: DEFAULT_PROACTIVE_MAX_PER_DAY,
@@ -130,7 +143,10 @@ impl ProactiveSettings {
     ///
     /// Returns a message naming the field that is out of bounds.
     pub fn validate(&self) -> Result<(), String> {
-        if self.every < MIN_PROACTIVE_INTERVAL {
+        if self
+            .every
+            .is_some_and(|every| every < MIN_PROACTIVE_INTERVAL)
+        {
             return Err("time.proactive.every must be at least 1 hour".into());
         }
         if self.instructions.trim().is_empty() {
@@ -543,6 +559,8 @@ mod tests {
             .unwrap_err()
             .contains("1 hour")
         );
+        assert!(ProactiveSettings::on_demand("check in").validate().is_ok());
+        assert!(ProactiveSettings::on_demand(" ").validate().is_err());
         let empty = ProactiveSettings::new(Duration::from_secs(7200), " ");
         assert!(empty.validate().is_err());
         assert!(
