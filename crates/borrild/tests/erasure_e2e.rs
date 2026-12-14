@@ -1,6 +1,6 @@
-use borril_kernel::{StopReason, TokenUsage};
+use borril_kernel::{InstanceId, StopReason, TokenUsage};
 use borril_providers::{ProviderEvent, ScriptedProvider};
-use borril_runtime::{BorrilRuntime, OutputHygiene, SqliteStore};
+use borril_runtime::{BorrilRuntime, BorrilStore, OutputHygiene, SqliteStore};
 use borrild::wire::{WireFrame, read_frame, write_frame};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -248,4 +248,76 @@ async fn instances_are_deleted_and_exported_over_the_wire_and_observers_cannot_d
 
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;
+}
+
+async fn stdio_call(
+    stdin: &mut tokio::process::ChildStdin,
+    stdout: &mut tokio::process::ChildStdout,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    write_frame(stdin, WireFrame::request(json!(id), method, params))
+        .await
+        .unwrap();
+    loop {
+        match read_frame(stdout).await.unwrap() {
+            WireFrame::Response { id: rid, result } if rid == json!(id) => {
+                return result.unwrap_or_else(|e| panic!("{method} failed: {e:?}"));
+            }
+            WireFrame::Notification { .. } => {}
+            other => panic!("unexpected frame while waiting for {method}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_daemon_deletes_right_after_a_crash_without_waiting_out_the_dead_lease() {
+    let dir = std::env::temp_dir().join(format!("borril-crash-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("borril.db");
+    let alice = InstanceId::new("boss", "alice");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    SqliteStore::open_file(&db)
+        .unwrap()
+        .claim_and_hydrate(&alice, "crashed-boot", 3_600_000, now_ms)
+        .await
+        .unwrap();
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_borrild"))
+        .arg("--stdio")
+        .arg("--db")
+        .arg(&db)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    stdio_call(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "host.hello",
+        json!({ "protocol_version": "0.3", "host_id": "erasure-crash", "role": "host" }),
+    )
+    .await;
+    let key = json!({ "template_id": "boss", "key": "alice" });
+    let deleted = tokio::time::timeout(
+        Duration::from_secs(20),
+        stdio_call(&mut stdin, &mut stdout, 2, "instance.delete", key.clone()),
+    )
+    .await
+    .expect("the deletion waited for the dead boot's lease");
+    assert_eq!(deleted["existed"], true);
+    let gone = stdio_call(&mut stdin, &mut stdout, 3, "instance.export", key).await;
+    assert!(gone["export"].is_null());
+
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

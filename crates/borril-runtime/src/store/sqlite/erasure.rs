@@ -74,52 +74,19 @@ pub(super) fn parse_ids(ids: Vec<String>) -> Vec<InstanceId> {
         .collect()
 }
 
-const UNRECORDED_SUBAGENT: &str =
-    "substr(c.instance_id, instr(c.instance_id, ':') + 1) LIKE 'sub\\_%' ESCAPE '\\'
-     AND c.instance_id NOT IN (SELECT instance_id FROM instances)
-     AND c.instance_id NOT IN (SELECT instance_id FROM subagents)";
-
-pub(super) fn remove_unowned_legacy_subagents(conn: &Connection) -> Result<(), StoreError> {
-    conn.execute_batch(&format!(
-        "CREATE TEMP TABLE unowned_legacy_subagents AS
-         SELECT DISTINCT c.instance_id AS id
-         FROM (SELECT instance_id FROM artifacts UNION SELECT instance_id FROM traces) AS c
-         WHERE {UNRECORDED_SUBAGENT}
-           AND NOT EXISTS (
-               SELECT 1 FROM traces child
-               JOIN traces owner ON owner.root_turn_id = child.root_turn_id
-               WHERE child.instance_id = c.instance_id
-                 AND owner.instance_id != c.instance_id
-                 AND owner.instance_id IN (SELECT instance_id FROM instances));
-         DELETE FROM artifacts WHERE instance_id IN (SELECT id FROM unowned_legacy_subagents);
-         DELETE FROM traces WHERE instance_id IN (SELECT id FROM unowned_legacy_subagents);
-         DROP TABLE unowned_legacy_subagents;"
-    ))
-    .map_err(map_sql_err)
-}
-
-fn legacy_subagents(conn: &Connection, instance_id: &str) -> Result<Vec<String>, StoreError> {
-    strings(
-        conn,
-        &format!(
-            "SELECT DISTINCT c.instance_id FROM traces c
-             WHERE c.root_turn_id IN (SELECT root_turn_id FROM traces WHERE instance_id = ?1)
-               AND c.instance_id != ?1
-               AND {UNRECORDED_SUBAGENT}
-             ORDER BY c.instance_id"
-        ),
-        instance_id,
+pub(super) fn remove_unrecorded_subagent_rows(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE unrecorded_subagents AS
+         SELECT DISTINCT instance_id AS id
+         FROM (SELECT instance_id FROM artifacts UNION SELECT instance_id FROM traces)
+         WHERE substr(instance_id, instr(instance_id, ':') + 1) LIKE 'sub\\_%' ESCAPE '\\'
+           AND instance_id NOT IN (SELECT instance_id FROM instances)
+           AND instance_id NOT IN (SELECT instance_id FROM subagents);
+         DELETE FROM artifacts WHERE instance_id IN (SELECT id FROM unrecorded_subagents);
+         DELETE FROM traces WHERE instance_id IN (SELECT id FROM unrecorded_subagents);
+         DROP TABLE unrecorded_subagents;",
     )
-}
-
-fn deletion_tree(conn: &Connection, instance_id: &str) -> Result<Vec<String>, StoreError> {
-    let mut tree = subagent_tree(conn, instance_id)?;
-    for legacy in legacy_subagents(conn, instance_id)? {
-        if !tree.contains(&legacy) {
-            tree.push(legacy);
-        }
-    }
-    Ok(tree)
+    .map_err(map_sql_err)
 }
 
 pub(super) fn instance_alive(conn: &Connection, instance_id: &str) -> Result<bool, StoreError> {
@@ -158,7 +125,7 @@ pub(super) fn begin_deletion(
 ) -> Result<Vec<InstanceId>, StoreError> {
     let root = instance.canonical();
     let lease_expires_at_ms = now_ms.saturating_add(lease_ms) as i64;
-    let tree = deletion_tree(tx, &root)?;
+    let tree = subagent_tree(tx, &root)?;
     let doomed: Vec<&String> = std::iter::once(&root).chain(&tree).collect();
     if !take_over {
         for id in &doomed {
@@ -281,7 +248,7 @@ pub(super) fn delete_instance(
     owner_boot_id: &str,
     now_ms: u64,
 ) -> Result<InstanceDeletion, StoreError> {
-    let subagents = deletion_tree(tx, instance_id)?;
+    let subagents = subagent_tree(tx, instance_id)?;
     let mut doomed = vec![instance_id.to_string()];
     doomed.extend(subagents.iter().cloned());
     for id in &doomed {
@@ -622,14 +589,6 @@ fn export_one(
             subagents.push(ExportedSubagent { record, export });
         }
     }
-    let mut own_artifacts = artifacts(conn, &instance_id)?;
-    let mut own_traces = traces(conn, &instance_id)?;
-    for legacy in legacy_subagents(conn, &instance_id)? {
-        if seen.insert(legacy.clone()) {
-            own_artifacts.extend(artifacts(conn, &legacy)?);
-            own_traces.extend(traces(conn, &legacy)?);
-        }
-    }
     Ok(InstanceExport {
         template_id: instance.template_id.clone(),
         key: instance.key.clone(),
@@ -640,8 +599,8 @@ fn export_one(
         events: events(conn, &instance_id)?,
         vault: vault(conn, &instance_id)?,
         schedules: schedules(conn, &instance_id)?,
-        artifacts: own_artifacts,
-        traces: own_traces,
+        artifacts: artifacts(conn, &instance_id)?,
+        traces: traces(conn, &instance_id)?,
         subagents,
         instance_id,
     })

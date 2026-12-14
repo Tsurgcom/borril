@@ -631,7 +631,7 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     }
 
     if current_version < 13 {
-        erasure::remove_unowned_legacy_subagents(&tx)?;
+        erasure::remove_unrecorded_subagent_rows(&tx)?;
     }
 
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -5990,157 +5990,67 @@ mod tests {
         assert_eq!(deleted.subagents, vec![kid.canonical()]);
     }
 
-    async fn insert_legacy_rows(
-        store: &SqliteStore,
-        rows: Vec<(InstanceId, &'static str, &'static str, Option<&'static str>)>,
-    ) {
-        for (owner, turn, root_turn, artifact) in rows {
-            let mut trace = turn_trace(&owner, turn);
-            trace.root_turn_id = root_turn.into();
-            store.append_trace(&trace).await.unwrap();
-            if let Some(artifact) = artifact {
-                store
-                    .store_artifact(&turn_artifact(&owner, artifact, turn))
-                    .await
-                    .unwrap();
-            }
+    #[tokio::test]
+    async fn upgrading_removes_the_rows_of_subagents_that_have_no_record() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let parent = InstanceId::new("boss", "mia");
+        let namesake = InstanceId::new("other", "sub_aa");
+        let legacy = InstanceId::new("helper", "sub_aa");
+        for id in [&parent, &namesake] {
+            store.claim_and_hydrate(id, "boot", 1_000, 1).await.unwrap();
         }
-    }
-
-    fn legacy_world() -> Vec<(InstanceId, &'static str, &'static str, Option<&'static str>)> {
-        vec![
-            (InstanceId::new("boss", "mia"), "turn_mia", "turn_mia", None),
-            (
-                InstanceId::new("helper", "sub_aa"),
-                "sub_aa",
-                "turn_mia",
-                Some("art_a"),
-            ),
-            (
-                InstanceId::new("helper", "sub_aa"),
-                "sub_aa",
-                "turn_mia",
-                Some("art_b"),
-            ),
-            (
-                InstanceId::new("helper", "sub_bb"),
-                "sub_bb",
-                "turn_mia",
-                Some("art_e"),
-            ),
-            (
-                InstanceId::new("other", "sub_aa"),
-                "turn_own",
-                "turn_mia",
-                Some("art_c"),
-            ),
-            (InstanceId::new("boss", "zed"), "turn_zed", "turn_zed", None),
-            (
-                InstanceId::new("helper", "sub_ff"),
-                "sub_ff",
-                "turn_zed",
-                Some("art_d"),
-            ),
-            (
-                InstanceId::new("helper", "sub_gone"),
-                "sub_gone",
-                "turn_gone",
-                Some("art_f"),
-            ),
-        ]
-    }
-
-    async fn claim_all(store: &SqliteStore, keys: &[(&str, &str)]) {
-        for (template, key) in keys {
+        let record = subagent_record("sub_kid", &parent);
+        let recorded = record.instance_id();
+        store
+            .create_subagent(&record, &SubagentSeed::default())
+            .await
+            .unwrap();
+        for (owner, artifact) in [
+            (&parent, "art_p"),
+            (&recorded, "art_r"),
+            (&namesake, "art_n"),
+            (&legacy, "art_l"),
+        ] {
+            let mut trace = turn_trace(owner, "sub_aa");
+            trace.root_turn_id = "turn_mia".into();
+            store.append_trace(&trace).await.unwrap();
             store
-                .claim_and_hydrate(&InstanceId::new(*template, *key), "boot", 1_000, 1)
+                .store_artifact(&turn_artifact(owner, artifact, "sub_aa"))
                 .await
                 .unwrap();
         }
-    }
 
-    async fn artifacts_kept(store: &SqliteStore) -> Vec<String> {
-        let mut kept = Vec::new();
-        for id in ["art_a", "art_b", "art_c", "art_d", "art_e", "art_f"] {
-            if store.load_artifact(id).await.unwrap().is_some() {
-                kept.push(id.to_string());
-            }
-        }
-        kept
-    }
-
-    #[tokio::test]
-    async fn deleting_a_parent_removes_its_subagents_from_before_subagents_were_durable() {
-        let store = SqliteStore::open_in_memory().unwrap();
-        claim_all(
-            &store,
-            &[("boss", "mia"), ("boss", "zed"), ("other", "sub_aa")],
-        )
-        .await;
-        insert_legacy_rows(&store, legacy_world()).await;
-        let parent = InstanceId::new("boss", "mia");
-
-        let export = store.export_instance(&parent, 5).await.unwrap().unwrap();
-        let exported: Vec<_> = export
-            .artifacts
-            .iter()
-            .map(|a| a.artifact_id.as_str())
-            .collect();
-        assert_eq!(exported, ["art_a", "art_b", "art_e"]);
-        assert_eq!(export.traces.len(), 4);
-
-        let marked = store
-            .begin_deletion(&parent, "boot", 1_000, 5, false)
-            .await
-            .unwrap();
-        assert_eq!(
-            marked,
-            vec![
-                InstanceId::new("helper", "sub_aa"),
-                InstanceId::new("helper", "sub_bb")
-            ]
-        );
-        let deleted = store.delete_instance(&parent, "boot", 5).await.unwrap();
-        assert_eq!(deleted.subagents, ["helper:sub_aa", "helper:sub_bb"]);
-        assert_eq!(deleted.artifacts, 3);
-        assert_eq!(deleted.traces, 4);
-        assert_eq!(artifacts_kept(&store).await, ["art_c", "art_d", "art_f"]);
-    }
-
-    #[tokio::test]
-    async fn upgrading_removes_subagent_rows_from_before_subagents_were_durable_that_no_instance_owns()
-     {
-        let store = SqliteStore::open_in_memory().unwrap();
-        claim_all(
-            &store,
-            &[("boss", "mia"), ("boss", "zed"), ("other", "sub_aa")],
-        )
-        .await;
-        insert_legacy_rows(&store, legacy_world()).await;
         store
             .run_blocking(|conn| {
-                conn.execute_batch(
-                    "DELETE FROM instances WHERE instance_id = 'boss:zed';
-                     PRAGMA user_version = 12;",
-                )
-                .map_err(map_sql_err)?;
+                conn.execute_batch("PRAGMA user_version = 12;")
+                    .map_err(map_sql_err)?;
                 run_migrations(conn)
             })
             .await
             .unwrap();
         assert_eq!(store.schema_version().await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(
-            artifacts_kept(&store).await,
-            ["art_a", "art_b", "art_c", "art_e"]
-        );
-        let orphan_traces = store
-            .query_traces(&TraceQuery {
-                instance_id: Some("helper:sub_ff".into()),
-                limit: 10,
-                ..TraceQuery::default()
-            })
-            .await
-            .unwrap();
-        assert!(orphan_traces.is_empty());
+        for (id, kept) in [
+            ("art_p", true),
+            ("art_r", true),
+            ("art_n", true),
+            ("art_l", false),
+        ] {
+            assert_eq!(
+                store.load_artifact(id).await.unwrap().is_some(),
+                kept,
+                "{id}"
+            );
+        }
+        for (owner, traces) in [(&parent, 1), (&recorded, 1), (&namesake, 1), (&legacy, 0)] {
+            let found = store
+                .query_traces(&TraceQuery {
+                    instance_id: Some(owner.canonical()),
+                    limit: 10,
+                    ..TraceQuery::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(found.len(), traces, "{}", owner.canonical());
+        }
     }
 }
