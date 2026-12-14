@@ -56,6 +56,7 @@ pub struct AgentDef {
     file_skill_resources: SkillResources,
     allowed_subagents: Vec<String>,
     max_subagent_depth: u8,
+    manage_subagents: bool,
     ports: Vec<PortSpec>,
     core_profile_schema: CoreProfileSchema,
     budget_policy: BudgetPolicy,
@@ -85,6 +86,7 @@ impl AgentDef {
             file_skill_resources: SkillResources::new(),
             allowed_subagents: Vec::new(),
             max_subagent_depth: 3,
+            manage_subagents: false,
             ports: Vec::new(),
             core_profile_schema: CoreProfileSchema::default(),
             budget_policy: BudgetPolicy::default(),
@@ -346,6 +348,32 @@ impl AgentDef {
         self
     }
 
+    /// Gives the agent tools to list, resume and discard the subagents it spawned.
+    ///
+    /// Adds `list_subagents`, `resume_subagent` and `discard_subagent` next to
+    /// `spawn_subagent`. The agent sees and changes only its own subagents, and it can resume
+    /// only those whose template [`AgentDef::subagents`] still allows. Building the template
+    /// fails if the agent allows no subagents.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::AgentDef;
+    /// use std::collections::HashMap;
+    ///
+    /// let spec = AgentDef::new("lead")
+    ///     .model("anthropic/claude-sonnet-5-5")
+    ///     .subagents(["researcher"])
+    ///     .manage_subagents(true)
+    ///     .into_template_spec(&HashMap::new(), None)
+    ///     .unwrap();
+    /// assert!(spec.tools.iter().any(|t| t.name == "resume_subagent"));
+    /// ```
+    pub fn manage_subagents(mut self, enabled: bool) -> Self {
+        self.manage_subagents = enabled;
+        self
+    }
+
     pub fn max_steps(mut self, max_steps_per_turn: u32) -> Self {
         self.budget_policy.max_steps_per_turn = max_steps_per_turn.max(1);
         self
@@ -503,6 +531,20 @@ impl AgentDef {
         }
         time.validate()
             .map_err(|err| RuntimeError::Validation(format!("agent '{}': {err}", self.id)))?;
+
+        if self.manage_subagents {
+            if self.allowed_subagents.is_empty() {
+                return Err(RuntimeError::Validation(format!(
+                    "agent '{}' manages subagents but allows none; add them with .subagents(...)",
+                    self.id
+                )));
+            }
+            for spec in crate::subagent::subagent_tool_specs() {
+                if !tools.iter().any(|t| t.name == spec.name) {
+                    tools.push(spec);
+                }
+            }
+        }
 
         if time.scheduling {
             for spec in crate::schedules::scheduling_tool_specs() {

@@ -434,7 +434,8 @@ impl BorrilSpawnSubagentHandler {
         ToolSpec {
             name: "spawn_subagent".into(),
             description: format!(
-                "Delegate a scoped task to an isolated ephemeral subagent (allowed templates: {}).",
+                "Delegate a scoped task to a subagent and wait for its result (allowed templates: {}). \
+                 The result includes a subagent_id. A subagent that was stopped keeps its work and can be resumed.",
                 allowed.join(", ")
             ),
             params_schema: json!({
@@ -515,11 +516,7 @@ impl ToolHandler for BorrilSpawnSubagentHandler {
         };
         match rt.spawn_subagent_internal(ctx, req).await {
             Ok(res) => {
-                let out = json!({
-                    "subagent_id": res.subagent_id,
-                    "template_id": res.template_id,
-                    "outcome": res.outcome,
-                });
+                let out = res.to_tool_json();
                 let raw_byte_len = out.to_string().len();
                 ToolExecutionOutcome::Ok {
                     content: out,
