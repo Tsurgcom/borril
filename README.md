@@ -49,7 +49,7 @@ agent = Agent(
 agent.repl()
 ```
 
-That coach is about as small as an agent gets — almost too simple. For the fuller picture — typed tools, durable per-student sessions, host-owned state and streaming — read on.
+That coach is about as small as an agent gets — almost too simple. For the fuller picture, check out this chess tutor.
 
 ```python
 from typing import Annotated, Literal
