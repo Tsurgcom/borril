@@ -1,6 +1,6 @@
 use crate::actor::{ActorControlCommand, now_epoch_ms};
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
-use crate::store::{EnqueueResult, InstanceDeletion, InstanceExport};
+use crate::store::{EnqueueResult, InstanceDeletion, InstanceExport, StoreError};
 use borril_kernel::{CancelReason, Envelope, InstanceId};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -8,6 +8,8 @@ use std::time::Duration;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_ATTEMPTS: usize = 3;
+const LEASE_GRACE: Duration = Duration::from_secs(1);
+const LEASE_POLL: Duration = Duration::from_millis(100);
 
 pub(crate) struct DeletingGuard<'a> {
     inner: &'a RuntimeInner,
@@ -198,23 +200,50 @@ impl RuntimeInner {
         Ok(())
     }
 
+    async fn mark_for_deletion(
+        &self,
+        instance_id: &InstanceId,
+        wait_for_lease: bool,
+    ) -> Result<Vec<InstanceId>, RuntimeError> {
+        let lease_ms = self.config_snapshot().lease_ms;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(lease_ms) + LEASE_GRACE;
+        loop {
+            match self
+                .store
+                .begin_deletion(instance_id, &self.boot_id, lease_ms, now_epoch_ms())
+                .await
+            {
+                Ok(tree) => return Ok(tree),
+                Err(StoreError::AlreadyLeased { .. })
+                    if wait_for_lease && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(LEASE_POLL).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     pub(crate) async fn delete_instance(
         self: &Arc<Self>,
         instance_id: &InstanceId,
+        wait_for_lease: bool,
     ) -> Result<InstanceDeletion, RuntimeError> {
         if self.is_shutting_down() {
             return Err(RuntimeError::Draining);
         }
         let _deleting = self.begin_deleting(instance_id);
-        let tree = self.store.subagent_tree(instance_id).await?;
-        let _deleting_tree: Vec<_> = tree.iter().map(|id| self.begin_deleting(id)).collect();
+        let running = self.store.subagent_tree(instance_id).await?;
+        let _deleting_running: Vec<_> = running.iter().map(|id| self.begin_deleting(id)).collect();
         self.stop_resident(instance_id).await?;
-        self.stop_subagents(instance_id, &tree).await?;
-        for child in &tree {
+        self.stop_subagents(instance_id, &running).await?;
+        for child in &running {
             self.stop_resident(child).await?;
         }
+        let tree = self.mark_for_deletion(instance_id, wait_for_lease).await?;
+        let _deleting_tree: Vec<_> = tree.iter().map(|id| self.begin_deleting(id)).collect();
         let mut doomed = vec![instance_id.clone()];
-        doomed.extend(tree.iter().cloned());
+        doomed.extend(tree);
         let mut attempts = 0;
         let deletion = loop {
             attempts += 1;
@@ -246,21 +275,24 @@ impl RuntimeInner {
             drop(lock);
             break deletion;
         };
-        let late: Vec<InstanceId> = deletion
-            .subagents
-            .iter()
-            .filter(|id| !doomed.iter().any(|d| &d.canonical() == *id))
-            .filter_map(|id| {
-                id.split_once(':')
-                    .map(|(template_id, key)| InstanceId::new(template_id, key))
-            })
-            .collect();
-        for id in &late {
-            self.forget_instance(id);
-        }
         self.prune_instance_lock(instance_id).await;
-        self.run_plugin_cleanup(&late).await?;
         Ok(deletion)
+    }
+
+    pub(crate) async fn finish_pending_deletions(self: &Arc<Self>) -> Result<(), RuntimeError> {
+        for instance_id in self.store.pending_deletions(now_epoch_ms()).await? {
+            if self.is_deleting(&instance_id) {
+                continue;
+            }
+            if let Err(error) = self.delete_instance(&instance_id, false).await {
+                tracing::warn!(
+                    instance_id = %instance_id.canonical(),
+                    %error,
+                    "could not finish an interrupted deletion"
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -324,7 +356,7 @@ impl BorrilRuntime {
         &self,
         instance_id: &InstanceId,
     ) -> Result<InstanceDeletion, RuntimeError> {
-        self.inner().delete_instance(instance_id).await
+        self.inner().delete_instance(instance_id, true).await
     }
 
     /// Deletes everything stored under `key` in every agent, such as all of one user's data.

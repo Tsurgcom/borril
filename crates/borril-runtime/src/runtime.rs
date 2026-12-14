@@ -788,10 +788,22 @@ impl RuntimeInner {
             .ok_or_else(|| RuntimeError::UnknownProvider(provider_id.clone()))?;
 
         let cfg = self.config_snapshot();
-        let hydrated = self
+        let hydrated = match self
             .store
             .claim_and_hydrate(instance_id, &self.boot_id, cfg.lease_ms, now_epoch_ms())
-            .await?;
+            .await
+        {
+            Err(StoreError::AlreadyLeased { .. })
+                if self
+                    .store
+                    .inspect_instance(instance_id)
+                    .await?
+                    .is_some_and(|i| i.lifecycle == "deleting") =>
+            {
+                return Err(RuntimeError::Deleting(instance_id.canonical()));
+            }
+            claimed => claimed?,
+        };
 
         let initially_tainted = hydrated.tainted;
         let last_active_at_ms = hydrated.last_active_at_ms;
@@ -1962,6 +1974,7 @@ impl BorrilRuntime {
         if self.inner.is_shutting_down() {
             return Ok((Vec::new(), 0));
         }
+        self.inner.finish_pending_deletions().await?;
         let reaped = self.reap_orphans_on_boot().await?;
         let woken = self.wake_queued_instances().await?;
         Ok((reaped, woken))

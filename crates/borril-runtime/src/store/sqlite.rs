@@ -808,6 +808,79 @@ const INSTANCE_DATA_TABLES: [&str; 7] = [
     "instances",
 ];
 
+fn insert_vault_entry(conn: &Connection, entry: &VaultEntry) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO vault_entries
+         (id, namespace, category, content, source_turn_id, confidence, citation_count, last_cited_at_ms, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            entry.id,
+            entry.namespace,
+            entry.category,
+            entry.content,
+            entry.source_turn_id,
+            entry.confidence,
+            entry.citation_count as i64,
+            entry.last_cited_at_ms.map(|v| v as i64),
+            entry.created_at_ms as i64,
+        ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn insert_artifact(conn: &Connection, art: &ArtifactRecord) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO artifacts
+         (artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, content, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            art.artifact_id,
+            art.instance_id,
+            art.turn_id,
+            art.bookmark_key,
+            art.content_type,
+            art.byte_len as i64,
+            art.sha256,
+            art.content,
+            art.created_at_ms as i64,
+        ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn insert_trace(conn: &Connection, tr: &TraceRecord) -> Result<(), StoreError> {
+    let payload_json = serde_json::to_string(&tr.payload)?;
+    conn.execute(
+        "INSERT INTO traces
+         (instance_id, turn_id, root_turn_id, step_index, event_type, provider, model,
+          tokens_in, tokens_cached, tokens_cache_write, tokens_out, tokens_reasoning,
+          cost_microdollars, latency_ms, payload_json, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        params![
+            tr.instance_id,
+            tr.turn_id,
+            tr.root_turn_id,
+            tr.step_index as i64,
+            tr.event_type,
+            tr.provider,
+            tr.model,
+            tr.tokens_in as i64,
+            tr.tokens_cached as i64,
+            tr.tokens_cache_write as i64,
+            tr.tokens_out as i64,
+            tr.tokens_reasoning as i64,
+            tr.cost_microdollars,
+            tr.latency_ms as i64,
+            payload_json,
+            tr.created_at_ms as i64,
+        ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
 fn reconcile_queued_tool_intents(
     tx: &rusqlite::Transaction<'_>,
     id_str: &str,
@@ -1206,6 +1279,7 @@ impl BorrilStore for SqliteStore {
                          next_event_seq = ?5,
                          updated_at_ms = ?4
                      WHERE instance_id = ?1
+                       AND lifecycle != 'deleting'
                        AND (lifecycle IN ('hibernated', 'suspended') OR lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?4)",
                     params![
                         id_str,
@@ -1995,25 +2069,27 @@ impl BorrilStore for SqliteStore {
 
     async fn vault_insert(&self, entry: &VaultEntry) -> Result<(), StoreError> {
         let entry = entry.clone();
+        self.run_blocking(move |conn| insert_vault_entry(conn, &entry))
+            .await
+    }
+
+    async fn vault_insert_for_turn(
+        &self,
+        instance_id: &InstanceId,
+        entry: &VaultEntry,
+    ) -> Result<bool, StoreError> {
+        let id_str = instance_id.canonical();
+        let entry = entry.clone();
         self.run_blocking(move |conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO vault_entries
-                 (id, namespace, category, content, source_turn_id, confidence, citation_count, last_cited_at_ms, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    entry.id,
-                    entry.namespace,
-                    entry.category,
-                    entry.content,
-                    entry.source_turn_id,
-                    entry.confidence,
-                    entry.citation_count as i64,
-                    entry.last_cited_at_ms.map(|v| v as i64),
-                    entry.created_at_ms as i64,
-                ],
-            )
-            .map_err(map_sql_err)?;
-            Ok(())
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            if !erasure::turn_alive(&tx, &id_str, &entry.source_turn_id)? {
+                return Ok(false);
+            }
+            insert_vault_entry(&tx, &entry)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(true)
         })
         .await
     }
@@ -2091,25 +2167,22 @@ impl BorrilStore for SqliteStore {
 
     async fn store_artifact(&self, artifact: &ArtifactRecord) -> Result<(), StoreError> {
         let art = artifact.clone();
+        self.run_blocking(move |conn| insert_artifact(conn, &art))
+            .await
+    }
+
+    async fn store_turn_artifact(&self, artifact: &ArtifactRecord) -> Result<bool, StoreError> {
+        let art = artifact.clone();
         self.run_blocking(move |conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO artifacts
-                 (artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, content, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    art.artifact_id,
-                    art.instance_id,
-                    art.turn_id,
-                    art.bookmark_key,
-                    art.content_type,
-                    art.byte_len as i64,
-                    art.sha256,
-                    art.content,
-                    art.created_at_ms as i64,
-                ],
-            )
-            .map_err(map_sql_err)?;
-            Ok(())
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            if !erasure::turn_alive(&tx, &art.instance_id, &art.turn_id)? {
+                return Ok(false);
+            }
+            insert_artifact(&tx, &art)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(true)
         })
         .await
     }
@@ -2191,35 +2264,21 @@ impl BorrilStore for SqliteStore {
 
     async fn append_trace(&self, trace: &TraceRecord) -> Result<(), StoreError> {
         let tr = trace.clone();
-        let payload_json = serde_json::to_string(&tr.payload)?;
+        self.run_blocking(move |conn| insert_trace(conn, &tr)).await
+    }
+
+    async fn append_turn_trace(&self, trace: &TraceRecord) -> Result<bool, StoreError> {
+        let tr = trace.clone();
         self.run_blocking(move |conn| {
-            conn.execute(
-                "INSERT INTO traces
-                 (instance_id, turn_id, root_turn_id, step_index, event_type, provider, model,
-                  tokens_in, tokens_cached, tokens_cache_write, tokens_out, tokens_reasoning,
-                  cost_microdollars, latency_ms, payload_json, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-                params![
-                    tr.instance_id,
-                    tr.turn_id,
-                    tr.root_turn_id,
-                    tr.step_index as i64,
-                    tr.event_type,
-                    tr.provider,
-                    tr.model,
-                    tr.tokens_in as i64,
-                    tr.tokens_cached as i64,
-                    tr.tokens_cache_write as i64,
-                    tr.tokens_out as i64,
-                    tr.tokens_reasoning as i64,
-                    tr.cost_microdollars,
-                    tr.latency_ms as i64,
-                    payload_json,
-                    tr.created_at_ms as i64,
-                ],
-            )
-            .map_err(map_sql_err)?;
-            Ok(())
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            if !erasure::turn_alive(&tx, &tr.instance_id, &tr.turn_id)? {
+                return Ok(false);
+            }
+            insert_trace(&tx, &tr)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(true)
         })
         .await
     }
@@ -3524,15 +3583,34 @@ impl BorrilStore for SqliteStore {
     async fn subagent_tree(&self, instance_id: &InstanceId) -> Result<Vec<InstanceId>, StoreError> {
         let id_str = instance_id.canonical();
         self.run_blocking(move |conn| {
-            Ok(erasure::subagent_tree(conn, &id_str)?
-                .into_iter()
-                .filter_map(|id| {
-                    id.split_once(':')
-                        .map(|(template_id, key)| InstanceId::new(template_id, key))
-                })
-                .collect())
+            Ok(erasure::parse_ids(erasure::subagent_tree(conn, &id_str)?))
         })
         .await
+    }
+
+    async fn begin_deletion(
+        &self,
+        instance_id: &InstanceId,
+        owner_boot_id: &str,
+        lease_ms: u64,
+        now_ms: u64,
+    ) -> Result<Vec<InstanceId>, StoreError> {
+        let id = instance_id.clone();
+        let owner_boot_id = owner_boot_id.to_string();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let tree = erasure::begin_deletion(&tx, &id, &owner_boot_id, lease_ms, now_ms)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(tree)
+        })
+        .await
+    }
+
+    async fn pending_deletions(&self, now_ms: u64) -> Result<Vec<InstanceId>, StoreError> {
+        self.run_blocking(move |conn| erasure::pending_deletions(conn, now_ms))
+            .await
     }
 
     async fn instance_exists(&self, instance_id: &InstanceId) -> Result<bool, StoreError> {
@@ -3656,7 +3734,8 @@ impl BorrilStore for SqliteStore {
             }
             let parent_exists: bool = tx
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM instances WHERE instance_id = ?1)",
+                    "SELECT EXISTS(SELECT 1 FROM instances
+                     WHERE instance_id = ?1 AND lifecycle != 'deleting')",
                     params![record.parent_id],
                     |r| r.get(0),
                 )
@@ -5239,9 +5318,9 @@ mod tests {
                      VALUES (?1, 1, 't1', ?2, 1)",
                     params![
                         r,
-                        serde_json::to_string(&HostEvent::TurnStarted {
-                            turn_id: "t1".into(),
-                            port_id: "ask".into(),
+                        serde_json::to_string(&HostEvent::ProactiveCheckFailed {
+                            check_id: "t1".into(),
+                            error: "provider down".into(),
                         })
                         .unwrap()
                     ],
@@ -5616,5 +5695,257 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.durable_event_cursor().await.unwrap(), 7);
+    }
+
+    fn turn_artifact(instance: &InstanceId, id: &str, turn: &str) -> ArtifactRecord {
+        ArtifactRecord {
+            artifact_id: id.into(),
+            instance_id: instance.canonical(),
+            turn_id: turn.into(),
+            bookmark_key: None,
+            content_type: "application/json".into(),
+            byte_len: 2,
+            sha256: "x".into(),
+            content: "{}".into(),
+            created_at_ms: 1,
+        }
+    }
+
+    fn turn_trace(instance: &InstanceId, turn: &str) -> TraceRecord {
+        TraceRecord {
+            id: 0,
+            instance_id: instance.canonical(),
+            turn_id: turn.into(),
+            root_turn_id: turn.into(),
+            step_index: 0,
+            event_type: "model_call".into(),
+            provider: None,
+            model: None,
+            tokens_in: 0,
+            tokens_cached: 0,
+            tokens_cache_write: 0,
+            tokens_out: 0,
+            tokens_reasoning: 0,
+            cost_microdollars: 0,
+            latency_ms: 0,
+            payload: json!({}),
+            created_at_ms: 1,
+        }
+    }
+
+    fn turn_memory(instance: &InstanceId, id: &str, turn: &str) -> VaultEntry {
+        VaultEntry {
+            id: id.into(),
+            namespace: format!("vault:{}", instance.canonical()),
+            category: "fact".into(),
+            content: "likes tea".into(),
+            source_turn_id: turn.into(),
+            confidence: 1.0,
+            citation_count: 0,
+            last_cited_at_ms: None,
+            created_at_ms: 1,
+        }
+    }
+
+    async fn turn_writes(
+        store: &SqliteStore,
+        instance: &InstanceId,
+        n: &str,
+        turn: &str,
+    ) -> [bool; 3] {
+        [
+            store
+                .store_turn_artifact(&turn_artifact(instance, &format!("art_{n}"), turn))
+                .await
+                .unwrap(),
+            store
+                .append_turn_trace(&turn_trace(instance, turn))
+                .await
+                .unwrap(),
+            store
+                .vault_insert_for_turn(instance, &turn_memory(instance, &format!("v_{n}"), turn))
+                .await
+                .unwrap(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn turn_writes_land_only_while_their_turn_exists_and_is_not_being_deleted() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("boss", "kim");
+        store
+            .enqueue_mailbox(&id, &sample_envelope("t_live", 1), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            turn_writes(&store, &id, "early", "t_live").await,
+            [false; 3]
+        );
+        store
+            .claim_and_hydrate(&id, "boot", 60_000, 1)
+            .await
+            .unwrap();
+        assert_eq!(turn_writes(&store, &id, "live", "t_live").await, [true; 3]);
+        assert_eq!(
+            turn_writes(&store, &id, "stray", "t_other").await,
+            [false; 3]
+        );
+
+        assert!(
+            store
+                .begin_deletion(&id, "boot", 60_000, 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.pending_deletions(3).await.unwrap().is_empty());
+        assert_eq!(
+            store.pending_deletions(60_003).await.unwrap(),
+            vec![id.clone()]
+        );
+        assert_eq!(
+            turn_writes(&store, &id, "marked", "t_live").await,
+            [false; 3]
+        );
+        assert!(matches!(
+            store.claim_and_hydrate(&id, "boot", 60_000, 3).await,
+            Err(StoreError::AlreadyLeased { .. })
+        ));
+        assert!(
+            store
+                .create_subagent(&subagent_record("sub_late", &id), &SubagentSeed::default())
+                .await
+                .is_err()
+        );
+
+        store.delete_instance(&id, "boot", 4).await.unwrap();
+        assert!(store.pending_deletions(60_003).await.unwrap().is_empty());
+        assert_eq!(turn_writes(&store, &id, "late", "t_live").await, [false; 3]);
+        assert_eq!(
+            table_counts(&store)
+                .await
+                .iter()
+                .map(|(_, n)| n)
+                .sum::<i64>(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn deletion_waits_out_a_live_foreign_lease_and_takes_over_an_expired_one() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("boss", "lee");
+        store
+            .claim_and_hydrate(&id, "crashed-boot", 1_000, 10)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.begin_deletion(&id, "boot", 60_000, 500).await,
+            Err(StoreError::AlreadyLeased { .. })
+        ));
+        assert!(store.pending_deletions(500).await.unwrap().is_empty());
+        store
+            .begin_deletion(&id, "boot", 60_000, 2_000)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.begin_deletion(&id, "next-boot", 60_000, 2_001).await,
+            Err(StoreError::AlreadyLeased { .. })
+        ));
+        assert!(matches!(
+            store.delete_instance(&id, "next-boot", 2_001).await,
+            Err(StoreError::AlreadyLeased { .. })
+        ));
+        assert_eq!(
+            store.pending_deletions(62_001).await.unwrap(),
+            vec![id.clone()]
+        );
+        store
+            .begin_deletion(&id, "next-boot", 60_000, 62_001)
+            .await
+            .unwrap();
+        assert!(store.pending_deletions(62_002).await.unwrap().is_empty());
+        assert!(
+            store
+                .delete_instance(&id, "next-boot", 62_002)
+                .await
+                .unwrap()
+                .existed
+        );
+    }
+
+    #[tokio::test]
+    async fn deletion_finds_subagent_artifacts_from_before_subagents_were_durable() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let parent = InstanceId::new("boss", "mia");
+        let legacy = InstanceId::new("helper", "sub_0123abcd");
+        let namesake = InstanceId::new("other", "sub_0123abcd");
+        let unrelated = InstanceId::new("helper", "sub_ffff");
+        store
+            .claim_and_hydrate(&parent, "boot", 1_000, 1)
+            .await
+            .unwrap();
+        store
+            .claim_and_hydrate(&namesake, "boot", 1_000, 1)
+            .await
+            .unwrap();
+        let result = json!({ "ToolResult": {
+            "call_id": "c1",
+            "tool_name": "spawn_subagent",
+            "content": { "subagent_id": "sub_0123abcd", "template_id": "helper" },
+            "is_error": false,
+            "trust": "Trusted",
+            "denial_source": null,
+            "raw_byte_len": 10
+        } });
+        let parent_str = parent.canonical();
+        store
+            .run_blocking(move |conn| {
+                conn.execute(
+                    "INSERT INTO frame_entries
+                     (instance_id, seq, turn_id, kind_json, metadata_json, created_at_ms)
+                     VALUES (?1, 1, 't1', ?2, '{}', 1)",
+                    params![parent_str, serde_json::to_string(&result).unwrap()],
+                )
+                .map_err(map_sql_err)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for (owner, n) in [
+            (&legacy, "a"),
+            (&legacy, "b"),
+            (&namesake, "c"),
+            (&unrelated, "d"),
+        ] {
+            store
+                .store_artifact(&turn_artifact(owner, &format!("art_{n}"), "sub_0123abcd"))
+                .await
+                .unwrap();
+        }
+
+        let export = store.export_instance(&parent, 5).await.unwrap().unwrap();
+        let exported: Vec<_> = export
+            .artifacts
+            .iter()
+            .map(|a| a.artifact_id.as_str())
+            .collect();
+        assert_eq!(exported, ["art_a", "art_b"]);
+
+        let deleted = store.delete_instance(&parent, "boot", 5).await.unwrap();
+        assert_eq!(deleted.subagents, vec![legacy.canonical()]);
+        assert_eq!(deleted.artifacts, 2);
+        for (id, kept) in [
+            ("art_a", false),
+            ("art_b", false),
+            ("art_c", true),
+            ("art_d", true),
+        ] {
+            assert_eq!(
+                store.load_artifact(id).await.unwrap().is_some(),
+                kept,
+                "{id}"
+            );
+        }
     }
 }

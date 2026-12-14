@@ -1040,6 +1040,77 @@ pub trait BorrilStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Marks an instance and the subagents below it as being deleted, and returns the subagents.
+    ///
+    /// The marked instances can't be claimed, and their turns can't write artifacts, traces or
+    /// memories, until [`delete_instance`](Self::delete_instance) removes them. The mark is
+    /// durable and leased to `owner_boot_id` for `lease_ms`. Once that lease expires without the
+    /// deletion finishing, [`pending_deletions`](Self::pending_deletions) lists the instance so
+    /// another owner can finish it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyLeased`] while another owner than `owner_boot_id` holds a
+    /// live lease on one of them, a deletion lease included, and [`StoreError`] when the store
+    /// cannot be written.
+    async fn begin_deletion(
+        &self,
+        instance_id: &InstanceId,
+        _owner_boot_id: &str,
+        _lease_ms: u64,
+        _now_ms: u64,
+    ) -> Result<Vec<InstanceId>, StoreError> {
+        self.subagent_tree(instance_id).await
+    }
+
+    /// Lists instances marked by [`begin_deletion`](Self::begin_deletion) whose deletion lease
+    /// expired at `now_ms` before the deletion finished.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn pending_deletions(&self, _now_ms: u64) -> Result<Vec<InstanceId>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Stores an artifact written during a turn, unless the turn is gone or being deleted.
+    ///
+    /// Returns whether it was stored. A tool task cut off by a deletion can't write after it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be written.
+    async fn store_turn_artifact(&self, artifact: &ArtifactRecord) -> Result<bool, StoreError> {
+        self.store_artifact(artifact).await.map(|()| true)
+    }
+
+    /// Appends a trace of a turn, unless the turn is gone or being deleted.
+    ///
+    /// Returns whether it was stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be written.
+    async fn append_turn_trace(&self, trace: &TraceRecord) -> Result<bool, StoreError> {
+        self.append_trace(trace).await.map(|()| true)
+    }
+
+    /// Stores a memory learned in the entry's source turn of `instance_id`, unless that turn
+    /// is gone or being deleted.
+    ///
+    /// Returns whether it was stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be written.
+    async fn vault_insert_for_turn(
+        &self,
+        _instance_id: &InstanceId,
+        entry: &VaultEntry,
+    ) -> Result<bool, StoreError> {
+        self.vault_insert(entry).await.map(|()| true)
+    }
+
     /// Returns whether the store holds the instance or a queued message for it.
     ///
     /// # Errors

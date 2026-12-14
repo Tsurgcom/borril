@@ -857,7 +857,7 @@ impl OutputHygiene {
         let artifact_id = format!("art_{}", Uuid::new_v4().simple());
 
         let spill_res = store
-            .store_artifact(&ArtifactRecord {
+            .store_turn_artifact(&ArtifactRecord {
                 artifact_id: artifact_id.clone(),
                 instance_id: ctx.instance_id.canonical(),
                 turn_id: ctx.turn_id.clone(),
@@ -870,6 +870,11 @@ impl OutputHygiene {
             })
             .await;
 
+        let spill_res = spill_res.and_then(|stored| {
+            stored
+                .then_some(())
+                .ok_or_else(|| crate::store::StoreError::Db("the turn no longer exists".into()))
+        });
         let preview = match spill_res {
             Ok(()) => json!({
                 "spilled_to_artifact": artifact_id,

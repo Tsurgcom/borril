@@ -65,17 +65,179 @@ pub(super) fn subagent_tree(
     Ok(tree)
 }
 
-pub(super) fn instances_with_key(
-    conn: &Connection,
-    key: &str,
-) -> Result<Vec<InstanceId>, StoreError> {
-    Ok(strings(conn, INSTANCE_IDS_WITH_KEY, key)?
-        .into_iter()
+pub(super) fn parse_ids(ids: Vec<String>) -> Vec<InstanceId> {
+    ids.into_iter()
         .filter_map(|id| {
             id.split_once(':')
                 .map(|(template_id, key)| InstanceId::new(template_id, key))
         })
-        .collect())
+        .collect()
+}
+
+fn collect_subagent_ids(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map {
+                match item {
+                    Value::String(id) if key == "subagent_id" && id.starts_with("sub_") => {
+                        out.insert(id.clone());
+                    }
+                    other => collect_subagent_ids(other, out),
+                }
+            }
+        }
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| collect_subagent_ids(item, out)),
+        _ => {}
+    }
+}
+
+fn legacy_subagents(conn: &Connection, instance_id: &str) -> Result<Vec<String>, StoreError> {
+    let mut named = BTreeSet::new();
+    for sql in [
+        "SELECT kind_json FROM frame_entries
+         WHERE instance_id = ?1 AND instr(kind_json, '\"subagent_id\"') > 0",
+        "SELECT content FROM artifacts
+         WHERE instance_id = ?1 AND instr(content, '\"subagent_id\"') > 0",
+    ] {
+        for text in strings(conn, sql, instance_id)? {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                collect_subagent_ids(&value, &mut named);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for subagent_id in named {
+        found.extend(strings(
+            conn,
+            "SELECT DISTINCT instance_id FROM artifacts
+             WHERE instr(instance_id, ':') > 1
+               AND substr(instance_id, instr(instance_id, ':') + 1) = ?1
+               AND instance_id NOT IN (SELECT instance_id FROM instances)
+               AND instance_id NOT IN (SELECT instance_id FROM subagents)
+             ORDER BY instance_id",
+            &subagent_id,
+        )?);
+    }
+    Ok(found)
+}
+
+fn deletion_tree(conn: &Connection, instance_id: &str) -> Result<Vec<String>, StoreError> {
+    let mut seen = BTreeSet::from([instance_id.to_string()]);
+    let mut tree = Vec::new();
+    for id in subagent_tree(conn, instance_id)? {
+        seen.insert(id.clone());
+        tree.push(id);
+    }
+    let mut cursor = 0;
+    let mut owners = vec![instance_id.to_string()];
+    owners.extend(tree.iter().cloned());
+    while cursor < owners.len() {
+        let owner = owners[cursor].clone();
+        cursor += 1;
+        for legacy in legacy_subagents(conn, &owner)? {
+            if seen.insert(legacy.clone()) {
+                tree.push(legacy.clone());
+                owners.push(legacy);
+            }
+        }
+    }
+    Ok(tree)
+}
+
+pub(super) fn turn_alive(
+    conn: &Connection,
+    instance_id: &str,
+    turn_id: &str,
+) -> Result<bool, StoreError> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM instances
+                        WHERE instance_id = ?1 AND lifecycle != 'deleting')
+            AND (EXISTS (SELECT 1 FROM mailbox WHERE instance_id = ?1 AND turn_id = ?2)
+                 OR EXISTS (SELECT 1 FROM frame_entries WHERE instance_id = ?1 AND turn_id = ?2))",
+        params![instance_id, turn_id],
+        |r| r.get::<_, bool>(0),
+    )
+    .map_err(map_sql_err)
+}
+
+pub(super) fn begin_deletion(
+    tx: &Transaction<'_>,
+    instance: &InstanceId,
+    owner_boot_id: &str,
+    lease_ms: u64,
+    now_ms: u64,
+) -> Result<Vec<InstanceId>, StoreError> {
+    let root = instance.canonical();
+    let lease_expires_at_ms = now_ms.saturating_add(lease_ms) as i64;
+    let tree = deletion_tree(tx, &root)?;
+    let doomed: Vec<&String> = std::iter::once(&root).chain(&tree).collect();
+    for id in &doomed {
+        reject_foreign_lease(tx, id, owner_boot_id, now_ms)?;
+    }
+    for id in &doomed {
+        tx.execute(
+            "UPDATE instances
+             SET lifecycle = 'deleting', fence = fence + 1, owner_boot_id = ?2,
+                 lease_expires_at_ms = ?4, idle_compaction_due_at_ms = NULL,
+                 updated_at_ms = ?3
+             WHERE instance_id = ?1",
+            params![id, owner_boot_id, now_ms as i64, lease_expires_at_ms],
+        )
+        .map_err(map_sql_err)?;
+    }
+    tx.execute(
+        "INSERT INTO instances
+         (instance_id, template_id, lifecycle, owner_boot_id, lease_expires_at_ms,
+          last_active_at_ms, updated_at_ms)
+         SELECT ?1, ?2, 'deleting', ?3, ?6, ?4, ?4
+         WHERE NOT EXISTS (SELECT 1 FROM instances WHERE instance_id = ?1)
+           AND (EXISTS (SELECT 1 FROM mailbox WHERE instance_id = ?1)
+                OR EXISTS (SELECT 1 FROM schedules WHERE instance_id = ?1)
+                OR EXISTS (SELECT 1 FROM artifacts WHERE instance_id = ?1)
+                OR EXISTS (SELECT 1 FROM durable_events WHERE instance_id = ?1)
+                OR EXISTS (SELECT 1 FROM traces WHERE instance_id = ?1)
+                OR EXISTS (SELECT 1 FROM frame_entries WHERE instance_id = ?1)
+                OR EXISTS (SELECT 1 FROM vault_entries WHERE namespace = ?5))",
+        params![
+            root,
+            instance.template_id,
+            owner_boot_id,
+            now_ms as i64,
+            vault_namespace(&root),
+            lease_expires_at_ms
+        ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(parse_ids(tree))
+}
+
+pub(super) fn pending_deletions(
+    conn: &mut Connection,
+    now_ms: u64,
+) -> Result<Vec<InstanceId>, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT instance_id FROM instances
+             WHERE lifecycle = 'deleting'
+               AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?1)
+             ORDER BY instance_id",
+        )
+        .map_err(map_sql_err)?;
+    let ids = stmt
+        .query_map(params![now_ms as i64], |r| r.get::<_, String>(0))
+        .map_err(map_sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sql_err)?;
+    Ok(parse_ids(ids))
+}
+
+pub(super) fn instances_with_key(
+    conn: &Connection,
+    key: &str,
+) -> Result<Vec<InstanceId>, StoreError> {
+    Ok(parse_ids(strings(conn, INSTANCE_IDS_WITH_KEY, key)?))
 }
 
 pub(super) fn instance_exists(conn: &Connection, instance_id: &str) -> Result<bool, StoreError> {
@@ -104,7 +266,7 @@ fn reject_foreign_lease(
         .optional()
         .map_err(map_sql_err)?;
     if let Some((lifecycle, owner, expires_at_ms)) = &lease
-        && lifecycle == "active"
+        && (lifecycle == "active" || lifecycle == "deleting")
         && owner.as_deref() != Some(owner_boot_id)
         && expires_at_ms.is_some_and(|at| at >= now_ms as i64)
     {
@@ -121,7 +283,7 @@ pub(super) fn delete_instance(
     owner_boot_id: &str,
     now_ms: u64,
 ) -> Result<InstanceDeletion, StoreError> {
-    let subagents = subagent_tree(tx, instance_id)?;
+    let subagents = deletion_tree(tx, instance_id)?;
     let mut doomed = vec![instance_id.to_string()];
     doomed.extend(subagents.iter().cloned());
     for id in &doomed {
@@ -472,7 +634,13 @@ fn export_one(
         events: events(conn, &instance_id)?,
         vault: vault(conn, &instance_id)?,
         schedules: schedules(conn, &instance_id)?,
-        artifacts: artifacts(conn, &instance_id)?,
+        artifacts: {
+            let mut own = artifacts(conn, &instance_id)?;
+            for legacy in legacy_subagents(conn, &instance_id)? {
+                own.extend(artifacts(conn, &legacy)?);
+            }
+            own
+        },
         traces: traces(conn, &instance_id)?,
         subagents,
         instance_id,

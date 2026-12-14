@@ -4189,7 +4189,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                 None
             };
 
-        let _ = store.append_trace(&trace_record).await;
+        let _ = store.append_turn_trace(&trace_record).await;
 
         let _ = internal_tx
             .send(KernelEvent::ModelCompleted {
@@ -4707,14 +4707,14 @@ fn spawn_background_review(
                     let _ = rt
                         .admitted(&instance_id, || async {
                             if !cancel.is_cancelled() {
-                                store.vault_insert(&entry).await?;
+                                store.vault_insert_for_turn(&instance_id, &entry).await?;
                             }
                             Ok(())
                         })
                         .await;
                 }
                 None => {
-                    let _ = store.vault_insert(&entry).await;
+                    let _ = store.vault_insert_for_turn(&instance_id, &entry).await;
                 }
             }
         }
