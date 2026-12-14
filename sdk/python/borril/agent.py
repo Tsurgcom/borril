@@ -94,10 +94,13 @@ class TurnStream:
         resume_decision: Optional[ResumeDecision] = None,
         prepare: Optional[Callable[[], Awaitable[None]]] = None,
         parse_commands: bool = False,
+        edit_turn_id: Optional[str] = None,
     ) -> None:
         self._client = client
         self._parse_commands = parse_commands
         self.command: Optional[CommandResult] = None
+        self._edit_turn_id = edit_turn_id
+        self.undone: Optional[dict[str, Any]] = None
         self._prepare = prepare
         self._instance_id = instance_id
         self._port_id = port_id
@@ -171,6 +174,19 @@ class TurnStream:
                     self._cleanup_slot()
                     return
                 self.turn_id = str(res.get("turn_id") or "") or None
+            elif self._edit_turn_id is not None:
+                res = await self._client.edit(
+                    self._instance_id,
+                    self._edit_turn_id,
+                    self._port_id,
+                    self._payload,
+                    attachments=self._attachments,
+                    host_truth=self._host_truth,
+                    subscribe_deltas=self._subscribe_deltas,
+                    stream_id=slot.stream_id,
+                )
+                self.turn_id = str(res["turn_id"])
+                self.undone = res.get("undone")
             else:
                 self.turn_id = await self._client.dispatch(
                     self._instance_id,
@@ -564,6 +580,121 @@ class Session:
                 invalid.
         """
         return await self._agent.client.command_invoke(self.instance_id, name, args)
+
+    async def undo(self, turns: int = 1) -> dict[str, Any]:
+        """Takes back the last turns, as if they had not happened.
+
+        The turns stay stored but hidden: the model no longer sees them, history
+        leaves them out and export marks them. Their side effects stay, such as
+        tools that ran, profile and memory writes, schedules and subagents.
+        Taint is never lowered. Subscribers get a `turns.undone` event.
+
+        Args:
+            turns: How many of the latest turns to take back.
+
+        Returns:
+            The report: `turn_ids` of the hidden turns, `side_effects` (the
+            tool calls and profile writes they made, which stay), `from_seq`,
+            `to_seq`, `marker_seq` and `op_id`.
+
+        Raises:
+            BorrilRpcError: A turn is running or waiting for an approval,
+                messages are queued, fewer turns can be undone, or a turn is
+                part of a compaction summary. `data["refusal"]` names the reason.
+        """
+        return await self._agent.client.undo(self.instance_id, turns=turns)
+
+    async def redo(self) -> dict[str, Any]:
+        """Brings back the turns the last `undo` took back.
+
+        Possible until the next message or compaction. Subscribers get a
+        `turns.redone` event.
+
+        Returns:
+            The report, shaped like the one `undo` returns.
+
+        Raises:
+            BorrilRpcError: There is nothing to redo, or the session is busy.
+        """
+        return await self._agent.client.redo(self.instance_id)
+
+    def edit_stream(
+        self,
+        turn_id: str,
+        message: Any,
+        *,
+        attachments: Optional[list[ContentPart]] = None,
+        host_truth: Optional[dict[str, Any]] = None,
+        subscribe_deltas: bool = True,
+        timeout: Optional[float] = None,
+    ) -> TurnStream:
+        """Replaces the message of an earlier turn and streams the new turn.
+
+        Every turn from `turn_id` on is hidden in the same write that queues
+        the new message. The hidden turns cannot be redone. After the stream
+        starts, its `undone` attribute holds the report `undo` would return.
+
+        Args:
+            turn_id: The turn whose user message is replaced.
+            message: The new message, as for `stream`.
+            attachments: Files or images sent with the message.
+            host_truth: The host's current state for the model.
+            subscribe_deltas: Also yield text and reasoning deltas.
+            timeout: Seconds without an event before the stream gives up.
+
+        Returns:
+            The stream of the new turn.
+        """
+        return TurnStream(
+            self._agent.client,
+            self.instance_id,
+            port_id=self._agent.port_id,
+            prepare=self._apply_pending_timezone,
+            payload=self._normalize_payload(message),
+            attachments=attachments,
+            host_truth=host_truth,
+            subscribe_deltas=subscribe_deltas,
+            idle_timeout=timeout,
+            edit_turn_id=turn_id,
+        )
+
+    async def edit(
+        self,
+        turn_id: str,
+        message: Any,
+        *,
+        attachments: Optional[list[ContentPart]] = None,
+        host_truth: Optional[dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> TurnReply:
+        """Replaces the message of an earlier turn and waits for the new reply.
+
+        See `edit_stream` for what is hidden.
+
+        Args:
+            turn_id: The turn whose user message is replaced.
+            message: The new message, as for `run`.
+            attachments: Files or images sent with the message.
+            host_truth: The host's current state for the model.
+            timeout: Seconds without an event before giving up.
+
+        Returns:
+            The reply of the new turn.
+
+        Raises:
+            BorrilRpcError: The turn cannot be edited now, for the reasons
+                `undo` lists, or it has no visible user message.
+        """
+        return await _collect(
+            self.edit_stream(
+                turn_id,
+                message,
+                attachments=attachments,
+                host_truth=host_truth,
+                subscribe_deltas=False,
+                timeout=timeout,
+            )
+        )
 
     async def compact(self, instructions: Optional[str] = None) -> CompactionReport:
         """Replaces the session's older history with a summary now.

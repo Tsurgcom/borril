@@ -1014,6 +1014,9 @@ async fn handle_request(
         "instance.compact" => (handle_instance_compact(state, params).await, None),
         "command.list" => (handle_command_list(state, params).await, None),
         "command.invoke" => (handle_command_invoke(state, params).await, None),
+        "instance.undo" => (handle_instance_undo(state, params).await, None),
+        "instance.redo" => (handle_instance_redo(state, params).await, None),
+        "instance.edit" => handle_instance_edit(state, conn_id, params).await,
         "proactive.check" => (handle_proactive_check(state, params).await, None),
         "sandbox.workspace" => (handle_sandbox_workspace(state, params).await, None),
         "subagent.list" => (handle_subagent_list(state, params).await, None),
@@ -3251,6 +3254,135 @@ async fn handle_instance_compact(state: &DaemonState, params: Value) -> Result<V
 }
 
 #[derive(Deserialize)]
+struct UndoParams {
+    instance_id: String,
+    #[serde(default = "default_undo_turns")]
+    turns: u32,
+}
+
+fn default_undo_turns() -> u32 {
+    1
+}
+
+fn head_move_rpc_error(e: RuntimeError) -> RpcError {
+    match e {
+        RuntimeError::HeadMoveRefused(refusal) => RpcError {
+            data: serde_json::to_value(&refusal)
+                .ok()
+                .map(|r| json!({ "refusal": r })),
+            ..RpcError::validation(refusal.to_string())
+        },
+        other => erasure_rpc_error(other),
+    }
+}
+
+async fn handle_instance_undo(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: UndoParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let report = state
+        .runtime
+        .undo(&id, p.turns)
+        .await
+        .map_err(head_move_rpc_error)?;
+    serde_json::to_value(&report).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+async fn handle_instance_redo(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let id = InstanceIdParams::parse(params)?;
+    let report = state
+        .runtime
+        .redo(&id)
+        .await
+        .map_err(head_move_rpc_error)?;
+    serde_json::to_value(&report).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct InstanceIdParams {
+    instance_id: String,
+}
+
+impl InstanceIdParams {
+    fn parse(params: Value) -> Result<InstanceId, RpcError> {
+        let p: Self =
+            serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+        parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)
+    }
+}
+
+#[derive(Deserialize)]
+struct EditParams {
+    instance_id: String,
+    turn_id: String,
+    port_id: String,
+    payload: Value,
+    #[serde(default)]
+    attachments: Vec<ContentPart>,
+    #[serde(default)]
+    host_truth: Option<Value>,
+    #[serde(default = "default_true")]
+    subscribe_deltas: bool,
+    #[serde(default)]
+    stream_id: Option<String>,
+}
+
+async fn handle_instance_edit(
+    state: &Arc<DaemonState>,
+    conn_id: u64,
+    params: Value,
+) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
+    let p: EditParams = match serde_json::from_value(params) {
+        Ok(v) => v,
+        Err(e) => return (Err(RpcError::invalid_params(e.to_string())), None),
+    };
+    let id = match parse_instance_id(&p.instance_id) {
+        Ok(v) => v,
+        Err(e) => return (Err(RpcError::invalid_params(e)), None),
+    };
+    let initial_durable_seq = state
+        .runtime
+        .inspect(&id)
+        .await
+        .ok()
+        .flatten()
+        .map(|i| i.latest_event_seq)
+        .unwrap_or(0);
+    let fanout_rx = state.stream_hub.subscribe(&id.canonical()).await;
+    let handle = match state
+        .runtime
+        .edit(
+            &id,
+            &p.turn_id,
+            p.port_id,
+            p.payload,
+            p.attachments,
+            p.host_truth,
+        )
+        .await
+    {
+        Ok(h) => h,
+        Err(e) => return (Err(head_move_rpc_error(e)), None),
+    };
+    let reply = json!({
+        "turn_id": handle.dispatch.turn_id,
+        "undone": handle.undone,
+    });
+    let fwd = PostReplyForward::Live {
+        conn_id,
+        stream_id: p.stream_id,
+        instance_id: id.canonical(),
+        template_id: id.template_id,
+        filter_turn_id: Some(handle.dispatch.turn_id),
+        subscribe_deltas: p.subscribe_deltas,
+        fanout_rx,
+        initial_durable_seq,
+        pump_events: Some(handle.dispatch.events),
+    };
+    (Ok(reply), Some(fwd))
+}
+
+#[derive(Deserialize)]
 struct CancelParams {
     instance_id: String,
     #[serde(default = "default_cancel_scope")]
@@ -4670,6 +4802,7 @@ fn host_event_turn_id(ev: &HostEvent) -> &str {
         | HostEvent::ProactiveCheckFailed {
             check_id: turn_id, ..
         } => turn_id.as_str(),
+        HostEvent::TurnsUndone(report) | HostEvent::TurnsRedone(report) => report.op_id.as_str(),
     }
 }
 
@@ -4695,6 +4828,20 @@ fn format_host_event(
     (method, payload)
 }
 
+fn head_move_payload(
+    instance_id: &str,
+    report: &borril_kernel::HeadMoveReport,
+    event_seq: u64,
+    stream_seq: u64,
+) -> Value {
+    let mut payload = serde_json::to_value(report).unwrap_or_else(|_| json!({}));
+    payload["instance_id"] = json!(instance_id);
+    payload["turn_id"] = json!(report.op_id);
+    payload["event_seq"] = json!(event_seq);
+    payload["stream_seq"] = json!(stream_seq);
+    payload
+}
+
 fn format_host_event_fields(
     instance_id: &str,
     ev: HostEvent,
@@ -4710,6 +4857,14 @@ fn format_host_event_fields(
     };
 
     match ev {
+        HostEvent::TurnsUndone(report) => (
+            "turns.undone",
+            head_move_payload(instance_id, &report, event_seq, stream_seq),
+        ),
+        HostEvent::TurnsRedone(report) => (
+            "turns.redone",
+            head_move_payload(instance_id, &report, event_seq, stream_seq),
+        ),
         HostEvent::ProactiveCheckFailed { check_id, error } => (
             "proactive_check.failed",
             json!({

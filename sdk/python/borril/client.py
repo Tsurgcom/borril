@@ -1496,6 +1496,82 @@ class BorrilClient:
         res = await self._rpc("command.invoke", params, wait=True)
         return res  # type: ignore[return-value]
 
+    async def undo(self, instance_id: str, *, turns: int = 1) -> dict[str, Any]:
+        """Takes back the last turns of an instance.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            turns: How many of the latest turns to take back.
+
+        Returns:
+            The report described in `Session.undo`.
+
+        Raises:
+            BorrilRpcError: The turns cannot be undone now.
+        """
+        return await self._rpc(
+            "instance.undo", {"instance_id": instance_id, "turns": turns}
+        )
+
+    async def redo(self, instance_id: str) -> dict[str, Any]:
+        """Brings back the turns the last undo took back.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+
+        Returns:
+            The report described in `Session.undo`.
+
+        Raises:
+            BorrilRpcError: There is nothing to redo, or the instance is busy.
+        """
+        return await self._rpc("instance.redo", {"instance_id": instance_id})
+
+    async def edit(
+        self,
+        instance_id: str,
+        turn_id: str,
+        port: str,
+        payload: Any,
+        *,
+        attachments: Optional[list[ContentPart]] = None,
+        host_truth: Optional[dict[str, Any]] = None,
+        subscribe_deltas: bool = True,
+        stream_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Replaces the user message of an earlier turn and starts the new turn.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            turn_id: The turn whose user message is replaced.
+            port: Port of the new message.
+            payload: The new message.
+            attachments: Files or images sent with the message.
+            host_truth: The host's current state for the model.
+            subscribe_deltas: Also forward text and reasoning deltas.
+            stream_id: Forward the new turn's events to this stream.
+
+        Returns:
+            `turn_id` of the new turn and `undone`, the report `undo` returns.
+
+        Raises:
+            BorrilRpcError: The turn cannot be edited now.
+        """
+        params: dict[str, Any] = {
+            "instance_id": instance_id,
+            "turn_id": turn_id,
+            "port_id": port,
+            "payload": payload,
+            "subscribe_deltas": subscribe_deltas,
+        }
+        if stream_id is not None:
+            params["stream_id"] = stream_id
+        if attachments:
+            params["attachments"] = [a.to_wire() for a in attachments]
+        if host_truth is not None:
+            params["host_truth"] = host_truth
+        return await self._rpc("instance.edit", params)
+
     async def subscribe(
         self,
         instance_id: str,
