@@ -81,8 +81,9 @@ class TestSandboxSettings(unittest.TestCase):
             Sandbox(network="yes")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             Sandbox(root="")
-        with self.assertRaises(ValueError):
-            Sandbox(read_only_paths=["relative/dir"])
+        for bad in ["relative/dir", "/", "/tmp", "/tmp/../etc", "/proc/1", "/dev"]:
+            with self.assertRaises(ValueError, msg=bad):
+                Sandbox(read_only_paths=[bad])
         with self.assertRaises(TypeError):
             Sandbox(read_only_paths="/opt")  # type: ignore[arg-type]
         self.assertEqual(

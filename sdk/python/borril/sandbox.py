@@ -53,8 +53,9 @@ class Sandbox:
         read_only_paths: Absolute host paths mounted read-only at the same
             place inside the sandbox, such as a project the agent may read but
             not change, or a toolchain under `/opt`. Paths under `/tmp` work;
-            `/`, `/tmp` itself and paths under `/proc`, `/dev` or `/workspace`
-            are refused.
+            `/`, `/tmp` itself, paths under `/proc`, `/dev` or `/workspace`,
+            and paths that hold the workspace root or lie inside it are
+            refused.
 
     To put files into a session's workspace, or read what the agent left
     there, use the directory `Session.workspace()` returns.
@@ -94,6 +95,15 @@ class Sandbox:
         for path in paths:
             if not path.is_absolute():
                 raise ValueError(f"read-only path {str(path)!r} must be absolute")
+            if ".." in path.parts:
+                raise ValueError(f"read-only path {str(path)!r} must not contain '..'")
+            if path in (Path("/"), Path("/tmp")) or any(
+                path == Path(owned) or Path(owned) in path.parents
+                for owned in ("/proc", "/dev", "/workspace")
+            ):
+                raise ValueError(
+                    f"read-only path {str(path)!r} is one the sandbox mounts itself"
+                )
         object.__setattr__(self, "read_only_paths", paths)
         if not isinstance(self.network, bool):
             raise TypeError("network must be True or False")
