@@ -111,6 +111,10 @@ class Skill:
         limits match Borril's Rust loader. The frontmatter parser handles
         plain, quoted and block scalars but is not a full YAML parser.
 
+        The skill remembers its directory. When a client reconnects to the
+        daemon it reads the skill from there again, so edits made since are
+        registered as a new version.
+
         Text files under `assets/` and `references/` become the skill's
         resources, with the same rules as Borril's Rust loader: files ending
         in `.md`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv`, `.tsv`
@@ -159,12 +163,14 @@ class Skill:
             raise ValueError(f"{file}: description must contain 1-1024 characters")
         if not body:
             raise ValueError(f"{file}: skill instructions are empty")
-        return cls(
+        skill = cls(
             name=name,
             description=description,
             instructions=body,
             resources=_read_resources(file.parent),
         )
+        object.__setattr__(skill, "_path", os.path.abspath(file.parent))
+        return skill
 
     @classmethod
     def discover(cls, path: str | os.PathLike[str]) -> list["Skill"]:

@@ -276,6 +276,7 @@ class BorrilClient:
         self._skills: dict[str, Skill] = {}
         self._tools: dict[str, Tool] = {}
         self._plugins: dict[str, Plugin] = {}
+        self._plugin_contents: dict[str, tuple[Any, ...]] = {}
         self._plugins_sent: set[str] = set()
         self._wasm_plugins: dict[str, WasmPlugin] = {}
         self._gates: dict[str, Callable[..., Any]] = {}
@@ -437,24 +438,25 @@ class BorrilClient:
         """Adds a plugin to register with the daemon on connect.
 
         Its tools and skills are added to the client as well. Adding the same
-        plugin again does nothing, including an equal one loaded separately,
-        such as the same directory passed to two agents.
+        plugin again sends nothing new, including an equal one loaded
+        separately, such as the same directory passed to two agents. A
+        changed plugin under the same name replaces the one added before,
+        and `register_plugin` sends it to the daemon as a new version.
 
         Args:
             plugin: The plugin. Templates enable it by `plugin.name`.
-
-        Raises:
-            ValueError: A different plugin with the same name was already
-                added.
         """
-        existing = self._plugins.get(plugin.name)
-        if existing is plugin or (existing is not None and existing._same_as(plugin)):
-            return
-        if existing is not None:
-            raise ValueError(
-                f"a different plugin named '{plugin.name}' was already added"
-            )
+        content = plugin._content()
+        if self._plugin_contents.get(plugin.name) != content:
+            self._plugin_contents[plugin.name] = content
+            self._plugins_sent.discard(plugin.name)
+        previous = self._plugins.get(plugin.name)
         self._plugins[plugin.name] = plugin
+        if previous is not None and previous is not plugin:
+            kept = {t.name for t in plugin.tools}
+            for t in previous.tools:
+                if t.name not in kept and self._tools.get(t.name) is t:
+                    del self._tools[t.name]
         for t in plugin.tools:
             self._tools[t.name] = t
         for sk in [*plugin.skills, *plugin.pinned_skills]:
@@ -749,6 +751,7 @@ class BorrilClient:
                 fut.set_exception(conn_err)
         self._pending.clear()
 
+        self._reload_from_disk()
         backoff = 0.05
         for _ in range(self.max_reconnect_attempts):
             if self._closing:
@@ -785,6 +788,29 @@ class BorrilClient:
                         self._writer = None
                 self._reader = None
         return False
+
+    def _reload_from_disk(self) -> None:
+        for name, skill in list(self._skills.items()):
+            path = getattr(skill, "_path", None)
+            if path is None:
+                continue
+            try:
+                fresh = Skill.from_path(path)
+            except (OSError, ValueError) as exc:
+                _logger.warning("keeping skill %s as last read: %s", name, exc)
+                continue
+            if fresh.name == name:
+                self._skills[name] = fresh
+        for name, plugin in list(self._plugins.items()):
+            if plugin._path is None:
+                continue
+            try:
+                fresh_plugin = Plugin.from_path(plugin._path)
+            except Exception as exc:
+                _logger.warning("keeping plugin %s as last loaded: %s", name, exc)
+                continue
+            if fresh_plugin.name == name:
+                self.add_plugin(fresh_plugin)
 
     async def close(self, *, drain_timeout: float = 2.0) -> None:
 
@@ -925,12 +951,12 @@ class BorrilClient:
     async def register_plugin(self, plugin: Plugin) -> dict[str, Any]:
         """Registers a plugin, with its tools and skills, on the connected daemon.
 
-        A plugin is sent once per connection: registering it again, for
-        example from a second agent sharing this client, does nothing. A
-        plugin that changed since the daemon last saw it, such as one loaded
-        again from an edited directory by a new client, becomes a new
-        version: templates registered afterwards enable it, and templates
-        and sessions loaded before keep the version they have.
+        A plugin is sent once per connection: registering the same plugin
+        again, for example from a second agent sharing this client, does
+        nothing. A plugin that changed since this client last sent it, such
+        as one loaded again from an edited directory, becomes a new version:
+        templates registered afterwards enable it, and templates and
+        sessions loaded before keep the version they have.
 
         Args:
             plugin: The plugin. Templates enable it by `plugin.name`.
@@ -939,15 +965,13 @@ class BorrilClient:
             The daemon's reply.
 
         Raises:
-            ValueError: A different plugin with the same name was already
-                added to this client.
             BorrilRpcError: The daemon rejected a tool, a skill or the plugin,
                 for example because a plugin built into the daemon or loaded
                 from WebAssembly has that name.
         """
         self.add_plugin(plugin)
         if plugin.name in self._plugins_sent:
-            return {"ok": True, "name": plugin.name}
+            return {"ok": True, "name": plugin.name, "changed": False}
         for t in plugin.tools:
             await self._send_register_tool(t)
         for sk in [*plugin.skills, *plugin.pinned_skills]:

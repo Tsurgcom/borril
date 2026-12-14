@@ -6,7 +6,7 @@ import os
 import re
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Callable, Sequence, Union
+from typing import Any, Callable, Optional, Sequence, Union
 
 from .skills import Skill, SkillSource, resolve_skills
 from .tools import Tool
@@ -80,6 +80,7 @@ class Plugin:
         self.instructions = instructions.strip()
         self.tools: list[Tool] = [t if isinstance(t, Tool) else Tool(t) for t in tools]
         self.skills, self.pinned_skills = resolve_skills(skills, pinned_skills)
+        self._path: Optional[str] = None
 
     @classmethod
     def from_path(cls, path: str | os.PathLike[str]) -> "Plugin":
@@ -105,6 +106,10 @@ class Plugin:
         `plugin.py` is imported as a regular module, so it runs with the
         host's permissions. Load only plugins you trust.
 
+        The plugin remembers its directory. When a client reconnects to the
+        daemon it loads the plugin from there again, importing `plugin.py`
+        anew, so edits made since are registered as a new version.
+
         Args:
             path: The plugin directory.
 
@@ -116,10 +121,10 @@ class Plugin:
                 plugin name, or a skill is invalid.
             OSError: A file cannot be read.
         """
-        root = Path(path)
+        root = Path(os.path.abspath(path))
         if not root.is_dir():
             raise ValueError(f"{root}: not a plugin directory")
-        name = Path(os.path.abspath(root)).name
+        name = root.name
         tools: list[Tool] = []
         description = ""
         module_file = root / "plugin.py"
@@ -129,9 +134,11 @@ class Plugin:
             if spec is None or spec.loader is None:
                 raise ValueError(f"{module_file}: cannot be imported")
             module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            source = module_file.read_bytes()
+            exec(compile(source, str(module_file), "exec"), module.__dict__)
             defined = getattr(module, "plugin", None)
             if isinstance(defined, Plugin):
+                defined._path = str(root)
                 return defined
             tools = [
                 value for value in vars(module).values() if isinstance(value, Tool)
@@ -150,13 +157,15 @@ class Plugin:
             (child / "SKILL.md").is_file() for child in skills_dir.iterdir()
         ):
             skills = Skill.discover(skills_dir)
-        return cls(
+        plugin = cls(
             name,
             tools=tools,
             skills=skills,
             instructions=instructions,
             description=description,
         )
+        plugin._path = str(root)
+        return plugin
 
     def to_wire(self) -> dict[str, Any]:
         """Returns the `registry.register_plugin` parameters for this plugin."""
@@ -169,13 +178,12 @@ class Plugin:
             "instructions": self.instructions,
         }
 
-    def _same_as(self, other: "Plugin") -> bool:
+    def _content(self) -> tuple[Any, ...]:
         return (
-            self.to_wire() == other.to_wire()
-            and self.skills == other.skills
-            and self.pinned_skills == other.pinned_skills
-            and [_tool_definition(t) for t in self.tools]
-            == [_tool_definition(t) for t in other.tools]
+            self.to_wire(),
+            list(self.skills),
+            list(self.pinned_skills),
+            [_tool_definition(t) for t in self.tools],
         )
 
     def __repr__(self) -> str:
@@ -288,6 +296,7 @@ def _tool_definition(t: Tool) -> tuple[Any, ...]:
         t.name,
         t.description,
         t.params_schema,
+        t.concurrency,
         t.trust,
         t.deferred,
         t.timeout_ms,

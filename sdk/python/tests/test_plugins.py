@@ -17,6 +17,7 @@ from borril import (
     Agent,
     BorrilClient,
     BorrilRpcError,
+    Concurrency,
     Plugin,
     ProviderSpec,
     Skill,
@@ -262,8 +263,9 @@ class TestPluginDefinitions(unittest.TestCase):
             client = BorrilClient.local(borrild_bin=BORRILD_BIN)
             client.add_plugin(Plugin.from_path(root))
             client.add_plugin(Plugin.from_path(root))
-            with self.assertRaises(ValueError):
-                client.add_plugin(Plugin("notes", instructions="Something else."))
+            edited = Plugin("notes", instructions="Something else.")
+            client.add_plugin(edited)
+            self.assertIs(client._plugins["notes"], edited)
 
             explicit = Path(tmp) / "explicit"
             explicit.mkdir()
@@ -406,6 +408,153 @@ class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(plugin["tools"], ["add_note"])
                 skill = next(s for s in listed["skills"] if s["id"] == "note-style")
                 self.assertEqual(skill["resources"], ["references/format.md"])
+            finally:
+                await client.close()
+                await mock_llm.stop()
+
+    async def test_an_edited_plugin_on_a_shared_client_is_a_new_version(
+        self,
+    ) -> None:
+        mock_llm = MockSseServer([text_reply("First."), text_reply("Third.")])
+        await mock_llm.start()
+        client = BorrilClient.local(borrild_bin=BORRILD_BIN)
+        await client.connect()
+        sent: list[str] = []
+        original_rpc = client._rpc
+
+        async def counting_rpc(method: str, params: Any, *args: Any, **kw: Any) -> Any:
+            sent.append(method)
+            return await original_rpc(method, params, *args, **kw)
+
+        client._rpc = counting_rpc  # type: ignore[method-assign]
+
+        def notes(instructions: str, note_tool: Any = add_note) -> Plugin:
+            return Plugin("notes", tools=[note_tool], instructions=instructions)
+
+        try:
+            first = await Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                name="first",
+                plugins=[notes("NOTES-v1")],
+                provider=mock_provider(mock_llm),
+                client=client,
+            ).start()
+            await Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                name="second",
+                plugins=[notes("NOTES-v2")],
+                client=client,
+            ).start()
+            third = await Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                name="third",
+                plugins=[notes("NOTES-v2")],
+                client=client,
+            ).start()
+            self.assertEqual(sent.count("registry.register_plugin"), 2)
+
+            exclusive = tool(add_note.fn, concurrency=Concurrency.EXCLUSIVE)
+            await Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                name="fourth",
+                plugins=[notes("NOTES-v2", exclusive)],
+                client=client,
+            ).start()
+            self.assertEqual(sent.count("registry.register_plugin"), 3)
+
+            reply = await first.run("Hi.")
+            self.assertEqual(reply.text, "First.")
+            self.assertIn("NOTES-v1", json.dumps(mock_llm.seen_bodies[0]["system"]))
+            reply = await third.run("Hi.")
+            self.assertEqual(reply.text, "Third.")
+            system = json.dumps(mock_llm.seen_bodies[1]["system"])
+            self.assertIn("NOTES-v2", system)
+            self.assertNotIn("NOTES-v1", system)
+        finally:
+            await client.close()
+            await mock_llm.stop()
+
+    async def test_start_reads_skill_and_plugin_paths_again(self) -> None:
+        mock_llm = MockSseServer(
+            [
+                tool_use("toolu_1", "add_note", {"text": "milk"}),
+                text_reply("One."),
+                tool_use("toolu_2", "add_note", {"text": "eggs"}),
+                text_reply("Two."),
+            ]
+        )
+        await mock_llm.start()
+        client = BorrilClient.local(borrild_bin=BORRILD_BIN)
+        await client.connect()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def write(version: str) -> None:
+                files = {
+                    "pinned/house-style/SKILL.md": "---\nname: house-style\n"
+                    f"description: Style.\n---\nPINNED-{version}",
+                    "skills/guide/SKILL.md": "---\nname: guide\n"
+                    f"description: Guide {version}.\n---\nGUIDE-{version}",
+                    "notes/INSTRUCTIONS.md": f"NOTES-{version}",
+                    "notes/plugin.py": textwrap.dedent(
+                        f'''
+                        from borril import tool
+
+
+                        @tool
+                        def add_note(text: str) -> str:
+                            """Save a note.
+
+                            Args:
+                                text: The note.
+                            """
+                            return "saved-{version}: " + text
+                        '''
+                    ),
+                }
+                for path, text in files.items():
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_text(text, encoding="utf-8")
+
+            try:
+                write("v0")
+                agent = Agent(
+                    model="anthropic_mock/claude-sonnet-4-5",
+                    name="noter",
+                    skills=[root / "skills"],
+                    pinned_skills=[root / "pinned"],
+                    plugins=[root / "notes"],
+                    provider=mock_provider(mock_llm),
+                    client=client,
+                )
+                write("v1")
+                await agent.start()
+                reply = await agent.session("u1").run("Remember milk.")
+                self.assertEqual(reply.text, "One.")
+                first = json.dumps(mock_llm.seen_bodies[0])
+                for marker in ("PINNED-v1", "NOTES-v1", "Guide v1."):
+                    self.assertIn(marker, first)
+                self.assertNotIn("v0", first)
+                results = tool_results(mock_llm.seen_bodies[1])
+                self.assertIn("saved-v1: milk", json.dumps(results["toolu_1"]))
+
+                await agent.close()
+                write("v2")
+                write_skill(
+                    root / "skills",
+                    "extra",
+                    "name: extra\ndescription: Added later.",
+                    "EXTRA",
+                )
+                await agent.start()
+                reply = await agent.session("u2").run("Remember eggs.")
+                self.assertEqual(reply.text, "Two.")
+                second = json.dumps(mock_llm.seen_bodies[2])
+                for marker in ("PINNED-v2", "NOTES-v2", "Guide v2.", "Added later."):
+                    self.assertIn(marker, second)
+                self.assertNotIn("v1", second)
+                results = tool_results(mock_llm.seen_bodies[3])
+                self.assertIn("saved-v2: eggs", json.dumps(results["toolu_2"]))
             finally:
                 await client.close()
                 await mock_llm.stop()

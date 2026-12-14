@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import os
 import re
 import uuid
 from datetime import datetime
@@ -20,7 +21,7 @@ from .events import (
 from .plugins import Plugin, PluginSource, WasmPlugin, resolve_plugins
 from .sandbox import Sandbox
 from .schedules import Interval, Schedule
-from .skills import SkillSource, resolve_skills
+from .skills import Skill, SkillSource, resolve_skills
 from .terminal import TerminalPrinter
 from .timekeeping import TimeSettings
 from .tools import Tool
@@ -532,6 +533,12 @@ class Session:
         return target
 
 
+def _source_list(entries: Any) -> list[Any]:
+    if isinstance(entries, (str, os.PathLike, Skill, Plugin, WasmPlugin)):
+        return [entries]
+    return list(entries)
+
+
 class Agent:
     """A persistent agent with its own model, instructions, tools and skills.
 
@@ -657,8 +664,15 @@ class Agent:
         self.model = model
         self.instructions = instructions
         self.tools: list[Tool] = [t if isinstance(t, Tool) else Tool(t) for t in tools]
-        self.skills, self.pinned_skills = resolve_skills(skills, pinned_skills)
-        self.plugins: list[str | Plugin | WasmPlugin] = resolve_plugins(plugins)
+        self._skill_sources = _source_list(skills)
+        self._pinned_skill_sources = _source_list(pinned_skills)
+        self._plugin_sources = _source_list(plugins)
+        self.skills, self.pinned_skills = resolve_skills(
+            self._skill_sources, self._pinned_skill_sources
+        )
+        self.plugins: list[str | Plugin | WasmPlugin] = resolve_plugins(
+            self._plugin_sources
+        )
         self.template_id = _slugify(name) if name else f"agent_{uuid.uuid4().hex[:8]}"
         self.port_id = port_id
         self.stream_mode = stream_mode
@@ -707,6 +721,11 @@ class Agent:
         Registers the agent's providers, tools, skills and plugins, then
         creates its template. `async with Agent(...)` calls this for you.
 
+        Skills and plugins given as paths are read from disk again here,
+        and again whenever the client reconnects to the daemon, so edits
+        made since are registered. `Skill` and `Plugin` objects built in
+        code are registered as they are.
+
         Against a daemon that is already running, skills and plugins that
         changed since it last saw them are registered as new versions, and
         the template replaces the previous one under the same name, so new
@@ -717,9 +736,16 @@ class Agent:
             The agent itself.
 
         Raises:
+            ValueError: A skill or plugin path no longer holds a valid skill
+                or plugin, or two different skills share a name.
+            OSError: A skill or plugin file cannot be read.
             BorrilRpcError: The daemon rejected a tool, skill, plugin or the
                 template.
         """
+        self.skills, self.pinned_skills = resolve_skills(
+            self._skill_sources, self._pinned_skill_sources
+        )
+        self.plugins = resolve_plugins(self._plugin_sources)
         for prov in self._providers:
             self.client.add_provider(prov)
         for t in self.tools:
