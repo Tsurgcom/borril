@@ -28,6 +28,7 @@ use crate::typed_tool::{ApprovalPolicy, Tool, ToolRegistrationMeta, TypedToolAda
 use borril_kernel::{
     CALL_TOOL_NAME, CancelReason, CancelScope, ContentPart, Envelope, FrameEntry, InstanceId,
     ModelRef, ResumeDecision, SEARCH_TOOLS_NAME, SenderRef, SteerMessage, TemplateSpec, ToolSpec,
+    TurnOutcome,
 };
 use borril_providers::{
     ModelCatalog, ModelPricing, ModelProvider, PricingEntry, PricingRegistry, ProviderCapabilities,
@@ -158,6 +159,23 @@ pub enum RuntimeError {
     },
     #[error("store error: {0}")]
     Store(#[from] StoreError),
+    /// A turn run with [`Session::run`](crate::Session::run) failed or did not pass its output
+    /// gate. The result holds the outcome, usage and any text the model wrote.
+    #[error("{}", turn_failure(.0))]
+    TurnFailed(Box<crate::session::TurnResult>),
+}
+
+fn turn_failure(result: &crate::session::TurnResult) -> String {
+    match &result.outcome {
+        TurnOutcome::Failed { code, detail, .. } => {
+            format!("turn '{}' failed ({code:?}): {detail}", result.turn_id)
+        }
+        TurnOutcome::GateFailed { diagnostics, .. } => format!(
+            "turn '{}' did not pass its output gate: {diagnostics}",
+            result.turn_id
+        ),
+        other => format!("turn '{}' ended as {other:?}", result.turn_id),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

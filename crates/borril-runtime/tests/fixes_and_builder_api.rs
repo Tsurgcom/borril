@@ -531,7 +531,7 @@ async fn c3_transient_busy_retries_and_io_error_releases_lease_cleanly() {
     assert_eq!(faulty.busy_appends_left.load(Ordering::SeqCst), 0);
 
     faulty.fail_next_commit.store(true, Ordering::SeqCst);
-    let res2 = session.run("fail commit").await.unwrap();
+    let res2 = failed_turn(session.run("fail commit").await);
     assert!(matches!(res2.outcome, TurnOutcome::Failed { .. }));
 
     let res3 = session.run("after db err").await.unwrap();
@@ -1149,7 +1149,7 @@ async fn h7_speculative_execution_disabled_by_default_does_not_run_on_failed_str
         .await
         .unwrap();
 
-    let res = rt.session("nospec", "u1").run("try").await.unwrap();
+    let res = failed_turn(rt.session("nospec", "u1").run("try").await);
     assert!(matches!(res.outcome, TurnOutcome::Failed { .. }));
     assert_eq!(
         count.load(Ordering::SeqCst),
@@ -2127,7 +2127,7 @@ async fn embedder_builder_typed_tool_validation_progress_approval_and_rich_event
     assert_eq!(r2.text, "Sum is 30.");
     assert_eq!(calc_calls.load(Ordering::SeqCst), 2);
 
-    let r3 = session.run("negative").await.unwrap();
+    let r3 = failed_turn(session.run("negative").await);
     assert!(matches!(
         r3.outcome,
         TurnOutcome::Failed {
@@ -2241,4 +2241,11 @@ async fn c3_and_m9_virtual_time_tool_timeout_and_cancel_scope_tree_vs_turn() {
     assert_eq!(rt2.active_subagent_count_for(&root_id), 0);
 
     rt2.shutdown().await;
+}
+
+fn failed_turn(result: Result<TurnResult, RuntimeError>) -> TurnResult {
+    match result {
+        Err(RuntimeError::TurnFailed(result)) => *result,
+        other => panic!("expected a failed turn, got {other:?}"),
+    }
 }

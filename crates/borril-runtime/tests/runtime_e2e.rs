@@ -3119,7 +3119,11 @@ async fn e2e_failover_rejects_a_request_larger_than_the_fallback_window() {
         .session("turn", "oversized")
         .run("recent input ".repeat(500))
         .await
-        .unwrap();
+        .map(|_| ())
+        .unwrap_err();
+    let RuntimeError::TurnFailed(result) = result else {
+        panic!("expected a failed turn, got {result:?}");
+    };
     assert!(
         matches!(result.outcome, TurnOutcome::Failed { code: FailureCode::ModelFatal, detail, .. } if detail.contains("fallback context exceeds its window"))
     );

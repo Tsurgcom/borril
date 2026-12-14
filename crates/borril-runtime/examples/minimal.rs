@@ -62,9 +62,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "What should I wear there?",
     ] {
         let reply = session.run(question).await?;
-        if let TurnOutcome::Failed { detail, .. } = reply.outcome {
-            return Err(detail.into());
-        }
         println!("{}\n", reply.text);
     }
 

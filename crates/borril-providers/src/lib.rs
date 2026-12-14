@@ -200,6 +200,62 @@ impl ScriptedProvider {
         }
     }
 
+    /// Returns one scripted model reply that answers with `text` and ends the turn.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_providers::ScriptedProvider;
+    ///
+    /// let provider = ScriptedProvider::new("scripted", vec![ScriptedProvider::text("Hello!")]);
+    /// ```
+    pub fn text(text: impl Into<String>) -> Vec<ProviderEvent> {
+        vec![
+            ProviderEvent::TextDelta(text.into()),
+            ProviderEvent::Completed {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]
+    }
+
+    /// Returns one scripted model reply that calls tools, given as name and arguments, in
+    /// parallel. The runtime sends the results back in the next request.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_providers::ScriptedProvider;
+    /// use serde_json::json;
+    ///
+    /// let provider = ScriptedProvider::new(
+    ///     "scripted",
+    ///     vec![
+    ///         ScriptedProvider::tool_calls([("get_weather", json!({"city": "Paris"}))]),
+    ///         ScriptedProvider::text("It is sunny in Paris."),
+    ///     ],
+    /// );
+    /// ```
+    pub fn tool_calls<N: Into<String>>(
+        calls: impl IntoIterator<Item = (N, Value)>,
+    ) -> Vec<ProviderEvent> {
+        let mut events: Vec<ProviderEvent> = calls
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, args))| ProviderEvent::ToolCallReady {
+                index,
+                call_id: format!("call_{}", uuid::Uuid::new_v4().simple()),
+                name: name.into(),
+                args,
+            })
+            .collect();
+        events.push(ProviderEvent::Completed {
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage::default(),
+        });
+        events
+    }
+
     pub fn push_script(&self, events: Vec<ProviderEvent>) {
         self.scripts.lock().unwrap().push_back(events);
     }

@@ -190,6 +190,15 @@ impl TurnStream {
         &self.turn_id
     }
 
+    /// Waits for the turn to end and returns how it ended, whether it completed, suspended or
+    /// failed.
+    ///
+    /// Check [`TurnResult::outcome`] before using the text. [`Session::run`] instead returns
+    /// an error for a failed turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] if the stream ends without the turn's end.
     pub async fn collect_result(mut self) -> Result<TurnResult, RuntimeError> {
         let mut streamed_text = String::new();
         let mut total_cost = 0.0f64;
@@ -341,8 +350,53 @@ impl Session {
         ))
     }
 
+    /// Sends `input` as a new turn and waits for its result.
+    ///
+    /// A turn that stops to wait for an approval is not an error: its
+    /// [`outcome`](TurnResult::outcome) is [`TurnOutcome::Suspended`] with the interaction to
+    /// answer through [`approve`](Self::approve) or [`reject`](Self::reject).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::TurnFailed`] if the turn failed or did not pass its output
+    /// gate, and the errors of [`send`](Self::send) if it could not start.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use borril_runtime::{AgentDef, BorrilRuntime, RuntimeError};
+    /// # use borril_providers::{ProviderError, ProviderEvent, ScriptedProvider};
+    /// # use std::sync::Arc;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let revoked = ProviderError::AuthFatal { detail: "key revoked".into() };
+    /// let runtime = BorrilRuntime::builder()
+    ///     .provider(Arc::new(ScriptedProvider::new(
+    ///         "scripted",
+    ///         vec![ScriptedProvider::text("Hello!"), vec![ProviderEvent::Error(revoked)]],
+    ///     )))
+    ///     .agent(AgentDef::new("assistant").model("scripted/model"))
+    ///     .build()
+    ///     .await?;
+    /// let session = runtime.session("assistant", "user-42");
+    /// assert_eq!(session.run("Hi").await?.text, "Hello!");
+    /// let error = session.run("Still there?").await.unwrap_err();
+    /// assert!(error.to_string().contains("key revoked"));
+    /// let RuntimeError::TurnFailed(failed) = error else {
+    ///     panic!("expected a failed turn");
+    /// };
+    /// assert!(failed.text.is_empty());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn run(&self, input: impl Into<TurnInput>) -> Result<TurnResult, RuntimeError> {
-        self.send(input).await?.collect_result().await
+        let result = self.send(input).await?.collect_result().await?;
+        match result.outcome {
+            TurnOutcome::Failed { .. } | TurnOutcome::GateFailed { .. } => {
+                Err(RuntimeError::TurnFailed(Box::new(result)))
+            }
+            _ => Ok(result),
+        }
     }
 
     pub async fn steer(&self, message: impl Into<String>) -> Result<(), RuntimeError> {
