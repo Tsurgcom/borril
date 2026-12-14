@@ -22,6 +22,8 @@ use uuid::Uuid;
 
 const PROACTIVE_TURN_PREFIX: &str = "turn_proactive_";
 const PROACTIVE_SCHEDULE_PREFIX: &str = "proactive:";
+const PROACTIVE_CHECK_PREFIX: &str = "proactive_check_";
+const RECOVERY_PAGE_SIZE: usize = 256;
 const MAX_PROACTIVE_MESSAGE_CHARS: usize = 4_000;
 /// Longest event context, in characters, that a host may pass to a proactive check.
 pub const MAX_PROACTIVE_CONTEXT_CHARS: usize = 4_000;
@@ -187,6 +189,9 @@ pub(crate) fn proactive_channel() -> broadcast::Sender<ProactiveEvent> {
 
 #[doc(hidden)]
 pub type ProactiveReply = Arc<StdMutex<Option<oneshot::Sender<ProactivePrep>>>>;
+
+#[doc(hidden)]
+pub type FailureReply = Arc<StdMutex<Option<oneshot::Sender<bool>>>>;
 
 #[doc(hidden)]
 pub enum ProactivePrep {
@@ -393,6 +398,59 @@ impl Drop for ProactiveInFlight {
 }
 
 impl RuntimeInner {
+    pub(crate) async fn publish_recovered_proactive_turns(&self, after_cursor: u64) {
+        let mut cursor = after_cursor;
+        loop {
+            let page = match self
+                .store
+                .proactive_events_after(None, cursor, RECOVERY_PAGE_SIZE)
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%error, "recovered proactive turns not reported");
+                    return;
+                }
+            };
+            let full = page.len() == RECOVERY_PAGE_SIZE;
+            for entry in page {
+                cursor = entry.cursor;
+                let Some((template_id, key)) = entry.record.instance_id.split_once(':') else {
+                    continue;
+                };
+                if let HostEvent::TurnFinished { turn_id, outcome } = entry.record.event {
+                    self.publish_proactive(ProactiveEvent::TurnFinished {
+                        instance_id: InstanceId::new(template_id, key),
+                        turn_id,
+                        outcome,
+                    });
+                }
+            }
+            if !full {
+                return;
+            }
+        }
+    }
+
+    async fn record_check_failure(self: &Arc<Self>, instance_id: &InstanceId, error: &str) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let reply: FailureReply = Arc::new(StdMutex::new(Some(reply_tx)));
+        let check_id = format!("{PROACTIVE_CHECK_PREFIX}{}", Uuid::new_v4().simple());
+        let sent = self
+            .send_command_with_retry(instance_id, |guard| ActorCommand::RecordProactiveFailure {
+                check_id: check_id.clone(),
+                error: error.to_string(),
+                reply: reply.clone(),
+                _residency_guard: guard,
+            })
+            .await;
+        drop(reply);
+        let recorded = sent.is_ok() && matches!(reply_rx.await, Ok(true));
+        if !recorded {
+            tracing::warn!(instance_id = %instance_id.canonical(), %error, "proactive check failure not recorded");
+        }
+    }
+
     pub(crate) async fn arm_proactive(&self, instance_id: &InstanceId, template: &TemplateSpec) {
         let Some(settings) = template.time.proactive.as_ref() else {
             return;
@@ -471,6 +529,7 @@ impl RuntimeInner {
         match &outcome {
             ProactiveOutcome::Failed { error } => {
                 tracing::warn!(instance_id = %instance_id.canonical(), %error, "proactive check failed");
+                self.record_check_failure(instance_id, error).await;
             }
             other => {
                 tracing::debug!(instance_id = %instance_id.canonical(), outcome = ?other, "proactive check finished");

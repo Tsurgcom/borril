@@ -210,7 +210,8 @@ impl AgentEvent {
             }),
             HostEvent::StreamFlushBarrier { .. }
             | HostEvent::ToolStarted { .. }
-            | HostEvent::ToolFinished { .. } => None,
+            | HostEvent::ToolFinished { .. }
+            | HostEvent::ProactiveCheckFailed { .. } => None,
         }
     }
 }
@@ -231,6 +232,9 @@ pub fn host_event_turn_id(ev: &HostEvent) -> &str {
         | HostEvent::SubagentProgress { turn_id, .. }
         | HostEvent::GateRetrying { turn_id, .. }
         | HostEvent::TurnSuspended { turn_id, .. }
-        | HostEvent::TurnFinished { turn_id, .. } => turn_id.as_str(),
+        | HostEvent::TurnFinished { turn_id, .. }
+        | HostEvent::ProactiveCheckFailed {
+            check_id: turn_id, ..
+        } => turn_id.as_str(),
     }
 }

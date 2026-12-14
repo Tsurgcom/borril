@@ -1,9 +1,9 @@
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceInspection,
-    InstanceListQuery, MetricsGroup, MetricsQuery, MetricsSummary, QueuedMailboxItem,
-    RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind, SqliteOptions, SqliteSynchronous,
-    StoreError, TraceQuery, TraceRecord, VaultEntry,
+    InstanceListQuery, MetricsGroup, MetricsQuery, MetricsSummary, ProactiveEventRecord,
+    QueuedMailboxItem, RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind, SqliteOptions,
+    SqliteSynchronous, StoreError, TraceQuery, TraceRecord, VaultEntry,
 };
 use async_trait::async_trait;
 use borril_kernel::{
@@ -811,7 +811,10 @@ fn insert_outbox_events(
             | HostEvent::SubagentProgress { turn_id, .. }
             | HostEvent::GateRetrying { turn_id, .. }
             | HostEvent::TurnSuspended { turn_id, .. }
-            | HostEvent::TurnFinished { turn_id, .. } => turn_id.as_str(),
+            | HostEvent::TurnFinished { turn_id, .. }
+            | HostEvent::ProactiveCheckFailed {
+                check_id: turn_id, ..
+            } => turn_id.as_str(),
         };
         let ev_json = serde_json::to_string(ev)?;
         tx.execute(
@@ -3139,6 +3142,75 @@ impl BorrilStore for SqliteStore {
             .map_err(map_sql_err)?;
             tx.commit().map_err(map_sql_err)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn durable_event_cursor(&self) -> Result<u64, StoreError> {
+        self.run_blocking(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(MAX(rowid), 0) FROM durable_events",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|cursor| cursor.max(0) as u64)
+            .map_err(map_sql_err)
+        })
+        .await
+    }
+
+    async fn proactive_events_after(
+        &self,
+        template_id: Option<&str>,
+        after_cursor: u64,
+        limit: usize,
+    ) -> Result<Vec<ProactiveEventRecord>, StoreError> {
+        let template_id = template_id.map(str::to_string);
+        let after = after_cursor.min(i64::MAX as u64) as i64;
+        let limit = limit.clamp(1, 1000) as i64;
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rowid, instance_id, event_seq, turn_id, event_json, created_at_ms
+                     FROM durable_events
+                     WHERE rowid > ?1
+                       AND (?2 IS NULL OR substr(instance_id, 1, length(?2) + 1) = ?2 || ':')
+                       AND ((turn_id LIKE 'turn\\_proactive\\_%' ESCAPE '\\'
+                             AND (event_json LIKE '{\"TurnFinished\"%'
+                                  OR event_json LIKE '{\"TurnSuspended\"%'))
+                            OR event_json LIKE '{\"ProactiveCheckFailed\"%')
+                     ORDER BY rowid ASC
+                     LIMIT ?3",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![after, template_id, limit], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (cursor, instance_id, event_seq, turn_id, event_json, created_at_ms) in rows {
+                out.push(ProactiveEventRecord {
+                    cursor: cursor.max(0) as u64,
+                    record: DurableEventRecord {
+                        instance_id,
+                        event_seq: event_seq.max(0) as u64,
+                        turn_id,
+                        event: serde_json::from_str(&event_json)?,
+                        created_at_ms: created_at_ms.max(0) as u64,
+                    },
+                });
+            }
+            Ok(out)
         })
         .await
     }

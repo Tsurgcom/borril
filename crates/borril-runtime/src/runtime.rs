@@ -226,6 +226,7 @@ pub(crate) struct RuntimeInner {
     subagent_semaphores: Arc<StdMutex<HashMap<String, Arc<Semaphore>>>>,
     pub(crate) proactive_events: broadcast::Sender<ProactiveEvent>,
     pub(crate) proactive_in_flight: StdMutex<HashSet<String>>,
+    pub(crate) boot_event_cursor: StdMutex<Option<u64>>,
 }
 
 impl RuntimeInner {
@@ -982,6 +983,7 @@ impl BorrilRuntime {
                     subagent_semaphores: Arc::new(StdMutex::new(HashMap::new())),
                     proactive_events: crate::proactive::proactive_channel(),
                     proactive_in_flight: StdMutex::new(HashSet::new()),
+                    boot_event_cursor: StdMutex::new(None),
                 }
             }),
         };
@@ -1671,11 +1673,21 @@ impl BorrilRuntime {
     }
 
     pub async fn reap_orphans_on_boot(&self) -> Result<Vec<String>, RuntimeError> {
-        Ok(self
+        let before = self.inner.store.durable_event_cursor().await?;
+        self.inner
+            .boot_event_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(before);
+        let reaped = self
             .inner
             .store
             .reap_orphaned_leases(&self.inner.boot_id, now_epoch_ms())
-            .await?)
+            .await?;
+        if !reaped.is_empty() {
+            self.inner.publish_recovered_proactive_turns(before).await;
+        }
+        Ok(reaped)
     }
 
     pub async fn wake_queued_instances(&self) -> Result<usize, RuntimeError> {
