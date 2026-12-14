@@ -1,9 +1,9 @@
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
-    DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceInspection,
+    DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceInspection,
     InstanceListQuery, MetricsGroup, MetricsQuery, MetricsSummary, QueuedMailboxItem,
-    RetentionPolicy, SqliteOptions, SqliteSynchronous, StoreError, TraceQuery, TraceRecord,
-    VaultEntry,
+    RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind, SqliteOptions, SqliteSynchronous,
+    StoreError, TraceQuery, TraceRecord, VaultEntry,
 };
 use async_trait::async_trait;
 use borril_kernel::{
@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -163,6 +163,28 @@ CREATE TABLE IF NOT EXISTS traces (
 
 CREATE INDEX IF NOT EXISTS idx_traces_instance ON traces (instance_id, id);
 CREATE INDEX IF NOT EXISTS idx_traces_root     ON traces (root_turn_id);
+"#;
+
+const SCHEDULES_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS schedules (
+    schedule_id       TEXT PRIMARY KEY,
+    instance_id       TEXT NOT NULL,
+    kind              TEXT NOT NULL CHECK (kind IN ('once', 'every')),
+    next_fire_at_ms   INTEGER,
+    interval_ms       INTEGER,
+    port_id           TEXT NOT NULL,
+    message           TEXT NOT NULL,
+    created_by        TEXT NOT NULL CHECK (created_by IN ('host', 'agent')),
+    fire_count        INTEGER NOT NULL DEFAULT 0,
+    last_dispatch_id  TEXT,
+    dispatch_pending  INTEGER NOT NULL DEFAULT 0,
+    cancelled_at_ms   INTEGER,
+    created_at_ms     INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules (next_fire_at_ms) WHERE next_fire_at_ms IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_schedules_pending ON schedules (schedule_id) WHERE dispatch_pending = 1;
+CREATE INDEX IF NOT EXISTS idx_schedules_instance ON schedules (instance_id);
 "#;
 
 #[derive(Clone)]
@@ -386,6 +408,7 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
 
     if current_version < 1 {
         tx.execute_batch(SCHEMA_SQL).map_err(map_sql_err)?;
+        tx.execute_batch(SCHEDULES_SQL).map_err(map_sql_err)?;
         add_column_if_missing(&tx, "instances", "compaction_summary", "TEXT")?;
         add_column_if_missing(&tx, "mailbox", "turn_id", "TEXT NOT NULL DEFAULT ''")?;
         add_column_if_missing(&tx, "mailbox", "attempts", "INTEGER NOT NULL DEFAULT 0")?;
@@ -523,11 +546,68 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         }
     }
 
+    if current_version < 8 {
+        tx.execute_batch(SCHEDULES_SQL).map_err(map_sql_err)?;
+    }
+
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(map_sql_err)?;
 
     tx.commit().map_err(map_sql_err)?;
     Ok(())
+}
+
+const SCHEDULE_COLUMNS: &str =
+    "schedule_id, instance_id, kind, next_fire_at_ms, interval_ms, port_id,
+     message, created_by, fire_count, last_dispatch_id, cancelled_at_ms, created_at_ms";
+
+fn schedule_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Schedule, String)> {
+    let kind: String = row.get(2)?;
+    let created_by: String = row.get(7)?;
+    let message: String = row.get(6)?;
+    Ok((
+        Schedule {
+            schedule_id: row.get(0)?,
+            instance_id: row.get(1)?,
+            kind: if kind == "every" {
+                ScheduleKind::Every
+            } else {
+                ScheduleKind::Once
+            },
+            next_fire_at_ms: row.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
+            interval_ms: row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+            port_id: row.get(5)?,
+            message: Value::Null,
+            created_by: if created_by == "agent" {
+                ScheduleCreator::Agent
+            } else {
+                ScheduleCreator::Host
+            },
+            fire_count: row.get::<_, i64>(8)?.max(0) as u64,
+            last_dispatch_id: row.get(9)?,
+            cancelled_at_ms: row.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+            created_at_ms: row.get::<_, i64>(11)?.max(0) as u64,
+        },
+        message,
+    ))
+}
+
+fn parse_schedule_row(pair: (Schedule, String)) -> Result<Schedule, StoreError> {
+    let (mut schedule, message) = pair;
+    schedule.message = serde_json::from_str(&message)?;
+    Ok(schedule)
+}
+
+fn next_interval_fire(previous_due_ms: u64, interval_ms: u64, now_ms: u64) -> u64 {
+    let interval = interval_ms.max(1);
+    let missed = now_ms.saturating_sub(previous_due_ms) / interval + 1;
+    previous_due_ms.saturating_add(missed.saturating_mul(interval))
+}
+
+fn split_canonical(canonical: &str) -> Option<InstanceId> {
+    canonical
+        .split_once(':')
+        .map(|(tpl, key)| InstanceId::new(tpl, key))
 }
 
 fn interrupted_tool_outcome() -> TurnOutcome {
@@ -2701,6 +2781,253 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
+    async fn create_schedule(
+        &self,
+        schedule: &Schedule,
+        expected_fence: Option<u64>,
+        max_active: Option<usize>,
+    ) -> Result<(), StoreError> {
+        let schedule = schedule.clone();
+        let message = serde_json::to_string(&schedule.message)?;
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            if let Some(fence) = expected_fence {
+                let _ = verify_active_fence(&tx, &schedule.instance_id, fence)?;
+            }
+            if let Some(limit) = max_active {
+                let active: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM schedules
+                         WHERE instance_id = ?1 AND created_by = ?2 AND cancelled_at_ms IS NULL
+                           AND (next_fire_at_ms IS NOT NULL OR dispatch_pending = 1)",
+                        params![schedule.instance_id, schedule.created_by.as_str()],
+                        |r| r.get(0),
+                    )
+                    .map_err(map_sql_err)?;
+                if active.max(0) as usize >= limit {
+                    return Err(StoreError::ScheduleLimit {
+                        instance_id: schedule.instance_id.clone(),
+                        limit,
+                    });
+                }
+            }
+            tx.execute(
+                "INSERT INTO schedules
+                 (schedule_id, instance_id, kind, next_fire_at_ms, interval_ms, port_id, message,
+                  created_by, fire_count, last_dispatch_id, dispatch_pending, cancelled_at_ms,
+                  created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12)",
+                params![
+                    schedule.schedule_id,
+                    schedule.instance_id,
+                    schedule.kind.as_str(),
+                    schedule.next_fire_at_ms.map(|v| v as i64),
+                    schedule.interval_ms.map(|v| v as i64),
+                    schedule.port_id,
+                    message,
+                    schedule.created_by.as_str(),
+                    schedule.fire_count as i64,
+                    schedule.last_dispatch_id,
+                    schedule.cancelled_at_ms.map(|v| v as i64),
+                    schedule.created_at_ms as i64,
+                ],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn list_schedules(&self, instance_id: &InstanceId) -> Result<Vec<Schedule>, StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {SCHEDULE_COLUMNS} FROM schedules
+                     WHERE instance_id = ?1 AND cancelled_at_ms IS NULL
+                       AND next_fire_at_ms IS NOT NULL
+                     ORDER BY next_fire_at_ms ASC, created_at_ms ASC"
+                ))
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![id_str], schedule_from_row)
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            rows.into_iter().map(parse_schedule_row).collect()
+        })
+        .await
+    }
+
+    async fn cancel_schedule(
+        &self,
+        instance_id: &InstanceId,
+        schedule_id: &str,
+        expected_fence: Option<u64>,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let id_str = instance_id.canonical();
+        let schedule_id = schedule_id.to_string();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            if let Some(fence) = expected_fence {
+                let _ = verify_active_fence(&tx, &id_str, fence)?;
+            }
+            let changed = tx
+                .execute(
+                    "UPDATE schedules
+                     SET cancelled_at_ms = ?3, next_fire_at_ms = NULL, dispatch_pending = 0
+                     WHERE schedule_id = ?1 AND instance_id = ?2 AND cancelled_at_ms IS NULL
+                       AND (next_fire_at_ms IS NOT NULL OR dispatch_pending = 1)",
+                    params![schedule_id, id_str, now_ms as i64],
+                )
+                .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    async fn take_due_schedules(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<DueSchedule>, StoreError> {
+        let lim = limit.clamp(1, 1000) as i64;
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let mut out = Vec::new();
+            {
+                let mut pending = tx
+                    .prepare(
+                        "SELECT schedule_id, instance_id, port_id, message, fire_count, last_dispatch_id
+                         FROM schedules
+                         WHERE dispatch_pending = 1 AND last_dispatch_id IS NOT NULL
+                         ORDER BY schedule_id
+                         LIMIT ?1",
+                    )
+                    .map_err(map_sql_err)?;
+                let rows = pending
+                    .query_map(params![lim], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    })
+                    .map_err(map_sql_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_sql_err)?;
+                for (schedule_id, canonical, port_id, message, fire_count, dispatch_id) in rows {
+                    let Some(instance_id) = split_canonical(&canonical) else {
+                        continue;
+                    };
+                    out.push(DueSchedule {
+                        schedule_id,
+                        instance_id,
+                        port_id,
+                        message: serde_json::from_str(&message)?,
+                        dispatch_id,
+                        fire_count: fire_count.max(0) as u64,
+                    });
+                }
+            }
+            let due = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT schedule_id, instance_id, kind, next_fire_at_ms, interval_ms, port_id,
+                                message, fire_count
+                         FROM schedules
+                         WHERE next_fire_at_ms IS NOT NULL AND next_fire_at_ms <= ?1
+                           AND cancelled_at_ms IS NULL AND dispatch_pending = 0
+                         ORDER BY next_fire_at_ms ASC
+                         LIMIT ?2",
+                    )
+                    .map_err(map_sql_err)?;
+                stmt.query_map(params![now_ms as i64, lim], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                })
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?
+            };
+            for (schedule_id, canonical, kind, due_at, interval, port_id, message, fire_count) in
+                due
+            {
+                let fire_count = fire_count.max(0) as u64 + 1;
+                let dispatch_id = format!("sched:{schedule_id}:{fire_count}");
+                let next_fire_at = match (kind.as_str(), interval) {
+                    ("every", Some(interval)) if interval > 0 => Some(next_interval_fire(
+                        due_at.max(0) as u64,
+                        interval as u64,
+                        now_ms,
+                    ) as i64),
+                    _ => None,
+                };
+                tx.execute(
+                    "UPDATE schedules
+                     SET fire_count = ?2, last_dispatch_id = ?3, dispatch_pending = 1,
+                         next_fire_at_ms = ?4
+                     WHERE schedule_id = ?1",
+                    params![schedule_id, fire_count as i64, dispatch_id, next_fire_at],
+                )
+                .map_err(map_sql_err)?;
+                let Some(instance_id) = split_canonical(&canonical) else {
+                    continue;
+                };
+                out.push(DueSchedule {
+                    schedule_id,
+                    instance_id,
+                    port_id,
+                    message: serde_json::from_str(&message)?,
+                    dispatch_id,
+                    fire_count,
+                });
+            }
+            tx.commit().map_err(map_sql_err)?;
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn ack_schedule_dispatch(
+        &self,
+        schedule_id: &str,
+        dispatch_id: &str,
+    ) -> Result<(), StoreError> {
+        let schedule_id = schedule_id.to_string();
+        let dispatch_id = dispatch_id.to_string();
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "UPDATE schedules SET dispatch_pending = 0
+                 WHERE schedule_id = ?1 AND last_dispatch_id = ?2",
+                params![schedule_id, dispatch_id],
+            )
+            .map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn gc(&self, policy: &RetentionPolicy) -> Result<GcStats, StoreError> {
         let p = policy.clone();
         self.run_blocking(move |conn| {
@@ -2747,7 +3074,15 @@ impl BorrilStore for SqliteStore {
             }
             if p.prune_done_mailbox {
                 let (sql, vals) =
-                    build_delete("mailbox", Some("status IN ('done', 'failed', 'dead_letter')"));
+                    build_delete(
+                    "mailbox",
+                    Some(
+                        "status IN ('done', 'failed', 'dead_letter')
+                         AND NOT EXISTS (SELECT 1 FROM schedules s
+                                         WHERE s.dispatch_pending = 1
+                                           AND s.last_dispatch_id = mailbox.idempotency_key)",
+                    ),
+                );
                 stats.mailbox_rows_deleted = tx
                     .execute(&sql, rusqlite::params_from_iter(vals))
                     .map_err(map_sql_err)? as u64;
@@ -3031,6 +3366,151 @@ mod tests {
         assert_eq!(due, Some(42));
         assert_eq!(port.as_deref(), Some("ask"));
         assert_eq!(indexes, vec!["idx_instances_idle_compaction".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn schema_7_gains_the_schedules_table_and_keeps_its_data() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("assistant", "u1");
+        let envelope = Envelope {
+            turn_id: "turn_old".into(),
+            port_id: "ask".into(),
+            sender: borril_kernel::SenderRef::Host,
+            payload: serde_json::json!({ "message": "queued before the upgrade" }),
+            attachments: Vec::new(),
+            host_truth: None,
+            timestamp_ms: 1,
+        };
+        store
+            .enqueue_mailbox(&id, &envelope, Some("k1"))
+            .await
+            .unwrap();
+        store
+            .run_blocking(|conn| {
+                conn.execute_batch(
+                    "DROP INDEX idx_schedules_due;
+                     DROP INDEX idx_schedules_pending;
+                     DROP INDEX idx_schedules_instance;
+                     DROP TABLE schedules;
+                     PRAGMA user_version = 7;",
+                )
+                .map_err(map_sql_err)?;
+                run_migrations(conn)
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.schema_version().await.unwrap(), SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 8);
+
+        let deduped = store
+            .enqueue_mailbox(&id, &envelope, Some("k1"))
+            .await
+            .unwrap();
+        assert!(deduped.deduplicated);
+        let schedule = Schedule {
+            schedule_id: "sch_1".into(),
+            instance_id: id.canonical(),
+            kind: ScheduleKind::Every,
+            next_fire_at_ms: Some(1_000),
+            interval_ms: Some(60_000),
+            port_id: "ask".into(),
+            message: serde_json::json!({ "message": "tick" }),
+            created_by: ScheduleCreator::Host,
+            fire_count: 0,
+            last_dispatch_id: None,
+            cancelled_at_ms: None,
+            created_at_ms: 1,
+        };
+        store.create_schedule(&schedule, None, None).await.unwrap();
+        assert_eq!(store.list_schedules(&id).await.unwrap(), vec![schedule]);
+        let due = store.take_due_schedules(1_000, 10).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].dispatch_id, "sched:sch_1:1");
+        store
+            .gc(&RetentionPolicy::all_older_than(u64::MAX))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn schedule_writes_by_the_agent_are_fenced_and_bounded() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("assistant", "u1");
+        let lease = store
+            .claim_and_hydrate(&id, "boot", 60_000, 1)
+            .await
+            .unwrap();
+        let schedule = |n: u32| Schedule {
+            schedule_id: format!("sch_{n}"),
+            instance_id: id.canonical(),
+            kind: ScheduleKind::Once,
+            next_fire_at_ms: Some(10_000),
+            interval_ms: None,
+            port_id: "ask".into(),
+            message: serde_json::json!({ "message": "wake" }),
+            created_by: ScheduleCreator::Agent,
+            fire_count: 0,
+            last_dispatch_id: None,
+            cancelled_at_ms: None,
+            created_at_ms: 1,
+        };
+        assert!(matches!(
+            store
+                .create_schedule(&schedule(0), Some(lease.fence + 1), Some(2))
+                .await,
+            Err(StoreError::FenceLost { .. })
+        ));
+        store
+            .create_schedule(&schedule(1), Some(lease.fence), Some(2))
+            .await
+            .unwrap();
+        store
+            .create_schedule(&schedule(2), Some(lease.fence), Some(2))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .create_schedule(&schedule(3), Some(lease.fence), Some(2))
+                .await,
+            Err(StoreError::ScheduleLimit { limit: 2, .. })
+        ));
+        assert!(matches!(
+            store
+                .cancel_schedule(&id, "sch_1", Some(lease.fence + 1), 5)
+                .await,
+            Err(StoreError::FenceLost { .. })
+        ));
+        assert!(
+            store
+                .cancel_schedule(&id, "sch_1", Some(lease.fence), 5)
+                .await
+                .unwrap()
+        );
+        store
+            .create_schedule(&schedule(3), Some(lease.fence), Some(2))
+            .await
+            .unwrap();
+        let taken = store.take_due_schedules(10_000, 10).await.unwrap();
+        assert_eq!(taken.len(), 2);
+        assert!(
+            !store
+                .cancel_schedule(&id, "sch_1", Some(lease.fence), 6)
+                .await
+                .unwrap()
+        );
+        assert!(store.cancel_schedule(&id, "sch_2", None, 6).await.unwrap());
+        assert_eq!(store.take_due_schedules(20_000, 10).await.unwrap().len(), 1);
+        store
+            .ack_schedule_dispatch("sch_3", "sched:sch_3:1")
+            .await
+            .unwrap();
+        assert!(
+            store
+                .take_due_schedules(20_000, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

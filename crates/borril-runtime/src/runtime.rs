@@ -60,6 +60,9 @@ pub struct RuntimeConfig {
     pub max_subagent_fanout: usize,
     pub max_tool_error_bytes: usize,
     pub idle_compaction_sweep_interval: Duration,
+    pub schedule_sweep_interval: Duration,
+    pub max_agent_schedules: usize,
+    pub min_agent_schedule_delay: Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -74,6 +77,9 @@ impl Default for RuntimeConfig {
             max_subagent_fanout: 8,
             max_tool_error_bytes: DEFAULT_MAX_TOOL_ERROR_BYTES,
             idle_compaction_sweep_interval: Duration::from_secs(5),
+            schedule_sweep_interval: Duration::from_secs(1),
+            max_agent_schedules: crate::schedules::DEFAULT_MAX_AGENT_SCHEDULES,
+            min_agent_schedule_delay: crate::schedules::DEFAULT_MIN_AGENT_SCHEDULE_DELAY,
         }
     }
 }
@@ -866,30 +872,35 @@ impl BorrilRuntime {
             Arc::new(BorrilVaultRecallHandler::new(store.clone())),
         );
         let rt = Self {
-            inner: Arc::new(RuntimeInner {
-                store,
-                boot_id: Uuid::new_v4().to_string(),
-                config: Arc::new(StdMutex::new(config)),
-                hygiene: Arc::new(hygiene),
-                pricing: Arc::new(pricing),
-                telemetry,
-                hooks: Arc::new(RwLock::new(None)),
-                shutting_down: AtomicBool::new(false),
-                tasks: TaskTracker::new(),
-                recovery_cancel: CancellationToken::new(),
-                recovery_notify: Arc::new(Notify::new()),
-                recovery_pass: Mutex::new(()),
-                providers: RwLock::new(HashMap::new()),
-                tools: RwLock::new(builtin_tools),
-                tool_meta: RwLock::new(HashMap::new()),
-                gates: RwLock::new(HashMap::new()),
-                templates: RwLock::new(HashMap::new()),
-                residents: Arc::new(RwLock::new(HashMap::new())),
-                instance_locks: RwLock::new(HashMap::new()),
-                active_subagents: Arc::new(StdMutex::new(HashMap::new())),
-                proxied_interactions: Arc::new(StdMutex::new(HashMap::new())),
-                session_approved_tools: Arc::new(StdMutex::new(HashMap::new())),
-                subagent_semaphores: Arc::new(StdMutex::new(HashMap::new())),
+            inner: Arc::new_cyclic(|weak| {
+                for (name, handler) in crate::schedules::SchedulingToolHandler::all(weak.clone()) {
+                    builtin_tools.insert(name.into(), Arc::new(handler));
+                }
+                RuntimeInner {
+                    store,
+                    boot_id: Uuid::new_v4().to_string(),
+                    config: Arc::new(StdMutex::new(config)),
+                    hygiene: Arc::new(hygiene),
+                    pricing: Arc::new(pricing),
+                    telemetry,
+                    hooks: Arc::new(RwLock::new(None)),
+                    shutting_down: AtomicBool::new(false),
+                    tasks: TaskTracker::new(),
+                    recovery_cancel: CancellationToken::new(),
+                    recovery_notify: Arc::new(Notify::new()),
+                    recovery_pass: Mutex::new(()),
+                    providers: RwLock::new(HashMap::new()),
+                    tools: RwLock::new(builtin_tools),
+                    tool_meta: RwLock::new(HashMap::new()),
+                    gates: RwLock::new(HashMap::new()),
+                    templates: RwLock::new(HashMap::new()),
+                    residents: Arc::new(RwLock::new(HashMap::new())),
+                    instance_locks: RwLock::new(HashMap::new()),
+                    active_subagents: Arc::new(StdMutex::new(HashMap::new())),
+                    proxied_interactions: Arc::new(StdMutex::new(HashMap::new())),
+                    session_approved_tools: Arc::new(StdMutex::new(HashMap::new())),
+                    subagent_semaphores: Arc::new(StdMutex::new(HashMap::new())),
+                }
             }),
         };
 
@@ -924,6 +935,37 @@ impl BorrilRuntime {
             }
         });
         self.start_idle_compaction_sweeper();
+        self.start_schedule_sweeper();
+    }
+
+    fn start_schedule_sweeper(&self) {
+        let weak = Arc::downgrade(&self.inner);
+        let cancel = self.inner.recovery_cancel.clone();
+        let cadence = self
+            .inner
+            .config_snapshot()
+            .schedule_sweep_interval
+            .max(Duration::from_millis(10));
+        self.inner.spawn_background_task(async move {
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    _ = tick.tick() => {},
+                }
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let runtime = Self { inner };
+                runtime.sweep_schedules_at(now_epoch_ms()).await;
+            }
+        });
+    }
+
+    pub(crate) fn inner(&self) -> &Arc<RuntimeInner> {
+        &self.inner
     }
 
     fn start_idle_compaction_sweeper(&self) {

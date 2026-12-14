@@ -194,6 +194,20 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Sets how often the runtime looks for schedules that are due.
+    pub fn schedule_sweep_interval(mut self, interval: Duration) -> Self {
+        self.config.schedule_sweep_interval = interval;
+        self
+    }
+
+    /// Bounds the wake-ups an agent may set itself: at most `max_active` at once, each at least
+    /// `min_delay` away.
+    pub fn agent_schedule_limits(mut self, max_active: usize, min_delay: Duration) -> Self {
+        self.config.max_agent_schedules = max_active;
+        self.config.min_agent_schedule_delay = min_delay;
+        self
+    }
+
     pub fn max_tool_error_bytes(mut self, bytes: usize) -> Self {
         self.config.max_tool_error_bytes = bytes.max(256);
         self

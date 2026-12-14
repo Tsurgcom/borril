@@ -2,6 +2,8 @@ use crate::actor::AgentEventSubscription;
 use crate::agent_def::DEFAULT_PORT_ID;
 use crate::events::AgentEvent;
 use crate::runtime::{BorrilRuntime, RuntimeError};
+use crate::schedules::{NewSchedule, ScheduleAt};
+use crate::store::Schedule;
 use borril_kernel::{
     CancelScope, ContentPart, DenialSource, HostEvent, InstanceId, ResumeDecision, TokenUsage,
     TurnOutcome,
@@ -10,6 +12,7 @@ use futures::stream::{self, BoxStream, Stream, StreamExt};
 use serde_json::{Value, json};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct TurnInput {
@@ -401,5 +404,112 @@ impl Session {
             },
         )
         .await
+    }
+
+    /// Schedules `input` to arrive in this session once, at a set time or after a delay.
+    ///
+    /// The schedule is durable: it fires after a restart and wakes a hibernated agent. Its turn
+    /// runs like any other, so read the result through the event stream or history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::UnknownTemplate`] if the agent is not registered, and
+    /// [`RuntimeError::Validation`] if `input` carries attachments or host truth, which schedules
+    /// do not store.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use borril_runtime::{AgentDef, BorrilRuntime};
+    /// # use borril_providers::ScriptedProvider;
+    /// # use std::sync::Arc;
+    /// # use std::time::Duration;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let runtime = BorrilRuntime::builder()
+    ///     .provider(Arc::new(ScriptedProvider::new("scripted", vec![])))
+    ///     .agent(AgentDef::new("assistant").model("scripted/model"))
+    ///     .build()
+    ///     .await?;
+    /// let session = runtime.session("assistant", "user-42");
+    /// let schedule = session
+    ///     .schedule_once(Duration::from_secs(3600), "Check whether the export finished.")
+    ///     .await?;
+    /// assert_eq!(session.schedules().await?.len(), 1);
+    /// assert!(session.cancel_schedule(&schedule.schedule_id).await?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn schedule_once(
+        &self,
+        at: impl Into<ScheduleAt>,
+        input: impl Into<TurnInput>,
+    ) -> Result<Schedule, RuntimeError> {
+        let at = at.into().resolve(crate::actor::now_epoch_ms());
+        self.create_schedule(at, None, input.into()).await
+    }
+
+    /// Schedules `input` to arrive in this session every `interval`, first after one interval.
+    ///
+    /// Firings missed while the process was down are not replayed: the next firing is the first
+    /// interval boundary after the runtime comes back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] if `interval` is shorter than
+    /// [`MIN_SCHEDULE_INTERVAL`](crate::schedules::MIN_SCHEDULE_INTERVAL), plus the errors of
+    /// [`Session::schedule_once`].
+    pub async fn schedule_every(
+        &self,
+        interval: Duration,
+        input: impl Into<TurnInput>,
+    ) -> Result<Schedule, RuntimeError> {
+        let first = ScheduleAt::After(interval).resolve(crate::actor::now_epoch_ms());
+        self.create_schedule(first, Some(interval), input.into())
+            .await
+    }
+
+    async fn create_schedule(
+        &self,
+        first_fire_at_ms: u64,
+        interval: Option<Duration>,
+        input: TurnInput,
+    ) -> Result<Schedule, RuntimeError> {
+        if !input.attachments.is_empty() || input.host_truth.is_some() {
+            return Err(RuntimeError::Validation(
+                "scheduled messages carry a payload only, without attachments or host truth".into(),
+            ));
+        }
+        self.runtime
+            .create_schedule(
+                &self.instance_id,
+                NewSchedule {
+                    first_fire_at_ms,
+                    interval,
+                    port_id: self.port_id.clone(),
+                    payload: input.payload,
+                },
+            )
+            .await
+    }
+
+    /// Lists this session's active schedules, soonest first, including ones the agent set itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] if the store cannot be read.
+    pub async fn schedules(&self) -> Result<Vec<Schedule>, RuntimeError> {
+        self.runtime.schedules(&self.instance_id).await
+    }
+
+    /// Cancels a schedule of this session. Returns `false` if it was not active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] if the store rejects the write.
+    pub async fn cancel_schedule(&self, schedule_id: &str) -> Result<bool, RuntimeError> {
+        self.runtime
+            .cancel_schedule(&self.instance_id, schedule_id)
+            .await
     }
 }

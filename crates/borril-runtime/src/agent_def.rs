@@ -62,6 +62,7 @@ pub struct AgentDef {
     auto_recall_vault: bool,
     auto_recall_limit: usize,
     background_review: bool,
+    scheduling: bool,
 }
 
 impl AgentDef {
@@ -89,6 +90,7 @@ impl AgentDef {
             auto_recall_vault: false,
             auto_recall_limit: 5,
             background_review: false,
+            scheduling: false,
         }
     }
 
@@ -355,6 +357,18 @@ impl AgentDef {
         self
     }
 
+    /// Gives the agent the `schedule_wakeup`, `list_schedules` and `cancel_schedule` tools.
+    ///
+    /// With them the agent can follow up later, check back on a long job or keep working on a
+    /// task over hours. Its wake-ups are bounded by
+    /// [`RuntimeConfig::max_agent_schedules`](crate::RuntimeConfig::max_agent_schedules) and
+    /// [`RuntimeConfig::min_agent_schedule_delay`](crate::RuntimeConfig::min_agent_schedule_delay).
+    /// Scheduling and cancelling count as side effects, so a tainted agent needs approval.
+    pub fn scheduling(mut self, enabled: bool) -> Self {
+        self.scheduling = enabled;
+        self
+    }
+
     pub fn into_template_spec(
         self,
         registered_specs: &HashMap<String, ToolSpec>,
@@ -416,6 +430,14 @@ impl AgentDef {
                     "agent '{}' references unknown tool '{name}' (register it with .tool(...) or pass .tool_spec(...))",
                     self.id
                 )));
+            }
+        }
+
+        if self.scheduling {
+            for spec in crate::schedules::scheduling_tool_specs() {
+                if !tools.iter().any(|t| t.name == spec.name) {
+                    tools.push(spec);
+                }
             }
         }
 

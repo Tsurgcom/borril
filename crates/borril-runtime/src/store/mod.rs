@@ -21,6 +21,8 @@ pub enum StoreError {
     AlreadyLeased { instance_id: String },
     #[error("idempotency key for instance '{instance_id}' already belongs to a different request")]
     IdempotencyConflict { instance_id: String },
+    #[error("instance '{instance_id}' already has {limit} active schedules")]
+    ScheduleLimit { instance_id: String, limit: usize },
     #[error("transient database busy/locked: {0}")]
     Busy(String),
     #[error("database error: {0}")]
@@ -302,6 +304,78 @@ pub struct DueIdleCompaction {
     pub use_fallback: bool,
 }
 
+/// Whether a schedule fires once or repeats at a fixed interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleKind {
+    Once,
+    Every,
+}
+
+impl ScheduleKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Every => "every",
+        }
+    }
+}
+
+/// Who created a schedule: the host application, or the agent itself through a tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleCreator {
+    Host,
+    Agent,
+}
+
+impl ScheduleCreator {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+/// A durable schedule that delivers a message to an instance's mailbox at a set time or interval.
+///
+/// `next_fire_at_ms` is `None` once a one-off schedule has fired or any schedule is cancelled.
+/// Each firing is dispatched with the idempotency key `sched:<schedule_id>:<fire_count>`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Schedule {
+    pub schedule_id: String,
+    pub instance_id: String,
+    pub kind: ScheduleKind,
+    pub next_fire_at_ms: Option<u64>,
+    pub interval_ms: Option<u64>,
+    pub port_id: String,
+    pub message: Value,
+    pub created_by: ScheduleCreator,
+    pub fire_count: u64,
+    pub last_dispatch_id: Option<String>,
+    pub cancelled_at_ms: Option<u64>,
+    pub created_at_ms: u64,
+}
+
+impl Schedule {
+    /// Returns whether the schedule can still fire.
+    pub fn is_active(&self) -> bool {
+        self.cancelled_at_ms.is_none() && self.next_fire_at_ms.is_some()
+    }
+}
+
+/// A schedule firing recorded by the store and owed to the instance's mailbox.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DueSchedule {
+    pub schedule_id: String,
+    pub instance_id: InstanceId,
+    pub port_id: String,
+    pub message: Value,
+    pub dispatch_id: String,
+    pub fire_count: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct InstanceListQuery {
     pub template_id: Option<String>,
@@ -560,5 +634,46 @@ pub trait BorrilStore: Send + Sync {
         _limit: usize,
     ) -> Result<Vec<DueIdleCompaction>, StoreError> {
         Ok(Vec::new())
+    }
+
+    async fn create_schedule(
+        &self,
+        _schedule: &Schedule,
+        _expected_fence: Option<u64>,
+        _max_active: Option<usize>,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Db(
+            "this store does not support schedules".into(),
+        ))
+    }
+
+    async fn list_schedules(&self, _instance_id: &InstanceId) -> Result<Vec<Schedule>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn cancel_schedule(
+        &self,
+        _instance_id: &InstanceId,
+        _schedule_id: &str,
+        _expected_fence: Option<u64>,
+        _now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    async fn take_due_schedules(
+        &self,
+        _now_ms: u64,
+        _limit: usize,
+    ) -> Result<Vec<DueSchedule>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn ack_schedule_dispatch(
+        &self,
+        _schedule_id: &str,
+        _dispatch_id: &str,
+    ) -> Result<(), StoreError> {
+        Ok(())
     }
 }
