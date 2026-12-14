@@ -821,3 +821,59 @@ async fn a_tainted_subagent_stays_tainted_and_waits_for_approval_across_runs() {
     assert_eq!(writes.load(Ordering::SeqCst), 1);
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_run_cut_off_by_a_crash_reads_as_stopped_and_resumes_once_its_lease_expires() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let router = Router::new(helper_script);
+    let probes = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let rt = gated_runtime(store.clone(), router.clone(), probes.clone(), entered_tx).await;
+    let parent = InstanceId::new("boss", "alice");
+    let session = rt.session("boss", "alice");
+
+    let spawner = rt.clone();
+    let ctx = parent_ctx(&parent, "c_spawn");
+    let spawn = tokio::spawn(async move { spawner.spawn_subagent(&ctx, dig()).await });
+    wait_for(&mut entered_rx).await;
+    let id = session.subagents().await.unwrap()[0].subagent_id.clone();
+    assert!(session.stop_subagent(&id).await.unwrap());
+    assert_eq!(
+        spawn.await.unwrap().unwrap().status,
+        SubagentStatus::Stopped
+    );
+
+    let record = store.subagent(&id).await.unwrap().unwrap();
+    store.begin_subagent_run(&id, 1).await.unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    store
+        .claim_and_hydrate(&record.instance_id(), "crashed-boot", 1_000, now - 60_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.subagent(&id).await.unwrap().unwrap().status,
+        SubagentStatus::Running
+    );
+    assert_eq!(
+        session.subagents().await.unwrap()[0].status,
+        SubagentStatus::Stopped
+    );
+
+    let resumed = session
+        .resume_subagent(&id, Some("finish up".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed.status,
+        SubagentStatus::Completed,
+        "{:?}",
+        resumed.outcome
+    );
+    let last = router.requests_for("HELPER").last().cloned().unwrap();
+    assert!(mentions(&last, "dig for gold"));
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    rt.shutdown().await;
+}
