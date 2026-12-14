@@ -528,6 +528,9 @@ pub struct Envelope {
     /// Instructions and skills a user's command adds ahead of this message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preamble: Vec<InputPreamble>,
+    /// Where the message came from and whether it carries taint.
+    #[serde(default)]
+    pub provenance: crate::permissions::Provenance,
 }
 
 /// Text a command places in the history just before the user's message.
@@ -568,6 +571,7 @@ pub struct PendingInteraction {
 pub enum DenialSource {
     User,
     Policy,
+    Judge,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

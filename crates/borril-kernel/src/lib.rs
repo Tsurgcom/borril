@@ -2,6 +2,7 @@ pub mod budget;
 pub mod events;
 pub mod frame;
 pub mod guardrails;
+pub mod permissions;
 pub mod rewind;
 pub mod state;
 pub mod step;
@@ -23,6 +24,10 @@ pub use frame::{
 pub use guardrails::{
     GuardrailConfig, GuardrailState, OutcomeObservation, OutcomeReport, PreExecVerdict,
     ResultStubDecision, hash_tool_call, hash_tool_result,
+};
+pub use permissions::{
+    ApprovalPolicy, InputOrigin, JudgeDecision, JudgeRequest, JudgeVerdict, Permission,
+    PermissionMode, PermissionSettings, Provenance,
 };
 pub use rewind::{HeadMoveRefusal, HeadMoveReport, UndoneSideEffect};
 pub use state::{

@@ -1,6 +1,7 @@
 use crate::budget::ExecutionTreeBudget;
 use crate::frame::{FrameEntryKind, FrameLog};
 use crate::guardrails::GuardrailState;
+use crate::permissions::{JudgeDecision, PermissionSettings};
 use crate::types::{
     CompactionReason, ContextFragment, CoreProfile, DenialSource, InstanceId, PendingInteraction,
     ProfilePatch, ReasoningBlock, SenderRef, SteerMessage, TemplateSpec, TokenUsage, TrustLevel,
@@ -146,6 +147,8 @@ pub struct SuspendedSnapshot {
     pub using_fallback: bool,
     #[serde(default)]
     pub pending_profile_patches: Vec<ProfilePatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_profile_patches: Vec<usize>,
     #[serde(default)]
     pub pending_advisories: Vec<String>,
     #[serde(default)]
@@ -164,6 +167,8 @@ pub struct SuspendedSnapshot {
     pub pending_steers: Vec<SteerMessage>,
     #[serde(default)]
     pub time_used_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge: Option<JudgeDecision>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +230,7 @@ pub struct TurnState {
     pub tainted: bool,
     pub stream_gen: u64,
     pub pending_profile_patches: Vec<ProfilePatch>,
+    pub approved_profile_patches: Vec<usize>,
     pub guardrails: GuardrailState,
     pub pending_advisories: Vec<String>,
     pub compactions_this_turn: u8,
@@ -252,6 +258,7 @@ impl TurnState {
             tainted,
             stream_gen: 1,
             pending_profile_patches: Vec::new(),
+            approved_profile_patches: Vec::new(),
             guardrails: GuardrailState::default(),
             pending_advisories: Vec::new(),
             compactions_this_turn: 0,
@@ -294,6 +301,7 @@ impl TurnState {
             tainted: snapshot.tainted,
             stream_gen: snapshot.stream_gen.max(1),
             pending_profile_patches: snapshot.pending_profile_patches.clone(),
+            approved_profile_patches: snapshot.approved_profile_patches.clone(),
             guardrails: snapshot.guardrails.clone(),
             pending_advisories: snapshot.pending_advisories.clone(),
             compactions_this_turn: snapshot.compactions_this_turn,
@@ -354,6 +362,7 @@ pub struct InstanceState {
     pub model_context_window: Option<u32>,
     pub(crate) fallback_model_context_window: Option<u32>,
     pub last_message_at_ms: Option<u64>,
+    pub permissions: PermissionSettings,
 }
 
 impl InstanceState {
@@ -411,6 +420,7 @@ impl InstanceState {
             model_context_window: None,
             fallback_model_context_window: None,
             last_message_at_ms: None,
+            permissions: PermissionSettings::default(),
         }
     }
 

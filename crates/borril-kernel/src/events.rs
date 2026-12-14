@@ -1,4 +1,5 @@
 use crate::frame::{FrameEntry, ProjectedRequest};
+use crate::permissions::{JudgeDecision, JudgeRequest};
 use crate::rewind::{HeadMoveRefusal, HeadMoveReport};
 use crate::state::{PendingToolCall, SuspendedSnapshot};
 use crate::time::ZoneOffset;
@@ -125,6 +126,12 @@ pub enum HostEvent {
     },
     TurnsUndone(HeadMoveReport),
     TurnsRedone(HeadMoveReport),
+    ToolJudged {
+        turn_id: String,
+        call_id: String,
+        tool_name: String,
+        decision: JudgeDecision,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,6 +253,15 @@ pub enum KernelEvent {
         queued_messages: u32,
         now_ms: u64,
     },
+    JudgeVerdictReady {
+        interaction_id: String,
+        decision: JudgeDecision,
+        usage: TokenUsage,
+        now_ms: u64,
+    },
+    JudgeRecovery {
+        now_ms: u64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -339,6 +355,9 @@ pub enum Effect {
     HeadMoveRefused {
         op_id: String,
         refusal: HeadMoveRefusal,
+    },
+    JudgeToolCall {
+        request: JudgeRequest,
     },
 
     EmitHostEvent(HostEvent),

@@ -9,6 +9,9 @@ use crate::frame::{
     project_request, select_compaction_cut,
 };
 use crate::guardrails::{OutcomeObservation, PreExecVerdict, ResultStubDecision};
+use crate::permissions::{
+    InputOrigin, JudgeDecision, JudgeRequest, JudgeVerdict, Permission, PermissionMode, decide,
+};
 use crate::rewind;
 use crate::state::{
     BackgroundCompaction, InstanceState, LifecycleState, PendingToolCall, ResumePoint, StreamState,
@@ -18,8 +21,8 @@ use crate::time::{ZoneOffset, render_budget_note, render_message_stamp};
 use crate::tool_call::ResolvedToolCall;
 use crate::types::{
     CancelReason, CompactionReason, ConcurrencyClass, DenialSource, Envelope, FailureCode,
-    OnSteerPolicy, PendingInteraction, ResumeDecision, StopReason, StreamMode, TemplateSpec,
-    TokenUsage, TrustLevel, TurnOutcome,
+    OnSteerPolicy, PendingInteraction, ResumeDecision, SenderRef, StopReason, StreamMode,
+    TemplateSpec, TokenUsage, TrustLevel, TurnOutcome,
 };
 use serde_json::{Value, json};
 
@@ -149,6 +152,13 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             queued_messages,
             now_ms,
         } => rewind::handle_edit(state, replaces_turn_id, envelope, queued_messages, now_ms),
+        KernelEvent::JudgeVerdictReady {
+            interaction_id,
+            decision,
+            usage,
+            now_ms,
+        } => handle_judge_verdict(state, interaction_id, decision, usage, now_ms),
+        KernelEvent::JudgeRecovery { now_ms } => handle_judge_recovery(state, now_ms),
         KernelEvent::FenceLost { .. } => unreachable!(),
     }
 }
@@ -316,6 +326,11 @@ fn start_turn(
                 .last_message_at_ms
                 .map_or(env.timestamp_ms, |prev| prev.max(env.timestamp_ms)),
         );
+        let origin = match (&env.sender, env.provenance.wake) {
+            (SenderRef::Instance(_), _) => InputOrigin::Instance,
+            (SenderRef::Host, true) => InputOrigin::Wake,
+            (SenderRef::Host, false) => InputOrigin::Host,
+        };
         let user_entry = state.frame.push(
             env.turn_id.clone(),
             FrameEntryKind::UserInput {
@@ -327,6 +342,8 @@ fn start_turn(
                 timestamp_ms: Some(env.timestamp_ms),
                 stamp,
                 previous_message_at_ms,
+                tainted: env.provenance.tainted,
+                origin,
                 ..Default::default()
             },
         );
@@ -1684,22 +1701,41 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
                     trust,
                 } = resolved;
 
-                if turn_tainted && concurrency.is_mutating() && !call.approved {
-                    let interaction = PendingInteraction {
-                        interaction_id: format!("taint_gate_{}", call.call_id),
-                        kind: "tainted_tool_approval".into(),
-                        prompt: format!(
-                            "Approve side-effecting tool '{effective_name}' while session contains untrusted external input?"
-                        ),
-                        payload: json!({
-                            "call_id": call.call_id,
-                            "tool_name": effective_name,
-                            "args": effective_args,
-                        }),
-                        on_steer: OnSteerPolicy::Cancel,
-                    };
-                    slots.push(ToolCallSlot::AwaitingResume { call, interaction });
-                    continue;
+                let mutating = concurrency.is_mutating();
+                let mut call = call;
+                match decide(
+                    &state.permissions,
+                    &effective_name,
+                    mutating,
+                    turn_tainted,
+                    call.approved,
+                ) {
+                    Permission::Run => {}
+                    Permission::RunApproved => call.approved = true,
+                    Permission::Ask => {
+                        let interaction = ask_interaction(
+                            &call.call_id,
+                            &effective_name,
+                            &effective_args,
+                            turn_tainted && mutating,
+                        );
+                        slots.push(ToolCallSlot::AwaitingResume { call, interaction });
+                        continue;
+                    }
+                    Permission::Judge => {
+                        let request = judge_request(
+                            state,
+                            &turn_id,
+                            &call.call_id,
+                            &effective_name,
+                            &effective_args,
+                            mutating,
+                            turn_tainted,
+                        );
+                        let interaction = judge_interaction(request);
+                        slots.push(ToolCallSlot::AwaitingResume { call, interaction });
+                        continue;
+                    }
                 }
 
                 effects.push(Effect::EmitHostEvent(HostEvent::ToolStarted {
@@ -1801,6 +1837,7 @@ fn handle_tool_call_finished(
     if let Some(turn) = state.active_turn.as_mut() {
         turn.activity_generation += 1;
     }
+    let accept_all = state.permissions.effective_mode() == PermissionMode::AcceptAll;
     if trust == TrustLevel::UntrustedExternal
         && !matches!(outcome, ToolExecutionOutcome::Suspend { .. })
     {
@@ -1846,10 +1883,14 @@ fn handle_tool_call_finished(
                 }),
             };
 
-            if let Some(patch) = profile_patch
-                && !turn.tainted
-            {
-                turn.pending_profile_patches.push(patch);
+            if let Some(patch) = profile_patch {
+                if call.approved || accept_all {
+                    turn.approved_profile_patches
+                        .push(turn.pending_profile_patches.len());
+                    turn.pending_profile_patches.push(patch);
+                } else if !turn.tainted {
+                    turn.pending_profile_patches.push(patch);
+                }
             }
 
             if let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase {
@@ -2048,6 +2089,7 @@ fn try_settle_tool_batch(state: &mut InstanceState, batch_id: u64) -> Vec<Effect
             guardrails: turn.guardrails.clone(),
             using_fallback: turn.using_fallback,
             pending_profile_patches: turn.pending_profile_patches.clone(),
+            approved_profile_patches: turn.approved_profile_patches.clone(),
             pending_advisories: turn.pending_advisories.clone(),
             gate_retries: turn.gate_retries,
             truncation_retries: turn.truncation_retries,
@@ -2057,6 +2099,7 @@ fn try_settle_tool_batch(state: &mut InstanceState, batch_id: u64) -> Vec<Effect
             stream_gen: turn.stream_gen,
             pending_steers,
             time_used_ms: turn.time_used_ms(),
+            judge: None,
         };
         turn.activity_generation += 1;
         turn.phase = TurnPhase::PersistingSuspension {
@@ -2213,11 +2256,15 @@ fn handle_suspension_persisted(state: &mut InstanceState, interaction_id: String
     };
     let turn_id = snapshot.turn_id.clone();
     let interaction = snapshot.interaction.clone();
+    let judge = judge_request_of(&snapshot);
     state.suspended = Some(snapshot);
     state.pending_steers.clear();
     state.lifecycle = LifecycleState::Suspended;
     state.active_turn = None;
 
+    if let Some(request) = judge {
+        return vec![Effect::JudgeToolCall { request }];
+    }
     vec![
         Effect::EmitHostEvent(HostEvent::TurnSuspended {
             turn_id,
@@ -2225,6 +2272,298 @@ fn handle_suspension_persisted(state: &mut InstanceState, interaction_id: String
         }),
         Effect::SuspendAndEvict { interaction },
     ]
+}
+
+pub const JUDGE_INTERACTION_KIND: &str = "judge_tool_call";
+
+const UNATTENDED_DENIAL: &str =
+    "Not run: this call needs a person's approval and no one is available to give it.";
+
+const USER_REQUESTS_FOR_JUDGE: usize = 3;
+
+fn ask_interaction(
+    call_id: &str,
+    tool_name: &str,
+    args: &Value,
+    taint_gate: bool,
+) -> PendingInteraction {
+    if taint_gate {
+        PendingInteraction {
+            interaction_id: format!("taint_gate_{call_id}"),
+            kind: "tainted_tool_approval".into(),
+            prompt: format!(
+                "Approve side-effecting tool '{tool_name}' while session contains untrusted external input?"
+            ),
+            payload: json!({ "call_id": call_id, "tool_name": tool_name, "args": args }),
+            on_steer: OnSteerPolicy::Cancel,
+        }
+    } else {
+        PendingInteraction {
+            interaction_id: format!("approve_{call_id}"),
+            kind: "tool_approval".into(),
+            prompt: format!("Approve tool '{tool_name}'?"),
+            payload: json!({ "tool_name": tool_name, "call_id": call_id, "args": args }),
+            on_steer: OnSteerPolicy::Keep,
+        }
+    }
+}
+
+fn judge_interaction(request: JudgeRequest) -> PendingInteraction {
+    PendingInteraction {
+        interaction_id: request.interaction_id.clone(),
+        kind: JUDGE_INTERACTION_KIND.into(),
+        prompt: format!("Judging whether to run tool '{}'.", request.tool_name),
+        payload: serde_json::to_value(&request).unwrap_or(Value::Null),
+        on_steer: OnSteerPolicy::Keep,
+    }
+}
+
+fn judge_request_of(snapshot: &SuspendedSnapshot) -> Option<JudgeRequest> {
+    if snapshot.interaction.kind != JUDGE_INTERACTION_KIND {
+        return None;
+    }
+    serde_json::from_value(snapshot.interaction.payload.clone()).ok()
+}
+
+fn judge_request(
+    state: &InstanceState,
+    turn_id: &str,
+    call_id: &str,
+    tool_name: &str,
+    args: &Value,
+    mutating: bool,
+    tainted: bool,
+) -> JudgeRequest {
+    JudgeRequest {
+        interaction_id: format!("judge_{call_id}"),
+        turn_id: turn_id.to_string(),
+        call_id: call_id.to_string(),
+        tool_name: tool_name.to_string(),
+        tool_description: state
+            .template
+            .tool(tool_name)
+            .map(|t| t.description.clone())
+            .unwrap_or_default(),
+        args: args.clone(),
+        mutating,
+        tainted,
+        taint_sources: if tainted {
+            taint_sources(state)
+        } else {
+            Vec::new()
+        },
+        user_requests: host_requests(state),
+    }
+}
+
+fn payload_text(payload: &Value) -> String {
+    match payload {
+        Value::String(text) => text.clone(),
+        Value::Object(map) => match map.get("message") {
+            Some(Value::String(text)) if map.len() == 1 => text.clone(),
+            _ => payload.to_string(),
+        },
+        other => other.to_string(),
+    }
+}
+
+fn host_requests(state: &InstanceState) -> Vec<String> {
+    let mut requests: Vec<String> = state
+        .frame
+        .entries()
+        .iter()
+        .rev()
+        .filter(|e| e.metadata.origin.is_host() && !e.metadata.tainted && !e.metadata.is_steer)
+        .filter_map(|e| match &e.kind {
+            FrameEntryKind::UserInput { payload, .. } => Some(payload_text(payload)),
+            _ => None,
+        })
+        .take(USER_REQUESTS_FOR_JUDGE)
+        .collect();
+    requests.reverse();
+    requests
+}
+
+fn taint_sources(state: &InstanceState) -> Vec<String> {
+    let mut sources: Vec<String> = Vec::new();
+    if state.summary_tainted {
+        sources.push("earlier history that was compacted into a summary".into());
+    }
+    for entry in state.frame.entries().iter() {
+        if !entry.metadata.tainted || entry.seq <= state.taint_cleared_through_seq {
+            continue;
+        }
+        let source = match &entry.kind {
+            FrameEntryKind::ToolResult(result) => {
+                format!("output of the tool '{}'", result.tool_name)
+            }
+            FrameEntryKind::UserInput { .. } => {
+                "a message relayed from an agent that read untrusted input".to_string()
+            }
+            _ => "untrusted input".to_string(),
+        };
+        if !sources.contains(&source) {
+            sources.push(source);
+        }
+    }
+    if sources.is_empty() {
+        sources.push("untrusted input read earlier in this session".into());
+    }
+    sources
+}
+
+fn handle_judge_verdict(
+    state: &mut InstanceState,
+    interaction_id: String,
+    decision: JudgeDecision,
+    usage: TokenUsage,
+    now_ms: u64,
+) -> Vec<Effect> {
+    if state.lifecycle != LifecycleState::Suspended || state.active_turn.is_some() {
+        return Vec::new();
+    }
+    let Some(snapshot) = state.suspended.as_mut() else {
+        return Vec::new();
+    };
+    if snapshot.interaction.interaction_id != interaction_id
+        || snapshot.interaction.kind != JUDGE_INTERACTION_KIND
+        || snapshot.judge.is_some()
+    {
+        return Vec::new();
+    }
+    snapshot.usage.accumulate(&usage);
+    snapshot.judge = Some(decision);
+    let mut effects = Vec::new();
+    effects.extend(judge_recorded_event(state));
+    if let Some(escalated) = escalate_to_host(state) {
+        effects.insert(
+            0,
+            Effect::PersistSuspension {
+                fence: state.fence,
+                snapshot: escalated,
+            },
+        );
+        effects.extend(suspend_for_host(state));
+        return effects;
+    }
+    let snapshot = state.suspended.clone().unwrap();
+    effects.insert(
+        0,
+        Effect::PersistSuspension {
+            fence: state.fence,
+            snapshot,
+        },
+    );
+    effects.extend(apply_judge_decision(state, now_ms));
+    effects
+}
+
+fn handle_judge_recovery(state: &mut InstanceState, now_ms: u64) -> Vec<Effect> {
+    if state.lifecycle != LifecycleState::Suspended || state.active_turn.is_some() {
+        return Vec::new();
+    }
+    let Some(snapshot) = state.suspended.as_ref() else {
+        return Vec::new();
+    };
+    let Some(request) = judge_request_of(snapshot) else {
+        return Vec::new();
+    };
+    if snapshot.judge.is_none() {
+        return vec![Effect::JudgeToolCall { request }];
+    }
+    if let Some(escalated) = escalate_to_host(state) {
+        let mut effects = vec![Effect::PersistSuspension {
+            fence: state.fence,
+            snapshot: escalated,
+        }];
+        effects.extend(suspend_for_host(state));
+        return effects;
+    }
+    apply_judge_decision(state, now_ms)
+}
+
+fn judge_recorded_event(state: &InstanceState) -> Option<Effect> {
+    let snapshot = state.suspended.as_ref()?;
+    let decision = snapshot.judge.clone()?;
+    let ResumePoint::ToolBatch { call_id, .. } = &snapshot.resume_point;
+    let tool_name = snapshot
+        .batch_slots
+        .iter()
+        .find(|s| s.call_id() == call_id)
+        .map(|s| s.tool_name().to_string())
+        .unwrap_or_default();
+    Some(Effect::EmitHostEvent(HostEvent::ToolJudged {
+        turn_id: snapshot.turn_id.clone(),
+        call_id: call_id.clone(),
+        tool_name,
+        decision,
+    }))
+}
+
+fn escalate_to_host(state: &mut InstanceState) -> Option<SuspendedSnapshot> {
+    let snapshot = state.suspended.as_mut()?;
+    let decision = snapshot.judge.as_ref()?;
+    if decision.verdict != JudgeVerdict::Escalate || !decision.host_attached {
+        return None;
+    }
+    let request = judge_request_of(snapshot)?;
+    let interaction = ask_interaction(
+        &request.call_id,
+        &request.tool_name,
+        &request.args,
+        request.tainted && request.mutating,
+    );
+    for slot in snapshot.batch_slots.iter_mut() {
+        if let ToolCallSlot::AwaitingResume {
+            call,
+            interaction: slot_interaction,
+        } = slot
+            && call.call_id == request.call_id
+        {
+            *slot_interaction = interaction.clone();
+        }
+    }
+    let ResumePoint::ToolBatch { interaction_id, .. } = &mut snapshot.resume_point;
+    *interaction_id = interaction.interaction_id.clone();
+    snapshot.interaction = interaction;
+    Some(snapshot.clone())
+}
+
+fn suspend_for_host(state: &InstanceState) -> Vec<Effect> {
+    let Some(snapshot) = state.suspended.as_ref() else {
+        return Vec::new();
+    };
+    vec![
+        Effect::EmitHostEvent(HostEvent::TurnSuspended {
+            turn_id: snapshot.turn_id.clone(),
+            interaction: snapshot.interaction.clone(),
+        }),
+        Effect::SuspendAndEvict {
+            interaction: snapshot.interaction.clone(),
+        },
+    ]
+}
+
+fn apply_judge_decision(state: &mut InstanceState, now_ms: u64) -> Vec<Effect> {
+    let Some(snapshot) = state.suspended.as_ref() else {
+        return Vec::new();
+    };
+    let Some(decision) = snapshot.judge.clone() else {
+        return Vec::new();
+    };
+    let interaction_id = snapshot.interaction.interaction_id.clone();
+    let resume = match decision.verdict {
+        JudgeVerdict::Approve => ResumeDecision::Approve,
+        JudgeVerdict::Deny => ResumeDecision::Reject {
+            source: DenialSource::Judge,
+            reason: decision.reason,
+        },
+        JudgeVerdict::Escalate => ResumeDecision::Reject {
+            source: DenialSource::Judge,
+            reason: UNATTENDED_DENIAL.into(),
+        },
+    };
+    handle_host_resume(state, interaction_id, resume, now_ms)
 }
 
 fn handle_host_resume(
@@ -2483,12 +2822,19 @@ fn commit_verified_output(
 
     let (usage, patches) = {
         let turn = state.active_turn.as_mut().unwrap();
-        let allowed_patches = if turn.tainted {
-            Vec::new()
+        let approved = std::mem::take(&mut turn.approved_profile_patches);
+        let pending = std::mem::take(&mut turn.pending_profile_patches);
+        let patches = if turn.tainted {
+            pending
+                .into_iter()
+                .enumerate()
+                .filter(|(idx, _)| approved.contains(idx))
+                .map(|(_, patch)| patch)
+                .collect()
         } else {
-            std::mem::take(&mut turn.pending_profile_patches)
+            pending
         };
-        (turn.usage, allowed_patches)
+        (turn.usage, patches)
     };
 
     let mut applied_patches = Vec::new();

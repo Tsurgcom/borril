@@ -1,3 +1,4 @@
+use crate::permissions::InputOrigin;
 use crate::state::{PendingToolCall, ToolCallResult};
 use crate::types::{
     ContentPart, ContextFragment, CoreProfile, DenialSource, FragmentKind, FragmentRole,
@@ -39,6 +40,8 @@ pub struct EntryMetadata {
     /// The persisted steer this entry records. Writing the entry removes that pending steer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steer_seq: Option<u64>,
+    #[serde(skip_serializing_if = "InputOrigin::is_host")]
+    pub origin: InputOrigin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

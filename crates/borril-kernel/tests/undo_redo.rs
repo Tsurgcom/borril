@@ -80,6 +80,7 @@ fn envelope(turn_id: &str, text: &str, ts: u64, truth: Value) -> Envelope {
         host_truth: Some(truth),
         timestamp_ms: ts,
         preamble: Vec::new(),
+        provenance: Default::default(),
     }
 }
 

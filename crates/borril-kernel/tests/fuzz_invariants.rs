@@ -255,6 +255,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                         host_truth: Some(json!({"step": turn_counter % 3})),
                         timestamp_ms: now_ms,
                         preamble: Vec::new(),
+                        provenance: Default::default(),
                     })
                 }
                 3 => KernelEvent::SteeringArrived(SteerMessage {
@@ -566,6 +567,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                             host_truth: Some(json!({"step": turn_counter % 3})),
                             timestamp_ms: now_ms,
                             preamble: Vec::new(),
+                            provenance: Default::default(),
                         },
                         queued_messages: 0,
                         now_ms,
