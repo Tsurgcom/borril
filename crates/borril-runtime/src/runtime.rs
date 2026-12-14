@@ -166,6 +166,16 @@ pub enum RuntimeError {
         instance_id: String,
         interaction_id: String,
     },
+    #[error("instance '{0}' is being deleted")]
+    Deleting(String),
+    #[error("instance '{0}' has nothing stored")]
+    NotFound(String),
+    #[error("plugin '{plugin}' could not remove the data of instance '{instance_id}': {message}")]
+    PluginCleanup {
+        plugin: String,
+        instance_id: String,
+        message: String,
+    },
     #[error("store error: {0}")]
     Store(#[from] StoreError),
 }
@@ -202,7 +212,7 @@ impl ResumeHandle {
 
 pub(crate) struct RuntimeInner {
     pub(crate) store: Arc<dyn BorrilStore>,
-    boot_id: String,
+    pub(crate) boot_id: String,
     config: Arc<StdMutex<RuntimeConfig>>,
     hygiene: Arc<OutputHygiene>,
     pricing: Arc<PricingRegistry>,
@@ -216,16 +226,17 @@ pub(crate) struct RuntimeInner {
     providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
     tools: Arc<RwLock<GlobalTools>>,
     gates: RwLock<HashMap<String, Arc<dyn VerifierGateHandler>>>,
-    templates: RwLock<HashMap<String, Arc<TemplateEntry>>>,
-    plugins: RwLock<HashMap<String, Arc<LoadedPlugin>>>,
-    residents: Arc<RwLock<HashMap<String, ResidentEntry>>>,
+    pub(crate) templates: RwLock<HashMap<String, Arc<TemplateEntry>>>,
+    pub(crate) plugins: RwLock<HashMap<String, Arc<LoadedPlugin>>>,
+    pub(crate) residents: Arc<RwLock<HashMap<String, ResidentEntry>>>,
     instance_locks: RwLock<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     pub(crate) active_subagents: Arc<StdMutex<HashMap<String, ActiveSubagentEntry>>>,
     pub(crate) proxied_interactions: ProxiedInteractionMap,
-    session_approved_tools: Arc<StdMutex<HashMap<String, HashSet<String>>>>,
-    subagent_semaphores: Arc<StdMutex<HashMap<String, Arc<Semaphore>>>>,
+    pub(crate) session_approved_tools: Arc<StdMutex<HashMap<String, HashSet<String>>>>,
+    pub(crate) subagent_semaphores: Arc<StdMutex<HashMap<String, Arc<Semaphore>>>>,
     pub(crate) proactive_events: broadcast::Sender<ProactiveEvent>,
     pub(crate) proactive_in_flight: StdMutex<HashSet<String>>,
+    pub(crate) deleting: StdMutex<HashMap<String, usize>>,
 }
 
 impl RuntimeInner {
@@ -362,7 +373,7 @@ impl RuntimeInner {
                 return Ok(());
             }
             let _ = self
-                .send_command_with_retry(instance_id, |guard| ActorCommand::MailboxWake {
+                .send_command_to_existing(instance_id, |guard| ActorCommand::MailboxWake {
                     _residency_guard: guard,
                 })
                 .await?;
@@ -474,7 +485,7 @@ impl RuntimeInner {
                 host_truth: None,
                 timestamp_ms: now_epoch_ms(),
             };
-            let enq = self.store.enqueue_mailbox(target, &env, None).await?;
+            let enq = self.enqueue_admitted(target, &env, None).await?;
             let is_res = self
                 .residents
                 .read()
@@ -486,7 +497,7 @@ impl RuntimeInner {
             {
                 return Ok(enq.turn_id);
             }
-            self.send_command_with_retry(target, |guard| ActorCommand::MailboxWake {
+            self.send_command_to_existing(target, |guard| ActorCommand::MailboxWake {
                 _residency_guard: guard,
             })
             .await?;
@@ -530,8 +541,33 @@ impl RuntimeInner {
     where
         F: Fn(OwnedRwLockReadGuard<()>) -> ActorCommand,
     {
+        self.send_command_inner(instance_id, false, make_cmd).await
+    }
+
+    pub(crate) async fn send_command_to_existing<F>(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+        make_cmd: F,
+    ) -> Result<EventSubscription, RuntimeError>
+    where
+        F: Fn(OwnedRwLockReadGuard<()>) -> ActorCommand,
+    {
+        self.send_command_inner(instance_id, true, make_cmd).await
+    }
+
+    async fn send_command_inner<F>(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+        require_existing: bool,
+        make_cmd: F,
+    ) -> Result<EventSubscription, RuntimeError>
+    where
+        F: Fn(OwnedRwLockReadGuard<()>) -> ActorCommand,
+    {
         for attempt in 0..2 {
-            let (tx, guard, sub) = self.ensure_resident(instance_id).await?;
+            let (tx, guard, sub, _) = self
+                .ensure_resident_inner(instance_id, require_existing)
+                .await?;
             if tx.send(make_cmd(guard)).await.is_ok() {
                 return Ok(sub);
             }
@@ -578,9 +614,26 @@ impl RuntimeInner {
         ),
         RuntimeError,
     > {
+        self.ensure_resident_inner(instance_id, false).await
+    }
+
+    async fn ensure_resident_inner(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+        require_existing: bool,
+    ) -> Result<
+        (
+            mpsc::Sender<ActorCommand>,
+            OwnedRwLockReadGuard<()>,
+            EventSubscription,
+            AgentEventSubscription,
+        ),
+        RuntimeError,
+    > {
         if self.is_shutting_down() {
             return Err(RuntimeError::Draining);
         }
+        self.reject_if_deleting(instance_id)?;
 
         let key = instance_id.canonical();
 
@@ -603,6 +656,7 @@ impl RuntimeInner {
         if self.is_shutting_down() {
             return Err(RuntimeError::Draining);
         }
+        self.reject_if_deleting(instance_id)?;
 
         {
             let map = self.residents.read().await;
@@ -620,6 +674,9 @@ impl RuntimeInner {
         }
 
         let entry = self.template_entry(&instance_id.template_id).await?;
+        if require_existing && !self.store.instance_exists(instance_id).await? {
+            return Err(RuntimeError::NotFound(instance_id.canonical()));
+        }
         let template = entry.spec.clone();
         let template_for_parent = entry.spec.clone();
 
@@ -644,6 +701,7 @@ impl RuntimeInner {
         let state = build_instance_state(hydrated, template, tree_budget, false);
 
         let residency_gate = Arc::new(RwLock::new(()));
+        let stopped = CancellationToken::new();
         let initial_guard = residency_gate.clone().read_owned().await;
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
@@ -692,19 +750,25 @@ impl RuntimeInner {
                     events,
                     live_turn,
                     template: template_for_parent,
+                    stopped: stopped.clone(),
                 },
             );
         }
 
-        self.tasks.spawn(run_instance_actor(
-            state,
-            initially_tainted,
-            last_active_at_ms,
-            handles,
-            residency_gate,
-            cmd_rx,
-            ctrl_rx,
-        ));
+        let stopped_on_exit = stopped.drop_guard();
+        self.tasks.spawn(async move {
+            let _stopped_on_exit = stopped_on_exit;
+            run_instance_actor(
+                state,
+                initially_tainted,
+                last_active_at_ms,
+                handles,
+                residency_gate,
+                cmd_rx,
+                ctrl_rx,
+            )
+            .await;
+        });
 
         if let Some(template) = arm_proactive {
             self.arm_proactive(instance_id, &template).await;
@@ -982,6 +1046,7 @@ impl BorrilRuntime {
                     subagent_semaphores: Arc::new(StdMutex::new(HashMap::new())),
                     proactive_events: crate::proactive::proactive_channel(),
                     proactive_in_flight: StdMutex::new(HashSet::new()),
+                    deleting: StdMutex::new(HashMap::new()),
                 }
             }),
         };
@@ -1105,7 +1170,7 @@ impl BorrilRuntime {
             })
             .map(|compaction| async move {
                 inner
-                    .send_command_with_retry(&compaction.instance_id, |guard| {
+                    .send_command_to_existing(&compaction.instance_id, |guard| {
                         ActorCommand::IdleCompaction {
                             port_id: compaction.port_id.clone(),
                             use_fallback: compaction.use_fallback,
@@ -1864,8 +1929,7 @@ impl BorrilRuntime {
         };
         let enq = self
             .inner
-            .store
-            .enqueue_mailbox(instance_id, &env, idempotency_key)
+            .enqueue_admitted(instance_id, &env, idempotency_key)
             .await?;
 
         if tx
@@ -1949,8 +2013,7 @@ impl BorrilRuntime {
         };
         let enq = self
             .inner
-            .store
-            .enqueue_mailbox(instance_id, &env, idempotency_key)
+            .enqueue_admitted(instance_id, &env, idempotency_key)
             .await?;
 
         if tx
@@ -2517,6 +2580,8 @@ impl BorrilRuntime {
                 None => false,
             }
         };
+        self.inner.reject_if_deleting(source)?;
+        self.inner.reject_if_deleting(target)?;
         Ok(self
             .inner
             .store

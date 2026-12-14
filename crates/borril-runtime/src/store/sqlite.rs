@@ -1,7 +1,9 @@
+mod erasure;
+
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
-    DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceInspection,
-    InstanceListQuery, MetricsGroup, MetricsQuery, MetricsSummary, QueuedMailboxItem,
+    DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
+    InstanceExport, InstanceInspection, InstanceListQuery, MetricsGroup, MetricsQuery, MetricsSummary, QueuedMailboxItem,
     RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind, SqliteOptions, SqliteSynchronous,
     StoreError, TraceQuery, TraceRecord, VaultEntry,
 };
@@ -3207,6 +3209,52 @@ impl BorrilStore for SqliteStore {
             Ok(())
         })
         .await
+    }
+
+    async fn delete_instance(
+        &self,
+        instance_id: &InstanceId,
+        owner_boot_id: &str,
+        now_ms: u64,
+    ) -> Result<InstanceDeletion, StoreError> {
+        let id_str = instance_id.canonical();
+        let owner_boot_id = owner_boot_id.to_string();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let deletion = erasure::delete_instance(&tx, &id_str, &owner_boot_id, now_ms)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(deletion)
+        })
+        .await
+    }
+
+    async fn export_instance(
+        &self,
+        instance_id: &InstanceId,
+        now_ms: u64,
+    ) -> Result<Option<InstanceExport>, StoreError> {
+        let id = instance_id.clone();
+        self.run_blocking(move |conn| {
+            let tx = conn.transaction().map_err(map_sql_err)?;
+            let export = erasure::export_instance(&tx, &id, now_ms)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(export)
+        })
+        .await
+    }
+
+    async fn instances_with_key(&self, key: &str) -> Result<Vec<InstanceId>, StoreError> {
+        let key = key.to_string();
+        self.run_blocking(move |conn| erasure::instances_with_key(conn, &key))
+            .await
+    }
+
+    async fn instance_exists(&self, instance_id: &InstanceId) -> Result<bool, StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| erasure::instance_exists(conn, &id_str))
+            .await
     }
 
     async fn get_schedule(&self, schedule_id: &str) -> Result<Option<Schedule>, StoreError> {
