@@ -562,3 +562,37 @@ class TestAgentNames(unittest.TestCase):
         self.assertEqual(
             Agent(model="m/x", name="Help Desk", db="app.db").template_id, "Help_Desk"
         )
+
+
+class TestOfflineSessions(unittest.IsolatedAsyncioTestCase):
+    async def test_a_scripted_agent_inspects_a_new_session_and_answers(self) -> None:
+        offline = ProviderSpec.scripted(
+            "anthropic", [[("get_city", {"name": "Paris"})], "Paris is sunny."]
+        )
+
+        sessions: list[str] = []
+
+        @tool
+        def get_city(ctx: ToolContext, name: str) -> str:
+            """Look up a city.
+
+            Args:
+                name: City name.
+            """
+            sessions.append(ctx.session_key)
+            return name
+
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            tools=[get_city],
+            provider=offline,
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            session = agent.session("alice")
+            fresh = await session.inspect()
+            self.assertFalse(fresh["found"])
+            self.assertEqual((await session.history())["entries"], [])
+            result = await session.run("Weather in Paris?")
+            self.assertEqual(result.text, "Paris is sunny.")
+            self.assertEqual(sessions, ["alice"])
+            self.assertTrue((await session.inspect())["found"])
