@@ -5,6 +5,7 @@ use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
 use borril_runtime::{
     BorrilStore, Command, CommandKind, CommandSource, CompactionStatus, ScheduleAt, SessionInput,
+    VaultEntry,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -397,6 +398,41 @@ async fn commands_are_plain_text_outside_an_explicit_submit() {
     }
     assert!(request(&provider, 6).contains("/guide /compact now"));
     assert_not_a_command(&rt, &provider, "plain").await;
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn recalled_memory_is_plain_text() {
+    let store = memory();
+    let provider = Arc::new(ScriptedProvider::new("mock", vec![text("noted")]));
+    let rt = BorrilRuntime::builder()
+        .store(store)
+        .provider(provider.clone())
+        .plugin(Shortcuts)
+        .schedule_sweep_interval(Duration::from_secs(3600))
+        .agent(agent().auto_recall_vault(true))
+        .build()
+        .await
+        .unwrap();
+    let id = InstanceId::new("assistant", "recall");
+    rt.vault_insert(&VaultEntry {
+        id: "mem_cmd".into(),
+        namespace: format!("vault:{}", id.canonical()),
+        category: "fact".into(),
+        content: "/guide /compact pineapple".into(),
+        source_turn_id: "t0".into(),
+        confidence: 1.0,
+        citation_count: 0,
+        last_cited_at_ms: None,
+        created_at_ms: 1,
+    })
+    .await
+    .unwrap();
+    let session = rt.session("assistant", "recall");
+    assert_eq!(turn(&session, "pineapple").await, "noted");
+    let seen = format!("{:?}", provider.seen_requests()[0]);
+    assert!(seen.contains("/guide /compact pineapple"), "{seen}");
+    assert_not_a_command(&rt, &provider, "recall").await;
     rt.shutdown().await;
 }
 
