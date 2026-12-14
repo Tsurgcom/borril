@@ -7,7 +7,7 @@ pub mod wire;
 pub use server::{DaemonConfig, DaemonState, EnvPolicy, serve_connection};
 pub use sys::{ExclusiveFileLock, acquire_db_lock, default_socket_path};
 
-use borril_plugins::SandboxPlugin;
+use borril_plugins::{SandboxLimits, SandboxPlugin};
 use borril_runtime::{BorrilRuntime, RuntimeError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,24 +22,127 @@ use tokio_util::sync::CancellationToken;
 pub struct BuiltinPlugins {
     /// Directory that holds a workspace per agent instance for the `sandbox` plugin.
     pub sandbox_root: PathBuf,
-    /// Whether sandboxed commands may use the network.
+    /// Whether commands of the `sandbox` plugin may use the network. `sandbox-net` always may.
     pub sandbox_network: bool,
     /// The `bwrap` executable, by path or by name on `PATH`.
     pub sandbox_bwrap: PathBuf,
+    /// Resource limits of each sandboxed command.
+    pub sandbox_limits: SandboxLimits,
+    /// A delegated cgroup v2 directory to run each sandboxed command in its own cgroup under.
+    pub sandbox_cgroup: Option<PathBuf>,
+    /// Most bytes a workspace may hold, or `None` for no quota.
+    pub sandbox_quota: Option<u64>,
+    /// How long a workspace may go unused before it is removed, or `None` to keep it.
+    pub sandbox_expiry: Option<Duration>,
+    /// How often expired workspaces are looked for.
+    pub sandbox_sweep_every: Duration,
 }
 
+const MIB: u64 = 1 << 20;
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
 impl BuiltinPlugins {
-    /// Uses `sandbox_root` for workspaces, with the network off and `bwrap` from `PATH`.
+    /// Uses `sandbox_root` for workspaces, with the network off, `bwrap` from `PATH`, the
+    /// default limits and quota, and workspaces removed after 7 days unused.
     pub fn new(sandbox_root: impl Into<PathBuf>) -> Self {
         Self {
             sandbox_root: sandbox_root.into(),
             sandbox_network: false,
             sandbox_bwrap: PathBuf::from("bwrap"),
+            sandbox_limits: SandboxLimits::default(),
+            sandbox_cgroup: None,
+            sandbox_quota: Some(1 << 30),
+            sandbox_expiry: Some(7 * DAY),
+            sandbox_sweep_every: Duration::from_secs(60 * 60),
         }
+    }
+
+    /// Applies a `--sandbox-*` command-line flag and returns whether it was one.
+    ///
+    /// `value` supplies the flag's argument for flags that take one. Numeric limits accept
+    /// `0` for no limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for the user when the argument is missing or invalid.
+    pub fn apply_flag(
+        &mut self,
+        flag: &str,
+        value: impl FnOnce() -> Option<String>,
+    ) -> Result<bool, String> {
+        if flag == "--sandbox-network" {
+            self.sandbox_network = true;
+            return Ok(true);
+        }
+        let takes_value = [
+            "--sandbox-bwrap",
+            "--sandbox-cgroup",
+            "--sandbox-cpu-secs",
+            "--sandbox-memory-mib",
+            "--sandbox-max-procs",
+            "--sandbox-max-file-mib",
+            "--sandbox-max-open-files",
+            "--sandbox-quota-mib",
+            "--sandbox-expire-days",
+        ];
+        if !takes_value.contains(&flag) {
+            return Ok(false);
+        }
+        let raw = value().ok_or_else(|| format!("{flag} requires an argument"))?;
+        let number = || -> Result<Option<u64>, String> {
+            match raw.parse::<u64>() {
+                Ok(0) => Ok(None),
+                Ok(n) => Ok(Some(n)),
+                Err(_) => Err(format!(
+                    "{flag} requires a whole number (0 for no limit), got '{raw}'"
+                )),
+            }
+        };
+        let count = || -> Result<Option<u32>, String> {
+            number()?
+                .map(|n| u32::try_from(n).map_err(|_| format!("{flag} is too large: {raw}")))
+                .transpose()
+        };
+        let limits = &mut self.sandbox_limits;
+        match flag {
+            "--sandbox-bwrap" => self.sandbox_bwrap = PathBuf::from(&raw),
+            "--sandbox-cgroup" => self.sandbox_cgroup = Some(PathBuf::from(&raw)),
+            "--sandbox-cpu-secs" => limits.cpu_time = number()?.map(Duration::from_secs),
+            "--sandbox-memory-mib" => limits.memory = number()?.map(|n| n.saturating_mul(MIB)),
+            "--sandbox-max-procs" => limits.processes = count()?,
+            "--sandbox-max-file-mib" => {
+                limits.file_size = number()?.map(|n| n.saturating_mul(MIB));
+            }
+            "--sandbox-max-open-files" => limits.open_files = count()?,
+            "--sandbox-quota-mib" => self.sandbox_quota = number()?.map(|n| n.saturating_mul(MIB)),
+            "--sandbox-expire-days" => {
+                self.sandbox_expiry =
+                    number()?.map(|n| Duration::from_secs(n.saturating_mul(DAY.as_secs())));
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn sandbox(&self) -> SandboxPlugin {
+        let mut sandbox = SandboxPlugin::new(&self.sandbox_root)
+            .bwrap_path(&self.sandbox_bwrap)
+            .limits(self.sandbox_limits)
+            .workspace_quota(self.sandbox_quota)
+            .expire_after(self.sandbox_expiry);
+        if let Some(cgroup) = &self.sandbox_cgroup {
+            sandbox = sandbox.cgroup(cgroup);
+        }
+        sandbox
     }
 }
 
-/// Registers the built-in plugins, such as `sandbox`, so templates can enable them by name.
+/// Registers the built-in plugins, so templates can enable them by name.
+///
+/// They are `sandbox`, and `sandbox-net`, the same sandbox with the network on. Both share
+/// the workspaces under [`BuiltinPlugins::sandbox_root`]. When workspaces expire, this also
+/// starts a task that removes expired ones every [`BuiltinPlugins::sandbox_sweep_every`]
+/// until the runtime shuts down.
 ///
 /// # Errors
 ///
@@ -48,14 +151,48 @@ pub async fn register_builtin_plugins(
     runtime: &BorrilRuntime,
     plugins: &BuiltinPlugins,
 ) -> Result<(), RuntimeError> {
+    let sandbox = plugins.sandbox();
     runtime
-        .register_plugin(
-            SandboxPlugin::new(&plugins.sandbox_root)
-                .network(plugins.sandbox_network)
-                .bwrap_path(&plugins.sandbox_bwrap),
-        )
+        .register_plugin(sandbox.clone().network(plugins.sandbox_network))
         .await?;
+    runtime
+        .register_plugin(sandbox.clone().named("sandbox-net").network(true))
+        .await?;
+    if plugins.sandbox_expiry.is_some() {
+        start_sandbox_sweeper(
+            sandbox,
+            plugins.sandbox_sweep_every,
+            runtime.shutdown_signal(),
+        );
+    }
     Ok(())
+}
+
+fn start_sandbox_sweeper(sandbox: SandboxPlugin, every: Duration, stop: CancellationToken) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every.max(Duration::from_millis(10)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+            let sweeper = sandbox.clone();
+            match tokio::task::spawn_blocking(move || sweeper.sweep_expired_workspaces()).await {
+                Ok(Ok(report)) => {
+                    for (dir, error) in report.failed {
+                        eprintln!(
+                            "borrild could not remove the expired workspace {}: {error}",
+                            dir.display()
+                        );
+                    }
+                }
+                Ok(Err(error)) => eprintln!("borrild workspace sweep failed: {error}"),
+                Err(error) => eprintln!("borrild workspace sweep failed: {error}"),
+            }
+        }
+    });
 }
 
 pub async fn run_daemon(

@@ -72,8 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut models_files: Vec<PathBuf> = Vec::new();
     let mut daemon_cfg = DaemonConfig::default();
     let mut sandbox_root: Option<PathBuf> = None;
-    let mut sandbox_network = false;
-    let mut sandbox_bwrap = PathBuf::from("bwrap");
+    let mut builtin_plugins = BuiltinPlugins::new(PathBuf::new());
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -155,20 +154,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(2);
                 }
             }
-            "--sandbox-network" => {
-                sandbox_network = true;
-            }
-            "--sandbox-bwrap" => {
-                if let Some(val) = args.next() {
-                    sandbox_bwrap = PathBuf::from(val);
-                } else {
-                    eprintln!("--sandbox-bwrap requires a path argument");
-                    std::process::exit(2);
+            flag if flag.starts_with("--sandbox-") => {
+                match builtin_plugins.apply_flag(flag, || args.next()) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        eprintln!("unknown argument: {flag}");
+                        std::process::exit(2);
+                    }
+                    Err(message) => {
+                        eprintln!("{message}");
+                        std::process::exit(2);
+                    }
                 }
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "borrild {}\nUsage: borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|:memory:] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--sandbox-root DIR] [--sandbox-network] [--sandbox-bwrap PATH] [--plugin FILE.wasm]...",
+                    "borrild {}\nUsage: borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|:memory:] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--sandbox-root DIR] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--plugin FILE.wasm]...",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -257,9 +258,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             PathBuf::from(format!("{db_path}.sandbox"))
         }
     });
-    let mut builtin_plugins = BuiltinPlugins::new(&sandbox_root);
-    builtin_plugins.sandbox_network = sandbox_network;
-    builtin_plugins.sandbox_bwrap = sandbox_bwrap;
+    builtin_plugins.sandbox_root = sandbox_root.clone();
     borrild::register_builtin_plugins(&runtime, &builtin_plugins).await?;
 
     let shutdown = CancellationToken::new();

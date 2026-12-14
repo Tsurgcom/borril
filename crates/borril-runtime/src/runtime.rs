@@ -1278,6 +1278,14 @@ impl BorrilRuntime {
         self.inner.is_shutting_down()
     }
 
+    /// Returns a token that is cancelled when the runtime shuts down.
+    ///
+    /// Use it to stop background work that belongs to the runtime, such as a periodic
+    /// cleanup a plugin needs.
+    pub fn shutdown_signal(&self) -> CancellationToken {
+        self.inner.recovery_cancel.child_token()
+    }
+
     pub fn pricing(&self) -> &Arc<PricingRegistry> {
         &self.inner.pricing
     }
