@@ -34,6 +34,7 @@ pub enum Level {
 
 #[cfg(target_arch = "wasm32")]
 mod host {
+    // Host imports need an extern block; the owner approved this unsafe extern with safe fn declarations as an exception to keeping unsafe in borrild/src/sys.rs.
     #[link(wasm_import_module = "borril")]
     unsafe extern "C" {
         pub safe fn borril_log(level: i32, ptr: i32, len: i32);
@@ -447,7 +448,7 @@ pub mod abi {
 #[macro_export]
 macro_rules! export {
     ($plugin:path) => {
-        // The ABI needs fixed export names; the owner approved #[unsafe(no_mangle)] here as the one exception to keeping unsafe in borrild/src/sys.rs.
+        // The ABI needs fixed export names; the owner approved #[unsafe(no_mangle)] here as an exception to keeping unsafe in borrild/src/sys.rs.
         #[unsafe(no_mangle)]
         pub extern "C" fn borril_abi_version() -> i32 {
             $crate::ABI_VERSION
