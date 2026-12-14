@@ -152,7 +152,7 @@ class TestExamplesRun(unittest.IsolatedAsyncioTestCase):
     async def test_personal_assistant_remembers_a_user_across_restarts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)
-            await self.run_example(
+            first, _ = await self.run_example(
                 "02_personal_assistant.py",
                 [
                     tool_use("c1", "add_todo", {"task": "Buy milk"}),
@@ -165,6 +165,8 @@ class TestExamplesRun(unittest.IsolatedAsyncioTestCase):
                 stdin="Put buy milk on my list\n",
                 cwd=cwd,
             )
+            self.assertEqual(first.count('add_todo(task="Buy milk")'), 1, first)
+            self.assertEqual(first.count("Added."), 1, first)
             _, mock = await self.run_example(
                 "02_personal_assistant.py",
                 [tool_use("c2", "list_todos", {}), text_reply("Buy milk.")],

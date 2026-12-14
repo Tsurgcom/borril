@@ -10,9 +10,13 @@ features:
   out when "tomorrow at nine" is.
 - `scheduling=True` gives the model a `schedule_wakeup` tool. "Remind me at
   five to call Sam" becomes a durable schedule that fires even after a
-  restart, and the answer of the turn it starts is printed as the reminder.
+  restart.
 - A proactive wake looks at the to-do list every two hours during the day and
   speaks up only when something is due. Type /check to run one now.
+
+Neither the reminder nor the heads-up answers anything you typed, so both
+arrive through `agent.on_reply`, which receives the reply of every turn the
+host did not start.
 
     ANTHROPIC_API_KEY=... uv run --project sdk/python \\
         sdk/python/examples/02_personal_assistant.py --user alice --timezone Europe/Berlin
@@ -29,15 +33,7 @@ from contextlib import closing
 from datetime import timedelta
 from typing import Optional
 
-from borril import (
-    Agent,
-    Proactive,
-    ProactiveEvent,
-    Session,
-    TimeSettings,
-    ToolContext,
-    tool,
-)
+from borril import Agent, Proactive, Reply, TimeSettings, ToolContext, tool
 
 
 def todos(sql: str, *params: object) -> list[tuple]:
@@ -49,10 +45,6 @@ def todos(sql: str, *params: object) -> list[tuple]:
         return db.execute(sql, params).fetchall()
 
 
-def user_of(ctx: ToolContext) -> str:
-    return ctx.instance_id.split(":", 1)[1]
-
-
 @tool
 def add_todo(ctx: ToolContext, task: str, due: Optional[str] = None) -> str:
     """Add a task to the user's to-do list.
@@ -61,8 +53,12 @@ def add_todo(ctx: ToolContext, task: str, due: Optional[str] = None) -> str:
         task: What needs doing, in the user's words.
         due: When it is due, in local time as "YYYY-MM-DD HH:MM", if the user said.
     """
-    user = user_of(ctx)
-    todos("INSERT INTO todos (user, task, due) VALUES (?, ?, ?)", user, task, due)
+    todos(
+        "INSERT INTO todos (user, task, due) VALUES (?, ?, ?)",
+        ctx.session_key,
+        task,
+        due,
+    )
     return f"Added: {task}"
 
 
@@ -72,7 +68,7 @@ def list_todos(ctx: ToolContext) -> list[dict]:
     rows = todos(
         "SELECT id, task, due FROM todos WHERE user = ? AND NOT done"
         " ORDER BY due IS NULL, due",
-        user_of(ctx),
+        ctx.session_key,
     )
     return [{"id": todo_id, "task": task, "due": due} for todo_id, task, due in rows]
 
@@ -84,7 +80,9 @@ def complete_todo(ctx: ToolContext, todo_id: int) -> str:
     Args:
         todo_id: The id from list_todos.
     """
-    todos("UPDATE todos SET done = 1 WHERE id = ? AND user = ?", todo_id, user_of(ctx))
+    todos(
+        "UPDATE todos SET done = 1 WHERE id = ? AND user = ?", todo_id, ctx.session_key
+    )
     return "Done."
 
 
@@ -110,34 +108,19 @@ agent = Agent(
         ),
     ),
     db="assistant.db",
-    stream_idle_timeout=None,
 )
 
 
-def notify(kind: str, text: str) -> None:
-    print(f"\n[{kind}] {text}\n> ", end="", flush=True)
-
-
-@agent.on_proactive
-def on_proactive(event: ProactiveEvent) -> None:
-    if event.kind == "turn_finished" and event.text:
-        notify("heads-up", event.text)
-
-
-async def deliver_reminders(session: Session) -> None:
-    state = await session.inspect()
-    latest = state["instance"]["latest_event_seq"] if state["found"] else 0
-    async for event in agent.client.subscribe_stream(
-        session.instance_id, after_seq=latest, subscribe_deltas=False
-    ):
-        if event.type == "turn.completed" and event.turn_id.startswith("turn_sched_"):
-            notify("reminder", event.data["output"])
+@agent.on_reply
+def notify(reply: Reply) -> None:
+    if reply.text:
+        label = "reminder" if reply.source == "schedule" else "heads-up"
+        print(f"\n[{label}] {reply.text}\n> ", end="", flush=True)
 
 
 async def chat(user: str, timezone: Optional[str]) -> None:
     async with agent:
         session = agent.session(user, timezone=timezone)
-        reminders = asyncio.create_task(deliver_reminders(session))
         while True:
             try:
                 line = (await asyncio.to_thread(input, "> ")).strip()
@@ -147,9 +130,7 @@ async def chat(user: str, timezone: Optional[str]) -> None:
                 result = await session.check_proactive()
                 print(f"[check] {result['outcome']} {result.get('reason', '')}")
             elif line:
-                reply = await session.run(line)
-                print(reply.text)
-        reminders.cancel()
+                await session.print(line)
 
 
 if __name__ == "__main__":
