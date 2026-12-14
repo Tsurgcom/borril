@@ -23,7 +23,7 @@ use borril_kernel::{
     FrameEntryKind, FrameLog, HostEvent, InstanceId, InstanceState, KernelEvent, LifecycleState,
     ModelError, ModelResponse, PendingToolCall, ProjectedRequest, ReasoningBlock, ResumeDecision,
     SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage, ToolExecutionOutcome,
-    TurnOutcome, TurnPhase, project_request,
+    TurnOutcome, TurnPhase, ZoneOffset, project_request,
 };
 use borril_providers::{
     CacheRetention, ModelProvider, PricingRegistry, ProviderError, ProviderEvent, ProviderSession,
@@ -512,6 +512,7 @@ pub fn build_instance_state(
         state.suspended = Some(susp);
     }
     state.frame = FrameLog::from_persisted(hydrated.frame_entries);
+    state.last_message_at_ms = hydrated.last_message_at_ms;
     state
 }
 
@@ -1139,7 +1140,12 @@ async fn run_instance_actor_inner(
                 if !state.is_child_subagent {
                     state.tree_budget = fresh_turn_tree_budget(&state.template);
                 }
-                Some(KernelEvent::MailboxPop(envelope))
+                let zone = inbound_zone(&state, &handles, envelope.timestamp_ms).await;
+                Some(KernelEvent::MailboxPop {
+                    envelope,
+                    now_ms: now_epoch_ms(),
+                    zone,
+                })
             }
             ActorInternalEvent::OnYieldResolved {
                 request_id,
@@ -1245,6 +1251,7 @@ async fn run_instance_actor_inner(
                 if let KernelEvent::ModelCompleted {
                     request_id,
                     response,
+                    now_ms,
                 } = ev
                 {
                     if is_on_yield_candidate(&state, request_id, &response, &exec)
@@ -1264,6 +1271,7 @@ async fn run_instance_actor_inner(
                         Some(KernelEvent::ModelCompleted {
                             request_id,
                             response,
+                            now_ms,
                         })
                     }
                 } else {
@@ -1278,7 +1286,7 @@ async fn run_instance_actor_inner(
 
         let is_new_turn_event = matches!(
             event,
-            KernelEvent::MailboxPop(_) | KernelEvent::HostResume { .. }
+            KernelEvent::MailboxPop { .. } | KernelEvent::HostResume { .. }
         );
         let effects = borril_kernel::step(&mut state, event);
 
@@ -1366,6 +1374,29 @@ fn prepare_cancel_event(
     KernelEvent::CancelRequested { reason }
 }
 
+async fn inbound_zone(
+    state: &InstanceState,
+    handles: &ActorHandles,
+    timestamp_ms: u64,
+) -> Option<ZoneOffset> {
+    if !state.template.time.timestamps {
+        return None;
+    }
+    let stored = match handles.store.instance_timezone(&state.id).await {
+        Ok(zone) => zone,
+        Err(err) => {
+            tracing::warn!(
+                instance_id = %state.id.canonical(),
+                error = %err,
+                "could not read the instance time zone"
+            );
+            None
+        }
+    };
+    let name = stored.or_else(|| state.template.time.timezone.clone());
+    Some(crate::time::zone_offset_at(name.as_deref(), timestamp_ms))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn start_mailbox_turn(
     state: &mut InstanceState,
@@ -1423,7 +1454,15 @@ async fn start_mailbox_turn(
     if !state.is_child_subagent {
         state.tree_budget = fresh_turn_tree_budget(&state.template);
     }
-    let effects = borril_kernel::step(state, KernelEvent::MailboxPop(item.envelope));
+    let zone = inbound_zone(state, handles, item.envelope.timestamp_ms).await;
+    let effects = borril_kernel::step(
+        state,
+        KernelEvent::MailboxPop {
+            envelope: item.envelope,
+            now_ms: now_epoch_ms(),
+            zone,
+        },
+    );
     if exec.instance_tainted
         && let Some(turn) = state.active_turn.as_mut()
     {
@@ -3065,6 +3104,7 @@ async fn run_tool_batch_with_speculative_opts(
                 batch_id,
                 call_id,
                 outcome,
+                now_ms: now_epoch_ms(),
             })
             .await;
     }
@@ -3097,6 +3137,7 @@ async fn run_tool_batch_with_speculative_opts(
                     batch_id,
                     call_id,
                     outcome,
+                    now_ms: now_epoch_ms(),
                 })
                 .await;
         }
@@ -3824,6 +3865,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
         let _ = internal_tx
             .send(KernelEvent::ModelCompleted {
                 request_id,
+                now_ms: now_epoch_ms(),
                 response: ModelResponse {
                     text: if full_visible_text.is_empty() {
                         None
@@ -4086,6 +4128,7 @@ async fn apply_on_yield_decision(
         return Ok(KernelEvent::ModelCompleted {
             request_id,
             response,
+            now_ms: now_epoch_ms(),
         });
     };
 

@@ -6,7 +6,7 @@ use borril_kernel::{
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::{
     ActorContext, AgentDef, BorrilRuntime, BorrilStore, NewSchedule, ScheduleAt, ScheduleCreator,
-    ScheduleKind, SqliteStore, ToolHandler,
+    ScheduleKind, SqliteStore, TimeSettings, ToolHandler,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -522,7 +522,10 @@ async fn agent_wakeups_are_bounded_and_fire_back_into_the_agent() {
         .provider(provider.clone())
         .schedule_sweep_interval(Duration::from_secs(3600))
         .agent_schedule_limits(2, Duration::from_secs(60))
-        .agent(agent().scheduling(true))
+        .agent(agent().time(TimeSettings {
+            scheduling: true,
+            ..TimeSettings::default()
+        }))
         .build()
         .await
         .unwrap();
@@ -620,7 +623,14 @@ async fn agent_cannot_cancel_host_schedules_and_tainted_agents_need_approval() {
         .provider(provider.clone())
         .schedule_sweep_interval(Duration::from_secs(3600))
         .raw_tool("fetch_page", Arc::new(UntrustedFetch))
-        .agent(agent().scheduling(true).tool_spec(untrusted_fetch_spec()))
+        .agent(
+            agent()
+                .time(TimeSettings {
+                    scheduling: true,
+                    ..TimeSettings::default()
+                })
+                .tool_spec(untrusted_fetch_spec()),
+        )
         .build()
         .await
         .unwrap();

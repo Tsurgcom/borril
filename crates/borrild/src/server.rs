@@ -7,6 +7,7 @@ use crate::wire::{
     WireError, WireFrame, negotiate_protocol_version, parse_instance_id, read_frame_with_timeout,
     write_frame,
 };
+use borril_kernel::{ActiveHours, ProactiveSettings, TimeSettings};
 use borril_kernel::{
     BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart, CoreProfileSchema, DenialSource,
     HostEvent, InstanceId, ModelPolicy, ModelRef, PortSpec, ReasoningEffort, ResumeDecision,
@@ -22,7 +23,7 @@ use borril_runtime::skills::{
 use borril_runtime::{
     BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, NewSchedule, Plugin,
     PluginRegistrar, RuntimeError, SequencedHostEvent, StoreError, TextDeltaEvent, ToolHandler,
-    TraceQuery, VaultEntry, scheduling_tool_specs,
+    TraceQuery, VaultEntry, canonical_timezone, scheduling_tool_specs,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -897,6 +898,7 @@ async fn handle_request(
         "schedule.create" => (handle_schedule_create(state, params).await, None),
         "schedule.list" => (handle_schedule_list(state, params).await, None),
         "schedule.cancel" => (handle_schedule_cancel(state, params).await, None),
+        "instance.set_timezone" => (handle_set_timezone(state, params).await, None),
         other => (Err(RpcError::method_not_found(other)), None),
     }
 }
@@ -1423,9 +1425,83 @@ struct RegisterTemplateParams {
     #[serde(default)]
     background_review: bool,
     #[serde(default)]
-    scheduling: bool,
+    time: Option<TimeParams>,
     #[serde(default)]
     plugins: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimeParams {
+    #[serde(default)]
+    scheduling: bool,
+    #[serde(default = "default_true")]
+    timestamps: bool,
+    #[serde(default)]
+    timezone: Option<String>,
+    #[serde(default)]
+    turn_budget_ms: Option<u64>,
+    #[serde(default)]
+    proactive: Option<ProactiveParams>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProactiveParams {
+    every_ms: u64,
+    instructions: String,
+    #[serde(default)]
+    active_hours: Option<ActiveHoursParams>,
+    #[serde(default = "default_proactive_max_per_day")]
+    max_per_day: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActiveHoursParams {
+    start: String,
+    end: String,
+}
+
+fn default_proactive_max_per_day() -> u32 {
+    borril_kernel::DEFAULT_PROACTIVE_MAX_PER_DAY
+}
+
+fn time_settings(params: Option<TimeParams>) -> Result<TimeSettings, RpcError> {
+    let Some(p) = params else {
+        return Ok(TimeSettings::default());
+    };
+    let timezone = p
+        .timezone
+        .as_deref()
+        .map(canonical_timezone)
+        .transpose()
+        .map_err(|e| RpcError::validation(format!("time.timezone: {e}")))?;
+    let proactive = match p.proactive {
+        Some(pro) => {
+            let active_hours = pro
+                .active_hours
+                .map(|h| ActiveHours::parse(&h.start, &h.end))
+                .transpose()
+                .map_err(|e| RpcError::validation(format!("time.proactive.active_hours: {e}")))?;
+            Some(ProactiveSettings {
+                every: Duration::from_millis(pro.every_ms),
+                instructions: pro.instructions,
+                active_hours,
+                max_per_day: pro.max_per_day,
+            })
+        }
+        None => None,
+    };
+    let settings = TimeSettings {
+        scheduling: p.scheduling,
+        timestamps: p.timestamps,
+        timezone,
+        turn_budget: p.turn_budget_ms.map(Duration::from_millis),
+        proactive,
+    };
+    settings.validate().map_err(RpcError::validation)?;
+    Ok(settings)
 }
 
 fn default_depth() -> u8 {
@@ -1679,7 +1755,8 @@ async fn handle_register_template(
         }
     }
     drop(tools_map);
-    if p.scheduling {
+    let time = time_settings(p.time)?;
+    if time.scheduling {
         add_scheduling_tools(&mut tools);
     }
 
@@ -1717,6 +1794,7 @@ async fn handle_register_template(
         auto_recall_vault: p.auto_recall_vault,
         auto_recall_limit: p.auto_recall_limit,
         background_review: p.background_review,
+        time,
     };
 
     let skill_ids: Vec<String> = p
@@ -1790,7 +1868,7 @@ struct UpsertTemplateParams {
     #[serde(default)]
     plugins: Vec<String>,
     #[serde(default)]
-    scheduling: bool,
+    time: Option<TimeParams>,
 }
 
 fn add_scheduling_tools(tools: &mut Vec<ToolSpec>) {
@@ -1864,7 +1942,8 @@ async fn handle_upsert_template(
         }
     }
     drop(tools_map);
-    if p.scheduling {
+    let time = time_settings(p.time)?;
+    if time.scheduling {
         add_scheduling_tools(&mut resolved_specs);
     }
 
@@ -1909,6 +1988,7 @@ async fn handle_upsert_template(
         auto_recall_vault: false,
         auto_recall_limit: 5,
         background_review: false,
+        time,
     };
 
     let skill_ids: Vec<String> = p
@@ -2343,6 +2423,30 @@ async fn handle_schedule_cancel(state: &DaemonState, params: Value) -> Result<Va
         .await
         .map_err(|e| RpcError::internal(e.to_string()))?;
     Ok(json!({ "schedule_id": schedule_id, "cancelled": cancelled }))
+}
+
+#[derive(Deserialize)]
+struct SetTimezoneParams {
+    template_id: String,
+    key: String,
+    timezone: Option<String>,
+}
+
+async fn handle_set_timezone(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: SetTimezoneParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = schedule_instance(&p.template_id, &p.key)?;
+    let timezone = state
+        .runtime
+        .set_timezone(&id, p.timezone.as_deref())
+        .await
+        .map_err(|e| match e {
+            RuntimeError::UnknownTemplate(_) | RuntimeError::Validation(_) => {
+                RpcError::validation(e.to_string())
+            }
+            other => RpcError::internal(other.to_string()),
+        })?;
+    Ok(json!({ "ok": true, "timezone": timezone }))
 }
 
 #[derive(Deserialize)]

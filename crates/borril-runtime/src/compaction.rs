@@ -382,8 +382,14 @@ fn render_compaction_prompt_capped(
 fn format_entry_line(entry: &FrameEntry, max_chars: usize) -> Option<String> {
     let body = match &entry.kind {
         FrameEntryKind::UserInput { payload, .. } => {
+            let stamp = entry
+                .metadata
+                .stamp
+                .as_deref()
+                .map(|s| format!("{s} "))
+                .unwrap_or_default();
             format!(
-                "user: {}",
+                "user: {stamp}{}",
                 truncate_chars(&compact_value(payload), max_chars)
             )
         }

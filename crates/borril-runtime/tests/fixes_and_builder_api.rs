@@ -1824,6 +1824,7 @@ async fn m9_cancel_non_resident_suspended_instance_and_late_registered_tool() {
             auto_recall_vault: false,
             auto_recall_limit: 5,
             background_review: false,
+            time: borril_kernel::TimeSettings::default(),
         })
         .build()
         .await
@@ -1881,7 +1882,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
         uuid::Uuid::new_v4().simple()
     ));
     let store_full = SqliteStore::open_file(&tmp).unwrap();
-    assert_eq!(store_full.schema_version().await.unwrap(), 8);
+    assert_eq!(store_full.schema_version().await.unwrap(), 9);
     assert_eq!(store_full.synchronous_mode().await.unwrap(), 2);
     drop(store_full);
 

@@ -20,6 +20,7 @@ pub mod store;
 pub mod stream;
 pub mod subagent;
 pub mod telemetry;
+pub mod time;
 pub mod tools;
 pub mod typed_tool;
 
@@ -28,6 +29,7 @@ pub use actor::{
     SequencedHostEvent, TextDeltaEvent, TurnEventSubscription,
 };
 pub use agent_def::{AgentDef, DEFAULT_PORT_ID};
+pub use borril_kernel::{ActiveHours, ClockTime, ProactiveSettings, TimeSettings};
 pub use builder::RuntimeBuilder;
 pub use compaction::{
     CompactionSummaryOutput, deterministic_fallback_digest, run_compaction_summary,
@@ -65,6 +67,7 @@ pub use telemetry::{
     GenAiSpan, TelemetryConfig, TelemetryExporter, format_otlp_json, new_span_id, new_trace_id,
     now_unix_nano, trace_id_from_seed,
 };
+pub use time::canonical_timezone;
 pub use tools::{
     DEFAULT_HOOK_TIMEOUT, DEFAULT_MAX_TOOL_ERROR_BYTES, DEFAULT_TOOL_TIMEOUT, OutputHygiene,
     ScopedToolRegistry, ToolBatchOptions, ToolHandler, VerifierGateHandler, execute_tool_batch,

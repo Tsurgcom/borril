@@ -361,7 +361,14 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
         timestamp_ms: now_epoch_ms(),
     };
 
-    let mut pending_effects = borril_kernel::step(&mut state, KernelEvent::MailboxPop(env));
+    let mut pending_effects = borril_kernel::step(
+        &mut state,
+        KernelEvent::MailboxPop {
+            now_ms: env.timestamp_ms,
+            envelope: env,
+            zone: None,
+        },
+    );
     let mut final_outcome: Option<TurnOutcome> = None;
 
     loop {

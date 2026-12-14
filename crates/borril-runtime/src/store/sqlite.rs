@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS instances (
     idle_compaction_cache_expires_at_ms INTEGER,
     idle_compaction_port_id       TEXT,
     idle_compaction_use_fallback  INTEGER NOT NULL DEFAULT 0,
+    timezone                TEXT,
+    last_message_at_ms      INTEGER,
     updated_at_ms           INTEGER NOT NULL
 );
 
@@ -550,6 +552,22 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         tx.execute_batch(SCHEDULES_SQL).map_err(map_sql_err)?;
     }
 
+    if current_version < 9 {
+        add_column_if_missing(&tx, "instances", "timezone", "TEXT")?;
+        add_column_if_missing(&tx, "instances", "last_message_at_ms", "INTEGER")?;
+        tx.execute(
+            "UPDATE instances SET last_message_at_ms = (
+                 SELECT MAX(CAST(json_extract(f.metadata_json, '$.timestamp_ms') AS INTEGER))
+                 FROM frame_entries f
+                 WHERE f.instance_id = instances.instance_id
+                   AND json_extract(f.kind_json, '$.UserInput') IS NOT NULL
+             )
+             WHERE last_message_at_ms IS NULL",
+            [],
+        )
+        .map_err(map_sql_err)?;
+    }
+
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(map_sql_err)?;
 
@@ -1037,7 +1055,7 @@ impl BorrilStore for SqliteStore {
                     "SELECT template_id, fence, history_version, checkpoint_seq, compaction_summary,
                             host_truth_baseline, core_profile_json, suspended_state_json,
                             tainted, core_profile_baseline_json, thinking_floor_seq,
-                            last_active_at_ms
+                            last_active_at_ms, timezone, last_message_at_ms
                      FROM instances WHERE instance_id = ?1",
                     params![id_str],
                     |r| {
@@ -1056,6 +1074,8 @@ impl BorrilStore for SqliteStore {
                             r.get::<_, Option<String>>(9)?,
                             r.get::<_, i64>(10)? as u64,
                             r.get::<_, i64>(11)? as u64,
+                            r.get::<_, Option<String>>(12)?,
+                            r.get::<_, Option<i64>>(13)?.map(|v| v as u64),
                         ))
                     },
                 )
@@ -1076,6 +1096,8 @@ impl BorrilStore for SqliteStore {
                 core_profile_baseline_str,
                 thinking_floor_seq,
                 last_active_at_ms,
+                timezone,
+                last_message_at_ms,
             ) = row;
 
             let mut stmt = tx
@@ -1138,6 +1160,8 @@ impl BorrilStore for SqliteStore {
                 suspended,
                 frame_entries,
                 tainted,
+                timezone,
+                last_message_at_ms,
             })
         })
         .await
@@ -1314,6 +1338,20 @@ impl BorrilStore for SqliteStore {
                 }
                 max_seq = max_seq.max(entry.seq);
                 history_version += 1;
+            }
+            let last_message_at_ms = entries
+                .iter()
+                .filter(|e| matches!(e.kind, FrameEntryKind::UserInput { .. }))
+                .filter_map(|e| e.metadata.timestamp_ms)
+                .max();
+            if let Some(at) = last_message_at_ms {
+                tx.execute(
+                    "UPDATE instances
+                     SET last_message_at_ms = MAX(COALESCE(last_message_at_ms, 0), ?2)
+                     WHERE instance_id = ?1",
+                    params![id_str, at as i64],
+                )
+                .map_err(map_sql_err)?;
             }
 
             insert_outbox_events(&tx, &id_str, &mut next_event_seq, &events, now_ms)?;
@@ -2484,6 +2522,14 @@ impl BorrilStore for SqliteStore {
                 ],
             )
             .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE instances
+                 SET (timezone, last_message_at_ms) =
+                     (SELECT timezone, last_message_at_ms FROM instances WHERE instance_id = ?2)
+                 WHERE instance_id = ?1",
+                params![dst_id, src_id],
+            )
+            .map_err(map_sql_err)?;
 
             for (seq, turn_id, kind_json, metadata_json, created_at_ms) in entries {
                 tx.execute(
@@ -3034,6 +3080,56 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
+    async fn set_instance_timezone(
+        &self,
+        instance_id: &InstanceId,
+        timezone: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let template_id = instance_id.template_id.clone();
+        let timezone = timezone.map(str::to_string);
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO instances
+                 (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'hibernated', 0, ?3, ?3)",
+                params![id_str, template_id, now_ms as i64],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE instances SET timezone = ?2, updated_at_ms = ?3 WHERE instance_id = ?1",
+                params![id_str, timezone, now_ms as i64],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn instance_timezone(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Option<String>, StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT timezone FROM instances WHERE instance_id = ?1",
+                    params![id_str],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .flatten())
+        })
+        .await
+    }
+
     async fn gc(&self, policy: &RetentionPolicy) -> Result<GcStats, StoreError> {
         let p = policy.clone();
         self.run_blocking(move |conn| {
@@ -3383,6 +3479,121 @@ mod tests {
         assert_eq!(indexes, vec!["idx_instances_idle_compaction".to_string()]);
     }
 
+    fn timed_entry(seq: u64, timestamp_ms: u64, user: bool) -> FrameEntry {
+        FrameEntry {
+            seq,
+            turn_id: format!("t{seq}"),
+            kind: if user {
+                FrameEntryKind::UserInput {
+                    port_id: "ask".into(),
+                    payload: serde_json::json!("hi"),
+                    attachments: Vec::new(),
+                }
+            } else {
+                FrameEntryKind::AssistantText {
+                    text: "hello".into(),
+                    reasoning_blocks: Vec::new(),
+                }
+            },
+            metadata: EntryMetadata {
+                timestamp_ms: Some(timestamp_ms),
+                stamp: user.then(|| "[1970-01-01 Thu 00:00 +00:00 UTC]".to_string()),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_8_gains_instance_time_columns_and_backfills_the_last_message() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("assistant", "u1");
+        let claimed = store
+            .claim_and_hydrate(&id, "boot", 1_000, 10)
+            .await
+            .unwrap();
+        assert_eq!(claimed.last_message_at_ms, None);
+        let entries = [
+            timed_entry(1, 5_000, true),
+            timed_entry(2, 9_000, true),
+            timed_entry(3, 20_000, false),
+        ];
+        store
+            .append_frame_fenced(&id, claimed.fence, &entries, &[], None, 1_000, 10)
+            .await
+            .unwrap();
+        store
+            .run_blocking(|conn| {
+                conn.execute_batch(
+                    "ALTER TABLE instances DROP COLUMN timezone;
+                     ALTER TABLE instances DROP COLUMN last_message_at_ms;
+                     PRAGMA user_version = 8;",
+                )
+                .map_err(map_sql_err)?;
+                run_migrations(conn)
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.schema_version().await.unwrap(), 9);
+
+        let rehydrated = store
+            .claim_and_hydrate(&id, "boot2", 1_000, 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(rehydrated.last_message_at_ms, Some(9_000));
+        assert_eq!(rehydrated.timezone, None);
+        assert_eq!(
+            rehydrated.frame_entries[0].metadata.stamp.as_deref(),
+            Some("[1970-01-01 Thu 00:00 +00:00 UTC]")
+        );
+        store
+            .append_frame_fenced(
+                &id,
+                rehydrated.fence,
+                &[timed_entry(4, 7_000, true)],
+                &[],
+                None,
+                1_000,
+                1_000_000,
+            )
+            .await
+            .unwrap();
+
+        store
+            .set_instance_timezone(&id, Some("Europe/Berlin"), 1_000_001)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.instance_timezone(&id).await.unwrap().as_deref(),
+            Some("Europe/Berlin")
+        );
+        let fork = InstanceId::new("assistant", "u1-fork");
+        store
+            .fork_instance(&id, &fork, true, 1_000_002)
+            .await
+            .unwrap();
+        let forked = store
+            .claim_and_hydrate(&fork, "boot2", 1_000, 1_000_003)
+            .await
+            .unwrap();
+        assert_eq!(forked.timezone.as_deref(), Some("Europe/Berlin"));
+        assert_eq!(forked.last_message_at_ms, Some(9_000));
+
+        let fresh = InstanceId::new("assistant", "u2");
+        assert_eq!(store.instance_timezone(&fresh).await.unwrap(), None);
+        store
+            .set_instance_timezone(&fresh, Some("Asia/Tokyo"), 1)
+            .await
+            .unwrap();
+        let hydrated = store
+            .claim_and_hydrate(&fresh, "boot2", 1_000, 2)
+            .await
+            .unwrap();
+        assert_eq!(hydrated.timezone.as_deref(), Some("Asia/Tokyo"));
+        assert!(hydrated.frame_entries.is_empty());
+        store.set_instance_timezone(&fresh, None, 3).await.unwrap();
+        assert_eq!(store.instance_timezone(&fresh).await.unwrap(), None);
+    }
+
     #[tokio::test]
     async fn schema_7_gains_the_schedules_table_and_keeps_its_data() {
         let store = SqliteStore::open_in_memory().unwrap();
@@ -3415,7 +3626,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.schema_version().await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 8);
+        assert_eq!(SCHEMA_VERSION, 9);
 
         let deduped = store
             .enqueue_mailbox(&id, &envelope, Some("k1"))
@@ -3673,6 +3884,7 @@ mod tests {
             compaction_stalled: false,
             stream_gen: 0,
             pending_steers: Vec::new(),
+            time_used_ms: 0,
         };
         store
             .persist_suspension_fenced(&id, claimed.fence, &snapshot, &[], 1_002)

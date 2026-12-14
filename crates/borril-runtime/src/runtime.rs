@@ -1621,6 +1621,18 @@ impl BorrilRuntime {
         self.inner.default_port_for_template(template_id).await
     }
 
+    pub(crate) async fn template_time_settings(
+        &self,
+        template_id: &str,
+    ) -> Option<borril_kernel::TimeSettings> {
+        self.inner
+            .templates
+            .read()
+            .await
+            .get(template_id)
+            .map(|entry| entry.spec.time.clone())
+    }
+
     pub async fn reap_orphans_on_boot(&self) -> Result<Vec<String>, RuntimeError> {
         Ok(self
             .inner

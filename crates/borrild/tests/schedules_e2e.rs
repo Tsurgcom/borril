@@ -75,7 +75,7 @@ async fn schedule_wire_methods_create_list_cancel_and_fire() {
 
     let (id, m, p) = call(
         "template.upsert",
-        json!({ "id": "pinger", "model": "scripted/m1", "scheduling": true }),
+        json!({ "id": "pinger", "model": "scripted/m1", "time": { "scheduling": true } }),
     );
     send_rpc(&mut w, &mut r, id, m, p).await.unwrap();
 

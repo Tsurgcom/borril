@@ -392,7 +392,7 @@ pub fn render_budget_note(used_ms: u64, budget_ms: u64) -> String {
     format!(
         "[time: {} used, {} left]",
         format_span(used_ms),
-        format_span(budget_ms.saturating_sub(used_ms))
+        format_span(budget_ms.saturating_sub(used_ms - used_ms % 1000))
     )
 }
 
@@ -497,11 +497,11 @@ mod tests {
     }
 
     #[test]
-    fn budget_notes_round_down_to_seconds() {
+    fn budget_notes_count_whole_seconds() {
         assert_eq!(render_budget_note(0, 600_000), "[time: 0s used, 10m left]");
         assert_eq!(
             render_budget_note(1_999, 60_000),
-            "[time: 1s used, 58s left]"
+            "[time: 1s used, 59s left]"
         );
         assert_eq!(
             render_budget_note(700_000, 600_000),

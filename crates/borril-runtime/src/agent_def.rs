@@ -3,7 +3,7 @@ use crate::skills::{FileSkillCatalog, FileSkillError, SkillResources};
 use crate::typed_tool::{Tool, ToolRegistrationMeta, tool_spec_of};
 use borril_kernel::{
     BudgetPolicy, CoreProfileSchema, ModelPolicy, ModelRef, PortSpec, ReasoningEffort,
-    SkillSummary, StreamMode, TemplateSpec, ToolSpec,
+    SkillSummary, StreamMode, TemplateSpec, TimeSettings, ToolSpec,
 };
 use futures::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
@@ -62,7 +62,7 @@ pub struct AgentDef {
     auto_recall_vault: bool,
     auto_recall_limit: usize,
     background_review: bool,
-    scheduling: bool,
+    time: TimeSettings,
     plugins: Vec<String>,
 }
 
@@ -91,7 +91,7 @@ impl AgentDef {
             auto_recall_vault: false,
             auto_recall_limit: 5,
             background_review: false,
-            scheduling: false,
+            time: TimeSettings::default(),
             plugins: Vec::new(),
         }
     }
@@ -386,15 +386,43 @@ impl AgentDef {
         self
     }
 
-    /// Gives the agent the `schedule_wakeup`, `list_schedules` and `cancel_schedule` tools.
+    /// Sets how the agent keeps time: scheduling tools, message stamps, its default time zone,
+    /// a wall-clock budget per turn and proactive wakes.
     ///
-    /// With them the agent can follow up later, check back on a long job or keep working on a
-    /// task over hours. Its wake-ups are bounded by
+    /// With [`TimeSettings::scheduling`] the agent gets the `schedule_wakeup`, `list_schedules`
+    /// and `cancel_schedule` tools, bounded by
     /// [`RuntimeConfig::max_agent_schedules`](crate::RuntimeConfig::max_agent_schedules) and
     /// [`RuntimeConfig::min_agent_schedule_delay`](crate::RuntimeConfig::min_agent_schedule_delay).
     /// Scheduling and cancelling count as side effects, so a tainted agent needs approval.
-    pub fn scheduling(mut self, enabled: bool) -> Self {
-        self.scheduling = enabled;
+    ///
+    /// Message stamps are on by default. Each message that starts a turn is prefixed once, when
+    /// it is committed, with its local date and time in the instance's zone and the time since
+    /// the previous message. [`Session::set_timezone`](crate::Session::set_timezone) overrides
+    /// [`TimeSettings::timezone`] for one instance.
+    ///
+    /// With [`TimeSettings::turn_budget`] each tool result gets a note with the time used and
+    /// left, and a turn that runs out answers with what it has, like one that reaches its step
+    /// limit.
+    ///
+    /// The build fails when the time zone is unknown or a setting is out of bounds.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::prelude::*;
+    /// use std::time::Duration;
+    ///
+    /// let agent = AgentDef::new("assistant")
+    ///     .model("anthropic/claude-sonnet-5-5")
+    ///     .time(TimeSettings {
+    ///         scheduling: true,
+    ///         timezone: Some("Europe/Berlin".into()),
+    ///         turn_budget: Some(Duration::from_secs(600)),
+    ///         ..TimeSettings::default()
+    ///     });
+    /// ```
+    pub fn time(mut self, time: TimeSettings) -> Self {
+        self.time = time;
         self
     }
 
@@ -462,7 +490,17 @@ impl AgentDef {
             }
         }
 
-        if self.scheduling {
+        let mut time = self.time;
+        if let Some(zone) = time.timezone.as_deref() {
+            time.timezone =
+                Some(crate::time::canonical_timezone(zone).map_err(|err| {
+                    RuntimeError::Validation(format!("agent '{}': {err}", self.id))
+                })?);
+        }
+        time.validate()
+            .map_err(|err| RuntimeError::Validation(format!("agent '{}': {err}", self.id)))?;
+
+        if time.scheduling {
             for spec in crate::schedules::scheduling_tool_specs() {
                 if !tools.iter().any(|t| t.name == spec.name) {
                     tools.push(spec);
@@ -510,6 +548,7 @@ impl AgentDef {
             auto_recall_vault: self.auto_recall_vault,
             auto_recall_limit: self.auto_recall_limit,
             background_review: self.background_review,
+            time,
         })
     }
 }

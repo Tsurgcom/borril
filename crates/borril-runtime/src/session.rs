@@ -512,4 +512,55 @@ impl Session {
             .cancel_schedule(&self.instance_id, schedule_id)
             .await
     }
+
+    /// Sets the IANA time zone, such as `Europe/Berlin`, that stamps this session's future
+    /// messages, and returns its canonical name.
+    ///
+    /// The zone overrides the template's
+    /// [`TimeSettings::timezone`](borril_kernel::TimeSettings::timezone) for this session only.
+    /// Stamps already in the history keep the zone they were written with. It can be set before
+    /// the first message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] if the zone is unknown, plus the errors of
+    /// [`BorrilRuntime::set_timezone`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use borril_runtime::{AgentDef, BorrilRuntime};
+    /// # use borril_providers::ScriptedProvider;
+    /// # use std::sync::Arc;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let runtime = BorrilRuntime::builder()
+    ///     .provider(Arc::new(ScriptedProvider::new("scripted", vec![])))
+    ///     .agent(AgentDef::new("assistant").model("scripted/model"))
+    ///     .build()
+    ///     .await?;
+    /// let session = runtime.session("assistant", "user-42");
+    /// assert_eq!(session.timezone().await?, "UTC");
+    /// assert_eq!(session.set_timezone("europe/berlin").await?, "Europe/Berlin");
+    /// assert_eq!(session.timezone().await?, "Europe/Berlin");
+    /// assert!(session.set_timezone("Berlin").await.is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn set_timezone(&self, timezone: &str) -> Result<String, RuntimeError> {
+        Ok(self
+            .runtime
+            .set_timezone(&self.instance_id, Some(timezone))
+            .await?
+            .unwrap_or_default())
+    }
+
+    /// Returns the time zone this session's next message will be stamped in.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`BorrilRuntime::timezone`].
+    pub async fn timezone(&self) -> Result<String, RuntimeError> {
+        self.runtime.timezone(&self.instance_id).await
+    }
 }

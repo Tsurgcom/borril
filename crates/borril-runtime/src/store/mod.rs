@@ -131,6 +131,10 @@ pub struct HydratedInstance {
     pub frame_entries: Vec<FrameEntry>,
     #[serde(default)]
     pub tainted: bool,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub last_message_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -680,5 +684,23 @@ pub trait BorrilStore: Send + Sync {
         _dispatch_id: &str,
     ) -> Result<(), StoreError> {
         Ok(())
+    }
+
+    async fn set_instance_timezone(
+        &self,
+        _instance_id: &InstanceId,
+        _timezone: Option<&str>,
+        _now_ms: u64,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Db(
+            "this store does not support instance time zones".into(),
+        ))
+    }
+
+    async fn instance_timezone(
+        &self,
+        _instance_id: &InstanceId,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(None)
     }
 }

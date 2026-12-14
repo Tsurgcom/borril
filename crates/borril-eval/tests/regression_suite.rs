@@ -54,6 +54,7 @@ fn base_template(provider_id: &str) -> TemplateSpec {
         auto_recall_vault: false,
         auto_recall_limit: 5,
         background_review: false,
+        time: borril_kernel::TimeSettings::default(),
     }
 }
 
