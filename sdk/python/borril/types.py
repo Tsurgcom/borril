@@ -349,6 +349,7 @@ class Template:
     auto_recall_vault: bool = False
     auto_recall_limit: int = 5
     background_review: bool = False
+    scheduling: bool = False
 
     def to_wire(self, resolved_tools: Optional[list[str]] = None) -> dict[str, Any]:
         wire_tools = (
@@ -374,6 +375,7 @@ class Template:
             "auto_recall_vault": self.auto_recall_vault,
             "auto_recall_limit": self.auto_recall_limit,
             "background_review": self.background_review,
+            "scheduling": self.scheduling,
         }
 
 

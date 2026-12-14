@@ -4,6 +4,7 @@ import asyncio
 import atexit
 import re
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, TextIO
 
@@ -16,6 +17,7 @@ from .events import (
     TurnReply,
     parse_wire_event,
 )
+from .schedules import Interval, Schedule
 from .skills import SkillSource, resolve_skills
 from .terminal import TerminalPrinter
 from .tools import Tool
@@ -207,8 +209,8 @@ class TurnStream:
         assert self._slot is not None
         try:
             while True:
-                item = await self._client._queue_get(
-                    self._slot.queue, self._idle_timeout
+                item = await self._client._next_stream_item(
+                    self._slot.queue, self._instance_id, self._idle_timeout
                 )
                 if isinstance(item, _StreamClosed):
                     self._cleanup_slot()
@@ -394,6 +396,65 @@ class Session:
             self.instance_id, after_seq=after_seq, limit=limit
         )
 
+    async def schedule(
+        self,
+        message: Any,
+        *,
+        at: Optional[datetime] = None,
+        delay: Optional[Interval] = None,
+        every: Optional[Interval] = None,
+    ) -> Schedule:
+        """Schedules a message to this session for later, once or repeatedly.
+
+        The schedule is durable: with a database file it survives daemon restarts, and it
+        wakes a hibernated session when it fires. The scheduled turn runs like any other,
+        so read its result with `history` or by subscribing to the instance.
+
+        Args:
+            message: Text, or a JSON payload as for `run`.
+            at: Time of the first firing. A naive datetime is read as local time.
+            delay: Delay until the first firing, as a timedelta or seconds.
+            every: Repeat interval, as a timedelta or seconds, at least one second.
+                Without `at` or `delay`, the first firing comes after one interval.
+
+        Returns:
+            The created schedule.
+
+        Raises:
+            ValueError: If both `at` and `delay` are given, or none of the three.
+            BorrilRpcError: If the daemon rejects the schedule.
+        """
+        return await self._agent.client.schedule_create(
+            self.template_id,
+            self.key,
+            self._normalize_payload(message),
+            at=at,
+            delay=delay,
+            every=every,
+            port_id=self._agent.port_id,
+        )
+
+    async def schedules(self) -> list[Schedule]:
+        """Lists this session's active schedules, soonest first.
+
+        Returns:
+            Active schedules, including wake-ups the agent set itself.
+        """
+        return await self._agent.client.schedule_list(self.template_id, self.key)
+
+    async def cancel_schedule(self, schedule_id: str) -> bool:
+        """Cancels one of this session's schedules.
+
+        Args:
+            schedule_id: ID of the schedule, as in `Schedule.id`.
+
+        Returns:
+            True if an active schedule was cancelled, False if none matched.
+        """
+        return await self._agent.client.schedule_cancel(
+            self.template_id, self.key, schedule_id
+        )
+
     async def fork(self, new_key: str) -> "Session":
         target = Session(
             self._agent, new_key, template_id=self.template_id, model=self.model
@@ -455,8 +516,13 @@ class Agent:
         otel_file: File the private daemon writes OpenTelemetry spans to.
         client: An existing client to use instead of starting a daemon.
         rpc_timeout: Seconds to wait for a daemon reply.
-        stream_idle_timeout: Seconds a turn stream may stay silent.
+        stream_idle_timeout: Seconds a turn stream may stay silent before the
+            daemon is asked whether the turn is still running or queued. The
+            stream gives up only if it is not.
         host_id: Host name reported to the daemon.
+        scheduling: Give the model the `schedule_wakeup`, `list_schedules` and
+            `cancel_schedule` tools so it can follow up later on its own. Use a
+            database file in `db` so schedules survive a restart.
 
     Raises:
         ValueError: A skill path holds no valid skill, or two different
@@ -500,6 +566,7 @@ class Agent:
         rpc_timeout: float = 30.0,
         stream_idle_timeout: Optional[float] = 120.0,
         host_id: str = "borril-agent",
+        scheduling: bool = False,
     ) -> None:
         self.model = model
         self.instructions = instructions
@@ -514,6 +581,7 @@ class Agent:
         self.max_steps_per_turn = max_steps_per_turn
         self.max_context_tokens = max_context_tokens
         self.idle_evict_ms = idle_evict_ms
+        self.scheduling = scheduling
 
         self._providers: list[ProviderSpec] = list(providers)
         if provider is not None:
@@ -600,6 +668,7 @@ class Agent:
             max_steps_per_turn=self.max_steps_per_turn,
             max_context_tokens=self.max_context_tokens,
             idle_evict_ms=self.idle_evict_ms,
+            scheduling=self.scheduling,
         )
 
     async def _model_template(self, model: str) -> str:

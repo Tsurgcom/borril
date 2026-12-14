@@ -8,9 +8,11 @@ import signal
 import stat
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Optional
 
+from .schedules import Interval, Schedule, schedule_timing
 from .skills import Skill
 from .terminal import format_call
 from .tools import Tool, ToolArgumentError, tool
@@ -806,6 +808,7 @@ class BorrilClient:
         max_context_tokens: Optional[int] = None,
         idle_evict_ms: Optional[int] = None,
         version: str = "0.1.0",
+        scheduling: bool = False,
     ) -> dict[str, Any]:
         """Creates or replaces a template from a model and a list of tools.
 
@@ -827,6 +830,8 @@ class BorrilClient:
             max_context_tokens: Context window budget.
             idle_evict_ms: Idle time before an instance hibernates.
             version: Template version.
+            scheduling: Give the model the `schedule_wakeup`, `list_schedules`
+                and `cancel_schedule` tools so it can follow up later.
 
         Returns:
             The daemon's reply.
@@ -877,6 +882,8 @@ class BorrilClient:
             params["max_context_tokens"] = max_context_tokens
         if idle_evict_ms is not None:
             params["idle_evict_ms"] = idle_evict_ms
+        if scheduling:
+            params["scheduling"] = True
 
         self._simple_templates[id] = params
         return await self._rpc("template.upsert", params)
@@ -1137,7 +1144,9 @@ class BorrilClient:
             )
             sub_id = res.get("subscription_id")
             while True:
-                item = await self._queue_get(slot.queue, effective_timeout)
+                item = await self._next_stream_item(
+                    slot.queue, instance_id, effective_timeout
+                )
                 if isinstance(item, _StreamClosed):
                     if item.error is not None:
                         raise item.error
@@ -1330,6 +1339,106 @@ class BorrilClient:
 
     async def inspect(self, instance_id: str) -> dict[str, Any]:
         return await self._rpc("instance.inspect", {"instance_id": instance_id})
+
+    async def _turn_in_progress(self, instance_id: str) -> bool:
+        try:
+            res = await self.inspect(instance_id)
+        except Exception:
+            return False
+        inst = res.get("instance") or {}
+        if inst.get("active_turn"):
+            return True
+        return (
+            int(inst.get("mailbox_queued") or 0) > 0
+            or int(inst.get("mailbox_claimed") or 0) > 0
+        )
+
+    async def _next_stream_item(
+        self,
+        queue: asyncio.Queue[BorrilEvent | _StreamClosed],
+        instance_id: str,
+        idle_timeout: Optional[float],
+    ) -> BorrilEvent | _StreamClosed:
+        while True:
+            try:
+                return await self._queue_get(queue, idle_timeout)
+            except asyncio.TimeoutError:
+                if not await self._turn_in_progress(instance_id):
+                    raise
+
+    async def schedule_create(
+        self,
+        template_id: str,
+        key: str,
+        message: Any,
+        *,
+        at: Optional[datetime] = None,
+        delay: Optional[Interval] = None,
+        every: Optional[Interval] = None,
+        port_id: Optional[str] = None,
+    ) -> Schedule:
+        """Creates a durable schedule that sends `message` to a session later.
+
+        Args:
+            template_id: Template of the target session.
+            key: Key of the target session.
+            message: Text, or a JSON payload as passed to `dispatch`.
+            at: Time of the first firing.
+            delay: Delay until the first firing, as a timedelta or seconds.
+            every: Repeat interval, as a timedelta or seconds. Without `at` or `delay`,
+                the first firing comes after one interval.
+            port_id: Port that receives the message. Defaults to the template's port.
+
+        Returns:
+            The created schedule.
+
+        Raises:
+            ValueError: If both `at` and `delay` are given, or none of the three.
+            BorrilRpcError: If the daemon rejects the schedule, for example because the
+                template is not registered or the interval is under one second.
+        """
+        params: dict[str, Any] = {
+            "template_id": template_id,
+            "key": key,
+            "message": {"message": message} if isinstance(message, str) else message,
+            **schedule_timing(at, delay, every),
+        }
+        if port_id is not None:
+            params["port_id"] = port_id
+        res = await self._rpc("schedule.create", params)
+        return Schedule.from_wire(res["schedule"])
+
+    async def schedule_list(self, template_id: str, key: str) -> list[Schedule]:
+        """Lists a session's active schedules, soonest first.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+
+        Returns:
+            Active schedules, including wake-ups the agent set itself.
+        """
+        res = await self._rpc("schedule.list", {"template_id": template_id, "key": key})
+        return [Schedule.from_wire(s) for s in res.get("schedules", [])]
+
+    async def schedule_cancel(
+        self, template_id: str, key: str, schedule_id: str
+    ) -> bool:
+        """Cancels a session's schedule so it never fires again.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+            schedule_id: ID of the schedule to cancel.
+
+        Returns:
+            True if an active schedule was cancelled, False if none matched.
+        """
+        res = await self._rpc(
+            "schedule.cancel",
+            {"template_id": template_id, "key": key, "schedule_id": schedule_id},
+        )
+        return bool(res.get("cancelled"))
 
     async def bus_send(
         self,

@@ -18,6 +18,7 @@ from .events import (
     parse_wire_event,
 )
 from .repl import Repl
+from .schedules import Schedule
 from .terminal import TerminalPrinter
 from .tools import Tool, ToolArgumentError, infer_tool_params_schema, tool
 from .types import (
@@ -77,6 +78,7 @@ __all__ = [
     "Repl",
     "ResumeDecision",
     "Retrying",
+    "Schedule",
     "Session",
     "Skill",
     "StreamMode",
