@@ -21,6 +21,7 @@ from .plugins import Plugin, WasmPlugin
 from .repl import Repl
 from .schedules import Schedule
 from .terminal import TerminalPrinter
+from .timekeeping import Proactive, TimeSettings
 from .tools import Tool, ToolArgumentError, infer_tool_params_schema, tool
 from .types import (
     BorrilEvent,
@@ -73,6 +74,7 @@ __all__ = [
     "OnSteerPolicy",
     "Plugin",
     "Port",
+    "Proactive",
     "ProviderSpec",
     "RawEvent",
     "ReasoningDelta",
@@ -89,6 +91,7 @@ __all__ = [
     "Template",
     "TerminalPrinter",
     "TextDelta",
+    "TimeSettings",
     "Tool",
     "ToolArgumentError",
     "ToolCall",

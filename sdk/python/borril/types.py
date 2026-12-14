@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from .events import Suspended, ToolResult, TurnFailed
 from .skills import Skill
+from .timekeeping import TimeSettings
 
 
 class Concurrency(str, Enum):
@@ -349,7 +350,7 @@ class Template:
     auto_recall_vault: bool = False
     auto_recall_limit: int = 5
     background_review: bool = False
-    scheduling: bool = False
+    time: Optional[TimeSettings] = None
     plugins: list[str] = field(default_factory=list)
 
     def to_wire(self, resolved_tools: Optional[list[str]] = None) -> dict[str, Any]:
@@ -376,8 +377,9 @@ class Template:
             "auto_recall_vault": self.auto_recall_vault,
             "auto_recall_limit": self.auto_recall_limit,
             "background_review": self.background_review,
-            "scheduling": self.scheduling,
         }
+        if self.time is not None:
+            wire["time"] = self.time.to_wire()
         if self.plugins:
             wire["plugins"] = list(self.plugins)
         return wire

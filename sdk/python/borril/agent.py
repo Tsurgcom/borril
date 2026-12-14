@@ -6,7 +6,7 @@ import re
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence, TextIO
+from typing import Any, Awaitable, Callable, Optional, Sequence, TextIO
 
 from .client import BorrilClient, _StreamClosed, _SubscriberSlot
 from .events import (
@@ -21,6 +21,7 @@ from .plugins import Plugin, PluginSource, WasmPlugin, resolve_plugins
 from .schedules import Interval, Schedule
 from .skills import SkillSource, resolve_skills
 from .terminal import TerminalPrinter
+from .timekeeping import TimeSettings
 from .tools import Tool
 from .types import (
     BorrilEvent,
@@ -80,8 +81,10 @@ class TurnStream:
         idle_timeout: Optional[float] = None,
         resume_interaction_id: Optional[str] = None,
         resume_decision: Optional[ResumeDecision] = None,
+        prepare: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> None:
         self._client = client
+        self._prepare = prepare
         self._instance_id = instance_id
         self._port_id = port_id
         self._payload = payload
@@ -124,6 +127,8 @@ class TurnStream:
         self._slot = slot
         self._client._subscribe_slot(self._instance_id, slot)
         try:
+            if self._prepare is not None:
+                await self._prepare()
             if (
                 self._resume_interaction_id is not None
                 and self._resume_decision is not None
@@ -265,12 +270,39 @@ class Session:
         *,
         template_id: Optional[str] = None,
         model: Optional[str] = None,
+        timezone: Optional[str] = None,
     ) -> None:
         self._agent = agent
         self.key = key
         self.template_id = template_id or agent.template_id
         self.model = model or agent.model
         self.instance_id = f"{self.template_id}:{key}"
+        self._pending_timezone = timezone
+
+    async def _apply_pending_timezone(self) -> None:
+        if self._pending_timezone is not None:
+            await self.set_timezone(self._pending_timezone)
+
+    async def set_timezone(self, timezone: Optional[str]) -> Optional[str]:
+        """Sets the time zone that stamps this session's future messages.
+
+        Stamps already in the history keep the zone they were written with.
+
+        Args:
+            timezone: IANA time zone such as `Europe/Berlin`, matched without
+                regard to case, or `None` to use the agent's zone again.
+
+        Returns:
+            The canonical zone name, or `None` when cleared.
+
+        Raises:
+            BorrilRpcError: The zone is unknown.
+        """
+        canonical = await self._agent.client.set_timezone(
+            self.template_id, self.key, timezone
+        )
+        self._pending_timezone = None
+        return canonical
 
     def _normalize_payload(self, message: Any) -> Any:
         if isinstance(message, str):
@@ -292,6 +324,7 @@ class Session:
             self._agent.client,
             self.instance_id,
             port_id=self._agent.port_id,
+            prepare=self._apply_pending_timezone,
             payload=self._normalize_payload(message),
             attachments=attachments,
             host_truth=host_truth,
@@ -425,6 +458,7 @@ class Session:
             ValueError: If both `at` and `delay` are given, or none of the three.
             BorrilRpcError: If the daemon rejects the schedule.
         """
+        await self._apply_pending_timezone()
         return await self._agent.client.schedule_create(
             self.template_id,
             self.key,
@@ -528,9 +562,9 @@ class Agent:
             daemon is asked whether the turn is still running or queued. The
             stream gives up only if it is not.
         host_id: Host name reported to the daemon.
-        scheduling: Give the model the `schedule_wakeup`, `list_schedules` and
-            `cancel_schedule` tools so it can follow up later on its own. Use a
-            database file in `db` so schedules survive a restart.
+        time: How the agent keeps time: scheduling tools, message stamps,
+            the default time zone, a turn budget and proactive wakes. `None`
+            keeps the defaults: stamps on, UTC, no scheduling tools.
 
     Raises:
         ValueError: A skill or plugin path holds no valid skill or plugin, two
@@ -576,7 +610,7 @@ class Agent:
         rpc_timeout: float = 30.0,
         stream_idle_timeout: Optional[float] = 120.0,
         host_id: str = "borril-agent",
-        scheduling: bool = False,
+        time: Optional[TimeSettings] = None,
     ) -> None:
         self.model = model
         self.instructions = instructions
@@ -592,7 +626,7 @@ class Agent:
         self.max_steps_per_turn = max_steps_per_turn
         self.max_context_tokens = max_context_tokens
         self.idle_evict_ms = idle_evict_ms
-        self.scheduling = scheduling
+        self.time = time
 
         self._providers: list[ProviderSpec] = list(providers)
         if provider is not None:
@@ -688,7 +722,7 @@ class Agent:
             max_steps_per_turn=self.max_steps_per_turn,
             max_context_tokens=self.max_context_tokens,
             idle_evict_ms=self.idle_evict_ms,
-            scheduling=self.scheduling,
+            time=self.time,
             plugins=[p if isinstance(p, str) else p.name for p in self.plugins],
         )
 
@@ -713,9 +747,23 @@ class Agent:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         await self.close()
 
-    def session(self, key: str = "default") -> Session:
+    def session(
+        self, key: str = "default", *, timezone: Optional[str] = None
+    ) -> Session:
+        """Returns the durable conversation with the given key.
 
-        return Session(self, key)
+        Args:
+            key: Session key, such as a user id. The same key always names the
+                same conversation.
+            timezone: IANA time zone such as `Europe/Berlin` for this session's
+                message stamps. It is sent to the daemon before the session's
+                next message or schedule, and overrides the agent's
+                `TimeSettings.timezone`.
+
+        Returns:
+            The session.
+        """
+        return Session(self, key, timezone=timezone)
 
     def stream(
         self,

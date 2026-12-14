@@ -16,6 +16,7 @@ from .plugins import Plugin, WasmPlugin
 from .schedules import Interval, Schedule, schedule_timing
 from .skills import Skill
 from .terminal import format_call
+from .timekeeping import TimeSettings
 from .tools import Tool, ToolArgumentError, tool
 from .types import (
     BorrilEvent,
@@ -908,7 +909,7 @@ class BorrilClient:
         max_context_tokens: Optional[int] = None,
         idle_evict_ms: Optional[int] = None,
         version: str = "0.1.0",
-        scheduling: bool = False,
+        time: Optional[TimeSettings] = None,
         plugins: Optional[list[str | Plugin | WasmPlugin]] = None,
     ) -> dict[str, Any]:
         """Creates or replaces a template from a model and a list of tools.
@@ -931,8 +932,9 @@ class BorrilClient:
             max_context_tokens: Context window budget.
             idle_evict_ms: Idle time before an instance hibernates.
             version: Template version.
-            scheduling: Give the model the `schedule_wakeup`, `list_schedules`
-                and `cancel_schedule` tools so it can follow up later.
+            time: Scheduling tools, message stamps, the default time zone, a
+                turn budget and proactive wakes. `None` keeps the defaults:
+                stamps on, UTC, no scheduling tools.
             plugins: Plugins to enable, by name for plugins built into the
                 daemon or already loaded, or as `Plugin` or `WasmPlugin`
                 objects, which are registered or loaded first if needed.
@@ -1000,8 +1002,8 @@ class BorrilClient:
             params["max_context_tokens"] = max_context_tokens
         if idle_evict_ms is not None:
             params["idle_evict_ms"] = idle_evict_ms
-        if scheduling:
-            params["scheduling"] = True
+        if time is not None:
+            params["time"] = time.to_wire()
 
         self._simple_templates[id] = params
         return await self._rpc("template.upsert", params)
@@ -1563,6 +1565,33 @@ class BorrilClient:
             {"template_id": template_id, "key": key, "schedule_id": schedule_id},
         )
         return bool(res.get("cancelled"))
+
+    async def set_timezone(
+        self, template_id: str, key: str, timezone: Optional[str]
+    ) -> Optional[str]:
+        """Sets the time zone that stamps a session's future messages.
+
+        The zone overrides the template's `TimeSettings.timezone` for this
+        session. Stamps already in the history keep their zone. The session
+        does not need to exist yet.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+            timezone: IANA time zone such as `Europe/Berlin`, matched without
+                regard to case, or `None` to fall back to the template's zone.
+
+        Returns:
+            The canonical zone name, or `None` when cleared.
+
+        Raises:
+            BorrilRpcError: The zone or the template is unknown.
+        """
+        res = await self._rpc(
+            "instance.set_timezone",
+            {"template_id": template_id, "key": key, "timezone": timezone},
+        )
+        return res.get("timezone")
 
     async def bus_send(
         self,

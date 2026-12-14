@@ -12,6 +12,7 @@ from borril import (
     BorrilSuspendedError,
     ProviderSpec,
     Schedule,
+    TimeSettings,
     tool,
 )
 
@@ -125,7 +126,9 @@ class TestSchedules(unittest.IsolatedAsyncioTestCase):
         mock_llm = MockSseServer([text_sse("Followed up.")])
         await mock_llm.start()
         try:
-            async with mock_agent(mock_llm.base_url, scheduling=True) as agent:
+            async with mock_agent(
+                mock_llm.base_url, time=TimeSettings(scheduling=True)
+            ) as agent:
                 session = agent.session("planner")
 
                 hourly = await session.schedule(

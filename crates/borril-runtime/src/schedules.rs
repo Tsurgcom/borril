@@ -245,7 +245,7 @@ async fn deliver_firing(inner: &std::sync::Arc<RuntimeInner>, firing: DueSchedul
     true
 }
 
-/// Returns the tool specs of the built-in scheduling tools an agent gets with `scheduling(true)`.
+/// Returns the tool specs of the built-in scheduling tools an agent gets with `TimeSettings::scheduling` set.
 pub fn scheduling_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
