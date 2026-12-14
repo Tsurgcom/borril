@@ -9,6 +9,7 @@ description = "Tokio Virtual-Actor runtime, SQLite WAL + FTS5 store, and tool ex
 default = []
 otel = ["dep:reqwest"]
 conformance = []
+postgres = ["dep:tokio-postgres", "dep:tokio-rustls", "dep:rustls", "dep:webpki-roots"]
 
 [dependencies]
 async-trait.workspace = true
@@ -29,6 +30,10 @@ tokio-util.workspace = true
 tracing = "0.1"
 uuid.workspace = true
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-zoneinfo", "tzdb-bundle-always"] }
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
 
 [[example]]
 name = "minimal"

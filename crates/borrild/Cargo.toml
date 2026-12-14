@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Private bidirectional Unix Domain Socket (UDS) daemon for the Borril Virtual-Actor AI Agent Microkernel"
 
+[features]
+default = []
+postgres = ["borril-runtime/postgres"]
+
 [dependencies]
 async-trait.workspace = true
 borril-kernel = { path = "../borril-kernel" }

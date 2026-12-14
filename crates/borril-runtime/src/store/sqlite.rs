@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const SCHEMA_VERSION: i32 = 14;
+pub(super) const SCHEMA_VERSION: i32 = 14;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -653,7 +653,7 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-const SCHEDULE_COLUMNS: &str =
+pub(super) const SCHEDULE_COLUMNS: &str =
     "schedule_id, instance_id, kind, next_fire_at_ms, interval_ms, port_id,
      message, created_by, fire_count, last_dispatch_id, cancelled_at_ms, created_at_ms";
 
@@ -688,13 +688,13 @@ fn schedule_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Schedule, Str
     ))
 }
 
-fn parse_schedule_row(pair: (Schedule, String)) -> Result<Schedule, StoreError> {
+pub(super) fn parse_schedule_row(pair: (Schedule, String)) -> Result<Schedule, StoreError> {
     let (mut schedule, message) = pair;
     schedule.message = serde_json::from_str(&message)?;
     Ok(schedule)
 }
 
-fn next_interval_fire(previous_due_ms: u64, interval_ms: u64, now_ms: u64) -> u64 {
+pub(super) fn next_interval_fire(previous_due_ms: u64, interval_ms: u64, now_ms: u64) -> u64 {
     let interval = interval_ms.max(1);
     let missed = now_ms.saturating_sub(previous_due_ms) / interval + 1;
     previous_due_ms
@@ -702,13 +702,13 @@ fn next_interval_fire(previous_due_ms: u64, interval_ms: u64, now_ms: u64) -> u6
         .min(i64::MAX as u64)
 }
 
-fn split_canonical(canonical: &str) -> Option<InstanceId> {
+pub(super) fn split_canonical(canonical: &str) -> Option<InstanceId> {
     canonical
         .split_once(':')
         .map(|(tpl, key)| InstanceId::new(tpl, key))
 }
 
-fn interrupted_tool_outcome() -> TurnOutcome {
+pub(super) fn interrupted_tool_outcome() -> TurnOutcome {
     TurnOutcome::Failed {
         code: FailureCode::RecoveryRequired,
         detail: "An interrupted turn may already have run tools. Verify external outcomes before retrying.".into(),
@@ -716,15 +716,15 @@ fn interrupted_tool_outcome() -> TurnOutcome {
     }
 }
 
-const SUBAGENT_COLUMNS: &str = "subagent_id, template_id, parent_id, root_id, parent_turn_id,
+pub(super) const SUBAGENT_COLUMNS: &str = "subagent_id, template_id, parent_id, root_id, parent_turn_id,
      parent_call_id, depth, port_id, task_json, warm_fork, allowed_tools_json, max_steps,
      max_depth, prompt_cache_key, seed_seq, status, outcome_json, runs, created_at_ms,
      updated_at_ms";
 
-const SUBAGENT_TAINT: &str = "COALESCE((SELECT tainted FROM instances
+pub(super) const SUBAGENT_TAINT: &str = "COALESCE((SELECT tainted FROM instances
      WHERE instances.instance_id = subagents.instance_id), 1)";
 
-type SubagentRow = (
+pub(super) type SubagentRow = (
     SubagentRecord,
     String,
     Option<String>,
@@ -764,7 +764,7 @@ fn subagent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRow> {
     ))
 }
 
-fn parse_subagent_row(row: SubagentRow) -> Result<SubagentRecord, StoreError> {
+pub(super) fn parse_subagent_row(row: SubagentRow) -> Result<SubagentRecord, StoreError> {
     let (mut record, task, allowed_tools, status, outcome) = row;
     record.task = serde_json::from_str(&task)?;
     record.allowed_tools = allowed_tools
@@ -814,7 +814,7 @@ fn record_subagent_outcome(
     Ok(())
 }
 
-const INSTANCE_DATA_TABLES: [&str; 7] = [
+pub(super) const INSTANCE_DATA_TABLES: [&str; 7] = [
     "frame_entries",
     "mailbox",
     "durable_events",
@@ -938,7 +938,7 @@ fn reconcile_queued_tool_intents(
     Ok(())
 }
 
-fn resolve_mailbox_turn_id(row_id: i64, turn_id: String, envelope: &str) -> String {
+pub(super) fn resolve_mailbox_turn_id(row_id: i64, turn_id: String, envelope: &str) -> String {
     if turn_id.is_empty() {
         serde_json::from_str::<Envelope>(envelope)
             .map(|envelope| envelope.turn_id)
@@ -1169,6 +1169,24 @@ fn insert_frame_rows(
     Ok((max_seq, any_tainted))
 }
 
+pub(super) fn event_turn_id(ev: &HostEvent) -> &str {
+    match ev {
+        HostEvent::TurnStarted { turn_id, .. }
+        | HostEvent::StreamFlushBarrier { turn_id, .. }
+        | HostEvent::StreamReset { turn_id, .. }
+        | HostEvent::ToolStarted { turn_id, .. }
+        | HostEvent::ToolFinished { turn_id, .. }
+        | HostEvent::SubagentProgress { turn_id, .. }
+        | HostEvent::GateRetrying { turn_id, .. }
+        | HostEvent::TurnSuspended { turn_id, .. }
+        | HostEvent::TurnFinished { turn_id, .. }
+        | HostEvent::ProactiveCheckFailed {
+            check_id: turn_id, ..
+        } => turn_id.as_str(),
+        HostEvent::TurnsUndone(report) | HostEvent::TurnsRedone(report) => report.op_id.as_str(),
+    }
+}
+
 fn insert_outbox_events(
     tx: &rusqlite::Transaction<'_>,
     id_str: &str,
@@ -1177,23 +1195,7 @@ fn insert_outbox_events(
     now_ms: u64,
 ) -> Result<(), StoreError> {
     for ev in events {
-        let turn_id = match ev {
-            HostEvent::TurnStarted { turn_id, .. }
-            | HostEvent::StreamFlushBarrier { turn_id, .. }
-            | HostEvent::StreamReset { turn_id, .. }
-            | HostEvent::ToolStarted { turn_id, .. }
-            | HostEvent::ToolFinished { turn_id, .. }
-            | HostEvent::SubagentProgress { turn_id, .. }
-            | HostEvent::GateRetrying { turn_id, .. }
-            | HostEvent::TurnSuspended { turn_id, .. }
-            | HostEvent::TurnFinished { turn_id, .. }
-            | HostEvent::ProactiveCheckFailed {
-                check_id: turn_id, ..
-            } => turn_id.as_str(),
-            HostEvent::TurnsUndone(report) | HostEvent::TurnsRedone(report) => {
-                report.op_id.as_str()
-            }
-        };
+        let turn_id = event_turn_id(ev);
         let ev_json = serde_json::to_string(ev)?;
         tx.execute(
             "INSERT INTO durable_events (instance_id, event_seq, turn_id, event_json, created_at_ms)
@@ -1206,7 +1208,7 @@ fn insert_outbox_events(
     Ok(())
 }
 
-const MODEL_CALL_EVENTS: &str = "('model_call', 'subagent_model_call', 'proactive_check')";
+pub(super) const MODEL_CALL_EVENTS: &str = "('model_call', 'subagent_model_call', 'proactive_check')";
 
 fn query_last_model_call(
     conn: &Connection,

@@ -70,6 +70,8 @@ pub use schedules::{
 };
 pub use schema::{format_validation_error, validate_json_schema};
 pub use session::{Session, SessionInput, TurnInput, TurnResult, TurnStream};
+#[cfg(feature = "postgres")]
+pub use store::postgres::{PostgresOptions, PostgresOwnerLock, PostgresStore};
 pub use store::sqlite::SqliteStore;
 pub use store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DueIdleCompaction, DueSchedule,
