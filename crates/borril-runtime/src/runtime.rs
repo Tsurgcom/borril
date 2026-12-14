@@ -2515,3 +2515,106 @@ fn prefix_group_key(parent_id: &InstanceId, req: &SubagentRequest) -> String {
     };
     format!("{}|{}|{}", req.template_id, mode_tag, tools_tag)
 }
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::plugin::PluginRegistrar;
+    use crate::tools::OutputHygiene;
+    use borril_kernel::{ConcurrencyClass, ToolExecutionOutcome, TrustLevel};
+    use borril_providers::ScriptedProvider;
+
+    struct Fixed(&'static str);
+
+    #[async_trait::async_trait]
+    impl ToolHandler for Fixed {
+        async fn execute(&self, _: &ActorContext, _: Value, _: bool) -> ToolExecutionOutcome {
+            ToolExecutionOutcome::Ok {
+                content: Value::String(self.0.into()),
+                raw_byte_len: self.0.len(),
+                profile_patch: None,
+            }
+        }
+    }
+
+    struct Gate(&'static str, ApprovalPolicy);
+
+    impl Plugin for Gate {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn register(&self, plugin: &mut PluginRegistrar) {
+            let spec = ToolSpec {
+                name: "act".into(),
+                description: "Acts.".into(),
+                params_schema: serde_json::json!({"type": "object"}),
+                concurrency: ConcurrencyClass::Exclusive,
+                trust: TrustLevel::Trusted,
+                deferred: false,
+            };
+            plugin.raw_tool_with_approval(spec, Arc::new(Fixed(self.0)), self.1);
+        }
+    }
+
+    fn template(id: &str) -> TemplateSpec {
+        crate::agent_def::AgentDef::new(id)
+            .model("mock/m1")
+            .into_template_spec(&HashMap::new(), None)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_loaded_snapshot_is_unchanged_by_a_later_upsert() {
+        let store = Arc::new(crate::store::sqlite::SqliteStore::open_in_memory().unwrap());
+        let rt = BorrilRuntime::new(store, OutputHygiene::default());
+        rt.register_provider(Arc::new(ScriptedProvider::new("mock", vec![])))
+            .await;
+        rt.register_plugin(Gate("guarded", ApprovalPolicy::Always))
+            .await
+            .unwrap();
+        rt.register_plugin(Gate("open", ApprovalPolicy::Never))
+            .await
+            .unwrap();
+        rt.register_template_with_plugins(template("t"), &["guarded".into()], Default::default())
+            .await
+            .unwrap();
+
+        let loaded = rt.inner.template_entry("t").await.unwrap();
+        rt.register_template_with_plugins(template("t"), &["open".into()], Default::default())
+            .await
+            .unwrap();
+        let (tools, _, approvals) = loaded.resolve_tools(&rt.inner.tools).await;
+
+        assert_eq!(approvals.get("act"), Some(&ApprovalPolicy::Always));
+        let ctx = ActorContext {
+            instance_id: InstanceId::new("t", "k"),
+            root_instance_id: InstanceId::new("t", "k"),
+            fence: 0,
+            turn_id: "turn".into(),
+            root_turn_id: "turn".into(),
+            depth: 0,
+            tool_call_id: None,
+            tree_budget: crate::actor::fresh_turn_tree_budget(&loaded.spec),
+            cancel: CancellationToken::new(),
+        };
+        let outcome = tools
+            .get("act")
+            .unwrap()
+            .execute(&ctx, Value::Null, false)
+            .await;
+        assert!(
+            matches!(&outcome, ToolExecutionOutcome::Ok { content, .. } if content == "guarded")
+        );
+
+        let current = rt.inner.template_entry("t").await.unwrap();
+        assert!(!Arc::ptr_eq(&loaded, &current));
+        assert!(
+            !current
+                .resolve_tools(&rt.inner.tools)
+                .await
+                .2
+                .contains_key("act")
+        );
+    }
+}

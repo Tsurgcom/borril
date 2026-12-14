@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{RwLock, Semaphore, broadcast, mpsc};
+use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
@@ -327,6 +327,7 @@ pub struct DaemonState {
     pub(crate) wasm_plugins: crate::wasm::WasmPluginRegistry,
     mounts: RwLock<HashMap<String, RegisteredMount>>,
     subscriptions: RwLock<HashMap<String, (u64, CancellationToken)>>,
+    registry_writes: Mutex<()>,
 }
 
 impl DaemonState {
@@ -356,6 +357,7 @@ impl DaemonState {
             wasm_plugins: Default::default(),
             mounts: RwLock::new(HashMap::new()),
             subscriptions: RwLock::new(HashMap::new()),
+            registry_writes: Mutex::new(()),
         }
     }
 
@@ -776,6 +778,19 @@ pub async fn serve_connection<R, W>(
     let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
 }
 
+fn is_registry_write(method: &str) -> bool {
+    matches!(
+        method,
+        "registry.register_provider"
+            | "registry.register_skill"
+            | "registry.register_tool"
+            | "registry.register_mount"
+            | "registry.register_plugin"
+            | "registry.register_template"
+            | "template.upsert"
+    )
+}
+
 fn is_pre_hello_allowed_method(method: &str) -> bool {
     matches!(method, "host.hello" | "daemon.health")
 }
@@ -835,6 +850,11 @@ async fn handle_request(
     }
 
     let conn_id = session.conn_id;
+    let _registry_write = if is_registry_write(method) {
+        Some(state.registry_writes.lock().await)
+    } else {
+        None
+    };
     match method {
         "host.hello" => (handle_hello(state, session, params).await, None),
         "daemon.health" | "daemon.stats" => (handle_daemon_stats(state).await, None),
