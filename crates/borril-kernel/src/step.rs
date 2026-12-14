@@ -2377,9 +2377,10 @@ fn host_requests(state: &InstanceState) -> Vec<String> {
         .entries()
         .iter()
         .rev()
-        .filter(|e| e.metadata.origin.is_host() && !e.metadata.tainted && !e.metadata.is_steer)
+        .filter(|e| e.metadata.origin.is_host() && !e.metadata.tainted)
         .filter_map(|e| match &e.kind {
             FrameEntryKind::UserInput { payload, .. } => Some(payload_text(payload)),
+            FrameEntryKind::SystemNotice { text } if e.metadata.is_steer => Some(text.clone()),
             _ => None,
         })
         .take(USER_REQUESTS_FOR_JUDGE)
@@ -2567,10 +2568,26 @@ fn apply_judge_decision(state: &mut InstanceState, now_ms: u64) -> Vec<Effect> {
             reason: UNATTENDED_DENIAL.into(),
         },
     };
-    handle_host_resume(state, interaction_id, resume, now_ms)
+    resume_suspended(state, interaction_id, resume, now_ms)
 }
 
 fn handle_host_resume(
+    state: &mut InstanceState,
+    interaction_id: String,
+    decision: ResumeDecision,
+    now_ms: u64,
+) -> Vec<Effect> {
+    if state
+        .suspended
+        .as_ref()
+        .is_some_and(|s| s.interaction.kind == JUDGE_INTERACTION_KIND)
+    {
+        return Vec::new();
+    }
+    resume_suspended(state, interaction_id, decision, now_ms)
+}
+
+fn resume_suspended(
     state: &mut InstanceState,
     interaction_id: String,
     decision: ResumeDecision,

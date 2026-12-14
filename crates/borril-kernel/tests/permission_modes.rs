@@ -405,7 +405,7 @@ fn always_asks_a_person_in_auto_and_never_reaches_the_judge() {
 }
 
 #[test]
-fn accept_all_runs_gated_calls_as_approved_and_auto_sends_them_to_the_judge() {
+fn allow_all_runs_gated_calls_as_approved_and_auto_sends_them_to_the_judge() {
     let mut state = instance(PermissionMode::AllowAll, true);
     let request = read_untrusted_page(&mut state);
     let effects = call_tools(&mut state, request, &[("p1", "pay"), ("w1", "write_note")]);
@@ -440,21 +440,91 @@ fn accept_all_runs_gated_calls_as_approved_and_auto_sends_them_to_the_judge() {
 }
 
 #[test]
-fn a_hook_denial_still_settles_the_call_in_accept_all() {
+fn a_hook_suspension_still_asks_the_host_in_allow_all() {
     let mut state = instance(PermissionMode::AllowAll, false);
     let request = start(&mut state, "t1", "Email Bob");
     let effects = call_tools(&mut state, request, &[("e1", "send_email")]);
     assert!(executed(&effects)[0].approved);
-    finish(
+    let interaction = PendingInteraction {
+        interaction_id: "hook_e1".into(),
+        kind: "hook_review".into(),
+        prompt: "The host's before_tool hook wants a person to look.".into(),
+        payload: json!({}),
+        on_steer: OnSteerPolicy::Keep,
+    };
+    let effects = finish(
         &mut state,
         "e1",
-        ToolExecutionOutcome::Error {
-            message: "denied by the host's before_tool hook".into(),
+        ToolExecutionOutcome::Suspend {
+            interaction: interaction.clone(),
         },
     );
-    let result = last_tool_result(&state, "e1");
-    assert!(result.is_error);
-    assert!(result.content.to_string().contains("before_tool hook"));
+    let effects = persist_suspension(&mut state, &effects);
+    assert_eq!(suspended_interaction(&effects), Some(interaction));
+}
+
+#[test]
+fn a_guardrail_refusal_holds_in_allow_all() {
+    let mut state = instance(PermissionMode::AllowAll, false);
+    let mut request = start(&mut state, "t1", "Email Bob");
+    for n in 0..4 {
+        let id = format!("e{n}");
+        call_tools(&mut state, request, &[(id.as_str(), "send_email")]);
+        let effects = finish(
+            &mut state,
+            &id,
+            ToolExecutionOutcome::Error {
+                message: "smtp down".into(),
+            },
+        );
+        request = model_request(&effects);
+    }
+    let effects = call_tools(&mut state, request, &[("e9", "send_email")]);
+    assert!(executed(&effects).is_empty());
+    let result = last_tool_result(&state, "e9");
+    assert_eq!(result.denial_source, Some(DenialSource::Policy));
+}
+
+#[test]
+fn a_host_resume_cannot_answer_for_the_judge() {
+    let mut state = instance(PermissionMode::Auto, true);
+    let request = start(&mut state, "t1", "Email Bob");
+    let effects = call_tools(&mut state, request, &[("e1", "send_email")]);
+    let judged = judge_request(&persist_suspension(&mut state, &effects));
+    let effects = step(
+        &mut state,
+        KernelEvent::HostResume {
+            interaction_id: judged.interaction_id.clone(),
+            decision: ResumeDecision::Approve,
+            now_ms: 2_000,
+        },
+    );
+    assert!(effects.is_empty());
+    assert_eq!(state.lifecycle, LifecycleState::Suspended);
+    assert!(state.suspended.as_ref().unwrap().judge.is_none());
+}
+
+#[test]
+fn the_judge_sees_a_steer_the_host_sent_mid_turn() {
+    let mut state = instance(PermissionMode::Auto, true);
+    start(&mut state, "t1", "Email Bob the report");
+    let effects = step(
+        &mut state,
+        KernelEvent::SteeringArrived(SteerMessage {
+            content: "Actually send it to Carol".into(),
+            timestamp_ms: 1_100,
+        }),
+    );
+    let request = model_request(&effects);
+    let effects = call_tools(&mut state, request, &[("e1", "send_email")]);
+    let judged = judge_request(&persist_suspension(&mut state, &effects));
+    assert_eq!(
+        judged.user_requests,
+        vec![
+            "Email Bob the report".to_string(),
+            "Actually send it to Carol".to_string()
+        ]
+    );
 }
 
 #[test]
@@ -745,4 +815,53 @@ fn a_steer_sent_while_the_judge_decides_is_kept_for_the_turn() {
     assert_eq!(state.lifecycle, LifecycleState::Suspended);
     send_verdict(&mut state, &judged, verdict(JudgeVerdict::Approve, true));
     assert_eq!(state.pending_steers.len(), 1);
+}
+
+#[test]
+fn a_memory_write_from_a_call_the_judge_approved_is_kept_while_tainted() {
+    let mut state = instance(PermissionMode::Auto, true);
+    let request = read_untrusted_page(&mut state);
+    let effects = call_tools(&mut state, request, &[("w1", "write_note")]);
+    let judged = judge_request(&persist_suspension(&mut state, &effects));
+    send_verdict(&mut state, &judged, verdict(JudgeVerdict::Approve, true));
+    let effects = finish(
+        &mut state,
+        "w1",
+        ToolExecutionOutcome::Ok {
+            content: json!("saved"),
+            raw_byte_len: 5,
+            profile_patch: Some(ProfilePatch::Upsert {
+                slot: "facts".into(),
+                key: "k".into(),
+                value: "approved".into(),
+            }),
+            trust: TrustLevel::Trusted,
+        },
+    );
+    let request = model_request(&effects);
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id: request,
+            response: ModelResponse {
+                text: Some("Done.".into()),
+                structured_output: None,
+                tool_calls: vec![],
+                reasoning_blocks: vec![],
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        },
+    );
+    let patches = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::CommitTurn {
+                profile_patches, ..
+            } => Some(profile_patches.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(patches.len(), 1);
 }
