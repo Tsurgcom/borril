@@ -401,9 +401,30 @@ async fn templates_enabling_plugins_reject_conflicting_tools_and_skills() {
         .provider(Arc::new(ScriptedProvider::new("mock", vec![])))
         .plugin(Dice { hooks: None })
         .plugin(Named("other", "roll"))
+        .agent(AgentDef::new("one").model("mock/demo-1").plugin("other"))
         .build()
         .await;
-    assert!(rt.is_err(), "two plugins with one tool name fail at build");
+    assert!(
+        rt.is_ok(),
+        "plugins may share tool names when no template enables both"
+    );
+    let rt = BorrilRuntime::builder()
+        .provider(Arc::new(ScriptedProvider::new("mock", vec![])))
+        .plugin(Dice { hooks: None })
+        .plugin(Named("other", "roll"))
+        .agent(
+            AgentDef::new("both")
+                .model("mock/demo-1")
+                .plugin("dice")
+                .plugin("other"),
+        )
+        .build()
+        .await;
+    let err = rt
+        .err()
+        .expect("a template enabling both fails")
+        .to_string();
+    assert!(err.contains("both provide tool 'roll'"), "{err}");
 
     let rt = BorrilRuntime::builder()
         .provider(Arc::new(ScriptedProvider::new("mock", vec![])))

@@ -370,19 +370,12 @@ async fn register_plugins(
     plugins: Vec<Arc<dyn Plugin>>,
 ) -> Result<(), RuntimeError> {
     let host_tools = rt.global_tool_names().await;
-    let mut owners: HashMap<String, String> = HashMap::new();
     for plugin in plugins {
         let info = rt.register_shared_plugin(plugin).await?;
         for tool in &info.tools {
             if host_tools.contains(tool) {
                 return Err(RuntimeError::Validation(format!(
                     "plugin '{}' provides tool '{tool}', which is already registered as a host tool",
-                    info.name
-                )));
-            }
-            if let Some(other) = owners.insert(tool.clone(), info.name.clone()) {
-                return Err(RuntimeError::Validation(format!(
-                    "plugins '{other}' and '{}' both provide tool '{tool}'",
                     info.name
                 )));
             }

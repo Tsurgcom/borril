@@ -1,10 +1,10 @@
 use borril_kernel::{ProjectedBlock, ProjectedRequest, StopReason, TokenUsage, TrustLevel};
-use borril_plugins::SandboxPlugin;
+use borril_plugins::{SandboxLimits, SandboxPlugin};
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 struct TempRoot(PathBuf);
 
@@ -381,4 +381,602 @@ async fn bash_results_are_untrusted_when_the_network_is_on() {
     assert_eq!(bash.trust, TrustLevel::UntrustedExternal);
     assert!(request.layer1_persona.contains("can use the network"));
     rt.shutdown().await;
+}
+
+fn limits(result: &Value) -> Vec<String> {
+    result["limits"]
+        .as_array()
+        .map(|found| {
+            found
+                .iter()
+                .map(|d| d["limit"].as_str().unwrap().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn host_root() -> bool {
+    let uid_map = std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
+    let fields: Vec<&str> = uid_map.split_whitespace().take(2).collect();
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let euid = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("");
+    fields == ["0", "0"] && euid == "0"
+}
+
+#[tokio::test]
+async fn bash_stops_a_cpu_burning_loop_at_its_cpu_limit() {
+    if !bwrap_works() {
+        eprintln!("skipping: bwrap cannot create namespaces here");
+        return;
+    }
+    let root = TempRoot::new();
+    let started = Instant::now();
+    let requests = run_turns(
+        SandboxPlugin::new(root.path())
+            .timeout(Duration::from_secs(15))
+            .limits(SandboxLimits {
+                cpu_time: Some(Duration::from_secs(1)),
+                ..SandboxLimits::default()
+            }),
+        "u",
+        vec![
+            vec![("spin", "bash", json!({"command": "while :; do :; done"}))],
+            vec![(
+                "limits",
+                "bash",
+                json!({"command": "ulimit -St; ulimit -Ht; ulimit -d; ulimit -u; ulimit -f; ulimit -n; touch /dev/x; df -B1 --output=size /tmp /dev/shm | tail -2"}),
+            )],
+        ],
+    )
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(12));
+    let (spin, is_error) = result(&requests, "spin");
+    assert!(!is_error, "{spin}");
+    assert_eq!(spin["exit_code"], 152, "{spin}");
+    assert_eq!(limits(&spin), ["cpu_time"], "{spin}");
+    assert!(
+        spin["output"].as_str().unwrap().contains("SIGXCPU"),
+        "{spin}"
+    );
+
+    let (set, _) = result(&requests, "limits");
+    let output = set["output"].as_str().unwrap();
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines[..2], ["1", "2"], "{output}");
+    assert_eq!(lines[2], "1048576", "{output}");
+    assert_eq!(lines[3], "256", "{output}");
+    assert_eq!(lines[4], "102400", "{output}");
+    assert!(
+        output.contains("'/dev/x': Read-only file system"),
+        "{output}"
+    );
+    assert!(output.contains(&(1u64 << 30).to_string()), "{output}");
+
+    let persona = &requests[0].layer1_persona;
+    assert!(
+        persona.contains("1 seconds of CPU time per process"),
+        "{persona}"
+    );
+    assert!(
+        persona.contains("The workspace holds at most 1 GiB"),
+        "{persona}"
+    );
+    assert!(
+        persona.contains("unused for 7 days is deleted"),
+        "{persona}"
+    );
+}
+
+#[tokio::test]
+async fn bash_memory_hog_fails_at_the_per_process_limit() {
+    if !bwrap_works() || !Path::new("/usr/bin/python3").exists() {
+        eprintln!("skipping: needs bwrap and python3");
+        return;
+    }
+    let root = TempRoot::new();
+    let requests = run_turns(
+        SandboxPlugin::new(root.path()).limits(SandboxLimits {
+            memory: Some(64 << 20),
+            ..SandboxLimits::default()
+        }),
+        "u",
+        vec![vec![(
+            "hog",
+            "bash",
+            json!({"command": "python3 -c \"x = bytearray(512 << 20); print('allocated')\""}),
+        )]],
+    )
+    .await;
+    let (hog, _) = result(&requests, "hog");
+    let output = hog["output"].as_str().unwrap();
+    assert_ne!(hog["exit_code"], 0, "{hog}");
+    assert!(output.contains("MemoryError"), "{output}");
+    assert!(!output.contains("\nallocated"), "{output}");
+    assert_eq!(limits(&hog), ["memory"], "{hog}");
+}
+
+struct TestCgroup(PathBuf);
+
+impl TestCgroup {
+    fn new() -> Option<Self> {
+        let dir = Path::new("/sys/fs/cgroup").join(format!("borril-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).ok()?;
+        let cgroup = Self(dir);
+        std::fs::write(cgroup.0.join("cgroup.subtree_control"), "+memory +pids").ok()?;
+        Some(cgroup)
+    }
+}
+
+impl Drop for TestCgroup {
+    fn drop(&mut self) {
+        if let Ok(entries) = std::fs::read_dir(&self.0) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    let _ = std::fs::remove_dir(entry.path());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn bash_memory_hog_is_killed_in_a_cgroup() {
+    if !bwrap_works() || !Path::new("/usr/bin/python3").exists() {
+        eprintln!("skipping: needs bwrap and python3");
+        return;
+    }
+    let Some(cgroup) = TestCgroup::new() else {
+        eprintln!("skipping: cannot create a delegated cgroup here");
+        return;
+    };
+    let root = TempRoot::new();
+    let hog = "for i in 1 2 3 4; do python3 -c \"import time; x = 'a' * (40 << 20); time.sleep(5)\" & done; wait; echo survived";
+    let requests = run_turns(
+        SandboxPlugin::new(root.path())
+            .cgroup(&cgroup.0)
+            .timeout(Duration::from_secs(15))
+            .limits(SandboxLimits {
+                memory: Some(64 << 20),
+                processes: Some(16),
+                ..SandboxLimits::default()
+            }),
+        "u",
+        vec![
+            vec![("hog", "bash", json!({"command": hog}))],
+            vec![(
+                "spawn",
+                "bash",
+                json!({"command": "for i in $(seq 40); do sleep 1 & done; wait; echo spawned"}),
+            )],
+        ],
+    )
+    .await;
+    let (hog, is_error) = result(&requests, "hog");
+    assert!(!is_error, "{hog}");
+    assert!(
+        hog["exit_code"] == 137 || hog["signal"] == 9,
+        "the out-of-memory kill takes the whole command: {hog}"
+    );
+    assert_eq!(limits(&hog), ["memory"], "{hog}");
+    assert!(
+        !hog["output"].as_str().unwrap().contains("survived"),
+        "{hog}"
+    );
+    assert!(
+        hog["output"]
+            .as_str()
+            .unwrap()
+            .contains("was killed because it used more than its 64 MiB"),
+        "{hog}"
+    );
+    let (spawn, _) = result(&requests, "spawn");
+    assert!(limits(&spawn).contains(&"processes".to_owned()), "{spawn}");
+    let leftover: Vec<_> = std::fs::read_dir(&cgroup.0)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .collect();
+    assert!(leftover.is_empty(), "command cgroups were left behind");
+}
+
+#[tokio::test]
+async fn bash_fails_closed_when_the_cgroup_is_unusable() {
+    let root = TempRoot::new();
+    let requests = run_turns(
+        SandboxPlugin::new(root.path().join("ws")).cgroup(root.path().join("not-a-cgroup")),
+        "u",
+        vec![vec![("run", "bash", json!({"command": "echo ran"}))]],
+    )
+    .await;
+    let (run, is_error) = result(&requests, "run");
+    assert!(is_error, "{run}");
+    let text = run.to_string();
+    if bwrap_works() {
+        assert!(text.contains("cannot read the cgroup"), "{text}");
+        assert!(text.contains("never run without their limits"), "{text}");
+    }
+    assert!(!text.contains("ran\\n"), "{text}");
+}
+
+#[tokio::test]
+async fn bash_contains_a_spawn_loop_at_the_process_limit() {
+    if !bwrap_works() {
+        eprintln!("skipping: bwrap cannot create namespaces here");
+        return;
+    }
+    if host_root() {
+        eprintln!("skipping: the kernel does not apply process limits to real root");
+        return;
+    }
+    let root = TempRoot::new();
+    let started = Instant::now();
+    let requests = run_turns(
+        SandboxPlugin::new(root.path())
+            .timeout(Duration::from_secs(10))
+            .limits(SandboxLimits {
+                processes: Some(16),
+                ..SandboxLimits::default()
+            }),
+        "u",
+        vec![vec![(
+            "spawn",
+            "bash",
+            json!({"command": "for i in $(seq 40); do sleep 2 & done; wait; echo spawned"}),
+        )]],
+    )
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(15));
+    let (spawn, _) = result(&requests, "spawn");
+    let output = spawn["output"].as_str().unwrap();
+    assert!(output.contains("fork"), "{output}");
+    assert!(limits(&spawn).contains(&"processes".to_owned()), "{spawn}");
+}
+
+#[tokio::test]
+async fn bash_cannot_write_a_file_past_the_file_size_limit() {
+    if !bwrap_works() {
+        eprintln!("skipping: bwrap cannot create namespaces here");
+        return;
+    }
+    let root = TempRoot::new();
+    let sandbox = SandboxPlugin::new(root.path()).limits(SandboxLimits {
+        file_size: Some(1 << 20),
+        ..SandboxLimits::default()
+    });
+    let workspace = sandbox.workspace_dir(&InstanceId::new("coder", "u"));
+    let requests = run_turns(
+        sandbox,
+        "u",
+        vec![vec![(
+            "big",
+            "bash",
+            json!({"command": "head -c 5000000 /dev/zero > big.bin"}),
+        )]],
+    )
+    .await;
+    let (big, _) = result(&requests, "big");
+    assert_eq!(big["exit_code"], 153, "{big}");
+    assert_eq!(limits(&big), ["file_size"], "{big}");
+    assert!(
+        big["output"]
+            .as_str()
+            .unwrap()
+            .contains("larger than the 1 MiB limit"),
+        "{big}"
+    );
+    assert!(std::fs::metadata(workspace.join("big.bin")).unwrap().len() <= 1 << 20);
+}
+
+#[tokio::test]
+async fn file_tools_refuse_writes_over_the_workspace_quota() {
+    let root = TempRoot::new();
+    let sandbox = SandboxPlugin::new(root.path()).workspace_quota(64 * 1024);
+    let chunk = format!("{}END", "x".repeat(40 * 1024));
+    let requests = run_turns(
+        sandbox,
+        "u",
+        vec![
+            vec![(
+                "first",
+                "write_file",
+                json!({"path": "a.txt", "content": chunk}),
+            )],
+            vec![(
+                "second",
+                "write_file",
+                json!({"path": "b.txt", "content": chunk}),
+            )],
+            vec![(
+                "overwrite",
+                "write_file",
+                json!({"path": "a.txt", "content": chunk}),
+            )],
+            vec![(
+                "grow",
+                "edit_file",
+                json!({"path": "a.txt", "old_string": "END", "new_string": chunk}),
+            )],
+        ],
+    )
+    .await;
+    assert!(!result(&requests, "first").1);
+    let (second, is_error) = result(&requests, "second");
+    assert!(is_error);
+    let text = second.to_string();
+    assert!(text.contains("workspace quota exceeded"), "{text}");
+    assert!(text.contains("quota of 64 KiB"), "{text}");
+    assert!(
+        !result(&requests, "overwrite").1,
+        "replacing a file counts its old size"
+    );
+    let (grow, is_error) = result(&requests, "grow");
+    assert!(is_error, "{grow}");
+    assert!(grow.to_string().contains("workspace quota exceeded"));
+}
+
+#[tokio::test]
+async fn bash_reports_a_workspace_over_its_quota() {
+    if !bwrap_works() {
+        eprintln!("skipping: bwrap cannot create namespaces here");
+        return;
+    }
+    let root = TempRoot::new();
+    let requests = run_turns(
+        SandboxPlugin::new(root.path()).workspace_quota(256 * 1024),
+        "u",
+        vec![
+            vec![(
+                "fill",
+                "bash",
+                json!({"command": "head -c 600000 /dev/urandom > fill.bin"}),
+            )],
+            vec![(
+                "write",
+                "write_file",
+                json!({"path": "note.txt", "content": "hi"}),
+            )],
+            vec![("clean", "bash", json!({"command": "rm fill.bin"}))],
+            vec![(
+                "again",
+                "write_file",
+                json!({"path": "note.txt", "content": "hi"}),
+            )],
+        ],
+    )
+    .await;
+    let (fill, _) = result(&requests, "fill");
+    assert_eq!(fill["workspace"]["over_quota"], true, "{fill}");
+    assert!(
+        fill["output"]
+            .as_str()
+            .unwrap()
+            .contains("workspace quota exceeded"),
+        "{fill}"
+    );
+    assert!(result(&requests, "write").1);
+    let (clean, _) = result(&requests, "clean");
+    assert!(clean.get("workspace").is_none(), "{clean}");
+    assert!(!result(&requests, "again").1);
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn set_last_use(sandbox: &SandboxPlugin, instance: &InstanceId, at: SystemTime) {
+    let lock = PathBuf::from(format!(
+        "{}.lock",
+        sandbox.workspace_dir(instance).display()
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(lock)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+}
+
+#[test]
+fn expiry_sweep_removes_only_stale_workspaces_not_in_use() {
+    let root = TempRoot::new();
+    let sandbox = SandboxPlugin::new(root.path()).expire_after(7 * DAY);
+    let now = SystemTime::now();
+    let ids: Vec<InstanceId> = ["stale", "busy", "fresh"]
+        .iter()
+        .map(|k| InstanceId::new("coder", *k))
+        .collect();
+    for id in &ids {
+        let lease = sandbox.lease_workspace(id).unwrap();
+        std::fs::write(lease.path().join("file.txt"), "data").unwrap();
+    }
+    set_last_use(&sandbox, &ids[0], now - 8 * DAY);
+    set_last_use(&sandbox, &ids[1], now - 30 * DAY);
+    set_last_use(&sandbox, &ids[2], now - 6 * DAY);
+    let legacy = sandbox.workspace_dir(&InstanceId::new("coder", "legacy"));
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::File::open(&legacy)
+        .unwrap()
+        .set_modified(now - 9 * DAY)
+        .unwrap();
+    std::fs::create_dir_all(root.path().join("not-a-workspace")).unwrap();
+
+    let busy = sandbox.lease_workspace(&ids[1]).unwrap();
+    set_last_use(&sandbox, &ids[1], now - 30 * DAY);
+    let report = sandbox.sweep_expired_workspaces_at(now).unwrap();
+    let mut removed = report.removed.clone();
+    removed.sort();
+    let mut expected = vec![sandbox.workspace_dir(&ids[0]), legacy.clone()];
+    expected.sort();
+    assert_eq!(removed, expected);
+    assert_eq!(report.in_use, 1);
+    assert_eq!(report.kept, 1);
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert!(busy.path().join("file.txt").exists());
+    assert!(sandbox.workspace_dir(&ids[2]).join("file.txt").exists());
+    assert!(!legacy.exists());
+    assert!(root.path().join("not-a-workspace").exists());
+    assert!(!PathBuf::from(format!("{}.lock", sandbox.workspace_dir(&ids[0]).display())).exists());
+
+    drop(busy);
+    let later = sandbox.sweep_expired_workspaces_at(now + DAY).unwrap();
+    assert_eq!(
+        later.removed,
+        [sandbox.workspace_dir(&ids[2])],
+        "a released lease counts as use"
+    );
+    let report = sandbox.sweep_expired_workspaces_at(now + 8 * DAY).unwrap();
+    assert_eq!(report.removed, [sandbox.workspace_dir(&ids[1])]);
+
+    let never = SandboxPlugin::new(root.path()).expire_after(None);
+    never.lease_workspace(&ids[0]).unwrap();
+    assert!(
+        never
+            .sweep_expired_workspaces_at(now + 365 * DAY)
+            .unwrap()
+            .removed
+            .is_empty()
+    );
+}
+
+#[test]
+fn sweeps_never_remove_a_workspace_while_a_call_holds_it() {
+    let root = TempRoot::new();
+    let sandbox = SandboxPlugin::new(root.path()).expire_after(Duration::ZERO);
+    let id = InstanceId::new("coder", "u");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sweeper = {
+        let sandbox = sandbox.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut removed = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                removed += sandbox
+                    .sweep_expired_workspaces_at(SystemTime::now() + 365 * DAY)
+                    .unwrap()
+                    .removed
+                    .len();
+            }
+            removed
+        })
+    };
+    let workers: Vec<_> = (0..4)
+        .map(|n| {
+            let sandbox = sandbox.clone();
+            let id = id.clone();
+            std::thread::spawn(move || {
+                for i in 0..200 {
+                    let lease = sandbox.lease_workspace(&id).unwrap();
+                    let file = lease.path().join(format!("{n}-{i}.txt"));
+                    std::fs::write(&file, "x").unwrap();
+                    std::thread::yield_now();
+                    assert!(file.exists(), "the workspace was removed while leased");
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        sweeper.join().unwrap() > 0,
+        "the sweep never ran between calls"
+    );
+}
+
+#[test]
+fn removing_a_workspace_waits_for_its_lease() {
+    let root = TempRoot::new();
+    let sandbox = SandboxPlugin::new(root.path());
+    let id = InstanceId::new("coder", "u");
+    let lease = sandbox.lease_workspace(&id).unwrap();
+    std::fs::write(lease.path().join("kept.txt"), "x").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let remover = {
+        let sandbox = sandbox.clone();
+        let id = id.clone();
+        std::thread::spawn(move || {
+            let removed = sandbox.remove_workspace(&id).unwrap();
+            tx.send(()).unwrap();
+            removed
+        })
+    };
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    assert!(lease.path().join("kept.txt").exists());
+    drop(lease);
+    assert!(remover.join().unwrap());
+    assert!(!sandbox.workspace_dir(&id).exists());
+    assert!(!sandbox.remove_workspace(&id).unwrap());
+}
+
+#[tokio::test]
+async fn templates_choose_the_network_by_enabling_a_variant() {
+    let root = TempRoot::new();
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![done_turn(), done_turn()],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .plugin(SandboxPlugin::new(root.path()))
+        .plugin(
+            SandboxPlugin::new(root.path())
+                .named("sandbox-net")
+                .network(true),
+        )
+        .agent(
+            AgentDef::new("offline")
+                .model("mock/demo-1")
+                .plugin("sandbox"),
+        )
+        .agent(
+            AgentDef::new("online")
+                .model("mock/demo-1")
+                .plugin("sandbox-net"),
+        )
+        .build()
+        .await
+        .unwrap();
+    rt.session("offline", "u").run("hi").await.unwrap();
+    rt.session("online", "u").run("hi").await.unwrap();
+    let requests = provider.seen_requests();
+    let bash_trust = |r: &ProjectedRequest| {
+        r.layer1_direct_tools
+            .iter()
+            .find(|t| t.name == "bash")
+            .unwrap()
+            .trust
+    };
+    assert_eq!(bash_trust(&requests[0]), TrustLevel::Trusted);
+    assert!(requests[0].layer1_persona.contains("no network access"));
+    assert_eq!(bash_trust(&requests[1]), TrustLevel::UntrustedExternal);
+    assert!(requests[1].layer1_persona.contains("can use the network"));
+
+    rt.shutdown().await;
+
+    let both = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .plugin(SandboxPlugin::new(root.path()))
+        .plugin(
+            SandboxPlugin::new(root.path())
+                .named("sandbox-net")
+                .network(true),
+        )
+        .agent(
+            AgentDef::new("both")
+                .model("mock/demo-1")
+                .plugin("sandbox")
+                .plugin("sandbox-net"),
+        )
+        .build()
+        .await;
+    let err = both
+        .err()
+        .expect("enabling both variants fails")
+        .to_string();
+    assert!(err.contains("which both provide tool"), "{err}");
 }
