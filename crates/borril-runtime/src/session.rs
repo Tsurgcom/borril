@@ -418,6 +418,84 @@ impl Session {
         }
     }
 
+    /// Takes back the last `turns` turns, as if they had not happened.
+    ///
+    /// See [`BorrilRuntime::undo`](crate::BorrilRuntime::undo) for what stays and when it is
+    /// refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::HeadMoveRefused`] when the turns cannot be undone now.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use borril_runtime::{AgentDef, BorrilRuntime};
+    /// # use borril_providers::ScriptedProvider;
+    /// # use std::sync::Arc;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let runtime = BorrilRuntime::builder()
+    ///     .provider(Arc::new(ScriptedProvider::new(
+    ///         "scripted",
+    ///         vec![ScriptedProvider::text("Hello!"), ScriptedProvider::text("Bye!")],
+    ///     )))
+    ///     .agent(AgentDef::new("assistant").model("scripted/model"))
+    ///     .build()
+    ///     .await?;
+    /// let session = runtime.session("assistant", "user-42");
+    /// session.run("Hi").await?;
+    /// let second = session.run("Leaving now").await?;
+    /// let undone = session.undo(1).await?;
+    /// assert_eq!(undone.turn_ids, vec![second.turn_id]);
+    /// session.redo().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn undo(&self, turns: u32) -> Result<borril_kernel::HeadMoveReport, RuntimeError> {
+        self.runtime.undo(&self.instance_id, turns).await
+    }
+
+    /// Brings back the turns the last [`undo`](Self::undo) took back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::HeadMoveRefused`] when there is nothing to redo or the session
+    /// is busy.
+    pub async fn redo(&self) -> Result<borril_kernel::HeadMoveReport, RuntimeError> {
+        self.runtime.redo(&self.instance_id).await
+    }
+
+    /// Replaces the user message of `turn_id` with `input` and runs it as a new turn.
+    ///
+    /// Every turn from `turn_id` on is hidden first, in the same write that queues the new
+    /// message. Returns what was hidden and the stream of the new turn. See
+    /// [`BorrilRuntime::edit`](crate::BorrilRuntime::edit).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::HeadMoveRefused`] when the turn cannot be edited now.
+    pub async fn edit(
+        &self,
+        turn_id: &str,
+        input: impl Into<TurnInput>,
+    ) -> Result<(borril_kernel::HeadMoveReport, TurnStream), RuntimeError> {
+        let port_id = self.resolve_port_id().await;
+        let (undone, new_turn_id, sub) = self
+            .runtime
+            .edit_agent_events(&self.instance_id, turn_id, port_id, input.into())
+            .await?;
+        Ok((
+            undone,
+            TurnStream::new(
+                self.runtime.clone(),
+                self.instance_id.clone(),
+                new_turn_id,
+                sub,
+            ),
+        ))
+    }
+
     /// Adds a message to the running turn, returning `true` when the model will read it there.
     ///
     /// `false` means nothing was added because no turn could read it: send the text as a

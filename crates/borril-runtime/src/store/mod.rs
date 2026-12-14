@@ -25,6 +25,8 @@ pub enum StoreError {
     IdempotencyConflict { instance_id: String },
     #[error("instance '{instance_id}' already has {limit} active schedules")]
     ScheduleLimit { instance_id: String, limit: usize },
+    #[error("instance '{instance_id}' has {pending} messages waiting to run")]
+    MailboxBusy { instance_id: String, pending: u64 },
     #[error("transient database busy/locked: {0}")]
     Busy(String),
     #[error("database error: {0}")]
@@ -613,6 +615,10 @@ pub struct InstanceExport {
     /// The instance's own state, or `None` when it has never run.
     pub state: Option<ExportedInstanceState>,
     pub history: Vec<FrameEntry>,
+    /// Sequence numbers of `history` entries that undo or an edit hid from the conversation,
+    /// including the markers that hid them.
+    #[serde(default)]
+    pub hidden_history_seqs: Vec<u64>,
     pub messages: Vec<ExportedMessage>,
     pub events: Vec<DurableEventRecord>,
     pub vault: Vec<VaultEntry>,
@@ -809,6 +815,42 @@ pub trait BorrilStore: Send + Sync {
         after_seq: u64,
         limit: usize,
     ) -> Result<Vec<FrameEntry>, StoreError>;
+
+    /// Counts the messages queued or claimed for an instance that have not finished.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn pending_mailbox_count(&self, _instance_id: &InstanceId) -> Result<u64, StoreError> {
+        Err(StoreError::Db(
+            "this store does not support undo, redo or edit".into(),
+        ))
+    }
+
+    /// Records an undo, redo or edit in one transaction: the marker entries, the host event,
+    /// the restored last-message time and, for an edit, the queued replacement message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::MailboxBusy`] when any message is queued or running,
+    /// [`StoreError::FenceLost`] when another owner holds the instance, and [`StoreError`]
+    /// when the store cannot be written.
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_head_move_fenced(
+        &self,
+        _instance_id: &InstanceId,
+        _expected_fence: u64,
+        _entries: &[FrameEntry],
+        _event: &HostEvent,
+        _last_message_at_ms: Option<u64>,
+        _dispatch: Option<&Envelope>,
+        _lease_ms: u64,
+        _now_ms: u64,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Db(
+            "this store does not support undo, redo or edit".into(),
+        ))
+    }
 
     async fn fork_instance(
         &self,

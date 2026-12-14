@@ -10,8 +10,8 @@ use crate::store::{
 };
 use async_trait::async_trait;
 use borril_kernel::{
-    CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, HostEvent,
-    InstanceId, SuspendedSnapshot, TokenUsage, TurnOutcome,
+    CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges,
+    HostEvent, InstanceId, SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, TransactionBehavior, params, types::Value as SqlVal,
@@ -1053,6 +1053,122 @@ fn verify_active_fence(
     }
 }
 
+fn hidden_ranges(conn: &Connection, id_str: &str) -> Result<HiddenRanges, StoreError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT seq, turn_id, kind_json, metadata_json FROM frame_entries
+             WHERE instance_id = ?1
+               AND (kind_json LIKE '{\"Rewind\":%' OR kind_json LIKE '{\"Redo\":%')
+             ORDER BY seq ASC",
+        )
+        .map_err(map_sql_err)?;
+    let rows = stmt
+        .query_map(params![id_str], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(map_sql_err)?;
+    let mut markers = Vec::new();
+    for row in rows {
+        let (seq, turn_id, kind_json, meta_json) = row.map_err(map_sql_err)?;
+        markers.push(FrameEntry {
+            seq: seq as u64,
+            turn_id,
+            kind: serde_json::from_str(&kind_json)?,
+            metadata: serde_json::from_str(&meta_json)?,
+        });
+    }
+    Ok(HiddenRanges::from_markers(&markers))
+}
+
+fn hidden_turn_ids(
+    conn: &Connection,
+    id_str: &str,
+) -> Result<std::collections::HashSet<String>, StoreError> {
+    let ranges = hidden_ranges(conn, id_str)?;
+    let mut hidden = std::collections::HashSet::new();
+    if ranges.is_empty() {
+        return Ok(hidden);
+    }
+    let mut stmt = conn
+        .prepare_cached("SELECT seq, turn_id FROM frame_entries WHERE instance_id = ?1")
+        .map_err(map_sql_err)?;
+    let rows = stmt
+        .query_map(params![id_str], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(map_sql_err)?;
+    let mut visible = std::collections::HashSet::new();
+    for row in rows {
+        let (seq, turn_id) = row.map_err(map_sql_err)?;
+        if ranges.hides_seq(seq as u64) {
+            hidden.insert(turn_id);
+        } else {
+            visible.insert(turn_id);
+        }
+    }
+    hidden.retain(|t| !visible.contains(t));
+    Ok(hidden)
+}
+
+fn pending_mailbox_rows(conn: &Connection, id_str: &str) -> Result<u64, StoreError> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM mailbox
+         WHERE instance_id = ?1 AND status IN ('queued', 'claimed')",
+        params![id_str],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n.max(0) as u64)
+    .map_err(map_sql_err)
+}
+
+fn insert_frame_rows(
+    tx: &rusqlite::Transaction<'_>,
+    id_str: &str,
+    entries: &[FrameEntry],
+    now_ms: u64,
+    history_version: &mut u64,
+) -> Result<(u64, bool), StoreError> {
+    let mut max_seq = 0u64;
+    let mut any_tainted = false;
+    for entry in entries {
+        if entry.metadata.tainted {
+            any_tainted = true;
+        }
+        let kind_json = serde_json::to_string(&entry.kind)?;
+        let meta_json = serde_json::to_string(&entry.metadata)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO frame_entries
+             (instance_id, seq, turn_id, kind_json, metadata_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id_str,
+                entry.seq as i64,
+                entry.turn_id,
+                kind_json,
+                meta_json,
+                now_ms as i64
+            ],
+        )
+        .map_err(map_sql_err)?;
+        if matches!(&entry.kind, FrameEntryKind::AssistantToolCalls { .. }) {
+            tx.execute(
+                "UPDATE mailbox SET tool_intent_recorded = 1
+                 WHERE instance_id = ?1 AND turn_id = ?2 AND status = 'claimed'",
+                params![id_str, entry.turn_id],
+            )
+            .map_err(map_sql_err)?;
+        }
+        max_seq = max_seq.max(entry.seq);
+        *history_version += 1;
+    }
+    Ok((max_seq, any_tainted))
+}
+
 fn insert_outbox_events(
     tx: &rusqlite::Transaction<'_>,
     id_str: &str,
@@ -1074,6 +1190,9 @@ fn insert_outbox_events(
             | HostEvent::ProactiveCheckFailed {
                 check_id: turn_id, ..
             } => turn_id.as_str(),
+            HostEvent::TurnsUndone(report) | HostEvent::TurnsRedone(report) => {
+                report.op_id.as_str()
+            }
         };
         let ev_json = serde_json::to_string(ev)?;
         tx.execute(
@@ -1610,39 +1729,8 @@ impl BorrilStore for SqliteStore {
             let (mut next_event_seq, mut history_version) =
                 verify_active_fence(&tx, &id_str, expected_fence)?;
 
-            let mut max_seq = 0u64;
-            let mut any_tainted = false;
-            for entry in &entries {
-                if entry.metadata.tainted {
-                    any_tainted = true;
-                }
-                let kind_json = serde_json::to_string(&entry.kind)?;
-                let meta_json = serde_json::to_string(&entry.metadata)?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO frame_entries
-                     (instance_id, seq, turn_id, kind_json, metadata_json, created_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        id_str,
-                        entry.seq as i64,
-                        entry.turn_id,
-                        kind_json,
-                        meta_json,
-                        now_ms as i64
-                    ],
-                )
-                .map_err(map_sql_err)?;
-                if matches!(&entry.kind, FrameEntryKind::AssistantToolCalls { .. }) {
-                    tx.execute(
-                        "UPDATE mailbox SET tool_intent_recorded = 1
-                         WHERE instance_id = ?1 AND turn_id = ?2 AND status = 'claimed'",
-                        params![id_str, entry.turn_id],
-                    )
-                    .map_err(map_sql_err)?;
-                }
-                max_seq = max_seq.max(entry.seq);
-                history_version += 1;
-            }
+            let (max_seq, any_tainted) =
+                insert_frame_rows(&tx, &id_str, &entries, now_ms, &mut history_version)?;
             let last_message_at_ms = entries
                 .iter()
                 .filter(|e| matches!(e.kind, FrameEntryKind::UserInput { .. }))
@@ -1713,6 +1801,89 @@ impl BorrilStore for SqliteStore {
                 .map_err(map_sql_err)?;
             }
 
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn pending_mailbox_count(&self, instance_id: &InstanceId) -> Result<u64, StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| pending_mailbox_rows(conn, &id_str))
+            .await
+    }
+
+    async fn apply_head_move_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        entries: &[FrameEntry],
+        event: &HostEvent,
+        last_message_at_ms: Option<u64>,
+        dispatch: Option<&Envelope>,
+        lease_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let entries = entries.to_vec();
+        let event = event.clone();
+        let dispatch = dispatch
+            .map(|env| serde_json::to_string(env).map(|json| (env.turn_id.clone(), json)))
+            .transpose()?;
+        let max_attempts = self.default_max_attempts.max(1) as i64;
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let (mut next_event_seq, mut history_version) =
+                verify_active_fence(&tx, &id_str, expected_fence)?;
+            let pending = pending_mailbox_rows(&tx, &id_str)?;
+            if pending > 0 {
+                return Err(StoreError::MailboxBusy {
+                    instance_id: id_str,
+                    pending,
+                });
+            }
+            let (max_seq, _) =
+                insert_frame_rows(&tx, &id_str, &entries, now_ms, &mut history_version)?;
+            insert_outbox_events(
+                &tx,
+                &id_str,
+                &mut next_event_seq,
+                std::slice::from_ref(&event),
+                now_ms,
+            )?;
+            if let Some((turn_id, env_json)) = dispatch {
+                tx.execute(
+                    "INSERT INTO mailbox
+                     (instance_id, turn_id, idempotency_key, envelope_json, status, attempts, max_attempts, created_at_ms)
+                     VALUES (?1, ?2, NULL, ?3, 'queued', 0, ?4, ?5)",
+                    params![id_str, turn_id, env_json, max_attempts, now_ms as i64],
+                )
+                .map_err(map_sql_err)?;
+            }
+            tx.execute(
+                "UPDATE instances
+                 SET next_frame_seq = MAX(next_frame_seq, ?2),
+                     next_event_seq = ?3,
+                     history_version = ?4,
+                     last_message_at_ms = ?5,
+                     lease_expires_at_ms = ?6,
+                     last_active_at_ms = ?7,
+                     updated_at_ms = ?7
+                 WHERE instance_id = ?1 AND fence = ?8 AND lifecycle = 'active'",
+                params![
+                    id_str,
+                    (max_seq + 1) as i64,
+                    next_event_seq as i64,
+                    history_version as i64,
+                    last_message_at_ms.map(|v| v as i64),
+                    now_ms.saturating_add(lease_ms) as i64,
+                    now_ms as i64,
+                    expected_fence as i64
+                ],
+            )
+            .map_err(map_sql_err)?;
             tx.commit().map_err(map_sql_err)?;
             Ok(())
         })
@@ -2134,7 +2305,9 @@ impl BorrilStore for SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
-            if !erasure::turn_alive(&tx, &id_str, &entry.source_turn_id)? {
+            if !erasure::turn_alive(&tx, &id_str, &entry.source_turn_id)?
+                || hidden_turn_ids(&tx, &id_str)?.contains(&entry.source_turn_id)
+            {
                 return Ok(false);
             }
             insert_vault_entry(&tx, &entry)?;
@@ -2174,8 +2347,17 @@ impl BorrilStore for SqliteStore {
                 )
                 .map_err(map_sql_err)?;
 
+            let hidden = match ns.strip_prefix("vault:") {
+                Some(instance) => hidden_turn_ids(conn, instance)?,
+                None => Default::default(),
+            };
+            let fetch = if hidden.is_empty() {
+                limit
+            } else {
+                limit.saturating_mul(4).saturating_add(20)
+            };
             let rows = stmt
-                .query_map(params![ns, safe_query, limit as i64], |r| {
+                .query_map(params![ns, safe_query, fetch as i64], |r| {
                     Ok(VaultEntry {
                         id: r.get(0)?,
                         namespace: r.get(1)?,
@@ -2192,7 +2374,14 @@ impl BorrilStore for SqliteStore {
 
             let mut out = Vec::new();
             for row in rows {
-                out.push(row.map_err(map_sql_err)?);
+                let entry = row.map_err(map_sql_err)?;
+                if hidden.contains(&entry.source_turn_id) {
+                    continue;
+                }
+                out.push(entry);
+                if out.len() >= limit {
+                    break;
+                }
             }
             Ok(out)
         })
@@ -2714,17 +2903,17 @@ impl BorrilStore for SqliteStore {
         let id_str = instance_id.canonical();
         let lim = if limit == 0 { 100 } else { limit.min(500) } as i64;
         self.run_blocking(move |conn| {
+            let ranges = hidden_ranges(conn, &id_str)?;
             let mut stmt = conn
                 .prepare(
                     "SELECT seq, turn_id, kind_json, metadata_json
                      FROM frame_entries
                      WHERE instance_id = ?1 AND seq > ?2
-                     ORDER BY seq ASC
-                     LIMIT ?3",
+                     ORDER BY seq ASC",
                 )
                 .map_err(map_sql_err)?;
             let rows = stmt
-                .query_map(params![id_str, after_seq as i64, lim], |r| {
+                .query_map(params![id_str, after_seq as i64], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
@@ -2735,13 +2924,19 @@ impl BorrilStore for SqliteStore {
                 .map_err(map_sql_err)?;
             let mut out = Vec::new();
             for row in rows {
+                if out.len() as i64 >= lim {
+                    break;
+                }
                 let (seq, turn_id, kind_json, meta_json) = row.map_err(map_sql_err)?;
-                out.push(FrameEntry {
+                let entry = FrameEntry {
                     seq: seq as u64,
                     turn_id,
                     kind: serde_json::from_str(&kind_json)?,
                     metadata: serde_json::from_str(&meta_json)?,
-                });
+                };
+                if !ranges.hides(&entry) {
+                    out.push(entry);
+                }
             }
             Ok(out)
         })

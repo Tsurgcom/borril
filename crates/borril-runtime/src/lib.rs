@@ -33,7 +33,10 @@ pub use actor::{
     SequencedHostEvent, TextDeltaEvent, TurnEventSubscription,
 };
 pub use agent_def::{AgentDef, DEFAULT_PORT_ID};
-pub use borril_kernel::{ActiveHours, ClockTime, ProactiveSettings, TimeSettings};
+pub use borril_kernel::{
+    ActiveHours, ClockTime, HeadMoveRefusal, HeadMoveReport, ProactiveSettings, TimeSettings,
+    UndoneSideEffect,
+};
 pub use builder::RuntimeBuilder;
 pub use commands::{
     Command, CommandInfo, CommandKind, CommandOutcome, CommandSet, CommandSource, ParsedInput,
@@ -58,7 +61,8 @@ pub use proactive::{
     ProactiveOutcome, ProactiveSkip, ProactiveSubscription, is_proactive_turn,
 };
 pub use runtime::{
-    BorrilRuntime, DispatchHandle, ProviderSummary, ResumeHandle, RuntimeConfig, RuntimeError,
+    BorrilRuntime, DispatchHandle, EditHandle, ProviderSummary, ResumeHandle, RuntimeConfig,
+    RuntimeError,
 };
 pub use schedules::{
     CANCEL_SCHEDULE_TOOL, LIST_SCHEDULES_TOOL, NewSchedule, SCHEDULE_WAKEUP_TOOL, ScheduleAt,

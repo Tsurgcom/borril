@@ -471,7 +471,9 @@ fn format_entry_line(entry: &FrameEntry, max_chars: usize) -> Option<String> {
         FrameEntryKind::SystemNotice { text } => {
             format!("notice: {}", truncate_chars(text.trim(), max_chars))
         }
-        FrameEntryKind::ContextEdit { .. } => return None,
+        FrameEntryKind::ContextEdit { .. }
+        | FrameEntryKind::Rewind { .. }
+        | FrameEntryKind::Redo { .. } => return None,
         FrameEntryKind::RecalledContext { fragments } => {
             let text: Vec<&str> = fragments.iter().map(|f| f.text.trim()).collect();
             format!(

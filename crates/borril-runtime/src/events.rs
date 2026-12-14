@@ -1,4 +1,6 @@
-use borril_kernel::{CompactionReason, HostEvent, PendingInteraction, TokenUsage, TurnOutcome};
+use borril_kernel::{
+    CompactionReason, HeadMoveReport, HostEvent, PendingInteraction, TokenUsage, TurnOutcome,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -135,6 +137,12 @@ pub enum AgentEvent {
         missed: u64,
         channel: GapChannel,
     },
+    TurnsUndone {
+        report: HeadMoveReport,
+    },
+    TurnsRedone {
+        report: HeadMoveReport,
+    },
 }
 
 impl AgentEvent {
@@ -155,7 +163,7 @@ impl AgentEvent {
             | Self::StreamReset { turn_id, .. }
             | Self::Suspended { turn_id, .. }
             | Self::TurnFinished { turn_id, .. } => Some(turn_id.as_str()),
-            Self::Gap { .. } => None,
+            Self::Gap { .. } | Self::TurnsUndone { .. } | Self::TurnsRedone { .. } => None,
         }
     }
 
@@ -208,6 +216,12 @@ impl AgentEvent {
                 turn_id: turn_id.clone(),
                 outcome: outcome.clone(),
             }),
+            HostEvent::TurnsUndone(report) => Some(Self::TurnsUndone {
+                report: report.clone(),
+            }),
+            HostEvent::TurnsRedone(report) => Some(Self::TurnsRedone {
+                report: report.clone(),
+            }),
             HostEvent::StreamFlushBarrier { .. }
             | HostEvent::ToolStarted { .. }
             | HostEvent::ToolFinished { .. }
@@ -236,5 +250,6 @@ pub fn host_event_turn_id(ev: &HostEvent) -> &str {
         | HostEvent::ProactiveCheckFailed {
             check_id: turn_id, ..
         } => turn_id.as_str(),
+        HostEvent::TurnsUndone(report) | HostEvent::TurnsRedone(report) => report.op_id.as_str(),
     }
 }

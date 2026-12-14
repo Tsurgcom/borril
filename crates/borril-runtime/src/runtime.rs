@@ -163,6 +163,9 @@ pub enum RuntimeError {
     },
     #[error("store error: {0}")]
     Store(#[from] StoreError),
+    /// Undo, redo or an edit was refused, for example because a turn is running.
+    #[error("{0}")]
+    HeadMoveRefused(borril_kernel::HeadMoveRefusal),
     /// A turn run with [`Session::run`](crate::Session::run) failed or did not pass its output
     /// gate. The result holds the outcome, usage and any text the model wrote.
     #[error("{}", turn_failure(.0))]
@@ -186,6 +189,15 @@ fn turn_failure(result: &crate::session::TurnResult) -> String {
 pub struct ProviderSummary {
     pub id: String,
     pub capabilities: ProviderCapabilities,
+}
+
+/// The result of [`BorrilRuntime::edit`]: what the edit hid, and the turn that runs the
+/// edited message.
+pub struct EditHandle {
+    /// The turns the edit hid and the side effects they had, which stay in place.
+    pub undone: borril_kernel::HeadMoveReport,
+    /// The turn that runs the edited message. Its events stream like a dispatched turn's.
+    pub dispatch: DispatchHandle,
 }
 
 pub struct DispatchHandle {
@@ -2188,6 +2200,37 @@ impl BorrilRuntime {
             .await
     }
 
+    pub(crate) async fn edit_agent_events(
+        &self,
+        instance_id: &InstanceId,
+        replaces_turn_id: &str,
+        port_id: String,
+        input: crate::session::TurnInput,
+    ) -> Result<
+        (
+            borril_kernel::HeadMoveReport,
+            String,
+            crate::actor::AgentEventSubscription,
+        ),
+        RuntimeError,
+    > {
+        let (_tx, _guard, _live, agent_events) = self
+            .inner
+            .ensure_resident_with_agent_events(instance_id)
+            .await?;
+        let handle = self
+            .edit(
+                instance_id,
+                replaces_turn_id,
+                port_id,
+                input.payload,
+                input.attachments,
+                input.host_truth,
+            )
+            .await?;
+        Ok((handle.undone, handle.dispatch.turn_id, agent_events))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn dispatch_agent_events(
         &self,
@@ -2420,6 +2463,126 @@ impl BorrilRuntime {
                 instance_id.canonical()
             ))),
         }
+    }
+
+    async fn head_move(
+        &self,
+        instance_id: &InstanceId,
+        request: crate::actor::HeadMoveRequest,
+    ) -> Result<(borril_kernel::HeadMoveReport, EventSubscription), RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        let reply: crate::actor::HeadMoveReply = Arc::new(StdMutex::new(Some(tx)));
+        let events = self
+            .inner
+            .send_command_with_retry(instance_id, move |guard| ActorCommand::HeadMove {
+                request: request.clone(),
+                reply: reply.clone(),
+                _residency_guard: guard,
+            })
+            .await?;
+        match rx.await {
+            Ok(Ok(report)) => Ok((report, events)),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(RuntimeError::Validation(format!(
+                "instance '{}' was unloaded before the change was made",
+                instance_id.canonical()
+            ))),
+        }
+    }
+
+    /// Takes back the last `turns` turns of a conversation, as if they had not happened.
+    ///
+    /// The turns stay stored and hidden: the model no longer sees them, history leaves them
+    /// out, and export marks them. Side effects they had stay, such as tools that ran, profile
+    /// and memory writes, schedules and subagents. The report lists the tool calls and profile
+    /// writes so a UI can warn about them. Taint is never lowered. Subscribers get
+    /// `TurnsUndone`. [`redo`](Self::redo) brings the turns back until the next message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::HeadMoveRefused`] when a turn is running or waiting for an
+    /// approval, messages are queued, fewer turns can be undone, or a turn is part of a
+    /// compaction summary.
+    pub async fn undo(
+        &self,
+        instance_id: &InstanceId,
+        turns: u32,
+    ) -> Result<borril_kernel::HeadMoveReport, RuntimeError> {
+        self.head_move(instance_id, crate::actor::HeadMoveRequest::Undo { turns })
+            .await
+            .map(|(report, _)| report)
+    }
+
+    /// Brings back the turns the last [`undo`](Self::undo) took back.
+    ///
+    /// Possible until the next message or compaction. Subscribers get `TurnsRedone`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::HeadMoveRefused`] when there is nothing to redo, a turn is
+    /// running or waiting for an approval, or messages are queued.
+    pub async fn redo(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<borril_kernel::HeadMoveReport, RuntimeError> {
+        self.head_move(instance_id, crate::actor::HeadMoveRequest::Redo)
+            .await
+            .map(|(report, _)| report)
+    }
+
+    /// Replaces an earlier user message and runs the conversation again from there.
+    ///
+    /// Hides the turn of `replaces_turn_id` and every turn after it, then runs `payload` as a
+    /// new turn. The two happen in one write, so a crash or a concurrent message never leaves
+    /// one without the other. The hidden turns cannot be redone. Side effects and taint are
+    /// kept as with [`undo`](Self::undo).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::HeadMoveRefused`] for the same reasons as `undo`, and when the
+    /// turn has no visible user message.
+    pub async fn edit(
+        &self,
+        instance_id: &InstanceId,
+        replaces_turn_id: &str,
+        port_id: impl Into<String>,
+        payload: Value,
+        attachments: Vec<ContentPart>,
+        host_truth: Option<Value>,
+    ) -> Result<EditHandle, RuntimeError> {
+        let envelope = Envelope {
+            turn_id: format!("turn_{}", Uuid::new_v4().simple()),
+            port_id: port_id.into(),
+            sender: SenderRef::Host,
+            payload,
+            attachments,
+            host_truth,
+            timestamp_ms: now_epoch_ms(),
+        };
+        let turn_id = envelope.turn_id.clone();
+        let (undone, events) = self
+            .head_move(
+                instance_id,
+                crate::actor::HeadMoveRequest::Edit {
+                    replaces_turn_id: replaces_turn_id.to_string(),
+                    envelope,
+                },
+            )
+            .await?;
+        self.inner
+            .send_command_with_retry(instance_id, |guard| ActorCommand::MailboxWake {
+                _residency_guard: guard,
+            })
+            .await?;
+        Ok(EditHandle {
+            undone,
+            dispatch: DispatchHandle {
+                turn_id,
+                queued_position: 0,
+                deduplicated: false,
+                events,
+            },
+        })
     }
 
     pub async fn cancel(&self, instance_id: &InstanceId, scope: CancelScope) {

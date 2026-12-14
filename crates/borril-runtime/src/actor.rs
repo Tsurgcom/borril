@@ -26,9 +26,10 @@ use crate::tools::{
 };
 use crate::typed_tool::{ApprovalPolicy, extract_fatal_tool_error};
 use borril_kernel::{
-    CancelReason, CancelScope, CompactionReason, ConcurrencyClass, ContextFragment, Effect,
-    EntryMetadata, Envelope, ExecutionTreeBudget, FailureCode, FragmentKind, FragmentRole,
-    FrameEntryKind, FrameLog, HostEvent, InstanceId, InstanceState, KernelEvent, LifecycleState,
+    BackgroundCompaction, CancelReason, CancelScope, CompactionReason, ConcurrencyClass,
+    ContextFragment, Effect, EntryMetadata, Envelope, ExecutionTreeBudget, FailureCode,
+    FragmentKind, FragmentRole, FrameEntryKind, FrameLog, HeadMoveRefusal, HeadMoveReport,
+    HostEvent, InstanceId, InstanceState, KernelEvent, LifecycleState,
     ModelError, ModelResponse, PendingToolCall, ProjectedRequest, ReasoningBlock, ReasoningEffort,
     ResumeDecision, SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage,
     ToolExecutionOutcome, TurnOutcome, TurnPhase, ZoneOffset, project_request,
@@ -403,6 +404,51 @@ impl EventSubscription {
 }
 
 pub(crate) type SteerReply = Arc<StdMutex<Option<oneshot::Sender<bool>>>>;
+pub(crate) type HeadMoveReply =
+    Arc<StdMutex<Option<oneshot::Sender<Result<HeadMoveReport, crate::RuntimeError>>>>>;
+
+#[derive(Clone)]
+pub enum HeadMoveRequest {
+    Undo {
+        turns: u32,
+    },
+    Redo,
+    Edit {
+        replaces_turn_id: String,
+        envelope: Envelope,
+    },
+}
+
+struct HeadMoveSnapshot {
+    frame: FrameLog,
+    last_message_at_ms: Option<u64>,
+    host_truth_current: Option<serde_json::Value>,
+    recalled_context: Vec<ContextFragment>,
+    history_version: u64,
+    background_compaction: Option<BackgroundCompaction>,
+}
+
+impl HeadMoveSnapshot {
+    fn take(state: &InstanceState) -> Self {
+        Self {
+            frame: state.frame.clone(),
+            last_message_at_ms: state.last_message_at_ms,
+            host_truth_current: state.host_truth_current.clone(),
+            recalled_context: state.recalled_context.clone(),
+            history_version: state.history_version,
+            background_compaction: state.background_compaction.clone(),
+        }
+    }
+
+    fn restore(self, state: &mut InstanceState) {
+        state.frame = self.frame;
+        state.last_message_at_ms = self.last_message_at_ms;
+        state.host_truth_current = self.host_truth_current;
+        state.recalled_context = self.recalled_context;
+        state.history_version = self.history_version;
+        state.background_compaction = self.background_compaction;
+    }
+}
 pub(crate) type CompactReply =
     Arc<StdMutex<Option<oneshot::Sender<Result<CompactionReport, String>>>>>;
 
@@ -432,6 +478,11 @@ pub enum ActorCommand {
     Compact {
         instructions: Option<String>,
         reply: CompactReply,
+        _residency_guard: OwnedRwLockReadGuard<()>,
+    },
+    HeadMove {
+        request: HeadMoveRequest,
+        reply: HeadMoveReply,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
     Resume {
@@ -1788,6 +1839,157 @@ async fn handle_actor_command(
                 let _ = sender.send(applied);
             }
             sync_live_turn(state, &handles.live_turn, exec.turn_started_ms);
+            drive_effects(
+                state,
+                effects,
+                handles,
+                residency_gate,
+                kernel_bridge_tx,
+                internal_tx,
+                exec,
+                provider_session,
+                fallback_session,
+                cleanup,
+                cmd_rx,
+                false,
+            )
+            .await
+        }
+        ActorCommand::HeadMove { request, reply, .. } => {
+            let Some(sender) = take_reply(&reply) else {
+                return false;
+            };
+            let pending = match retry_store_op(|| handles.store.pending_mailbox_count(&state.id))
+                .await
+            {
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = sender.send(Err(err.into()));
+                    return false;
+                }
+            };
+            let queued_messages = u32::try_from(pending).unwrap_or(u32::MAX);
+            let now_ms = now_epoch_ms();
+            let op_id = format!("headmove_{}", uuid::Uuid::new_v4().simple());
+            let event = match request {
+                HeadMoveRequest::Undo { turns } => KernelEvent::UndoRequested {
+                    op_id,
+                    turns,
+                    queued_messages,
+                    now_ms,
+                },
+                HeadMoveRequest::Redo => KernelEvent::RedoRequested {
+                    op_id,
+                    queued_messages,
+                    now_ms,
+                },
+                HeadMoveRequest::Edit {
+                    replaces_turn_id,
+                    envelope,
+                } => KernelEvent::EditRequested {
+                    replaces_turn_id,
+                    envelope,
+                    queued_messages,
+                    now_ms,
+                },
+            };
+            let snapshot = HeadMoveSnapshot::take(state);
+            let mut effects = borril_kernel::step(state, event);
+            if effects.is_empty() {
+                let _ = sender.send(Err(crate::RuntimeError::Validation(format!(
+                    "instance '{}' was unloaded before the change was made",
+                    state.id.canonical()
+                ))));
+                return false;
+            }
+            let (fence, entries, last_message_at_ms, event, dispatch) = match effects.remove(0) {
+                Effect::HeadMoveRefused { refusal, .. } => {
+                    let _ = sender.send(Err(crate::RuntimeError::HeadMoveRefused(refusal)));
+                    return false;
+                }
+                Effect::PersistHeadMove {
+                    fence,
+                    entries,
+                    last_message_at_ms,
+                    event,
+                    dispatch,
+                } => (fence, entries, last_message_at_ms, event, dispatch),
+                other => {
+                    snapshot.restore(state);
+                    let _ = sender.send(Err(crate::RuntimeError::Validation(format!(
+                        "unexpected kernel effect for a head move: {other:?}"
+                    ))));
+                    return false;
+                }
+            };
+            let res = retry_store_op(|| {
+                handles.store.apply_head_move_fenced(
+                    &state.id,
+                    fence,
+                    &entries,
+                    &event,
+                    last_message_at_ms,
+                    dispatch.as_ref(),
+                    handles.lease_ms,
+                    now_epoch_ms(),
+                )
+            })
+            .await;
+            match res {
+                Ok(()) => {}
+                Err(StoreError::MailboxBusy { pending, .. }) => {
+                    snapshot.restore(state);
+                    let _ = sender.send(Err(crate::RuntimeError::HeadMoveRefused(
+                        HeadMoveRefusal::QueuedMessages {
+                            count: u32::try_from(pending).unwrap_or(u32::MAX),
+                        },
+                    )));
+                    return false;
+                }
+                Err(StoreError::FenceLost {
+                    instance_id,
+                    expected,
+                    observed,
+                }) => {
+                    let _ = sender.send(Err(StoreError::FenceLost {
+                        instance_id,
+                        expected,
+                        observed,
+                    }
+                    .into()));
+                    let effects = borril_kernel::step(
+                        state,
+                        KernelEvent::FenceLost { expected, observed },
+                    );
+                    return drive_effects(
+                        state,
+                        effects,
+                        handles,
+                        residency_gate,
+                        kernel_bridge_tx,
+                        internal_tx,
+                        exec,
+                        provider_session,
+                        fallback_session,
+                        cleanup,
+                        cmd_rx,
+                        false,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    snapshot.restore(state);
+                    let _ = sender.send(Err(err.into()));
+                    return false;
+                }
+            }
+            let report = match &event {
+                HostEvent::TurnsUndone(report) | HostEvent::TurnsRedone(report) => report.clone(),
+                _ => unreachable!("head moves emit TurnsUndone or TurnsRedone"),
+            };
+            exec.cancel_background_review();
+            handles.events.emit_host(event);
+            let _ = sender.send(Ok(report));
             drive_effects(
                 state,
                 effects,
@@ -3240,6 +3442,7 @@ async fn drive_effects(
             Effect::EmitHostEvent(ev) => {
                 handles.events.emit_host(ev);
             }
+            Effect::PersistHeadMove { .. } | Effect::HeadMoveRefused { .. } => {}
             Effect::SendBusMessage {
                 target,
                 port_id,

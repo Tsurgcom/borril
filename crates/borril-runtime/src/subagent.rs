@@ -2391,7 +2391,9 @@ impl ChildLoop {
                 | Effect::CancelBackgroundCompaction
                 | Effect::ArmIdleCompaction { .. }
                 | Effect::SuspendAndEvict { .. }
-                | Effect::EvictToHibernation => {}
+                | Effect::EvictToHibernation
+                | Effect::PersistHeadMove { .. }
+                | Effect::HeadMoveRefused { .. } => {}
             }
         }
         self.persist_taint(state).await;

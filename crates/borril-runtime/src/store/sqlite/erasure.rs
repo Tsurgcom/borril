@@ -600,12 +600,20 @@ fn export_one(
             subagents.push(ExportedSubagent { record, export });
         }
     }
+    let history = history(conn, &instance_id)?;
+    let ranges = borril_kernel::HiddenRanges::from_markers(&history);
+    let hidden_history_seqs = history
+        .iter()
+        .filter(|e| ranges.hides(e))
+        .map(|e| e.seq)
+        .collect();
     Ok(InstanceExport {
         template_id: instance.template_id.clone(),
         key: instance.key.clone(),
         exported_at_ms: now_ms,
         state: instance_state(conn, &instance_id)?,
-        history: history(conn, &instance_id)?,
+        history,
+        hidden_history_seqs,
         messages: messages(conn, &instance_id)?,
         events: events(conn, &instance_id)?,
         vault: vault(conn, &instance_id)?,
