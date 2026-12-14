@@ -297,7 +297,8 @@ impl Session {
             return p.clone();
         }
         self.runtime
-            .default_port_for_template(&self.instance_id.template_id)
+            .inner()
+            .default_port_for_instance(&self.instance_id)
             .await
             .unwrap_or_else(|| DEFAULT_PORT_ID.to_string())
     }
@@ -387,7 +388,8 @@ impl Session {
         tool_name: impl Into<String>,
     ) -> Result<TurnStream, RuntimeError> {
         self.runtime
-            .approve_tool_for_session(&self.instance_id, tool_name);
+            .approve_tool_for_session(&self.instance_id, tool_name)
+            .await;
         self.resume(interaction_id, ResumeDecision::Approve).await
     }
 

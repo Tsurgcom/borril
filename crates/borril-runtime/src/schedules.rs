@@ -170,7 +170,9 @@ impl BorrilRuntime {
     /// Creates a durable schedule that delivers `schedule.payload` to the instance's mailbox.
     ///
     /// The schedule survives restarts and wakes the instance from hibernation when it fires.
-    /// A firing that arrives while a turn is running queues like any other dispatch.
+    /// A firing that arrives while a turn is running queues like any other dispatch. Without a
+    /// port, it goes to the first port of the template the instance runs under: its loaded
+    /// registration while it is loaded, the newest otherwise.
     ///
     /// # Errors
     ///
@@ -201,7 +203,8 @@ impl BorrilRuntime {
             )));
         }
         let default_port = self
-            .default_port_for_template(&instance_id.template_id)
+            .inner()
+            .default_port_for_instance(instance_id)
             .await
             .ok_or_else(|| RuntimeError::UnknownTemplate(instance_id.template_id.clone()))?;
         let record = Schedule {
@@ -534,10 +537,7 @@ async fn schedule_wakeup(
             format_rfc3339(now_ms)
         ));
     }
-    let Some(port_id) = inner
-        .default_port_for_template(&ctx.instance_id.template_id)
-        .await
-    else {
+    let Some(port_id) = inner.default_port_for_instance(&ctx.instance_id).await else {
         return tool_err("this agent's template is not registered");
     };
     let schedule_id = new_schedule_id();

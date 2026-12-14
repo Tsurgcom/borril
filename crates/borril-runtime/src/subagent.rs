@@ -1,17 +1,17 @@
 use crate::actor::{
-    ActiveStreamTask, EventBus, ModelStreamParams, SharedProviderSession, SpeculativeMap,
-    clear_speculative_reads, now_epoch_ms, run_tool_batch_with_speculative,
-    run_tool_batch_within_budget, spawn_model_stream_task,
+    ActiveStreamTask, EventBus, ModelStreamParams, SharedProviderSession, SpeculativeBatch,
+    SpeculativeMap, clear_speculative_reads, now_epoch_ms, run_child_tool_batch,
+    run_tool_batch_within_budget, spawn_model_stream_task, tighten_calls,
 };
 use crate::compaction::{CachedCompactionError, run_cached_compaction, run_compaction_summary};
 use crate::context::ActorContext;
+use crate::policy::{PinnedTools, ToolPolicies};
 use crate::runtime::{RuntimeConfig, RuntimeInner};
 use crate::store::BorrilStore;
 use crate::telemetry::{
     GenAiSpan, TelemetryExporter, new_span_id, now_unix_nano, trace_id_from_seed,
 };
-use crate::tools::{OutputHygiene, ScopedToolRegistry, VerifierGateHandler};
-use crate::typed_tool::ApprovalPolicy;
+use crate::tools::{OutputHygiene, ScopedToolRegistry, ToolBatchOptions, VerifierGateHandler};
 use borril_kernel::{
     CancelReason, CancelScope, CompactionReason, CoreProfile, Effect, Envelope, FailureCode,
     FrameLog, HostEvent, InstanceId, InstanceState, KernelEvent, ResumeDecision, SenderRef,
@@ -62,6 +62,7 @@ pub(crate) struct ActiveSubagentEntry {
     pub cancel: CancellationToken,
     pub tainted: bool,
     pub template: Arc<TemplateSpec>,
+    pub template_generation: u64,
 }
 
 pub(crate) struct ProxiedInteractionEntry {
@@ -84,24 +85,12 @@ pub(crate) struct PendingSpawnGuard {
 impl PendingSpawnGuard {
     pub(crate) fn register(
         subagent_id: String,
-        root_canonical: String,
-        parent_canonical: String,
-        cancel: CancellationToken,
-        tainted: bool,
-        template: Arc<TemplateSpec>,
+        entry: ActiveSubagentEntry,
         registry: Arc<StdMutex<HashMap<String, ActiveSubagentEntry>>>,
     ) -> Self {
+        let cancel = entry.cancel.clone();
         let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(
-            subagent_id.clone(),
-            ActiveSubagentEntry {
-                root_canonical,
-                parent_canonical,
-                cancel: cancel.clone(),
-                tainted,
-                template,
-            },
-        );
+        guard.insert(subagent_id.clone(), entry);
         drop(guard);
         Self {
             subagent_id,
@@ -216,8 +205,8 @@ pub(crate) struct EphemeralSubagentParams {
     pub telemetry: TelemetryExporter,
     pub runtime: Arc<RuntimeInner>,
     pub config: RuntimeConfig,
-    pub speculative_safe_tools: HashSet<String>,
-    pub approval_policies: HashMap<String, ApprovalPolicy>,
+    pub pinned_tools: PinnedTools,
+    pub template_generation: u64,
     pub port_id: String,
     pub brief: Value,
     pub warm_fork: Option<WarmForkSnapshot>,
@@ -245,8 +234,8 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
         telemetry,
         runtime,
         config,
-        speculative_safe_tools,
-        approval_policies,
+        pinned_tools,
+        template_generation,
         port_id,
         brief,
         warm_fork,
@@ -261,11 +250,14 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
     let parent_canonical = parent_ctx.instance_id.canonical();
     let _spawn_guard = PendingSpawnGuard::register(
         subagent_id.clone(),
-        root_canonical.clone(),
-        parent_canonical,
-        child_cancel.clone(),
-        inherited_taint,
-        registered_template,
+        ActiveSubagentEntry {
+            root_canonical: root_canonical.clone(),
+            parent_canonical,
+            cancel: child_cancel.clone(),
+            tainted: inherited_taint,
+            template: registered_template,
+            template_generation,
+        },
         runtime.active_subagents.clone(),
     );
 
@@ -361,6 +353,15 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
         timestamp_ms: now_epoch_ms(),
     };
 
+    let mut policy_cache: Option<(u64, Arc<ToolPolicies>)> = None;
+    refresh_child_policies(
+        &runtime,
+        &child_template,
+        &pinned_tools,
+        &mut policy_cache,
+        &mut state,
+    )
+    .await;
     let mut pending_effects = borril_kernel::step(
         &mut state,
         KernelEvent::MailboxPop {
@@ -377,6 +378,14 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
         while idx < pending_effects.len() {
             let effect = pending_effects[idx].clone();
             idx += 1;
+            let policies = refresh_child_policies(
+                &runtime,
+                &child_template,
+                &pinned_tools,
+                &mut policy_cache,
+                &mut state,
+            )
+            .await;
 
             match effect {
                 Effect::PersistFrameAppend { .. } => {}
@@ -662,7 +671,8 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                         fence: state.fence,
                         prompt_cache_key: prompt_cache_key.clone(),
                         model_name: effective_model,
-                        template: child_template.clone(),
+                        template: state.template.clone(),
+                        template_generation,
                         tree_budget: parent_ctx.tree_budget.clone(),
                         request,
                         session_slot: effective_session_slot,
@@ -679,8 +689,8 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                         speculative_cancel: speculative_cancel.clone(),
                         speculative_dedup: speculative_dedup.clone(),
                         speculative_enabled: config.speculative_execution && !child_tainted,
-                        speculative_safe_tools: speculative_safe_tools.clone(),
-                        approval_policies: approval_policies.clone(),
+                        speculative_safe_tools: policies.speculative_safe.clone(),
+                        approval_policies: policies.approvals.clone(),
                         scrub_tags: config.scrub_tags.clone(),
                         tool_timeout: config.tool_timeout,
                         hook_timeout: config.hook_timeout,
@@ -747,6 +757,7 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                     active_tool_cancel = Some(tool_cancel.clone());
                     let spec_c = speculative_cancel.clone();
                     let ctx = ActorContext {
+                        template_generation,
                         instance_id: child_instance_id.clone(),
                         root_instance_id: parent_ctx.root_instance_id.clone(),
                         fence: state.fence,
@@ -763,10 +774,21 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                     let hooks_c = hooks.snapshot().await;
                     let telemetry_c = telemetry.clone();
                     let tx = internal_tx.clone();
-                    let spec_map = speculative_reads.clone();
+                    let calls = tighten_calls(calls, &policies);
+                    let options = ToolBatchOptions {
+                        schema_conflicts: policies.schema_conflicts.clone(),
+                        tainted: inherited_taint
+                            || state.active_turn.as_ref().is_some_and(|t| t.tainted),
+                        ..ToolBatchOptions::default()
+                    };
+                    let speculative = SpeculativeBatch {
+                        reads: speculative_reads.clone(),
+                        cancel: spec_c,
+                        policies,
+                    };
                     let budget_tx = tx.clone();
                     tokio::spawn(run_tool_batch_within_budget(
-                        run_tool_batch_with_speculative(
+                        run_child_tool_batch(
                             batch_id,
                             calls,
                             registry,
@@ -775,9 +797,9 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                             hooks_c,
                             Some(telemetry_c),
                             ctx,
-                            spec_map,
-                            spec_c,
+                            speculative,
                             tx,
+                            options,
                         ),
                         batch_id,
                         budget_deadline,
@@ -809,6 +831,7 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                         .or_else(|| gates.get(&port_id))
                         .cloned();
                     let ctx = ActorContext {
+                        template_generation,
                         instance_id: child_instance_id.clone(),
                         root_instance_id: parent_ctx.root_instance_id.clone(),
                         fence: state.fence,
@@ -924,8 +947,35 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
             }
         };
 
+        refresh_child_policies(
+            &runtime,
+            &child_template,
+            &pinned_tools,
+            &mut policy_cache,
+            &mut state,
+        )
+        .await;
         pending_effects = borril_kernel::step(&mut state, next_event);
     }
+}
+
+async fn refresh_child_policies(
+    runtime: &RuntimeInner,
+    base: &Arc<TemplateSpec>,
+    pinned: &PinnedTools,
+    cache: &mut Option<(u64, Arc<ToolPolicies>)>,
+    state: &mut InstanceState,
+) -> Arc<ToolPolicies> {
+    let generation = runtime.registry_generation.load(Ordering::SeqCst);
+    if let Some((seen, policies)) = cache.as_ref()
+        && *seen == generation
+    {
+        return policies.clone();
+    }
+    let policies = Arc::new(runtime.tool_policies_for(base, pinned).await);
+    state.template = policies.template.clone();
+    *cache = Some((generation, policies.clone()));
+    policies
 }
 
 fn emit_root_progress(

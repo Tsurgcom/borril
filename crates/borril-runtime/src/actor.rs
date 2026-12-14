@@ -5,6 +5,7 @@ use crate::hooks::{
     AfterCompactInput, BeforeCompactDecision, BeforeCompactInput, BeforeProviderRequestInput,
     HookHandler, OnYieldDecision, OnYieldInput,
 };
+use crate::policy::{PinnedTools, ToolPolicies, stricter_concurrency, tool_policies};
 use crate::proactive::{
     ProactivePrep, ProactiveReply, ProactiveRequest, check_instruction,
     proactive_event_for_host_event,
@@ -472,6 +473,8 @@ pub struct ResidentEntry {
     pub live_turn: Arc<StdMutex<Option<LiveTurnStatus>>>,
     pub(crate) template: Arc<TemplateSpec>,
     pub(crate) timezone: Arc<StdMutex<Option<String>>>,
+    pub(crate) template_generation: u64,
+    pub(crate) pinned_tools: PinnedTools,
 }
 
 pub struct ActorHandles {
@@ -479,6 +482,8 @@ pub struct ActorHandles {
     pub provider: Arc<dyn ModelProvider>,
     pub pricing: Arc<PricingRegistry>,
     pub(crate) template: Arc<TemplateEntry>,
+    pub(crate) pinned_tools: PinnedTools,
+    pub(crate) registry_generation: Arc<AtomicU64>,
     pub(crate) global_tools: Arc<RwLock<GlobalTools>>,
     pub gates: Arc<HashMap<String, Arc<dyn VerifierGateHandler>>>,
     pub hygiene: Arc<OutputHygiene>,
@@ -501,6 +506,51 @@ impl ActorHandles {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+}
+
+async fn refresh_tool_policies(
+    state: &mut InstanceState,
+    handles: &ActorHandles,
+    exec: &mut ActorExecutionState,
+) {
+    let generation = handles.registry_generation.load(Ordering::SeqCst);
+    if exec
+        .tool_policies
+        .as_ref()
+        .is_none_or(|(seen, _)| *seen != generation)
+    {
+        step_tools(state, handles, exec).await;
+    }
+}
+
+async fn step_tools(
+    state: &mut InstanceState,
+    handles: &ActorHandles,
+    exec: &mut ActorExecutionState,
+) -> (ScopedToolRegistry, Arc<ToolPolicies>) {
+    let generation = handles.registry_generation.load(Ordering::SeqCst);
+    let (registry, policies) = match handles.runtime.upgrade() {
+        Some(rt) => {
+            rt.step_tools(&handles.template, &handles.pinned_tools)
+                .await
+        }
+        None => {
+            let globals = handles.global_tools.read().await;
+            (
+                handles.template.handlers_from(&globals),
+                tool_policies(
+                    &handles.template.spec,
+                    &handles.pinned_tools,
+                    &globals,
+                    None,
+                ),
+            )
+        }
+    };
+    let policies = Arc::new(policies);
+    state.template = policies.template.clone();
+    exec.tool_policies = Some((generation, policies.clone()));
+    (registry, policies)
 }
 
 pub(crate) fn fresh_turn_tree_budget(template: &TemplateSpec) -> Arc<ExecutionTreeBudget> {
@@ -758,6 +808,7 @@ struct ActorExecutionState {
     pending_mailbox_item: Option<crate::store::QueuedMailboxItem>,
     pending_commands: std::collections::VecDeque<ActorCommand>,
     idle_compaction_maybe_stored: bool,
+    tool_policies: Option<(u64, Arc<ToolPolicies>)>,
 }
 
 impl ActorExecutionState {
@@ -786,6 +837,7 @@ impl ActorExecutionState {
             pending_mailbox_item: None,
             pending_commands: std::collections::VecDeque::new(),
             idle_compaction_maybe_stored: true,
+            tool_policies: None,
         }
     }
 
@@ -1353,6 +1405,7 @@ async fn run_instance_actor_inner(
             event,
             KernelEvent::MailboxPop { .. } | KernelEvent::HostResume { .. }
         );
+        refresh_tool_policies(&mut state, &handles, &mut exec).await;
         let effects = borril_kernel::step(&mut state, event);
 
         if is_new_turn_event && exec.instance_tainted {
@@ -1817,7 +1870,7 @@ async fn handle_actor_command(
                 checkpoint_seq: state.checkpoint_seq,
                 compaction_summary: state.compaction_summary.clone(),
                 thinking_floor_seq: state.thinking_floor_seq,
-                template: state.template.clone(),
+                template: handles.template.spec.clone(),
                 prompt_cache_key: state.id.canonical(),
                 tainted: exec.instance_tainted
                     || state.active_turn.as_ref().is_some_and(|t| t.tainted),
@@ -1959,6 +2012,7 @@ async fn drive_effects(
     while idx < effects.len() {
         let effect = effects[idx].clone();
         idx += 1;
+        refresh_tool_policies(state, handles, exec).await;
 
         match effect {
             Effect::PersistFrameAppend { fence, entries } => {
@@ -2671,8 +2725,7 @@ async fn drive_effects(
                 let turn_tainted =
                     exec.instance_tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
 
-                let (dynamic_tools, speculative_safe_tools, approval_policies) =
-                    handles.template.resolve_tools(&handles.global_tools).await;
+                let (dynamic_tools, policies) = step_tools(state, handles, exec).await;
                 let cfg = handles.config_snapshot();
 
                 let handle = spawn_model_stream_task(ModelStreamParams {
@@ -2687,6 +2740,7 @@ async fn drive_effects(
                     prompt_cache_key: state.id.canonical(),
                     model_name: effective_model,
                     template: state.template.clone(),
+                    template_generation: handles.template.generation,
                     tree_budget: state.tree_budget.clone(),
                     request,
                     session_slot: effective_session_slot,
@@ -2703,8 +2757,8 @@ async fn drive_effects(
                     speculative_cancel: exec.speculative_cancel.clone(),
                     speculative_dedup: exec.speculative_dedup.clone(),
                     speculative_enabled: cfg.speculative_execution && !turn_tainted,
-                    speculative_safe_tools,
-                    approval_policies,
+                    speculative_safe_tools: policies.speculative_safe.clone(),
+                    approval_policies: policies.approvals.clone(),
                     scrub_tags: cfg.scrub_tags,
                     tool_timeout: cfg.tool_timeout,
                     hook_timeout: cfg.hook_timeout,
@@ -2794,6 +2848,7 @@ async fn drive_effects(
                     .map(|t| t.step_index)
                     .unwrap_or(0);
                 let ctx = ActorContext {
+                    template_generation: handles.template.generation,
                     instance_id: state.id.clone(),
                     root_instance_id: state.id.clone(),
                     fence: state.fence,
@@ -2804,13 +2859,15 @@ async fn drive_effects(
                     tree_budget: state.tree_budget.clone(),
                     cancel: tool_cancel,
                 };
-                let (registry, _spec_safe, approval_policies) =
-                    handles.template.resolve_tools(&handles.global_tools).await;
+                let (registry, policies) = step_tools(state, handles, exec).await;
                 let session_approved_tools = handles
                     .runtime
                     .upgrade()
-                    .map(|rt| rt.session_approved_tools_for(&state.id))
+                    .map(|rt| policies.granted(&rt.session_grants_for(&state.id)))
                     .unwrap_or_default();
+                let calls = tighten_calls(calls, &policies);
+                let turn_tainted =
+                    exec.instance_tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
                 let cfg = handles.config_snapshot();
                 let tool_specs: HashMap<String, borril_kernel::ToolSpec> = state
                     .template
@@ -2823,8 +2880,10 @@ async fn drive_effects(
                     hook_timeout: cfg.hook_timeout,
                     max_error_bytes: cfg.max_tool_error_bytes,
                     tool_specs,
-                    approval_policies,
+                    approval_policies: policies.approvals.clone(),
                     session_approved_tools,
+                    schema_conflicts: policies.schema_conflicts.clone(),
+                    tainted: turn_tainted,
                     event_bus: Some(handles.events.clone()),
                     step_index,
                 };
@@ -2834,7 +2893,11 @@ async fn drive_effects(
                 let telemetry = handles.telemetry.clone();
                 let tx = kernel_bridge_tx.clone();
                 let fatal_tx = internal_tx.clone();
-                let spec_map = exec.speculative_reads.clone();
+                let speculative = SpeculativeBatch {
+                    reads: exec.speculative_reads.clone(),
+                    cancel: spec_cancel,
+                    policies,
+                };
 
                 let budget_tx = tx.clone();
                 let handle = tokio::spawn(run_tool_batch_within_budget(
@@ -2847,8 +2910,7 @@ async fn drive_effects(
                         hooks,
                         Some(telemetry),
                         ctx,
-                        spec_map,
-                        spec_cancel,
+                        speculative,
                         tx,
                         Some(fatal_tx),
                         batch_opts,
@@ -2885,6 +2947,7 @@ async fn drive_effects(
                     .or_else(|| handles.gates.get(&port_id))
                     .cloned();
                 let ctx = ActorContext {
+                    template_generation: handles.template.generation,
                     instance_id: state.id.clone(),
                     root_instance_id: state.id.clone(),
                     fence: state.fence,
@@ -3089,6 +3152,24 @@ async fn drive_effects(
     false
 }
 
+pub(crate) fn tighten_calls(
+    calls: Vec<borril_kernel::ExecutableToolCall>,
+    policies: &ToolPolicies,
+) -> Vec<borril_kernel::ExecutableToolCall> {
+    calls
+        .into_iter()
+        .map(|mut call| {
+            if let Some(concurrency) = policies.concurrency(&call.tool_name) {
+                call.concurrency = stricter_concurrency(&call.concurrency, concurrency);
+            }
+            if let Some(spec) = policies.template.tool(&call.tool_name) {
+                call.trust = crate::policy::stricter_trust(call.trust, spec.trust);
+            }
+            call
+        })
+        .collect()
+}
+
 pub(crate) async fn clear_speculative_reads(map: &Arc<Mutex<SpeculativeMap>>) {
     let handles = {
         let mut guard = map.lock().await;
@@ -3099,8 +3180,22 @@ pub(crate) async fn clear_speculative_reads(map: &Arc<Mutex<SpeculativeMap>>) {
     }
 }
 
+pub(crate) struct SpeculativeBatch {
+    pub(crate) reads: Arc<Mutex<SpeculativeMap>>,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) policies: Arc<ToolPolicies>,
+}
+
+impl SpeculativeBatch {
+    fn still_safe(&self, call: &borril_kernel::ExecutableToolCall) -> bool {
+        call.concurrency.is_speculatively_pipelineable()
+            && self.policies.speculative_safe.contains(&call.tool_name)
+            && self.policies.approval(&call.tool_name) == ApprovalPolicy::Never
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_tool_batch_with_speculative(
+pub(crate) async fn run_child_tool_batch(
     batch_id: u64,
     calls: Vec<borril_kernel::ExecutableToolCall>,
     registry: ScopedToolRegistry,
@@ -3109,9 +3204,9 @@ pub(crate) async fn run_tool_batch_with_speculative(
     hooks: Option<Arc<dyn HookHandler>>,
     telemetry: Option<TelemetryExporter>,
     ctx: ActorContext,
-    spec_map: Arc<Mutex<SpeculativeMap>>,
-    spec_cancel: CancellationToken,
+    speculative: SpeculativeBatch,
     tx: mpsc::Sender<KernelEvent>,
+    options: ToolBatchOptions,
 ) {
     run_tool_batch_with_speculative_opts(
         batch_id,
@@ -3122,11 +3217,10 @@ pub(crate) async fn run_tool_batch_with_speculative(
         hooks,
         telemetry,
         ctx,
-        spec_map,
-        spec_cancel,
+        speculative,
         tx,
         None,
-        ToolBatchOptions::default(),
+        options,
     )
     .await;
 }
@@ -3178,12 +3272,16 @@ async fn run_tool_batch_with_speculative_opts(
     hooks: Option<Arc<dyn HookHandler>>,
     telemetry: Option<TelemetryExporter>,
     ctx: ActorContext,
-    spec_map: Arc<Mutex<SpeculativeMap>>,
-    spec_cancel: CancellationToken,
+    speculative: SpeculativeBatch,
     tx: mpsc::Sender<KernelEvent>,
     fatal_tx: Option<mpsc::Sender<ActorInternalEvent>>,
     options: ToolBatchOptions,
 ) {
+    let SpeculativeBatch {
+        reads: spec_map,
+        cancel: spec_cancel,
+        ..
+    } = &speculative;
     let mut pre_done: HashMap<String, ToolExecutionOutcome> = HashMap::new();
     let mut remaining = Vec::new();
     let mut taken_handles = {
@@ -3192,6 +3290,12 @@ async fn run_tool_batch_with_speculative_opts(
     };
 
     for call in calls {
+        if let Some(handle) = taken_handles.get(&call.call_id)
+            && (hooks.is_some() || !speculative.still_safe(&call))
+        {
+            handle.abort();
+            taken_handles.remove(&call.call_id);
+        }
         if hooks.is_none()
             && call.concurrency.is_speculatively_pipelineable()
             && let Some(mut handle) = taken_handles.remove(&call.call_id)
@@ -3301,6 +3405,7 @@ pub(crate) struct ModelStreamParams {
     pub prompt_cache_key: String,
     pub model_name: String,
     pub template: Arc<TemplateSpec>,
+    pub template_generation: u64,
     pub tree_budget: Arc<ExecutionTreeBudget>,
     pub request: ProjectedRequest,
     pub session_slot: SharedProviderSession,
@@ -3343,6 +3448,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             prompt_cache_key,
             model_name,
             template,
+            template_generation,
             tree_budget,
             request,
             session_slot,
@@ -3673,6 +3779,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                             .insert(call_id.clone())
                     {
                         let spec_ctx = ActorContext {
+                            template_generation,
                             instance_id: instance_id.clone(),
                             root_instance_id: root_instance_id.clone(),
                             fence,

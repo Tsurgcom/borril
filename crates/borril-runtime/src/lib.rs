@@ -10,6 +10,7 @@ pub mod fn_tool;
 pub mod hooks;
 pub mod mcp;
 pub mod plugin;
+mod policy;
 pub mod prelude;
 pub mod proactive;
 pub mod runtime;

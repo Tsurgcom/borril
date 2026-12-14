@@ -373,6 +373,8 @@ pub struct DaemonState {
     mounts: RwLock<HashMap<String, RegisteredMount>>,
     subscriptions: RwLock<HashMap<String, (u64, CancellationToken)>>,
     registry_writes: Mutex<()>,
+    #[doc(hidden)]
+    pub registry_write_pause: crate::bridge::TestPause,
 }
 
 impl DaemonState {
@@ -403,6 +405,7 @@ impl DaemonState {
             mounts: RwLock::new(HashMap::new()),
             subscriptions: RwLock::new(HashMap::new()),
             registry_writes: Mutex::new(()),
+            registry_write_pause: Default::default(),
         }
     }
 
@@ -1398,7 +1401,7 @@ async fn handle_register_tool(
         .tool_specs
         .write()
         .await
-        .insert(p.name.clone(), (spec, p.timeout_ms));
+        .insert(p.name.clone(), (spec.clone(), p.timeout_ms));
 
     let owner = state.owner_for_conn(conn_id).await;
     state.hub.record_tool_owner(p.name.clone(), owner).await;
@@ -1407,13 +1410,17 @@ async fn handle_register_tool(
     if let Some(mw) = p.max_wall_ms {
         tool.max_wall_ms = mw;
     }
+    state
+        .hub
+        .record_tool_timeout(p.name.clone(), tool.timeout_ms, tool.max_wall_ms);
     let handler: Arc<dyn ToolHandler> = Arc::new(tool);
     state
         .host_tool_handlers
         .write()
         .await
         .insert(p.name.clone(), handler.clone());
-    state.runtime.register_tool(p.name.clone(), handler).await;
+    state.registry_write_pause.point().await;
+    state.runtime.register_tool_with_spec(spec, handler).await;
 
     Ok(json!({ "ok": true, "name": p.name }))
 }
@@ -1799,6 +1806,24 @@ async fn handle_register_plugin(state: &DaemonState, params: Value) -> Result<Va
     Ok(json!({ "ok": true, "name": p.name, "changed": true }))
 }
 
+async fn record_template_owner(
+    state: &DaemonState,
+    template_id: &str,
+    tools: &[String],
+    owner: OwnerRef,
+) {
+    let generation = state
+        .runtime
+        .template_generation(template_id)
+        .await
+        .unwrap_or(0);
+    let live = state.runtime.live_template_generations(template_id).await;
+    state
+        .hub
+        .record_template_owner(template_id.to_string(), generation, &live, tools, owner)
+        .await;
+}
+
 async fn handle_register_template(
     state: &DaemonState,
     conn_id: u64,
@@ -1881,10 +1906,7 @@ async fn handle_register_template(
     owned_tools.extend(plugin_tools);
 
     let owner = state.owner_for_conn(conn_id).await;
-    state
-        .hub
-        .record_template_owner(p.id.clone(), &owned_tools, owner.clone())
-        .await;
+    record_template_owner(state, &p.id, &owned_tools, owner.clone()).await;
 
     for port_id in gate_ports {
         let gate_key = format!("{}:{}", p.id, port_id);
@@ -2076,10 +2098,7 @@ async fn handle_upsert_template(
     owned_tools.extend(plugin_tools);
 
     let owner = state.owner_for_conn(conn_id).await;
-    state
-        .hub
-        .record_template_owner(p.id.clone(), &owned_tools, owner)
-        .await;
+    record_template_owner(state, &p.id, &owned_tools, owner).await;
 
     Ok(json!({
         "ok": true,

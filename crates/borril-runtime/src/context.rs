@@ -13,4 +13,8 @@ pub struct ActorContext {
     pub tool_call_id: Option<String>,
     pub tree_budget: Arc<ExecutionTreeBudget>,
     pub cancel: CancellationToken,
+    /// The generation of the template registration this call runs under, or 0 when unknown.
+    ///
+    /// See [`BorrilRuntime::template_generation`](crate::BorrilRuntime::template_generation).
+    pub template_generation: u64,
 }

@@ -996,6 +996,11 @@ pub struct ToolBatchOptions {
     pub tool_specs: HashMap<String, ToolSpec>,
     pub approval_policies: HashMap<String, ApprovalPolicy>,
     pub session_approved_tools: HashSet<String>,
+    /// Tools whose registered parameters no longer match the spec the model was shown, with
+    /// the error each call returns instead of running.
+    pub schema_conflicts: HashMap<String, String>,
+    /// Whether the turn holds untrusted input, so a mutating call without approval suspends.
+    pub tainted: bool,
     pub event_bus: Option<EventBus>,
     pub step_index: u32,
 }
@@ -1009,6 +1014,8 @@ impl Default for ToolBatchOptions {
             tool_specs: HashMap::new(),
             approval_policies: HashMap::new(),
             session_approved_tools: HashSet::new(),
+            schema_conflicts: HashMap::new(),
+            tainted: false,
             event_bus: None,
             step_index: 0,
         }
@@ -1212,7 +1219,9 @@ async fn run_single_tool_call(
         }
     };
 
-    let schema_err = if let Some(spec) = opts.tool_specs.get(&call.tool_name) {
+    let schema_err = if let Some(conflict) = opts.schema_conflicts.get(&call.tool_name) {
+        Some(conflict.clone())
+    } else if let Some(spec) = opts.tool_specs.get(&call.tool_name) {
         validate_json_schema(&spec.params_schema, &call.args)
             .err()
             .map(|errs| format_validation_error(&call.tool_name, &errs, &call.args))
@@ -1268,6 +1277,23 @@ async fn run_single_tool_call(
         .copied()
         .unwrap_or(ApprovalPolicy::Never);
     let session_approved = opts.session_approved_tools.contains(&call.tool_name);
+    if opts.tainted && call.concurrency.is_mutating() && !call.approved {
+        let interaction = PendingInteraction {
+            interaction_id: format!("taint_gate_{}", call.call_id),
+            kind: "tainted_tool_approval".into(),
+            prompt: format!(
+                "Approve side-effecting tool '{}' while session contains untrusted external input?",
+                call.tool_name
+            ),
+            payload: json!({
+                "call_id": call.call_id,
+                "tool_name": call.tool_name,
+                "args": redacted_initial_args,
+            }),
+            on_steer: OnSteerPolicy::Cancel,
+        };
+        return (call.call_id, ToolExecutionOutcome::Suspend { interaction });
+    }
     let needs_approval = !call.approved
         && !session_approved
         && match policy {

@@ -8,6 +8,7 @@ use crate::context::ActorContext;
 use crate::events::AgentEvent;
 use crate::hooks::{HookHandler, HookSlot};
 use crate::plugin::{LoadedPlugin, Plugin, PluginInfo, expand_plugins, load_plugin};
+use crate::policy::{PinnedTools, ToolPolicies, pin_tools, tool_policies};
 use crate::proactive::ProactiveEvent;
 use crate::session::Session;
 use crate::store::{
@@ -40,7 +41,7 @@ use futures::stream::{self, FuturesOrdered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -103,47 +104,28 @@ pub(crate) const RESERVED_TOOL_NAMES: &[&str] = &[
 pub(crate) struct TemplateEntry {
     pub(crate) spec: Arc<TemplateSpec>,
     builtins: HashMap<String, Arc<dyn ToolHandler>>,
-    plugin_tool_meta: std::collections::BTreeMap<String, (ApprovalPolicy, bool)>,
+    pub(crate) plugin_tool_meta: std::collections::BTreeMap<String, (ApprovalPolicy, bool)>,
     plugin_hooks: Option<Arc<dyn HookHandler>>,
     plugins: Vec<Arc<LoadedPlugin>>,
+    pub(crate) generation: u64,
 }
 
 #[derive(Default)]
 pub(crate) struct GlobalTools {
-    handlers: HashMap<String, Arc<dyn ToolHandler>>,
-    meta: HashMap<String, ToolRegistrationMeta>,
+    pub(crate) handlers: HashMap<String, Arc<dyn ToolHandler>>,
+    pub(crate) meta: HashMap<String, ToolRegistrationMeta>,
 }
 
-pub(crate) type ResolvedTools = (
-    ScopedToolRegistry,
-    HashSet<String>,
-    HashMap<String, ApprovalPolicy>,
-);
-
 impl TemplateEntry {
-    pub(crate) async fn resolve_tools(&self, globals: &RwLock<GlobalTools>) -> ResolvedTools {
-        let globals = globals.read().await;
-        let scoped =
-            ScopedToolRegistry::resolve_permitted(&self.spec, &globals.handlers, &self.builtins);
-        let mut spec_safe = HashSet::new();
-        let mut approvals = HashMap::new();
-        for spec in &self.spec.tools {
-            let (approval, speculative_safe) =
-                if let Some(&meta) = self.plugin_tool_meta.get(&spec.name) {
-                    meta
-                } else if let Some(m) = globals.meta.get(&spec.name) {
-                    (m.approval, m.speculative_safe)
-                } else {
-                    continue;
-                };
-            if speculative_safe {
-                spec_safe.insert(spec.name.clone());
-            }
-            if approval != ApprovalPolicy::Never {
-                approvals.insert(spec.name.clone(), approval);
-            }
-        }
-        (scoped, spec_safe, approvals)
+    pub(crate) async fn resolve_handlers(
+        &self,
+        globals: &RwLock<GlobalTools>,
+    ) -> ScopedToolRegistry {
+        self.handlers_from(&*globals.read().await)
+    }
+
+    pub(crate) fn handlers_from(&self, globals: &GlobalTools) -> ScopedToolRegistry {
+        ScopedToolRegistry::resolve_permitted(&self.spec, &globals.handlers, &self.builtins)
     }
 }
 
@@ -222,10 +204,12 @@ pub(crate) struct RuntimeInner {
     instance_locks: RwLock<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     pub(crate) active_subagents: Arc<StdMutex<HashMap<String, ActiveSubagentEntry>>>,
     pub(crate) proxied_interactions: ProxiedInteractionMap,
-    session_approved_tools: Arc<StdMutex<HashMap<String, HashSet<String>>>>,
+    session_approved_tools: Arc<StdMutex<HashMap<String, HashMap<String, String>>>>,
     subagent_semaphores: Arc<StdMutex<HashMap<String, Arc<Semaphore>>>>,
     pub(crate) proactive_events: broadcast::Sender<ProactiveEvent>,
     pub(crate) proactive_in_flight: StdMutex<HashSet<String>>,
+    pub(crate) registry_generation: Arc<AtomicU64>,
+    template_generations: AtomicU64,
 }
 
 impl RuntimeInner {
@@ -240,6 +224,86 @@ impl RuntimeInner {
         let map = self.templates.read().await;
         map.get(template_id)
             .and_then(|entry| entry.spec.ports.first().map(|p| p.id.clone()))
+    }
+
+    pub(crate) async fn default_port_for_instance(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Option<String> {
+        let resident = self
+            .residents
+            .read()
+            .await
+            .get(&instance_id.canonical())
+            .map(|e| e.template.clone());
+        match resident {
+            Some(template) => template.ports.first().map(|p| p.id.clone()),
+            None => {
+                self.default_port_for_template(&instance_id.template_id)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) fn bump_registry_generation(&self) {
+        self.registry_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn pin_tools(&self, entry: &TemplateEntry) -> PinnedTools {
+        pin_tools(entry, &*self.tools.read().await)
+    }
+
+    async fn newer_entry(&self, base: &Arc<TemplateSpec>) -> Option<Arc<TemplateEntry>> {
+        self.templates
+            .read()
+            .await
+            .get(&base.id)
+            .filter(|entry| !Arc::ptr_eq(&entry.spec, base))
+            .cloned()
+    }
+
+    pub(crate) async fn tool_policies_for(
+        &self,
+        base: &Arc<TemplateSpec>,
+        pinned: &PinnedTools,
+    ) -> ToolPolicies {
+        let current = self.newer_entry(base).await;
+        let globals = self.tools.read().await;
+        tool_policies(base, pinned, &globals, current.as_deref())
+    }
+
+    pub(crate) async fn step_tools(
+        &self,
+        entry: &TemplateEntry,
+        pinned: &PinnedTools,
+    ) -> (ScopedToolRegistry, ToolPolicies) {
+        let current = self.newer_entry(&entry.spec).await;
+        let globals = self.tools.read().await;
+        (
+            entry.handlers_from(&globals),
+            tool_policies(&entry.spec, pinned, &globals, current.as_deref()),
+        )
+    }
+
+    async fn tool_identity(&self, instance_id: &InstanceId, tool_name: &str) -> Option<String> {
+        let resident = self
+            .residents
+            .read()
+            .await
+            .get(&instance_id.canonical())
+            .map(|e| (e.template.clone(), e.pinned_tools.clone()));
+        let (base, pinned) = match resident {
+            Some(found) => found,
+            None => {
+                let entry = self.template_entry(&instance_id.template_id).await.ok()?;
+                let pinned = self.pin_tools(&entry).await;
+                (entry.spec.clone(), pinned)
+            }
+        };
+        self.tool_policies_for(&base, &pinned)
+            .await
+            .identities
+            .remove(tool_name)
     }
 
     pub(crate) async fn template_entry(
@@ -281,7 +345,7 @@ impl RuntimeInner {
         }
     }
 
-    pub(crate) fn session_approved_tools_for(&self, instance_id: &InstanceId) -> HashSet<String> {
+    pub(crate) fn session_grants_for(&self, instance_id: &InstanceId) -> HashMap<String, String> {
         self.session_approved_tools
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -290,14 +354,21 @@ impl RuntimeInner {
             .unwrap_or_default()
     }
 
-    pub(crate) fn approve_tool_for_session(&self, instance_id: &InstanceId, tool_name: String) {
+    pub(crate) async fn approve_tool_for_session(
+        &self,
+        instance_id: &InstanceId,
+        tool_name: String,
+    ) {
+        let Some(identity) = self.tool_identity(instance_id, &tool_name).await else {
+            return;
+        };
         let mut map = self
             .session_approved_tools
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         map.entry(instance_id.canonical())
             .or_default()
-            .insert(tool_name);
+            .insert(tool_name, identity);
     }
 
     pub(crate) async fn is_parent_tainted(&self, parent_ctx: &ActorContext) -> bool {
@@ -638,6 +709,7 @@ impl RuntimeInner {
         let entry = self.template_entry(&instance_id.template_id).await?;
         let template = entry.spec.clone();
         let template_for_parent = entry.spec.clone();
+        let pinned_tools = self.pin_tools(&entry).await;
 
         let provider_id = &template.model_policy.primary.provider;
         let provider = self
@@ -684,6 +756,8 @@ impl RuntimeInner {
             provider,
             pricing: self.pricing.clone(),
             template: entry.clone(),
+            pinned_tools: pinned_tools.clone(),
+            registry_generation: self.registry_generation.clone(),
             global_tools: self.tools.clone(),
             gates: gates_snapshot,
             hygiene: self.hygiene.clone(),
@@ -711,6 +785,8 @@ impl RuntimeInner {
                     live_turn,
                     template: template_for_parent,
                     timezone,
+                    template_generation: entry.generation,
+                    pinned_tools,
                 },
             );
         }
@@ -803,8 +879,8 @@ impl RuntimeInner {
         } else {
             req.port_id
         };
-        let (child_scoped_tools, speculative_safe_tools, approval_policies) =
-            child_entry.resolve_tools(&self.tools).await;
+        let child_scoped_tools = child_entry.resolve_handlers(&self.tools).await;
+        let pinned_tools = self.pin_tools(&child_entry).await;
 
         let max_depth = parent_template
             .max_subagent_depth
@@ -893,8 +969,8 @@ impl RuntimeInner {
             telemetry: self.telemetry.clone(),
             runtime: self.clone(),
             config: self.config_snapshot(),
-            speculative_safe_tools,
-            approval_policies,
+            pinned_tools,
+            template_generation: child_entry.generation,
             port_id,
             brief,
             warm_fork,
@@ -1001,6 +1077,8 @@ impl BorrilRuntime {
                     subagent_semaphores: Arc::new(StdMutex::new(HashMap::new())),
                     proactive_events: crate::proactive::proactive_channel(),
                     proactive_in_flight: StdMutex::new(HashSet::new()),
+                    registry_generation: Arc::new(AtomicU64::new(0)),
+                    template_generations: AtomicU64::new(0),
                 }
             }),
         };
@@ -1183,9 +1261,19 @@ impl BorrilRuntime {
         cfg.speculative_execution = enabled;
     }
 
-    pub fn approve_tool_for_session(&self, instance_id: &InstanceId, tool_name: impl Into<String>) {
+    /// Lets a tool run without asking again for the rest of an instance's session.
+    ///
+    /// The grant covers the tool's definition as the instance currently sees it: its spec,
+    /// trust, concurrency and approval policy. A grant for a tool the instance doesn't have is
+    /// ignored. Once a registration changes any of these, the tool asks for approval again.
+    pub async fn approve_tool_for_session(
+        &self,
+        instance_id: &InstanceId,
+        tool_name: impl Into<String>,
+    ) {
         self.inner
-            .approve_tool_for_session(instance_id, tool_name.into());
+            .approve_tool_for_session(instance_id, tool_name.into())
+            .await;
     }
 
     pub async fn set_tool_approval_policy(
@@ -1195,6 +1283,8 @@ impl BorrilRuntime {
     ) {
         let mut tools = self.inner.tools.write().await;
         tools.meta.entry(tool_name.into()).or_default().approval = policy;
+        drop(tools);
+        self.inner.bump_registry_generation();
     }
 
     pub async fn set_tool_speculative_safe(&self, tool_name: impl Into<String>, safe: bool) {
@@ -1204,6 +1294,8 @@ impl BorrilRuntime {
             .entry(tool_name.into())
             .or_default()
             .speculative_safe = safe;
+        drop(tools);
+        self.inner.bump_registry_generation();
     }
 
     pub async fn register_typed_tool<T: Tool>(&self, tool: T) -> ToolSpec {
@@ -1215,6 +1307,7 @@ impl BorrilRuntime {
         tools.meta.insert(name.clone(), meta);
         tools.handlers.insert(name, Arc::new(adapter));
         drop(tools);
+        self.inner.bump_registry_generation();
         self.inner.recovery_notify.notify_one();
         spec
     }
@@ -1408,7 +1501,66 @@ impl BorrilRuntime {
             .await
             .handlers
             .insert(name.into(), handler);
+        self.inner.bump_registry_generation();
         self.inner.recovery_notify.notify_one();
+    }
+
+    /// Registers a tool handler together with the spec it was built for.
+    ///
+    /// Registering a name again replaces both at once. Loaded instances keep the spec their
+    /// template captured, but a call runs under the stricter trust and concurrency of the two,
+    /// and fails without running when the parameters differ, because the handler may not
+    /// accept arguments shaped for the old ones. The tool's approval policy is kept.
+    pub async fn register_tool_with_spec(&self, spec: ToolSpec, handler: Arc<dyn ToolHandler>) {
+        let mut tools = self.inner.tools.write().await;
+        let name = spec.name.clone();
+        tools.meta.entry(name.clone()).or_default().spec = Some(spec);
+        tools.handlers.insert(name, handler);
+        drop(tools);
+        self.inner.bump_registry_generation();
+        self.inner.recovery_notify.notify_one();
+    }
+
+    /// Returns the generation of a template's current registration.
+    ///
+    /// Every registration gets a new generation, higher than any before it in this runtime.
+    /// [`ActorContext::template_generation`] names the one a tool call runs under.
+    pub async fn template_generation(&self, template_id: &str) -> Option<u64> {
+        self.inner
+            .templates
+            .read()
+            .await
+            .get(template_id)
+            .map(|e| e.generation)
+    }
+
+    /// Returns the generations of a template that loaded instances still run under.
+    ///
+    /// The current registration's generation is always included while the template is
+    /// registered.
+    pub async fn live_template_generations(&self, template_id: &str) -> HashSet<u64> {
+        let mut live: HashSet<u64> = self
+            .inner
+            .residents
+            .read()
+            .await
+            .iter()
+            .filter(|(_, e)| e.template.id == template_id)
+            .map(|(_, e)| e.template_generation)
+            .collect();
+        live.extend(
+            self.inner
+                .active_subagents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .filter(|e| e.template.id == template_id)
+                .map(|e| e.template_generation),
+        );
+        if let Some(generation) = self.template_generation(template_id).await {
+            live.insert(generation);
+        }
+        live
     }
 
     pub async fn register_gate(
@@ -1579,8 +1731,14 @@ impl BorrilRuntime {
             plugin_tool_meta: expansion.meta,
             plugin_hooks: expansion.hooks,
             plugins: loaded,
+            generation: self
+                .inner
+                .template_generations
+                .fetch_add(1, Ordering::SeqCst)
+                + 1,
         });
         self.inner.templates.write().await.insert(id, entry);
+        self.inner.bump_registry_generation();
         self.inner.recovery_notify.notify_one();
         Ok(())
     }
@@ -2736,10 +2894,13 @@ mod snapshot_tests {
         rt.register_template_with_plugins(template("t"), &["open".into()], Default::default())
             .await
             .unwrap();
-        let (tools, _, approvals) = loaded.resolve_tools(&rt.inner.tools).await;
+        let tools = loaded.resolve_handlers(&rt.inner.tools).await;
+        let pinned = rt.inner.pin_tools(&loaded).await;
+        let policies = rt.inner.tool_policies_for(&loaded.spec, &pinned).await;
 
-        assert_eq!(approvals.get("act"), Some(&ApprovalPolicy::Always));
+        assert_eq!(policies.approval("act"), ApprovalPolicy::Always);
         let ctx = ActorContext {
+            template_generation: 0,
             instance_id: InstanceId::new("t", "k"),
             root_instance_id: InstanceId::new("t", "k"),
             fence: 0,
@@ -2761,12 +2922,8 @@ mod snapshot_tests {
 
         let current = rt.inner.template_entry("t").await.unwrap();
         assert!(!Arc::ptr_eq(&loaded, &current));
-        assert!(
-            !current
-                .resolve_tools(&rt.inner.tools)
-                .await
-                .2
-                .contains_key("act")
-        );
+        let pinned = rt.inner.pin_tools(&current).await;
+        let policies = rt.inner.tool_policies_for(&current.spec, &pinned).await;
+        assert_eq!(policies.approval("act"), ApprovalPolicy::Never);
     }
 }

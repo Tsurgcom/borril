@@ -129,11 +129,48 @@ pub struct PeerRpcHub {
     tool_heartbeats: StdMutex<HashMap<String, HeartbeatEntry>>,
     instance_cancels: StdMutex<HashMap<String, HashMap<u64, CancellationToken>>>,
     tool_owners: RwLock<HashMap<String, OwnerRef>>,
+    tool_timeouts: StdMutex<HashMap<String, (u64, u64)>>,
     template_owners: RwLock<HashMap<String, OwnerRef>>,
-    template_tool_owners: RwLock<HashMap<(String, String), OwnerRef>>,
+    template_tool_owners: RwLock<HashMap<String, TemplateToolOwners>>,
     gate_owners: RwLock<HashMap<String, OwnerRef>>,
     conn_hooks: RwLock<HashMap<u64, OwnerHookRegistration>>,
     host_id_hooks: RwLock<HashMap<String, OwnerHookRegistration>>,
+    #[doc(hidden)]
+    pub hook_owner_pause: TestPause,
+}
+
+type TemplateToolOwners = std::collections::BTreeMap<u64, HashMap<String, OwnerRef>>;
+
+/// A point where a test can hold a task to force an interleaving.
+///
+/// Unarmed, [`TestPause::point`] returns at once. Production code never arms it.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct TestPause {
+    armed: Arc<StdMutex<Option<ArmedPause>>>,
+}
+
+type ArmedPause = (mpsc::UnboundedSender<()>, Arc<tokio::sync::Semaphore>);
+
+impl TestPause {
+    /// Makes every later [`point`](Self::point) report its arrival and wait for a permit.
+    pub fn arm(&self) -> (mpsc::UnboundedReceiver<()>, Arc<tokio::sync::Semaphore>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let permits = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.armed.lock().unwrap_or_else(|e| e.into_inner()) = Some((tx, permits.clone()));
+        (rx, permits)
+    }
+
+    /// Reports arrival and waits for a permit when armed.
+    pub async fn point(&self) {
+        let armed = self.armed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((arrived, permits)) = armed {
+            let _ = arrived.send(());
+            if let Ok(permit) = permits.acquire().await {
+                permit.forget();
+            }
+        }
+    }
 }
 
 impl Default for PeerRpcHub {
@@ -154,11 +191,13 @@ impl PeerRpcHub {
             tool_heartbeats: StdMutex::new(HashMap::new()),
             instance_cancels: StdMutex::new(HashMap::new()),
             tool_owners: RwLock::new(HashMap::new()),
+            tool_timeouts: StdMutex::new(HashMap::new()),
             template_owners: RwLock::new(HashMap::new()),
             template_tool_owners: RwLock::new(HashMap::new()),
             gate_owners: RwLock::new(HashMap::new()),
             conn_hooks: RwLock::new(HashMap::new()),
             host_id_hooks: RwLock::new(HashMap::new()),
+            hook_owner_pause: TestPause::default(),
         }
     }
 
@@ -212,9 +251,26 @@ impl PeerRpcHub {
         self.tool_owners.write().await.insert(tool_name, owner);
     }
 
+    pub fn record_tool_timeout(&self, tool_name: String, timeout_ms: u64, max_wall_ms: u64) {
+        self.tool_timeouts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tool_name, (timeout_ms, max_wall_ms));
+    }
+
+    fn tool_timeout(&self, tool_name: &str) -> Option<(u64, u64)> {
+        self.tool_timeouts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(tool_name)
+            .copied()
+    }
+
     pub async fn record_template_owner(
         &self,
         template_id: String,
+        generation: u64,
+        live_generations: &HashSet<u64>,
         tool_names: &[String],
         owner: OwnerRef,
     ) {
@@ -224,15 +280,19 @@ impl PeerRpcHub {
             .insert(template_id.clone(), owner.clone());
         let mut tt = self.template_tool_owners.write().await;
         let tools = self.tool_owners.read().await;
+        let mut owners = HashMap::new();
         for tname in tool_names {
             if let Some(t_owner) = tools.get(tname) {
                 if t_owner.conn_id == owner.conn_id || t_owner.host_id == owner.host_id {
-                    tt.insert((template_id.clone(), tname.clone()), owner.clone());
+                    owners.insert(tname.clone(), owner.clone());
                 } else {
-                    tt.insert((template_id.clone(), tname.clone()), t_owner.clone());
+                    owners.insert(tname.clone(), t_owner.clone());
                 }
             }
         }
+        let generations = tt.entry(template_id).or_default();
+        generations.retain(|g, _| live_generations.contains(g));
+        generations.insert(generation, owners);
     }
 
     pub async fn resolve_template_peer(
@@ -490,11 +550,18 @@ impl PeerRpcHub {
     pub async fn resolve_tool_peer(
         &self,
         template_id: &str,
+        generation: u64,
         tool_name: &str,
     ) -> Result<PeerConnection, RpcError> {
         let owner = {
             let tt = self.template_tool_owners.read().await;
-            tt.get(&(template_id.to_string(), tool_name.to_string()))
+            tt.get(template_id)
+                .and_then(|generations| {
+                    generations
+                        .get(&generation)
+                        .or_else(|| generations.values().next_back())
+                })
+                .and_then(|owners| owners.get(tool_name))
                 .cloned()
         };
         if let Some(owner) = owner {
@@ -539,6 +606,7 @@ impl PeerRpcHub {
         }
 
         let cb_id = (*self.callback_peer_id.read().await)?;
+        self.hook_owner_pause.point().await;
         let reg = self.conn_hooks.read().await.get(&cb_id).cloned()?;
         let host_id = self
             .host_peers
@@ -789,7 +857,11 @@ impl ToolHandler for RemoteHostTool {
     ) -> ToolExecutionOutcome {
         let peer = match self
             .hub
-            .resolve_tool_peer(&ctx.instance_id.template_id, &self.tool_name)
+            .resolve_tool_peer(
+                &ctx.instance_id.template_id,
+                ctx.template_generation,
+                &self.tool_name,
+            )
             .await
         {
             Ok(p) => p,
@@ -815,6 +887,11 @@ impl ToolHandler for RemoteHostTool {
             call_id: call_id.clone(),
         };
 
+        let (timeout_ms, max_wall_ms) = self
+            .hub
+            .tool_timeout(&self.tool_name)
+            .unwrap_or((self.timeout_ms, self.max_wall_ms));
+
         let mut params = json!({
             "call_id": call_id,
             "instance_id": ctx.instance_id.canonical(),
@@ -824,14 +901,14 @@ impl ToolHandler for RemoteHostTool {
             "tool_name": self.tool_name,
             "args": args,
             "approved": approved,
-            "timeout_ms": self.timeout_ms,
+            "timeout_ms": timeout_ms,
         });
         if let Some(ref mc) = model_call_id {
             params["model_call_id"] = Value::String(mc.clone());
         }
 
-        let timeout_dur = Duration::from_millis(self.timeout_ms.max(100));
-        let wall_dur = Duration::from_millis(self.max_wall_ms.max(100));
+        let timeout_dur = Duration::from_millis(timeout_ms.max(100));
+        let wall_dur = Duration::from_millis(max_wall_ms.max(100));
         let start = Instant::now();
         let initial_liveness_deadline = start + timeout_dur;
         let wall_end = start + wall_dur;
@@ -902,7 +979,7 @@ impl ToolHandler for RemoteHostTool {
                     return ToolExecutionOutcome::Error {
                         message: format!(
                             "tool '{}' timed out after {}ms without progress heartbeat",
-                            self.tool_name, self.timeout_ms
+                            self.tool_name, timeout_ms
                         ),
                     };
                 }
@@ -914,7 +991,7 @@ impl ToolHandler for RemoteHostTool {
                     return ToolExecutionOutcome::Error {
                         message: format!(
                             "tool '{}' exceeded hard wall-clock ceiling ({}ms)",
-                            self.tool_name, self.max_wall_ms
+                            self.tool_name, max_wall_ms
                         ),
                     };
                 }
