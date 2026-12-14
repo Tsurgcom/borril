@@ -2351,13 +2351,9 @@ impl BorrilStore for SqliteStore {
                 Some(instance) => hidden_turn_ids(conn, instance)?,
                 None => Default::default(),
             };
-            let fetch = if hidden.is_empty() {
-                limit
-            } else {
-                limit.saturating_mul(4).saturating_add(20)
-            };
+            let fetch = if hidden.is_empty() { limit as i64 } else { -1 };
             let rows = stmt
-                .query_map(params![ns, safe_query, fetch as i64], |r| {
+                .query_map(params![ns, safe_query, fetch], |r| {
                     Ok(VaultEntry {
                         id: r.get(0)?,
                         namespace: r.get(1)?,

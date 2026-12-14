@@ -113,7 +113,7 @@ Undo, redo and message editing never delete or rewrite entries. Undoing the last
 
 Undo stops at the latest compaction's horizon, the last entry its summary request saw. Warm compaction resends the whole conversation, including the tail it keeps, so a summary can describe any turn up to that horizon. Restoring the previous summary, checkpoint and baselines would need a history of checkpoints, and a summary that has been swapped in was written from a warm cache that a restored one would not share. The cost is that once a summary is swapped in, nothing before it can be undone. A background summary that has not been swapped in yet and saw an undone turn is discarded. A compaction after an undo ends the redo.
 
-Below the horizon, the summary, checkpoint and both baselines are unchanged. That is why the first request after an undo is byte-identical to the request at that boundary, and why the provider cache still holds it. The replay gate treats a rewind as an explicit boundary.
+Below the horizon, the summary, checkpoint and both baselines are unchanged. That is why the first request after an undo is byte-identical to the request at that boundary, and why the provider cache still holds it. A head move resets stateful provider continuations, because a request chained to the last response would carry the undone turns. The replay gate treats that reset as an explicit boundary: the next request must extend some earlier request, or after a rewind to the first message, repeat everything but the conversation.
 
 Undo restores, reverts or leaves alone each part of the instance's state:
 
