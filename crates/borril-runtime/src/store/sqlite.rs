@@ -601,7 +601,9 @@ fn parse_schedule_row(pair: (Schedule, String)) -> Result<Schedule, StoreError> 
 fn next_interval_fire(previous_due_ms: u64, interval_ms: u64, now_ms: u64) -> u64 {
     let interval = interval_ms.max(1);
     let missed = now_ms.saturating_sub(previous_due_ms) / interval + 1;
-    previous_due_ms.saturating_add(missed.saturating_mul(interval))
+    previous_due_ms
+        .saturating_add(missed.saturating_mul(interval))
+        .min(i64::MAX as u64)
 }
 
 fn split_canonical(canonical: &str) -> Option<InstanceId> {
@@ -2787,6 +2789,10 @@ impl BorrilStore for SqliteStore {
         expected_fence: Option<u64>,
         max_active: Option<usize>,
     ) -> Result<(), StoreError> {
+        let out_of_range = |v: Option<u64>| v.is_some_and(|v| v > i64::MAX as u64);
+        if out_of_range(schedule.next_fire_at_ms) || out_of_range(schedule.interval_ms) {
+            return Err(StoreError::Db("schedule time out of range".into()));
+        }
         let schedule = schedule.clone();
         let message = serde_json::to_string(&schedule.message)?;
         self.run_blocking(move |conn| {
@@ -3084,6 +3090,15 @@ impl BorrilStore for SqliteStore {
                     ),
                 );
                 stats.mailbox_rows_deleted = tx
+                    .execute(&sql, rusqlite::params_from_iter(vals))
+                    .map_err(map_sql_err)? as u64;
+            }
+            if p.prune_finished_schedules {
+                let (sql, vals) = build_delete(
+                    "schedules",
+                    Some("next_fire_at_ms IS NULL AND dispatch_pending = 0"),
+                );
+                stats.schedules_deleted = tx
                     .execute(&sql, rusqlite::params_from_iter(vals))
                     .map_err(map_sql_err)? as u64;
             }
@@ -3426,10 +3441,17 @@ mod tests {
         let due = store.take_due_schedules(1_000, 10).await.unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].dispatch_id, "sched:sch_1:1");
-        store
-            .gc(&RetentionPolicy::all_older_than(u64::MAX))
+        let stats = store
+            .gc(&RetentionPolicy::all_older_than(1_000_000))
             .await
             .unwrap();
+        assert_eq!(stats.schedules_deleted, 0);
+        assert!(store.cancel_schedule(&id, "sch_1", None, 2).await.unwrap());
+        let stats = store
+            .gc(&RetentionPolicy::all_older_than(1_000_000))
+            .await
+            .unwrap();
+        assert_eq!(stats.schedules_deleted, 1);
     }
 
     #[tokio::test]

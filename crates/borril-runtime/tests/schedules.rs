@@ -216,6 +216,14 @@ async fn repeating_schedule_rearms_and_skips_missed_intervals() {
             .await,
         Err(borril_runtime::RuntimeError::Validation(_))
     ));
+    assert!(matches!(
+        session.schedule_once(Duration::MAX, "never").await,
+        Err(borril_runtime::RuntimeError::Validation(_))
+    ));
+    assert!(matches!(
+        session.schedule_every(Duration::MAX, "never").await,
+        Err(borril_runtime::RuntimeError::Validation(_))
+    ));
 }
 
 #[tokio::test]
@@ -498,6 +506,11 @@ async fn agent_wakeups_are_bounded_and_fire_back_into_the_agent() {
                     "schedule_wakeup",
                     json!({ "delay_seconds": 300, "message": "one too many" }),
                 ),
+                (
+                    "c_huge",
+                    "schedule_wakeup",
+                    json!({ "delay_seconds": 1e17, "message": "never" }),
+                ),
                 ("c_list", "list_schedules", json!({})),
             ]),
             completed_turn("scheduled"),
@@ -551,6 +564,11 @@ async fn agent_wakeups_are_bounded_and_fire_back_into_the_agent() {
     assert!(
         full_err && full.to_string().contains("2 active wake-ups"),
         "{full}"
+    );
+    let (_, huge, huge_err) = by_id("c_huge");
+    assert!(
+        huge_err && huge.to_string().contains("not be later than"),
+        "{huge}"
     );
     let (_, listed, list_err) = by_id("c_list");
     assert!(!list_err);

@@ -20,6 +20,8 @@ pub const LIST_SCHEDULES_TOOL: &str = "list_schedules";
 /// Name of the built-in tool an agent uses to cancel a schedule it created.
 pub const CANCEL_SCHEDULE_TOOL: &str = "cancel_schedule";
 
+/// Latest time a schedule may fire, 9999-12-31T23:59:59.999Z in milliseconds since the epoch.
+pub const MAX_SCHEDULE_TIME_MS: u64 = 253_402_300_799_999;
 /// Shortest interval a host may give a repeating schedule.
 pub const MIN_SCHEDULE_INTERVAL: Duration = Duration::from_secs(1);
 /// Default cap on the schedules an agent may hold active at once.
@@ -101,12 +103,22 @@ impl BorrilRuntime {
     ///
     /// Returns [`RuntimeError::UnknownTemplate`] if the instance's template is not registered,
     /// [`RuntimeError::Validation`] if a repeat interval is shorter than
-    /// [`MIN_SCHEDULE_INTERVAL`], and [`RuntimeError::Store`] if the store rejects the write.
+    /// [`MIN_SCHEDULE_INTERVAL`] or a time passes [`MAX_SCHEDULE_TIME_MS`], and [`RuntimeError::Store`] if the store rejects the write.
     pub async fn create_schedule(
         &self,
         instance_id: &InstanceId,
         schedule: NewSchedule,
     ) -> Result<Schedule, RuntimeError> {
+        if schedule.first_fire_at_ms > MAX_SCHEDULE_TIME_MS
+            || schedule
+                .interval
+                .is_some_and(|interval| duration_ms(interval) > MAX_SCHEDULE_TIME_MS)
+        {
+            return Err(RuntimeError::Validation(format!(
+                "schedule times must not pass {}",
+                format_rfc3339(MAX_SCHEDULE_TIME_MS)
+            )));
+        }
         if let Some(interval) = schedule.interval
             && interval < MIN_SCHEDULE_INTERVAL
         {
@@ -424,6 +436,12 @@ async fn schedule_wakeup(
             }
         },
     };
+    if fire_at_ms > MAX_SCHEDULE_TIME_MS {
+        return tool_err(format!(
+            "a wake-up must not be later than {}",
+            format_rfc3339(MAX_SCHEDULE_TIME_MS)
+        ));
+    }
     let config = inner.config_snapshot();
     let min_delay_ms = duration_ms(config.min_agent_schedule_delay);
     if fire_at_ms < now_ms.saturating_add(min_delay_ms) {

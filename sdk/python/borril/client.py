@@ -1203,7 +1203,9 @@ class BorrilClient:
             )
             slot.turn_id = turn_id
             while True:
-                item = await self._queue_get(slot.queue, effective_timeout)
+                item = await self._next_stream_item(
+                    slot.queue, instance_id, effective_timeout
+                )
                 if isinstance(item, _StreamClosed):
                     if item.error is not None:
                         raise item.error
@@ -1300,7 +1302,9 @@ class BorrilClient:
             resumed_turn_id = str(res.get("turn_id") or "")
             slot.turn_id = resumed_turn_id or None
             while True:
-                item = await self._queue_get(slot.queue, effective_timeout)
+                item = await self._next_stream_item(
+                    slot.queue, instance_id, effective_timeout
+                )
                 if isinstance(item, _StreamClosed):
                     if item.error is not None:
                         raise item.error
@@ -1346,6 +1350,8 @@ class BorrilClient:
         except Exception:
             return False
         inst = res.get("instance") or {}
+        if inst.get("lifecycle") == "suspended" or inst.get("suspended_interaction"):
+            return False
         if inst.get("active_turn"):
             return True
         return (

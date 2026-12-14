@@ -6,7 +6,14 @@ from datetime import datetime, timedelta, timezone
 
 from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 
-from borril import Agent, BorrilRpcError, ProviderSpec, Schedule
+from borril import (
+    Agent,
+    BorrilRpcError,
+    BorrilSuspendedError,
+    ProviderSpec,
+    Schedule,
+    tool,
+)
 
 
 def text_sse(text: str) -> str:
@@ -22,6 +29,60 @@ def text_sse(text: str) -> str:
         "event: message_stop\n"
         'data: {"type":"message_stop"}\n\n'
     )
+
+
+def tool_use_sse(name: str) -> str:
+    return (
+        "event: message_start\n"
+        'data: {"type":"message_start","message":{"usage":{"input_tokens":40}}}\n\n'
+        "event: content_block_start\n"
+        f'data: {{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"toolu_1","name":"{name}","input":{{}}}}}}\n\n'
+        "event: content_block_delta\n"
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}\n\n'
+        "event: content_block_stop\n"
+        'data: {"type":"content_block_stop","index":0}\n\n'
+        "event: message_delta\n"
+        'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}\n\n'
+        "event: message_stop\n"
+        'data: {"type":"message_stop"}\n\n'
+    )
+
+
+@tool(approval=True)
+def deploy() -> str:
+    """Deploy the current build."""
+    return "deployed"
+
+
+async def inspect_instance(agent: Agent, instance_id: str) -> dict:
+    return (await agent.client.inspect(instance_id)).get("instance") or {}
+
+
+async def scheduled_turn_seen_by_subscriber(
+    agent: Agent, session, message: str
+) -> tuple[str, str]:
+    inst = await inspect_instance(agent, session.instance_id)
+    after = int(inst.get("latest_event_seq") or 0)
+    seen: list[str] = []
+
+    async def watch() -> str:
+        async for ev in agent.client.subscribe_stream(
+            session.instance_id,
+            after_seq=after,
+            subscribe_deltas=False,
+            until_terminal=True,
+            idle_timeout=10.0,
+        ):
+            seen.append(ev.type)
+            if ev.is_terminal:
+                return ev.turn_id
+        raise AssertionError("subscription ended without a terminal event")
+
+    watcher = asyncio.create_task(watch())
+    await asyncio.sleep(0.2)
+    schedule = await session.schedule(message, delay=0.05)
+    turn_id = await asyncio.wait_for(watcher, timeout=10.0)
+    return turn_id, schedule.id
 
 
 class SlowMockSseServer(MockSseServer):
@@ -126,6 +187,62 @@ class TestSchedules(unittest.IsolatedAsyncioTestCase):
             async with mock_agent(mock_llm.base_url, stream_idle_timeout=0.3) as agent:
                 reply = await agent.run("Think for a while.")
                 self.assertEqual(reply.text, "Slow but done.")
+        finally:
+            await mock_llm.stop()
+
+    async def test_host_subscription_sees_scheduled_turns_resident_and_hibernated(
+        self,
+    ) -> None:
+        mock_llm = MockSseServer(
+            [text_sse("Hello."), text_sse("First check."), text_sse("Second check.")]
+        )
+        await mock_llm.start()
+        try:
+            async with mock_agent(mock_llm.base_url, idle_evict_ms=2_500) as agent:
+                session = agent.session("watched")
+                await session.run("Hello.")
+                self.assertTrue(
+                    (await inspect_instance(agent, session.instance_id))["resident"]
+                )
+
+                turn_id, schedule_id = await scheduled_turn_seen_by_subscriber(
+                    agent, session, "Check while awake."
+                )
+                self.assertTrue(turn_id.endswith(f"{schedule_id}_1"))
+
+                for _ in range(200):
+                    inst = await inspect_instance(agent, session.instance_id)
+                    if not inst.get("resident"):
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertEqual(inst.get("lifecycle"), "hibernated")
+
+                turn_id, schedule_id = await scheduled_turn_seen_by_subscriber(
+                    agent, session, "Check after hibernating."
+                )
+                self.assertTrue(turn_id.endswith(f"{schedule_id}_1"))
+        finally:
+            await mock_llm.stop()
+
+    async def test_stream_still_times_out_behind_a_suspended_turn(self) -> None:
+        mock_llm = MockSseServer([tool_use_sse("deploy"), text_sse("Done.")])
+        await mock_llm.start()
+        try:
+            async with mock_agent(mock_llm.base_url, tools=[deploy]) as agent:
+                session = agent.session("gated")
+                with self.assertRaises(BorrilSuspendedError):
+                    await session.run("Deploy it.")
+                loop = asyncio.get_running_loop()
+                started = loop.time()
+                try:
+                    reply = await asyncio.wait_for(
+                        session.run("Anything else?", timeout=0.5), timeout=15.0
+                    )
+                except asyncio.TimeoutError:
+                    reply = None
+                self.assertLess(loop.time() - started, 10.0)
+                if reply is not None:
+                    self.assertEqual(reply.text, "Done.")
         finally:
             await mock_llm.stop()
 

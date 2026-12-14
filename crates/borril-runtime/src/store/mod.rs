@@ -78,6 +78,8 @@ pub struct RetentionPolicy {
     pub prune_durable_events: bool,
     pub prune_done_mailbox: bool,
     pub prune_compacted_frames: bool,
+    #[serde(default)]
+    pub prune_finished_schedules: bool,
 }
 
 impl RetentionPolicy {
@@ -90,6 +92,7 @@ impl RetentionPolicy {
             prune_durable_events: true,
             prune_done_mailbox: true,
             prune_compacted_frames: false,
+            prune_finished_schedules: true,
         }
     }
 }
@@ -101,6 +104,8 @@ pub struct GcStats {
     pub durable_events_deleted: u64,
     pub mailbox_rows_deleted: u64,
     pub frame_entries_deleted: u64,
+    #[serde(default)]
+    pub schedules_deleted: u64,
 }
 
 pub const DEFAULT_MAILBOX_MAX_ATTEMPTS: u32 = 5;

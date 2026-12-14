@@ -119,6 +119,8 @@ async fn schedule_wire_methods_create_list_cancel_and_fire() {
         json!({ "template_id": "pinger", "key": "u1", "at_ms": 1, "delay_ms": 1, "message": "x" }),
         json!({ "template_id": "pinger", "key": "u1", "every_ms": 10, "message": "x" }),
         json!({ "template_id": "missing", "key": "u1", "delay_ms": 10, "message": "x" }),
+        json!({ "template_id": "pinger", "key": "u1", "at_ms": u64::MAX, "message": "x" }),
+        json!({ "template_id": "pinger", "key": "u1", "delay_ms": u64::MAX, "message": "x" }),
     ] {
         let (id, m, p) = call("schedule.create", bad.clone());
         assert!(send_rpc(&mut w, &mut r, id, m, p).await.is_err(), "{bad}");
