@@ -1617,6 +1617,27 @@ pub async fn run_cancellable_tool_with_timeout(
 mod tests {
     use super::*;
 
+    fn ok(content: &str, trust: TrustLevel) -> ToolExecutionOutcome {
+        ToolExecutionOutcome::Ok {
+            content: json!(content),
+            raw_byte_len: content.len(),
+            profile_patch: None,
+            trust,
+        }
+    }
+
+    #[test]
+    fn an_after_tool_hook_cannot_drop_a_results_taint() {
+        let raw = ok("injected", TrustLevel::UntrustedExternal);
+        let rewritten = keep_untrusted(&raw, ok("redacted", TrustLevel::Trusted));
+        assert_eq!(rewritten, ok("redacted", TrustLevel::UntrustedExternal));
+        let clean = keep_untrusted(
+            &ok("fine", TrustLevel::Trusted),
+            ok("edited", TrustLevel::Trusted),
+        );
+        assert_eq!(clean, ok("edited", TrustLevel::Trusted));
+    }
+
     fn deferred(name: &str, description: &str) -> ToolSpec {
         ToolSpec {
             name: name.into(),

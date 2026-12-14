@@ -2340,6 +2340,100 @@ fn regression_c3_taint_gate_covers_resource_keyed_and_ignores_model_approved_fla
     assert_eq!(snapshot.interaction.on_steer, OnSteerPolicy::Cancel);
 }
 
+fn finish_single_call(s: &mut InstanceState, tool_name: &str, trust: TrustLevel) -> Vec<Effect> {
+    let e = step(s, pop(sample_envelope("t1", "ask")));
+    let e = step(
+        s,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id: first_call_model_id(&e),
+            response: tool_response(vec![PendingToolCall::new("r", tool_name, json!({}))]),
+        },
+    );
+    let b = first_batch_id(&e);
+    step(s, KernelEvent::ToolCallsPersisted { batch_id: b });
+    step(
+        s,
+        KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
+            batch_id: b,
+            call_id: "r".into(),
+            outcome: ToolExecutionOutcome::Ok {
+                content: json!("a subagent's answer"),
+                raw_byte_len: 19,
+                profile_patch: None,
+                trust,
+            },
+        },
+    )
+}
+
+fn result_entry_tainted(s: &InstanceState, call_id: &str) -> bool {
+    s.frame.entries().iter().any(|e| {
+        e.metadata.tainted
+            && matches!(&e.kind, FrameEntryKind::ToolResult(r) if r.call_id == call_id)
+    })
+}
+
+#[test]
+fn invariant_9b_an_untrusted_outcome_taints_like_an_untrusted_tool() {
+    let mut s = new_instance(100, false);
+    let e = finish_single_call(&mut s, "check_sympy", TrustLevel::UntrustedExternal);
+    assert!(s.tainted);
+    assert!(s.active_turn.as_ref().is_some_and(|t| t.tainted));
+    assert!(result_entry_tainted(&s, "r"));
+
+    let e = step(
+        &mut s,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id: first_call_model_id(&e),
+            response: tool_response(vec![PendingToolCall::new("p", "propose_plan", json!({}))]),
+        },
+    );
+    let e = step(
+        &mut s,
+        KernelEvent::ToolCallsPersisted {
+            batch_id: first_batch_id(&e),
+        },
+    );
+    assert!(
+        !e.iter()
+            .any(|x| matches!(x, Effect::ExecuteToolBatch { .. })),
+        "a mutating tool ran unapproved after an untrusted outcome"
+    );
+    let snapshot = e
+        .iter()
+        .find_map(|x| match x {
+            Effect::PersistSuspension { snapshot, .. } => Some(snapshot),
+            _ => None,
+        })
+        .expect("expected the mutating call to wait for approval");
+    assert_eq!(snapshot.interaction.kind, "tainted_tool_approval");
+
+    let mut s = new_instance(100, false);
+    finish_single_call(&mut s, "check_sympy", TrustLevel::Trusted);
+    assert!(!s.tainted);
+    assert!(!result_entry_tainted(&s, "r"));
+
+    let mut s = new_instance(100, false);
+    finish_single_call(&mut s, "web_fetch", TrustLevel::Trusted);
+    assert!(s.tainted, "an outcome lowered its tool's trust");
+    assert!(result_entry_tainted(&s, "r"));
+
+    let stored: ToolExecutionOutcome = serde_json::from_value(json!({
+        "Ok": {"content": "old", "raw_byte_len": 3, "profile_patch": null}
+    }))
+    .unwrap();
+    assert!(matches!(
+        stored,
+        ToolExecutionOutcome::Ok {
+            trust: TrustLevel::Trusted,
+            ..
+        }
+    ));
+}
+
 #[test]
 fn regression_h1_tree_budget_resets_per_root_turn() {
     let mut s = new_instance(4, false);
