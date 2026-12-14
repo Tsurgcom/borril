@@ -249,6 +249,9 @@ impl RuntimeInner {
         }
         let tree = self.mark_for_deletion(instance_id, wait_for_lease).await?;
         let _deleting_tree: Vec<_> = tree.iter().map(|id| self.begin_deleting(id)).collect();
+        for child in tree.iter().filter(|id| !running.contains(id)) {
+            self.stop_resident(child).await?;
+        }
         let mut doomed = vec![instance_id.clone()];
         doomed.extend(tree);
         let mut attempts = 0;
