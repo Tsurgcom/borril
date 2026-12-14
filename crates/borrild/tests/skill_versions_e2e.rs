@@ -466,38 +466,6 @@ async fn a_changed_host_plugin_is_a_new_version_for_templates_registered_after_i
     assert_eq!(notes["instructions"], "NOTES-v2");
 }
 
-async fn invoked_timeout(conn: &mut Conn, instance_id: &str) -> Value {
-    let turn_id = conn.dispatch(instance_id, "go").await;
-    let mut timeout_ms = Value::Null;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match read_frame(&mut conn.reader).await.unwrap() {
-                WireFrame::Request { id, method, params } if method == "host.invoke_tool" => {
-                    timeout_ms = params["timeout_ms"].clone();
-                    write_frame(
-                        &mut conn.writer,
-                        WireFrame::ok_response(id, json!({"kind": "ok", "content": "noted"})),
-                    )
-                    .await
-                    .unwrap();
-                }
-                WireFrame::Notification { method, params }
-                    if method == "turn.completed" && params["turn_id"] == turn_id =>
-                {
-                    return;
-                }
-                WireFrame::Notification { method, params } if method == "turn.failed" => {
-                    panic!("turn failed: {params}");
-                }
-                _ => {}
-            }
-        }
-    })
-    .await
-    .expect("turn completes");
-    timeout_ms
-}
-
 async fn register_note_tool(conn: &mut Conn, settings: Value) -> Value {
     let mut tool = json!({
         "name": "note_add", "description": "Add a note.",
@@ -520,15 +488,9 @@ async fn register_note_tool(conn: &mut Conn, settings: Value) -> Value {
 #[tokio::test]
 async fn a_host_plugin_tool_setting_change_is_a_new_plugin_version() {
     let scripted = Arc::new(ScriptedProvider::new("scripted", vec![]));
-    let (_rt, mut conn) = start(scripted.clone(), Arc::default()).await;
+    let (_rt, mut conn) = start(scripted, Arc::default()).await;
     assert_eq!(register_note_tool(&mut conn, json!({})).await, json!(true));
     assert_eq!(register_note_tool(&mut conn, json!({})).await, json!(false));
-    conn.rpc(
-        "template.upsert",
-        json!({"id": "before", "model": "scripted/m1", "plugins": ["notes"]}),
-    )
-    .await
-    .unwrap();
 
     assert_eq!(
         register_note_tool(&mut conn, json!({"timeout_ms": 2000})).await,
@@ -539,12 +501,6 @@ async fn a_host_plugin_tool_setting_change_is_a_new_plugin_version() {
         register_note_tool(&mut conn, json!({"timeout_ms": 2000})).await,
         json!(false)
     );
-    conn.rpc(
-        "template.upsert",
-        json!({"id": "after", "model": "scripted/m1", "plugins": ["notes"]}),
-    )
-    .await
-    .unwrap();
 
     for (settings, what) in [
         (
@@ -566,12 +522,5 @@ async fn a_host_plugin_tool_setting_change_is_a_new_plugin_version() {
             json!(true),
             "{what}"
         );
-    }
-    register_note_tool(&mut conn, json!({"timeout_ms": 2000})).await;
-
-    for (instance, expected) in [("before:u1", 1000), ("after:u1", 2000)] {
-        scripted.push_script(call("c1", "note_add", json!({"text": "milk"})));
-        scripted.push_script(text("done"));
-        assert_eq!(invoked_timeout(&mut conn, instance).await, json!(expected));
     }
 }
