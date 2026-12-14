@@ -14,8 +14,8 @@ pub use crate::typed_tool::{
 };
 pub use async_trait::async_trait;
 pub use borril_kernel::{
-    ActiveHours, CancelScope, InstanceId, PendingInteraction, ProactiveSettings, ResumeDecision,
-    TimeSettings, TokenUsage, TrustLevel, TurnOutcome,
+    ActiveHours, CancelScope, InstanceId, PendingInteraction, PermissionMode, ProactiveSettings,
+    ResumeDecision, TimeSettings, TokenUsage, TrustLevel, TurnOutcome,
 };
 pub use borril_providers::{
     ModelCatalog, ModelInfo, ModelProvider, ProviderInfo, RemoteCatalogFormat, RemoteCatalogSource,

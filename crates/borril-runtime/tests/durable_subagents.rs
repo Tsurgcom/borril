@@ -851,6 +851,66 @@ async fn a_tainted_subagent_stays_tainted_and_waits_for_approval_across_runs() {
 }
 
 #[tokio::test]
+async fn a_subagent_never_runs_in_a_looser_mode_than_its_parent() {
+    for parent_mode in [PermissionMode::AllowAll, PermissionMode::Ask] {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let rt = BorrilRuntime::builder()
+            .provider(Router::new(taint_script))
+            .tool(Untrusted)
+            .tool(Write {
+                runs: writes.clone(),
+            })
+            .agent(
+                AgentDef::new("boss")
+                    .model("mock/m1")
+                    .instructions("BOSS")
+                    .tools(["fetch_web"])
+                    .subagents(["helper"]),
+            )
+            .agent(
+                AgentDef::new("helper")
+                    .model("mock/m1")
+                    .instructions("HELPER")
+                    .tools(["write"]),
+            )
+            .build()
+            .await
+            .unwrap();
+        rt.set_template_permission_mode("helper", PermissionMode::AllowAll);
+        let session = rt.session("boss", "alice");
+        session
+            .set_permission_mode(Some(parent_mode))
+            .await
+            .unwrap();
+
+        let first = session.run("go").await.unwrap();
+        if parent_mode == PermissionMode::AllowAll {
+            assert_eq!(first.text, "boss done", "{:?}", first.outcome);
+            assert_eq!(writes.load(Ordering::SeqCst), 1);
+            rt.shutdown().await;
+            continue;
+        }
+        let TurnOutcome::Suspended { interaction, .. } = first.outcome else {
+            panic!("the parent asks before spawning, got {:?}", first.outcome);
+        };
+        let proxied = session
+            .approve(interaction.interaction_id)
+            .await
+            .unwrap()
+            .collect_result()
+            .await
+            .unwrap();
+        assert!(
+            matches!(&proxied.outcome, TurnOutcome::Suspended { interaction, .. } if interaction.payload["tool_name"] == json!("write")),
+            "a helper set to allow_all asks under a parent in ask: {:?}",
+            proxied.outcome
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        rt.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn a_run_cut_off_by_a_crash_reads_as_stopped_and_resumes_once_its_lease_expires() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let router = Router::new(helper_script);

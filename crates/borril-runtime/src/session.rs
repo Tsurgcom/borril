@@ -927,6 +927,59 @@ impl Session {
         self.runtime.timezone(&self.instance_id).await
     }
 
+    /// Sets the permission mode this session runs in, or `None` to follow its agent's default.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`BorrilRuntime::set_permission_mode`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use borril_runtime::prelude::*;
+    /// # use borril_runtime::PermissionMode;
+    /// # use borril_providers::ScriptedProvider;
+    /// # use std::sync::Arc;
+    /// # async fn demo() -> Result<(), RuntimeError> {
+    /// let runtime = BorrilRuntime::builder()
+    ///     .provider(Arc::new(ScriptedProvider::new("scripted", vec![])))
+    ///     .agent(AgentDef::new("assistant").model("scripted/model"))
+    ///     .build()
+    ///     .await?;
+    /// let session = runtime.session("assistant", "user-42");
+    /// assert_eq!(session.permission_mode().await?, PermissionMode::Auto);
+    /// session.set_permission_mode(Some(PermissionMode::Ask)).await?;
+    /// assert_eq!(session.permission_mode().await?, PermissionMode::Ask);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn set_permission_mode(
+        &self,
+        mode: Option<borril_kernel::PermissionMode>,
+    ) -> Result<(), RuntimeError> {
+        self.runtime
+            .set_permission_mode(&self.instance_id, mode)
+            .await
+    }
+
+    /// Returns the permission mode this session's next call is decided in.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`BorrilRuntime::permission_mode`].
+    pub async fn permission_mode(&self) -> Result<borril_kernel::PermissionMode, RuntimeError> {
+        self.runtime.permission_mode(&self.instance_id).await
+    }
+
+    /// Clears this session's taint, so the untrusted input it has read so far stops counting.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`BorrilRuntime::clear_taint`].
+    pub async fn clear_taint(&self) -> Result<(), RuntimeError> {
+        self.runtime.clear_taint(&self.instance_id).await
+    }
+
     /// Runs a proactive check for this session now, outside its schedule.
     ///
     /// See [`BorrilRuntime::check_proactive`].
