@@ -70,6 +70,7 @@ class TestDaemonLogsOverStdio(unittest.IsolatedAsyncioTestCase):
             with self.assertLogs("borril.daemon", level="INFO") as logs:
                 await client.connect()
                 agent = Agent(
+                    name="a72",
                     model="anthropic_mock/claude-sonnet-4-5",
                     plugins=[str(PROBE_FIXTURE)],
                     provider=ProviderSpec(

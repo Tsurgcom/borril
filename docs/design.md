@@ -132,6 +132,12 @@ Providers, models, capabilities and prices come from a JSON catalog that users c
 
 New models appear every week. Adding one, or pointing at a local server with negotiated prices, shouldn't need a release.
 
+## Durable agents are named by the developer
+
+A Python `Agent` needs a `name` whenever its sessions can outlive the process or share a daemon: with a database file, a socket or a shared client. Only an agent that starts its own in-memory daemon defaults to `agent`.
+
+The name is the template id, and every session is stored under it, so a generated id would orphan conversations on the next start. Deriving one from the instructions or model would orphan them on every edit, and one fixed default would let unrelated agents on a shared daemon take over each other's sessions and template. Only the developer knows which agent is the same agent across restarts, so the SDK asks instead of guessing. The `borril` CLI names an unnamed agent after its file and variable, which are stable.
+
 ## One protocol, thin SDKs
 
 Non-Rust hosts talk to `borrild` over length-prefixed JSON-RPC on stdio or a private Unix socket. SDKs are thin clients with no runtime dependencies.

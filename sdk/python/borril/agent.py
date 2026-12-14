@@ -757,7 +757,11 @@ class Agent:
             A path ending in `.wasm`, or a `WasmPlugin`, is a WebAssembly
             plugin, which the daemon loads once and shares. Use a
             `WasmPlugin` to set its limits.
-        name: Template id. Defaults to a random id.
+        name: Template id. Sessions are stored under it, so keep it stable to
+            keep conversations across restarts. Required with a database
+            file, `socket` or `client`, where conversations outlive the
+            process or other agents share the daemon. Defaults to `"agent"`
+            for an agent that starts its own in-memory daemon.
         provider: Extra model provider to register.
         providers: Extra model providers to register.
         fallback_model: Model used when the primary model fails.
@@ -868,7 +872,16 @@ class Agent:
         self.plugins: list[str | Plugin | WasmPlugin] = resolve_plugins(
             self._plugin_sources
         )
-        self.template_id = _slugify(name) if name else f"agent_{uuid.uuid4().hex[:8]}"
+        if name is None and (
+            client is not None or socket is not None or str(db) != ":memory:"
+        ):
+            raise ValueError(
+                "pass name= to an Agent with a database file, socket or client: "
+                "its sessions are stored under the name, so a stable name keeps "
+                "them across restarts and apart from other agents"
+            )
+        self._named = name is not None
+        self.template_id = _slugify(name) if name else "agent"
         self.port_id = port_id
         self.stream_mode = stream_mode
         self.output_schema = output_schema

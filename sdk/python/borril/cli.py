@@ -55,7 +55,6 @@ exit status:
   3    the turn is suspended awaiting approval or input
   130  interrupted"""
 
-_RANDOM_TEMPLATE_ID = re.compile(r"agent_[0-9a-f]{8}")
 _SECRET_NAME = re.compile(
     r"(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)(?:_|$)",
     re.IGNORECASE,
@@ -147,7 +146,7 @@ def _prepare(
     loaded: _Loaded, *, db: Optional[str], model: Optional[str]
 ) -> Optional[str]:
     agent = loaded.agent
-    if _RANDOM_TEMPLATE_ID.fullmatch(agent.template_id):
+    if not agent._named:
         agent.template_id = _slugify(f"{loaded.path.stem}_{loaded.name}")
     if model:
         if "/" not in model:

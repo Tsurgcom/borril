@@ -324,6 +324,7 @@ class TestSkillFiles(unittest.TestCase):
         inline = Skill(name="inline", description="Inline.", instructions="I.")
 
         agent = Agent(
+            name="a326",
             model="anthropic/claude-sonnet-5-5",
             skills=[self.root, inline],
             pinned_skills=[self.root / "beta"],
@@ -335,6 +336,7 @@ class TestSkillFiles(unittest.TestCase):
         clash = Skill(name="alpha", description="Other.", instructions="X.")
         with self.assertRaisesRegex(ValueError, "alpha"):
             Agent(
+                name="a337",
                 model="anthropic/claude-sonnet-5-5",
                 skills=[self.root, clash],
                 client=BorrilClient("/nonexistent.sock"),

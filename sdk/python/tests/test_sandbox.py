@@ -96,10 +96,20 @@ class TestSandboxSettings(unittest.TestCase):
 
     def test_agents_on_another_daemon_cannot_set_its_sandbox(self) -> None:
         with self.assertRaises(ValueError):
-            Agent(model=MODEL, socket="/tmp/x.sock", sandbox=Sandbox(network=True))
+            Agent(
+                name="a99",
+                model=MODEL,
+                socket="/tmp/x.sock",
+                sandbox=Sandbox(network=True),
+            )
         client = BorrilClient.local(borrild_bin=BORRILD_BIN)
         with self.assertRaises(ValueError):
-            Agent(model=MODEL, client=client, daemon_args=["--sandbox-network"])
+            Agent(
+                name="a102",
+                model=MODEL,
+                client=client,
+                daemon_args=["--sandbox-network"],
+            )
 
     def test_local_client_passes_the_flags_to_the_daemon(self) -> None:
         client = BorrilClient.local(
@@ -214,6 +224,7 @@ class TestSandboxOverStdio(unittest.IsolatedAsyncioTestCase):
             ) as online:
                 await online.run("Probe.")
                 async with Agent(
+                    name="a216",
                     model=MODEL,
                     plugins=["sandbox"],
                     client=online.client,

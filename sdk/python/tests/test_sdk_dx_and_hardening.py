@@ -544,3 +544,21 @@ class TestSdkHardeningAndAgentDxE2E(unittest.IsolatedAsyncioTestCase):
             proc.send_signal(signal.SIGTERM)
             await asyncio.wait_for(proc.wait(), timeout=5.0)
             await mock_llm.stop()
+
+
+class TestAgentNames(unittest.TestCase):
+    def test_durable_agents_need_a_name_and_in_memory_ones_default_to_agent(
+        self,
+    ) -> None:
+        self.assertEqual(Agent(model="m/x").template_id, "agent")
+        self.assertEqual(Agent(model="m/x").session("u").instance_id, "agent:u")
+        with self.assertRaisesRegex(ValueError, "name="):
+            Agent(model="m/x", db="app.db")
+        with self.assertRaisesRegex(ValueError, "name="):
+            Agent(model="m/x", socket="/tmp/none.sock")
+        shared = BorrilClient.local()
+        with self.assertRaisesRegex(ValueError, "name="):
+            Agent(model="m/x", client=shared)
+        self.assertEqual(
+            Agent(model="m/x", name="Help Desk", db="app.db").template_id, "Help_Desk"
+        )

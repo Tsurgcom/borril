@@ -368,12 +368,14 @@ class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
             client._rpc = counting_rpc  # type: ignore[method-assign]
             try:
                 first = Agent(
+                    name="a370",
                     model="anthropic_mock/claude-sonnet-4-5",
                     plugins=[notes],
                     provider=mock_provider(mock_llm),
                     client=client,
                 )
                 second = Agent(
+                    name="a376",
                     model="anthropic_mock/claude-sonnet-4-5",
                     plugins=[notes],
                     client=client,
@@ -580,12 +582,14 @@ class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
         client._rpc = counting_rpc  # type: ignore[method-assign]
         try:
             first = Agent(
+                name="a582",
                 model="anthropic_mock/claude-sonnet-4-5",
                 plugins=[str(WASM_FIXTURE)],
                 provider=mock_provider(mock_llm),
                 client=client,
             )
             second = Agent(
+                name="a588",
                 model="anthropic_mock/claude-sonnet-4-5",
                 plugins=[WasmPlugin(WASM_FIXTURE)],
                 client=client,
@@ -651,6 +655,7 @@ class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
                 max_concurrency=2,
             )
             agent = Agent(
+                name="a653",
                 model="anthropic_mock/claude-sonnet-4-5",
                 plugins=[limited],
                 provider=mock_provider(mock_llm),
@@ -678,6 +683,7 @@ class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(relaxed.name, "unit-convert")
             self.assertEqual(sent.count("registry.load_wasm_plugin"), 3)
             later = Agent(
+                name="a680",
                 model="anthropic_mock/claude-sonnet-4-5",
                 plugins=[WasmPlugin(WASM_FIXTURE)],
                 client=client,

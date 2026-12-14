@@ -403,7 +403,9 @@ class TestDatabaseOption(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = str(Path(tmp) / "agent.db")
             path = Path(tmp) / "remote.py"
-            remote = Agent(model="m/x", socket=str(Path(tmp) / "none.sock"))
+            remote = Agent(
+                name="a406", model="m/x", socket=str(Path(tmp) / "none.sock")
+            )
             local = Agent(model="m/x", borrild_bin=BORRILD_BIN)
             with mock.patch.dict(os.environ, {"BORRIL_DB": db}):
                 self.assertIsNone(
@@ -414,7 +416,8 @@ class TestDatabaseOption(unittest.TestCase):
                 )
                 with self.assertRaisesRegex(UsageError, "--db needs an Agent"):
                     _prepare(_Loaded(remote, "agent", path), db=db, model=None)
-            self.assertEqual(remote.template_id, "remote_agent")
+            self.assertEqual(remote.template_id, "a406")
+            self.assertEqual(local.template_id, "remote_agent")
 
 
 class TestEntryPoints(unittest.TestCase):
