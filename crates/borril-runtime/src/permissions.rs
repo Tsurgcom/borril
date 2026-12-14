@@ -40,6 +40,11 @@ impl BorrilRuntime {
         self.inner().template_permissions(template_id).mode
     }
 
+    /// Returns the permission settings the host gave a template.
+    pub fn template_permissions(&self, template_id: &str) -> TemplatePermissions {
+        self.inner().template_permissions(template_id)
+    }
+
     /// Sets the model that judges a template's calls in [`PermissionMode::Auto`], or `None` to
     /// use the template's utility model.
     ///

@@ -150,11 +150,11 @@ impl PluginRegistrar {
     /// WebAssembly module. The runtime validates arguments against `spec.params_schema`
     /// before the handler runs.
     pub fn raw_tool(&mut self, spec: ToolSpec, handler: Arc<dyn ToolHandler>) -> &mut Self {
-        self.raw_tool_with_approval(spec, handler, Permission::Allow)
+        self.raw_tool_with_permission(spec, handler, Permission::Allow)
     }
 
-    /// Adds an untyped tool whose calls need approval according to `approval`.
-    pub fn raw_tool_with_approval(
+    /// Adds an untyped tool whose calls need approval according to `permission`.
+    pub fn raw_tool_with_permission(
         &mut self,
         spec: ToolSpec,
         handler: Arc<dyn ToolHandler>,

@@ -1559,18 +1559,12 @@ impl BorrilRuntime {
         self.inner.recovery_notify.notify_one();
     }
 
-    /// Registers a tool handler together with the spec it was built for.
+    /// Registers a tool from its spec and handler, together with the permission its calls need.
     ///
-    /// Registering a name again replaces both at once. Loaded instances keep the spec their
-    /// template captured, but a call runs under the stricter trust and concurrency of the two,
-    /// and fails without running when the parameters differ, because the handler may not
-    /// accept arguments shaped for the old ones. The tool's approval policy is kept.
-    /// Registers a tool from its spec and handler, together with the approval its calls need.
-    ///
-    /// The spec, handler and approval replace any earlier registration of the name at once.
-    /// Loaded instances run each call under the stricter of the approval they loaded with and
-    /// this one, so a stricter approval applies at once and a looser one from their next load.
-    pub async fn register_tool_with_approval(
+    /// The spec, handler and permission replace any earlier registration of the name at once.
+    /// Loaded instances run each call under the stricter of the permission they loaded with and
+    /// this one, so a stricter permission applies at once and a looser one from their next load.
+    pub async fn register_tool_with_permission(
         &self,
         spec: ToolSpec,
         handler: Arc<dyn ToolHandler>,
@@ -3139,7 +3133,7 @@ mod snapshot_tests {
                 trust: TrustLevel::Trusted,
                 deferred: false,
             };
-            plugin.raw_tool_with_approval(spec, Arc::new(Fixed(self.0)), self.1);
+            plugin.raw_tool_with_permission(spec, Arc::new(Fixed(self.0)), self.1);
         }
     }
 

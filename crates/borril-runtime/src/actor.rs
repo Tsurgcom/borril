@@ -3472,7 +3472,7 @@ async fn drive_effects(
                     speculative_dedup: exec.speculative_dedup.clone(),
                     speculative_enabled: cfg.speculative_execution && !turn_tainted,
                     speculative_safe_tools: policies.speculative_safe.clone(),
-                    approval_policies: policies.permissions.clone(),
+                    tool_permissions: policies.permissions.clone(),
                     scrub_tags: cfg.scrub_tags,
                     tool_timeout: cfg.tool_timeout,
                     hook_timeout: cfg.hook_timeout,
@@ -4173,7 +4173,7 @@ pub(crate) struct ModelStreamParams {
     pub speculative_dedup: Arc<StdMutex<HashSet<String>>>,
     pub speculative_enabled: bool,
     pub speculative_safe_tools: HashSet<String>,
-    pub approval_policies: HashMap<String, Permission>,
+    pub tool_permissions: HashMap<String, Permission>,
     pub scrub_tags: Vec<String>,
     pub tool_timeout: Duration,
     pub hook_timeout: Duration,
@@ -4216,7 +4216,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             speculative_dedup,
             speculative_enabled,
             speculative_safe_tools,
-            approval_policies,
+            tool_permissions,
             scrub_tags,
             tool_timeout,
             hook_timeout,
@@ -4510,7 +4510,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                             .await;
                     }
                     let has_hooks = hooks.snapshot().await.is_some();
-                    let policy = approval_policies
+                    let policy = tool_permissions
                         .get(&name)
                         .copied()
                         .unwrap_or(Permission::Allow);

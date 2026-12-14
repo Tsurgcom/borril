@@ -2339,7 +2339,7 @@ impl ChildLoop {
                         speculative_dedup: self.speculative_dedup.clone(),
                         speculative_enabled: self.config.speculative_execution && !tainted,
                         speculative_safe_tools: policies.speculative_safe.clone(),
-                        approval_policies: policies.permissions.clone(),
+                        tool_permissions: policies.permissions.clone(),
                         scrub_tags: self.config.scrub_tags.clone(),
                         tool_timeout: self.config.tool_timeout,
                         hook_timeout: self.config.hook_timeout,

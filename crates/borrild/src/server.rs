@@ -22,10 +22,11 @@ use borril_runtime::skills::{
 };
 use borril_runtime::{
     BorrilRuntime, Command, CommandKind, CommandSet, EventSubscription, InstanceListQuery,
-    MetricsQuery, NewSchedule, ParsedInput, Permission, Plugin, PluginRegistrar, ProactiveEvent,
-    ProactiveEventRecord, ProactiveOutcome, RuntimeError, SequencedHostEvent, StoreError,
-    SubagentResult, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry, canonical_timezone,
-    is_proactive_turn, is_scheduled_turn, scheduling_tool_specs, subagent_tool_specs,
+    MetricsQuery, NewSchedule, ParsedInput, Permission, PermissionMode, Plugin, PluginRegistrar,
+    ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, RuntimeError, SequencedHostEvent,
+    StoreError, SubagentResult, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry,
+    canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
+    subagent_tool_specs,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -243,7 +244,7 @@ struct ResolvedSkills {
 struct HostToolSettings {
     timeout_ms: u64,
     max_wall_ms: u64,
-    approval: Permission,
+    permission: Permission,
 }
 
 #[derive(Clone)]
@@ -272,8 +273,8 @@ impl Plugin for HostPlugin {
     }
 
     fn register(&self, plugin: &mut PluginRegistrar) {
-        for (spec, handler, approval) in &self.tools {
-            plugin.raw_tool_with_approval(spec.clone(), handler.clone(), *approval);
+        for (spec, handler, permission) in &self.tools {
+            plugin.raw_tool_with_permission(spec.clone(), handler.clone(), *permission);
         }
         for skill in &self.skills {
             plugin.skill(skill.clone());
@@ -1007,6 +1008,13 @@ async fn handle_request(
         "schedule.list" => (handle_schedule_list(state, params).await, None),
         "schedule.cancel" => (handle_schedule_cancel(state, params).await, None),
         "instance.set_timezone" => (handle_set_timezone(state, params).await, None),
+        "instance.set_permission_mode" => (handle_set_permission_mode(state, params).await, None),
+        "instance.permission_mode" => (handle_permission_mode(state, params).await, None),
+        "instance.clear_taint" => (handle_clear_taint(state, params).await, None),
+        "template.set_permission_mode" => {
+            (handle_set_template_permission_mode(state, params), None)
+        }
+        "template.permission_mode" => (handle_template_permission_mode(state, params), None),
         "instance.delete" => (handle_instance_delete(state, params).await, None),
         "instance.delete_key" => (handle_instance_delete_key(state, params).await, None),
         "instance.export" => (handle_instance_export(state, params).await, None),
@@ -1489,6 +1497,8 @@ struct RegisterToolParams {
     max_wall_ms: Option<u64>,
     #[serde(default)]
     approval: bool,
+    #[serde(default)]
+    permission: Option<Permission>,
 }
 
 fn default_obj_schema() -> Value {
@@ -1558,15 +1568,15 @@ async fn handle_register_tool(
     if let Some(mw) = p.max_wall_ms {
         tool.max_wall_ms = mw;
     }
-    let approval = if p.approval {
+    let permission = p.permission.unwrap_or(if p.approval {
         Permission::Ask
     } else {
         Permission::Allow
-    };
+    });
     let settings = HostToolSettings {
         timeout_ms: tool.timeout_ms,
         max_wall_ms: tool.max_wall_ms,
-        approval,
+        permission,
     };
     state
         .tool_specs
@@ -1588,7 +1598,7 @@ async fn handle_register_tool(
     state.registry_write_pause.point().await;
     state
         .runtime
-        .register_tool_with_approval(spec, handler, approval)
+        .register_tool_with_permission(spec, handler, permission)
         .await;
 
     Ok(json!({ "ok": true, "name": p.name }))
@@ -1934,9 +1944,9 @@ async fn handle_register_plugin(state: &DaemonState, params: Value) -> Result<Va
                         "spec": spec,
                         "timeout_ms": settings.timeout_ms,
                         "max_wall_ms": settings.max_wall_ms,
-                        "approval": settings.approval,
+                        "permission": settings.permission,
                     }));
-                    tools.push((spec.clone(), handler.clone(), settings.approval));
+                    tools.push((spec.clone(), handler.clone(), settings.permission));
                 }
                 _ => {
                     return Err(RpcError::validation(format!(
@@ -2485,7 +2495,8 @@ async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Valu
                     "concurrency": spec.concurrency,
                     "trust": spec.trust,
                     "deferred": spec.deferred,
-                    "approval": settings.approval != Permission::Allow,
+                    "approval": settings.permission != Permission::Allow,
+                    "permission": settings.permission,
                     "timeout_ms": settings.timeout_ms,
                 })
             })
@@ -3142,6 +3153,103 @@ async fn handle_set_timezone(state: &DaemonState, params: Value) -> Result<Value
             other => RpcError::internal(other.to_string()),
         })?;
     Ok(json!({ "ok": true, "timezone": timezone }))
+}
+
+#[derive(Deserialize)]
+struct SetPermissionModeParams {
+    template_id: String,
+    key: String,
+    mode: Option<PermissionMode>,
+}
+
+fn permission_rpc_error(e: RuntimeError) -> RpcError {
+    match e {
+        RuntimeError::Validation(message) => RpcError::validation(message),
+        RuntimeError::UnknownTemplate(_) | RuntimeError::Deleting(_) => {
+            RpcError::validation(e.to_string())
+        }
+        other => RpcError::internal(other.to_string()),
+    }
+}
+
+async fn handle_set_permission_mode(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: SetPermissionModeParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = schedule_instance(&p.template_id, &p.key)?;
+    state
+        .runtime
+        .set_permission_mode(&id, p.mode)
+        .await
+        .map_err(permission_rpc_error)?;
+    let mode = state
+        .runtime
+        .permission_mode(&id)
+        .await
+        .map_err(permission_rpc_error)?;
+    Ok(json!({ "ok": true, "mode": mode }))
+}
+
+async fn handle_permission_mode(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let id = InstanceKeyParams::parse(params)?;
+    let mode = state
+        .runtime
+        .permission_mode(&id)
+        .await
+        .map_err(permission_rpc_error)?;
+    Ok(json!({ "mode": mode }))
+}
+
+async fn handle_clear_taint(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let id = InstanceKeyParams::parse(params)?;
+    state
+        .runtime
+        .clear_taint(&id)
+        .await
+        .map_err(permission_rpc_error)?;
+    Ok(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct SetTemplatePermissionModeParams {
+    template_id: String,
+    mode: PermissionMode,
+    #[serde(default)]
+    judge_model: Option<String>,
+}
+
+fn handle_set_template_permission_mode(
+    state: &DaemonState,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: SetTemplatePermissionModeParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let judge = p
+        .judge_model
+        .as_deref()
+        .map(|spec| parse_provider_model(spec, None))
+        .transpose()?;
+    state
+        .runtime
+        .set_template_permission_mode(&p.template_id, p.mode);
+    state
+        .runtime
+        .set_template_judge_model(&p.template_id, judge);
+    Ok(json!({ "ok": true, "mode": p.mode }))
+}
+
+#[derive(Deserialize)]
+struct TemplateIdParams {
+    template_id: String,
+}
+
+fn handle_template_permission_mode(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: TemplateIdParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let template = state.runtime.template_permissions(&p.template_id);
+    Ok(json!({
+        "mode": template.mode,
+        "judge_model": template.judge.map(|m| format!("{}/{}", m.provider, m.model)),
+    }))
 }
 
 #[derive(Deserialize)]
