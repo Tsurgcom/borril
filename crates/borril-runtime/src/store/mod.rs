@@ -503,7 +503,9 @@ pub struct SubagentRecord {
     pub created_at_ms: u64,
     /// When the record last changed, in milliseconds since the Unix epoch.
     pub updated_at_ms: u64,
-    /// Whether the subagent's instance has read untrusted input. Read from the instance and ignored when the record is written.
+    /// Whether the subagent's instance has read untrusted input.
+    ///
+    /// Read from the instance, and ignored when the record is written.
     pub tainted: bool,
 }
 
