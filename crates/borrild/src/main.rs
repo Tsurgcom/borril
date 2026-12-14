@@ -2,7 +2,7 @@ use borril_providers::{ModelCatalog, ProviderApi, build_provider_from_env};
 use borril_runtime::{
     BorrilRuntime, OutputHygiene, SqliteStore, TelemetryConfig, TelemetryExporter,
 };
-use borrild::{DaemonConfig, acquire_db_lock, default_socket_path};
+use borrild::{BuiltinPlugins, DaemonConfig, acquire_db_lock, default_socket_path};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -71,6 +71,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut otel_file: Option<PathBuf> = None;
     let mut models_files: Vec<PathBuf> = Vec::new();
     let mut daemon_cfg = DaemonConfig::default();
+    let mut sandbox_root: Option<PathBuf> = None;
+    let mut sandbox_network = false;
+    let mut sandbox_bwrap = PathBuf::from("bwrap");
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -136,9 +139,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(2);
                 }
             }
+            "--sandbox-root" => {
+                if let Some(val) = args.next() {
+                    sandbox_root = Some(PathBuf::from(val));
+                } else {
+                    eprintln!("--sandbox-root requires a directory argument");
+                    std::process::exit(2);
+                }
+            }
+            "--sandbox-network" => {
+                sandbox_network = true;
+            }
+            "--sandbox-bwrap" => {
+                if let Some(val) = args.next() {
+                    sandbox_bwrap = PathBuf::from(val);
+                } else {
+                    eprintln!("--sandbox-bwrap requires a path argument");
+                    std::process::exit(2);
+                }
+            }
             "--help" | "-h" => {
                 eprintln!(
-                    "borrild {}\nUsage: borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|:memory:] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL]",
+                    "borrild {}\nUsage: borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|:memory:] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--sandbox-root DIR] [--sandbox-network] [--sandbox-bwrap PATH]",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -219,6 +241,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let env_providers = register_providers(&runtime, &catalog, &builtin_provider_ids).await;
 
+    let temporary_sandbox = sandbox_root.is_none() && db_path == ":memory:";
+    let sandbox_root = sandbox_root.unwrap_or_else(|| {
+        if temporary_sandbox {
+            std::env::temp_dir().join(format!("borril-sandbox-{}", std::process::id()))
+        } else {
+            PathBuf::from(format!("{db_path}.sandbox"))
+        }
+    });
+    let mut builtin_plugins = BuiltinPlugins::new(&sandbox_root);
+    builtin_plugins.sandbox_network = sandbox_network;
+    builtin_plugins.sandbox_bwrap = sandbox_bwrap;
+    borrild::register_builtin_plugins(&runtime, &builtin_plugins).await?;
+
     let shutdown = CancellationToken::new();
     let shutdown_sig = shutdown.clone();
     tokio::spawn(async move {
@@ -246,7 +281,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!(
             "borrild running in --stdio mode (db={db_path}, env_providers={env_providers:?})"
         );
-        borrild::run_stdio(runtime, daemon_cfg, shutdown).await?;
+        let served = borrild::run_stdio(runtime, daemon_cfg, shutdown).await;
+        if temporary_sandbox {
+            let _ = std::fs::remove_dir_all(&sandbox_root);
+        }
+        served?;
     } else {
         let resolved_socket = match socket_path {
             Some(p) => p,
@@ -258,7 +297,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             db_path,
             env_providers
         );
-        borrild::run_daemon_with_config(runtime, &resolved_socket, daemon_cfg, shutdown).await?;
+        let served =
+            borrild::run_daemon_with_config(runtime, &resolved_socket, daemon_cfg, shutdown).await;
+        if temporary_sandbox {
+            let _ = std::fs::remove_dir_all(&sandbox_root);
+        }
+        served?;
     }
     Ok(())
 }

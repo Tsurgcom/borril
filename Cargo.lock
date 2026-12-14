@@ -181,6 +181,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "borril-kernel",
+ "borril-plugins",
  "borril-providers",
  "borril-runtime",
  "serde",

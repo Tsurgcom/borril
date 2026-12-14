@@ -6,7 +6,8 @@ pub mod wire;
 pub use server::{DaemonConfig, DaemonState, EnvPolicy, serve_connection};
 pub use sys::{ExclusiveFileLock, acquire_db_lock, default_socket_path};
 
-use borril_runtime::BorrilRuntime;
+use borril_plugins::SandboxPlugin;
+use borril_runtime::{BorrilRuntime, RuntimeError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +15,47 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+
+/// Settings for the plugins `borrild` ships with.
+#[derive(Clone, Debug)]
+pub struct BuiltinPlugins {
+    /// Directory that holds a workspace per agent instance for the `sandbox` plugin.
+    pub sandbox_root: PathBuf,
+    /// Whether sandboxed commands may use the network.
+    pub sandbox_network: bool,
+    /// The `bwrap` executable, by path or by name on `PATH`.
+    pub sandbox_bwrap: PathBuf,
+}
+
+impl BuiltinPlugins {
+    /// Uses `sandbox_root` for workspaces, with the network off and `bwrap` from `PATH`.
+    pub fn new(sandbox_root: impl Into<PathBuf>) -> Self {
+        Self {
+            sandbox_root: sandbox_root.into(),
+            sandbox_network: false,
+            sandbox_bwrap: PathBuf::from("bwrap"),
+        }
+    }
+}
+
+/// Registers the built-in plugins, such as `sandbox`, so templates can enable them by name.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Validation`] when a plugin of the same name is already registered.
+pub async fn register_builtin_plugins(
+    runtime: &BorrilRuntime,
+    plugins: &BuiltinPlugins,
+) -> Result<(), RuntimeError> {
+    runtime
+        .register_plugin(
+            SandboxPlugin::new(&plugins.sandbox_root)
+                .network(plugins.sandbox_network)
+                .bwrap_path(&plugins.sandbox_bwrap),
+        )
+        .await?;
+    Ok(())
+}
 
 pub async fn run_daemon(
     runtime: BorrilRuntime,
