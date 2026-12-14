@@ -46,7 +46,7 @@ uv run --locked --project sdk/python python -m unittest discover -s sdk/python/t
 
 Single test: `cargo test -p borril-runtime --test runtime_e2e -- <name> --exact`.
 
-- Python tests run `target/debug/borrild` and `target/debug/borril`. Rebuild them after Rust changes.
+- Python tests run `target/debug/borrild` and `target/debug/borril`. Rebuild both after Rust changes. Without `borril` the native CLI tests skip; set `BORRIL_REQUIRE_NATIVE_CLI=1` to make that a failure.
 - `mcp_stdio.rs` needs `python3` on `PATH`.
 - Tests never call real model APIs. Use `ScriptedProvider` or `borril-eval`'s `RecordingProvider`.
 

@@ -4,7 +4,7 @@ use borril_cli::sanitize::{clean, clean_line, truncate};
 use borril_cli::terminal::{RawTerminal, color_enabled};
 use borril_cli::ui::{self, HostLink, Ready, TerminalApprover, UiOptions};
 use borril_kernel::{DenialSource, ResumeDecision, TurnOutcome};
-use borril_runtime::{AgentEvent, BorrilRuntime};
+use borril_runtime::{AgentDef, AgentEvent, BorrilRuntime};
 use borrild::launch::{DaemonOptions, Launched, launch};
 use futures::StreamExt;
 use serde_json::json;
@@ -25,18 +25,23 @@ usage:
   borril repl FILE.py[:agent] | FILE.json   chat with an agent in the terminal
   borril run FILE.py[:agent] | FILE.json [MESSAGE]
                                             run one turn (MESSAGE or stdin)
+  borril chat [MESSAGE]                     talk to the built-in personal agent;
+                                            with MESSAGE or piped input, one turn
   borril doctor                             check the setup
 
 options:
   --agent NAME       the Agent variable in a Python file
-  --session KEY      session to open (repl: a fresh one; run: default)
-  --model P/M        model as provider/model, overriding the agent's
-  --db PATH          database for sessions (default: the agent's, or in memory)
+  --session KEY      session to open (repl: a fresh one; run and chat: default)
+  --model P/M        model as provider/model, overriding the agent's; chat uses
+                     $BORRIL_MODEL, else anthropic/claude-sonnet-5-5
+  --db PATH          database for sessions (default: the agent's, or in memory;
+                     chat: $BORRIL_HOME/chat.db, else $XDG_DATA_HOME/borril/chat.db,
+                     else ~/.local/share/borril/chat.db)
   --python PATH      Python interpreter (default: $BORRIL_PYTHON, the active
                      virtual environment, or python3)
   --no-reasoning     hide the model's reasoning
   --no-tools         hide tool calls
-  run only: --json, --approve, --reject REASON
+  run and chat: --json, --approve, --reject REASON
 
 In the chat, type / for commands. While the agent works, Enter steers it;
 start a line with >> or press Alt+Enter to send it after the turn instead.
@@ -115,6 +120,50 @@ fn usage_error(message: &str) -> ExitCode {
 enum Target {
     Python(PythonTarget),
     Json(PathBuf),
+    Personal { model: String, db: PathBuf },
+}
+
+const CHAT_MODEL: &str = "anthropic/claude-sonnet-5-5";
+
+fn chat_db(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    let set = |name: &str| var(name).filter(|v| !v.trim().is_empty());
+    if let Some(home) = set("BORRIL_HOME") {
+        return Ok(PathBuf::from(home).join("chat.db"));
+    }
+    if let Some(data) = set("XDG_DATA_HOME") {
+        return Ok(PathBuf::from(data).join("borril").join("chat.db"));
+    }
+    if let Some(home) = set("HOME") {
+        return Ok(PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("borril")
+            .join("chat.db"));
+    }
+    Err("no place for the chat database; pass --db PATH or set BORRIL_HOME".into())
+}
+
+fn chat_target(args: &Args) -> Result<Target, String> {
+    let model = args
+        .value("--model")
+        .or_else(|| std::env::var("BORRIL_MODEL").ok().filter(|m| !m.is_empty()))
+        .unwrap_or_else(|| CHAT_MODEL.to_string());
+    if !model.contains('/') {
+        return Err(format!("the model must be provider/model, got {model:?}"));
+    }
+    let db = match args.value("--db") {
+        Some(db) => PathBuf::from(db),
+        None => chat_db(|name| std::env::var(name).ok())?,
+    };
+    if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    Ok(Target::Personal { model, db })
 }
 
 fn target(args: &Args) -> Result<Target, String> {
@@ -210,7 +259,53 @@ async fn start(
             });
             Ok((Started::Local(Box::new(launched)), link))
         }
+        Target::Personal { model, db } => {
+            let launched = local_runtime(Some(db.to_string_lossy().into_owned())).await?;
+            let provider = model.split_once('/').map_or("", |(p, _)| p);
+            if !launched.env_providers.iter().any(|p| p == provider) {
+                Started::Local(Box::new(launched)).stop().await;
+                return Err(format!(
+                    "no credentials for the {provider:?} provider of {model}; set its API key \
+                     (for Anthropic, ANTHROPIC_API_KEY) or choose another with --model or \
+                     BORRIL_MODEL. `borril doctor` lists the providers it found"
+                ));
+            }
+            let agent = AgentDef::personal("chat").model(model);
+            if let Err(e) = launched.runtime.register_agent(agent).await {
+                Started::Local(Box::new(launched)).stop().await;
+                return Err(e.to_string());
+            }
+            let link = HostLink::ready(Ready {
+                runtime: launched.runtime.clone(),
+                template_id: "chat".into(),
+                key: args.value("--session").or(default_key.map(str::to_string)),
+            });
+            Ok((Started::Local(Box::new(launched)), link))
+        }
     }
+}
+
+async fn cmd_chat(args: Args) -> ExitCode {
+    let target = match chat_target(&args) {
+        Ok(t) => t,
+        Err(e) => return usage_error(&e),
+    };
+    let one_turn = !args.positional.is_empty()
+        || args.on("--json")
+        || args.on("--approve")
+        || args.value("--reject").is_some()
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal();
+    if one_turn {
+        return run_target(target, args).await;
+    }
+    let (started, link) = match start(target, &args, Some("default")).await {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    let code = interactive(link, &args, "chat".into()).await;
+    started.stop().await;
+    exit_code(code)
 }
 
 fn label(args: &Args) -> String {
@@ -325,8 +420,12 @@ async fn wait_ready(mut link: HostLink) -> Result<(Ready, HostLink), String> {
     }
 }
 
+fn message_index(args: &Args) -> usize {
+    usize::from(args.command != "chat")
+}
+
 fn read_message(args: &Args) -> Result<String, String> {
-    let message = match args.positional.get(1) {
+    let message = match args.positional.get(message_index(args)) {
         Some(m) => m.clone(),
         None => {
             if std::io::stdin().is_terminal() {
@@ -507,17 +606,20 @@ async fn turn(
 }
 
 async fn cmd_run(args: Args) -> ExitCode {
+    match target(&args) {
+        Ok(t) => run_target(t, args).await,
+        Err(e) => usage_error(&e),
+    }
+}
+
+async fn run_target(target: Target, args: Args) -> ExitCode {
     let deciding = args.on("--approve") || args.value("--reject").is_some();
     if args.on("--approve") && args.value("--reject").is_some() {
         return usage_error("pass either --approve or --reject");
     }
-    if deciding && args.positional.len() > 1 {
+    if deciding && args.positional.len() > message_index(&args) {
         return usage_error("pass either MESSAGE or --approve/--reject");
     }
-    let target = match target(&args) {
-        Ok(t) => t,
-        Err(e) => return usage_error(&e),
-    };
     let (started, link) = match start(target, &args, Some("default")).await {
         Ok(v) => v,
         Err(e) => return usage_error(&e),
@@ -658,6 +760,7 @@ fn main() -> ExitCode {
         match args.command.as_str() {
             "repl" => cmd_repl(args).await,
             "run" => cmd_run(args).await,
+            "chat" => cmd_chat(args).await,
             "attach" => cmd_attach(args).await,
             "doctor" => cmd_doctor(args).await,
             other => usage_error(&format!("unknown command {other:?}; see borril --help")),
@@ -665,4 +768,42 @@ fn main() -> ExitCode {
     });
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chat_db;
+    use std::path::PathBuf;
+
+    fn from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        }
+    }
+
+    #[test]
+    fn the_chat_database_follows_borril_home_then_xdg_then_home() {
+        let all = [
+            ("BORRIL_HOME", "/b"),
+            ("XDG_DATA_HOME", "/x"),
+            ("HOME", "/h"),
+        ];
+        assert_eq!(chat_db(from(&all)).unwrap(), PathBuf::from("/b/chat.db"));
+        assert_eq!(
+            chat_db(from(&all[1..])).unwrap(),
+            PathBuf::from("/x/borril/chat.db")
+        );
+        assert_eq!(
+            chat_db(from(&[("BORRIL_HOME", " "), ("HOME", "/h")])).unwrap(),
+            PathBuf::from("/h/.local/share/borril/chat.db")
+        );
+        assert!(chat_db(from(&[])).is_err());
+    }
 }

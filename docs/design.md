@@ -227,6 +227,14 @@ The `borril` command is a native binary that links the daemon and draws the chat
 
 Python's start-up and imports take over 100 ms before a Python chat can draw anything. The native chat draws its prompt within a few milliseconds and keeps what the user types until the agent is registered. Keeping the daemon's single wire peer means no second client, approver token or connection-level authority is needed: approvals go through the same suspended turns any host sees, behind an `Approver` that hosts can replace. `borril run FILE.py` still pays Python's start-up, because the tools live there. The interface strips control and escape sequences from all model, tool and host text before printing it, so that text cannot move the cursor or rewrite the screen.
 
+Session commands typed during a turn, such as `/fork` or `/new`, wait until the session has no running or queued turn, because the runtime refuses to fork a running turn and the user means the conversation as it stands once the reply ends.
+
+## `borril chat` is the personal preset with no file
+
+`borril chat` runs `AgentDef::personal` in the native binary with no Python and no agent file. It keeps one conversation, the session `default`, in `$BORRIL_HOME/chat.db`, else `$XDG_DATA_HOME/borril/chat.db`, else `~/.local/share/borril/chat.db`, with the directory created private to the user. The model is `--model`, else `BORRIL_MODEL`, else the Anthropic default, and the command stops before the first turn when no credentials for that model's provider are in the environment. With a message argument or piped input it runs one turn and exits like `borril run`.
+
+A personal agent is useful only if it remembers, so the database lives in a fixed per-user place rather than the working directory, and one default session means every `borril chat` continues the same conversation. Failing early on missing credentials gives an actionable message instead of a provider error mid-turn.
+
 ## Behaviour is gated by deterministic replay
 
 Regression tests replay scripted provider streams, and `borril-eval` grades the recorded trajectories. Live models are used for comparison runs, not as a gate.

@@ -34,6 +34,16 @@ def _cli_bin() -> Path | None:
 
 CLI_BIN = _cli_bin()
 
+if CLI_BIN is None:
+    if os.environ.get("BORRIL_REQUIRE_NATIVE_CLI") == "1":
+        raise RuntimeError(
+            "BORRIL_REQUIRE_NATIVE_CLI=1 but target/debug/borril is missing; "
+            "run `cargo build --locked --bin borril` and copy it there"
+        )
+    sys.stderr.write(
+        "warning: target/debug/borril is missing, so the native CLI tests skip\n"
+    )
+
 AGENT_FILE = """
 from borril import Agent, Command, ProviderSpec, command, tool
 
@@ -417,6 +427,76 @@ class TestNativeRun(unittest.IsolatedAsyncioTestCase):
         report = json.loads(proc.stdout.strip().splitlines()[-1])
         self.assertEqual(report["text"], "No Python here.")
         self.assertIn("Be brief.", json.dumps(mock.seen_bodies[0]))
+
+
+def _chat_env(home: str, base_url: str | None) -> dict[str, str]:
+    env = _env()
+    env["BORRIL_PYTHON"] = "/nonexistent/python"
+    env["BORRIL_HOME"] = home
+    for name in ("BORRIL_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"):
+        env.pop(name, None)
+    if base_url is not None:
+        env["ANTHROPIC_API_KEY"] = "sk-mock"
+        env["ANTHROPIC_BASE_URL"] = base_url
+    return env
+
+
+@unittest.skipIf(CLI_BIN is None, "build the native CLI: cargo build --bin borril")
+class TestChat(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.home = tempfile.TemporaryDirectory()
+        self.mock = MockSseServer(
+            [text_reply("Noted."), text_reply("Your pineapple."), text_reply("Hi.")]
+        )
+        await self.mock.start()
+
+    async def asyncTearDown(self) -> None:
+        await self.mock.stop()
+        self.home.cleanup()
+
+    async def chat(
+        self, *argv: str, base_url: str | None = ""
+    ) -> subprocess.CompletedProcess[str]:
+        env = _chat_env(
+            self.home.name, self.mock.base_url if base_url == "" else base_url
+        )
+        return await asyncio.to_thread(
+            subprocess.run,
+            [str(CLI_BIN), "chat", *argv],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+
+    async def test_chat_keeps_one_conversation_in_the_borril_home(self) -> None:
+        first = await self.chat("my favourite fruit is pineapple", "--json")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(json.loads(first.stdout)["session"], "default")
+        self.assertTrue((Path(self.home.name) / "chat.db").is_file())
+        system = json.dumps(self.mock.seen_bodies[0])
+        self.assertIn("Treat memories as fallible", system)
+        self.assertIn("claude-sonnet-5-5", system)
+        second = await self.chat("what fruit?")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("Your pineapple.", second.stdout)
+        self.assertIn("pineapple", json.dumps(self.mock.seen_bodies[1]["messages"]))
+
+    async def test_chat_without_credentials_says_what_to_set(self) -> None:
+        result = await self.chat("hi", base_url=None)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("ANTHROPIC_API_KEY", result.stderr)
+        self.assertEqual(self.mock.seen_bodies, [])
+
+    async def test_chat_opens_the_terminal_interface(self) -> None:
+        env = _chat_env(self.home.name, self.mock.base_url)
+        term = Pty([str(CLI_BIN), "chat"], env, self.home.name)
+        await term.expect("session default")
+        term.send("hello\r")
+        await term.idle("Noted.")
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
 
 
 class TestHandover(unittest.TestCase):
