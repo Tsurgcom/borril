@@ -6,7 +6,7 @@ use borril_kernel::{
 };
 use borril_providers::{
     CacheMode, ModelProvider, ProviderCapabilities, ProviderError, ProviderEvent,
-    ProviderEventStream, ProviderRequestOverrides, ProviderSession, SessionConfig,
+    ProviderEventStream, ProviderRequestOverrides, ProviderSession, RequestPurpose, SessionConfig,
 };
 use borril_runtime::{
     ActorContext, BorrilRuntime, EventSubscription, LiveStreamEvent, ToolHandler,
@@ -148,7 +148,9 @@ pub struct RecordingProvider {
     id: String,
     capabilities: ProviderCapabilities,
     scripts: Arc<Mutex<VecDeque<ScriptedTurn>>>,
+    judge_scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
     seen_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
+    seen_judge_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
     seen_overrides: Arc<Mutex<Vec<ProviderRequestOverrides>>>,
     seen_session_configs: Arc<Mutex<Vec<SessionConfig>>>,
     reset_reasons: Arc<Mutex<Vec<String>>>,
@@ -176,7 +178,9 @@ impl RecordingProvider {
             id: id.into(),
             capabilities: default_capabilities(),
             scripts: Arc::new(Mutex::new(VecDeque::from(turns))),
+            judge_scripts: Arc::new(Mutex::new(VecDeque::new())),
             seen_requests: Arc::new(Mutex::new(Vec::new())),
+            seen_judge_requests: Arc::new(Mutex::new(Vec::new())),
             seen_overrides: Arc::new(Mutex::new(Vec::new())),
             seen_session_configs: Arc::new(Mutex::new(Vec::new())),
             reset_reasons: Arc::new(Mutex::new(Vec::new())),
@@ -205,6 +209,21 @@ impl RecordingProvider {
     pub fn with_capabilities(mut self, capabilities: ProviderCapabilities) -> Self {
         self.capabilities = capabilities;
         self
+    }
+
+    pub fn with_judge_scripts(self, scripts: Vec<Vec<ProviderEvent>>) -> Self {
+        self.judge_scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(scripts);
+        self
+    }
+
+    pub fn seen_judge_requests(&self) -> Vec<ProjectedRequest> {
+        self.seen_judge_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn push_events(&self, events: Vec<ProviderEvent>) {
@@ -372,7 +391,9 @@ fn default_capabilities() -> ProviderCapabilities {
 
 struct RecordingSession {
     scripts: Arc<Mutex<VecDeque<ScriptedTurn>>>,
+    judge_scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
     seen_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
+    seen_judge_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
     seen_overrides: Arc<Mutex<Vec<ProviderRequestOverrides>>>,
     reset_reasons: Arc<Mutex<Vec<String>>>,
     call_count: Arc<AtomicUsize>,
@@ -413,7 +434,9 @@ impl ModelProvider for RecordingProvider {
             .push(cfg);
         Ok(Box::new(RecordingSession {
             scripts: self.scripts.clone(),
+            judge_scripts: self.judge_scripts.clone(),
             seen_requests: self.seen_requests.clone(),
+            seen_judge_requests: self.seen_judge_requests.clone(),
             seen_overrides: self.seen_overrides.clone(),
             reset_reasons: self.reset_reasons.clone(),
             call_count: self.call_count.clone(),
@@ -447,6 +470,21 @@ impl ProviderSession for RecordingSession {
         overrides: ProviderRequestOverrides,
         cancel: CancellationToken,
     ) -> Result<ProviderEventStream, ProviderError> {
+        if overrides.purpose == RequestPurpose::Judge {
+            self.seen_judge_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(request);
+            let events = self
+                .judge_scripts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+                .ok_or_else(|| ProviderError::InvalidRequest {
+                    detail: "no judge script".into(),
+                })?;
+            return Ok(Box::pin(futures::stream::iter(events)));
+        }
         let req_index = self.call_count.fetch_add(1, Ordering::SeqCst);
         if self.is_fallback {
             self.fallback_called_flag.store(true, Ordering::SeqCst);
