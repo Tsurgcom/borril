@@ -24,7 +24,7 @@ use borril_runtime::{
     BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, NewSchedule, Plugin,
     PluginRegistrar, ProactiveEvent, ProactiveOutcome, RuntimeError, SequencedHostEvent,
     StoreError, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry, canonical_timezone,
-    is_proactive_turn, scheduling_tool_specs,
+    is_proactive_turn, scheduling_tool_specs, subagent_tool_specs,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -868,6 +868,7 @@ fn is_observer_allowed_method(method: &str) -> bool {
             | "artifact.list"
             | "vault.recall"
             | "schedule.list"
+            | "subagent.list"
     )
 }
 
@@ -953,6 +954,10 @@ async fn handle_request(
         "schedule.cancel" => (handle_schedule_cancel(state, params).await, None),
         "instance.set_timezone" => (handle_set_timezone(state, params).await, None),
         "proactive.check" => (handle_proactive_check(state, params).await, None),
+        "subagent.list" => (handle_subagent_list(state, params).await, None),
+        "subagent.resume" => (handle_subagent_resume(state, params).await, None),
+        "subagent.stop" => (handle_subagent_stop(state, params).await, None),
+        "subagent.discard" => (handle_subagent_discard(state, params).await, None),
         other => (Err(RpcError::method_not_found(other)), None),
     }
 }
@@ -1056,6 +1061,7 @@ async fn handle_hello(
             "stdio": true,
             "schedules": true,
             "proactive": true,
+            "subagents": true,
         },
     }))
 }
@@ -1477,6 +1483,8 @@ struct RegisterTemplateParams {
     #[serde(default = "default_depth")]
     max_subagent_depth: u8,
     #[serde(default)]
+    manage_subagents: bool,
+    #[serde(default)]
     core_profile_schema: CoreProfileSchema,
     #[serde(default)]
     budget_policy: BudgetPolicy,
@@ -1893,6 +1901,9 @@ async fn handle_register_template(
     if time.scheduling {
         add_scheduling_tools(&mut tools);
     }
+    if p.manage_subagents {
+        add_subagent_tools(&p.id, &p.allowed_subagents, &mut tools)?;
+    }
 
     let mounts_map = state.mounts.read().await;
     for mid in &p.allowed_mounts {
@@ -1995,6 +2006,28 @@ struct UpsertTemplateParams {
     plugins: Vec<String>,
     #[serde(default)]
     time: Option<TimeParams>,
+    #[serde(default)]
+    subagents: Vec<String>,
+    #[serde(default)]
+    manage_subagents: bool,
+}
+
+fn add_subagent_tools(
+    template_id: &str,
+    allowed: &[String],
+    tools: &mut Vec<ToolSpec>,
+) -> Result<(), RpcError> {
+    if allowed.is_empty() {
+        return Err(RpcError::validation(format!(
+            "template '{template_id}' manages subagents but allows none"
+        )));
+    }
+    for spec in subagent_tool_specs() {
+        if !tools.iter().any(|t| t.name == spec.name) {
+            tools.push(spec);
+        }
+    }
+    Ok(())
 }
 
 fn add_scheduling_tools(tools: &mut Vec<ToolSpec>) {
@@ -2078,6 +2111,9 @@ async fn handle_upsert_template(
     if time.scheduling {
         add_scheduling_tools(&mut resolved_specs);
     }
+    if p.manage_subagents {
+        add_subagent_tools(&p.id, &p.subagents, &mut resolved_specs)?;
+    }
 
     let mut budget = BudgetPolicy::default();
     if let Some(steps) = p.max_steps_per_turn {
@@ -2105,7 +2141,7 @@ async fn handle_upsert_template(
         pinned_skills: skills.pinned,
         available_skills: skills.available,
         tools: resolved_specs,
-        allowed_subagents: Vec::new(),
+        allowed_subagents: p.subagents,
         max_subagent_depth: 3,
         ports: vec![PortSpec {
             id: p.port_id.clone(),
@@ -2564,6 +2600,84 @@ async fn handle_schedule_cancel(state: &DaemonState, params: Value) -> Result<Va
         .await
         .map_err(|e| RpcError::internal(e.to_string()))?;
     Ok(json!({ "schedule_id": schedule_id, "cancelled": cancelled }))
+}
+
+#[derive(Deserialize)]
+struct SubagentParams {
+    template_id: String,
+    key: String,
+    #[serde(default)]
+    subagent_id: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+impl SubagentParams {
+    fn parse(params: Value) -> Result<(Self, InstanceId), RpcError> {
+        let p: Self =
+            serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+        let id = schedule_instance(&p.template_id, &p.key)?;
+        Ok((p, id))
+    }
+
+    fn subagent_id(&self) -> Result<&str, RpcError> {
+        self.subagent_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| RpcError::invalid_params("'subagent_id' is required"))
+    }
+}
+
+fn subagent_rpc_error(e: RuntimeError) -> RpcError {
+    match e {
+        RuntimeError::Validation(message) => RpcError::validation(message),
+        RuntimeError::UnknownTemplate(_) | RuntimeError::SubagentNotAllowed { .. } => {
+            RpcError::validation(e.to_string())
+        }
+        other => RpcError::internal(other.to_string()),
+    }
+}
+
+async fn handle_subagent_list(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let (_, id) = SubagentParams::parse(params)?;
+    let subagents = state
+        .runtime
+        .subagents(&id)
+        .await
+        .map_err(subagent_rpc_error)?;
+    Ok(json!({ "subagents": subagents }))
+}
+
+async fn handle_subagent_resume(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let (p, id) = SubagentParams::parse(params)?;
+    let result = state
+        .runtime
+        .resume_subagent(&id, p.subagent_id()?, p.message.clone())
+        .await
+        .map_err(subagent_rpc_error)?;
+    Ok(result.to_tool_json())
+}
+
+async fn handle_subagent_stop(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let (p, id) = SubagentParams::parse(params)?;
+    let subagent_id = p.subagent_id()?;
+    let stopped = state
+        .runtime
+        .stop_subagent(&id, subagent_id)
+        .await
+        .map_err(subagent_rpc_error)?;
+    Ok(json!({ "subagent_id": subagent_id, "stopped": stopped }))
+}
+
+async fn handle_subagent_discard(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let (p, id) = SubagentParams::parse(params)?;
+    let subagent_id = p.subagent_id()?;
+    let discarded = state
+        .runtime
+        .discard_subagent(&id, subagent_id)
+        .await
+        .map_err(subagent_rpc_error)?;
+    Ok(json!({ "subagent_id": subagent_id, "discarded": discarded }))
 }
 
 #[derive(Deserialize)]
