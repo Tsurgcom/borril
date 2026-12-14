@@ -1440,3 +1440,43 @@ async fn a_subagent_waiting_for_approval_survives_a_restart_and_resumes_once_ans
     );
     second.shutdown().await;
 }
+
+#[tokio::test]
+async fn tools_in_a_subagent_see_the_session_that_started_it() {
+    let router = Router::new(|request| match last_result(request) {
+        None => call("c_who", "whoami", json!({})),
+        Some(_) => text("helper done"),
+    });
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let record = seen.clone();
+    let rt = BorrilRuntime::builder()
+        .provider(router)
+        .tool(tool_fn("whoami", move |_: EmptyArgs, cx: ToolCx| {
+            let record = record.clone();
+            async move {
+                record
+                    .lock()
+                    .unwrap()
+                    .push((cx.session.clone(), cx.instance_id));
+                Ok::<_, ToolError>(cx.session.key)
+            }
+        }))
+        .agent(AgentDef::new("boss").model("mock/m1").subagents(["helper"]))
+        .agent(AgentDef::new("helper").model("mock/m1").tools(["whoami"]))
+        .build()
+        .await
+        .unwrap();
+    let parent = InstanceId::new("boss", "alice");
+    let mut request = dig();
+    request.template_id = "helper".into();
+    rt.spawn_subagent(&parent_ctx(&parent, "c_spawn"), request)
+        .await
+        .unwrap();
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, parent);
+    assert_eq!(seen[0].1.template_id, "helper");
+    assert_ne!(seen[0].1, parent);
+    rt.shutdown().await;
+}

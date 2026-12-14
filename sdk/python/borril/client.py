@@ -2479,9 +2479,11 @@ class BorrilClient:
 
             validated_args = registered.validate_and_coerce(raw_args)
 
+            instance_id = str(params.get("instance_id", ""))
             ctx = ToolContext(
                 call_id=call_id,
-                instance_id=str(params.get("instance_id", "")),
+                instance_id=instance_id,
+                session_id=str(params.get("session_id") or instance_id),
                 turn_id=str(params.get("turn_id", "")),
                 root_turn_id=str(params.get("root_turn_id", "")),
                 depth=int(params.get("depth", 0)),

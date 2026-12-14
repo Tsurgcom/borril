@@ -910,6 +910,7 @@ impl ToolHandler for RemoteHostTool {
         let mut params = json!({
             "call_id": call_id,
             "instance_id": ctx.instance_id.canonical(),
+            "session_id": ctx.root_instance_id.canonical(),
             "turn_id": ctx.turn_id,
             "root_turn_id": ctx.root_turn_id,
             "depth": ctx.depth,

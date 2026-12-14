@@ -15,6 +15,7 @@ from borril import (
     ResumeDecision,
     Subagent,
     SubagentResult,
+    ToolContext,
     tool,
 )
 
@@ -47,6 +48,60 @@ def tool_use_sse(call_id: str, name: str, args: dict) -> str:
 
 
 class TestSubagents(unittest.IsolatedAsyncioTestCase):
+    async def test_tools_see_the_session_key_inside_subagents(self) -> None:
+        seen: list[tuple[str, str]] = []
+
+        @tool
+        def whoami(ctx: ToolContext) -> str:
+            """Say whose session this is."""
+            seen.append((ctx.session_key, ctx.instance_id))
+            return ctx.session_key
+
+        mock_llm = MockSseServer(
+            [
+                tool_use_sse("toolu_me", "whoami", {}),
+                text_sse("Lead knows."),
+                tool_use_sse(
+                    "toolu_spawn",
+                    "spawn_subagent",
+                    {"template_id": "researcher", "brief": "Who is this for?"},
+                ),
+                tool_use_sse("toolu_sub", "whoami", {}),
+                text_sse("For alice."),
+                text_sse("Done."),
+            ]
+        )
+        await mock_llm.start()
+        provider = ProviderSpec(
+            id="anthropic_mock",
+            kind="anthropic",
+            base_url=mock_llm.base_url,
+            api_key="sk-mock",
+        )
+        try:
+            async with Agent(
+                model="anthropic_mock/claude-sonnet-5-5",
+                name="lead",
+                provider=provider,
+                tools=[whoami],
+                borrild_bin=BORRILD_BIN,
+                subagents=["researcher"],
+            ) as lead:
+                async with Agent(
+                    model="anthropic_mock/claude-sonnet-5-5",
+                    name="researcher",
+                    tools=[whoami],
+                    client=lead.client,
+                ):
+                    session = lead.session("alice")
+                    await session.run("Who am I?")
+                    await session.run("Ask the researcher.")
+        finally:
+            await mock_llm.stop()
+        self.assertEqual([key for key, _ in seen], ["alice", "alice"])
+        self.assertEqual(seen[0][1], "lead:alice")
+        self.assertTrue(seen[1][1].startswith("researcher:"), seen)
+
     async def test_session_lists_resumes_stops_and_discards_subagents(self) -> None:
         mock_llm = MockSseServer(
             [

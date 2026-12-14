@@ -78,11 +78,21 @@ impl ProgressSink {
     }
 }
 
+/// What a typed tool knows about the call it is running for.
 #[derive(Clone, Debug)]
 pub struct ToolCx {
+    /// ID of the tool call, unique within the turn.
     pub call_id: String,
+    /// The instance whose model made the call. For a subagent, its own instance.
     pub instance_id: InstanceId,
+    /// The session the call belongs to: the instance a host talks to through
+    /// [`BorrilRuntime::session`](crate::BorrilRuntime::session). For a subagent's call, it is
+    /// the session that started the subagent, so `session.key` names the user or conversation
+    /// whose data a tool should use.
+    pub session: InstanceId,
+    /// Cancelled when the turn is cancelled or the call times out.
     pub cancel: CancellationToken,
+    /// Sends progress updates to the host while the tool runs.
     pub progress: ProgressSink,
 }
 
@@ -510,6 +520,7 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
         let cx = ToolCx {
             call_id,
             instance_id: ctx.instance_id.clone(),
+            session: ctx.root_instance_id.clone(),
             cancel: ctx.cancel.clone(),
             progress,
         };

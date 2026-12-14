@@ -466,8 +466,27 @@ class ResumeDecision:
 
 @dataclass
 class ToolContext:
+    """What a tool knows about the call it is running for.
+
+    A tool receives it by taking a parameter annotated `ToolContext`, which the
+    model does not see.
+
+    Attributes:
+        call_id: ID of the tool call.
+        instance_id: The instance whose model made the call, as
+            `template_id:key`. For a subagent, its own instance.
+        session_id: The session the call belongs to, as `template_id:key`. For
+            a subagent's call, the session that started the subagent.
+        turn_id: The turn that made the call.
+        root_turn_id: The session turn the call is part of.
+        depth: How many subagents deep the call is; 0 in the session itself.
+        approved: Whether a person approved this call.
+        timeout_ms: Milliseconds the call may run without a heartbeat.
+    """
+
     call_id: str
     instance_id: str
+    session_id: str
     turn_id: str
     root_turn_id: str
     depth: int
@@ -475,8 +494,20 @@ class ToolContext:
     timeout_ms: int
     _heartbeat_fn: Callable[[str, Optional[str]], Awaitable[None]]
 
-    async def heartbeat(self, progress_text: Optional[str] = None) -> None:
+    @property
+    def session_key(self) -> str:
+        """The key of the session the call belongs to, as passed to `Agent.session`.
 
+        Use it to find the user or conversation whose data a tool should use.
+        """
+        return self.session_id.split(":", 1)[-1]
+
+    async def heartbeat(self, progress_text: Optional[str] = None) -> None:
+        """Tells the daemon the tool is still working, resetting its timeout.
+
+        Args:
+            progress_text: Progress to show the host, if any.
+        """
         await self._heartbeat_fn(self.call_id, progress_text)
 
     def suspend(
