@@ -841,6 +841,91 @@ async fn repeating_firings_coalesce_while_one_is_still_queued() {
     assert_eq!(session.schedules().await.unwrap()[0].fire_count, 2);
 }
 
+async fn wait_for_suspension(rt: &BorrilRuntime, id: &InstanceId) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let suspended = rt
+                .events_since(id, 0, 1_000)
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|record| match record.event {
+                    HostEvent::TurnSuspended { interaction, .. } => {
+                        Some(interaction.interaction_id)
+                    }
+                    _ => None,
+                });
+            if let Some(interaction_id) = suspended {
+                return interaction_id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("expected a suspended turn")
+}
+
+#[tokio::test]
+async fn repeating_firings_skip_while_the_previous_firing_is_running() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let provider = Arc::new(ScriptedProvider::new("scripted", vec![]));
+    let rt = BorrilRuntime::builder()
+        .store(store.clone())
+        .provider(provider.clone())
+        .schedule_sweep_interval(Duration::from_secs(3600))
+        .raw_tool("fetch_page", Arc::new(UntrustedFetch))
+        .agent(
+            AgentDef::new("assistant")
+                .model("scripted/model")
+                .time(TimeSettings {
+                    scheduling: true,
+                    ..TimeSettings::default()
+                })
+                .tool_spec(tool_spec("fetch_page", TrustLevel::UntrustedExternal)),
+        )
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("assistant", "kai");
+    let id = session.instance_id().clone();
+    let schedule = session
+        .schedule_every(Duration::from_secs(600), "digest")
+        .await
+        .unwrap();
+    let first = schedule.next_fire_at_ms.unwrap();
+
+    provider.push_script(tool_call_turn("c_fetch", "fetch_page", json!({})));
+    provider.push_script(tool_call_turn(
+        "c_wake",
+        "schedule_wakeup",
+        json!({ "delay_seconds": 120, "message": "injected" }),
+    ));
+    assert_eq!(rt.sweep_schedules_at(first).await, 1);
+    let interaction_id = wait_for_suspension(&rt, &id).await;
+
+    assert_eq!(rt.sweep_schedules_at(first + 600_000).await, 0);
+    assert_eq!(rt.sweep_schedules_at(first + 1_200_000).await, 0);
+    let listed = session.schedules().await.unwrap();
+    assert_eq!(listed[0].fire_count, 1);
+    assert_eq!(listed[0].next_fire_at_ms, Some(first + 1_800_000));
+
+    provider.push_script(completed_turn("Skipped it."));
+    session
+        .reject(interaction_id, "no")
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    wait_for_finished(&rt, &id, 1).await;
+
+    provider.push_script(completed_turn("Digest sent."));
+    assert_eq!(rt.sweep_schedules_at(first + 1_800_000).await, 1);
+    wait_for_finished(&rt, &id, 2).await;
+    let turns = finished_turns(&rt, &id).await;
+    assert_eq!(turns[1].0, format!("turn_sched_{}_2", schedule.schedule_id));
+}
+
 #[tokio::test]
 async fn failed_one_off_schedules_retry_with_backoff_then_give_up() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
