@@ -564,6 +564,44 @@ class Session:
             self.template_id, self.key, subagent_id, message, timeout=timeout
         )
 
+    async def answer_subagent(
+        self,
+        subagent_id: str,
+        interaction_id: str,
+        decision: ResumeDecision,
+        *,
+        timeout: Optional[float] = None,
+    ) -> SubagentResult:
+        """Answers the approval a waiting subagent asks for and waits for its run.
+
+        The subagent continues the turn it suspended, with the decision applied to
+        the call it asked about. Use this once no turn of this session waits on the
+        subagent, for example after the turn moved on or the daemon restarted. While
+        a turn still waits, its question arrives as that turn's suspension, answered
+        with `resume`.
+
+        Args:
+            subagent_id: ID of the subagent, as in `Subagent.id`.
+            interaction_id: ID of the approval, as in `Subagent.interaction`.
+            decision: Whether to approve, edit or reject the call.
+            timeout: Seconds to wait for the run, or `None` to wait until it ends.
+
+        Returns:
+            How the run ended.
+
+        Raises:
+            BorrilRpcError: This session has no such subagent, it isn't waiting for
+                `interaction_id`, or a turn of this session still waits on it.
+        """
+        return await self._agent.client.subagent_answer(
+            self.template_id,
+            self.key,
+            subagent_id,
+            interaction_id,
+            decision,
+            timeout=timeout,
+        )
+
     async def stop_subagent(self, subagent_id: str) -> bool:
         """Stops a running subagent of this session and keeps its work.
 

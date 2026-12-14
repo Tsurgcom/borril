@@ -20,7 +20,6 @@ from .sandbox import Sandbox
 from .schedules import Interval, Schedule, schedule_timing
 from .skills import Skill
 from .subagents import Subagent, SubagentResult
-from .terminal import format_call
 from .timekeeping import TimeSettings
 from .tools import Tool, ToolArgumentError, tool
 from .types import (
@@ -1197,6 +1196,7 @@ class BorrilClient:
                 "trust": tool_obj.trust.value,
                 "deferred": tool_obj.deferred,
                 "timeout_ms": tool_obj.timeout_ms,
+                "approval": tool_obj.approval,
             },
         )
 
@@ -1762,6 +1762,49 @@ class BorrilClient:
         )
         return SubagentResult.from_wire(res)
 
+    async def subagent_answer(
+        self,
+        template_id: str,
+        key: str,
+        subagent_id: str,
+        interaction_id: str,
+        decision: ResumeDecision,
+        *,
+        timeout: Optional[float] = None,
+    ) -> SubagentResult:
+        """Answers the approval a waiting subagent of a session asks for and waits for its run.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+            subagent_id: ID of the subagent.
+            interaction_id: ID of the approval it waits for.
+            decision: Whether to approve, edit or reject the call.
+            timeout: Seconds to wait for the run, or `None` to wait until it ends.
+                With `ordered_requests`, the connection answers nothing else until
+                the run ends.
+
+        Returns:
+            How the run ended.
+
+        Raises:
+            BorrilRpcError: The session has no such subagent, it isn't waiting for
+                `interaction_id`, or a turn of the session still waits on it.
+        """
+        res = await self._rpc(
+            "subagent.answer",
+            {
+                "template_id": template_id,
+                "key": key,
+                "subagent_id": subagent_id,
+                "interaction_id": interaction_id,
+                "decision": decision.to_wire(),
+            },
+            timeout=timeout,
+            wait=timeout is None,
+        )
+        return SubagentResult.from_wire(res)
+
     async def subagent_stop(self, template_id: str, key: str, subagent_id: str) -> bool:
         """Stops a running subagent of a session and keeps its work.
 
@@ -2216,6 +2259,11 @@ class BorrilClient:
             if ev := self._tool_args_events.pop(model_call_id, None):
                 ev.set()
 
+    def _cache_asked_args(self, interaction: Any) -> None:
+        payload = interaction.get("payload") if isinstance(interaction, dict) else None
+        if isinstance(payload, dict) and payload.get("call_id"):
+            self._cache_tool_args(str(payload["call_id"]), None, payload.get("args"))
+
     async def _wait_for_tool_args(self, call_id: str, tool_name: str) -> None:
         if not call_id or call_id in self._tool_args_cache:
             return
@@ -2333,6 +2381,8 @@ class BorrilClient:
                     elif method.startswith("proactive."):
                         self._dispatch_proactive(method, params)
                     else:
+                        if method == "turn.suspended":
+                            self._cache_asked_args(params.get("interaction"))
                         inst = str(params.get("instance_id", ""))
                         turn_id = str(params.get("turn_id", ""))
                         ev_seq = int(params.get("event_seq", 0) or 0)
@@ -2392,17 +2442,6 @@ class BorrilClient:
                 timeout_ms=int(params.get("timeout_ms", 60_000)),
                 _heartbeat_fn=self._send_heartbeat,
             )
-
-            if registered.approval and not ctx.approved:
-                shown_args = raw_args if isinstance(raw_args, dict) else {}
-                pending = ctx.suspend(
-                    kind="tool_approval",
-                    prompt=f"Allow {format_call(tool_name, shown_args)}?",
-                    payload={"tool": tool_name, "args": shown_args},
-                )
-                replied = True
-                await self._reply_ok(rpc_id, pending.to_wire())
-                return
 
             raw = await registered.invoke(ctx, validated_args)
 

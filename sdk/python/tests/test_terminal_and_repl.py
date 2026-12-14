@@ -228,7 +228,7 @@ class TestTerminalPrinter(unittest.TestCase):
             "partial\n"
             "  ✗ boom\n"
             "error (Cancelled): stopped\n"
-            '⏸ approval needed to run delete_file(path="/tmp/x")\n',
+            '⏸ Allow delete_file(path="/tmp/x")?\n',
         )
 
     def test_color_wraps_styles_only_when_enabled(self) -> None:

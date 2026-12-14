@@ -1435,6 +1435,28 @@ impl BorrilRuntime {
     /// template captured, but a call runs under the stricter trust and concurrency of the two,
     /// and fails without running when the parameters differ, because the handler may not
     /// accept arguments shaped for the old ones. The tool's approval policy is kept.
+    /// Registers a tool from its spec and handler, together with the approval its calls need.
+    ///
+    /// The spec, handler and approval replace any earlier registration of the name at once.
+    /// Loaded instances run each call under the stricter of the approval they loaded with and
+    /// this one, so a stricter approval applies at once and a looser one from their next load.
+    pub async fn register_tool_with_approval(
+        &self,
+        spec: ToolSpec,
+        handler: Arc<dyn ToolHandler>,
+        approval: ApprovalPolicy,
+    ) {
+        let mut tools = self.inner.tools.write().await;
+        let name = spec.name.clone();
+        let meta = tools.meta.entry(name.clone()).or_default();
+        meta.spec = Some(spec);
+        meta.approval = approval;
+        tools.handlers.insert(name, handler);
+        drop(tools);
+        self.inner.bump_registry_generation();
+        self.inner.recovery_notify.notify_one();
+    }
+
     pub async fn register_tool_with_spec(&self, spec: ToolSpec, handler: Arc<dyn ToolHandler>) {
         let mut tools = self.inner.tools.write().await;
         let name = spec.name.clone();

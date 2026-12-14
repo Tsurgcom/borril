@@ -416,3 +416,121 @@ async fn a_loaded_instance_routes_host_tools_to_the_host_of_its_registration() {
     shutdown.cancel();
     let _ = std::fs::remove_file(&sock);
 }
+
+fn guarded(approval: bool) -> Value {
+    json!({
+        "name": "act",
+        "description": "Acts for the user.",
+        "concurrency": "exclusive",
+        "trust": "trusted",
+        "approval": approval,
+    })
+}
+
+impl Conn {
+    async fn asks_before_running(&mut self) -> Value {
+        loop {
+            match read_frame(&mut self.reader).await.unwrap() {
+                WireFrame::Request { method, params, .. } if method == "host.invoke_tool" => {
+                    panic!("{} ran without approval", params["tool_name"]);
+                }
+                WireFrame::Notification { method, params } if method == "turn.suspended" => {
+                    return params["interaction"].clone();
+                }
+                WireFrame::Notification { method, params } if method == "turn.failed" => {
+                    panic!("turn failed: {params}");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_host_tools_approval_tightens_at_once_and_loosens_with_the_next_load() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![
+            hold("c1"),
+            tool_call("c2", "act"),
+            hold("c3"),
+            tool_call("c4", "act"),
+            tool_call("c5", "act"),
+            text("done"),
+        ],
+    ));
+    let (mut conn, shutdown, sock) = start(provider).await;
+    conn.rpc("registry.register_tool", tool("hold", "trusted", 60_000))
+        .await
+        .unwrap();
+    conn.rpc("registry.register_tool", guarded(false))
+        .await
+        .unwrap();
+    conn.rpc(
+        "template.upsert",
+        json!({"id": "guard", "model": "scripted/m1", "tools": ["hold", "act"]}),
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        dispatch(&mut conn, "guard:alice").await;
+        let (held, _) = conn.next_tool_call().await;
+        conn.rpc_during_turn("registry.register_tool", guarded(true))
+            .await;
+        conn.reply_tool(held, "held").await;
+        let asked = conn.asks_before_running().await;
+        assert_eq!(asked["kind"], "tool_approval");
+        assert_eq!(asked["payload"]["tool_name"], "act");
+
+        dispatch(&mut conn, "guard:bob").await;
+        let (held, _) = conn.next_tool_call().await;
+        conn.rpc_during_turn("registry.register_tool", guarded(false))
+            .await;
+        conn.reply_tool(held, "held").await;
+        let asked = conn.asks_before_running().await;
+        assert_eq!(asked["payload"]["tool_name"], "act");
+
+        let carol = dispatch(&mut conn, "guard:carol").await;
+        let (call, params) = conn.next_tool_call().await;
+        assert_eq!(params["tool_name"], "act");
+        conn.reply_tool(call, "acted").await;
+        conn.turn_completed(&carol).await;
+    })
+    .await
+    .expect("approval follows the snapshot rules");
+
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn a_plugin_is_a_new_version_when_its_tools_approval_changes() {
+    let provider = Arc::new(ScriptedProvider::new("scripted", Vec::new()));
+    let (mut conn, shutdown, sock) = start(provider).await;
+    let plugin = json!({"name": "kit", "tools": ["act"]});
+    conn.rpc("registry.register_tool", guarded(false))
+        .await
+        .unwrap();
+    let first = conn
+        .rpc("registry.register_plugin", plugin.clone())
+        .await
+        .unwrap();
+    assert_eq!(first["changed"], true);
+    conn.rpc("registry.register_tool", guarded(true))
+        .await
+        .unwrap();
+    let tightened = conn
+        .rpc("registry.register_plugin", plugin.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        tightened["changed"], true,
+        "the approval change kept the old version"
+    );
+    let same = conn.rpc("registry.register_plugin", plugin).await.unwrap();
+    assert_eq!(same["changed"], false);
+
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}

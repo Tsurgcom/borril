@@ -1,12 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import unittest
 
 from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 from test_schedules import text_sse
 
-from borril import Agent, BorrilRpcError, ProviderSpec, Subagent, SubagentResult
+from borril import (
+    Agent,
+    BorrilRpcError,
+    BorrilSuspendedError,
+    ProviderSpec,
+    ResumeDecision,
+    Subagent,
+    SubagentResult,
+    tool,
+)
 
 
 def tool_use_sse(call_id: str, name: str, args: dict) -> str:
@@ -120,6 +130,91 @@ class TestSubagents(unittest.IsolatedAsyncioTestCase):
             ):
                 self.assertIn(name, tools)
             self.assertEqual(len(mock_llm.seen_bodies), 4)
+        finally:
+            await mock_llm.stop()
+
+    async def test_a_subagent_asks_before_an_approval_tool_and_takes_a_late_answer(
+        self,
+    ) -> None:
+        mock_llm = MockSseServer(
+            [
+                tool_use_sse(
+                    "toolu_spawn",
+                    "spawn_subagent",
+                    {"template_id": "deployer", "brief": "Ship the build."},
+                ),
+                tool_use_sse("toolu_deploy", "deploy", {"target": "prod"}),
+                text_sse("Shipped to prod."),
+            ]
+        )
+        await mock_llm.start()
+        provider = ProviderSpec(
+            id="anthropic_mock",
+            kind="anthropic",
+            base_url=mock_llm.base_url,
+            api_key="sk-mock",
+        )
+        deployed: list[str] = []
+
+        @tool(approval=True)
+        def deploy(target: str) -> str:
+            """Deploy the current build.
+
+            Args:
+                target: Where to deploy.
+            """
+            deployed.append(target)
+            return f"deployed to {target}"
+
+        try:
+            async with Agent(
+                model="anthropic_mock/claude-sonnet-5-5",
+                name="lead",
+                provider=provider,
+                borrild_bin=BORRILD_BIN,
+                subagents=["deployer"],
+            ) as lead:
+                async with Agent(
+                    model="anthropic_mock/claude-sonnet-5-5",
+                    name="deployer",
+                    tools=[deploy],
+                    client=lead.client,
+                ):
+                    session = lead.session("alice")
+                    with self.assertRaises(BorrilSuspendedError) as asked:
+                        await session.run("Ship it.")
+                    self.assertEqual(asked.exception.kind, "tool_approval")
+                    self.assertEqual(asked.exception.payload["tool_name"], "deploy")
+                    self.assertEqual(deployed, [])
+
+                    await session.cancel()
+                    child = (await session.subagents())[0]
+                    self.assertEqual(child.status, "waiting")
+                    self.assertEqual(
+                        child.interaction["interaction_id"],
+                        asked.exception.interaction_id,
+                    )
+                    with self.assertRaises(BorrilRpcError):
+                        await session.answer_subagent(
+                            child.id, "approve_other", ResumeDecision.approve()
+                        )
+                    result = None
+                    for _ in range(100):
+                        try:
+                            result = await session.answer_subagent(
+                                child.id,
+                                asked.exception.interaction_id,
+                                ResumeDecision.approve(),
+                            )
+                            break
+                        except BorrilRpcError as exc:
+                            self.assertIn("running", str(exc))
+                            await asyncio.sleep(0.05)
+                    assert result is not None
+                    self.assertEqual(result.status, "completed")
+                    self.assertEqual(result.output, "Shipped to prod.")
+                    self.assertEqual(deployed, ["prod"])
+            self.assertEqual(len(mock_llm.seen_bodies), 3)
         finally:
             await mock_llm.stop()
 

@@ -246,7 +246,7 @@ class TestRun(unittest.TestCase):
         pending = json.loads(again.stdout)
         self.assertEqual(pending["status"], "suspended")
         self.assertEqual(pending["kind"], "tool_approval")
-        self.assertEqual(pending["payload"]["tool"], "delete_note")
+        self.assertEqual(pending["payload"]["tool_name"], "delete_note")
         self.assertEqual(len(mock.server.seen_bodies), 1)
 
         both = self._run(mock, "hello?", *session, "--approve")

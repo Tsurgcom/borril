@@ -176,10 +176,12 @@ def describe_suspension(event: Suspended) -> str:
     payload = event.payload if isinstance(event.payload, dict) else {}
     tool_name = payload.get("tool") or payload.get("tool_name")
     args = payload.get("args")
+    call = format_call(str(tool_name), args if isinstance(args, dict) else {})
+    if tool_name and event.kind == "tool_approval":
+        return f"Allow {call}?"
     if event.prompt:
         return event.prompt
     if tool_name:
-        call = format_call(str(tool_name), args if isinstance(args, dict) else {})
         return f"approval needed to run {call}"
     if event.payload not in (None, {}):
         return f"{event.kind}: {_short(event.payload, 160)}"

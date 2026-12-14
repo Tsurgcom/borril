@@ -21,10 +21,10 @@ use borril_runtime::skills::{
     Resources, SkillResources, add_resource_hint, skill_resources_from_text,
 };
 use borril_runtime::{
-    BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, NewSchedule, Plugin,
-    PluginRegistrar, ProactiveEvent, ProactiveEventRecord, RuntimeError, SequencedHostEvent,
-    StoreError, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry, canonical_timezone,
-    is_proactive_turn, scheduling_tool_specs, subagent_tool_specs,
+    ApprovalPolicy, BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, NewSchedule,
+    Plugin, PluginRegistrar, ProactiveEvent, ProactiveEventRecord, RuntimeError,
+    SequencedHostEvent, StoreError, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry,
+    canonical_timezone, is_proactive_turn, scheduling_tool_specs, subagent_tool_specs,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -235,9 +235,10 @@ struct ResolvedSkills {
 }
 
 #[derive(Clone, Copy)]
-struct HostToolLimits {
+struct HostToolSettings {
     timeout_ms: u64,
     max_wall_ms: u64,
+    approval: ApprovalPolicy,
 }
 
 #[derive(Clone)]
@@ -249,7 +250,7 @@ struct HostPluginRecord {
 struct HostPlugin {
     name: String,
     description: String,
-    tools: Vec<(ToolSpec, Arc<dyn ToolHandler>)>,
+    tools: Vec<(ToolSpec, Arc<dyn ToolHandler>, ApprovalPolicy)>,
     skills: Vec<SkillSummary>,
     pinned_skills: Vec<SkillSummary>,
     resources: SkillResources,
@@ -266,8 +267,8 @@ impl Plugin for HostPlugin {
     }
 
     fn register(&self, plugin: &mut PluginRegistrar) {
-        for (spec, handler) in &self.tools {
-            plugin.raw_tool(spec.clone(), handler.clone());
+        for (spec, handler, approval) in &self.tools {
+            plugin.raw_tool_with_approval(spec.clone(), handler.clone(), *approval);
         }
         for skill in &self.skills {
             plugin.skill(skill.clone());
@@ -372,7 +373,7 @@ pub struct DaemonState {
     pub daemon_shutdown: CancellationToken,
     providers_meta: RwLock<HashMap<String, RegisteredProviderMeta>>,
     skills: RwLock<HashMap<String, Arc<RegisteredSkill>>>,
-    tool_specs: RwLock<HashMap<String, (ToolSpec, HostToolLimits)>>,
+    tool_specs: RwLock<HashMap<String, (ToolSpec, HostToolSettings)>>,
     host_tool_handlers: RwLock<HashMap<String, Arc<dyn ToolHandler>>>,
     host_plugins: RwLock<HashMap<String, HostPluginRecord>>,
     pub(crate) wasm_plugins: crate::wasm::WasmPluginRegistry,
@@ -963,6 +964,7 @@ async fn handle_request(
         "proactive.check" => (handle_proactive_check(state, params).await, None),
         "subagent.list" => (handle_subagent_list(state, params).await, None),
         "subagent.resume" => (handle_subagent_resume(state, params).await, None),
+        "subagent.answer" => (handle_subagent_answer(state, params).await, None),
         "subagent.stop" => (handle_subagent_stop(state, params).await, None),
         "subagent.discard" => (handle_subagent_discard(state, params).await, None),
         other => (Err(RpcError::method_not_found(other)), None),
@@ -1366,6 +1368,8 @@ struct RegisterToolParams {
     timeout_ms: u64,
     #[serde(default)]
     max_wall_ms: Option<u64>,
+    #[serde(default)]
+    approval: bool,
 }
 
 fn default_obj_schema() -> Value {
@@ -1435,15 +1439,21 @@ async fn handle_register_tool(
     if let Some(mw) = p.max_wall_ms {
         tool.max_wall_ms = mw;
     }
-    let limits = HostToolLimits {
+    let approval = if p.approval {
+        ApprovalPolicy::Always
+    } else {
+        ApprovalPolicy::Never
+    };
+    let settings = HostToolSettings {
         timeout_ms: tool.timeout_ms,
         max_wall_ms: tool.max_wall_ms,
+        approval,
     };
     state
         .tool_specs
         .write()
         .await
-        .insert(p.name.clone(), (spec.clone(), limits));
+        .insert(p.name.clone(), (spec.clone(), settings));
 
     let owner = state.owner_for_conn(conn_id).await;
     state.hub.record_tool_owner(p.name.clone(), owner).await;
@@ -1457,7 +1467,10 @@ async fn handle_register_tool(
         .await
         .insert(p.name.clone(), handler.clone());
     state.registry_write_pause.point().await;
-    state.runtime.register_tool_with_spec(spec, handler).await;
+    state
+        .runtime
+        .register_tool_with_approval(spec, handler, approval)
+        .await;
 
     Ok(json!({ "ok": true, "name": p.name }))
 }
@@ -1794,13 +1807,14 @@ async fn handle_register_plugin(state: &DaemonState, params: Value) -> Result<Va
         let handlers = state.host_tool_handlers.read().await;
         for name in &p.tools {
             match (specs.get(name), handlers.get(name)) {
-                (Some((spec, limits)), Some(handler)) => {
+                (Some((spec, settings)), Some(handler)) => {
                     tool_settings.push(json!({
                         "spec": spec,
-                        "timeout_ms": limits.timeout_ms,
-                        "max_wall_ms": limits.max_wall_ms,
+                        "timeout_ms": settings.timeout_ms,
+                        "max_wall_ms": settings.max_wall_ms,
+                        "approval": settings.approval,
                     }));
-                    tools.push((spec.clone(), handler.clone()));
+                    tools.push((spec.clone(), handler.clone(), settings.approval));
                 }
                 _ => {
                     return Err(RpcError::validation(format!(
@@ -2257,14 +2271,15 @@ async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Valu
         let map = state.tool_specs.read().await;
         let mut list: Vec<Value> = map
             .values()
-            .map(|(spec, limits)| {
+            .map(|(spec, settings)| {
                 json!({
                     "name": spec.name,
                     "description": spec.description,
                     "concurrency": spec.concurrency,
                     "trust": spec.trust,
                     "deferred": spec.deferred,
-                    "timeout_ms": limits.timeout_ms,
+                    "approval": settings.approval != ApprovalPolicy::Never,
+                    "timeout_ms": settings.timeout_ms,
                 })
             })
             .collect();
@@ -2697,6 +2712,35 @@ async fn handle_subagent_resume(state: &DaemonState, params: Value) -> Result<Va
     Ok(result.to_tool_json())
 }
 
+#[derive(Deserialize)]
+struct SubagentAnswerParams {
+    template_id: String,
+    key: String,
+    subagent_id: String,
+    interaction_id: String,
+    decision: WireResumeDecision,
+}
+
+async fn handle_subagent_answer(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: SubagentAnswerParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = schedule_instance(&p.template_id, &p.key)?;
+    let result = state
+        .runtime
+        .answer_subagent(
+            &id,
+            &p.subagent_id,
+            &p.interaction_id,
+            p.decision.into_kernel(),
+        )
+        .await
+        .map_err(|e| match e {
+            RuntimeError::InvalidResume { .. } => RpcError::validation(e.to_string()),
+            other => subagent_rpc_error(other),
+        })?;
+    Ok(result.to_tool_json())
+}
+
 async fn handle_subagent_stop(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
     let (p, id) = SubagentParams::parse(params)?;
     let subagent_id = p.subagent_id()?;
@@ -2881,6 +2925,25 @@ fn default_denial_source() -> String {
     "user".into()
 }
 
+impl WireResumeDecision {
+    fn into_kernel(self) -> ResumeDecision {
+        match self {
+            Self::Approve => ResumeDecision::Approve,
+            Self::Edit { edited_args } => ResumeDecision::Edit {
+                new_args: edited_args,
+            },
+            Self::Reject { source, reason } => ResumeDecision::Reject {
+                source: if source.eq_ignore_ascii_case("policy") {
+                    DenialSource::Policy
+                } else {
+                    DenialSource::User
+                },
+                reason,
+            },
+        }
+    }
+}
+
 async fn handle_resume(
     state: &Arc<DaemonState>,
     conn_id: u64,
@@ -2894,20 +2957,7 @@ async fn handle_resume(
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e)), None),
     };
-    let decision = match p.decision {
-        WireResumeDecision::Approve => ResumeDecision::Approve,
-        WireResumeDecision::Edit { edited_args } => ResumeDecision::Edit {
-            new_args: edited_args,
-        },
-        WireResumeDecision::Reject { source, reason } => ResumeDecision::Reject {
-            source: if source.eq_ignore_ascii_case("policy") {
-                DenialSource::Policy
-            } else {
-                DenialSource::User
-            },
-            reason,
-        },
-    };
+    let decision = p.decision.into_kernel();
 
     let initial_durable_seq = state
         .runtime
