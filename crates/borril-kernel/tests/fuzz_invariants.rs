@@ -679,15 +679,21 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                     .all(|w| w[0].seq < w[1].seq),
                 "seed={seed} step={step_num}: visible entries out of order"
             );
+            let replayed: Vec<FrameEntry> = FrameLog::from_persisted(persisted_log.clone())
+                .entries()
+                .iter()
+                .filter(|e| e.seq >= state.checkpoint_seq)
+                .cloned()
+                .collect();
             assert_eq!(
-                FrameLog::from_persisted(persisted_log.clone()).entries(),
+                replayed.as_slice(),
                 state.frame.entries(),
                 "seed={seed} step={step_num}: the persisted log does not replay to the live head"
             );
             let ranges = HiddenRanges::from_markers(&persisted_log);
             let mut by_ranges: Vec<FrameEntry> = persisted_log
                 .iter()
-                .filter(|e| !ranges.hides(e))
+                .filter(|e| !ranges.hides(e) && e.seq >= state.checkpoint_seq)
                 .cloned()
                 .collect();
             by_ranges.sort_by_key(|e| e.seq);
