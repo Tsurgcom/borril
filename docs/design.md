@@ -118,9 +118,9 @@ The runtime is written once in Rust. Re-implementing it per language would multi
 
 ## The CLI runs agents defined in code
 
-`borril run` and `borril repl` load a Python file and use the module-level `Agent` it defines. There is no separate configuration format. `run` exits with a fixed status for each outcome: 0 completed, 1 failed, 2 usage or configuration error, 3 suspended, 130 interrupted. An unnamed agent gets its template id from the file and variable name, so the same `--session` and `--db` reach the same instance on every run. `borril doctor` asks the daemon for its model catalog and reports credential variables by name, never by value.
+`borril run` and `borril repl` use the `Agent` a Python file defines, with no separate configuration format. `run` maps each turn outcome to a fixed exit status, and a session key with a database file names the same durable instance on every run. `borril doctor` takes the model catalog from the daemon and names credential variables without their values.
 
-A second configuration format would drift from the code that hosts ship, so the CLI runs the same `Agent` the application does. Scripts and CI branch on the exit status, so a turn waiting for approval has to be distinguishable from a failure. The daemon merges `BORRIL_CONFIG` and `--models` into its catalog, so asking it keeps `doctor` truthful without a copy of the catalog in each SDK. Doctor output gets pasted into bug reports, so it must be safe to share.
+A second configuration format would drift from the code that hosts ship. Scripts and CI branch on the exit status, so a turn waiting for approval has to be distinguishable from a failure. The daemon merges `BORRIL_CONFIG` and `--models` into its catalog, so asking it keeps `doctor` truthful without a copy of the catalog in each SDK. Doctor output gets pasted into bug reports, so it must be safe to share.
 
 ## Behaviour is gated by deterministic replay
 

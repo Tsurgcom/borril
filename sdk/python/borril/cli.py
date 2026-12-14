@@ -5,10 +5,11 @@ Commands:
     borril run FILE [MESSAGE]  Run one turn of an Agent defined in FILE.
     borril repl FILE           Chat with an Agent defined in FILE.
 
-`borril run` exits with a stable status: 0 when the turn completed, 1 when it
-failed, 2 on a usage or configuration error, 3 when it is suspended awaiting
-approval or input, and 130 when interrupted. `borril doctor` exits with 1 when
-a check fails and 0 otherwise.
+`borril run --approve` or `--reject REASON` resolves a suspended turn instead
+of sending a message. `borril run` exits with a stable status: 0 when the turn
+completed, 1 when it failed, 2 on a usage or configuration error, 3 when it is
+suspended awaiting approval or input, and 130 when interrupted. `borril doctor`
+exits with 1 when a check fails and 0 otherwise.
 """
 
 from __future__ import annotations
@@ -27,12 +28,17 @@ import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence, TextIO
 
-from .agent import Agent, _collect, _slugify
+from .agent import Agent, Session, _collect, _slugify
 from .client import BorrilClient, _find_borrild_bin
 from .events import Suspended, TurnFailed, TurnReply
 from .repl import _sigint
 from .terminal import TerminalPrinter
-from .types import BorrilRpcError, BorrilSuspendedError, BorrilTurnError
+from .types import (
+    BorrilRpcError,
+    BorrilSuspendedError,
+    BorrilTurnError,
+    ResumeDecision,
+)
 from .wire import PROTOCOL_VERSION
 
 EXIT_COMPLETED = 0
@@ -147,12 +153,14 @@ def _prepare(
     client = agent.client
     managed = agent._owns_client and client._managed_bin is not None
     resolved, source = _resolve_db(db)
-    if resolved is not None:
-        if not (managed and client._managed_stdio):
+    if resolved is not None and not (managed and client._managed_stdio):
+        if source == "--db":
             raise UsageError(
-                f"borril: {source} needs an Agent that starts its own daemon; "
+                "borril: --db needs an Agent that starts its own daemon; "
                 "this one connects to a running daemon, which owns its database"
             )
+        resolved = None
+    if resolved is not None:
         problem = _check_db_path(resolved)
         if problem:
             raise UsageError(f"borril: {problem}")
@@ -187,23 +195,58 @@ async def _start(agent: Agent) -> None:
         raise UsageError(f"borril: could not start borrild: {err}")
 
 
+async def _pending(session: Session) -> Optional[Suspended]:
+    try:
+        info = await session.inspect()
+    except BorrilRpcError:
+        return None
+    instance = info.get("instance") if isinstance(info, dict) else None
+    pending = instance.get("suspended_interaction") if instance else None
+    if not isinstance(pending, dict) or not pending.get("interaction_id"):
+        return None
+    return Suspended(
+        interaction_id=str(pending["interaction_id"]),
+        kind=str(pending.get("kind") or ""),
+        prompt=str(pending.get("prompt") or ""),
+        payload=pending.get("payload"),
+        interaction=pending,
+        instance_id=session.instance_id,
+    )
+
+
 async def _turn(
-    agent: Agent, key: str, message: str, printer: Optional[TerminalPrinter]
+    agent: Agent,
+    key: str,
+    message: Optional[str],
+    decision: Optional[ResumeDecision],
+    printer: Optional[TerminalPrinter],
 ) -> TurnReply | TurnFailed | Suspended | None:
     loop = asyncio.get_running_loop()
     session = agent.session(key)
+    pending = await _pending(session)
+    if decision is not None and pending is None:
+        raise UsageError(f"borril: session {key} has nothing awaiting a decision")
+    if decision is None and pending is not None:
+        if printer is not None:
+            printer.handle(pending)
+        return pending
+    if pending is not None and decision is not None:
+        stream = session.resume_stream(pending.interaction_id, decision)
+    else:
+        stream = session.stream(message)
     if printer is not None:
         printer.start_turn()
-    task = asyncio.ensure_future(
-        _collect(session.stream(message), printer.handle if printer else None)
-    )
+    task = asyncio.ensure_future(_collect(stream, printer.handle if printer else None))
+
+    interrupted: list[bool] = []
 
     def interrupt(*_: Any) -> None:
+        interrupted.append(True)
         loop.call_soon_threadsafe(task.cancel)
 
     with _sigint(interrupt):
         await asyncio.wait({task})
-    if task.cancelled():
+    if interrupted or task.cancelled():
         try:
             await session.cancel()
         except Exception:
@@ -214,17 +257,25 @@ async def _turn(
         return exc.suspended
     if isinstance(exc, BorrilTurnError):
         return exc.failed
-    if exc is not None:
+    if isinstance(exc, ConnectionError):
         return TurnFailed(code="ConnectionLost", detail=str(exc))
+    if isinstance(exc, BorrilRpcError):
+        return TurnFailed(code="RpcError", detail=exc.message)
+    if exc is not None:
+        return TurnFailed(code=type(exc).__name__, detail=str(exc))
     return task.result()
 
 
 async def _run_async(
-    agent: Agent, key: str, message: str, printer: Optional[TerminalPrinter]
+    agent: Agent,
+    key: str,
+    message: Optional[str],
+    decision: Optional[ResumeDecision],
+    printer: Optional[TerminalPrinter],
 ) -> TurnReply | TurnFailed | Suspended | None:
     try:
         await _start(agent)
-        return await _turn(agent, key, message, printer)
+        return await _turn(agent, key, message, decision, printer)
     finally:
         try:
             await agent.close()
@@ -235,7 +286,16 @@ async def _run_async(
 def _cmd_run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     loaded = _find_agent(args.target, args.agent)
     db = _prepare(loaded, db=args.db, model=args.model)
-    message = _read_message(args.message, sys.stdin)
+    decision: Optional[ResumeDecision] = None
+    message: Optional[str] = None
+    if args.approve:
+        decision = ResumeDecision.approve()
+    elif args.reject is not None:
+        decision = ResumeDecision.reject(args.reject or "denied by user")
+    if decision is None:
+        message = _read_message(args.message, sys.stdin)
+    elif args.message is not None:
+        raise UsageError("borril: pass either MESSAGE or --approve/--reject")
     agent = loaded.agent
     printer = None
     if not args.json:
@@ -246,7 +306,9 @@ def _cmd_run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             usage=args.usage,
         )
     try:
-        outcome = asyncio.run(_run_async(agent, args.session, message, printer))
+        outcome = asyncio.run(
+            _run_async(agent, args.session, message, decision, printer)
+        )
     except KeyboardInterrupt:
         outcome = None
 
@@ -277,8 +339,7 @@ def _cmd_run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             usage=_plain(outcome.usage),
             cost=_plain(outcome.cost),
         )
-        if args.json:
-            err.write(f"borril: turn failed ({outcome.code}): {outcome.detail}\n")
+        err.write(f"borril: turn failed ({outcome.code}): {outcome.detail}\n")
     elif isinstance(outcome, Suspended):
         code = EXIT_SUSPENDED
         report.update(
@@ -291,7 +352,8 @@ def _cmd_run(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         )
         err.write(
             f"borril: turn suspended awaiting {outcome.kind or 'a decision'} "
-            f"(interaction {outcome.interaction_id})\n"
+            f"(interaction {outcome.interaction_id}); "
+            "resume it with --approve or --reject REASON\n"
         )
     else:
         code = EXIT_INTERRUPTED
@@ -606,6 +668,17 @@ def _parser() -> argparse.ArgumentParser:
     _agent_options(run)
     run.add_argument(
         "--session", default="default", help="durable session key (default: default)"
+    )
+    decide = run.add_mutually_exclusive_group()
+    decide.add_argument(
+        "--approve",
+        action="store_true",
+        help="approve the session's suspended tool call instead of sending a message",
+    )
+    decide.add_argument(
+        "--reject",
+        metavar="REASON",
+        help="reject the session's suspended tool call, telling the model why",
     )
     run.add_argument("--json", action="store_true", help="print the result as JSON")
     run.add_argument("--no-reasoning", action="store_true", help="hide reasoning")

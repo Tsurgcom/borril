@@ -36,7 +36,7 @@ ANTHROPIC_API_KEY=... uv run --project sdk/python borril run sdk/python/examples
     "And what should I bring?" --session me --db borril.db --json
 ```
 
-`borril run` exits with 0 when the turn completed, 1 when it failed, 2 on a usage or configuration error, 3 when it is suspended awaiting approval or input, and 130 when interrupted.
+`borril run` exits with 0 when the turn completed, 1 when it failed, 2 on a usage or configuration error, 3 when it is suspended awaiting approval or input, and 130 when interrupted. Resolve a suspended turn with `--approve` or `--reject REASON` in place of the message.
 
 ## Streaming with a typed tool
 

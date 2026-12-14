@@ -11,9 +11,13 @@ import textwrap
 import unittest
 from pathlib import Path
 from typing import Optional
+from unittest import mock
 
 from test_borril_uds_e2e import BORRILD_BIN
 from test_terminal_and_repl import _anthropic_text, _anthropic_tool_use, _ThreadedMock
+
+from borril import Agent
+from borril.cli import UsageError, _Loaded, _prepare
 
 SDK_ROOT = Path(__file__).resolve().parents[1]
 FAKE_KEY = "sk-ant-doctor-test-6f1c2e9a7b"
@@ -205,16 +209,47 @@ class TestRun(unittest.TestCase):
         self.assertTrue(reply["code"])
         self.assertIn("turn failed", result.stderr)
 
-    def test_suspended_turn_exits_three(self) -> None:
+    def test_suspended_turn_exits_three_until_resolved(self) -> None:
         mock = self._mock(
-            [_anthropic_tool_use("toolu_c1", "delete_note", {"title": "taxes"})]
+            [
+                _anthropic_tool_use("toolu_c1", "delete_note", {"title": "taxes"}),
+                _anthropic_text("Deleted taxes."),
+            ]
         )
-        result = self._run(mock, "delete taxes", "--db", self.db)
+        session = ["--session", "s", "--db", self.db]
+        result = self._run(mock, "delete taxes", *session)
         self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn("⏸", result.stdout)
-        self.assertIn("suspended awaiting", result.stderr)
+        self.assertIn('⏸ Allow delete_note(title="taxes")?', result.stdout)
+        self.assertIn("resume it with --approve or --reject", result.stderr)
+
+        again = self._run(mock, "hello?", *session, "--json")
+        self.assertEqual(again.returncode, 3, again.stderr)
+        pending = json.loads(again.stdout)
+        self.assertEqual(pending["status"], "suspended")
+        self.assertEqual(pending["kind"], "tool_approval")
+        self.assertEqual(pending["payload"]["tool"], "delete_note")
+        self.assertEqual(len(mock.server.seen_bodies), 1)
+
+        both = self._run(mock, "hello?", *session, "--approve")
+        self.assertEqual(both.returncode, 2)
+        self.assertIn("either MESSAGE or --approve", both.stderr)
+
+        approved = self._run(mock, *session, "--approve")
+        self.assertEqual(approved.returncode, 0, approved.stderr)
+        self.assertIn('  ← {"deleted": "taxes"}', approved.stdout)
+        self.assertIn("Deleted taxes.", approved.stdout)
+        self.assertNotIn("hello?", json.dumps(mock.server.seen_bodies))
+
+        nothing = self._run(mock, *session, "--reject", "no")
+        self.assertEqual(nothing.returncode, 2)
+        self.assertIn("nothing awaiting a decision", nothing.stderr)
 
     def test_interrupt_cancels_the_turn_and_exits_130(self) -> None:
+        for whole_group in (False, True):
+            with self.subTest(whole_group=whole_group):
+                self._interrupt(whole_group)
+
+    def _interrupt(self, whole_group: bool) -> None:
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -230,13 +265,42 @@ class TestRun(unittest.TestCase):
             text=True,
             cwd=SDK_ROOT,
             env=_env(MOCK_URL=f"http://127.0.0.1:{port}"),
+            start_new_session=True,
         )
         conn, _ = listener.accept()
         self.addCleanup(conn.close)
-        proc.send_signal(signal.SIGINT)
+        if whole_group:
+            os.killpg(proc.pid, signal.SIGINT)
+        else:
+            proc.send_signal(signal.SIGINT)
         out, err = proc.communicate(timeout=30)
         self.assertEqual(proc.returncode, 130, err)
         self.assertEqual(json.loads(out)["status"], "interrupted")
+
+    def test_model_override_keeps_the_conversation(self) -> None:
+        mock = self._mock(
+            [_anthropic_text("Noted: Miso."), _anthropic_text("Miso, says Opus.")]
+        )
+        first = self._run(mock, "My cat is Miso.", "--session", "m", "--db", self.db)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second = self._run(
+            mock,
+            "What is my cat called?",
+            "--session",
+            "m",
+            "--db",
+            self.db,
+            "--model",
+            "anthropic_mock/claude-opus-4-5",
+            "--json",
+        )
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(
+            json.loads(second.stdout)["model"], "anthropic_mock/claude-opus-4-5"
+        )
+        self.assertEqual(mock.server.seen_bodies[0]["model"], "claude-sonnet-4-5")
+        self.assertEqual(mock.server.seen_bodies[1]["model"], "claude-opus-4-5")
+        self.assertIn("Noted: Miso.", json.dumps(mock.server.seen_bodies[1]))
 
     def test_usage_errors_exit_two(self) -> None:
         cases = [
@@ -293,6 +357,25 @@ class TestRun(unittest.TestCase):
         self.assertIn("My cat is Miso.", bodies[1])
         self.assertIn("Noted: your cat is Miso.", bodies[1])
         self.assertNotIn("Miso", bodies[2])
+
+
+class TestDatabaseOption(unittest.TestCase):
+    def test_borril_db_applies_only_to_agents_that_start_their_daemon(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = str(Path(tmp) / "agent.db")
+            path = Path(tmp) / "remote.py"
+            remote = Agent(model="m/x", socket=str(Path(tmp) / "none.sock"))
+            local = Agent(model="m/x", borrild_bin=BORRILD_BIN)
+            with mock.patch.dict(os.environ, {"BORRIL_DB": db}):
+                self.assertIsNone(
+                    _prepare(_Loaded(remote, "agent", path), db=None, model=None)
+                )
+                self.assertEqual(
+                    _prepare(_Loaded(local, "agent", path), db=None, model=None), db
+                )
+                with self.assertRaisesRegex(UsageError, "--db needs an Agent"):
+                    _prepare(_Loaded(remote, "agent", path), db=db, model=None)
+            self.assertEqual(remote.template_id, "remote_agent")
 
 
 class TestEntryPoints(unittest.TestCase):
