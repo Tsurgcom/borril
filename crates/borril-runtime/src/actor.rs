@@ -439,7 +439,10 @@ pub enum ActorCommand {
     },
 }
 
-pub(crate) fn turn_observer(instance_id: InstanceId, runtime: Weak<RuntimeInner>) -> HostEventObserver {
+pub(crate) fn turn_observer(
+    instance_id: InstanceId,
+    runtime: Weak<RuntimeInner>,
+) -> HostEventObserver {
     Arc::new(move |event: &HostEvent| {
         let Some(rt) = runtime.upgrade() else {
             return;
@@ -448,7 +451,8 @@ pub(crate) fn turn_observer(instance_id: InstanceId, runtime: Weak<RuntimeInner>
             rt.publish_proactive(proactive);
         }
         if let HostEvent::TurnFinished { turn_id, outcome } = event
-            && let Some(retry) = crate::schedules::retry_for_failed_turn(turn_id, outcome, now_epoch_ms())
+            && let Some(retry) =
+                crate::schedules::retry_for_failed_turn(turn_id, outcome, now_epoch_ms())
         {
             let store = rt.store.clone();
             rt.spawn_background_task(async move {

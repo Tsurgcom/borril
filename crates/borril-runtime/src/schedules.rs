@@ -2,9 +2,7 @@ use crate::actor::now_epoch_ms;
 use crate::context::ActorContext;
 use crate::proactive::is_proactive_schedule;
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
-use crate::store::{
-    BorrilStore, DueSchedule, Schedule, ScheduleCreator, ScheduleKind, StoreError,
-};
+use crate::store::{BorrilStore, DueSchedule, Schedule, ScheduleCreator, ScheduleKind, StoreError};
 use crate::tools::ToolHandler;
 use async_trait::async_trait;
 use borril_kernel::{
@@ -158,7 +156,8 @@ pub(crate) fn retry_for_failed_turn(
     if schedule_id.is_empty() || fire_count == 0 || fire_count > ONE_OFF_SCHEDULE_RETRIES {
         return None;
     }
-    let delay = duration_ms(ONE_OFF_SCHEDULE_RETRY_DELAY).saturating_mul(1 << (fire_count - 1).min(16));
+    let delay =
+        duration_ms(ONE_OFF_SCHEDULE_RETRY_DELAY).saturating_mul(1 << (fire_count - 1).min(16));
     Some(ScheduleRetry {
         schedule_id: schedule_id.to_string(),
         dispatch_id: format!("sched:{schedule_id}:{fire_count}"),

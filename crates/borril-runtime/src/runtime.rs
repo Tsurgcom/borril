@@ -6,9 +6,9 @@ use crate::actor::{
 use crate::builder::RuntimeBuilder;
 use crate::context::ActorContext;
 use crate::events::AgentEvent;
-use crate::proactive::ProactiveEvent;
 use crate::hooks::{HookHandler, HookSlot};
 use crate::plugin::{LoadedPlugin, Plugin, PluginInfo, expand_plugins, load_plugin};
+use crate::proactive::ProactiveEvent;
 use crate::session::Session;
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DurableEventRecord, GcStats, InstanceInspection,

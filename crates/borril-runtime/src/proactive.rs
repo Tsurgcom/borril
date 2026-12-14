@@ -279,7 +279,8 @@ pub(crate) fn resolve_zone(name: Option<&str>, at_ms: u64) -> Result<ZoneOffset,
     let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
         return Ok(ZoneOffset::utc());
     };
-    let tz = jiff::tz::TimeZone::get(name).map_err(|e| format!("unknown time zone '{name}': {e}"))?;
+    let tz =
+        jiff::tz::TimeZone::get(name).map_err(|e| format!("unknown time zone '{name}': {e}"))?;
     let at = jiff::Timestamp::from_millisecond(i64::try_from(at_ms).unwrap_or(i64::MAX))
         .map_err(|e| format!("time out of range: {e}"))?;
     let seconds = tz.to_offset(at).seconds();
@@ -290,8 +291,8 @@ pub(crate) fn resolve_zone(name: Option<&str>, at_ms: u64) -> Result<ZoneOffset,
 }
 
 fn local_day_and_time(now_ms: u64, zone: &ZoneOffset) -> (i64, ClockTime) {
-    let local_ms = i64::try_from(now_ms).unwrap_or(i64::MAX)
-        + i64::from(zone.utc_offset_minutes) * 60_000;
+    let local_ms =
+        i64::try_from(now_ms).unwrap_or(i64::MAX) + i64::from(zone.utc_offset_minutes) * 60_000;
     let day = local_ms.div_euclid(MS_PER_DAY);
     let minute = local_ms.rem_euclid(MS_PER_DAY) / 60_000;
     let time = ClockTime::new((minute / 60) as u8, (minute % 60) as u8)
@@ -385,7 +386,11 @@ impl RuntimeInner {
             .remove(schedule_id);
     }
 
-    pub(crate) async fn deliver_proactive_firing(self: &Arc<Self>, firing: DueSchedule, now_ms: u64) {
+    pub(crate) async fn deliver_proactive_firing(
+        self: &Arc<Self>,
+        firing: DueSchedule,
+        now_ms: u64,
+    ) {
         if !self.try_begin_proactive(&firing.schedule_id) {
             return;
         }
@@ -396,7 +401,7 @@ impl RuntimeInner {
                 firing.instance_id.canonical(),
                 firing.fire_count
             );
-            inner
+            let outcome = inner
                 .run_proactive_check(&firing.instance_id, now_ms, dispatch_id, true)
                 .await;
             if let Err(error) = inner
@@ -407,6 +412,10 @@ impl RuntimeInner {
                 tracing::warn!(%error, schedule_id = %firing.schedule_id, "proactive firing not acknowledged");
             }
             inner.end_proactive(&firing.schedule_id);
+            inner.publish_proactive(ProactiveEvent::Checked {
+                instance_id: firing.instance_id,
+                outcome,
+            });
         });
     }
 
@@ -428,10 +437,6 @@ impl RuntimeInner {
                 tracing::debug!(instance_id = %instance_id.canonical(), outcome = ?other, "proactive check finished");
             }
         }
-        self.publish_proactive(ProactiveEvent::Checked {
-            instance_id: instance_id.clone(),
-            outcome: outcome.clone(),
-        });
         outcome
     }
 
@@ -456,8 +461,10 @@ impl RuntimeInner {
             }
             return skipped(ProactiveSkip::Disabled);
         };
-        let zone = match resolve_zone(self.instance_timezone(instance_id, &template).as_deref(), now_ms)
-        {
+        let zone = match resolve_zone(
+            self.instance_timezone(instance_id, &template).as_deref(),
+            now_ms,
+        ) {
             Ok(zone) => zone,
             Err(error) => return ProactiveOutcome::Failed { error },
         };
@@ -478,10 +485,18 @@ impl RuntimeInner {
                             error: "the store does not keep proactive schedules".into(),
                         };
                     }
-                    Err(error) => return ProactiveOutcome::Failed { error: error.to_string() },
+                    Err(error) => {
+                        return ProactiveOutcome::Failed {
+                            error: error.to_string(),
+                        };
+                    }
                 }
             }
-            Err(error) => return ProactiveOutcome::Failed { error: error.to_string() },
+            Err(error) => {
+                return ProactiveOutcome::Failed {
+                    error: error.to_string(),
+                };
+            }
         };
         if uses_today(&schedule, day) >= u64::from(settings.max_per_day) {
             return skipped(ProactiveSkip::DailyLimit);
@@ -502,7 +517,9 @@ impl RuntimeInner {
             .await;
         drop(reply);
         if let Err(error) = sent {
-            return ProactiveOutcome::Failed { error: error.to_string() };
+            return ProactiveOutcome::Failed {
+                error: error.to_string(),
+            };
         }
         let prep = match reply_rx.await {
             Ok(prep) => prep,
@@ -575,7 +592,11 @@ impl RuntimeInner {
             Err(StoreError::IdempotencyConflict { .. }) => {
                 return skipped(ProactiveSkip::Busy);
             }
-            Err(error) => return ProactiveOutcome::Failed { error: error.to_string() },
+            Err(error) => {
+                return ProactiveOutcome::Failed {
+                    error: error.to_string(),
+                };
+            }
         };
         if let Err(error) = self.wake_instance(instance_id).await {
             tracing::warn!(%error, instance_id = %instance_id.canonical(), "proactive turn queued but the instance did not wake");
@@ -675,8 +696,14 @@ impl BorrilRuntime {
         now_ms: u64,
     ) -> Result<ProactiveOutcome, RuntimeError> {
         let inner = self.inner();
-        if inner.template_spec(&instance_id.template_id).await.is_none() {
-            return Err(RuntimeError::UnknownTemplate(instance_id.template_id.clone()));
+        if inner
+            .template_spec(&instance_id.template_id)
+            .await
+            .is_none()
+        {
+            return Err(RuntimeError::UnknownTemplate(
+                instance_id.template_id.clone(),
+            ));
         }
         let schedule_id = proactive_schedule_id(instance_id);
         if !inner.try_begin_proactive(&schedule_id) {
@@ -693,6 +720,10 @@ impl BorrilRuntime {
             .run_proactive_check(instance_id, now_ms, dispatch_id, false)
             .await;
         inner.end_proactive(&schedule_id);
+        inner.publish_proactive(ProactiveEvent::Checked {
+            instance_id: instance_id.clone(),
+            outcome: outcome.clone(),
+        });
         Ok(outcome)
     }
 }

@@ -563,4 +563,17 @@ impl Session {
     pub async fn timezone(&self) -> Result<String, RuntimeError> {
         self.runtime.timezone(&self.instance_id).await
     }
+
+    /// Runs a proactive check for this session now, outside its schedule.
+    ///
+    /// See [`BorrilRuntime::check_proactive`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::UnknownTemplate`] if the agent is not registered.
+    pub async fn check_proactive(
+        &self,
+    ) -> Result<crate::proactive::ProactiveOutcome, RuntimeError> {
+        self.runtime.check_proactive(&self.instance_id).await
+    }
 }
