@@ -13,8 +13,8 @@ use std::{env, fs};
 
 type Res<T> = Result<T, Box<dyn Error>>;
 
-const RSS_SOFT_LIMIT_KB: u64 = 1_200 * 1024;
-const RSS_HARD_LIMIT_KB: u64 = 1_400 * 1024;
+const RSS_SOFT_LIMIT_KB: u64 = 2_500 * 1024;
+const RSS_HARD_LIMIT_KB: u64 = 2_800 * 1024;
 const MIN_AVAILABLE_MB: u64 = 2_000;
 const MIN_DISK_FREE_MB: u64 = 3_000;
 const TOKEN: &str = "word ";
@@ -1207,7 +1207,7 @@ fn main() -> Res<()> {
     START.get_or_init(Instant::now);
     let args: Vec<String> = env::args().skip(1).collect();
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(4)
         .enable_all()
         .build()?;
     if let [cmd, db, window] = args.as_slice()
