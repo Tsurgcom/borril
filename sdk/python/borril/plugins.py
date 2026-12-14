@@ -162,8 +162,29 @@ class Plugin:
             "instructions": self.instructions,
         }
 
+    def _same_as(self, other: "Plugin") -> bool:
+        return (
+            self.to_wire() == other.to_wire()
+            and self.skills == other.skills
+            and self.pinned_skills == other.pinned_skills
+            and [_tool_definition(t) for t in self.tools]
+            == [_tool_definition(t) for t in other.tools]
+        )
+
     def __repr__(self) -> str:
         return f"Plugin({self.name!r}, tools={[t.name for t in self.tools]!r})"
+
+
+def _tool_definition(t: Tool) -> tuple[Any, ...]:
+    return (
+        t.name,
+        t.description,
+        t.params_schema,
+        t.trust,
+        t.deferred,
+        t.timeout_ms,
+        t.approval,
+    )
 
 
 def resolve_plugins(entries: Sequence[PluginSource]) -> list[str | Plugin]:

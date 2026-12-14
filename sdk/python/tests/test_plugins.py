@@ -187,6 +187,12 @@ class TestPluginDefinitions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve_plugins(["sandbox", "sandbox"])
 
+            client = BorrilClient.local(borrild_bin=BORRILD_BIN)
+            client.add_plugin(Plugin.from_path(root))
+            client.add_plugin(Plugin.from_path(root))
+            with self.assertRaises(ValueError):
+                client.add_plugin(Plugin("notes", instructions="Something else."))
+
             explicit = Path(tmp) / "explicit"
             explicit.mkdir()
             (explicit / "plugin.py").write_text(

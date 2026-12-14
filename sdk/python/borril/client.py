@@ -358,7 +358,8 @@ class BorrilClient:
         """Adds a plugin to register with the daemon on connect.
 
         Its tools and skills are added to the client as well. Adding the same
-        plugin object again does nothing.
+        plugin again does nothing, including an equal one loaded separately,
+        such as the same directory passed to two agents.
 
         Args:
             plugin: The plugin. Templates enable it by `plugin.name`.
@@ -368,7 +369,7 @@ class BorrilClient:
                 added.
         """
         existing = self._plugins.get(plugin.name)
-        if existing is plugin:
+        if existing is plugin or (existing is not None and existing._same_as(plugin)):
             return
         if existing is not None:
             raise ValueError(
