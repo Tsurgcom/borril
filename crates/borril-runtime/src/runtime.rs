@@ -1378,8 +1378,11 @@ impl BorrilRuntime {
     ///
     /// Each plugin's tools join the template's tools, its skills join the template's skills
     /// and its instructions are appended to the persona, in the order the plugins are listed.
-    /// Its hooks run for instances of this template only. The result is fixed for this
-    /// template version: registering a plugin again later doesn't change it.
+    /// Its hooks run for instances of this template only.
+    ///
+    /// Registering a template under an id that is already registered replaces it atomically.
+    /// Instances loaded afterwards use the new registration, while loaded instances keep the
+    /// one they started with, tools and approval policies included, until they hibernate.
     ///
     /// # Errors
     ///
