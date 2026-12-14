@@ -433,7 +433,8 @@ class Agent:
         skills: Skills the model loads on demand with the built-in
             `load_skill` tool. Each entry is a `Skill`, a path to a skill
             directory containing `SKILL.md`, or a path to a directory of
-            skill directories.
+            skill directories. Only `SKILL.md` is sent to the daemon; files
+            under `assets/` or `references/` are not available to the model.
         pinned_skills: Skills whose instructions are always in the prompt.
             Takes the same entries as `skills`. A skill listed in both is
             pinned.
@@ -543,6 +544,17 @@ class Agent:
             )
 
     async def start(self) -> "Agent":
+        """Connects to the daemon and registers the agent.
+
+        Registers the agent's providers, tools and skills, then creates its
+        template. `async with Agent(...)` calls this for you.
+
+        Returns:
+            The agent itself.
+
+        Raises:
+            BorrilRpcError: The daemon rejected a tool, skill or the template.
+        """
         for prov in self._providers:
             self.client.add_provider(prov)
         for t in self.tools:

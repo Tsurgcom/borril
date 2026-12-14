@@ -64,8 +64,9 @@ class Skill:
 
         `SKILL.md` starts with YAML frontmatter between `---` lines holding
         `name` and `description`, followed by the Markdown instructions.
-        Other frontmatter keys are ignored. The rules match Borril's Rust
-        loader, so one skill directory works for every host.
+        Other frontmatter keys are ignored. The name, description and size
+        limits match Borril's Rust loader. The frontmatter parser handles
+        plain, quoted and block scalars but is not a full YAML parser.
 
         Only `SKILL.md` is read. Files under `assets/` or `references/` are
         not sent to the daemon, so the instructions must not depend on them.
@@ -118,8 +119,9 @@ class Skill:
         """Reads every skill at a path.
 
         Args:
-            path: A skill directory containing `SKILL.md`, or a directory
-                whose subdirectories are skill directories.
+            path: A skill directory containing `SKILL.md`, its `SKILL.md`
+                file, or a directory whose subdirectories are skill
+                directories.
 
         Returns:
             The skills, sorted by directory name.
@@ -129,7 +131,7 @@ class Skill:
             OSError: A file cannot be read.
         """
         root = Path(path)
-        if (root / "SKILL.md").is_file():
+        if root.is_file() or (root / "SKILL.md").is_file():
             return [cls.from_path(root)]
         if not root.is_dir():
             raise ValueError(f"{root}: not a skill directory")
@@ -220,7 +222,12 @@ def _parse_frontmatter(lines: list[str], file: Path) -> dict[str, str]:
             raise ValueError(f"{file}: invalid frontmatter line {line!r}")
         value = value.strip()
         entries.append((key.strip(), [value] if value else []))
-    return {key: _scalar(parts) for key, parts in entries}
+    fields = {key: _scalar(parts) for key, parts in entries}
+    for key, parts in entries:
+        plain = parts and parts[0][:1] not in ("'", '"', "|", ">")
+        if key in ("name", "description") and plain and ": " in fields[key]:
+            raise ValueError(f"{file}: quote the {key} value, it contains ': '")
+    return fields
 
 
 def _scalar(parts: list[str]) -> str:

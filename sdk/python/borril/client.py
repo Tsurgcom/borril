@@ -117,6 +117,17 @@ def _find_borrild_bin(explicit: Optional[str | Path] = None) -> Path:
 
 
 class ToolGroup:
+    """Tools registered under a shared name prefix.
+
+    Created with `BorrilClient.tool_group(prefix)`. Each tool is named
+    `<prefix>_<name>`, and the group can be listed in a template's
+    `allowed_tools` to allow all of its tools.
+
+    Attributes:
+        prefix: The name prefix, without a trailing separator.
+        tool_names: Full names of the tools registered so far.
+    """
+
     def __init__(self, client: "BorrilClient", prefix: str) -> None:
         self._client = client
         self.prefix = prefix.strip().rstrip("_.")

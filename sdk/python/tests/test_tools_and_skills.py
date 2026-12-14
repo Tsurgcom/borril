@@ -192,6 +192,24 @@ class TestToolDescriptions(unittest.TestCase):
             sorted(client._tools), ["notes_add", "notes_drop", "ping", "wipe"]
         )
 
+    def test_rewrapping_a_tool_keeps_its_settings(self) -> None:
+        @tool(approval=True, concurrency=Concurrency.EXCLUSIVE, timeout_ms=1_000)
+        def purge(scope: str) -> str:
+            """Purge cached data."""
+            return scope
+
+        client = BorrilClient("/nonexistent.sock")
+        self.assertIs(client.tool(purge), purge)
+        grouped = client.tool_group("cache").tool(purge)
+        renamed = tool(name="purge_all")(purge)
+        for wrapped in (grouped, renamed):
+            self.assertTrue(wrapped.approval)
+            self.assertEqual(wrapped.concurrency, "exclusive")
+            self.assertEqual(wrapped.timeout_ms, 1_000)
+            self.assertEqual(wrapped.description, "Purge cached data.")
+        self.assertEqual(grouped.name, "cache_purge")
+        self.assertEqual(renamed.name, "purge_all")
+
 
 class TestToolInvocation(unittest.IsolatedAsyncioTestCase):
     async def test_sync_and_async_tools_with_and_without_context(self) -> None:
@@ -270,6 +288,9 @@ class TestSkillFiles(unittest.TestCase):
 
         self.assertEqual([s.name for s in Skill.discover(self.root)], ["alpha", "beta"])
         self.assertEqual([s.name for s in Skill.discover(self.root / "beta")], ["beta"])
+        self.assertEqual(
+            [s.name for s in Skill.discover(self.root / "beta" / "SKILL.md")], ["beta"]
+        )
         with self.assertRaisesRegex(ValueError, "no SKILL.md"):
             Skill.discover(self.root / "not-a-skill")
 
@@ -279,6 +300,7 @@ class TestSkillFiles(unittest.TestCase):
             "Upper": ("name: Upper\ndescription: D.", "Body."),
             "no-desc": ("name: no-desc", "Body."),
             "empty-body": ("name: empty-body\ndescription: D.", "\n"),
+            "colon": ("name: colon\ndescription: Use when: asked.", "Body."),
         }
         for dirname, (frontmatter, body) in cases.items():
             with self.subTest(dirname):

@@ -605,7 +605,8 @@ def tool(fn: Optional[Callable[..., Any]] = None, **options: Any) -> Any:
     describes each parameter. Both sync and async functions work.
 
     Args:
-        fn: The function, when used as a bare `@tool`.
+        fn: The function, when used as a bare `@tool`. Passing an existing
+            `Tool` keeps its settings and applies only the given options.
         **options: Keyword options of `Tool`: `name`, `description`,
             `params_schema`, `concurrency`, `trust`, `deferred`, `timeout_ms`
             and `approval`.
@@ -631,8 +632,20 @@ def tool(fn: Optional[Callable[..., Any]] = None, **options: Any) -> Any:
     """
 
     def wrap(target: Callable[..., Any]) -> Tool:
-        if isinstance(target, Tool):
-            target = target.fn
-        return Tool(target, **options)
+        if not isinstance(target, Tool):
+            return Tool(target, **options)
+        if not options:
+            return target
+        settings = {
+            "name": target.name,
+            "description": target.description,
+            "params_schema": target.params_schema,
+            "concurrency": target.concurrency,
+            "trust": target.trust,
+            "deferred": target.deferred,
+            "timeout_ms": target.timeout_ms,
+            "approval": target.approval,
+        }
+        return Tool(target.fn, **{**settings, **options})
 
     return wrap(fn) if fn is not None else wrap
