@@ -7,11 +7,11 @@ use crate::wire::{
     WireError, WireFrame, negotiate_protocol_version, parse_instance_id, read_frame_with_timeout,
     write_frame,
 };
-use borril_kernel::{ActiveHours, ProactiveSettings, TimeSettings};
 use borril_kernel::{
-    BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart, CoreProfileSchema, DenialSource,
-    HostEvent, InstanceId, ModelPolicy, ModelRef, PortSpec, ReasoningEffort, ResumeDecision,
-    SkillSummary, StreamMode, TemplateSpec, ToolSpec, TrustLevel, TurnOutcome,
+    ActiveHours, BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart, CoreProfileSchema,
+    DenialSource, HostEvent, InstanceId, ModelPolicy, ModelRef, PortSpec, ProactiveSettings,
+    ReasoningEffort, ResumeDecision, SkillSummary, StreamMode, TemplateSpec, TimeSettings,
+    ToolSpec, TrustLevel, TurnOutcome,
 };
 use borril_providers::{
     AnthropicConfig, AnthropicMessagesProvider, ModelPricing, ModelProvider, OpenAiCompatConfig,
@@ -22,8 +22,9 @@ use borril_runtime::skills::{
 };
 use borril_runtime::{
     BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, NewSchedule, Plugin,
-    PluginRegistrar, RuntimeError, SequencedHostEvent, StoreError, TextDeltaEvent, ToolHandler,
-    TraceQuery, VaultEntry, canonical_timezone, scheduling_tool_specs,
+    PluginRegistrar, ProactiveEvent, ProactiveOutcome, RuntimeError, SequencedHostEvent,
+    StoreError, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry, canonical_timezone,
+    is_proactive_turn, scheduling_tool_specs,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -899,6 +900,7 @@ async fn handle_request(
         "schedule.list" => (handle_schedule_list(state, params).await, None),
         "schedule.cancel" => (handle_schedule_cancel(state, params).await, None),
         "instance.set_timezone" => (handle_set_timezone(state, params).await, None),
+        "proactive.check" => (handle_proactive_check(state, params).await, None),
         other => (Err(RpcError::method_not_found(other)), None),
     }
 }
@@ -1001,6 +1003,7 @@ async fn handle_hello(
             "ownership_routing": true,
             "stdio": true,
             "schedules": true,
+            "proactive": true,
         },
     }))
 }
@@ -2416,6 +2419,23 @@ async fn handle_schedule_list(state: &DaemonState, params: Value) -> Result<Valu
     Ok(json!({ "schedules": schedules }))
 }
 
+async fn handle_proactive_check(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: ScheduleTargetParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = schedule_instance(&p.template_id, &p.key)?;
+    let outcome = state
+        .runtime
+        .check_proactive(&id)
+        .await
+        .map_err(|e| match e {
+            RuntimeError::UnknownTemplate(_) => RpcError::validation(e.to_string()),
+            other => RpcError::internal(other.to_string()),
+        })?;
+    let mut out = serde_json::to_value(&outcome).map_err(|e| RpcError::internal(e.to_string()))?;
+    out["instance_id"] = json!(id.canonical());
+    Ok(out)
+}
+
 async fn handle_schedule_cancel(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
     let p: ScheduleTargetParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
@@ -2733,6 +2753,17 @@ async fn handle_events_since(state: &DaemonState, params: Value) -> Result<Value
         .await
         .map_err(|e| RpcError::internal(e.to_string()))?;
     let latest_seq = events.last().map(|e| e.event_seq).unwrap_or(p.after_seq);
+    let events: Vec<Value> = events
+        .into_iter()
+        .map(|record| {
+            let proactive = is_proactive_turn(&record.turn_id);
+            let mut out = json!(record);
+            if proactive {
+                out["proactive"] = json!(true);
+            }
+            out
+        })
+        .collect();
     Ok(json!({
         "events": events,
         "latest_seq": latest_seq,
@@ -3860,6 +3891,23 @@ fn format_host_event(
     model_info: Option<&(String, String)>,
     pricing: &borril_providers::PricingRegistry,
 ) -> (&'static str, Value) {
+    let proactive = is_proactive_turn(host_event_turn_id(&ev));
+    let (method, mut payload) =
+        format_host_event_fields(instance_id, ev, event_seq, stream_seq, model_info, pricing);
+    if proactive {
+        payload["proactive"] = json!(true);
+    }
+    (method, payload)
+}
+
+fn format_host_event_fields(
+    instance_id: &str,
+    ev: HostEvent,
+    event_seq: u64,
+    stream_seq: u64,
+    model_info: Option<&(String, String)>,
+    pricing: &borril_providers::PricingRegistry,
+) -> (&'static str, Value) {
     let compute_cost = |usage: &borril_kernel::TokenUsage| {
         model_info
             .map(|(prov, model)| pricing.calculate(prov, model, usage))
@@ -4042,4 +4090,87 @@ fn format_host_event(
             ),
         },
     }
+}
+
+pub(crate) fn spawn_proactive_forwarder(state: &Arc<DaemonState>) {
+    let mut feed = state.runtime.subscribe_proactive();
+    let shutdown = state.daemon_shutdown.clone();
+    let weak = Arc::downgrade(state);
+    state.tasks.spawn(async move {
+        loop {
+            let event = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                event = feed.recv() => event,
+            };
+            let Some(event) = event else {
+                break;
+            };
+            let Some(state) = weak.upgrade() else {
+                break;
+            };
+            forward_proactive_event(&state, event).await;
+        }
+    });
+}
+
+async fn forward_proactive_event(state: &DaemonState, event: ProactiveEvent) {
+    let instance_id = event.instance_id().clone();
+    let canonical = instance_id.canonical();
+    let (method, mut payload) = match event {
+        ProactiveEvent::Checked {
+            outcome: ProactiveOutcome::Failed { error },
+            ..
+        } => ("proactive.check_failed", json!({ "error": error })),
+        ProactiveEvent::Checked { .. } => return,
+        ProactiveEvent::TurnStarted { turn_id, .. } => {
+            ("proactive.turn_started", json!({ "turn_id": turn_id }))
+        }
+        ProactiveEvent::TurnSuspended {
+            turn_id,
+            interaction,
+            ..
+        } => (
+            "proactive.turn_suspended",
+            json!({ "turn_id": turn_id, "interaction": interaction }),
+        ),
+        ProactiveEvent::TurnFinished {
+            turn_id, outcome, ..
+        } => {
+            let model_info = state
+                .runtime
+                .template_primary_model(&instance_id.template_id)
+                .await;
+            let (finished, mut fields) = format_host_event_fields(
+                &canonical,
+                HostEvent::TurnFinished { turn_id, outcome },
+                0,
+                0,
+                model_info.as_ref(),
+                state.runtime.pricing(),
+            );
+            fields["outcome"] = json!(finished.trim_start_matches("turn."));
+            if let Some(obj) = fields.as_object_mut() {
+                obj.remove("event_seq");
+                obj.remove("stream_seq");
+            }
+            ("proactive.turn_finished", fields)
+        }
+    };
+    payload["instance_id"] = json!(canonical);
+    payload["template_id"] = json!(instance_id.template_id);
+    payload["key"] = json!(instance_id.key);
+    payload["proactive"] = json!(true);
+    let Ok(peer) = state
+        .hub
+        .resolve_template_peer(&instance_id.template_id)
+        .await
+    else {
+        eprintln!("borrild warning: no host is connected to receive {method} for {canonical}");
+        return;
+    };
+    state
+        .hub
+        .notify_peer_reliable(peer.conn_id, method, payload)
+        .await;
 }

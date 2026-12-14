@@ -107,6 +107,7 @@ pub async fn run_daemon_with_config(
     ));
     state.load_configured_wasm_plugins().await?;
     state.install_hook_router().await;
+    server::spawn_proactive_forwarder(&state);
 
     let conn_shutdown = CancellationToken::new();
     let conn_sem = Arc::new(Semaphore::new(max_conns));
@@ -182,6 +183,7 @@ where
     ));
     state.load_configured_wasm_plugins().await?;
     state.install_hook_router().await;
+    server::spawn_proactive_forwarder(&state);
 
     let conn_shutdown = shutdown.child_token();
     serve_connection(reader, writer, state.clone(), conn_shutdown).await;

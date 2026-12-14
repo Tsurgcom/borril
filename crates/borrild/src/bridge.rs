@@ -235,6 +235,19 @@ impl PeerRpcHub {
         }
     }
 
+    pub async fn resolve_template_peer(
+        &self,
+        template_id: &str,
+    ) -> Result<PeerConnection, RpcError> {
+        let owner = self.template_owners.read().await.get(template_id).cloned();
+        if let Some(owner) = owner
+            && let Ok(peer) = self.resolve_owner_peer(&owner).await
+        {
+            return Ok(peer);
+        }
+        self.resolve_default_host_peer().await
+    }
+
     pub async fn record_gate_owner(&self, gate_key: String, owner: OwnerRef) {
         self.gate_owners.write().await.insert(gate_key, owner);
     }
