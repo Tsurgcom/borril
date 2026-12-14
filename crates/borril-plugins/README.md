@@ -286,7 +286,8 @@ instance memory. [`WasmLimits`] bounds each call:
 | Calls of the plugin running at once | 4 | 1 to 256 | `--wasm-max-concurrency N` | `max_concurrency=` | `max_concurrent_calls` |
 
 The flags set the daemon's defaults. `registry.load_wasm_plugin {path, limits}` overrides
-any of them for one plugin, and its reply reports the limits in effect:
+any of them for one plugin, and its reply reports the plugin's `name`, `digest`,
+`abi_version`, the `limits` in effect and whether the load `changed` anything:
 
 ```python
 convert = WasmPlugin("./plugins/convert.wasm", fuel=50_000_000, timeout=2, memory_mb=16)
@@ -296,9 +297,29 @@ agent = Agent(model=..., plugins=[convert])
 `borrild` rejects limits outside those bounds with [`WasmLimits::validate`]; Rust hosts can
 set any limits with [`WasmPlugin::from_bytes_with_limits`] or [`WasmPlugin::limits`].
 Loading reads the manifest under the plugin's own limits, so a module that can't start
-within them fails to load instead of failing every call. Loaded plugins are immutable:
-loading a module that is already loaded, from any path, with the same effective limits
-does nothing, and with other limits is an error until the daemon restarts.
+within them fails to load instead of failing every call.
+
+### Versions
+
+A loaded plugin is immutable, so a changed one is a new version. When `borrild` loads a
+module, at startup with `--plugin` or with `registry.load_wasm_plugin`, it compares the
+module's SHA-256 and its effective limits with the current version of the plugin its
+manifest names:
+
+- The same module with the same limits, from any path, changes nothing, and the reply has
+  `"changed": false`.
+- A different module, or the same one with other limits, becomes the new current version
+  through [`BorrilRuntime::replace_plugin`](borril_runtime::BorrilRuntime::replace_plugin),
+  and the reply has `"changed": true`. Templates registered afterwards enable the new
+  version. Templates registered before, and the instances loaded from them, keep theirs, so
+  a running turn never changes plugin version midway. An old version is freed when the
+  last template and instance using it let go.
+- A name that belongs to a built-in plugin, such as `sandbox`, or to a host plugin is an
+  error: a module only replaces an earlier WebAssembly version of its plugin.
+
+The Python SDK sends the module again whenever an agent starts or
+`BorrilClient.load_wasm_plugin` is called, so rebuilding a `.wasm` file and starting an
+agent picks up the new version.
 
 The limits cover the whole call, including the module's start function, which runs at the
 beginning of every call. Cancelling the turn stops a running call. A trap, a panic, an

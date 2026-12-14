@@ -879,8 +879,13 @@ class BorrilClient:
     ) -> WasmPlugin:
         """Loads a WebAssembly plugin into the connected daemon.
 
-        Loading the same module again with the same limits, from any path,
-        does nothing. The plugin is loaded again after a reconnect.
+        The daemon compares the module's content and limits with the
+        loaded version of the plugin its manifest names. The same content
+        and limits, from any path, change nothing. Anything else becomes a
+        new version of the plugin, which templates registered afterwards
+        use, such as agents started after this call; agents already
+        started keep the version they were registered with. The plugin is
+        loaded again after a reconnect.
 
         Args:
             plugin: A `WasmPlugin` or the path to a `.wasm` file.
@@ -891,15 +896,10 @@ class BorrilClient:
 
         Raises:
             BorrilRpcError: The file cannot be read, is not a valid plugin,
-                a different plugin already has its name, the same module is
-                already loaded with other limits, or a limit is out of
-                bounds.
+                a built-in or host plugin already has its name, or a limit is
+                out of bounds.
         """
         wasm = plugin if isinstance(plugin, WasmPlugin) else WasmPlugin(plugin)
-        known = self._wasm_plugins.get(wasm.path)
-        if known is not None and known.name is not None and known.limits == wasm.limits:
-            wasm.name = known.name
-            return wasm
         await self._send_load_wasm_plugin(wasm)
         self._wasm_plugins[wasm.path] = wasm
         return wasm

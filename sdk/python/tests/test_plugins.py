@@ -443,7 +443,7 @@ class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
             )
             await first.start()
             await second.start()
-            self.assertEqual(sent.count("registry.load_wasm_plugin"), 1)
+            self.assertEqual(sent.count("registry.load_wasm_plugin"), 2)
             self.assertEqual(first.plugins[0].name, "unit-convert")
             self.assertEqual(second.plugins[0].name, "unit-convert")
 
@@ -477,6 +477,8 @@ class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
             [
                 tool_use("toolu_l", "list_units", {}),
                 text_reply("Too many units."),
+                tool_use("toolu_m", "list_units", {}),
+                text_reply("Plenty of units."),
             ]
         )
         await mock_llm.start()
@@ -522,11 +524,21 @@ class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
             )
             await client.load_wasm_plugin(same)
             self.assertEqual(same.name, "unit-convert")
-            self.assertEqual(sent.count("registry.load_wasm_plugin"), 1)
 
-            with self.assertRaises(BorrilRpcError) as other:
-                await client.load_wasm_plugin(WasmPlugin(WASM_FIXTURE))
-            self.assertIn("other limits", str(other.exception))
+            relaxed = await client.load_wasm_plugin(WasmPlugin(WASM_FIXTURE))
+            self.assertEqual(relaxed.name, "unit-convert")
+            self.assertEqual(sent.count("registry.load_wasm_plugin"), 3)
+            later = Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                plugins=[WasmPlugin(WASM_FIXTURE)],
+                client=client,
+            )
+            await later.start()
+            reply = await later.run("Which units now?")
+            self.assertEqual(reply.text, "Plenty of units.")
+            units = json.dumps(tool_results(mock_llm.seen_bodies[3])["toolu_m"])
+            self.assertIn("km", units)
+            self.assertNotIn("byte limit", units)
             with self.assertRaises(BorrilRpcError) as absurd:
                 await client.load_wasm_plugin(WasmPlugin(WASM_FIXTURE, fuel=10**15))
             self.assertIn("fuel must be between", str(absurd.exception))

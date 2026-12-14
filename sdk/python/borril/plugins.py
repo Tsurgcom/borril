@@ -194,9 +194,10 @@ class WasmPlugin:
     `Agent(plugins=["./plugins/convert.wasm"])` creates one for you: any
     path ending in `.wasm` is a WebAssembly plugin. Create one yourself to
     change the limits each call runs under. A limit left as `None` takes
-    the daemon's default, set with its `--wasm-*` flags. Loaded plugins are
-    immutable, so loading the same module again with other limits fails
-    until the daemon restarts.
+    the daemon's default, set with its `--wasm-*` flags. Each load sends
+    the module again, so an edited module, or the same one with other
+    limits, becomes a new version of the plugin for agents started
+    afterwards; agents already started keep theirs.
 
     Args:
         path: The `.wasm` file. It is resolved to an absolute path here,

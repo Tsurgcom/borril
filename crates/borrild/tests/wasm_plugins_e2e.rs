@@ -59,8 +59,9 @@ fn spin_module(dir: &Path) -> PathBuf {
     path
 }
 
-fn same_name_other_module(dir: &Path) -> PathBuf {
-    let manifest = r#"{"name":"unit-convert","tools":[{"name":"noop"}]}"#;
+fn named_module(dir: &Path, name: &str, reply: &str) -> PathBuf {
+    let manifest = format!(r#"{{"name":"{name}","tools":[{{"name":"which"}}]}}"#);
+    let reply = format!(r#"{{"ok":"{reply}"}}"#);
     let wasm = wat::parse_str(format!(
         r#"(module
   (memory (export "memory") 1)
@@ -69,12 +70,15 @@ fn same_name_other_module(dir: &Path) -> PathBuf {
   (func (export "borril_alloc") (param i32) (result i32) (i32.const 1024))
   (func (export "borril_free") (param i32 i32))
   (func (export "borril_manifest") (result i64) (i64.or (i64.shl (i64.const 16) (i64.const 32)) (i64.const {})))
-  (func (export "borril_call") (param i32 i32 i32 i32) (result i64) (i64.const 0)))"#,
+  (data (i32.const 2048) "{}")
+  (func (export "borril_call") (param i32 i32 i32 i32) (result i64) (i64.or (i64.shl (i64.const 2048) (i64.const 32)) (i64.const {}))))"#,
         manifest.replace('"', "\\\""),
-        manifest.len()
+        manifest.len(),
+        reply.replace('"', "\\\""),
+        reply.len(),
     ))
     .unwrap();
-    let path = dir.join("impostor.wasm");
+    let path = dir.join(format!("{name}-{}.wasm", Uuid::new_v4().simple()));
     std::fs::write(&path, wasm).unwrap();
     path
 }
@@ -134,7 +138,7 @@ async fn plugin_flag_loads_a_wasm_plugin_at_startup() {
     .await
     .unwrap();
     assert_eq!(again["name"], "unit-convert");
-    assert_eq!(again["loaded"], false);
+    assert_eq!(again["changed"], false);
     assert_eq!(again["abi_version"], 2);
     assert_eq!(
         again["limits"],
@@ -155,8 +159,26 @@ async fn plugin_flag_loads_a_wasm_plugin_at_startup() {
         json!({"path": FIXTURE, "limits": {"max_concurrent_calls": 2}}),
     )
     .await
+    .unwrap();
+    assert_eq!(other["changed"], true, "other limits load a new version");
+    assert_eq!(other["limits"]["max_concurrent_calls"], 2);
+    let dir = std::env::temp_dir().join(format!("borrild-wasm-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let builtin = rpc(
+        &mut stdout,
+        &mut stdin,
+        5,
+        "registry.load_wasm_plugin",
+        json!({"path": named_module(&dir, "sandbox", "x")}),
+    )
+    .await
     .unwrap_err();
-    assert!(other.message.contains("other limits"), "{}", other.message);
+    assert!(
+        builtin.message.contains("'sandbox' is already registered"),
+        "built-in plugins are never replaced: {}",
+        builtin.message
+    );
+    let _ = std::fs::remove_dir_all(&dir);
     drop(stdin);
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
@@ -284,7 +306,7 @@ async fn load_requests_set_per_plugin_limits() {
     )
     .await
     .unwrap();
-    assert_eq!(loaded["loaded"], true);
+    assert_eq!(loaded["changed"], true);
     assert_eq!(loaded["abi_version"], 1);
     assert_eq!(loaded["limits"]["fuel"], 5_000_000);
     assert_eq!(loaded["limits"]["max_concurrent_calls"], 1);
@@ -299,22 +321,8 @@ async fn load_requests_set_per_plugin_limits() {
     .await
     .unwrap();
     assert_eq!(
-        same["loaded"], false,
+        same["changed"], false,
         "the same effective limits load nothing"
-    );
-    let default = rpc(
-        &mut reader,
-        &mut writer,
-        9,
-        "registry.load_wasm_plugin",
-        json!({"path": spin}),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        default.message.contains("other limits") && default.message.contains("immutable"),
-        "{}",
-        default.message
     );
 
     rpc(
@@ -455,7 +463,7 @@ async fn hosts_load_wasm_plugins_and_agents_call_their_tools() {
     .await
     .unwrap();
     assert_eq!(loaded["name"], "unit-convert");
-    assert_eq!(loaded["loaded"], true);
+    assert_eq!(loaded["changed"], true);
     assert_eq!(loaded["tools"], json!(["convert", "list_units"]));
 
     let copy = dir.join("copy.wasm");
@@ -469,22 +477,7 @@ async fn hosts_load_wasm_plugins_and_agents_call_their_tools() {
     )
     .await
     .unwrap();
-    assert_eq!(again["loaded"], false, "the same module from another path");
-
-    let clash = rpc(
-        &mut reader,
-        &mut writer,
-        5,
-        "registry.load_wasm_plugin",
-        json!({"path": same_name_other_module(&dir)}),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        clash.message.contains("different module"),
-        "{}",
-        clash.message
-    );
+    assert_eq!(again["changed"], false, "the same module from another path");
 
     rpc(
         &mut reader,
@@ -543,6 +536,182 @@ async fn hosts_load_wasm_plugins_and_agents_call_their_tools() {
     assert!(
         format!("{:?}", requests[0]).contains("Use the convert tool"),
         "plugin instructions reach the agent"
+    );
+
+    shutdown.cancel();
+    drop(writer);
+    let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn run_turn<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    id: u64,
+    instance_id: &str,
+) {
+    let dispatched = rpc(
+        reader,
+        writer,
+        id,
+        "instance.dispatch",
+        json!({"instance_id": instance_id, "port_id": "chat", "payload": {"message": "which?"}}),
+    )
+    .await
+    .unwrap();
+    let turn_id = dispatched["turn_id"].as_str().unwrap().to_string();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match read_frame(reader).await.unwrap() {
+                WireFrame::Notification { method, params }
+                    if method == "turn.completed" && params["turn_id"] == turn_id =>
+                {
+                    break;
+                }
+                WireFrame::Notification { method, params } if method == "turn.failed" => {
+                    panic!("turn failed: {params}");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("turn completes");
+}
+
+#[tokio::test]
+async fn a_changed_module_is_a_new_version_for_templates_registered_after_it() {
+    let dir = std::env::temp_dir().join(format!("borrild-wasm-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let v1 = named_module(&dir, "ver", "v1");
+    let v2 = named_module(&dir, "ver", "v2");
+    let turn = |id: &str| {
+        vec![
+            vec![
+                ProviderEvent::ToolCallReady {
+                    index: 0,
+                    call_id: id.into(),
+                    name: "which".into(),
+                    args: json!({}),
+                },
+                ProviderEvent::Completed {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ],
+            vec![
+                ProviderEvent::TextDelta("done".into()),
+                ProviderEvent::Completed {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                },
+            ],
+        ]
+    };
+    let script = ["w1", "w2", "w3", "w4"]
+        .iter()
+        .flat_map(|id| turn(id))
+        .collect();
+    let provider = Arc::new(ScriptedProvider::new("scripted", script));
+    let rt = BorrilRuntime::new(
+        Arc::new(SqliteStore::open_in_memory().unwrap()),
+        OutputHygiene::default(),
+    );
+    rt.register_provider(provider.clone()).await;
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let (server_read, server_write) = tokio::io::split(server);
+    let shutdown = CancellationToken::new();
+    let daemon = tokio::spawn(borrild::run_stdio_streams(
+        rt,
+        server_read,
+        server_write,
+        DaemonConfig::default(),
+        shutdown.clone(),
+    ));
+    let (mut reader, mut writer) = tokio::io::split(client);
+    rpc(&mut reader, &mut writer, 1, "host.hello", hello())
+        .await
+        .unwrap();
+    let first = rpc(
+        &mut reader,
+        &mut writer,
+        2,
+        "registry.load_wasm_plugin",
+        json!({"path": v1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first["changed"], true);
+    let template = json!({"id": "t", "model": "scripted/m1", "plugins": ["ver"]});
+    rpc(
+        &mut reader,
+        &mut writer,
+        3,
+        "template.upsert",
+        template.clone(),
+    )
+    .await
+    .unwrap();
+    run_turn(&mut reader, &mut writer, 4, "t:u1").await;
+
+    let second = rpc(
+        &mut reader,
+        &mut writer,
+        5,
+        "registry.load_wasm_plugin",
+        json!({"path": v2}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second["changed"], true);
+    assert_ne!(second["digest"], first["digest"]);
+    let again = rpc(
+        &mut reader,
+        &mut writer,
+        6,
+        "registry.load_wasm_plugin",
+        json!({"path": v2}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again["changed"], false);
+    run_turn(&mut reader, &mut writer, 7, "t:u2").await;
+
+    rpc(&mut reader, &mut writer, 8, "template.upsert", template)
+        .await
+        .unwrap();
+    run_turn(&mut reader, &mut writer, 9, "t:u3").await;
+    run_turn(&mut reader, &mut writer, 10, "t:u1").await;
+
+    let requests = provider.seen_requests();
+    let seen = |id: &str| {
+        requests
+            .iter()
+            .flat_map(|r| r.layer3_messages.iter())
+            .flat_map(|m| m.blocks.iter())
+            .find_map(|b| match b {
+                ProjectedBlock::ToolResult {
+                    call_id, content, ..
+                } if call_id == id => Some(content.to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no tool result for {id}"))
+    };
+    assert!(seen("w1").contains("v1"), "{}", seen("w1"));
+    assert!(
+        seen("w2").contains("v1"),
+        "a template keeps the version it was registered with: {}",
+        seen("w2")
+    );
+    assert!(
+        seen("w3").contains("v2"),
+        "registering the template again picks up the new version: {}",
+        seen("w3")
+    );
+    assert!(
+        seen("w4").contains("v1"),
+        "a loaded instance keeps its snapshot: {}",
+        seen("w4")
     );
 
     shutdown.cancel();

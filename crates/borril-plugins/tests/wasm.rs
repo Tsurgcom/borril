@@ -911,3 +911,160 @@ async fn a_panic_message_is_the_tool_error_the_model_sees() {
     );
     rt.shutdown().await;
 }
+
+fn version_module(tag: &str) -> Vec<u8> {
+    let manifest = r#"{"name":"ver","tools":[{"name":"which"}]}"#;
+    let reply = format!(r#"{{"ok":"{tag}"}}"#);
+    wat::parse_str(format!(
+        r#"(module
+  (memory (export "memory") 1)
+  (data (i32.const 16) "{}")
+  (data (i32.const 2048) "{}")
+  (func (export "borril_abi_version") (result i32) (i32.const 1))
+  (func (export "borril_alloc") (param i32) (result i32) (i32.const 4096))
+  (func (export "borril_free") (param i32 i32))
+  (func (export "borril_manifest") (result i64) (i64.or (i64.shl (i64.const 16) (i64.const 32)) (i64.const {})))
+  (func (export "borril_call") (param i32 i32 i32 i32) (result i64) (i64.or (i64.shl (i64.const 2048) (i64.const 32)) (i64.const {}))))"#,
+        manifest.replace('"', "\\\""),
+        reply.replace('"', "\\\""),
+        manifest.len(),
+        reply.len(),
+    ))
+    .unwrap()
+}
+
+#[derive(Default)]
+struct Gate {
+    streams: std::sync::atomic::AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+struct Gated {
+    inner: Arc<ScriptedProvider>,
+    gate: Arc<Gate>,
+    pause_on: usize,
+}
+
+struct GatedSession {
+    inner: Box<dyn borril_providers::ProviderSession>,
+    gate: Arc<Gate>,
+    pause_on: usize,
+}
+
+#[async_trait::async_trait]
+impl borril_providers::ModelProvider for Gated {
+    fn id(&self) -> &str {
+        "mock"
+    }
+
+    fn capabilities(&self, model: &str) -> borril_providers::ProviderCapabilities {
+        self.inner.capabilities(model)
+    }
+
+    async fn open_session(
+        &self,
+        config: borril_providers::SessionConfig,
+    ) -> Result<Box<dyn borril_providers::ProviderSession>, borril_providers::ProviderError> {
+        Ok(Box::new(GatedSession {
+            inner: self.inner.open_session(config).await?,
+            gate: self.gate.clone(),
+            pause_on: self.pause_on,
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl borril_providers::ProviderSession for GatedSession {
+    async fn stream(
+        &mut self,
+        request: ProjectedRequest,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<borril_providers::ProviderEventStream, borril_providers::ProviderError> {
+        let seen = self
+            .gate
+            .streams
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if seen + 1 == self.pause_on {
+            self.gate.entered.notify_one();
+            self.gate.release.notified().await;
+        }
+        self.inner.stream(request, cancel).await
+    }
+
+    async fn reset_continuation(&mut self, reason: &str) {
+        self.inner.reset_continuation(reason).await;
+    }
+}
+
+#[tokio::test]
+async fn a_new_plugin_version_leaves_running_turns_and_loaded_instances_alone() {
+    let which = |id: &str| calls_turn(&[(id.into(), "which", json!({}))]);
+    let scripted = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            which("w1"),
+            which("w2"),
+            done_turn(),
+            which("w3"),
+            done_turn(),
+            which("w4"),
+            done_turn(),
+        ],
+    ));
+    let gate = Arc::new(Gate::default());
+    let provider = Arc::new(Gated {
+        inner: scripted.clone(),
+        gate: gate.clone(),
+        pause_on: 2,
+    });
+    let rt = BorrilRuntime::builder()
+        .provider(provider)
+        .plugin(WasmPlugin::from_bytes(&version_module("v1")).unwrap())
+        .agent(AgentDef::new("a").model("mock/demo-1").plugin("ver"))
+        .build()
+        .await
+        .unwrap();
+    let running = {
+        let rt = rt.clone();
+        tokio::spawn(async move { rt.session("a", "u1").run("go").await })
+    };
+    gate.entered.notified().await;
+    rt.replace_plugin(WasmPlugin::from_bytes(&version_module("v2")).unwrap())
+        .await
+        .unwrap();
+    let spec = AgentDef::new("a")
+        .model("mock/demo-1")
+        .plugin("ver")
+        .into_template_spec(&std::collections::HashMap::new(), None)
+        .unwrap();
+    rt.register_template_with_plugins(spec, &["ver".into()], Default::default())
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    assert_eq!(running.await.unwrap().unwrap().text, "done");
+    assert_eq!(rt.session("a", "u2").run("go").await.unwrap().text, "done");
+    assert_eq!(
+        rt.session("a", "u1").run("again").await.unwrap().text,
+        "done"
+    );
+    let requests = scripted.seen_requests();
+    let seen = |id: &str| as_json(&result(&requests, id).0);
+    assert_eq!(seen("w1"), json!("v1"));
+    assert_eq!(
+        seen("w2"),
+        json!("v1"),
+        "the running turn keeps its version"
+    );
+    assert_eq!(
+        seen("w3"),
+        json!("v2"),
+        "a new instance of the re-registered template"
+    );
+    assert_eq!(
+        seen("w4"),
+        json!("v1"),
+        "a loaded instance keeps its snapshot"
+    );
+    rt.shutdown().await;
+}

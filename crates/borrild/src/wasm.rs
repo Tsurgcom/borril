@@ -20,15 +20,8 @@ struct LoadedWasm {
 }
 
 impl LoadedWasm {
-    fn again(&self, limits: &WasmLimits) -> Result<Value, RpcError> {
-        if self.limits == *limits {
-            return Ok(with_loaded(self.info.clone(), false));
-        }
-        Err(RpcError::validation(format!(
-            "plugin '{}' is already loaded from this module with other limits ({}); loaded plugins are immutable, so load it with the same limits or restart the daemon",
-            self.info["name"].as_str().unwrap_or_default(),
-            self.info["limits"]
-        )))
+    fn is(&self, digest: &str, limits: &WasmLimits) -> bool {
+        self.digest == digest && self.limits == *limits
     }
 }
 
@@ -61,9 +54,9 @@ impl WasmPluginRegistry {
             .lock()
             .await
             .values()
-            .find(|loaded| loaded.digest == digest)
+            .find(|loaded| loaded.is(&digest, &limits))
         {
-            return loaded.again(&limits);
+            return Ok(with_changed(loaded.info.clone(), false));
         }
         let call_limits = limits.clone();
         let plugin = tokio::task::spawn_blocking(move || {
@@ -85,18 +78,14 @@ impl WasmPluginRegistry {
             "limits": limits_json(&limits),
         });
         let mut loaded = self.loaded.lock().await;
-        if let Some(existing) = loaded.get(&name) {
-            if existing.digest == digest {
-                return existing.again(&limits);
+        let registered = match loaded.get(&name) {
+            Some(existing) if existing.is(&digest, &limits) => {
+                return Ok(with_changed(existing.info.clone(), false));
             }
-            return Err(RpcError::validation(format!(
-                "plugin '{name}' is already loaded from a different module; loaded plugins are immutable, so give the new one another name or restart the daemon"
-            )));
-        }
-        runtime
-            .register_plugin(plugin)
-            .await
-            .map_err(|e| RpcError::validation(e.to_string()))?;
+            Some(_) => runtime.replace_plugin(plugin).await,
+            None => runtime.register_plugin(plugin).await,
+        };
+        registered.map_err(|e| RpcError::validation(format!("{}: {e}", path.display())))?;
         loaded.insert(
             name,
             LoadedWasm {
@@ -105,7 +94,7 @@ impl WasmPluginRegistry {
                 info: info.clone(),
             },
         );
-        Ok(with_loaded(info, true))
+        Ok(with_changed(info, true))
     }
 }
 
@@ -119,8 +108,8 @@ fn limits_json(limits: &WasmLimits) -> Value {
     })
 }
 
-fn with_loaded(mut info: Value, loaded: bool) -> Value {
-    info["loaded"] = Value::Bool(loaded);
+fn with_changed(mut info: Value, changed: bool) -> Value {
+    info["changed"] = Value::Bool(changed);
     info
 }
 
