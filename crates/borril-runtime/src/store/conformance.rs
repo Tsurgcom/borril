@@ -1,0 +1,2434 @@
+//! Behaviour every [`BorrilStore`] backend must have, checked against a live backend.
+//!
+//! A backend crate implements [`ConformanceBackend`] and calls [`run_conformance`] from a
+//! test. Every check starts from an empty store, so checks never see each other's rows.
+
+use std::collections::BTreeSet;
+use std::panic::AssertUnwindSafe;
+
+use async_trait::async_trait;
+use borril_kernel::{
+    CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, HostEvent,
+    InstanceId, OnSteerPolicy, PendingInteraction, PendingToolCall, ResumePoint, SenderRef,
+    SuspendedSnapshot, TokenUsage, ToolCallSlot, TurnOutcome,
+};
+use futures::FutureExt;
+use serde_json::json;
+
+use super::*;
+
+/// Creates and reopens stores of one backend for [`run_conformance`].
+#[async_trait]
+pub trait ConformanceBackend: Send + Sync {
+    /// The store the backend opens.
+    type Store: BorrilStore + 'static;
+    /// Where a store keeps its data, such as a file path or a database schema.
+    type Location: Send + Sync;
+
+    /// Opens a new, empty store and returns it with its location.
+    async fn create(&self) -> (Self::Store, Self::Location);
+
+    /// Opens the store at `location` again, as a restarted process would.
+    ///
+    /// Returns `None` when the backend keeps nothing once its store is dropped, such as an
+    /// in-memory database. Checks then continue on the store that is already open.
+    async fn reopen(&self, location: &Self::Location) -> Option<Self::Store>;
+
+    /// Returns whether [`reopen`](Self::reopen) opens the same data again.
+    fn durable(&self) -> bool;
+}
+
+macro_rules! checks {
+    ($backend:expr, $($check:ident),* $(,)?) => {{
+        let mut failed = Vec::new();
+        $(
+            let (store, location) = $backend.create().await;
+            if AssertUnwindSafe($check($backend, store, &location))
+                .catch_unwind()
+                .await
+                .is_err()
+            {
+                failed.push(stringify!($check));
+            }
+        )*
+        failed
+    }};
+}
+
+/// Runs every conformance check against `backend`, each on a new store.
+///
+/// # Panics
+///
+/// Panics after running all checks when any of them failed, naming the failed checks. Each
+/// failure also prints its own assertion message.
+pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
+    let failed = checks!(
+        backend,
+        a_decided_tool_call_is_durable_before_it_runs,
+        a_live_lease_excludes_others_and_a_stale_fence_cannot_write,
+        mailbox_dedupes_by_idempotency_key_across_restarts,
+        mailbox_poison_pill_dead_letters_after_max_attempts,
+        approval_snapshot_survives_interruption_until_cleared,
+        suspended_instances_wait_for_recovery_until_cancelled,
+        a_schedule_fires_exactly_once_across_a_crash_between_record_and_dispatch,
+        schedule_writes_by_the_agent_are_fenced_and_bounded,
+        schedules_rearm_and_count_uses_per_period,
+        a_deleted_instance_leaves_nothing_behind,
+        a_subagent_is_not_recorded_once_its_parent_is_deleted,
+        turn_writes_land_only_while_their_turn_exists_and_is_not_being_deleted,
+        deletion_waits_out_a_live_foreign_lease_and_takes_over_an_expired_one,
+        an_exclusive_owner_takes_over_leases_of_dead_boots_at_once,
+        a_fork_copies_history_and_leaves_the_source_alone,
+        events_since_pages_in_order_per_instance,
+        proactive_events_list_by_template_in_cursor_order_and_cursors_survive_gc,
+        the_event_log_keeps_its_identity_until_replaced_or_renewed,
+        advance_checkpoint_fenced_persists_summary_and_enforces_fence,
+        idle_compaction_is_due_once_at_its_deadline,
+        vault_recall_stays_in_its_namespace,
+        subagents_are_recorded_once_and_carry_taint,
+        instance_time_zones_are_stored_and_cleared,
+        artifacts_and_traces_are_listed_per_instance,
+    );
+    assert!(failed.is_empty(), "store conformance failed: {failed:?}");
+}
+
+async fn restart<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) -> B::Store {
+    if !backend.durable() {
+        return store;
+    }
+    drop(store);
+    backend
+        .reopen(location)
+        .await
+        .expect("a durable backend reopens its store")
+}
+
+fn sample_envelope(turn_id: &str, ts: u64) -> Envelope {
+    Envelope {
+        turn_id: turn_id.to_string(),
+        port_id: "chat".to_string(),
+        sender: SenderRef::Host,
+        payload: json!({"text": "hello"}),
+        attachments: Vec::new(),
+        host_truth: None,
+        timestamp_ms: ts,
+    }
+}
+
+fn user_entry(seq: u64, turn_id: &str) -> FrameEntry {
+    FrameEntry {
+        seq,
+        turn_id: turn_id.into(),
+        kind: FrameEntryKind::UserInput {
+            port_id: "chat".into(),
+            payload: json!("hi"),
+            attachments: Vec::new(),
+        },
+        metadata: EntryMetadata::default(),
+    }
+}
+
+fn tool_call_entry(seq: u64, turn_id: &str, call_id: &str) -> FrameEntry {
+    FrameEntry {
+        seq,
+        turn_id: turn_id.into(),
+        kind: FrameEntryKind::AssistantToolCalls {
+            text: None,
+            calls: vec![PendingToolCall::new(call_id, "fixture_write", json!({}))],
+            reasoning_blocks: Vec::new(),
+        },
+        metadata: EntryMetadata::default(),
+    }
+}
+
+fn completed(text: &str) -> TurnOutcome {
+    TurnOutcome::Completed {
+        output: json!({ "text": text }),
+        usage: TokenUsage::default(),
+    }
+}
+
+fn finished_turn(event: &HostEvent) -> Option<&str> {
+    match event {
+        HostEvent::TurnFinished { turn_id, .. } => Some(turn_id),
+        _ => None,
+    }
+}
+
+async fn run_turn<S: BorrilStore + ?Sized>(
+    store: &S,
+    id: &InstanceId,
+    fence: u64,
+    seq: u64,
+    turn_id: &str,
+    now_ms: u64,
+) {
+    store
+        .enqueue_mailbox(id, &sample_envelope(turn_id, now_ms), Some(turn_id))
+        .await
+        .unwrap();
+    store.pop_mailbox_fenced(id, fence).await.unwrap().unwrap();
+    store
+        .append_frame_fenced(
+            id,
+            fence,
+            &[user_entry(seq, turn_id)],
+            &[],
+            None,
+            60_000,
+            now_ms,
+        )
+        .await
+        .unwrap();
+    store
+        .commit_turn_fenced(
+            id,
+            fence,
+            turn_id,
+            &completed(turn_id),
+            &CoreProfile::default(),
+            None,
+            60_000,
+            now_ms,
+        )
+        .await
+        .unwrap();
+}
+
+fn approval(turn_id: &str, call_id: &str) -> (SuspendedSnapshot, PendingInteraction) {
+    let call = PendingToolCall::new(call_id, "fixture_write", json!({}));
+    let interaction = PendingInteraction {
+        interaction_id: format!("approve-{call_id}"),
+        kind: "tool_approval".into(),
+        prompt: "Allow fixture write?".into(),
+        payload: json!({}),
+        on_steer: OnSteerPolicy::Keep,
+    };
+    let snapshot = SuspendedSnapshot {
+        turn_id: turn_id.into(),
+        port_id: "chat".into(),
+        interaction: interaction.clone(),
+        resume_point: ResumePoint::ToolBatch {
+            batch_id: 1,
+            interaction_id: interaction.interaction_id.clone(),
+            call_id: call_id.into(),
+        },
+        batch_slots: vec![ToolCallSlot::AwaitingResume {
+            call,
+            interaction: interaction.clone(),
+        }],
+        step_index: 1,
+        tainted: false,
+        usage: TokenUsage::default(),
+        sender: SenderRef::Host,
+        guardrails: Default::default(),
+        using_fallback: false,
+        pending_profile_patches: Vec::new(),
+        pending_advisories: Vec::new(),
+        gate_retries: 0,
+        truncation_retries: 0,
+        compactions_this_turn: 0,
+        overflow_compacted_this_turn: false,
+        compaction_stalled: false,
+        stream_gen: 0,
+        pending_steers: Vec::new(),
+        time_used_ms: 0,
+    };
+    (snapshot, interaction)
+}
+
+async fn suspend<S: BorrilStore + ?Sized>(
+    store: &S,
+    id: &InstanceId,
+    turn_id: &str,
+    now_ms: u64,
+) -> PendingInteraction {
+    store
+        .enqueue_mailbox(id, &sample_envelope(turn_id, now_ms), None)
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_and_hydrate(id, "boot-1", 30_000, now_ms)
+        .await
+        .unwrap();
+    store
+        .pop_mailbox_fenced(id, claimed.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .append_frame_fenced(
+            id,
+            claimed.fence,
+            &[tool_call_entry(1, turn_id, "request-1")],
+            &[],
+            None,
+            30_000,
+            now_ms + 1,
+        )
+        .await
+        .unwrap();
+    let (snapshot, interaction) = approval(turn_id, "request-1");
+    store
+        .persist_suspension_fenced(id, claimed.fence, &snapshot, &[], now_ms + 2)
+        .await
+        .unwrap();
+    interaction
+}
+
+fn schedule(id: &InstanceId, n: &str, kind: ScheduleKind, at_ms: u64) -> Schedule {
+    Schedule {
+        schedule_id: format!("sch_{n}"),
+        instance_id: id.canonical(),
+        kind,
+        next_fire_at_ms: Some(at_ms),
+        interval_ms: (kind == ScheduleKind::Every).then_some(1_000),
+        port_id: "ask".into(),
+        message: json!({ "message": "wake" }),
+        created_by: ScheduleCreator::Host,
+        fire_count: 0,
+        last_dispatch_id: None,
+        cancelled_at_ms: None,
+        created_at_ms: 1,
+    }
+}
+
+async fn dispatch<S: BorrilStore + ?Sized>(store: &S, due: &DueSchedule) -> EnqueueResult {
+    let envelope = Envelope {
+        turn_id: format!("turn_{}", due.dispatch_id.replace(':', "_")),
+        port_id: due.port_id.clone(),
+        sender: SenderRef::Host,
+        payload: due.message.clone(),
+        attachments: Vec::new(),
+        host_truth: None,
+        timestamp_ms: 0,
+    };
+    store
+        .enqueue_mailbox(&due.instance_id, &envelope, Some(&due.dispatch_id))
+        .await
+        .unwrap()
+}
+
+async fn assert_nothing_stored<S: BorrilStore + ?Sized>(store: &S, ids: &[InstanceId]) {
+    for id in ids {
+        let name = id.canonical();
+        assert!(!store.instance_exists(id).await.unwrap(), "{name}");
+        assert!(
+            store.inspect_instance(id).await.unwrap().is_none(),
+            "{name}"
+        );
+        assert!(
+            store.export_instance(id, 1).await.unwrap().is_none(),
+            "{name}"
+        );
+        assert!(
+            store.instances_with_key(&id.key).await.unwrap().is_empty(),
+            "{name}"
+        );
+        assert!(
+            store.events_since(id, 0, 100).await.unwrap().is_empty(),
+            "{name}"
+        );
+        assert!(
+            store
+                .list_frame_entries(id, 0, 100)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{name}"
+        );
+        assert!(store.list_schedules(id).await.unwrap().is_empty(), "{name}");
+        assert!(store.list_subagents(id).await.unwrap().is_empty(), "{name}");
+        assert!(
+            store
+                .list_artifacts(id, None, 100)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{name}"
+        );
+        assert!(store.subagent(&id.key).await.unwrap().is_none(), "{name}");
+        assert!(
+            store
+                .vault_recall(&format!("vault:{name}"), "tea", 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{name}"
+        );
+    }
+}
+
+async fn a_decided_tool_call_is_durable_before_it_runs<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "interrupted-tool");
+    let turn_id = "turn-with-tool-intent";
+    store
+        .enqueue_mailbox(&id, &sample_envelope(turn_id, 1_000), Some("request-1"))
+        .await
+        .unwrap();
+    let hydrated = store
+        .claim_and_hydrate(&id, "first-boot", 30_000, 1_000)
+        .await
+        .unwrap();
+    store
+        .pop_mailbox_fenced(&id, hydrated.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .append_frame_fenced(
+            &id,
+            hydrated.fence,
+            &[tool_call_entry(1, turn_id, "call-1")],
+            &[],
+            None,
+            30_000,
+            2_000,
+        )
+        .await
+        .unwrap();
+
+    let store = restart(backend, store, location).await;
+    let entries = store.list_frame_entries(&id, 0, 10).await.unwrap();
+    assert!(
+        matches!(&entries[..], [FrameEntry { kind: FrameEntryKind::AssistantToolCalls { calls, .. }, .. }] if calls[0].call_id == "call-1"),
+        "the decided call is stored before the run: {entries:?}"
+    );
+    assert_eq!(
+        store
+            .reap_orphaned_leases("second-boot", 33_000)
+            .await
+            .unwrap(),
+        [id.canonical()]
+    );
+    assert!(
+        store
+            .reap_orphaned_leases("second-boot", 34_000)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let inspection = store.inspect_instance(&id).await.unwrap().unwrap();
+    assert_eq!(inspection.mailbox_queued, 0);
+    assert_eq!(inspection.mailbox_claimed, 0);
+    assert_eq!(inspection.mailbox_dead_letter, 1);
+    let events = store.events_since(&id, 0, 10).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(matches!(&events[0].event, HostEvent::TurnFinished {
+        turn_id: ended,
+        outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. },
+    } if ended == turn_id));
+    let rehydrated = store
+        .claim_and_hydrate(&id, "second-boot", 30_000, 35_000)
+        .await
+        .unwrap();
+    assert!(rehydrated.fence > hydrated.fence);
+    assert!(rehydrated.frame_entries.iter().any(|entry| matches!(
+        &entry.kind,
+        FrameEntryKind::AssistantToolCalls { calls, .. } if calls[0].call_id == "call-1"
+    )));
+}
+
+async fn a_live_lease_excludes_others_and_a_stale_fence_cannot_write<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "leased");
+    let first = store
+        .claim_and_hydrate(&id, "boot-a", 1_000, 0)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.claim_and_hydrate(&id, "boot-b", 1_000, 500).await,
+        Err(StoreError::AlreadyLeased { .. })
+    ));
+    store
+        .renew_lease_fenced(&id, first.fence, 2_000, 900)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.claim_and_hydrate(&id, "boot-b", 1_000, 1_500).await,
+        Err(StoreError::AlreadyLeased { .. })
+    ));
+
+    let store = restart(backend, store, location).await;
+    let second = store
+        .claim_and_hydrate(&id, "boot-b", 1_000, 2_001)
+        .await
+        .unwrap();
+    assert!(second.fence > first.fence);
+
+    let stale = first.fence;
+    let lost = |result: Result<(), StoreError>, what: &str| {
+        assert!(
+            matches!(result, Err(StoreError::FenceLost { .. })),
+            "{what} with a stale fence: {result:?}"
+        );
+    };
+    lost(
+        store.renew_lease_fenced(&id, stale, 9_000, 2_002).await,
+        "renew",
+    );
+    lost(
+        store
+            .append_frame_fenced(&id, stale, &[user_entry(1, "t1")], &[], None, 1_000, 2_002)
+            .await,
+        "append",
+    );
+    lost(
+        store
+            .commit_turn_fenced(
+                &id,
+                stale,
+                "t1",
+                &completed("late"),
+                &CoreProfile::default(),
+                None,
+                1_000,
+                2_002,
+            )
+            .await,
+        "commit",
+    );
+    lost(
+        store
+            .advance_checkpoint_fenced(
+                &id,
+                stale,
+                1,
+                "s",
+                &CoreProfile::default(),
+                &json!({}),
+                0,
+                2_002,
+            )
+            .await,
+        "checkpoint",
+    );
+    lost(
+        store
+            .set_instance_tainted_fenced(&id, stale, true, 2_002)
+            .await,
+        "taint",
+    );
+    lost(
+        store
+            .release_lease_fenced(&id, stale, "hibernated", 2_002)
+            .await,
+        "release",
+    );
+    assert!(matches!(
+        store.pop_mailbox_fenced(&id, stale).await,
+        Err(StoreError::FenceLost { .. })
+    ));
+    assert!(
+        store
+            .list_frame_entries(&id, 0, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.events_since(&id, 0, 10).await.unwrap().is_empty());
+
+    run_turn(&store, &id, second.fence, 1, "t1", 2_005).await;
+    store
+        .release_lease_fenced(&id, second.fence, "hibernated", 2_006)
+        .await
+        .unwrap();
+    let third = store
+        .claim_and_hydrate(&id, "boot-c", 1_000, 2_007)
+        .await
+        .unwrap();
+    assert!(third.fence > second.fence);
+    assert!(!third.tainted);
+    assert_eq!(third.frame_entries.len(), 1);
+}
+
+async fn mailbox_dedupes_by_idempotency_key_across_restarts<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "dedupe");
+    let first = store
+        .enqueue_mailbox(&id, &sample_envelope("t1", 1), Some("k1"))
+        .await
+        .unwrap();
+    assert!(!first.deduplicated);
+    let mut retry = sample_envelope("t1-retry", 2);
+    let repeated = store
+        .enqueue_mailbox(&id, &retry, Some("k1"))
+        .await
+        .unwrap();
+    assert!(repeated.deduplicated);
+    assert_eq!(repeated.row_id, first.row_id);
+    assert_eq!(repeated.turn_id, "t1");
+
+    let store = restart(backend, store, location).await;
+    assert!(
+        store
+            .enqueue_mailbox(&id, &retry, Some("k1"))
+            .await
+            .unwrap()
+            .deduplicated
+    );
+    retry.payload = json!({"text": "something else"});
+    assert!(matches!(
+        store.enqueue_mailbox(&id, &retry, Some("k1")).await,
+        Err(StoreError::IdempotencyConflict { .. })
+    ));
+    let other = InstanceId::new("assistant", "dedupe-other");
+    assert!(
+        !store
+            .enqueue_mailbox(&other, &sample_envelope("t1", 3), Some("k1"))
+            .await
+            .unwrap()
+            .deduplicated
+    );
+    let second = store
+        .enqueue_mailbox(&id, &sample_envelope("t2", 4), Some("k2"))
+        .await
+        .unwrap();
+    assert!(!second.deduplicated);
+    assert_eq!(second.queued_position, first.queued_position + 1);
+
+    let lease = store
+        .claim_and_hydrate(&id, "boot", 60_000, 10)
+        .await
+        .unwrap();
+    let popped = store
+        .pop_mailbox_fenced(&id, lease.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(popped.envelope.turn_id, "t1");
+    let popped = store
+        .pop_mailbox_fenced(&id, lease.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(popped.envelope.turn_id, "t2");
+    assert!(
+        store
+            .pop_mailbox_fenced(&id, lease.fence)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .enqueue_mailbox(&id, &sample_envelope("t1", 5), Some("k1"))
+            .await
+            .unwrap()
+            .deduplicated
+    );
+}
+
+async fn suspended_instances_wait_for_recovery_until_cancelled<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let kept = InstanceId::new("assistant", "suspended-kept");
+    let cancelled = InstanceId::new("assistant", "suspended-cancelled");
+    let interaction = suspend(&store, &kept, "turn-kept", 1_000).await;
+    suspend(&store, &cancelled, "turn-cancelled", 1_000).await;
+
+    let waiting = InstanceId::new("assistant", "waiting");
+    let idle = InstanceId::new("assistant", "idle");
+    let busy = InstanceId::new("assistant", "busy");
+    let idle_lease = store
+        .claim_and_hydrate(&idle, "boot-1", 30_000, 1_000)
+        .await
+        .unwrap();
+    store
+        .release_lease_fenced(&idle, idle_lease.fence, "hibernated", 1_001)
+        .await
+        .unwrap();
+    store
+        .claim_and_hydrate(&busy, "boot-1", 60_000, 1_000)
+        .await
+        .unwrap();
+    for instance in [&waiting, &idle, &busy] {
+        store
+            .enqueue_mailbox(instance, &sample_envelope("queued", 1_002), None)
+            .await
+            .unwrap();
+    }
+
+    let store = restart(backend, store, location).await;
+    assert_eq!(
+        store.list_recovery_queue_page(10, None).await.unwrap(),
+        [idle.clone(), waiting.clone()],
+        "queued work of instances nobody runs, in instance order"
+    );
+    assert_eq!(
+        store.list_recovery_queue_page(1, None).await.unwrap(),
+        std::slice::from_ref(&idle)
+    );
+    assert_eq!(
+        store
+            .list_recovery_queue_page(10, Some(&idle))
+            .await
+            .unwrap(),
+        [waiting]
+    );
+
+    let hydrated = store
+        .claim_and_hydrate(&kept, "boot-2", 30_000, 40_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        hydrated.suspended.as_ref().map(|s| &s.interaction),
+        Some(&interaction)
+    );
+    store
+        .release_lease_fenced(&kept, hydrated.fence, "suspended", 40_001)
+        .await
+        .unwrap();
+
+    assert!(
+        store
+            .cancel_suspended_instance(&cancelled, "operator cancelled", 40_002)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .cancel_suspended_instance(&cancelled, "operator cancelled", 40_003)
+            .await
+            .unwrap()
+    );
+    let after = store.inspect_instance(&cancelled).await.unwrap().unwrap();
+    assert_ne!(after.lifecycle, "suspended");
+    assert!(after.suspended_interaction.is_none());
+    let events = store.events_since(&cancelled, 0, 10).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| finished_turn(&e.event) == Some("turn-cancelled")),
+        "{events:?}"
+    );
+}
+
+async fn a_schedule_fires_exactly_once_across_a_crash_between_record_and_dispatch<
+    B: ConformanceBackend,
+>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "scheduled");
+    store
+        .claim_and_hydrate(&id, "boot", 1_000, 1)
+        .await
+        .unwrap();
+    store
+        .create_schedule(&schedule(&id, "once", ScheduleKind::Once, 100), None, None)
+        .await
+        .unwrap();
+    store
+        .create_schedule(
+            &schedule(&id, "every", ScheduleKind::Every, 100),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(store.take_due_schedules(99, 10).await.unwrap().is_empty());
+
+    let recorded = store.take_due_schedules(100, 10).await.unwrap();
+    assert_eq!(recorded.len(), 2);
+    let ids: BTreeSet<_> = recorded.iter().map(|d| d.dispatch_id.clone()).collect();
+    assert_eq!(
+        ids,
+        BTreeSet::from([
+            "sched:sch_every:1".to_string(),
+            "sched:sch_once:1".to_string()
+        ])
+    );
+    let once = recorded
+        .iter()
+        .find(|d| d.schedule_id == "sch_once")
+        .unwrap();
+    assert!(!dispatch(&store, once).await.deduplicated);
+
+    let store = restart(backend, store, location).await;
+    let again = store.take_due_schedules(150, 10).await.unwrap();
+    let again_ids: BTreeSet<_> = again.iter().map(|d| d.dispatch_id.clone()).collect();
+    assert_eq!(
+        again_ids, ids,
+        "unacknowledged firings are handed out again"
+    );
+    for due in &again {
+        let enqueued = dispatch(&store, due).await;
+        assert_eq!(enqueued.deduplicated, due.schedule_id == "sch_once");
+        store
+            .ack_schedule_dispatch(&due.schedule_id, &due.dispatch_id)
+            .await
+            .unwrap();
+    }
+    assert!(store.take_due_schedules(150, 10).await.unwrap().is_empty());
+    let inspection = store.inspect_instance(&id).await.unwrap().unwrap();
+    assert_eq!(inspection.mailbox_queued, 2);
+
+    let once = store.get_schedule("sch_once").await.unwrap().unwrap();
+    assert!(!once.is_active());
+    assert_eq!(once.fire_count, 1);
+    assert_eq!(once.last_dispatch_id.as_deref(), Some("sched:sch_once:1"));
+    let every = store.get_schedule("sch_every").await.unwrap().unwrap();
+    assert!(every.is_active());
+    assert!(every.next_fire_at_ms.unwrap() > 150);
+
+    let lease = store
+        .claim_and_hydrate(&id, "boot", 1_000, 2_000)
+        .await
+        .unwrap();
+    while let Some(item) = store.pop_mailbox_fenced(&id, lease.fence).await.unwrap() {
+        store
+            .set_mailbox_status_fenced(&id, lease.fence, item.row_id, "done")
+            .await
+            .unwrap();
+    }
+    let next = store.take_due_schedules(2_000, 10).await.unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].dispatch_id, "sched:sch_every:2");
+    assert_eq!(next[0].fire_count, 2);
+
+    assert!(
+        store
+            .cancel_schedule(&id, "sch_every", None, 2_001)
+            .await
+            .unwrap()
+    );
+    store
+        .ack_schedule_dispatch("sch_every", "sched:sch_every:2")
+        .await
+        .unwrap();
+    assert!(store.list_schedules(&id).await.unwrap().is_empty());
+    let cancelled = store.get_schedule("sch_every").await.unwrap().unwrap();
+    assert_eq!(cancelled.cancelled_at_ms, Some(2_001));
+    assert!(
+        store
+            .take_due_schedules(100_000, 10)
+            .await
+            .unwrap()
+            .iter()
+            .all(|d| d.schedule_id != "sch_once")
+    );
+}
+
+async fn schedules_rearm_and_count_uses_per_period<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "rearm");
+    store
+        .claim_and_hydrate(&id, "boot", 1_000, 1)
+        .await
+        .unwrap();
+    store
+        .create_schedule(&schedule(&id, "retry", ScheduleKind::Once, 10), None, None)
+        .await
+        .unwrap();
+    let due = store.take_due_schedules(10, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    store
+        .ack_schedule_dispatch("sch_retry", &due[0].dispatch_id)
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .rearm_failed_schedule("sch_retry", "sched:sch_retry:9", 50, 3)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .rearm_failed_schedule("sch_retry", &due[0].dispatch_id, 50, 3)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .get_schedule("sch_retry")
+            .await
+            .unwrap()
+            .unwrap()
+            .next_fire_at_ms,
+        Some(50)
+    );
+    let retried = store.take_due_schedules(50, 10).await.unwrap();
+    assert_eq!(retried[0].dispatch_id, "sched:sch_retry:2");
+    store
+        .ack_schedule_dispatch("sch_retry", "sched:sch_retry:2")
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .rearm_failed_schedule("sch_retry", "sched:sch_retry:2", 90, 2)
+            .await
+            .unwrap()
+    );
+
+    let mut armed = schedule(&id, "proactive", ScheduleKind::Every, 500);
+    armed.message = json!({});
+    store.arm_schedule(&armed).await.unwrap();
+    armed.next_fire_at_ms = Some(700);
+    store.arm_schedule(&armed).await.unwrap();
+    assert_eq!(
+        store
+            .get_schedule("sch_proactive")
+            .await
+            .unwrap()
+            .unwrap()
+            .next_fire_at_ms,
+        Some(500),
+        "arming an armed schedule keeps its next firing"
+    );
+    assert!(
+        store
+            .cancel_schedule(&id, "sch_proactive", None, 600)
+            .await
+            .unwrap()
+    );
+    armed.next_fire_at_ms = Some(700);
+    store.arm_schedule(&armed).await.unwrap();
+    assert_eq!(
+        store
+            .get_schedule("sch_proactive")
+            .await
+            .unwrap()
+            .unwrap()
+            .next_fire_at_ms,
+        Some(700)
+    );
+    assert!(store.get_schedule("sch_missing").await.unwrap().is_none());
+    assert!(
+        store
+            .record_schedule_use("sch_proactive", 1, 2)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .record_schedule_use("sch_proactive", 1, 2)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .record_schedule_use("sch_proactive", 1, 2)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .record_schedule_use("sch_proactive", 2, 2)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .record_schedule_use("sch_missing", 1, 2)
+            .await
+            .unwrap()
+    );
+}
+
+async fn a_deleted_instance_leaves_nothing_behind<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "erased");
+    let neighbour = InstanceId::new("assistant", "kept");
+    for instance in [&id, &neighbour] {
+        let lease = store
+            .claim_and_hydrate(instance, "boot", 60_000, 1)
+            .await
+            .unwrap();
+        run_turn(&store, instance, lease.fence, 1, "t1", 2).await;
+        store
+            .vault_insert(&turn_memory(instance, &format!("v_{}", instance.key), "t1"))
+            .await
+            .unwrap();
+        store
+            .store_artifact(&turn_artifact(
+                instance,
+                &format!("a_{}", instance.key),
+                "t1",
+            ))
+            .await
+            .unwrap();
+        store
+            .append_trace(&turn_trace(instance, "t1"))
+            .await
+            .unwrap();
+        store
+            .create_schedule(
+                &schedule(instance, &instance.key, ScheduleKind::Once, 900),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .set_instance_timezone(instance, Some("Europe/Berlin"), 3)
+            .await
+            .unwrap();
+        store
+            .release_lease_fenced(instance, lease.fence, "hibernated", 4)
+            .await
+            .unwrap();
+    }
+    let (record, _) = store
+        .create_subagent(
+            &subagent_record("sub_erased", &id),
+            &SubagentSeed {
+                frame_entries: vec![user_entry(1, "t1")],
+                ..SubagentSeed::default()
+            },
+        )
+        .await
+        .unwrap();
+    let child = record.instance_id();
+    store
+        .enqueue_mailbox(&child, &sample_envelope("sub-t1", 5), None)
+        .await
+        .unwrap();
+    let export = store.export_instance(&id, 6).await.unwrap().unwrap();
+    assert_eq!(export.history.len(), 1);
+    assert_eq!(export.vault.len(), 1);
+    assert_eq!(export.artifacts.len(), 1);
+    assert_eq!(export.schedules.len(), 1);
+    assert_eq!(export.subagents.len(), 1);
+    assert_eq!(export.subagents[0].export.messages.len(), 1);
+    assert_eq!(
+        store.instances_with_key("erased").await.unwrap(),
+        std::slice::from_ref(&id)
+    );
+
+    let subagents = store
+        .begin_deletion(&id, "boot", 60_000, 10, false)
+        .await
+        .unwrap();
+    assert_eq!(subagents, std::slice::from_ref(&child));
+    assert!(
+        store
+            .claim_and_hydrate(&id, "boot", 60_000, 11)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .fork_instance(&id, &InstanceId::new("assistant", "copy"), true, 11)
+            .await
+            .is_err()
+    );
+
+    let store = restart(backend, store, location).await;
+    assert!(
+        store
+            .claim_and_hydrate(&child, "boot", 60_000, 12)
+            .await
+            .is_err()
+    );
+    let deletion = store.delete_instance(&id, "boot", 13).await.unwrap();
+    assert!(deletion.existed);
+    assert_eq!(deletion.history_entries, 2);
+    assert_eq!(deletion.vault_entries, 1);
+    assert_eq!(deletion.artifacts, 1);
+    assert_eq!(deletion.schedules, 1);
+    assert_eq!(deletion.subagents, [child.canonical()]);
+    assert_nothing_stored(&store, &[id.clone(), child]).await;
+    assert!(
+        store
+            .take_due_schedules(1_000, 10)
+            .await
+            .unwrap()
+            .iter()
+            .all(|d| d.instance_id == neighbour)
+    );
+    let again = store.delete_instance(&id, "boot", 14).await.unwrap();
+    assert!(!again.existed);
+
+    let kept = store
+        .export_instance(&neighbour, 15)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.history.len(), 1);
+    assert_eq!(kept.vault.len(), 1);
+    assert_eq!(kept.artifacts.len(), 1);
+    assert_eq!(
+        store.events_since(&neighbour, 0, 10).await.unwrap().len(),
+        1
+    );
+    assert!(
+        store
+            .claim_and_hydrate(&id, "boot", 60_000, 16)
+            .await
+            .is_ok()
+    );
+}
+
+async fn a_fork_copies_history_and_leaves_the_source_alone<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let source = InstanceId::new("assistant", "source");
+    let target = InstanceId::new("assistant", "fork");
+    let lease = store
+        .claim_and_hydrate(&source, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    run_turn(&store, &source, lease.fence, 1, "t1", 2).await;
+    run_turn(&store, &source, lease.fence, 2, "t2", 3).await;
+    assert!(matches!(
+        store.fork_instance(&source, &target, false, 4).await,
+        Err(StoreError::AlreadyLeased { .. })
+    ));
+    store
+        .fork_instance(&source, &target, true, 4)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .fork_instance(&source, &target, true, 5)
+            .await
+            .is_err(),
+        "a fork never overwrites an existing instance"
+    );
+    assert!(
+        store
+            .fork_instance(
+                &InstanceId::new("assistant", "missing"),
+                &InstanceId::new("assistant", "x"),
+                true,
+                5
+            )
+            .await
+            .is_err()
+    );
+
+    let forked = store
+        .claim_and_hydrate(&target, "boot", 60_000, 6)
+        .await
+        .unwrap();
+    let turns: Vec<_> = forked
+        .frame_entries
+        .iter()
+        .map(|e| e.turn_id.as_str())
+        .collect();
+    assert_eq!(turns, ["t1", "t2"]);
+    run_turn(&store, &target, forked.fence, 3, "t3", 7).await;
+    assert!(
+        store
+            .events_since(&target, 0, 10)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| finished_turn(&e.event) == Some("t3"))
+    );
+    assert_eq!(
+        store
+            .list_frame_entries(&source, 0, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        store
+            .list_frame_entries(&target, 0, 10)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(store.events_since(&source, 0, 10).await.unwrap().len(), 2);
+}
+
+async fn events_since_pages_in_order_per_instance<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "events");
+    let other = InstanceId::new("assistant", "events-other");
+    assert_eq!(store.durable_event_cursor().await.unwrap(), 0);
+    let lease = store
+        .claim_and_hydrate(&id, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    let other_lease = store
+        .claim_and_hydrate(&other, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    let mut cursor = 0;
+    for n in 1..=4u64 {
+        run_turn(&store, &id, lease.fence, n, &format!("t{n}"), 10 * n).await;
+        let now = store.durable_event_cursor().await.unwrap();
+        assert!(now > cursor);
+        cursor = now;
+    }
+    run_turn(&store, &other, other_lease.fence, 1, "o1", 50).await;
+
+    let store = restart(backend, store, location).await;
+    let all = store.events_since(&id, 0, 100).await.unwrap();
+    let turns: Vec<_> = all.iter().filter_map(|e| finished_turn(&e.event)).collect();
+    assert_eq!(turns, ["t1", "t2", "t3", "t4"]);
+    assert!(all.windows(2).all(|w| w[0].event_seq < w[1].event_seq));
+    assert!(all.iter().all(|e| e.instance_id == id.canonical()));
+
+    let page = store.events_since(&id, 0, 2).await.unwrap();
+    assert_eq!(page.len(), 2);
+    let rest = store
+        .events_since(&id, page[1].event_seq, 100)
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), all.len() - 2);
+    assert_eq!(rest[0].event_seq, all[2].event_seq);
+    assert!(
+        store
+            .events_since(&id, all.last().unwrap().event_seq, 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.durable_event_cursor().await.unwrap() > cursor);
+}
+
+async fn idle_compaction_is_due_once_at_its_deadline<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "idle");
+    let lease = store
+        .claim_and_hydrate(&id, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    store
+        .arm_idle_compaction_fenced(&id, lease.fence + 1, 500, 900, "chat", false, 2)
+        .await
+        .ok();
+    assert!(
+        store
+            .take_due_idle_compactions(10_000, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    store
+        .arm_idle_compaction_fenced(&id, lease.fence, 1_000, 2_000, "chat", true, 3)
+        .await
+        .unwrap();
+
+    let store = restart(backend, store, location).await;
+    assert!(
+        store
+            .take_due_idle_compactions(999, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let due = store.take_due_idle_compactions(1_000, 10).await.unwrap();
+    assert_eq!(
+        due,
+        [DueIdleCompaction {
+            instance_id: id.clone(),
+            cache_expires_at_ms: 2_000,
+            port_id: "chat".into(),
+            use_fallback: true,
+        }]
+    );
+    assert!(
+        store
+            .take_due_idle_compactions(5_000, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    store
+        .arm_idle_compaction_fenced(&id, lease.fence, 3_000, 4_000, "chat", false, 4)
+        .await
+        .unwrap();
+    store.clear_idle_compaction(&id).await.unwrap();
+    assert!(
+        store
+            .take_due_idle_compactions(10_000, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn vault_recall_stays_in_its_namespace<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let alice = InstanceId::new("assistant", "alice");
+    let bob = InstanceId::new("assistant", "bob");
+    for (instance, n) in [(&alice, "1"), (&alice, "2"), (&bob, "3")] {
+        store
+            .vault_insert(&turn_memory(instance, &format!("v{n}"), "t1"))
+            .await
+            .unwrap();
+    }
+    let namespace = format!("vault:{}", alice.canonical());
+    let recalled = store.vault_recall(&namespace, "tea", 10).await.unwrap();
+    let ids: BTreeSet<_> = recalled.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, BTreeSet::from(["v1", "v2"]));
+    assert!(recalled.iter().all(|e| e.namespace == namespace));
+    assert_eq!(
+        store
+            .vault_recall(&namespace, "tea", 1)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .vault_recall(&namespace, "coffee", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .vault_recall("vault:assistant:nobody", "tea", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let bobs = store
+        .vault_recall(&format!("vault:{}", bob.canonical()), "tea", 10)
+        .await
+        .unwrap();
+    assert_eq!(bobs.len(), 1);
+    assert_eq!(bobs[0].id, "v3");
+
+    store.vault_record_citation("v1", 77).await.unwrap();
+    let cited = store
+        .vault_recall(&namespace, "tea", 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == "v1")
+        .unwrap();
+    assert_eq!(cited.citation_count, 1);
+    assert_eq!(cited.last_cited_at_ms, Some(77));
+}
+
+async fn subagents_are_recorded_once_and_carry_taint<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let parent = InstanceId::new("boss", "dana");
+    let lease = store
+        .claim_and_hydrate(&parent, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    assert!(!lease.tainted);
+    store
+        .release_lease_fenced(&parent, lease.fence, "hibernated", 1)
+        .await
+        .unwrap();
+    let seed = SubagentSeed {
+        frame_entries: vec![user_entry(1, "t1"), user_entry(2, "t1")],
+        checkpoint_seq: 0,
+        compaction_summary: Some("summary".into()),
+        tainted: true,
+        ..SubagentSeed::default()
+    };
+    let mut record = subagent_record("sub_a", &parent);
+    record.tainted = true;
+    let (created, fresh) = store.create_subagent(&record, &seed).await.unwrap();
+    assert!(fresh);
+    assert_eq!(created.subagent_id, "sub_a");
+    let mut changed = record.clone();
+    changed.task = json!("something else");
+    let (existing, fresh) = store
+        .create_subagent(&changed, &SubagentSeed::default())
+        .await
+        .unwrap();
+    assert!(!fresh);
+    assert_eq!(existing.task, record.task);
+
+    let (nested, _) = store
+        .create_subagent(
+            &SubagentRecord {
+                depth: 2,
+                parent_id: created.instance_id().canonical(),
+                ..subagent_record("sub_b", &parent)
+            },
+            &SubagentSeed::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.subagent_tree(&parent).await.unwrap(),
+        [created.instance_id(), nested.instance_id()]
+    );
+
+    let store = restart(backend, store, location).await;
+    let listed = store.list_subagents(&parent).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].subagent_id, "sub_a");
+    assert!(listed[0].tainted);
+    let child = store
+        .claim_and_hydrate(&created.instance_id(), "boot", 60_000, 2)
+        .await
+        .unwrap();
+    assert!(child.tainted, "a subagent starts with its seed's taint");
+    assert_eq!(child.frame_entries.len(), 2);
+    assert_eq!(child.compaction_summary.as_deref(), Some("summary"));
+    assert_eq!(store.begin_subagent_run("sub_a", 3).await.unwrap(), 1);
+    assert_eq!(store.begin_subagent_run("sub_a", 4).await.unwrap(), 2);
+    assert_eq!(store.subagent("sub_a").await.unwrap().unwrap().runs, 2);
+
+    let parent_lease = store
+        .claim_and_hydrate(&parent, "boot", 60_000, 5)
+        .await
+        .unwrap();
+    store
+        .set_instance_tainted_fenced(&parent, parent_lease.fence, true, 6)
+        .await
+        .unwrap();
+    store
+        .release_lease_fenced(&parent, parent_lease.fence, "hibernated", 7)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .claim_and_hydrate(&parent, "boot", 60_000, 8)
+            .await
+            .unwrap()
+            .tainted
+    );
+
+    store
+        .release_lease_fenced(&created.instance_id(), child.fence, "hibernated", 9)
+        .await
+        .unwrap();
+    let discarded: BTreeSet<_> = store
+        .discard_subagent("sub_a", 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        discarded,
+        BTreeSet::from(["sub_a".to_string(), "sub_b".to_string()])
+    );
+    assert_nothing_stored(&store, &[created.instance_id(), nested.instance_id()]).await;
+    assert!(store.list_subagents(&parent).await.unwrap().is_empty());
+}
+
+async fn instance_time_zones_are_stored_and_cleared<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "zoned");
+    let lease = store
+        .claim_and_hydrate(&id, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    assert!(lease.timezone.is_none());
+    store
+        .set_instance_timezone(&id, Some("Asia/Tokyo"), 2)
+        .await
+        .unwrap();
+    store
+        .release_lease_fenced(&id, lease.fence, "hibernated", 2)
+        .await
+        .unwrap();
+    let store = restart(backend, store, location).await;
+    assert_eq!(
+        store.instance_timezone(&id).await.unwrap().as_deref(),
+        Some("Asia/Tokyo")
+    );
+    assert_eq!(
+        store
+            .claim_and_hydrate(&id, "boot", 60_000, 3)
+            .await
+            .unwrap()
+            .timezone
+            .as_deref(),
+        Some("Asia/Tokyo")
+    );
+    store.set_instance_timezone(&id, None, 4).await.unwrap();
+    assert!(store.instance_timezone(&id).await.unwrap().is_none());
+    assert!(
+        store
+            .instance_timezone(&InstanceId::new("assistant", "nobody"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+async fn artifacts_and_traces_are_listed_per_instance<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "artifacts");
+    let other = InstanceId::new("assistant", "artifacts-other");
+    store
+        .claim_and_hydrate(&id, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    store
+        .store_artifact(&turn_artifact(&id, "a1", "t1"))
+        .await
+        .unwrap();
+    store
+        .store_artifact(&turn_artifact(&id, "a2", "t2"))
+        .await
+        .unwrap();
+    store
+        .store_artifact(&turn_artifact(&other, "a3", "t1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.load_artifact("a1").await.unwrap(),
+        Some(turn_artifact(&id, "a1", "t1"))
+    );
+    assert!(store.load_artifact("missing").await.unwrap().is_none());
+    assert_eq!(store.list_artifacts(&id, None, 10).await.unwrap().len(), 2);
+    let in_turn = store.list_artifacts(&id, Some("t2"), 10).await.unwrap();
+    assert_eq!(in_turn.len(), 1);
+    assert_eq!(in_turn[0].artifact_id, "a2");
+
+    store.append_trace(&turn_trace(&id, "t1")).await.unwrap();
+    store.append_trace(&turn_trace(&other, "t1")).await.unwrap();
+    let traces = store
+        .query_traces(&TraceQuery {
+            instance_id: Some(id.canonical()),
+            ..TraceQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].instance_id, id.canonical());
+}
+
+fn subagent_record(subagent_id: &str, parent: &InstanceId) -> SubagentRecord {
+    SubagentRecord {
+        subagent_id: subagent_id.into(),
+        template_id: "helper".into(),
+        parent_id: parent.canonical(),
+        root_id: parent.canonical(),
+        parent_turn_id: "t1".into(),
+        parent_call_id: Some("c1".into()),
+        depth: 1,
+        port_id: "ask".into(),
+        task: json!("dig"),
+        warm_fork: false,
+        allowed_tools: None,
+        max_steps: 4,
+        max_depth: 3,
+        prompt_cache_key: format!("helper:{subagent_id}"),
+        seed_seq: 2,
+        status: SubagentStatus::Stopped,
+        outcome: None,
+        runs: 0,
+        created_at_ms: 10,
+        updated_at_ms: 10,
+        tainted: false,
+    }
+}
+
+async fn schedule_writes_by_the_agent_are_fenced_and_bounded<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "u1");
+    let lease = store
+        .claim_and_hydrate(&id, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    let schedule = |n: u32| Schedule {
+        schedule_id: format!("sch_{n}"),
+        instance_id: id.canonical(),
+        kind: ScheduleKind::Once,
+        next_fire_at_ms: Some(10_000),
+        interval_ms: None,
+        port_id: "ask".into(),
+        message: serde_json::json!({ "message": "wake" }),
+        created_by: ScheduleCreator::Agent,
+        fire_count: 0,
+        last_dispatch_id: None,
+        cancelled_at_ms: None,
+        created_at_ms: 1,
+    };
+    assert!(matches!(
+        store
+            .create_schedule(&schedule(0), Some(lease.fence + 1), Some(2))
+            .await,
+        Err(StoreError::FenceLost { .. })
+    ));
+    store
+        .create_schedule(&schedule(1), Some(lease.fence), Some(2))
+        .await
+        .unwrap();
+    store
+        .create_schedule(&schedule(2), Some(lease.fence), Some(2))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .create_schedule(&schedule(3), Some(lease.fence), Some(2))
+            .await,
+        Err(StoreError::ScheduleLimit { limit: 2, .. })
+    ));
+    assert!(matches!(
+        store
+            .cancel_schedule(&id, "sch_1", Some(lease.fence + 1), 5)
+            .await,
+        Err(StoreError::FenceLost { .. })
+    ));
+    assert!(
+        store
+            .cancel_schedule(&id, "sch_1", Some(lease.fence), 5)
+            .await
+            .unwrap()
+    );
+    store
+        .create_schedule(&schedule(3), Some(lease.fence), Some(2))
+        .await
+        .unwrap();
+    let taken = store.take_due_schedules(10_000, 10).await.unwrap();
+    assert_eq!(taken.len(), 2);
+    assert!(
+        !store
+            .cancel_schedule(&id, "sch_1", Some(lease.fence), 6)
+            .await
+            .unwrap()
+    );
+    assert!(store.cancel_schedule(&id, "sch_2", None, 6).await.unwrap());
+    assert_eq!(store.take_due_schedules(20_000, 10).await.unwrap().len(), 1);
+    store
+        .ack_schedule_dispatch("sch_3", "sched:sch_3:1")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .take_due_schedules(20_000, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn approval_snapshot_survives_interruption_until_cleared<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "interrupted-approval");
+    let turn_id = "approval-turn";
+    store
+        .enqueue_mailbox(&id, &sample_envelope(turn_id, 1_000), None)
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_and_hydrate(&id, "boot-1", 30_000, 1_000)
+        .await
+        .unwrap();
+    store
+        .pop_mailbox_fenced(&id, claimed.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .append_frame_fenced(
+            &id,
+            claimed.fence,
+            &[tool_call_entry(1, turn_id, "request-1")],
+            &[],
+            None,
+            30_000,
+            1_001,
+        )
+        .await
+        .unwrap();
+    let (snapshot, interaction) = approval(turn_id, "request-1");
+    store
+        .persist_suspension_fenced(&id, claimed.fence, &snapshot, &[], 1_002)
+        .await
+        .unwrap();
+    let before_approval = store
+        .claim_and_hydrate(&id, "boot-1", 30_000, 1_003)
+        .await
+        .unwrap();
+    store
+        .release_lease_on_crash_fenced(&id, before_approval.fence, 1_004)
+        .await
+        .unwrap();
+    let still_pending = store.inspect_instance(&id).await.unwrap().unwrap();
+    assert_eq!(still_pending.lifecycle, "suspended");
+    assert_eq!(still_pending.suspended_interaction, Some(interaction));
+    assert_eq!(still_pending.mailbox_claimed, 1);
+    assert!(store.events_since(&id, 0, 10).await.unwrap().is_empty());
+
+    let after_approval = store
+        .claim_and_hydrate(&id, "boot-1", 30_000, 1_005)
+        .await
+        .unwrap();
+    store
+        .clear_suspension_fenced(&id, after_approval.fence, 1_006)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.reap_orphaned_leases("boot-2", 32_000).await.unwrap(),
+        [id.canonical()]
+    );
+    let completed = store.inspect_instance(&id).await.unwrap().unwrap();
+    assert_eq!(completed.lifecycle, "hibernated");
+    assert!(completed.suspended_interaction.is_none());
+    assert_eq!(completed.mailbox_dead_letter, 1);
+    let events = store.events_since(&id, 0, 10).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(matches!(&events[0].event, HostEvent::TurnFinished {
+        turn_id: ended,
+        outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. },
+    } if ended == turn_id));
+}
+
+async fn mailbox_poison_pill_dead_letters_after_max_attempts<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "poison-test");
+
+    store
+        .enqueue_mailbox(&id, &sample_envelope("turn-poison", 1_000), None)
+        .await
+        .expect("enqueue");
+
+    let max = DEFAULT_MAILBOX_MAX_ATTEMPTS;
+    for cycle in 1..max {
+        let boot = format!("boot-{cycle}");
+        let base_ts = 100_000 * u64::from(cycle);
+        let hydrated = store
+            .claim_and_hydrate(&id, &boot, 30_000, base_ts)
+            .await
+            .expect("claim");
+        let popped = store
+            .pop_mailbox_fenced(&id, hydrated.fence)
+            .await
+            .expect("pop")
+            .expect("item present");
+        assert_eq!(popped.attempts, cycle - 1);
+        assert_eq!(popped.max_attempts, max);
+
+        let next_boot = format!("boot-{}", cycle + 1);
+        let not_yet = store
+            .reap_orphaned_leases(&next_boot, base_ts + 500)
+            .await
+            .expect("reap live");
+        assert!(not_yet.is_empty());
+
+        let reaped = store
+            .reap_orphaned_leases(&next_boot, base_ts + 35_000)
+            .await
+            .expect("reap expired");
+        assert_eq!(reaped, vec![id.canonical()]);
+
+        let insp = store
+            .inspect_instance(&id)
+            .await
+            .expect("inspect")
+            .expect("exists");
+        assert_eq!(insp.mailbox_queued, 1);
+        assert_eq!(insp.mailbox_dead_letter, 0);
+    }
+
+    let hydrated = store
+        .claim_and_hydrate(
+            &id,
+            &format!("boot-{max}"),
+            30_000,
+            100_000 * u64::from(max),
+        )
+        .await
+        .expect("claim 3");
+    let popped = store
+        .pop_mailbox_fenced(&id, hydrated.fence)
+        .await
+        .expect("pop 3")
+        .expect("item present 3");
+    assert_eq!(popped.attempts, max - 1);
+    assert_eq!(popped.max_attempts, max);
+
+    let reaped = store
+        .reap_orphaned_leases(
+            &format!("boot-{}", max + 1),
+            100_000 * u64::from(max) + 35_000,
+        )
+        .await
+        .expect("reap 3");
+    assert_eq!(reaped, vec![id.canonical()]);
+
+    let hydrated4 = store
+        .claim_and_hydrate(
+            &id,
+            &format!("boot-{}", max + 1),
+            30_000,
+            100_000 * u64::from(max) + 40_000,
+        )
+        .await
+        .expect("claim 4");
+    assert!(
+        store
+            .pop_mailbox_fenced(&id, hydrated4.fence)
+            .await
+            .expect("pop 4")
+            .is_none()
+    );
+
+    let insp = store
+        .inspect_instance(&id)
+        .await
+        .expect("inspect 4")
+        .expect("exists");
+    assert_eq!(insp.mailbox_queued, 0);
+    assert_eq!(insp.mailbox_claimed, 0);
+    assert_eq!(insp.mailbox_dead_letter, 1);
+
+    let events = store.events_since(&id, 0, 10).await.expect("events_since");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].turn_id, "turn-poison");
+    assert_eq!(events[0].event_seq, 1);
+    match &events[0].event {
+        HostEvent::TurnFinished { turn_id, outcome } => {
+            assert_eq!(turn_id, "turn-poison");
+            match outcome {
+                TurnOutcome::Failed { code, detail, .. } => {
+                    assert_eq!(*code, FailureCode::PoisonMessage);
+                    assert!(detail.contains(&format!("{max} crash restarts")));
+                    assert!(detail.contains("poison message protection"));
+                }
+                other => panic!("expected TurnOutcome::Failed, got {other:?}"),
+            }
+        }
+        other => panic!("expected HostEvent::TurnFinished, got {other:?}"),
+    }
+
+    store
+        .append_frame_fenced(
+            &id,
+            hydrated4.fence,
+            &[],
+            &[HostEvent::TurnStarted {
+                turn_id: "turn-next".into(),
+                port_id: "chat".into(),
+            }],
+            None,
+            30_000,
+            100_000 * u64::from(max) + 40_500,
+        )
+        .await
+        .expect("subsequent outbox append succeeds");
+    let events2 = store
+        .events_since(&id, 0, 10)
+        .await
+        .expect("events_since 2");
+    assert_eq!(events2.len(), 2);
+    assert_eq!(events2[1].event_seq, 2);
+}
+
+async fn advance_checkpoint_fenced_persists_summary_and_enforces_fence<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "compact-test");
+
+    let hydrated = store
+        .claim_and_hydrate(&id, "boot-1", 30_000, 1_000)
+        .await
+        .expect("claim");
+    let fence = hydrated.fence;
+    assert_eq!(hydrated.checkpoint_seq, 0);
+    assert_eq!(hydrated.compaction_summary, None);
+
+    let entries = vec![
+        FrameEntry {
+            seq: 1,
+            turn_id: "t1".into(),
+            kind: FrameEntryKind::UserInput {
+                port_id: "chat".into(),
+                payload: json!({"text": "msg 1"}),
+                attachments: Vec::new(),
+            },
+            metadata: EntryMetadata::default(),
+        },
+        FrameEntry {
+            seq: 2,
+            turn_id: "t1".into(),
+            kind: FrameEntryKind::AssistantText {
+                text: "reply 1".into(),
+                reasoning_blocks: Vec::new(),
+            },
+            metadata: EntryMetadata::default(),
+        },
+        FrameEntry {
+            seq: 3,
+            turn_id: "t2".into(),
+            kind: FrameEntryKind::UserInput {
+                port_id: "chat".into(),
+                payload: json!({"text": "msg 2"}),
+                attachments: Vec::new(),
+            },
+            metadata: EntryMetadata::default(),
+        },
+    ];
+    store
+        .append_frame_fenced(&id, fence, &entries, &[], None, 30_000, 1_100)
+        .await
+        .expect("append frames");
+    store
+        .commit_turn_fenced(
+            &id,
+            fence,
+            "t1",
+            &TurnOutcome::Completed {
+                output: json!({"text": "reply 1"}),
+                usage: TokenUsage {
+                    input_tokens: 120,
+                    output_tokens: 80,
+                    ..TokenUsage::default()
+                },
+            },
+            &CoreProfile::default(),
+            None,
+            30_000,
+            1_200,
+        )
+        .await
+        .expect("commit turn");
+
+    let mut baseline = CoreProfile::default();
+    baseline
+        .slots
+        .entry("goals".into())
+        .or_default()
+        .insert("exam".into(), "Pass mechanics".into());
+    let truth = json!({"course": "physics"});
+
+    let err = store
+        .advance_checkpoint_fenced(
+            &id,
+            fence + 99,
+            3,
+            "bad summary",
+            &baseline,
+            &truth,
+            4,
+            1_300,
+        )
+        .await
+        .expect_err("stale fence must fail");
+    assert!(matches!(err, StoreError::FenceLost { .. }));
+
+    store
+        .advance_checkpoint_fenced(
+            &id,
+            fence,
+            3,
+            "Summary of turns 1..2",
+            &baseline,
+            &truth,
+            4,
+            1_400,
+        )
+        .await
+        .expect("advance checkpoint");
+
+    let insp = store
+        .inspect_instance(&id)
+        .await
+        .expect("inspect")
+        .expect("exists");
+    assert_eq!(insp.checkpoint_seq, 3);
+    assert_eq!(
+        insp.compaction_summary.as_deref(),
+        Some("Summary of turns 1..2")
+    );
+
+    store
+        .release_lease_fenced(&id, fence, "hibernated", 1_500)
+        .await
+        .expect("release");
+
+    let forked_id = InstanceId::new("assistant", "compact-fork");
+    store
+        .fork_instance(&id, &forked_id, false, 1_550)
+        .await
+        .expect("fork");
+
+    let rehydrated = store
+        .claim_and_hydrate(&id, "boot-2", 30_000, 1_600)
+        .await
+        .expect("rehydrate");
+    assert_eq!(rehydrated.checkpoint_seq, 3);
+    assert_eq!(
+        rehydrated.compaction_summary.as_deref(),
+        Some("Summary of turns 1..2")
+    );
+    assert_eq!(rehydrated.frame_entries.len(), 1);
+    assert_eq!(rehydrated.frame_entries[0].seq, 3);
+    assert_eq!(rehydrated.core_profile_baseline.as_ref(), Some(&baseline));
+    assert_eq!(rehydrated.host_truth_baseline, truth);
+    assert_eq!(rehydrated.thinking_floor_seq, 4);
+
+    let forked_hydrated = store
+        .claim_and_hydrate(&forked_id, "boot-2", 30_000, 1_700)
+        .await
+        .expect("hydrate fork");
+    assert_eq!(forked_hydrated.checkpoint_seq, 3);
+    assert_eq!(
+        forked_hydrated.compaction_summary.as_deref(),
+        Some("Summary of turns 1..2")
+    );
+    assert_eq!(forked_hydrated.frame_entries.len(), 1);
+    assert_eq!(forked_hydrated.frame_entries[0].seq, 3);
+    assert_eq!(forked_hydrated.core_profile_baseline, Some(baseline));
+    assert_eq!(forked_hydrated.thinking_floor_seq, 4);
+}
+
+async fn a_subagent_is_not_recorded_once_its_parent_is_deleted<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let parent = InstanceId::new("boss", "carol");
+    store
+        .claim_and_hydrate(&parent, "boot", 1_000, 1)
+        .await
+        .unwrap();
+    store.delete_instance(&parent, "boot", 2).await.unwrap();
+    assert!(
+        store
+            .create_subagent(
+                &subagent_record("sub_late", &parent),
+                &SubagentSeed::default()
+            )
+            .await
+            .is_err()
+    );
+    assert_nothing_stored(&store, &[parent, InstanceId::new("helper", "sub_late")]).await;
+}
+
+async fn proactive_events_list_by_template_in_cursor_order_and_cursors_survive_gc<
+    B: ConformanceBackend,
+>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let finished = |turn_id: &str| HostEvent::TurnFinished {
+        turn_id: turn_id.into(),
+        outcome: TurnOutcome::Completed {
+            output: json!({"text": "hi"}),
+            usage: TokenUsage::default(),
+        },
+    };
+    let failed_check = HostEvent::ProactiveCheckFailed {
+        check_id: "proactive_check_1".into(),
+        error: "key revoked".into(),
+    };
+    let buddy = InstanceId::new("buddy", "u1");
+    let buddy2 = InstanceId::new("buddy2", "u1");
+    let mut fences = std::collections::HashMap::new();
+    for id in [&buddy, &buddy2] {
+        store
+            .enqueue_mailbox(id, &sample_envelope("seed", 1_000), None)
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_and_hydrate(id, "boot-1", 30_000, 1_000)
+            .await
+            .unwrap();
+        fences.insert(id.canonical(), claimed.fence);
+    }
+    let append = |id: &InstanceId, events: Vec<HostEvent>| {
+        let store = &store;
+        let fence = fences[&id.canonical()];
+        let id = id.clone();
+        async move {
+            store
+                .append_frame_fenced(&id, fence, &[], &events, None, 30_000, 1_100)
+                .await
+                .unwrap();
+        }
+    };
+    assert_eq!(store.durable_event_cursor().await.unwrap(), 0);
+    append(
+        &buddy,
+        vec![
+            HostEvent::TurnStarted {
+                turn_id: "turn_proactive_a".into(),
+                port_id: "main".into(),
+            },
+            finished("turn_proactive_a"),
+            finished("turn_plain"),
+        ],
+    )
+    .await;
+    append(&buddy2, vec![finished("turn_proactive_b")]).await;
+    append(&buddy, vec![failed_check.clone()]).await;
+
+    let all = store.proactive_events_after(None, 0, 10).await.unwrap();
+    let turns: Vec<_> = all.iter().map(|e| e.record.turn_id.as_str()).collect();
+    assert_eq!(
+        turns,
+        ["turn_proactive_a", "turn_proactive_b", "proactive_check_1"]
+    );
+    assert!(all.windows(2).all(|w| w[0].cursor < w[1].cursor));
+    let only_buddy = store
+        .proactive_events_after(Some("buddy"), 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(only_buddy.len(), 2);
+    assert_eq!(only_buddy[1].record.event, failed_check);
+    assert_eq!(only_buddy[1].record.event_seq, 4);
+    let after_first = store
+        .proactive_events_after(Some("buddy"), only_buddy[0].cursor, 10)
+        .await
+        .unwrap();
+    assert_eq!(after_first.len(), 1);
+    let head = store.durable_event_cursor().await.unwrap();
+    assert_eq!(head, only_buddy[1].cursor);
+
+    store
+        .gc(&RetentionPolicy {
+            instance_id: Some(buddy.canonical()),
+            prune_durable_events: true,
+            ..RetentionPolicy::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.durable_event_cursor().await.unwrap(), head);
+    append(&buddy2, vec![finished("turn_proactive_c")]).await;
+    let later = store.proactive_events_after(None, head, 10).await.unwrap();
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0].record.turn_id, "turn_proactive_c");
+
+    append(
+        &buddy2,
+        vec![finished("turn_sched_sch_1_1"), finished("turn_plain_2")],
+    )
+    .await;
+    let scheduled = store
+        .proactive_events_after(None, later[0].cursor, 10)
+        .await
+        .unwrap();
+    let turns: Vec<_> = scheduled
+        .iter()
+        .map(|e| e.record.turn_id.as_str())
+        .collect();
+    assert_eq!(turns, ["turn_sched_sch_1_1"]);
+}
+
+fn turn_artifact(instance: &InstanceId, id: &str, turn: &str) -> ArtifactRecord {
+    ArtifactRecord {
+        artifact_id: id.into(),
+        instance_id: instance.canonical(),
+        turn_id: turn.into(),
+        bookmark_key: None,
+        content_type: "application/json".into(),
+        byte_len: 2,
+        sha256: "x".into(),
+        content: "{}".into(),
+        created_at_ms: 1,
+    }
+}
+
+fn turn_trace(instance: &InstanceId, turn: &str) -> TraceRecord {
+    TraceRecord {
+        id: 0,
+        instance_id: instance.canonical(),
+        turn_id: turn.into(),
+        root_turn_id: turn.into(),
+        step_index: 0,
+        event_type: "model_call".into(),
+        provider: None,
+        model: None,
+        tokens_in: 0,
+        tokens_cached: 0,
+        tokens_cache_write: 0,
+        tokens_out: 0,
+        tokens_reasoning: 0,
+        cost_microdollars: 0,
+        latency_ms: 0,
+        payload: json!({}),
+        created_at_ms: 1,
+    }
+}
+
+fn turn_memory(instance: &InstanceId, id: &str, turn: &str) -> VaultEntry {
+    VaultEntry {
+        id: id.into(),
+        namespace: format!("vault:{}", instance.canonical()),
+        category: "fact".into(),
+        content: "likes tea".into(),
+        source_turn_id: turn.into(),
+        confidence: 1.0,
+        citation_count: 0,
+        last_cited_at_ms: None,
+        created_at_ms: 1,
+    }
+}
+
+async fn turn_writes<S: BorrilStore + ?Sized>(
+    store: &S,
+    instance: &InstanceId,
+    n: &str,
+    turn: &str,
+) -> [bool; 3] {
+    [
+        store
+            .store_turn_artifact(&turn_artifact(instance, &format!("art_{n}"), turn))
+            .await
+            .unwrap(),
+        store
+            .append_turn_trace(&turn_trace(instance, turn))
+            .await
+            .unwrap(),
+        store
+            .vault_insert_for_turn(instance, &turn_memory(instance, &format!("v_{n}"), turn))
+            .await
+            .unwrap(),
+    ]
+}
+
+async fn turn_writes_land_only_while_their_turn_exists_and_is_not_being_deleted<
+    B: ConformanceBackend,
+>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("boss", "kim");
+    store
+        .enqueue_mailbox(&id, &sample_envelope("t_live", 1), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        turn_writes(&store, &id, "early", "t_live").await,
+        [false; 3]
+    );
+    store
+        .claim_and_hydrate(&id, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    assert_eq!(turn_writes(&store, &id, "live", "t_live").await, [true; 3]);
+    assert_eq!(
+        turn_writes(&store, &id, "stray", "t_other").await,
+        [false; 3]
+    );
+
+    assert!(
+        store
+            .begin_deletion(&id, "boot", 60_000, 2, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .pending_deletions("boot", 3, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .pending_deletions("boot", 60_003, false)
+            .await
+            .unwrap(),
+        vec![id.clone()]
+    );
+    assert_eq!(
+        turn_writes(&store, &id, "marked", "t_live").await,
+        [false; 3]
+    );
+    assert!(matches!(
+        store.claim_and_hydrate(&id, "boot", 60_000, 3).await,
+        Err(StoreError::AlreadyLeased { .. })
+    ));
+    assert!(
+        store
+            .create_subagent(&subagent_record("sub_late", &id), &SubagentSeed::default())
+            .await
+            .is_err()
+    );
+
+    store.delete_instance(&id, "boot", 4).await.unwrap();
+    assert!(
+        store
+            .pending_deletions("boot", 60_003, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(turn_writes(&store, &id, "late", "t_live").await, [false; 3]);
+    assert_nothing_stored(&store, &[id]).await;
+}
+
+async fn deletion_waits_out_a_live_foreign_lease_and_takes_over_an_expired_one<
+    B: ConformanceBackend,
+>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("boss", "lee");
+    store
+        .claim_and_hydrate(&id, "crashed-boot", 1_000, 10)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.begin_deletion(&id, "boot", 60_000, 500, false).await,
+        Err(StoreError::AlreadyLeased { .. })
+    ));
+    assert!(
+        store
+            .pending_deletions("boot", 500, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    store
+        .begin_deletion(&id, "boot", 60_000, 2_000, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .begin_deletion(&id, "next-boot", 60_000, 2_001, false)
+            .await,
+        Err(StoreError::AlreadyLeased { .. })
+    ));
+    assert!(matches!(
+        store.delete_instance(&id, "next-boot", 2_001).await,
+        Err(StoreError::AlreadyLeased { .. })
+    ));
+    assert_eq!(
+        store
+            .pending_deletions("next-boot", 62_001, false)
+            .await
+            .unwrap(),
+        vec![id.clone()]
+    );
+    store
+        .begin_deletion(&id, "next-boot", 60_000, 62_001, false)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .pending_deletions("next-boot", 62_002, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .delete_instance(&id, "next-boot", 62_002)
+            .await
+            .unwrap()
+            .existed
+    );
+}
+
+async fn an_exclusive_owner_takes_over_leases_of_dead_boots_at_once<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("boss", "lou");
+    let kid = InstanceId::new("helper", "sub_kid");
+    store
+        .claim_and_hydrate(&id, "crashed-boot", 60_000, 10)
+        .await
+        .unwrap();
+    store
+        .create_subagent(&subagent_record("sub_kid", &id), &SubagentSeed::default())
+        .await
+        .unwrap();
+    store
+        .claim_and_hydrate(&kid, "crashed-boot", 60_000, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .begin_deletion(&id, "boot", 60_000, 20, true)
+            .await
+            .unwrap(),
+        vec![kid.clone()]
+    );
+    assert!(
+        store
+            .pending_deletions("boot", 30, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .pending_deletions("next-boot", 30, true)
+            .await
+            .unwrap(),
+        vec![id.clone()]
+    );
+    assert!(
+        store
+            .pending_deletions("next-boot", 30, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let deleted = store.delete_instance(&id, "boot", 40).await.unwrap();
+    assert_eq!(deleted.subagents, vec![kid.canonical()]);
+}
+
+async fn the_event_log_keeps_its_identity_until_replaced_or_renewed<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = store.event_log_id().await.unwrap();
+    assert!(!id.is_empty());
+    let store = restart(backend, store, location).await;
+    assert_eq!(store.event_log_id().await.unwrap(), id);
+    let renewed = store.renew_event_log_id().await.unwrap();
+    assert_ne!(renewed, id);
+    assert_eq!(store.event_log_id().await.unwrap(), renewed);
+    let store = restart(backend, store, location).await;
+    assert_eq!(store.event_log_id().await.unwrap(), renewed);
+    let (other, _other_location) = backend.create().await;
+    assert_ne!(other.event_log_id().await.unwrap(), renewed);
+}

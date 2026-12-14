@@ -1,11 +1,8 @@
 use borril_providers::{ModelCatalog, ProviderApi, build_provider_from_env};
-use borril_runtime::{
-    BorrilRuntime, OutputHygiene, SqliteStore, TelemetryConfig, TelemetryExporter,
-};
-use borrild::{BuiltinPlugins, DaemonConfig, acquire_db_lock, default_socket_path};
+use borril_runtime::{BorrilRuntime, OutputHygiene, TelemetryConfig, TelemetryExporter};
+use borrild::{BuiltinPlugins, DaemonConfig, StoreLocation, default_socket_path};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::filter::Targets;
@@ -148,7 +145,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(val) = args.next() {
                     db_path = val;
                 } else {
-                    eprintln!("--db requires a path argument");
+                    eprintln!("--db requires a path, :memory: or a database URL");
                     std::process::exit(2);
                 }
             }
@@ -282,17 +279,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let _db_lock = if db_path == ":memory:" {
-        None
-    } else {
-        Some(acquire_db_lock(Path::new(&db_path))?)
+    let db = match StoreLocation::parse(&db_path) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
     };
-
-    let store = if db_path == ":memory:" {
-        Arc::new(SqliteStore::open_in_memory()?)
-    } else {
-        Arc::new(SqliteStore::open_file(&db_path)?)
-    };
+    let opened = db.open()?;
+    let store = opened.store.clone();
     let builtin_provider_ids: HashSet<String> = ModelCatalog::with_builtin_defaults()
         .providers()
         .into_iter()
@@ -339,14 +334,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     runtime.set_exclusive_store(true);
     let env_providers = register_providers(&runtime, &catalog, &builtin_provider_ids).await;
 
-    let temporary_sandbox = sandbox_root.is_none() && db_path == ":memory:";
-    let sandbox_root = sandbox_root.unwrap_or_else(|| {
-        if temporary_sandbox {
-            std::env::temp_dir().join(format!("borril-sandbox-{}", std::process::id()))
-        } else {
-            PathBuf::from(format!("{db_path}.sandbox"))
-        }
-    });
+    let (sandbox_root, temporary_sandbox) = match sandbox_root {
+        Some(root) => (root, false),
+        None => db.default_sandbox_root()?,
+    };
     builtin_plugins.sandbox_root = sandbox_root.clone();
     borrild::register_builtin_plugins(&runtime, &builtin_plugins).await?;
     daemon_cfg.sandbox_root = Some(sandbox_root.clone());
@@ -375,7 +366,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     if stdio_mode {
-        tracing::info!("running in --stdio mode (db={db_path}, env_providers={env_providers:?})");
+        tracing::info!("running in --stdio mode (db={db}, env_providers={env_providers:?})");
         let served = borrild::run_stdio(runtime, daemon_cfg, shutdown).await;
         if temporary_sandbox {
             let _ = std::fs::remove_dir_all(&sandbox_root);
@@ -389,7 +380,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(
             "listening on {} (db={}, env_providers={:?})",
             resolved_socket.display(),
-            db_path,
+            db,
             env_providers
         );
         let served =

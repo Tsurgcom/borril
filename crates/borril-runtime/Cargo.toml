@@ -8,6 +8,7 @@ description = "Tokio Virtual-Actor runtime, SQLite WAL + FTS5 store, and tool ex
 [features]
 default = []
 otel = ["dep:reqwest"]
+conformance = []
 
 [dependencies]
 async-trait.workspace = true
@@ -34,4 +35,5 @@ name = "minimal"
 test = true
 
 [dev-dependencies]
+borril-runtime = { path = ".", features = ["conformance"] }
 tokio = { workspace = true, features = ["test-util"] }

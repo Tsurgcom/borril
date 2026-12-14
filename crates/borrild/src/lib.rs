@@ -1,9 +1,11 @@
 pub mod bridge;
+pub mod db;
 pub mod server;
 pub mod sys;
 mod wasm;
 pub mod wire;
 
+pub use db::{OpenStore, StoreLocation};
 pub use server::{DaemonConfig, DaemonState, EnvPolicy, serve_connection};
 pub use sys::{ExclusiveFileLock, acquire_db_lock, default_socket_path};
 

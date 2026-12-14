@@ -1315,6 +1315,12 @@ impl BorrilStore for LaggingStore {
     ) -> Result<Vec<String>, StoreError> {
         self.inner.discard_subagent(subagent_id, now_ms).await
     }
+    async fn event_log_id(&self) -> Result<String, borril_runtime::store::StoreError> {
+        self.inner.event_log_id().await
+    }
+    async fn renew_event_log_id(&self) -> Result<String, borril_runtime::store::StoreError> {
+        self.inner.renew_event_log_id().await
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

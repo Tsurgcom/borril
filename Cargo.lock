@@ -282,6 +282,7 @@ dependencies = [
  "async-trait",
  "borril-kernel",
  "borril-providers",
+ "borril-runtime",
  "cap-std",
  "futures",
  "jiff",

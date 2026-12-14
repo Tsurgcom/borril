@@ -860,6 +860,177 @@ impl BorrilStore for CountingStore {
         self.timezone_reads.fetch_add(1, Ordering::SeqCst);
         self.inner.instance_timezone(instance_id).await
     }
+    async fn durable_event_cursor(&self) -> Result<u64, borril_runtime::store::StoreError> {
+        self.inner.durable_event_cursor().await
+    }
+    async fn event_log_id(&self) -> Result<String, borril_runtime::store::StoreError> {
+        self.inner.event_log_id().await
+    }
+    async fn renew_event_log_id(&self) -> Result<String, borril_runtime::store::StoreError> {
+        self.inner.renew_event_log_id().await
+    }
+    async fn proactive_events_after(
+        &self,
+        template_id: Option<&str>,
+        after_cursor: u64,
+        limit: usize,
+    ) -> Result<Vec<borril_runtime::store::ProactiveEventRecord>, borril_runtime::store::StoreError>
+    {
+        self.inner
+            .proactive_events_after(template_id, after_cursor, limit)
+            .await
+    }
+    async fn arm_schedule(
+        &self,
+        schedule: &borril_runtime::store::Schedule,
+    ) -> Result<(), borril_runtime::store::StoreError> {
+        self.inner.arm_schedule(schedule).await
+    }
+    async fn get_schedule(
+        &self,
+        schedule_id: &str,
+    ) -> Result<Option<borril_runtime::store::Schedule>, borril_runtime::store::StoreError> {
+        self.inner.get_schedule(schedule_id).await
+    }
+    async fn record_schedule_use(
+        &self,
+        schedule_id: &str,
+        period: i64,
+        limit: u32,
+    ) -> Result<bool, borril_runtime::store::StoreError> {
+        self.inner
+            .record_schedule_use(schedule_id, period, limit)
+            .await
+    }
+    async fn delete_instance(
+        &self,
+        instance_id: &InstanceId,
+        owner_boot_id: &str,
+        now_ms: u64,
+    ) -> Result<borril_runtime::store::InstanceDeletion, borril_runtime::store::StoreError> {
+        self.inner
+            .delete_instance(instance_id, owner_boot_id, now_ms)
+            .await
+    }
+    async fn export_instance(
+        &self,
+        instance_id: &InstanceId,
+        now_ms: u64,
+    ) -> Result<Option<borril_runtime::store::InstanceExport>, borril_runtime::store::StoreError>
+    {
+        self.inner.export_instance(instance_id, now_ms).await
+    }
+    async fn instances_with_key(
+        &self,
+        key: &str,
+    ) -> Result<Vec<InstanceId>, borril_runtime::store::StoreError> {
+        self.inner.instances_with_key(key).await
+    }
+    async fn subagent_tree(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<InstanceId>, borril_runtime::store::StoreError> {
+        self.inner.subagent_tree(instance_id).await
+    }
+    async fn begin_deletion(
+        &self,
+        instance_id: &InstanceId,
+        owner_boot_id: &str,
+        lease_ms: u64,
+        now_ms: u64,
+        take_over: bool,
+    ) -> Result<Vec<InstanceId>, borril_runtime::store::StoreError> {
+        self.inner
+            .begin_deletion(instance_id, owner_boot_id, lease_ms, now_ms, take_over)
+            .await
+    }
+    async fn pending_deletions(
+        &self,
+        owner_boot_id: &str,
+        now_ms: u64,
+        take_over: bool,
+    ) -> Result<Vec<InstanceId>, borril_runtime::store::StoreError> {
+        self.inner
+            .pending_deletions(owner_boot_id, now_ms, take_over)
+            .await
+    }
+    async fn store_turn_artifact(
+        &self,
+        artifact: &borril_runtime::store::ArtifactRecord,
+    ) -> Result<bool, borril_runtime::store::StoreError> {
+        self.inner.store_turn_artifact(artifact).await
+    }
+    async fn append_turn_trace(
+        &self,
+        trace: &borril_runtime::store::TraceRecord,
+    ) -> Result<bool, borril_runtime::store::StoreError> {
+        self.inner.append_turn_trace(trace).await
+    }
+    async fn append_instance_trace(
+        &self,
+        trace: &borril_runtime::store::TraceRecord,
+    ) -> Result<bool, borril_runtime::store::StoreError> {
+        self.inner.append_instance_trace(trace).await
+    }
+    async fn vault_insert_for_turn(
+        &self,
+        instance_id: &InstanceId,
+        entry: &borril_runtime::store::VaultEntry,
+    ) -> Result<bool, borril_runtime::store::StoreError> {
+        self.inner.vault_insert_for_turn(instance_id, entry).await
+    }
+    async fn instance_exists(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<bool, borril_runtime::store::StoreError> {
+        self.inner.instance_exists(instance_id).await
+    }
+    async fn rearm_failed_schedule(
+        &self,
+        schedule_id: &str,
+        dispatch_id: &str,
+        next_fire_at_ms: u64,
+        max_fire_count: u64,
+    ) -> Result<bool, borril_runtime::store::StoreError> {
+        self.inner
+            .rearm_failed_schedule(schedule_id, dispatch_id, next_fire_at_ms, max_fire_count)
+            .await
+    }
+    async fn create_subagent(
+        &self,
+        record: &borril_runtime::store::SubagentRecord,
+        seed: &borril_runtime::store::SubagentSeed,
+    ) -> Result<(borril_runtime::store::SubagentRecord, bool), borril_runtime::store::StoreError>
+    {
+        self.inner.create_subagent(record, seed).await
+    }
+    async fn subagent(
+        &self,
+        subagent_id: &str,
+    ) -> Result<Option<borril_runtime::store::SubagentRecord>, borril_runtime::store::StoreError>
+    {
+        self.inner.subagent(subagent_id).await
+    }
+    async fn list_subagents(
+        &self,
+        parent_id: &InstanceId,
+    ) -> Result<Vec<borril_runtime::store::SubagentRecord>, borril_runtime::store::StoreError> {
+        self.inner.list_subagents(parent_id).await
+    }
+    async fn begin_subagent_run(
+        &self,
+        subagent_id: &str,
+        now_ms: u64,
+    ) -> Result<u32, borril_runtime::store::StoreError> {
+        self.inner.begin_subagent_run(subagent_id, now_ms).await
+    }
+    async fn discard_subagent(
+        &self,
+        subagent_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<String>, borril_runtime::store::StoreError> {
+        self.inner.discard_subagent(subagent_id, now_ms).await
+    }
 }
 
 #[tokio::test]

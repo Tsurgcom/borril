@@ -1,3 +1,5 @@
+#[cfg(feature = "conformance")]
+pub mod conformance;
 pub mod sqlite;
 
 use async_trait::async_trait;
@@ -821,108 +823,79 @@ pub trait BorrilStore: Send + Sync {
         instance_id: &InstanceId,
         expected_fence: u64,
         now_ms: u64,
-    ) -> Result<(), StoreError> {
-        self.release_lease_fenced(instance_id, expected_fence, "hibernated", now_ms)
-            .await
-    }
+    ) -> Result<(), StoreError>;
 
     async fn list_recovery_queue_page(
         &self,
-        _limit: usize,
-        _after_instance: Option<&InstanceId>,
-    ) -> Result<Vec<InstanceId>, StoreError> {
-        Ok(Vec::new())
-    }
+        limit: usize,
+        after_instance: Option<&InstanceId>,
+    ) -> Result<Vec<InstanceId>, StoreError>;
 
     async fn cancel_suspended_instance(
         &self,
-        _instance_id: &InstanceId,
-        _detail: &str,
-        _now_ms: u64,
-    ) -> Result<bool, StoreError> {
-        Ok(false)
-    }
+        instance_id: &InstanceId,
+        detail: &str,
+        now_ms: u64,
+    ) -> Result<bool, StoreError>;
 
     async fn set_instance_tainted_fenced(
         &self,
-        _instance_id: &InstanceId,
-        _expected_fence: u64,
-        _tainted: bool,
-        _now_ms: u64,
-    ) -> Result<(), StoreError> {
-        Ok(())
-    }
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        tainted: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError>;
 
-    async fn gc(&self, _policy: &RetentionPolicy) -> Result<GcStats, StoreError> {
-        Ok(GcStats::default())
-    }
+    async fn gc(&self, policy: &RetentionPolicy) -> Result<GcStats, StoreError>;
 
     #[allow(clippy::too_many_arguments)]
     async fn arm_idle_compaction_fenced(
         &self,
-        _instance_id: &InstanceId,
-        _expected_fence: u64,
-        _due_at_ms: u64,
-        _cache_expires_at_ms: u64,
-        _port_id: &str,
-        _use_fallback: bool,
-        _now_ms: u64,
-    ) -> Result<(), StoreError> {
-        Ok(())
-    }
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        due_at_ms: u64,
+        cache_expires_at_ms: u64,
+        port_id: &str,
+        use_fallback: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError>;
 
-    async fn clear_idle_compaction(&self, _instance_id: &InstanceId) -> Result<(), StoreError> {
-        Ok(())
-    }
+    async fn clear_idle_compaction(&self, instance_id: &InstanceId) -> Result<(), StoreError>;
 
     async fn take_due_idle_compactions(
         &self,
-        _now_ms: u64,
-        _limit: usize,
-    ) -> Result<Vec<DueIdleCompaction>, StoreError> {
-        Ok(Vec::new())
-    }
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<DueIdleCompaction>, StoreError>;
 
     async fn create_schedule(
         &self,
-        _schedule: &Schedule,
-        _expected_fence: Option<u64>,
-        _max_active: Option<usize>,
-    ) -> Result<(), StoreError> {
-        Err(StoreError::Db(
-            "this store does not support schedules".into(),
-        ))
-    }
+        schedule: &Schedule,
+        expected_fence: Option<u64>,
+        max_active: Option<usize>,
+    ) -> Result<(), StoreError>;
 
-    async fn list_schedules(&self, _instance_id: &InstanceId) -> Result<Vec<Schedule>, StoreError> {
-        Ok(Vec::new())
-    }
+    async fn list_schedules(&self, instance_id: &InstanceId) -> Result<Vec<Schedule>, StoreError>;
 
     async fn cancel_schedule(
         &self,
-        _instance_id: &InstanceId,
-        _schedule_id: &str,
-        _expected_fence: Option<u64>,
-        _now_ms: u64,
-    ) -> Result<bool, StoreError> {
-        Ok(false)
-    }
+        instance_id: &InstanceId,
+        schedule_id: &str,
+        expected_fence: Option<u64>,
+        now_ms: u64,
+    ) -> Result<bool, StoreError>;
 
     async fn take_due_schedules(
         &self,
-        _now_ms: u64,
-        _limit: usize,
-    ) -> Result<Vec<DueSchedule>, StoreError> {
-        Ok(Vec::new())
-    }
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<DueSchedule>, StoreError>;
 
     async fn ack_schedule_dispatch(
         &self,
-        _schedule_id: &str,
-        _dispatch_id: &str,
-    ) -> Result<(), StoreError> {
-        Ok(())
-    }
+        schedule_id: &str,
+        dispatch_id: &str,
+    ) -> Result<(), StoreError>;
 
     /// Stores or clears the IANA time zone an instance renders message stamps in.
     ///
@@ -931,14 +904,10 @@ pub trait BorrilStore: Send + Sync {
     /// Returns [`StoreError`] when the store cannot persist the zone.
     async fn set_instance_timezone(
         &self,
-        _instance_id: &InstanceId,
-        _timezone: Option<&str>,
-        _now_ms: u64,
-    ) -> Result<(), StoreError> {
-        Err(StoreError::Db(
-            "this store does not support instance time zones".into(),
-        ))
-    }
+        instance_id: &InstanceId,
+        timezone: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), StoreError>;
 
     /// Returns the position of the newest durable event across all instances, or 0 when there
     /// are none.
@@ -946,9 +915,7 @@ pub trait BorrilStore: Send + Sync {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the store cannot be read.
-    async fn durable_event_cursor(&self) -> Result<u64, StoreError> {
-        Ok(0)
-    }
+    async fn durable_event_cursor(&self) -> Result<u64, StoreError>;
 
     /// Returns the identity of the durable event log. Positions from
     /// [`durable_event_cursor`](Self::durable_event_cursor) and
@@ -958,9 +925,7 @@ pub trait BorrilStore: Send + Sync {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the store cannot be read.
-    async fn event_log_id(&self) -> Result<String, StoreError> {
-        Ok(String::new())
-    }
+    async fn event_log_id(&self) -> Result<String, StoreError>;
 
     /// Gives the durable event log a new identity and returns it, for when positions handed
     /// out earlier no longer belong to it, such as after the store was restored from a backup.
@@ -968,9 +933,7 @@ pub trait BorrilStore: Send + Sync {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the store cannot be written.
-    async fn renew_event_log_id(&self) -> Result<String, StoreError> {
-        Ok(String::new())
-    }
+    async fn renew_event_log_id(&self) -> Result<String, StoreError>;
 
     /// Lists durable events of wakes after `after_cursor`, oldest first: the end or suspension
     /// of proactive and scheduled turns, and failed proactive checks, for one template or all
@@ -981,12 +944,10 @@ pub trait BorrilStore: Send + Sync {
     /// Returns [`StoreError`] when the store cannot be read.
     async fn proactive_events_after(
         &self,
-        _template_id: Option<&str>,
-        _after_cursor: u64,
-        _limit: usize,
-    ) -> Result<Vec<ProactiveEventRecord>, StoreError> {
-        Ok(Vec::new())
-    }
+        template_id: Option<&str>,
+        after_cursor: u64,
+        limit: usize,
+    ) -> Result<Vec<ProactiveEventRecord>, StoreError>;
 
     /// Returns the time zone stored for an instance, or `None` when it follows its template.
     ///
@@ -995,29 +956,19 @@ pub trait BorrilStore: Send + Sync {
     /// Returns [`StoreError`] when the store cannot be read.
     async fn instance_timezone(
         &self,
-        _instance_id: &InstanceId,
-    ) -> Result<Option<String>, StoreError> {
-        Ok(None)
-    }
+        instance_id: &InstanceId,
+    ) -> Result<Option<String>, StoreError>;
 
-    async fn arm_schedule(&self, _schedule: &Schedule) -> Result<(), StoreError> {
-        Err(StoreError::Db(
-            "this store does not support schedules".into(),
-        ))
-    }
+    async fn arm_schedule(&self, schedule: &Schedule) -> Result<(), StoreError>;
 
-    async fn get_schedule(&self, _schedule_id: &str) -> Result<Option<Schedule>, StoreError> {
-        Ok(None)
-    }
+    async fn get_schedule(&self, schedule_id: &str) -> Result<Option<Schedule>, StoreError>;
 
     async fn record_schedule_use(
         &self,
-        _schedule_id: &str,
-        _period: i64,
-        _limit: u32,
-    ) -> Result<bool, StoreError> {
-        Ok(false)
-    }
+        schedule_id: &str,
+        period: i64,
+        limit: u32,
+    ) -> Result<bool, StoreError>;
 
     /// Removes everything stored for an instance and the subagents it ran, in one transaction.
     ///
@@ -1030,14 +981,10 @@ pub trait BorrilStore: Send + Sync {
     /// live lease on the instance, and [`StoreError`] when the store cannot be written.
     async fn delete_instance(
         &self,
-        _instance_id: &InstanceId,
-        _owner_boot_id: &str,
-        _now_ms: u64,
-    ) -> Result<InstanceDeletion, StoreError> {
-        Err(StoreError::Db(
-            "this store does not support deleting instances".into(),
-        ))
-    }
+        instance_id: &InstanceId,
+        owner_boot_id: &str,
+        now_ms: u64,
+    ) -> Result<InstanceDeletion, StoreError>;
 
     /// Returns everything stored for an instance and the subagents it ran, or `None` when
     /// nothing is stored.
@@ -1047,34 +994,23 @@ pub trait BorrilStore: Send + Sync {
     /// Returns [`StoreError`] when the store cannot be read.
     async fn export_instance(
         &self,
-        _instance_id: &InstanceId,
-        _now_ms: u64,
-    ) -> Result<Option<InstanceExport>, StoreError> {
-        Err(StoreError::Db(
-            "this store does not support exporting instances".into(),
-        ))
-    }
+        instance_id: &InstanceId,
+        now_ms: u64,
+    ) -> Result<Option<InstanceExport>, StoreError>;
 
     /// Lists the instances with anything stored under `key`, in any template.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] when the store cannot be read.
-    async fn instances_with_key(&self, _key: &str) -> Result<Vec<InstanceId>, StoreError> {
-        Ok(Vec::new())
-    }
+    async fn instances_with_key(&self, key: &str) -> Result<Vec<InstanceId>, StoreError>;
 
     /// Lists the subagent instances below an instance at any depth, parents before children.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] when the store cannot be read.
-    async fn subagent_tree(
-        &self,
-        _instance_id: &InstanceId,
-    ) -> Result<Vec<InstanceId>, StoreError> {
-        Ok(Vec::new())
-    }
+    async fn subagent_tree(&self, instance_id: &InstanceId) -> Result<Vec<InstanceId>, StoreError>;
 
     /// Marks an instance and the subagents below it as being deleted, and returns the subagents.
     ///
@@ -1094,13 +1030,11 @@ pub trait BorrilStore: Send + Sync {
     async fn begin_deletion(
         &self,
         instance_id: &InstanceId,
-        _owner_boot_id: &str,
-        _lease_ms: u64,
-        _now_ms: u64,
-        _take_over: bool,
-    ) -> Result<Vec<InstanceId>, StoreError> {
-        self.subagent_tree(instance_id).await
-    }
+        owner_boot_id: &str,
+        lease_ms: u64,
+        now_ms: u64,
+        take_over: bool,
+    ) -> Result<Vec<InstanceId>, StoreError>;
 
     /// Lists instances marked by [`begin_deletion`](Self::begin_deletion) whose deletion hasn't
     /// finished and whose deletion lease expired at `now_ms`.
@@ -1113,12 +1047,10 @@ pub trait BorrilStore: Send + Sync {
     /// Returns [`StoreError`] when the store cannot be read.
     async fn pending_deletions(
         &self,
-        _owner_boot_id: &str,
-        _now_ms: u64,
-        _take_over: bool,
-    ) -> Result<Vec<InstanceId>, StoreError> {
-        Ok(Vec::new())
-    }
+        owner_boot_id: &str,
+        now_ms: u64,
+        take_over: bool,
+    ) -> Result<Vec<InstanceId>, StoreError>;
 
     /// Stores an artifact written during a turn, unless the turn is gone or being deleted.
     ///
@@ -1127,9 +1059,7 @@ pub trait BorrilStore: Send + Sync {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the store cannot be written.
-    async fn store_turn_artifact(&self, artifact: &ArtifactRecord) -> Result<bool, StoreError> {
-        self.store_artifact(artifact).await.map(|()| true)
-    }
+    async fn store_turn_artifact(&self, artifact: &ArtifactRecord) -> Result<bool, StoreError>;
 
     /// Appends a trace of a turn, unless the turn is gone or being deleted.
     ///
@@ -1138,9 +1068,7 @@ pub trait BorrilStore: Send + Sync {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the store cannot be written.
-    async fn append_turn_trace(&self, trace: &TraceRecord) -> Result<bool, StoreError> {
-        self.append_trace(trace).await.map(|()| true)
-    }
+    async fn append_turn_trace(&self, trace: &TraceRecord) -> Result<bool, StoreError>;
 
     /// Appends a trace that belongs to an instance but to none of its turns, such as a
     /// proactive check, unless the instance is gone or being deleted.
@@ -1150,9 +1078,7 @@ pub trait BorrilStore: Send + Sync {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the store cannot be written.
-    async fn append_instance_trace(&self, trace: &TraceRecord) -> Result<bool, StoreError> {
-        self.append_trace(trace).await.map(|()| true)
-    }
+    async fn append_instance_trace(&self, trace: &TraceRecord) -> Result<bool, StoreError>;
 
     /// Stores a memory learned in the entry's source turn of `instance_id`, unless that turn
     /// is gone or being deleted.
@@ -1164,30 +1090,24 @@ pub trait BorrilStore: Send + Sync {
     /// Returns [`StoreError`] when the store cannot be written.
     async fn vault_insert_for_turn(
         &self,
-        _instance_id: &InstanceId,
+        instance_id: &InstanceId,
         entry: &VaultEntry,
-    ) -> Result<bool, StoreError> {
-        self.vault_insert(entry).await.map(|()| true)
-    }
+    ) -> Result<bool, StoreError>;
 
     /// Returns whether the store holds the instance or a queued message for it.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] when the store cannot be read.
-    async fn instance_exists(&self, _instance_id: &InstanceId) -> Result<bool, StoreError> {
-        Ok(true)
-    }
+    async fn instance_exists(&self, instance_id: &InstanceId) -> Result<bool, StoreError>;
 
     async fn rearm_failed_schedule(
         &self,
-        _schedule_id: &str,
-        _dispatch_id: &str,
-        _next_fire_at_ms: u64,
-        _max_fire_count: u64,
-    ) -> Result<bool, StoreError> {
-        Ok(false)
-    }
+        schedule_id: &str,
+        dispatch_id: &str,
+        next_fire_at_ms: u64,
+        max_fire_count: u64,
+    ) -> Result<bool, StoreError>;
 
     /// Records a new subagent and creates its instance from `seed`, or returns the existing record.
     ///
@@ -1201,22 +1121,16 @@ pub trait BorrilStore: Send + Sync {
     /// to another parent or names an instance that is not a subagent.
     async fn create_subagent(
         &self,
-        _record: &SubagentRecord,
-        _seed: &SubagentSeed,
-    ) -> Result<(SubagentRecord, bool), StoreError> {
-        Err(StoreError::Db(
-            "this store does not support durable subagents".into(),
-        ))
-    }
+        record: &SubagentRecord,
+        seed: &SubagentSeed,
+    ) -> Result<(SubagentRecord, bool), StoreError>;
 
     /// Returns the subagent with this ID, if any.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] when the store cannot be read.
-    async fn subagent(&self, _subagent_id: &str) -> Result<Option<SubagentRecord>, StoreError> {
-        Ok(None)
-    }
+    async fn subagent(&self, subagent_id: &str) -> Result<Option<SubagentRecord>, StoreError>;
 
     /// Lists the subagents an instance spawned, oldest first.
     ///
@@ -1225,25 +1139,15 @@ pub trait BorrilStore: Send + Sync {
     /// Returns [`StoreError`] when the store cannot be read.
     async fn list_subagents(
         &self,
-        _parent_id: &InstanceId,
-    ) -> Result<Vec<SubagentRecord>, StoreError> {
-        Ok(Vec::new())
-    }
+        parent_id: &InstanceId,
+    ) -> Result<Vec<SubagentRecord>, StoreError>;
 
     /// Marks a subagent as running and returns the number of the run that starts.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] when the subagent does not exist or the store cannot write.
-    async fn begin_subagent_run(
-        &self,
-        _subagent_id: &str,
-        _now_ms: u64,
-    ) -> Result<u32, StoreError> {
-        Err(StoreError::Db(
-            "this store does not support durable subagents".into(),
-        ))
-    }
+    async fn begin_subagent_run(&self, subagent_id: &str, now_ms: u64) -> Result<u32, StoreError>;
 
     /// Deletes a subagent, its descendants and all of their instance data.
     ///
@@ -1255,9 +1159,7 @@ pub trait BorrilStore: Send + Sync {
     /// [`StoreError`] when the store cannot write.
     async fn discard_subagent(
         &self,
-        _subagent_id: &str,
-        _now_ms: u64,
-    ) -> Result<Vec<String>, StoreError> {
-        Ok(Vec::new())
-    }
+        subagent_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<String>, StoreError>;
 }
