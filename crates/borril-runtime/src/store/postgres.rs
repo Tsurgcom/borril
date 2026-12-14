@@ -3329,6 +3329,29 @@ pub async fn drop_schema(url: &str, schema: &str) -> Result<(), StoreError> {
     result
 }
 
+/// Returns the database server's current write-ahead log position in bytes, for tests that
+/// measure how much a store writes.
+///
+/// # Errors
+///
+/// Returns an error when the server can't be reached.
+#[cfg(feature = "conformance")]
+pub async fn wal_position(url: &str) -> Result<u64, StoreError> {
+    let target = conn::parse_target(url, None)?;
+    let (client, driver) = conn::connect(&target).await?;
+    let result = client
+        .query_one(
+            "SELECT (pg_current_wal_lsn() - '0/0'::pg_lsn)::bigint",
+            &[],
+        )
+        .await
+        .map(|row| u64_of(row.get(0)))
+        .map_err(map_pg_err);
+    drop(client);
+    let _ = driver.await;
+    result
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
