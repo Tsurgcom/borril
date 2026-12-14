@@ -1,4 +1,6 @@
-use borril_kernel::{BudgetPolicy, FrameEntry, InstanceId, SkillSummary};
+use borril_kernel::{
+    BudgetPolicy, FrameEntry, InstanceId, ProactiveSettings, SkillSummary, TimeSettings,
+};
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
 use borril_runtime::{
@@ -58,6 +60,10 @@ fn agent() -> AgentDef {
         .command(Command::handler(tool_fn("echo", echo)))
         .command(Command::prompt("review", "Review code", "Review this for bugs."))
         .disable_command("fork")
+        .time(TimeSettings {
+            proactive: Some(ProactiveSettings::on_demand("Watch for events.")),
+            ..TimeSettings::default()
+        })
 }
 
 async fn runtime(
@@ -313,6 +319,8 @@ async fn commands_are_plain_text_outside_an_explicit_submit() {
             text("ok"),
             text("scheduled"),
             text("bus"),
+            text(r#"{"act": true, "message": "/guide /compact now"}"#),
+            text("acted"),
         ],
     )
     .await;
@@ -351,6 +359,22 @@ async fn commands_are_plain_text_outside_an_explicit_submit() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(request(&provider, 4).contains("/guide /compact from a peer"));
+
+    let outcome = session
+        .check_proactive_with("/guide /compact", true)
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, borril_runtime::ProactiveOutcome::Acted { .. }),
+        "{outcome:?}"
+    );
+    for _ in 0..100 {
+        if provider.seen_requests().len() >= 7 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(request(&provider, 6).contains("/guide /compact now"));
     assert_not_a_command(&rt, &provider, "plain").await;
     rt.shutdown().await;
 }
