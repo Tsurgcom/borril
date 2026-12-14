@@ -8,6 +8,53 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+const DEFAULT_LOG_FILTER: &str = "warn,borrild=info,borril_plugins::wasm=info";
+
+fn default_log_filter() -> Targets {
+    DEFAULT_LOG_FILTER
+        .parse()
+        .expect("the default log filter parses")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LogFormat {
+    Text,
+    Json,
+}
+
+fn install_logging(flag: Option<String>, format: LogFormat) -> Result<(), String> {
+    let mut env_error = None;
+    let filter: Targets = match flag {
+        Some(spec) => spec
+            .parse()
+            .map_err(|e| format!("invalid log filter '{spec}': {e}"))?,
+        None => match std::env::var("RUST_LOG") {
+            Ok(spec) if !spec.trim().is_empty() => spec.parse().unwrap_or_else(|e| {
+                env_error = Some(format!(
+                    "ignoring RUST_LOG '{spec}' ({e}); using '{DEFAULT_LOG_FILTER}'"
+                ));
+                default_log_filter()
+            }),
+            _ => default_log_filter(),
+        },
+    };
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_ansi(false);
+    let registry = tracing_subscriber::registry().with(filter);
+    let installed = match format {
+        LogFormat::Text => registry.with(layer).try_init(),
+        LogFormat::Json => registry.with(layer.json()).try_init(),
+    };
+    if let Some(message) = env_error {
+        tracing::warn!("{message}");
+    }
+    installed.map_err(|e| e.to_string())
+}
 
 fn default_db_path() -> String {
     std::env::var("BORRIL_DB").unwrap_or_else(|_| "borril.db".to_string())
@@ -52,10 +99,7 @@ async fn register_providers(
                 loaded.push(id);
             }
             Err(err) => {
-                eprintln!(
-                    "borrild warning: failed to initialize catalog provider '{}': {err}",
-                    info.id
-                );
+                tracing::warn!("failed to initialize catalog provider '{}': {err}", info.id);
             }
         }
     }
@@ -73,6 +117,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut daemon_cfg = DaemonConfig::default();
     let mut sandbox_root: Option<PathBuf> = None;
     let mut builtin_plugins = BuiltinPlugins::new(PathBuf::new());
+    let mut log_level: Option<String> = None;
+    let mut log_format = LogFormat::Text;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -146,6 +192,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(2);
                 }
             }
+            "--log-level" => {
+                if let Some(val) = args.next() {
+                    log_level = Some(val);
+                } else {
+                    eprintln!(
+                        "--log-level requires a level or a filter such as 'warn,borril_runtime=debug'"
+                    );
+                    std::process::exit(2);
+                }
+            }
+            "--log-format" => match args.next().as_deref() {
+                Some("text") => log_format = LogFormat::Text,
+                Some("json") => log_format = LogFormat::Json,
+                _ => {
+                    eprintln!("--log-format requires 'text' or 'json'");
+                    std::process::exit(2);
+                }
+            },
             "--plugin" => {
                 if let Some(val) = args.next() {
                     daemon_cfg.wasm_plugins.push(PathBuf::from(val));
@@ -183,7 +247,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "borrild {}\nUsage: borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|:memory:] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--sandbox-root DIR] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N]",
+                    "borrild {}\nUsage: borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|:memory:] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--sandbox-root DIR] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json]",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -195,6 +259,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if let Err(e) = install_logging(log_level, log_format) {
+        eprintln!("--log-level: {e}");
+        std::process::exit(2);
+    }
+
     if let Err(e) = daemon_cfg.wasm_limits.validate() {
         eprintln!("--wasm-*: {e}");
         std::process::exit(2);
@@ -204,11 +273,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         match borrild::sys::install_parent_death_signal(parent_pid) {
             Ok(true) => {}
             Ok(false) => {
-                eprintln!("borrild parent process already exited; shutting down immediately");
+                tracing::warn!("parent process already exited; shutting down immediately");
                 return Ok(());
             }
             Err(e) => {
-                eprintln!("borrild warning: failed to install PR_SET_PDEATHSIG: {e}");
+                tracing::warn!("failed to install PR_SET_PDEATHSIG: {e}");
             }
         }
     }
@@ -231,7 +300,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     let (catalog, catalog_warnings) = ModelCatalog::from_env();
     for warn in catalog_warnings {
-        eprintln!("borrild catalog warning: {warn}");
+        tracing::warn!("catalog: {warn}");
     }
     for path in &models_files {
         catalog.merge_file(path)?;
@@ -299,14 +368,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         wait_once(&mut sigterm).await;
         shutdown_sig.cancel();
         wait_once(&mut sigterm).await;
-        eprintln!("borrild received second shutdown signal; forcing immediate exit");
+        tracing::warn!("received second shutdown signal; forcing immediate exit");
         std::process::exit(130);
     });
 
     if stdio_mode {
-        eprintln!(
-            "borrild running in --stdio mode (db={db_path}, env_providers={env_providers:?})"
-        );
+        tracing::info!("running in --stdio mode (db={db_path}, env_providers={env_providers:?})");
         let served = borrild::run_stdio(runtime, daemon_cfg, shutdown).await;
         if temporary_sandbox {
             let _ = std::fs::remove_dir_all(&sandbox_root);
@@ -317,8 +384,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(p) => p,
             None => default_socket_path()?,
         };
-        eprintln!(
-            "borrild listening on {} (db={}, env_providers={:?})",
+        tracing::info!(
+            "listening on {} (db={}, env_providers={:?})",
             resolved_socket.display(),
             db_path,
             env_providers

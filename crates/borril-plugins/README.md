@@ -238,10 +238,11 @@ borril_plugin_guest::export!(plugin);
 with `crate-type = ["cdylib"]` and dependencies on `borril-plugin-guest`, `serde` (with
 `derive`) and `schemars`. As with Rust tools, the doc comment on the argument type is the
 tool description and field doc comments describe the parameters. `log!` emits a `tracing`
-event in the host and `now_ms()` reads the host's clock. A Rust host sees the events
-through its own `tracing` subscriber; `borrild` installs none, so there they are
-discarded. A tool that panics fails with the panic
-message and its source location, which the model sees as the tool error. Build it with:
+event in the host, with target `borril_plugins::wasm` and the plugin and tool as fields,
+and `now_ms()` reads the host's clock. A Rust host sees the events through its own
+`tracing` subscriber. `borrild` writes them to stderr, as described under
+[Logs](#logs). A tool that panics fails with the panic message and its source location,
+which the model sees as the tool error. Build it with:
 
 ```sh
 cargo build --release --target wasm32-unknown-unknown
@@ -329,6 +330,21 @@ exhausted limit or a guest error becomes a tool error the model sees, never a fa
 
 Tools are trusted, since their output depends only on the arguments and the clock. A
 tool's `effect` decides whether its calls may run in parallel.
+
+### Logs
+
+`borrild` writes its log to stderr, never to stdout, which carries the protocol in
+`--stdio` mode. By default it logs warnings and errors, its own info lines, and plugin
+lines at info and above. `--log-level` takes a level such as `debug`, or a filter such as
+`warn,borril_plugins::wasm=debug`, and replaces that default; without it, a valid
+`RUST_LOG` does. `--log-format json` writes one JSON object per line instead of text, with
+`level`, `target` and `fields`, the message in `fields.message`.
+
+The Python SDK starts its daemon with `--log-format json` and passes each line to the
+`borril.daemon` logger at the line's level, with the target and fields in the record's
+`borril_target` and `borril_fields` attributes. Lines that aren't JSON, such as a panic,
+log as warnings. Python shows only warnings until it is configured, so
+`logging.basicConfig(level=logging.INFO)` shows a plugin's info lines.
 
 ### ABI, version 2
 

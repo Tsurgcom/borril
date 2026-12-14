@@ -190,6 +190,9 @@ class WasmPlugin:
     no file or network access; a plugin can only write log lines and read
     the clock. The plugin's name, tools and instructions come from the
     module's manifest, so `name` is known only once the module is loaded.
+    A daemon the SDK starts sends its log lines, the plugin's included, to
+    the `borril.daemon` logger at their own level; the plugin's info lines
+    show with `logging.basicConfig(level=logging.INFO)`.
 
     `Agent(plugins=["./plugins/convert.wasm"])` creates one for you: any
     path ending in `.wasm` is a WebAssembly plugin. Create one yourself to

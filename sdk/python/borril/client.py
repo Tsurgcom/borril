@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import os
 import shutil
@@ -50,6 +51,33 @@ VALID_HOOK_NAMES: frozenset[str] = frozenset(
 )
 
 _logger = logging.getLogger("borril")
+_daemon_logger = logging.getLogger("borril.daemon")
+
+_DAEMON_LOG_LEVELS: dict[str, int] = {
+    "TRACE": logging.DEBUG - 5,
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARN": logging.WARNING,
+    "ERROR": logging.ERROR,
+}
+
+
+def _parse_daemon_log_line(line: str) -> tuple[int, str, dict[str, Any]]:
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        entry = None
+    if not isinstance(entry, dict) or not isinstance(entry.get("fields"), dict):
+        return logging.WARNING, line, {}
+    fields = dict(entry["fields"])
+    message = str(fields.pop("message", ""))
+    target = str(entry.get("target", ""))
+    level = _DAEMON_LOG_LEVELS.get(str(entry.get("level", "")).upper(), logging.WARNING)
+    text = f"{target}: {message}" if target else message
+    if fields:
+        text += " " + " ".join(f"{key}={value}" for key, value in fields.items())
+    return level, text, {"borril_target": target, "borril_fields": fields}
+
 
 ProactiveCallback = Callable[[ProactiveEvent], Any]
 
@@ -484,18 +512,26 @@ class BorrilClient:
         return decorator
 
     async def _drain_stderr_loop(self, stream: asyncio.StreamReader) -> None:
-        try:
-            while True:
+        while True:
+            try:
                 line = await stream.readline()
-                if not line:
-                    break
-                self._stderr_tail.append(
-                    line.decode("utf-8", errors="replace").rstrip()
-                )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
+            except asyncio.CancelledError:
+                raise
+            except ValueError:
+                continue
+            except Exception:
+                return
+            if not line:
+                return
+            try:
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if not text:
+                    continue
+                level, message, extra = _parse_daemon_log_line(text)
+                self._stderr_tail.append(message)
+                _daemon_logger.log(level, "%s", message, extra=extra)
+            except Exception:
+                pass
 
     def _recent_stderr(self) -> str:
         return "\n".join(self._stderr_tail)
@@ -510,6 +546,8 @@ class BorrilClient:
                     str(os.getpid()),
                     "--db",
                     self._managed_db or ":memory:",
+                    "--log-format",
+                    "json",
                 ]
                 if self._managed_otel_file is not None:
                     spawn_args.extend(["--otel-file", self._managed_otel_file])
@@ -536,6 +574,8 @@ class BorrilClient:
                 self.socket_path,
                 "--db",
                 self._managed_db or ":memory:",
+                "--log-format",
+                "json",
             ]
             if self._managed_otel_file is not None:
                 spawn_args.extend(["--otel-file", self._managed_otel_file])
