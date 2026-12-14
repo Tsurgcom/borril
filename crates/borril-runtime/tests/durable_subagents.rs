@@ -1467,6 +1467,7 @@ async fn tools_in_a_subagent_see_the_session_that_started_it() {
         .await
         .unwrap();
     let parent = InstanceId::new("boss", "alice");
+    rt.prewarm(&parent).await.unwrap();
     let mut request = dig();
     request.template_id = "helper".into();
     rt.spawn_subagent(&parent_ctx(&parent, "c_spawn"), request)
