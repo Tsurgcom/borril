@@ -113,6 +113,8 @@ Once output from an untrusted tool enters the context, the instance stays tainte
 
 Prompt injection arrives through tool results. Taint is the simplest rule that stops injected text from acting through tools without blocking reads. Approving a tainted spawn approves starting the subagent, not every side effect the injected text might ask of it, so its subagents ask again for each one. A subagent's answer is a tool result too, and a parent that trusted it would let injected text pass through a child and act with the parent's tools unasked. Declaring the subagent tools untrusted would close that by tainting every parent that delegates, so the taint rides on each result instead, and only a delegation that read untrusted input costs its parent the right to act unasked. The child's taint is stored with its instance, which is what lets a stored result read after a restart carry it too.
 
+Secrets the host declares are replaced in a tool call's arguments as the model emits them, so the call that is stored, shown and run never carries one. A tool that needs a secret gets it from the host, not from the model. Replacing it only where the call is stored would run a recovered call with different arguments than the original, and a call that runs with the secret is the exfiltration path itself.
+
 ## Context is passed explicitly
 
 The runtime passes an explicit context to every function. It uses no task-locals, thread-locals or ambient globals.

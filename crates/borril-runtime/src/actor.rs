@@ -4028,6 +4028,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     args,
                     ..
                 } => {
+                    let args = hygiene.redact_value(args);
                     output_emitted.store(true, Ordering::Release);
                     if !output_latched {
                         output_latched = true;
