@@ -4129,7 +4129,7 @@ fn spawn_turn_pump(
                         h.event,
                         HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
                     );
-                    if is_terminal {
+                    if is_terminal || is_head_move_event(&h.event) {
                         if let Some(ref id) = parsed_id
                             && let Ok(recs) = state.runtime.events_since(id, durable_seq, 32).await
                             && let Some(rec) =
@@ -4137,6 +4137,8 @@ fn spawn_turn_pump(
                         {
                             durable_seq = rec.event_seq;
                         }
+                    }
+                    if is_terminal {
                         saw_terminal = true;
                     }
                     let _ = tx.send(FanoutEvent::Host {
@@ -4486,7 +4488,8 @@ async fn forward_fanout_to_peer(
                     event,
                     HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
                 );
-                if is_terminal && event_seq > 0 {
+                let is_durable = is_terminal || is_head_move_event(&event);
+                if is_durable && event_seq > 0 {
                     if explicit_subscription {
                         if event_seq > outbox_cursor.saturating_add(1) {
                             let page = tokio::select! {
@@ -4508,7 +4511,7 @@ async fn forward_fanout_to_peer(
                         continue;
                     }
                 }
-                if !explicit_subscription || is_terminal {
+                if !explicit_subscription || is_durable {
                     last_durable_seq = last_durable_seq.max(event_seq);
                 }
 
@@ -4800,6 +4803,10 @@ fn host_event_turn_id(ev: &HostEvent) -> &str {
         } => turn_id.as_str(),
         HostEvent::TurnsUndone(report) | HostEvent::TurnsRedone(report) => report.op_id.as_str(),
     }
+}
+
+fn is_head_move_event(ev: &HostEvent) -> bool {
+    matches!(ev, HostEvent::TurnsUndone(_) | HostEvent::TurnsRedone(_))
 }
 
 fn is_proactive_host_event(ev: &HostEvent) -> bool {

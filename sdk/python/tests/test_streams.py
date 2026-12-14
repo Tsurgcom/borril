@@ -259,5 +259,75 @@ class TestSlashCommands(unittest.IsolatedAsyncioTestCase):
             await mock.stop()
 
 
+class TestUndoRedoEdit(unittest.IsolatedAsyncioTestCase):
+    async def test_undo_redo_and_edit_over_the_wire(self) -> None:
+        mock = MockSseServer(
+            [text_reply("One."), text_reply("Two."), text_reply("Edited.")]
+        )
+        await mock.start()
+        try:
+            async with mock_agent(mock.base_url) as agent:
+                session = agent.session("u1")
+                watched: list[tuple[str, str]] = []
+                ready = asyncio.Event()
+
+                async def watch() -> None:
+                    stream = agent.client.subscribe_stream(
+                        session.instance_id, subscribe_deltas=False
+                    )
+                    ready.set()
+                    async for ev in stream:
+                        if ev.type.startswith("turns."):
+                            watched.append((ev.type, ev.turn_id or ""))
+                        if len(watched) == 3:
+                            return
+
+                watcher = asyncio.create_task(watch())
+                await ready.wait()
+                first = await session.run("first question")
+                second = await session.run("second question")
+
+                undone = await session.undo()
+                self.assertEqual(undone["turn_ids"], [second.turn_id])
+                history = json.dumps(await session.history())
+                self.assertIn("first question", history)
+                self.assertNotIn("second question", history)
+                redone = await session.redo()
+                self.assertEqual(redone["turn_ids"], [second.turn_id])
+                self.assertIn("second question", json.dumps(await session.history()))
+
+                with self.assertRaises(BorrilRpcError) as refused:
+                    await session.undo(5)
+                self.assertEqual(
+                    refused.exception.data["refusal"]["kind"], "not_enough_turns"
+                )
+
+                stream = session.edit_stream(first.turn_id, "edited question")
+                async for _ in stream:
+                    pass
+                self.assertEqual(
+                    stream.undone["turn_ids"], [first.turn_id, second.turn_id]
+                )
+                edited_turn_id = stream.turn_id
+                history = json.dumps(await session.history())
+                self.assertIn("edited question", history)
+                self.assertNotIn("first question", history)
+                self.assertNotIn("second question", history)
+                with self.assertRaises(BorrilRpcError):
+                    await session.redo()
+                await asyncio.wait_for(watcher, 10)
+        finally:
+            await mock.stop()
+        self.assertEqual(
+            [kind for kind, _ in watched],
+            ["turns.undone", "turns.redone", "turns.undone"],
+        )
+        self.assertTrue(all(op.startswith("headmove_") for _, op in watched[:2]))
+        self.assertEqual(watched[2][1], edited_turn_id)
+        last = json.dumps(mock.seen_bodies[-1])
+        self.assertIn("edited question", last)
+        self.assertNotIn("first question", last)
+
+
 if __name__ == "__main__":
     unittest.main()

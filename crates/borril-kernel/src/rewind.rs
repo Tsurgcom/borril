@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HeadMoveRefusal {
     Busy,
     Suspended,
@@ -50,6 +51,7 @@ impl fmt::Display for HeadMoveRefusal {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UndoneSideEffect {
     ToolCall {
         turn_id: String,
