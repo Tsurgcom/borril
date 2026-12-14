@@ -333,8 +333,9 @@ impl RuntimeBuilder {
         for mut agent in agents {
             let skill_resources = agent.take_file_skill_resources();
             let plugins = agent.take_plugins();
+            let commands = agent.take_commands();
             let tpl = agent.into_template_spec(&specs, default_provider.as_deref())?;
-            rt.register_template_with_plugins(tpl, &plugins, skill_resources)
+            rt.register_template_with_commands(tpl, &plugins, skill_resources, commands)
                 .await?;
         }
 

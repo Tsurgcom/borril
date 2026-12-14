@@ -525,6 +525,19 @@ pub struct Envelope {
     pub attachments: Vec<ContentPart>,
     pub host_truth: Option<Value>,
     pub timestamp_ms: u64,
+    /// Instructions and skills a user's command adds ahead of this message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preamble: Vec<InputPreamble>,
+}
+
+/// Text a command places in the history just before the user's message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputPreamble {
+    /// The text the model reads.
+    pub text: String,
+    /// The skill this text loads, which then stays loaded for the rest of the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_skill: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

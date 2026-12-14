@@ -241,6 +241,27 @@ fn handle_mailbox_pop(
     }
 
     if !already_has_user_input {
+        for preamble in env.preamble {
+            if preamble
+                .loaded_skill
+                .as_deref()
+                .is_some_and(|id| skill_loaded(state, id))
+            {
+                continue;
+            }
+            new_entries.push(state.frame.push(
+                env.turn_id.clone(),
+                FrameEntryKind::SystemNotice {
+                    text: preamble.text,
+                },
+                EntryMetadata {
+                    timestamp_ms: Some(env.timestamp_ms),
+                    loaded_skill: preamble.loaded_skill,
+                    ..Default::default()
+                },
+            ));
+            state.history_version += 1;
+        }
         let stamp = zone
             .filter(|_| state.template.time.timestamps)
             .map(|zone| render_message_stamp(env.timestamp_ms, &zone, state.last_message_at_ms));
@@ -589,12 +610,77 @@ fn is_background_reason(reason: CompactionReason) -> bool {
     )
 }
 
+fn skill_loaded(state: &InstanceState, skill_id: &str) -> bool {
+    state.frame.entries().iter().any(|e| {
+        e.seq > state.checkpoint_seq && e.metadata.loaded_skill.as_deref() == Some(skill_id)
+    })
+}
+
+fn loaded_skill_in(entry: &FrameEntry) -> Option<(String, String)> {
+    match &entry.kind {
+        FrameEntryKind::SystemNotice { text } => entry
+            .metadata
+            .loaded_skill
+            .clone()
+            .map(|id| (id, text.clone())),
+        FrameEntryKind::ToolResult(res) if res.tool_name == "load_skill" && !res.is_error => {
+            let id = res.content.get("skill_id")?.as_str()?;
+            let body = res.content.get("body_md")?.as_str()?;
+            Some((id.to_string(), render_loaded_skill(id, body)))
+        }
+        _ => None,
+    }
+}
+
+/// Renders a skill's instructions as the history notice that loads it.
+pub fn render_loaded_skill(skill_id: &str, body: &str) -> String {
+    format!("<skill id=\"{skill_id}\">\n{body}\n</skill>")
+}
+
+fn carry_loaded_skills(state: &mut InstanceState, old_checkpoint_seq: u64) -> Vec<FrameEntry> {
+    let mut carried: Vec<(String, String)> = Vec::new();
+    for entry in state
+        .frame
+        .entries()
+        .iter()
+        .filter(|e| e.seq > old_checkpoint_seq && e.seq <= state.checkpoint_seq)
+    {
+        if let Some((id, text)) = loaded_skill_in(entry)
+            && !carried.iter().any(|(c, _)| *c == id)
+        {
+            carried.push((id, text));
+        }
+    }
+    let turn_id = match (state.active_turn.as_ref(), state.frame.entries().last()) {
+        (Some(turn), _) => turn.turn_id.clone(),
+        (None, Some(last)) => last.turn_id.clone(),
+        (None, None) => return Vec::new(),
+    };
+    let mut entries = Vec::new();
+    for (id, text) in carried {
+        if skill_loaded(state, &id) {
+            continue;
+        }
+        entries.push(state.frame.push(
+            turn_id.clone(),
+            FrameEntryKind::SystemNotice { text },
+            EntryMetadata {
+                loaded_skill: Some(id),
+                ..Default::default()
+            },
+        ));
+        state.history_version += 1;
+    }
+    entries
+}
+
+#[must_use]
 fn apply_compaction(
     state: &mut InstanceState,
     summary: String,
     new_checkpoint_seq: u64,
     thinking_floor_seq: u64,
-) {
+) -> Vec<FrameEntry> {
     let old_checkpoint_seq = state.checkpoint_seq;
     let slice_had_taint = state.frame.entries().iter().any(|e| {
         e.seq > old_checkpoint_seq
@@ -616,6 +702,14 @@ fn apply_compaction(
     state.checkpoint_seq = new_checkpoint_seq;
     state.compaction_summary = Some(summary);
     state.frame.invalidate_usage_anchor();
+    carry_loaded_skills(state, old_checkpoint_seq)
+}
+
+fn persist_carried(state: &InstanceState, carried: Vec<FrameEntry>) -> Option<Effect> {
+    (!carried.is_empty()).then(|| Effect::PersistFrameAppend {
+        fence: state.fence,
+        entries: carried,
+    })
 }
 
 fn persist_checkpoint_effect(state: &InstanceState) -> Effect {
@@ -645,10 +739,12 @@ fn apply_background_summary(state: &mut InstanceState) -> Vec<Effect> {
     if base_checkpoint_seq != state.checkpoint_seq {
         return Vec::new();
     }
-    apply_compaction(state, summary, new_checkpoint_seq, thinking_floor_seq);
+    let carried = apply_compaction(state, summary, new_checkpoint_seq, thinking_floor_seq);
     state.background_compaction_stalled =
         estimate_current_tokens(state, &port_id) >= estimated_before;
-    vec![persist_checkpoint_effect(state)]
+    let mut effects: Vec<Effect> = persist_carried(state, carried).into_iter().collect();
+    effects.push(persist_checkpoint_effect(state));
+    effects
 }
 
 fn handle_background_compaction_finished(
@@ -2602,8 +2698,8 @@ fn handle_compaction_completed(
         None => return Vec::new(),
     };
 
-    apply_compaction(state, summary, new_checkpoint_seq, thinking_floor_seq);
-    let mut effects = Vec::new();
+    let carried = apply_compaction(state, summary, new_checkpoint_seq, thinking_floor_seq);
+    let mut effects: Vec<Effect> = persist_carried(state, carried).into_iter().collect();
     if from_background {
         effects.push(persist_checkpoint_effect(state));
     }

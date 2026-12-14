@@ -318,6 +318,7 @@ async fn deliver_firing(inner: &std::sync::Arc<RuntimeInner>, firing: DueSchedul
         attachments: Vec::new(),
         host_truth: None,
         timestamp_ms: now_epoch_ms(),
+        preamble: Vec::new(),
     };
     let enqueued = inner
         .admitted(&firing.instance_id, || async {

@@ -30,6 +30,10 @@ pub struct EntryMetadata {
     pub timestamp_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stamp: Option<String>,
+    /// The skill a notice loads. A loaded skill stays loaded for the rest of the session and
+    /// is carried past every compaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loaded_skill: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -646,6 +650,7 @@ pub fn project_request(
     }
 
     let mut messages = Vec::new();
+    let mut loaded_skills: HashSet<&str> = HashSet::new();
     for entry in frame.entries().iter().filter(|e| e.seq > checkpoint_seq) {
         match &entry.kind {
             FrameEntryKind::UserInput {
@@ -825,7 +830,20 @@ pub fn project_request(
                 });
             }
             FrameEntryKind::SystemNotice { text } => {
-                if entry.metadata.is_steer {
+                if let Some(skill_id) = entry.metadata.loaded_skill.as_deref() {
+                    if loaded_skills.insert(skill_id) {
+                        messages.push(ProjectedMessage {
+                            seq: entry.seq,
+                            role: ProjectedRole::SystemDelta,
+                            blocks: vec![ProjectedBlock::Fragment(ContextFragment {
+                                kind: FragmentKind::Custom("skill".into()),
+                                role: FragmentRole::Developer,
+                                text: text.clone(),
+                            })],
+                            repair_id: None,
+                        });
+                    }
+                } else if entry.metadata.is_steer {
                     messages.push(ProjectedMessage {
                         seq: entry.seq,
                         role: ProjectedRole::User,

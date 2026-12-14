@@ -1661,6 +1661,7 @@ impl ChildLoop {
             attachments: Vec::new(),
             host_truth: None,
             timestamp_ms: now_ms,
+            preamble: Vec::new(),
         };
         let effects = self
             .step(

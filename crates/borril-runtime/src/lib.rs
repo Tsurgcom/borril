@@ -3,6 +3,7 @@
 pub mod actor;
 pub mod agent_def;
 pub mod builder;
+pub mod commands;
 pub mod compaction;
 pub mod context;
 mod erasure;
@@ -34,6 +35,10 @@ pub use actor::{
 pub use agent_def::{AgentDef, DEFAULT_PORT_ID};
 pub use borril_kernel::{ActiveHours, ClockTime, ProactiveSettings, TimeSettings};
 pub use builder::RuntimeBuilder;
+pub use commands::{
+    Command, CommandInfo, CommandKind, CommandOutcome, CommandSet, CommandSource, ParsedInput,
+    Submitted,
+};
 pub use compaction::{
     CompactionReport, CompactionStatus, CompactionSummaryOutput, deterministic_fallback_digest,
     run_compaction_summary,
@@ -60,7 +65,7 @@ pub use schedules::{
     is_scheduled_turn, scheduling_tool_specs,
 };
 pub use schema::{format_validation_error, validate_json_schema};
-pub use session::{Session, TurnInput, TurnResult, TurnStream};
+pub use session::{Session, SessionInput, TurnInput, TurnResult, TurnStream};
 pub use store::sqlite::SqliteStore;
 pub use store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DueIdleCompaction, DueSchedule,

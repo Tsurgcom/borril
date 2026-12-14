@@ -78,6 +78,14 @@ pub struct TurnResult {
     pub cost: f64,
 }
 
+/// What [`Session::submit`] did with a line the user typed.
+pub enum SessionInput {
+    /// The line became a message; the turn streams its events.
+    Turn(TurnStream),
+    /// The line ran a command and no turn started.
+    Command(crate::CommandOutcome),
+}
+
 pub struct TurnStream {
     turn_id: String,
     stream: BoxStream<'static, AgentEvent>,
@@ -330,6 +338,16 @@ impl Session {
         input: TurnInput,
         idempotency_key: Option<&str>,
     ) -> Result<TurnStream, RuntimeError> {
+        self.send_with_preamble(input, idempotency_key, Vec::new())
+            .await
+    }
+
+    async fn send_with_preamble(
+        &self,
+        input: TurnInput,
+        idempotency_key: Option<&str>,
+        preamble: Vec<borril_kernel::InputPreamble>,
+    ) -> Result<TurnStream, RuntimeError> {
         let port_id = self.resolve_port_id().await;
         let (turn_id, sub) = self
             .runtime
@@ -340,6 +358,7 @@ impl Session {
                 input.attachments,
                 input.host_truth,
                 idempotency_key,
+                preamble,
             )
             .await?;
         Ok(TurnStream::new(
@@ -449,6 +468,87 @@ impl Session {
         instructions: Option<String>,
     ) -> Result<crate::CompactionReport, RuntimeError> {
         self.runtime.compact(&self.instance_id, instructions).await
+    }
+
+    /// Lists the slash commands this session offers.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the session's template is not registered.
+    pub async fn commands(&self) -> Result<Vec<crate::CommandInfo>, RuntimeError> {
+        self.runtime.commands(&self.instance_id.template_id).await
+    }
+
+    /// Runs a command by name with JSON arguments.
+    /// See [`BorrilRuntime::invoke_command`](crate::BorrilRuntime::invoke_command).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`BorrilRuntime::invoke_command`](crate::BorrilRuntime::invoke_command).
+    pub async fn invoke_command(
+        &self,
+        name: &str,
+        args: Value,
+    ) -> Result<crate::CommandOutcome, RuntimeError> {
+        self.runtime
+            .invoke_command(&self.instance_id, name, args)
+            .await
+    }
+
+    /// Handles a line the user typed: runs it as a slash command, or sends it as a message.
+    ///
+    /// Only pass text a person typed. See [`BorrilRuntime::submit`](crate::BorrilRuntime::submit).
+    ///
+    /// # Errors
+    ///
+    /// Fails for an unknown or misused command, and as [`send`](Self::send) does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use borril_runtime::{AgentDef, BorrilRuntime, Command, SessionInput};
+    /// # use borril_providers::ScriptedProvider;
+    /// # use std::sync::Arc;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let runtime = BorrilRuntime::builder()
+    ///     .provider(Arc::new(ScriptedProvider::new(
+    ///         "scripted",
+    ///         vec![ScriptedProvider::text("Looks fine.")],
+    ///     )))
+    ///     .agent(
+    ///         AgentDef::new("assistant")
+    ///             .model("scripted/model")
+    ///             .command(Command::prompt("review", "Review code", "Review for bugs.")),
+    ///     )
+    ///     .build()
+    ///     .await?;
+    /// let session = runtime.session("assistant", "user-42");
+    /// let SessionInput::Turn(turn) = session.submit("/review fn main() {}").await? else {
+    ///     panic!("a prompt command sends a message");
+    /// };
+    /// assert_eq!(turn.collect_result().await?.text, "Looks fine.");
+    /// let SessionInput::Command(model) = session.submit("/model").await? else {
+    ///     panic!("/model is a session command");
+    /// };
+    /// assert_eq!(model.result["model"], "scripted/model");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn submit(&self, text: &str) -> Result<SessionInput, RuntimeError> {
+        match self
+            .runtime
+            .parse_input(&self.instance_id.template_id, text)
+            .await?
+        {
+            crate::ParsedInput::Command { name, args } => Ok(SessionInput::Command(
+                self.invoke_command(&name, args).await?,
+            )),
+            crate::ParsedInput::Message { text, preamble } => Ok(SessionInput::Turn(
+                self.send_with_preamble(TurnInput::text(text), None, preamble)
+                    .await?,
+            )),
+        }
     }
 
     pub async fn cancel(&self) {

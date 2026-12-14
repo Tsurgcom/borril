@@ -65,6 +65,7 @@ pub struct AgentDef {
     background_review: bool,
     time: TimeSettings,
     plugins: Vec<String>,
+    commands: crate::CommandSet,
 }
 
 impl AgentDef {
@@ -95,7 +96,24 @@ impl AgentDef {
             background_review: false,
             time: TimeSettings::default(),
             plugins: Vec::new(),
+            commands: crate::CommandSet::default(),
         }
+    }
+
+    /// Adds a slash command, overriding any built-in, skill or plugin command of that name.
+    pub fn command(mut self, command: crate::Command) -> Self {
+        self.commands.add(command);
+        self
+    }
+
+    /// Removes the slash command `name`, whatever registered it.
+    pub fn disable_command(mut self, name: impl Into<String>) -> Self {
+        self.commands.disable(name);
+        self
+    }
+
+    pub(crate) fn take_commands(&mut self) -> crate::CommandSet {
+        std::mem::take(&mut self.commands)
     }
 
     pub fn personal(id: impl Into<String>) -> Self {

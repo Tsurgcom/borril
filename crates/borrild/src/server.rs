@@ -21,10 +21,11 @@ use borril_runtime::skills::{
     Resources, SkillResources, add_resource_hint, skill_resources_from_text,
 };
 use borril_runtime::{
-    ApprovalPolicy, BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, NewSchedule,
-    Plugin, PluginRegistrar, ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, RuntimeError,
-    SequencedHostEvent, StoreError, SubagentResult, TextDeltaEvent, ToolHandler, TraceQuery,
-    VaultEntry, canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
+    ApprovalPolicy, BorrilRuntime, Command, CommandKind, CommandSet, EventSubscription,
+    InstanceListQuery, MetricsQuery, NewSchedule, ParsedInput, Plugin, PluginRegistrar,
+    ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, RuntimeError, SequencedHostEvent,
+    StoreError, SubagentResult, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry,
+    canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
     subagent_tool_specs,
 };
 use serde::Deserialize;
@@ -861,7 +862,7 @@ fn is_registry_write(method: &str) -> bool {
 }
 
 fn is_unordered_wait_method(method: &str) -> bool {
-    matches!(method, "instance.compact")
+    matches!(method, "instance.compact" | "command.invoke")
 }
 
 fn is_pre_hello_allowed_method(method: &str) -> bool {
@@ -888,6 +889,7 @@ fn is_observer_allowed_method(method: &str) -> bool {
             | "vault.recall"
             | "schedule.list"
             | "subagent.list"
+            | "command.list"
     )
 }
 
@@ -976,6 +978,8 @@ async fn handle_request(
         "instance.delete_key" => (handle_instance_delete_key(state, params).await, None),
         "instance.export" => (handle_instance_export(state, params).await, None),
         "instance.compact" => (handle_instance_compact(state, params).await, None),
+        "command.list" => (handle_command_list(state, params).await, None),
+        "command.invoke" => (handle_command_invoke(state, params).await, None),
         "proactive.check" => (handle_proactive_check(state, params).await, None),
         "sandbox.workspace" => (handle_sandbox_workspace(state, params).await, None),
         "subagent.list" => (handle_subagent_list(state, params).await, None),
@@ -1617,6 +1621,8 @@ struct RegisterTemplateParams {
     plugins: Vec<String>,
     #[serde(default, rename = "seal_policy")]
     _seal_policy: Option<serde::de::IgnoredAny>,
+    #[serde(flatten)]
+    commands: WireCommands,
 }
 
 const TIME_FIELDS: [&str; 5] = [
@@ -1832,6 +1838,7 @@ async fn register_template_with_plugins(
     template: TemplateSpec,
     resources: SkillResources,
     plugins: &[String],
+    commands: CommandSet,
 ) -> Result<Vec<String>, RpcError> {
     let offered = state.runtime.list_plugins().await;
     if let Some(withheld) = plugins
@@ -1846,7 +1853,7 @@ async fn register_template_with_plugins(
     }
     state
         .runtime
-        .register_template_with_plugins(template, plugins, resources)
+        .register_template_with_commands(template, plugins, resources, commands)
         .await
         .map_err(|e| RpcError::validation(e.to_string()))?;
     let host_plugins = state.host_plugins.read().await;
@@ -2059,10 +2066,13 @@ async fn handle_register_template(
         time,
     };
 
+    let (commands, command_tools) = p.commands.into_set()?;
     let plugin_tools =
-        register_template_with_plugins(state, template, skills.resources, &p.plugins).await?;
+        register_template_with_plugins(state, template, skills.resources, &p.plugins, commands)
+            .await?;
     let mut owned_tools = p.allowed_tools.clone();
     owned_tools.extend(plugin_tools);
+    owned_tools.extend(command_tools);
 
     let owner = state.owner_for_conn(conn_id).await;
     record_template_owner(state, &p.id, &owned_tools, owner.clone()).await;
@@ -2127,6 +2137,85 @@ struct UpsertTemplateParams {
     subagents: Vec<String>,
     #[serde(default)]
     manage_subagents: bool,
+    #[serde(flatten)]
+    commands: WireCommands,
+}
+
+#[derive(Deserialize, Default)]
+struct WireCommands {
+    #[serde(default)]
+    commands: Vec<WireCommand>,
+    #[serde(default)]
+    disabled_commands: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct WireCommand {
+    name: String,
+    #[serde(default)]
+    description: String,
+    kind: CommandKind,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    skill: Option<String>,
+    #[serde(default)]
+    args_schema: Option<Value>,
+    #[serde(default)]
+    arg_hint: Option<String>,
+}
+
+impl WireCommands {
+    fn into_set(self) -> Result<(CommandSet, Vec<String>), RpcError> {
+        let mut set = CommandSet::default();
+        let mut tools = Vec::new();
+        for c in self.commands {
+            let missing = |field: &str| {
+                RpcError::invalid_params(format!("command '/{}' needs '{field}'", c.name))
+            };
+            let mut command = match c.kind {
+                CommandKind::Ui => Command::ui(&c.name, &c.description),
+                CommandKind::Prompt => Command::prompt(
+                    &c.name,
+                    &c.description,
+                    c.prompt.clone().ok_or_else(|| missing("prompt"))?,
+                ),
+                CommandKind::Skill => Command::skill(
+                    &c.name,
+                    &c.description,
+                    c.skill.clone().ok_or_else(|| missing("skill"))?,
+                ),
+                CommandKind::Handler => {
+                    let tool = c.tool.clone().ok_or_else(|| missing("tool"))?;
+                    tools.push(tool.clone());
+                    Command::host_tool(
+                        &c.name,
+                        &c.description,
+                        tool,
+                        c.args_schema
+                            .clone()
+                            .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                    )
+                }
+                CommandKind::Session => {
+                    return Err(RpcError::invalid_params(format!(
+                        "command '/{}': session commands are built in",
+                        c.name
+                    )));
+                }
+            };
+            if let Some(hint) = c.arg_hint {
+                command = command.arg_hint(hint);
+            }
+            set.add(command);
+        }
+        for name in self.disabled_commands {
+            set.disable(name);
+        }
+        Ok((set, tools))
+    }
 }
 
 fn add_subagent_tools(
@@ -2276,10 +2365,13 @@ async fn handle_upsert_template(
         time,
     };
 
+    let (commands, command_tools) = p.commands.into_set()?;
     let plugin_tools =
-        register_template_with_plugins(state, template, skills.resources, &p.plugins).await?;
+        register_template_with_plugins(state, template, skills.resources, &p.plugins, commands)
+            .await?;
     let mut owned_tools = p.tools.clone();
     owned_tools.extend(plugin_tools);
+    owned_tools.extend(command_tools);
 
     let owner = state.owner_for_conn(conn_id).await;
     record_template_owner(state, &p.id, &owned_tools, owner).await;
@@ -2506,10 +2598,74 @@ struct DispatchParams {
     subscribe_deltas: bool,
     #[serde(default)]
     stream_id: Option<String>,
+    #[serde(default)]
+    parse_commands: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn command_rpc_error(e: RuntimeError) -> RpcError {
+    match e {
+        RuntimeError::Validation(_)
+        | RuntimeError::NotFound(_)
+        | RuntimeError::UnknownTemplate(_)
+        | RuntimeError::Deleting(_) => RpcError::validation(e.to_string()),
+        other => RpcError::internal(other.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct CommandListParams {
+    #[serde(default)]
+    template_id: Option<String>,
+    #[serde(default)]
+    instance_id: Option<String>,
+}
+
+async fn handle_command_list(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: CommandListParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let template_id = match (p.template_id, p.instance_id) {
+        (Some(t), _) => t,
+        (None, Some(i)) => {
+            parse_instance_id(&i)
+                .map_err(RpcError::invalid_params)?
+                .template_id
+        }
+        (None, None) => {
+            return Err(RpcError::invalid_params(
+                "command.list needs template_id or instance_id",
+            ));
+        }
+    };
+    let commands = state
+        .runtime
+        .commands(&template_id)
+        .await
+        .map_err(command_rpc_error)?;
+    Ok(json!({ "commands": commands }))
+}
+
+#[derive(Deserialize)]
+struct CommandInvokeParams {
+    instance_id: String,
+    name: String,
+    #[serde(default)]
+    args: Option<Value>,
+}
+
+async fn handle_command_invoke(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: CommandInvokeParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let outcome = state
+        .runtime
+        .invoke_command(&id, &p.name, p.args.unwrap_or_else(|| json!({})))
+        .await
+        .map_err(command_rpc_error)?;
+    serde_json::to_value(outcome).map_err(|e| RpcError::internal(e.to_string()))
 }
 
 async fn handle_dispatch(
@@ -2526,6 +2682,49 @@ async fn handle_dispatch(
         Err(e) => return (Err(RpcError::invalid_params(e)), None),
     };
 
+    let mut payload = p.payload;
+    let mut preamble = Vec::new();
+    if p.parse_commands {
+        let text = match &payload {
+            Value::String(s) => s.clone(),
+            other => match other.get("message").and_then(Value::as_str) {
+                Some(s) => s.to_string(),
+                None => {
+                    return (
+                        Err(RpcError::invalid_params(
+                            "parse_commands needs a text payload or one with a 'message'",
+                        )),
+                        None,
+                    );
+                }
+            },
+        };
+        match state.runtime.parse_input(&id.template_id, &text).await {
+            Ok(ParsedInput::Command { name, args }) => {
+                return (
+                    match state.runtime.invoke_command(&id, &name, args).await {
+                        Ok(outcome) => Ok(json!({ "turn_id": null, "command": outcome })),
+                        Err(e) => Err(command_rpc_error(e)),
+                    },
+                    None,
+                );
+            }
+            Ok(ParsedInput::Message {
+                text,
+                preamble: parsed,
+            }) => {
+                preamble = parsed;
+                match &mut payload {
+                    Value::Object(map) => {
+                        map.insert("message".into(), Value::String(text));
+                    }
+                    other => *other = json!({ "message": text }),
+                }
+            }
+            Err(e) => return (Err(command_rpc_error(e)), None),
+        }
+    }
+
     let initial_durable_seq = state
         .runtime
         .inspect(&id)
@@ -2539,13 +2738,14 @@ async fn handle_dispatch(
 
     let handle = match state
         .runtime
-        .dispatch_full(
+        .dispatch_with_preamble(
             &id,
             p.port_id,
-            p.payload,
+            payload,
             p.attachments,
             p.host_truth,
             p.idempotency_key.as_deref(),
+            preamble,
         )
         .await
     {

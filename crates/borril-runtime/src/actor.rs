@@ -3257,6 +3257,7 @@ async fn drive_effects(
                         attachments: Vec::new(),
                         host_truth: None,
                         timestamp_ms: now_epoch_ms(),
+                        preamble: Vec::new(),
                     };
                     let _ = handles.store.enqueue_mailbox(&target, &env, None).await;
                 }

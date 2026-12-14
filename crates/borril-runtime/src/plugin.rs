@@ -123,6 +123,7 @@ pub struct PluginRegistrar {
     skill_resources: SkillResources,
     instructions: Vec<String>,
     hooks: Vec<Arc<dyn HookHandler>>,
+    commands: Vec<crate::Command>,
     errors: Vec<String>,
 }
 
@@ -239,6 +240,14 @@ impl PluginRegistrar {
         self.hooks.push(hooks);
         self
     }
+
+    /// Adds a slash command to every agent that enables the plugin.
+    ///
+    /// It overrides a built-in of the same name, and the host can override or disable it.
+    pub fn command(&mut self, command: crate::Command) -> &mut Self {
+        self.commands.push(command);
+        self
+    }
 }
 
 /// What a registered plugin provides, as reported by [`BorrilRuntime::list_plugins`].
@@ -272,6 +281,7 @@ pub(crate) struct LoadedPlugin {
     pub(crate) pinned_skills: Vec<SkillSummary>,
     pub(crate) skill_resources: SkillResources,
     pub(crate) hooks: Option<Arc<dyn HookHandler>>,
+    pub(crate) commands: Vec<crate::Command>,
     pub(crate) plugin: Arc<dyn Plugin>,
 }
 
@@ -368,6 +378,21 @@ pub(crate) fn load_plugin(
         instructions: registrar.instructions.join("\n\n"),
         hooks: hooks.is_some(),
     };
+    let mut command_names = std::collections::BTreeSet::new();
+    for command in &registrar.commands {
+        if !crate::commands::valid_command_name(&command.info.name) {
+            return Err(RuntimeError::Validation(format!(
+                "plugin '{}' has an invalid command name '{}'",
+                info.name, command.info.name
+            )));
+        }
+        if !command_names.insert(command.info.name.clone()) {
+            return Err(RuntimeError::Validation(format!(
+                "plugin '{}' declares command '/{}' twice",
+                info.name, command.info.name
+            )));
+        }
+    }
     Ok(LoadedPlugin {
         info,
         tools,
@@ -375,6 +400,7 @@ pub(crate) fn load_plugin(
         pinned_skills,
         skill_resources: registrar.skill_resources,
         hooks,
+        commands: registrar.commands,
         plugin,
     })
 }

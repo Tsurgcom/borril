@@ -109,6 +109,7 @@ pub(crate) struct TemplateEntry {
     pub(crate) plugin_tool_meta: std::collections::BTreeMap<String, (ApprovalPolicy, bool)>,
     pub(crate) plugin_hooks: Option<Arc<dyn HookHandler>>,
     plugins: Vec<Arc<LoadedPlugin>>,
+    pub(crate) commands: crate::commands::CommandRegistry,
     pub(crate) generation: u64,
 }
 
@@ -584,6 +585,7 @@ impl RuntimeInner {
                 attachments: Vec::new(),
                 host_truth: None,
                 timestamp_ms: now_epoch_ms(),
+                preamble: Vec::new(),
             };
             let enq = self.enqueue_admitted(target, &env, None).await?;
             let is_res = self
@@ -1594,9 +1596,37 @@ impl BorrilRuntime {
     /// [`register_template`](Self::register_template).
     pub async fn register_template_with_plugins(
         &self,
+        template: TemplateSpec,
+        plugins: &[String],
+        skill_resources: crate::skills::SkillResources,
+    ) -> Result<(), RuntimeError> {
+        self.register_template_with_commands(
+            template,
+            plugins,
+            skill_resources,
+            crate::CommandSet::default(),
+        )
+        .await
+    }
+
+    /// Registers a template with plugins, as
+    /// [`register_template_with_plugins`](Self::register_template_with_plugins) does, plus
+    /// the host's slash commands.
+    ///
+    /// The host's commands override built-in, skill and plugin commands of the same name,
+    /// and its disabled names are removed whatever their source.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`register_template_with_plugins`](Self::register_template_with_plugins),
+    /// and [`RuntimeError::Validation`] when two plugins provide the same command, a command
+    /// name is invalid, or a command loads a skill the template does not have.
+    pub async fn register_template_with_commands(
+        &self,
         mut template: TemplateSpec,
         plugins: &[String],
         mut skill_resources: crate::skills::SkillResources,
+        commands: crate::CommandSet,
     ) -> Result<(), RuntimeError> {
         if template.id.is_empty() || template.id.contains(':') {
             return Err(RuntimeError::Validation(format!(
@@ -1726,12 +1756,14 @@ impl BorrilRuntime {
         }
 
         let id = template.id.clone();
+        let commands = crate::commands::CommandRegistry::build(&template, &loaded, &commands)?;
         let entry = Arc::new(TemplateEntry {
             spec: Arc::new(template),
             builtins,
             plugin_tool_meta: expansion.meta,
             plugin_hooks: expansion.hooks,
             plugins: loaded,
+            commands,
             generation: self
                 .inner
                 .template_generations
@@ -2051,17 +2083,50 @@ impl BorrilRuntime {
         host_truth: Option<Value>,
         idempotency_key: Option<&str>,
     ) -> Result<DispatchHandle, RuntimeError> {
+        self.dispatch_with_preamble(
+            instance_id,
+            port_id.into(),
+            payload,
+            attachments,
+            host_truth,
+            idempotency_key,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// Dispatches a message as [`dispatch_full`](Self::dispatch_full) does, with the
+    /// instructions and skills a parsed command line adds ahead of it.
+    ///
+    /// Pass the `preamble` of a [`ParsedInput::Message`](crate::ParsedInput::Message) from
+    /// [`parse_input`](Self::parse_input) of text the user typed.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`dispatch_full`](Self::dispatch_full).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_with_preamble(
+        &self,
+        instance_id: &InstanceId,
+        port_id: String,
+        payload: Value,
+        attachments: Vec<ContentPart>,
+        host_truth: Option<Value>,
+        idempotency_key: Option<&str>,
+        preamble: Vec<borril_kernel::InputPreamble>,
+    ) -> Result<DispatchHandle, RuntimeError> {
         let (tx, guard, events) = self.inner.ensure_resident(instance_id).await?;
 
         let proposed_turn_id = format!("turn_{}", Uuid::new_v4().simple());
         let env = Envelope {
             turn_id: proposed_turn_id,
-            port_id: port_id.into(),
+            port_id,
             sender: SenderRef::Host,
             payload,
             attachments,
             host_truth,
             timestamp_ms: now_epoch_ms(),
+            preamble,
         };
         let enq = self
             .inner
@@ -2131,6 +2196,7 @@ impl BorrilRuntime {
         attachments: Vec<ContentPart>,
         host_truth: Option<Value>,
         idempotency_key: Option<&str>,
+        preamble: Vec<borril_kernel::InputPreamble>,
     ) -> Result<(String, AgentEventSubscription), RuntimeError> {
         let (tx, guard, _live, agent_events) = self
             .inner
@@ -2146,6 +2212,7 @@ impl BorrilRuntime {
             attachments,
             host_truth,
             timestamp_ms: now_epoch_ms(),
+            preamble,
         };
         let enq = self
             .inner

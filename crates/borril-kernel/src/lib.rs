@@ -38,8 +38,8 @@ pub use tool_call::{
 pub use types::{
     BudgetPolicy, CancelReason, CancelScope, CompactionReason, ConcurrencyClass, ContentPart,
     ContextFragment, CoreProfile, CoreProfileSchema, CoreProfileSlotSpec, DenialSource, Envelope,
-    FailureCode, FragmentKind, FragmentRole, InstanceId, ModelPolicy, ModelRef, OnSteerPolicy,
-    PendingInteraction, PortSpec, ProfilePatch, ReasoningBlock, ReasoningEffort, ResumeDecision,
-    SenderRef, SkillSummary, SpawnMode, SteerMessage, StopReason, StreamMode, TemplateSpec,
-    TokenUsage, ToolSpec, TrustLevel, TurnOutcome,
+    FailureCode, FragmentKind, FragmentRole, InputPreamble, InstanceId, ModelPolicy, ModelRef,
+    OnSteerPolicy, PendingInteraction, PortSpec, ProfilePatch, ReasoningBlock, ReasoningEffort,
+    ResumeDecision, SenderRef, SkillSummary, SpawnMode, SteerMessage, StopReason, StreamMode,
+    TemplateSpec, TokenUsage, ToolSpec, TrustLevel, TurnOutcome,
 };
