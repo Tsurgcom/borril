@@ -6,10 +6,11 @@ use crate::store::{BorrilStore, SqliteOptions, SqliteSynchronous};
 use crate::telemetry::TelemetryExporter;
 use crate::tools::{OutputHygiene, ToolHandler, VerifierGateHandler};
 use crate::typed_tool::Tool;
-use borril_kernel::TemplateSpec;
+use borril_kernel::{TemplateSpec, ToolSpec};
 use borril_providers::{
     ModelCatalog, ModelProvider, PricingRegistry, ProviderApi, build_provider_from_env,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -284,12 +285,15 @@ impl RuntimeBuilder {
             reg_fn(rt.clone()).await;
         }
 
+        let mut agents = self.agents;
+        register_attached_tools(&rt, &mut agents).await?;
+
         for (key, gate) in self.gates {
             rt.register_gate(key, gate).await;
         }
 
         let specs = rt.registered_tool_specs().await;
-        for mut agent in self.agents {
+        for mut agent in agents {
             let skill_resources = agent.take_file_skill_resources();
             let tpl = agent.into_template_spec(&specs, default_provider.as_deref())?;
             rt.register_template_with_skill_resources(tpl, skill_resources)
@@ -305,4 +309,28 @@ impl RuntimeBuilder {
 
         Ok(rt)
     }
+}
+
+async fn register_attached_tools(
+    rt: &BorrilRuntime,
+    agents: &mut [AgentDef],
+) -> Result<(), RuntimeError> {
+    let mut known: HashMap<String, ToolSpec> = rt.registered_tool_specs().await;
+    for agent in agents.iter_mut() {
+        for tool in agent.take_attached_tools() {
+            if let Some(existing) = known.get(&tool.spec.name) {
+                if *existing != tool.spec {
+                    return Err(RuntimeError::Validation(format!(
+                        "agent '{}' attaches a tool named '{}' that differs from one already registered",
+                        agent.id(),
+                        tool.spec.name
+                    )));
+                }
+                continue;
+            }
+            (tool.register)(rt.clone()).await;
+            known.insert(tool.spec.name.clone(), tool.spec);
+        }
+    }
+    Ok(())
 }

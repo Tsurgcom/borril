@@ -6,6 +6,7 @@ pub mod builder;
 pub mod compaction;
 pub mod context;
 pub mod events;
+pub mod fn_tool;
 pub mod hooks;
 pub mod mcp;
 pub mod prelude;
@@ -62,6 +63,7 @@ pub use tools::{
     run_cancellable_tool, run_cancellable_tool_with_timeout,
 };
 pub use typed_tool::{
-    ApprovalPolicy, ProgressSink, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
-    ToolRegistrationMeta, TypedToolAdapter, tool_spec_of,
+    ApprovalPolicy, IntoToolOutput, ProgressSink, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
+    ToolRegistrationMeta, TypedToolAdapter, args_schema, tool_spec_of,
 };
+pub use fn_tool::{FnTool, tool_fn};

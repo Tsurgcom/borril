@@ -150,12 +150,16 @@ pub enum ToolError {
 }
 
 impl ToolError {
-    pub fn model(msg: impl Into<String>) -> Self {
-        Self::Model(msg.into())
+    /// Creates an error the model sees as the tool result, so it can correct its call and retry.
+    ///
+    /// Accepts any displayable value, so `.map_err(ToolError::model)?` works on most errors.
+    pub fn model(msg: impl std::fmt::Display) -> Self {
+        Self::Model(msg.to_string())
     }
 
-    pub fn fatal(msg: impl Into<String>) -> Self {
-        Self::Fatal(msg.into())
+    /// Creates an error that ends the turn instead of being shown to the model.
+    pub fn fatal(msg: impl std::fmt::Display) -> Self {
+        Self::Fatal(msg.to_string())
     }
 
     pub fn suspend(interaction: PendingInteraction) -> Self {
@@ -163,12 +167,156 @@ impl ToolError {
     }
 }
 
+impl From<String> for ToolError {
+    fn from(msg: String) -> Self {
+        Self::Model(msg)
+    }
+}
+
+impl From<&str> for ToolError {
+    fn from(msg: &str) -> Self {
+        Self::Model(msg.to_string())
+    }
+}
+
+impl From<std::io::Error> for ToolError {
+    fn from(error: std::io::Error) -> Self {
+        Self::model(error)
+    }
+}
+
+impl From<serde_json::Error> for ToolError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::model(error)
+    }
+}
+
+impl From<Box<dyn std::error::Error + Send + Sync>> for ToolError {
+    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        match error.downcast::<ToolError>() {
+            Ok(tool_error) => *tool_error,
+            Err(other) => Self::model(other),
+        }
+    }
+}
+
+/// Converts what a tool returns into the [`ToolOutput`] sent back to the model.
+///
+/// Any `Serialize` value becomes JSON content, and a `String` becomes text. Return a
+/// [`ToolOutput`] directly to attach details or a profile patch.
+pub trait IntoToolOutput {
+    /// Converts the value, failing with a fatal error if it cannot be serialized.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::Fatal`] when the value does not serialize to JSON.
+    fn into_tool_output(self) -> Result<ToolOutput, ToolError>;
+}
+
+impl IntoToolOutput for ToolOutput {
+    fn into_tool_output(self) -> Result<ToolOutput, ToolError> {
+        Ok(self)
+    }
+}
+
+impl<T: Serialize> IntoToolOutput for T {
+    fn into_tool_output(self) -> Result<ToolOutput, ToolError> {
+        serde_json::to_value(self)
+            .map(ToolOutput::json)
+            .map_err(|e| ToolError::fatal(format!("tool output is not serializable: {e}")))
+    }
+}
+
+/// Returns the JSON schema of a tool's arguments and the description written on the type.
+///
+/// The schema is what providers receive as the tool's parameters: `$schema`, `title` and the
+/// top-level `description` are removed. The description is the `///` doc comment on the type,
+/// and field doc comments stay in the schema as parameter descriptions.
+///
+/// # Examples
+///
+/// ```
+/// use borril_runtime::prelude::*;
+///
+/// /// Fetch current weather for a city.
+/// #[derive(serde::Deserialize, JsonSchema)]
+/// struct WeatherArgs {
+///     /// City name, e.g. "Paris".
+///     city: String,
+/// }
+///
+/// let (schema, description) = borril_runtime::args_schema::<WeatherArgs>();
+/// assert_eq!(description.as_deref(), Some("Fetch current weather for a city."));
+/// assert_eq!(schema["properties"]["city"]["description"], "City name, e.g. \"Paris\".");
+/// assert!(schema.get("title").is_none());
+/// ```
+pub fn args_schema<A: JsonSchema>() -> (Value, Option<String>) {
+    let mut schema = serde_json::to_value(schemars::schema_for!(A))
+        .unwrap_or_else(|_| json!({ "type": "object" }));
+    let mut description = None;
+    if let Value::Object(map) = &mut schema {
+        map.remove("$schema");
+        map.remove("title");
+        if let Some(Value::String(text)) = map.remove("description") {
+            description = Some(text);
+        }
+    }
+    (schema, description)
+}
+
+/// A tool the model can call, with typed, schema-validated arguments.
+///
+/// Most tools are simpler to write with [`tool_fn`]. Implement this trait when a tool carries
+/// its own state or needs to compute its name, schema or policies.
+///
+/// The tool description defaults to the `///` doc comment on `Args`, and each field's doc
+/// comment becomes that parameter's description.
+///
+/// # Examples
+///
+/// ```
+/// use borril_runtime::prelude::*;
+///
+/// /// Add two integers.
+/// #[derive(serde::Deserialize, JsonSchema)]
+/// struct AddArgs {
+///     /// First addend.
+///     a: i64,
+///     /// Second addend.
+///     b: i64,
+/// }
+///
+/// struct Add;
+///
+/// #[async_trait]
+/// impl Tool for Add {
+///     type Args = AddArgs;
+///
+///     fn name(&self) -> &str {
+///         "add"
+///     }
+///
+///     async fn call(&self, args: AddArgs, _cx: ToolCx) -> Result<ToolOutput, ToolError> {
+///         Ok(ToolOutput::json(json!({ "sum": args.a + args.b })))
+///     }
+/// }
+///
+/// let spec = borril_runtime::tool_spec_of(&Add);
+/// assert_eq!(spec.description, "Add two integers.");
+/// ```
 #[async_trait]
 pub trait Tool: Send + Sync + 'static {
     type Args: DeserializeOwned + JsonSchema + Send;
 
+    /// Returns the name the model calls the tool by.
     fn name(&self) -> &str;
-    fn description(&self) -> &str;
+
+    /// Returns the tool description shown to the model.
+    ///
+    /// Defaults to empty, which makes [`tool_spec_of`] use the doc comment on `Args`.
+    fn description(&self) -> &str {
+        ""
+    }
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::ReadOnly
@@ -190,18 +338,66 @@ pub trait Tool: Send + Sync + 'static {
         false
     }
 
+    /// Returns the JSON schema of the arguments, as built by [`args_schema`].
     fn parameters(&self) -> Value {
-        let schema = schemars::schema_for!(Self::Args);
-        serde_json::to_value(schema).unwrap_or_else(|_| json!({ "type": "object" }))
+        args_schema::<Self::Args>().0
     }
 
     async fn call(&self, args: Self::Args, cx: ToolCx) -> Result<ToolOutput, ToolError>;
 }
 
+#[async_trait]
+impl<T: Tool> Tool for Arc<T> {
+    type Args = T::Args;
+
+    fn name(&self) -> &str {
+        self.as_ref().name()
+    }
+
+    fn description(&self) -> &str {
+        self.as_ref().description()
+    }
+
+    fn effect(&self) -> ToolEffect {
+        self.as_ref().effect()
+    }
+
+    fn trust(&self) -> TrustLevel {
+        self.as_ref().trust()
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        self.as_ref().approval()
+    }
+
+    fn deferred(&self) -> bool {
+        self.as_ref().deferred()
+    }
+
+    fn speculative_safe(&self) -> bool {
+        self.as_ref().speculative_safe()
+    }
+
+    fn parameters(&self) -> Value {
+        self.as_ref().parameters()
+    }
+
+    async fn call(&self, args: Self::Args, cx: ToolCx) -> Result<ToolOutput, ToolError> {
+        self.as_ref().call(args, cx).await
+    }
+}
+
+/// Builds the spec the kernel and providers see for a tool.
+///
+/// An empty [`Tool::description`] is replaced by the doc comment on the tool's `Args` type.
 pub fn tool_spec_of<T: Tool>(tool: &T) -> ToolSpec {
+    let description = match tool.description() {
+        "" => args_schema::<T::Args>().1.unwrap_or_default(),
+        text => text.to_string(),
+    };
     ToolSpec {
         name: tool.name().to_string(),
-        description: tool.description().to_string(),
+        description,
         params_schema: tool.parameters(),
         concurrency: tool.effect().into(),
         trust: tool.trust(),

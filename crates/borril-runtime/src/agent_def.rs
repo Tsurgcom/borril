@@ -1,13 +1,32 @@
-use crate::runtime::RuntimeError;
+use crate::runtime::{BorrilRuntime, RuntimeError};
 use crate::skills::{FileSkillCatalog, FileSkillError, SkillResources};
+use crate::typed_tool::{Tool, tool_spec_of};
 use borril_kernel::{
     BudgetPolicy, CoreProfileSchema, ModelPolicy, ModelRef, PortSpec, ReasoningEffort,
     SkillSummary, StreamMode, TemplateSpec, ToolSpec,
 };
+use futures::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const DEFAULT_PORT_ID: &str = "ask";
+
+type ToolRegistration = Arc<dyn Fn(BorrilRuntime) -> BoxFuture<'static, ()> + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) struct AttachedTool {
+    pub(crate) spec: ToolSpec,
+    pub(crate) register: ToolRegistration,
+}
+
+impl std::fmt::Debug for AttachedTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachedTool")
+            .field("name", &self.spec.name)
+            .finish_non_exhaustive()
+    }
+}
 
 #[doc = include_str!("../agent-definition.md")]
 #[derive(Clone, Debug)]
@@ -22,6 +41,7 @@ pub struct AgentDef {
     fallback_model: Option<String>,
     tool_names: Vec<String>,
     explicit_tool_specs: Vec<ToolSpec>,
+    attached_tools: Vec<AttachedTool>,
     pinned_skills: Vec<SkillSummary>,
     available_skills: Vec<SkillSummary>,
     file_skill_resources: SkillResources,
@@ -48,6 +68,7 @@ impl AgentDef {
             fallback_model: None,
             tool_names: Vec::new(),
             explicit_tool_specs: Vec::new(),
+            attached_tools: Vec::new(),
             pinned_skills: Vec::new(),
             available_skills: Vec::new(),
             file_skill_resources: SkillResources::new(),
@@ -140,6 +161,53 @@ impl AgentDef {
     pub fn tool(mut self, name: impl Into<String>) -> Self {
         self.tool_names.push(name.into());
         self
+    }
+
+    /// Registers a tool and enables it for this agent in one step.
+    ///
+    /// [`RuntimeBuilder::build`](crate::RuntimeBuilder::build) registers the tool with the
+    /// runtime, so it needs no separate [`RuntimeBuilder::tool`](crate::RuntimeBuilder::tool)
+    /// call. Several agents may attach the same tool; attaching two different tools under one
+    /// name fails the build.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::prelude::*;
+    ///
+    /// /// Read the current time in a time zone.
+    /// #[derive(serde::Deserialize, JsonSchema)]
+    /// struct ClockArgs {
+    ///     /// IANA time zone, e.g. "Europe/Paris".
+    ///     zone: String,
+    /// }
+    ///
+    /// async fn clock(args: ClockArgs, _cx: ToolCx) -> Result<String, ToolError> {
+    ///     Ok(format!("12:00 in {}", args.zone))
+    /// }
+    ///
+    /// let agent = AgentDef::new("assistant")
+    ///     .model("anthropic/claude-sonnet-5-5")
+    ///     .with_tool(tool_fn("clock", clock));
+    /// ```
+    pub fn with_tool<T: Tool>(mut self, tool: T) -> Self {
+        let spec = tool_spec_of(&tool);
+        let tool = Arc::new(tool);
+        let register: ToolRegistration = Arc::new(move |rt: BorrilRuntime| {
+            let tool = tool.clone();
+            Box::pin(async move {
+                rt.register_typed_tool(tool).await;
+            })
+        });
+        self.explicit_tool_specs.retain(|t| t.name != spec.name);
+        self.attached_tools.retain(|t| t.spec.name != spec.name);
+        self.explicit_tool_specs.push(spec.clone());
+        self.attached_tools.push(AttachedTool { spec, register });
+        self
+    }
+
+    pub(crate) fn take_attached_tools(&mut self) -> Vec<AttachedTool> {
+        std::mem::take(&mut self.attached_tools)
     }
 
     pub fn tool_spec(mut self, spec: ToolSpec) -> Self {
