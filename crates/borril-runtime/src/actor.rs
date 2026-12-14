@@ -5,7 +5,7 @@ use crate::hooks::{
     AfterCompactInput, BeforeCompactDecision, BeforeCompactInput, BeforeProviderRequestInput,
     HookHandler, OnYieldDecision, OnYieldInput,
 };
-use crate::runtime::{RuntimeConfig, RuntimeInner};
+use crate::runtime::{GlobalTools, RuntimeConfig, RuntimeInner, TemplateEntry};
 use crate::store::{BorrilStore, LiveTurnStatus, StoreError, TraceRecord, VaultEntry};
 use crate::stream::{FenceScrubber, RunawayStreamWatch};
 use crate::subagent::{PrefixGateRole, WarmForkSnapshot};
@@ -421,13 +421,15 @@ pub struct ResidentEntry {
     pub residency_gate: Arc<RwLock<()>>,
     pub events: EventBus,
     pub live_turn: Arc<StdMutex<Option<LiveTurnStatus>>>,
+    pub(crate) template: Arc<TemplateEntry>,
 }
 
 pub struct ActorHandles {
     pub store: Arc<dyn BorrilStore>,
     pub provider: Arc<dyn ModelProvider>,
     pub pricing: Arc<PricingRegistry>,
-    pub tools: ScopedToolRegistry,
+    pub(crate) template: Arc<TemplateEntry>,
+    pub(crate) global_tools: Arc<RwLock<GlobalTools>>,
     pub gates: Arc<HashMap<String, Arc<dyn VerifierGateHandler>>>,
     pub hygiene: Arc<OutputHygiene>,
     pub hooks: crate::hooks::HookSlot,
@@ -2529,11 +2531,7 @@ async fn drive_effects(
                     exec.instance_tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
 
                 let (dynamic_tools, speculative_safe_tools, approval_policies) =
-                    if let Some(rt) = handles.runtime.upgrade() {
-                        rt.resolve_runtime_tools(&state.template).await
-                    } else {
-                        (handles.tools.clone(), HashSet::new(), HashMap::new())
-                    };
+                    handles.template.resolve_tools(&handles.global_tools).await;
                 let cfg = handles.config_snapshot();
 
                 let handle = spawn_model_stream_task(ModelStreamParams {
@@ -2662,20 +2660,13 @@ async fn drive_effects(
                     tree_budget: state.tree_budget.clone(),
                     cancel: tool_cancel,
                 };
-                let (registry, _spec_safe, approval_policies, session_approved_tools) =
-                    if let Some(rt) = handles.runtime.upgrade() {
-                        let (reg, spec_safe, policies) =
-                            rt.resolve_runtime_tools(&state.template).await;
-                        let approved = rt.session_approved_tools_for(&state.id);
-                        (reg, spec_safe, policies, approved)
-                    } else {
-                        (
-                            handles.tools.clone(),
-                            HashSet::new(),
-                            HashMap::new(),
-                            HashSet::new(),
-                        )
-                    };
+                let (registry, _spec_safe, approval_policies) =
+                    handles.template.resolve_tools(&handles.global_tools).await;
+                let session_approved_tools = handles
+                    .runtime
+                    .upgrade()
+                    .map(|rt| rt.session_approved_tools_for(&state.id))
+                    .unwrap_or_default();
                 let cfg = handles.config_snapshot();
                 let tool_specs: HashMap<String, borril_kernel::ToolSpec> = state
                     .template

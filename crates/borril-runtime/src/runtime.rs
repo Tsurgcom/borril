@@ -98,13 +98,51 @@ pub(crate) const RESERVED_TOOL_NAMES: &[&str] = &[
     crate::schedules::CANCEL_SCHEDULE_TOOL,
 ];
 
-#[derive(Clone)]
-struct TemplateEntry {
-    spec: Arc<TemplateSpec>,
+pub(crate) struct TemplateEntry {
+    pub(crate) spec: Arc<TemplateSpec>,
     builtins: HashMap<String, Arc<dyn ToolHandler>>,
     plugin_tool_meta: std::collections::BTreeMap<String, (ApprovalPolicy, bool)>,
     plugin_hooks: Option<Arc<dyn HookHandler>>,
     plugins: Vec<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct GlobalTools {
+    handlers: HashMap<String, Arc<dyn ToolHandler>>,
+    meta: HashMap<String, ToolRegistrationMeta>,
+}
+
+pub(crate) type ResolvedTools = (
+    ScopedToolRegistry,
+    HashSet<String>,
+    HashMap<String, ApprovalPolicy>,
+);
+
+impl TemplateEntry {
+    pub(crate) async fn resolve_tools(&self, globals: &RwLock<GlobalTools>) -> ResolvedTools {
+        let globals = globals.read().await;
+        let scoped =
+            ScopedToolRegistry::resolve_permitted(&self.spec, &globals.handlers, &self.builtins);
+        let mut spec_safe = HashSet::new();
+        let mut approvals = HashMap::new();
+        for spec in &self.spec.tools {
+            let (approval, speculative_safe) =
+                if let Some(&meta) = self.plugin_tool_meta.get(&spec.name) {
+                    meta
+                } else if let Some(m) = globals.meta.get(&spec.name) {
+                    (m.approval, m.speculative_safe)
+                } else {
+                    continue;
+                };
+            if speculative_safe {
+                spec_safe.insert(spec.name.clone());
+            }
+            if approval != ApprovalPolicy::Never {
+                approvals.insert(spec.name.clone(), approval);
+            }
+        }
+        (scoped, spec_safe, approvals)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -174,10 +212,9 @@ pub(crate) struct RuntimeInner {
     recovery_notify: Arc<Notify>,
     recovery_pass: Mutex<()>,
     providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
-    tools: RwLock<HashMap<String, Arc<dyn ToolHandler>>>,
-    tool_meta: RwLock<HashMap<String, ToolRegistrationMeta>>,
+    tools: Arc<RwLock<GlobalTools>>,
     gates: RwLock<HashMap<String, Arc<dyn VerifierGateHandler>>>,
-    templates: RwLock<HashMap<String, TemplateEntry>>,
+    templates: RwLock<HashMap<String, Arc<TemplateEntry>>>,
     plugins: RwLock<HashMap<String, Arc<LoadedPlugin>>>,
     residents: Arc<RwLock<HashMap<String, ResidentEntry>>>,
     instance_locks: RwLock<HashMap<String, std::sync::Weak<Mutex<()>>>>,
@@ -201,45 +238,43 @@ impl RuntimeInner {
             .and_then(|entry| entry.spec.ports.first().map(|p| p.id.clone()))
     }
 
-    pub(crate) async fn resolve_runtime_tools(
+    pub(crate) async fn template_entry(
         &self,
-        template: &TemplateSpec,
-    ) -> (
-        ScopedToolRegistry,
-        HashSet<String>,
-        HashMap<String, ApprovalPolicy>,
-    ) {
-        let (builtins, plugin_meta) = {
-            let tmap = self.templates.read().await;
-            tmap.get(&template.id)
-                .map(|e| (e.builtins.clone(), e.plugin_tool_meta.clone()))
-                .unwrap_or_default()
-        };
-        let global_tools = self.tools.read().await;
-        let scoped = ScopedToolRegistry::resolve_permitted(template, &global_tools, &builtins);
-        drop(global_tools);
+        template_id: &str,
+    ) -> Result<Arc<TemplateEntry>, RuntimeError> {
+        self.templates
+            .read()
+            .await
+            .get(template_id)
+            .cloned()
+            .ok_or_else(|| RuntimeError::UnknownTemplate(template_id.to_string()))
+    }
 
-        let meta_map = self.tool_meta.read().await;
-        let mut spec_safe = HashSet::new();
-        let mut approvals = HashMap::new();
-        for spec in &template.tools {
-            if let Some(&(approval, speculative_safe)) = plugin_meta.get(&spec.name) {
-                if speculative_safe {
-                    spec_safe.insert(spec.name.clone());
-                }
-                if approval != ApprovalPolicy::Never {
-                    approvals.insert(spec.name.clone(), approval);
-                }
-            } else if let Some(m) = meta_map.get(&spec.name) {
-                if m.speculative_safe {
-                    spec_safe.insert(spec.name.clone());
-                }
-                if m.approval != ApprovalPolicy::Never {
-                    approvals.insert(spec.name.clone(), m.approval);
-                }
-            }
+    async fn parent_template(
+        &self,
+        parent_ctx: &ActorContext,
+    ) -> Result<Arc<TemplateSpec>, RuntimeError> {
+        let template_id = &parent_ctx.instance_id.template_id;
+        let subagent = self
+            .active_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&parent_ctx.turn_id)
+            .filter(|e| &e.template.id == template_id)
+            .map(|e| e.template.clone());
+        if let Some(template) = subagent {
+            return Ok(template);
         }
-        (scoped, spec_safe, approvals)
+        let resident = self
+            .residents
+            .read()
+            .await
+            .get(&parent_ctx.instance_id.canonical())
+            .map(|e| e.template.spec.clone());
+        match resident {
+            Some(template) => Ok(template),
+            None => Ok(self.template_entry(template_id).await?.spec.clone()),
+        }
     }
 
     pub(crate) fn session_approved_tools_for(&self, instance_id: &InstanceId) -> HashSet<String> {
@@ -319,12 +354,7 @@ impl RuntimeInner {
             if self.is_shutting_down() {
                 return Err(RuntimeError::Draining);
             }
-            let has_template = self
-                .templates
-                .read()
-                .await
-                .contains_key(&instance_id.template_id);
-            if !has_template {
+            if self.template_entry(&instance_id.template_id).await.is_err() {
                 return Ok(());
             }
             let _ = self
@@ -577,15 +607,8 @@ impl RuntimeInner {
             }
         }
 
-        let (template, plugin_hooks) = self
-            .templates
-            .read()
-            .await
-            .get(&instance_id.template_id)
-            .map(|e| (e.spec.clone(), e.plugin_hooks.clone()))
-            .ok_or_else(|| RuntimeError::UnknownTemplate(instance_id.template_id.clone()))?;
-
-        let (scoped_tools, _, _) = self.resolve_runtime_tools(&template).await;
+        let entry = self.template_entry(&instance_id.template_id).await?;
+        let template = entry.spec.clone();
 
         let provider_id = &template.model_policy.primary.provider;
         let provider = self
@@ -621,10 +644,11 @@ impl RuntimeInner {
             store: self.store.clone(),
             provider,
             pricing: self.pricing.clone(),
-            tools: scoped_tools,
+            template: entry.clone(),
+            global_tools: self.tools.clone(),
             gates: gates_snapshot,
             hygiene: self.hygiene.clone(),
-            hooks: HookSlot::new(self.hooks.clone(), plugin_hooks),
+            hooks: HookSlot::new(self.hooks.clone(), entry.plugin_hooks.clone()),
             telemetry: self.telemetry.clone(),
             residents: self.residents.clone(),
             events: events.clone(),
@@ -645,6 +669,7 @@ impl RuntimeInner {
                     residency_gate: residency_gate.clone(),
                     events,
                     live_turn,
+                    template: entry,
                 },
             );
         }
@@ -708,15 +733,7 @@ impl RuntimeInner {
             return Err(RuntimeError::Draining);
         }
 
-        let parent_template = self
-            .templates
-            .read()
-            .await
-            .get(&parent_ctx.instance_id.template_id)
-            .map(|e| e.spec.clone())
-            .ok_or_else(|| {
-                RuntimeError::UnknownTemplate(parent_ctx.instance_id.template_id.clone())
-            })?;
+        let parent_template = self.parent_template(parent_ctx).await?;
 
         if !parent_template.allows_subagent(&req.template_id) {
             return Err(RuntimeError::SubagentNotAllowed {
@@ -725,16 +742,10 @@ impl RuntimeInner {
             });
         }
 
-        let (child_template_arc, child_plugin_hooks) = self
-            .templates
-            .read()
-            .await
-            .get(&req.template_id)
-            .map(|e| (e.spec.clone(), e.plugin_hooks.clone()))
-            .ok_or_else(|| RuntimeError::UnknownTemplate(req.template_id.clone()))?;
-
+        let child_entry = self.template_entry(&req.template_id).await?;
+        let child_template_arc = child_entry.spec.clone();
         let (child_scoped_tools, speculative_safe_tools, approval_policies) =
-            self.resolve_runtime_tools(&child_template_arc).await;
+            child_entry.resolve_tools(&self.tools).await;
 
         let max_depth = parent_template
             .max_subagent_depth
@@ -812,13 +823,14 @@ impl RuntimeInner {
             parent_tainted,
             root_events,
             child_template: Arc::new(effective_template),
+            registered_template: child_template_arc,
             child_tools: effective_tools,
             provider,
             pricing: self.pricing.clone(),
             gates: gates_snapshot,
             store: self.store.clone(),
             hygiene: self.hygiene.clone(),
-            hooks: HookSlot::new(self.hooks.clone(), child_plugin_hooks),
+            hooks: HookSlot::new(self.hooks.clone(), child_entry.plugin_hooks.clone()),
             telemetry: self.telemetry.clone(),
             runtime: self.clone(),
             config: self.config_snapshot(),
@@ -915,8 +927,10 @@ impl BorrilRuntime {
                     recovery_notify: Arc::new(Notify::new()),
                     recovery_pass: Mutex::new(()),
                     providers: RwLock::new(HashMap::new()),
-                    tools: RwLock::new(builtin_tools),
-                    tool_meta: RwLock::new(HashMap::new()),
+                    tools: Arc::new(RwLock::new(GlobalTools {
+                        handlers: builtin_tools,
+                        meta: HashMap::new(),
+                    })),
                     gates: RwLock::new(HashMap::new()),
                     templates: RwLock::new(HashMap::new()),
                     plugins: RwLock::new(HashMap::new()),
@@ -1118,13 +1132,17 @@ impl BorrilRuntime {
         tool_name: impl Into<String>,
         policy: ApprovalPolicy,
     ) {
-        let mut map = self.inner.tool_meta.write().await;
-        map.entry(tool_name.into()).or_default().approval = policy;
+        let mut tools = self.inner.tools.write().await;
+        tools.meta.entry(tool_name.into()).or_default().approval = policy;
     }
 
     pub async fn set_tool_speculative_safe(&self, tool_name: impl Into<String>, safe: bool) {
-        let mut map = self.inner.tool_meta.write().await;
-        map.entry(tool_name.into()).or_default().speculative_safe = safe;
+        let mut tools = self.inner.tools.write().await;
+        tools
+            .meta
+            .entry(tool_name.into())
+            .or_default()
+            .speculative_safe = safe;
     }
 
     pub async fn register_typed_tool<T: Tool>(&self, tool: T) -> ToolSpec {
@@ -1132,16 +1150,10 @@ impl BorrilRuntime {
         let spec = adapter.spec();
         let meta = adapter.meta();
         let name = spec.name.clone();
-        self.inner
-            .tool_meta
-            .write()
-            .await
-            .insert(name.clone(), meta);
-        self.inner
-            .tools
-            .write()
-            .await
-            .insert(name, Arc::new(adapter));
+        let mut tools = self.inner.tools.write().await;
+        tools.meta.insert(name.clone(), meta);
+        tools.handlers.insert(name, Arc::new(adapter));
+        drop(tools);
         self.inner.recovery_notify.notify_one();
         spec
     }
@@ -1186,16 +1198,20 @@ impl BorrilRuntime {
     }
 
     pub(crate) async fn registered_tool_meta(&self) -> HashMap<String, ToolRegistrationMeta> {
-        let map = self.inner.tool_meta.read().await;
-        map.iter()
+        let tools = self.inner.tools.read().await;
+        tools
+            .meta
+            .iter()
             .filter(|(_, v)| v.spec.is_some())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
 
     pub(crate) async fn registered_tool_specs(&self) -> HashMap<String, ToolSpec> {
-        let map = self.inner.tool_meta.read().await;
-        map.iter()
+        let tools = self.inner.tools.read().await;
+        tools
+            .meta
+            .iter()
             .filter_map(|(k, v)| v.spec.as_ref().map(|s| (k.clone(), s.clone())))
             .collect()
     }
@@ -1317,7 +1333,12 @@ impl BorrilRuntime {
     }
 
     pub async fn register_tool(&self, name: impl Into<String>, handler: Arc<dyn ToolHandler>) {
-        self.inner.tools.write().await.insert(name.into(), handler);
+        self.inner
+            .tools
+            .write()
+            .await
+            .handlers
+            .insert(name.into(), handler);
         self.inner.recovery_notify.notify_one();
     }
 
@@ -1472,16 +1493,14 @@ impl BorrilRuntime {
         }
 
         let id = template.id.clone();
-        self.inner.templates.write().await.insert(
-            id,
-            TemplateEntry {
-                spec: Arc::new(template),
-                builtins,
-                plugin_tool_meta: expansion.meta,
-                plugin_hooks: expansion.hooks,
-                plugins: enabled,
-            },
-        );
+        let entry = Arc::new(TemplateEntry {
+            spec: Arc::new(template),
+            builtins,
+            plugin_tool_meta: expansion.meta,
+            plugin_hooks: expansion.hooks,
+            plugins: enabled,
+        });
+        self.inner.templates.write().await.insert(id, entry);
         self.inner.recovery_notify.notify_one();
         Ok(())
     }
@@ -1509,7 +1528,8 @@ impl BorrilRuntime {
         &self,
         plugin: Arc<dyn Plugin>,
     ) -> Result<PluginInfo, RuntimeError> {
-        if self.inner.plugins.read().await.contains_key(plugin.name()) {
+        let mut registry = self.inner.plugins.write().await;
+        if registry.contains_key(plugin.name()) {
             return Err(RuntimeError::Validation(format!(
                 "plugin '{}' is already registered",
                 plugin.name()
@@ -1517,19 +1537,19 @@ impl BorrilRuntime {
         }
         let loaded = Arc::new(load_plugin(self, plugin)?);
         let info = loaded.info.clone();
-        let mut registry = self.inner.plugins.write().await;
-        if registry.contains_key(&info.name) {
-            return Err(RuntimeError::Validation(format!(
-                "plugin '{}' is already registered",
-                info.name
-            )));
-        }
         registry.insert(info.name.clone(), loaded);
         Ok(info)
     }
 
     pub(crate) async fn global_tool_names(&self) -> HashSet<String> {
-        self.inner.tools.read().await.keys().cloned().collect()
+        self.inner
+            .tools
+            .read()
+            .await
+            .handlers
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Lists registered plugins, sorted by name.
@@ -1625,7 +1645,8 @@ impl BorrilRuntime {
             .values()
             .filter(|template| {
                 template.spec.tools.iter().all(|tool| {
-                    template.builtins.contains_key(&tool.name) || tools.contains_key(&tool.name)
+                    template.builtins.contains_key(&tool.name)
+                        || tools.handlers.contains_key(&tool.name)
                 }) && template.spec.ports.iter().all(|port| {
                     !port.has_verifier_gate
                         || gates.contains_key(&port.id)

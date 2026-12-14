@@ -61,6 +61,7 @@ pub(crate) struct ActiveSubagentEntry {
     pub parent_canonical: String,
     pub cancel: CancellationToken,
     pub tainted: bool,
+    pub template: Arc<TemplateSpec>,
 }
 
 pub(crate) struct ProxiedInteractionEntry {
@@ -87,6 +88,7 @@ impl PendingSpawnGuard {
         parent_canonical: String,
         cancel: CancellationToken,
         tainted: bool,
+        template: Arc<TemplateSpec>,
         registry: Arc<StdMutex<HashMap<String, ActiveSubagentEntry>>>,
     ) -> Self {
         let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -97,6 +99,7 @@ impl PendingSpawnGuard {
                 parent_canonical,
                 cancel: cancel.clone(),
                 tainted,
+                template,
             },
         );
         drop(guard);
@@ -202,6 +205,7 @@ pub(crate) struct EphemeralSubagentParams {
     pub parent_tainted: bool,
     pub root_events: Option<EventBus>,
     pub child_template: Arc<TemplateSpec>,
+    pub registered_template: Arc<TemplateSpec>,
     pub child_tools: ScopedToolRegistry,
     pub provider: Arc<dyn ModelProvider>,
     pub pricing: Arc<PricingRegistry>,
@@ -230,6 +234,7 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
         parent_tainted,
         root_events,
         child_template,
+        registered_template,
         child_tools,
         provider,
         pricing,
@@ -260,6 +265,7 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
         parent_canonical,
         child_cancel.clone(),
         inherited_taint,
+        registered_template,
         runtime.active_subagents.clone(),
     );
 
