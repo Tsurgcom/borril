@@ -686,6 +686,11 @@ pub trait BorrilStore: Send + Sync {
         Ok(())
     }
 
+    /// Stores or clears the IANA time zone an instance renders message stamps in.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot persist the zone.
     async fn set_instance_timezone(
         &self,
         _instance_id: &InstanceId,
@@ -697,6 +702,11 @@ pub trait BorrilStore: Send + Sync {
         ))
     }
 
+    /// Returns the time zone stored for an instance, or `None` when it follows its template.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
     async fn instance_timezone(
         &self,
         _instance_id: &InstanceId,

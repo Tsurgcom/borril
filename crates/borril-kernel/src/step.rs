@@ -1268,7 +1268,17 @@ fn refuse_tool_calls_out_of_time(
     state: &mut InstanceState,
     response: ModelResponse,
 ) -> Vec<Effect> {
-    let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
+    let (turn_id, stream_gen) = {
+        let turn = state.active_turn.as_ref().unwrap();
+        (turn.turn_id.clone(), turn.stream_gen)
+    };
+    let mut effects = Vec::new();
+    if response.text.is_some() {
+        effects.push(Effect::EmitHostEvent(HostEvent::StreamFlushBarrier {
+            turn_id: turn_id.clone(),
+            stream_gen,
+        }));
+    }
     let mut entries = vec![state.frame.push(
         turn_id.clone(),
         FrameEntryKind::AssistantToolCalls {
@@ -1295,10 +1305,10 @@ fn refuse_tool_calls_out_of_time(
             false,
         ));
     }
-    let mut effects = vec![Effect::PersistFrameAppend {
+    effects.push(Effect::PersistFrameAppend {
         fence: state.fence,
         entries,
-    }];
+    });
     if let Some(turn) = state.active_turn.as_mut() {
         turn.phase = TurnPhase::Preparing;
     }

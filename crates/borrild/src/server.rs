@@ -1476,7 +1476,13 @@ fn time_settings(params: Option<TimeParams>) -> Result<TimeSettings, RpcError> {
         .as_deref()
         .map(canonical_timezone)
         .transpose()
-        .map_err(|e| RpcError::validation(format!("time.timezone: {e}")))?;
+        .map_err(|e| {
+            let message = match e {
+                RuntimeError::Validation(message) => message,
+                other => other.to_string(),
+            };
+            RpcError::validation(format!("time.timezone: {message}"))
+        })?;
     let proactive = match p.proactive {
         Some(pro) => {
             let active_hours = pro
@@ -2441,9 +2447,8 @@ async fn handle_set_timezone(state: &DaemonState, params: Value) -> Result<Value
         .set_timezone(&id, p.timezone.as_deref())
         .await
         .map_err(|e| match e {
-            RuntimeError::UnknownTemplate(_) | RuntimeError::Validation(_) => {
-                RpcError::validation(e.to_string())
-            }
+            RuntimeError::Validation(message) => RpcError::validation(message),
+            RuntimeError::UnknownTemplate(_) => RpcError::validation(e.to_string()),
             other => RpcError::internal(other.to_string()),
         })?;
     Ok(json!({ "ok": true, "timezone": timezone }))

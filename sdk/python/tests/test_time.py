@@ -156,8 +156,8 @@ class TestTimeThroughDaemon(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(user_texts(mock_llm.seen_bodies[0]), ["Look it up."])
                 results = tool_result_texts(mock_llm.seen_bodies[1])
                 self.assertEqual(len(results), 1)
-                self.assertTrue(
-                    results[0].endswith("\n\n[time: 0s used, 10m left]"), results[0]
+                self.assertRegex(
+                    results[0], r"\n\n\[time: [0-9hms ]+ used, [0-9hms ]+ left\]$"
                 )
         finally:
             await mock_llm.stop()

@@ -492,10 +492,14 @@ impl AgentDef {
 
         let mut time = self.time;
         if let Some(zone) = time.timezone.as_deref() {
-            time.timezone =
-                Some(crate::time::canonical_timezone(zone).map_err(|err| {
-                    RuntimeError::Validation(format!("agent '{}': {err}", self.id))
-                })?);
+            time.timezone = Some(crate::time::canonical_timezone(zone).map_err(
+                |err| match err {
+                    RuntimeError::Validation(message) => {
+                        RuntimeError::Validation(format!("agent '{}': {message}", self.id))
+                    }
+                    other => other,
+                },
+            )?);
         }
         time.validate()
             .map_err(|err| RuntimeError::Validation(format!("agent '{}': {err}", self.id)))?;

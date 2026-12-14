@@ -4497,10 +4497,17 @@ fn invariant_18b_tool_calls_after_the_budget_are_refused_before_a_final_call() {
         &mut state,
         KernelEvent::ModelCompleted {
             request_id: req,
-            response: tool_response(vec![PendingToolCall::new("late", "check_sympy", json!({}))]),
+            response: ModelResponse {
+                text: Some("Checking once more.".into()),
+                ..tool_response(vec![PendingToolCall::new("late", "check_sympy", json!({}))])
+            },
             now_ms: start + 61_000,
         },
     );
+    assert!(matches!(
+        effects.first(),
+        Some(Effect::EmitHostEvent(HostEvent::StreamFlushBarrier { .. }))
+    ));
     assert!(!effects.iter().any(|e| matches!(
         e,
         Effect::PersistToolCalls { .. } | Effect::ExecuteToolBatch { .. }

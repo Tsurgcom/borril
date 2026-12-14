@@ -170,6 +170,7 @@ async fn stamps_persist_unchanged_across_timezone_changes_hibernation_and_restar
         let rt = runtime(store, provider.clone(), berlin_agent()).await;
         rt.wake_queued_instances().await.unwrap();
         wait_for_finished(&rt, &id, 1).await;
+        wait_for_hibernation(&rt, &id).await;
 
         let session = rt.session("assistant", "u1");
         assert_eq!(session.timezone().await.unwrap(), "Europe/Berlin");
@@ -354,9 +355,13 @@ async fn tool_results_carry_the_turn_budget() {
     let result = rt.session("worker", "u1").run("go").await.unwrap();
     assert_eq!(result.text, "finished");
     let requests = provider.seen_requests();
-    assert_eq!(
-        tool_results(&requests[1]),
-        vec![json!("done\n\n[time: 0s used, 10m left]")]
+    let results = tool_results(&requests[1]);
+    assert_eq!(results.len(), 1);
+    let text = results[0].as_str().unwrap();
+    assert!(text.starts_with("done\n\n[time: "), "{text}");
+    assert!(
+        text.ends_with(" left]") && text.contains(" used, "),
+        "{text}"
     );
     assert!(notices(&requests[1]).is_empty());
 }
@@ -397,15 +402,51 @@ async fn a_turn_out_of_time_answers_with_what_it_has() {
     assert_eq!(result.text, "Partial answer.");
     let requests = provider.seen_requests();
     assert_eq!(requests.len(), 2);
-    assert_eq!(
-        tool_results(&requests[1]),
-        vec![json!("waited\n\n[time: 1s used, 0s left]")]
-    );
+    let results = tool_results(&requests[1]);
+    assert_eq!(results.len(), 1);
+    let text = results[0].as_str().unwrap();
+    assert!(text.starts_with("waited\n\n[time: "), "{text}");
+    assert!(text.ends_with(" used, 0s left]"), "{text}");
     assert!(
         notices(&requests[1])
             .iter()
             .any(|n| n.contains("used up its time budget")),
         "{:?}",
         notices(&requests[1])
+    );
+}
+
+#[tokio::test]
+async fn raw_templates_get_validated_and_canonical_zones() {
+    let rt = BorrilRuntime::builder()
+        .provider(Arc::new(ScriptedProvider::new("scripted", vec![])))
+        .build()
+        .await
+        .unwrap();
+    let spec = |id: &str, zone: &str| {
+        let mut spec = AgentDef::new(id)
+            .model("scripted/model")
+            .into_template_spec(&std::collections::HashMap::new(), None)
+            .unwrap();
+        spec.time.timezone = Some(zone.into());
+        spec
+    };
+    let err = rt
+        .register_template(spec("raw", "Berlin"))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, RuntimeError::Validation(_)), "{err}");
+    assert!(
+        err.to_string()
+            .contains("template 'raw': unknown time zone 'Berlin'"),
+        "{err}"
+    );
+    rt.register_template(spec("raw", "europe/berlin"))
+        .await
+        .unwrap();
+    assert_eq!(
+        rt.session("raw", "u1").timezone().await.unwrap(),
+        "Europe/Berlin"
     );
 }

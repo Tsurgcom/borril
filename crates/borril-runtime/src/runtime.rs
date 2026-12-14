@@ -1401,6 +1401,16 @@ impl BorrilRuntime {
         if !self.inner.providers.read().await.contains_key(provider_id) {
             return Err(RuntimeError::UnknownProvider(provider_id.clone()));
         }
+        let invalid_time =
+            |err: String| RuntimeError::Validation(format!("template '{}': {err}", template.id));
+        template.time.validate().map_err(invalid_time)?;
+        if let Some(zone) = template.time.timezone.as_deref() {
+            let canonical = crate::time::canonical_timezone(zone).map_err(|err| match err {
+                RuntimeError::Validation(message) => invalid_time(message),
+                other => other,
+            })?;
+            template.time.timezone = Some(canonical);
+        }
         let mut enabled: Vec<String> = Vec::with_capacity(plugins.len());
         let loaded = {
             let registry = self.inner.plugins.read().await;
