@@ -22,9 +22,21 @@ Most agents are idle most of the time, so idle cost decides how many a deploymen
 
 ## The host owns users and policy
 
-The host application registers agents, tools, skills and hooks in code, and is the only peer of the daemon. Borril has no user-facing gateway, authentication, directory scanning or scheduler of its own.
+The host application registers agents, tools, skills, plugins and hooks in code, and is the only peer of the daemon. Borril has no user-facing gateway or authentication of its own.
 
 Borril is a component inside a product, not a product. The host already knows who the user is, what they may do and what the authoritative data is. Duplicating that inside Borril would create a second source of truth and a second attack surface.
+
+## Agents keep their own schedules
+
+An instance can hold durable schedules: a one-off time, or a fixed interval. When a schedule is due, the runtime delivers its message through the instance's mailbox like any other dispatch, waking the agent from hibernation or after a restart. Each firing is recorded with a stable dispatch ID before it is sent, so a restart never fires it twice. Both the host and the agent itself, through a tool, can create and cancel schedules.
+
+An agent that can only answer when spoken to can't follow up, check back on a long job or work through a task over hours. Hosts that build this themselves need a second store, a second recovery path and a timer per agent, which defeats hibernation. The store already keeps a durable deadline per instance for idle compaction, so a schedule is the same mechanism with a message attached. Firing through the mailbox keeps the kernel unchanged and gives scheduled turns the same persistence, fencing and recovery as every other turn.
+
+## Plugins are loaded once and enabled per template
+
+A plugin bundles tools, skills, hooks and an instruction fragment under one name. It is loaded once per process and shared by every instance that uses it. Templates enable plugins by name, and the set is fixed for each template version, never changed during a conversation. A plugin can be written in Rust or in the host's language through the SDK.
+
+Capabilities such as a sandbox, a browser or a code runner are reused across many agents, and wiring their tools, skills and prompts one by one is where embedding a harness gets tedious and error prone. Loading a plugin per instance would multiply its memory by the number of agents, which is exactly the cost hibernation exists to avoid, so per-instance state is created only when a call needs it. Fixing the set per template version keeps the tool list and the static prefix stable, which the prompt cache depends on.
 
 ## The conversation log is append-only
 
