@@ -25,13 +25,13 @@ use borril_kernel::{
     CancelReason, CancelScope, CompactionReason, ConcurrencyClass, ContextFragment, Effect,
     EntryMetadata, Envelope, ExecutionTreeBudget, FailureCode, FragmentKind, FragmentRole,
     FrameEntryKind, FrameLog, HostEvent, InstanceId, InstanceState, KernelEvent, LifecycleState,
-    ModelError, ModelResponse, PendingToolCall, ProjectedRequest, ReasoningBlock, ResumeDecision,
-    SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage, ToolExecutionOutcome,
-    TurnOutcome, TurnPhase, ZoneOffset, project_request,
+    ModelError, ModelResponse, PendingToolCall, ProjectedRequest, ReasoningBlock, ReasoningEffort,
+    ResumeDecision, SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage,
+    ToolExecutionOutcome, TurnOutcome, TurnPhase, ZoneOffset, project_request,
 };
 use borril_providers::{
-    CacheRetention, ModelProvider, PricingRegistry, ProviderError, ProviderEvent, ProviderSession,
-    SessionConfig,
+    CacheMode, CacheRetention, ModelProvider, PricingRegistry, ProviderCapabilities, ProviderError,
+    ProviderEvent, ProviderSession, SessionConfig,
 };
 use futures::{FutureExt, StreamExt};
 use serde_json::Value;
@@ -723,6 +723,16 @@ fn idle_compaction_deadline(last_model_call_ms: u64, ttl_secs: u32) -> (u64, u64
         cache_expires_at_ms.saturating_sub(lead_ms),
         cache_expires_at_ms,
     )
+}
+
+fn proactive_check_cache_warm(
+    last_model_call_ms: Option<u64>,
+    caps: &ProviderCapabilities,
+) -> bool {
+    let ttl_secs = caps
+        .idle_compaction_ttl_secs
+        .unwrap_or(caps.default_cache_ttl_secs);
+    last_model_call_ms.is_some() && !prompt_cache_cold(last_model_call_ms, now_epoch_ms(), ttl_secs)
 }
 
 fn prompt_cache_cold(last_model_call_ms: Option<u64>, now_ms: u64, ttl_secs: u32) -> bool {
@@ -1799,6 +1809,7 @@ async fn handle_actor_command(
                     instruction,
                     port_id,
                     now_ms,
+                    exec.last_model_call_ms,
                     cancel,
                 )))
             };
@@ -4318,8 +4329,19 @@ fn proactive_request(
     instruction: String,
     port_id: String,
     now_ms: u64,
+    last_model_call_ms: Option<u64>,
     cancel: CancellationToken,
 ) -> ProactiveRequest {
+    let caps = handles
+        .provider
+        .capabilities(&state.template.model_policy.primary.model);
+    let warm =
+        !state.frame.entries().is_empty() && proactive_check_cache_warm(last_model_call_ms, &caps);
+    let cache_retention = if warm || caps.cache_mode != CacheMode::ExplicitBreakpoints {
+        CacheRetention::Standard
+    } else {
+        CacheRetention::None
+    };
     let mut frame = state.frame.clone();
     frame.push(
         format!("proactive_check_{now_ms}"),
@@ -4350,6 +4372,8 @@ fn proactive_request(
         model: state.template.model_policy.primary.model.clone(),
         pricing: handles.pricing.clone(),
         prompt_cache_key: state.id.canonical(),
+        cache_retention,
+        reasoning_effort: (!warm).then_some(ReasoningEffort::None),
         cancel,
     }
 }

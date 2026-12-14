@@ -319,6 +319,18 @@ impl ProviderSession for OpenAiCompatSession {
             &model_info,
             overrides.reasoning_effort,
         );
+        if let Some(cap) = overrides.max_output_tokens {
+            let key = if self.config.use_max_completion_tokens {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            let capped = body
+                .get(key)
+                .and_then(Value::as_u64)
+                .map_or(u64::from(cap), |current| current.min(u64::from(cap)));
+            body[key] = json!(capped);
+        }
         if let Some(map) = body.as_object_mut() {
             for (k, v) in &overrides.extra_body {
                 map.insert(k.clone(), v.clone());
@@ -488,7 +500,9 @@ pub fn build_openai_compat_request_body_with_model(
         && (!model_info.known || model_info.capabilities.reasoning)
     {
         let effort_str = match effort {
-            ReasoningEffort::None => "none",
+            ReasoningEffort::None => crate::http_common::lowest_reasoning_effort(
+                &model_info.capabilities.reasoning_efforts,
+            ),
             ReasoningEffort::Low => "low",
             ReasoningEffort::Medium | ReasoningEffort::Adaptive => "medium",
             ReasoningEffort::High | ReasoningEffort::Max => "high",

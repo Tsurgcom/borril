@@ -211,9 +211,14 @@ impl AnthropicSession {
         let model_info = self
             .catalog
             .resolve_model(Some(&self.config.id), &self.session_cfg.model);
+        let max_tokens = overrides
+            .max_output_tokens
+            .map_or(self.config.max_tokens, |cap| {
+                cap.min(self.config.max_tokens)
+            });
         let mut body = build_anthropic_request_body_with_model(
             &self.session_cfg.model,
-            self.config.max_tokens,
+            max_tokens,
             self.session_cfg.cache_retention,
             request,
             &model_info,
@@ -442,6 +447,8 @@ pub fn build_anthropic_request_body_with_model(
             ReasoningEffort::None => {
                 if !caps.thinking_always_on {
                     body["thinking"] = json!({ "type": "disabled" });
+                } else if let Some(lowest) = lowest_supported_effort(&caps.reasoning_efforts) {
+                    output_config.insert("effort".into(), json!(lowest));
                 }
             }
             ReasoningEffort::Low
@@ -491,6 +498,12 @@ pub fn build_anthropic_request_body_with_model(
         body["output_config"] = Value::Object(output_config);
     }
     body
+}
+
+fn lowest_supported_effort(supported: &[String]) -> Option<&'static str> {
+    ["low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .find(|level| supported.iter().any(|s| s.eq_ignore_ascii_case(level)))
 }
 
 fn select_supported_effort(effort: ReasoningEffort, supported: &[String]) -> Option<&'static str> {

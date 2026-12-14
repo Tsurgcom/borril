@@ -2033,6 +2033,7 @@ async fn run_case_24_pos_hooks_provider_overrides_and_before_after_tool() -> Cas
                 extra_body,
                 extra_headers: vec![("x-eval-hook".into(), "enabled".into())],
                 reasoning_effort: Some(ReasoningEffort::High),
+                ..Default::default()
             })
         }
 

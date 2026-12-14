@@ -151,6 +151,8 @@ pub struct ProviderRequestOverrides {
     pub extra_headers: Vec<(String, String)>,
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
 }
 
 #[async_trait]
@@ -180,6 +182,7 @@ pub struct ScriptedProvider {
     scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
     seen_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
     seen_session_configs: Arc<Mutex<Vec<SessionConfig>>>,
+    seen_overrides: Arc<Mutex<Vec<ProviderRequestOverrides>>>,
     open_session_count: Arc<AtomicUsize>,
     reset_reasons: Arc<Mutex<Vec<String>>>,
 }
@@ -191,6 +194,7 @@ impl ScriptedProvider {
             scripts: Arc::new(Mutex::new(VecDeque::from(scripts))),
             seen_requests: Arc::new(Mutex::new(Vec::new())),
             seen_session_configs: Arc::new(Mutex::new(Vec::new())),
+            seen_overrides: Arc::new(Mutex::new(Vec::new())),
             open_session_count: Arc::new(AtomicUsize::new(0)),
             reset_reasons: Arc::new(Mutex::new(Vec::new())),
         }
@@ -208,6 +212,10 @@ impl ScriptedProvider {
         self.seen_session_configs.lock().unwrap().clone()
     }
 
+    pub fn seen_overrides(&self) -> Vec<ProviderRequestOverrides> {
+        self.seen_overrides.lock().unwrap().clone()
+    }
+
     pub fn open_session_count(&self) -> usize {
         self.open_session_count.load(Ordering::SeqCst)
     }
@@ -220,6 +228,7 @@ impl ScriptedProvider {
 struct ScriptedSession {
     scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
     seen_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
+    seen_overrides: Arc<Mutex<Vec<ProviderRequestOverrides>>>,
     reset_reasons: Arc<Mutex<Vec<String>>>,
 }
 
@@ -252,6 +261,7 @@ impl ModelProvider for ScriptedProvider {
         Ok(Box::new(ScriptedSession {
             scripts: self.scripts.clone(),
             seen_requests: self.seen_requests.clone(),
+            seen_overrides: self.seen_overrides.clone(),
             reset_reasons: self.reset_reasons.clone(),
         }))
     }
@@ -262,8 +272,19 @@ impl ProviderSession for ScriptedSession {
     async fn stream(
         &mut self,
         request: ProjectedRequest,
+        cancel: CancellationToken,
+    ) -> Result<ProviderEventStream, ProviderError> {
+        self.stream_with_overrides(request, ProviderRequestOverrides::default(), cancel)
+            .await
+    }
+
+    async fn stream_with_overrides(
+        &mut self,
+        request: ProjectedRequest,
+        overrides: ProviderRequestOverrides,
         _cancel: CancellationToken,
     ) -> Result<ProviderEventStream, ProviderError> {
+        self.seen_overrides.lock().unwrap().push(overrides);
         self.seen_requests.lock().unwrap().push(request);
         let events = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| {
             vec![ProviderEvent::Completed {
