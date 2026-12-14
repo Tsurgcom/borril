@@ -8,8 +8,9 @@ import os
 import shutil
 import signal
 import stat
+import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Optional, Sequence
@@ -93,6 +94,7 @@ class _SubscriberSlot:
     queue: asyncio.Queue[BorrilEvent | _StreamClosed]
     turn_id: Optional[str] = None
     dropped_ephemeral: int = 0
+    stream_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
 @dataclass(frozen=True)
@@ -264,6 +266,7 @@ class BorrilClient:
         self._active_gates: set[asyncio.Task[None]] = set()
         self._active_hooks: set[asyncio.Task[None]] = set()
         self._subscribers: dict[str, list[_SubscriberSlot]] = {}
+        self._streams: dict[str, _SubscriberSlot] = {}
         self._proactive_handlers: dict[str, list[ProactiveCallback]] = {}
         self._active_proactive: set[asyncio.Task[None]] = set()
         self._proactive_cursors: dict[str, int] = {}
@@ -765,16 +768,13 @@ class BorrilClient:
 
                 for inst_id, slots in list(self._subscribers.items()):
                     after_seq = self._last_event_seq.get(inst_id, 0)
-                    seen_turns: set[Optional[str]] = set()
-                    for slot in slots:
-                        if slot.turn_id in seen_turns:
-                            continue
-                        seen_turns.add(slot.turn_id)
+                    for slot in list(slots):
                         await self.subscribe(
                             inst_id,
                             after_seq=after_seq,
                             turn_id=slot.turn_id,
                             until_terminal=slot.turn_id is not None,
+                            stream_id=slot.stream_id,
                         )
                 return True
             except Exception:
@@ -1335,6 +1335,7 @@ class BorrilClient:
         host_truth: Optional[dict[str, Any]] = None,
         idempotency_key: Optional[str] = None,
         subscribe_deltas: bool = True,
+        stream_id: Optional[str] = None,
     ) -> str:
         params: dict[str, Any] = {
             "instance_id": instance_id,
@@ -1342,6 +1343,8 @@ class BorrilClient:
             "payload": payload,
             "subscribe_deltas": subscribe_deltas,
         }
+        if stream_id is not None:
+            params["stream_id"] = stream_id
         if attachments:
             params["attachments"] = [a.to_wire() for a in attachments]
         if host_truth is not None:
@@ -1359,6 +1362,7 @@ class BorrilClient:
         turn_id: Optional[str] = None,
         subscribe_deltas: bool = True,
         until_terminal: bool = False,
+        stream_id: Optional[str] = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "instance_id": instance_id,
@@ -1368,6 +1372,8 @@ class BorrilClient:
         }
         if turn_id is not None:
             params["turn_id"] = turn_id
+        if stream_id is not None:
+            params["stream_id"] = stream_id
         return await self._rpc("instance.subscribe", params)
 
     async def unsubscribe(self, subscription_id: str) -> dict[str, Any]:
@@ -1402,6 +1408,7 @@ class BorrilClient:
                 turn_id=turn_id,
                 subscribe_deltas=subscribe_deltas,
                 until_terminal=until_terminal,
+                stream_id=slot.stream_id,
             )
             sub_id = res.get("subscription_id")
             while True:
@@ -1461,6 +1468,7 @@ class BorrilClient:
                 host_truth=host_truth,
                 idempotency_key=idempotency_key,
                 subscribe_deltas=subscribe_deltas,
+                stream_id=slot.stream_id,
             )
             slot.turn_id = turn_id
             while True:
@@ -1527,16 +1535,17 @@ class BorrilClient:
         decision: ResumeDecision,
         *,
         subscribe_deltas: bool = True,
+        stream_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        return await self._rpc(
-            "instance.resume",
-            {
-                "instance_id": instance_id,
-                "interaction_id": interaction_id,
-                "decision": decision.to_wire(),
-                "subscribe_deltas": subscribe_deltas,
-            },
-        )
+        params: dict[str, Any] = {
+            "instance_id": instance_id,
+            "interaction_id": interaction_id,
+            "decision": decision.to_wire(),
+            "subscribe_deltas": subscribe_deltas,
+        }
+        if stream_id is not None:
+            params["stream_id"] = stream_id
+        return await self._rpc("instance.resume", params)
 
     async def resume_stream(
         self,
@@ -1559,6 +1568,7 @@ class BorrilClient:
                 interaction_id,
                 decision,
                 subscribe_deltas=subscribe_deltas,
+                stream_id=slot.stream_id,
             )
             resumed_turn_id = str(res.get("turn_id") or "")
             slot.turn_id = resumed_turn_id or None
@@ -2101,8 +2111,11 @@ class BorrilClient:
 
     def _subscribe_slot(self, instance_id: str, slot: _SubscriberSlot) -> None:
         self._subscribers.setdefault(instance_id, []).append(slot)
+        self._streams[slot.stream_id] = slot
 
     def _unsubscribe_slot(self, instance_id: str, slot: _SubscriberSlot) -> None:
+        if self._streams.get(slot.stream_id) is slot:
+            del self._streams[slot.stream_id]
         slots = self._subscribers.get(instance_id)
         if slots and slot in slots:
             slots.remove(slot)
@@ -2171,6 +2184,7 @@ class BorrilClient:
                 except asyncio.QueueFull:
                     pass
         self._subscribers.clear()
+        self._streams.clear()
 
     async def _rpc(
         self,
@@ -2391,8 +2405,14 @@ class BorrilClient:
                         ev = BorrilEvent(
                             type=method, instance_id=inst, turn_id=turn_id, data=params
                         )
-                        for slot in list(self._subscribers.get(inst, [])):
-                            self._enqueue_subscriber_event(slot, ev)
+                        stream_id = params.get("stream_id")
+                        if stream_id is None:
+                            for slot in list(self._subscribers.get(inst, [])):
+                                self._enqueue_subscriber_event(slot, ev)
+                        else:
+                            target = self._streams.get(str(stream_id))
+                            if target is not None:
+                                self._enqueue_subscriber_event(target, ev)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

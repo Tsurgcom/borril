@@ -531,6 +531,7 @@ impl ConnSession {
 enum PostReplyForward {
     Live {
         conn_id: u64,
+        stream_id: Option<String>,
         instance_id: String,
         template_id: String,
         filter_turn_id: Option<String>,
@@ -541,6 +542,7 @@ enum PostReplyForward {
     },
     ReplayTerminal {
         conn_id: u64,
+        stream_id: Option<String>,
         instance_id: String,
         template_id: String,
         event_seq: u64,
@@ -548,6 +550,7 @@ enum PostReplyForward {
     },
     Subscribe {
         conn_id: u64,
+        stream_id: Option<String>,
         subscription_id: String,
         instance_id: String,
         template_id: String,
@@ -2425,6 +2428,8 @@ struct DispatchParams {
     idempotency_key: Option<String>,
     #[serde(default = "default_true")]
     subscribe_deltas: bool,
+    #[serde(default)]
+    stream_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -2493,6 +2498,7 @@ async fn handle_dispatch(
             Ok(reply),
             Some(PostReplyForward::ReplayTerminal {
                 conn_id,
+                stream_id: p.stream_id,
                 instance_id: id.canonical(),
                 template_id: id.template_id,
                 event_seq: ev_seq,
@@ -2503,6 +2509,7 @@ async fn handle_dispatch(
 
     let fwd = PostReplyForward::Live {
         conn_id,
+        stream_id: p.stream_id,
         instance_id: id.canonical(),
         template_id: id.template_id,
         filter_turn_id: Some(handle.turn_id),
@@ -2904,6 +2911,8 @@ struct ResumeParams {
     decision: WireResumeDecision,
     #[serde(default = "default_true")]
     subscribe_deltas: bool,
+    #[serde(default)]
+    stream_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2990,6 +2999,7 @@ async fn handle_resume(
     });
     let fwd = PostReplyForward::Live {
         conn_id,
+        stream_id: p.stream_id,
         instance_id: id.canonical(),
         template_id: id.template_id,
         filter_turn_id: filter,
@@ -3012,6 +3022,8 @@ struct SubscribeParams {
     subscribe_deltas: bool,
     #[serde(default)]
     until_terminal: bool,
+    #[serde(default)]
+    stream_id: Option<String>,
 }
 
 async fn handle_subscribe(
@@ -3055,6 +3067,7 @@ async fn handle_subscribe(
 
     let fwd = PostReplyForward::Subscribe {
         conn_id,
+        stream_id: p.stream_id,
         subscription_id,
         instance_id: id.canonical(),
         template_id: id.template_id,
@@ -3723,11 +3736,13 @@ fn spawn_event_forwarder(
         match fwd {
             PostReplyForward::ReplayTerminal {
                 conn_id,
+                stream_id,
                 instance_id,
                 template_id,
                 event_seq,
                 event,
             } => {
+                let peer = StreamPeer { conn_id, stream_id };
                 let model_info = state.runtime.template_primary_model(&template_id).await;
                 let (method, payload) = format_host_event(
                     &instance_id,
@@ -3737,13 +3752,11 @@ fn spawn_event_forwarder(
                     model_info.as_ref(),
                     state.runtime.pricing(),
                 );
-                state
-                    .hub
-                    .notify_peer_reliable(conn_id, method, payload)
-                    .await;
+                peer.reliable(&state, method, payload).await;
             }
             PostReplyForward::Live {
                 conn_id,
+                stream_id,
                 instance_id,
                 template_id,
                 filter_turn_id,
@@ -3763,7 +3776,7 @@ fn spawn_event_forwarder(
                 }
                 forward_fanout_to_peer(
                     state,
-                    conn_id,
+                    StreamPeer { conn_id, stream_id },
                     instance_id,
                     template_id,
                     filter_turn_id,
@@ -3779,6 +3792,7 @@ fn spawn_event_forwarder(
             }
             PostReplyForward::Subscribe {
                 conn_id,
+                stream_id,
                 subscription_id,
                 instance_id,
                 template_id,
@@ -3791,7 +3805,7 @@ fn spawn_event_forwarder(
             } => {
                 forward_fanout_to_peer(
                     state.clone(),
-                    conn_id,
+                    StreamPeer { conn_id, stream_id },
                     instance_id,
                     template_id,
                     filter_turn_id,
@@ -3814,7 +3828,7 @@ fn spawn_event_forwarder(
 #[allow(clippy::too_many_arguments)]
 async fn forward_fanout_to_peer(
     state: Arc<DaemonState>,
-    conn_id: u64,
+    peer: StreamPeer,
     instance_id: String,
     template_id: String,
     filter_turn_id: Option<String>,
@@ -3839,7 +3853,7 @@ async fn forward_fanout_to_peer(
     let cancellation = || forwarding_cancelled(&conn_shutdown, &peer_closed, sub_cancel.as_ref());
     let replay = OutboxReplay {
         state: &state,
-        conn_id,
+        peer: &peer,
         instance_id: &instance_id,
         parsed_id: parsed_id.as_ref(),
         filter_turn_id: filter_turn_id.as_deref(),
@@ -3908,20 +3922,18 @@ async fn forward_fanout_to_peer(
                     continue;
                 }
                 if dropped_deltas > 0 {
-                    state
-                        .hub
-                        .notify_peer_reliable(
-                            conn_id,
-                            "stream.gap",
-                            json!({
-                                "instance_id": ev_inst,
-                                "turn_id": turn_id,
-                                "kind": "delta",
-                                "skipped": dropped_deltas,
-                                "event_seq": last_durable_seq,
-                            }),
-                        )
-                        .await;
+                    peer.reliable(
+                        &state,
+                        "stream.gap",
+                        json!({
+                            "instance_id": ev_inst,
+                            "turn_id": turn_id,
+                            "kind": "delta",
+                            "skipped": dropped_deltas,
+                            "event_seq": last_durable_seq,
+                        }),
+                    )
+                    .await;
                     dropped_deltas = 0;
                 }
                 let (method, payload) = if is_reasoning {
@@ -3949,11 +3961,7 @@ async fn forward_fanout_to_peer(
                         }),
                     )
                 };
-                match state
-                    .hub
-                    .notify_peer_ephemeral(conn_id, method, payload)
-                    .await
-                {
+                match peer.ephemeral(&state, method, payload).await {
                     EphemeralSendStatus::Sent => {}
                     EphemeralSendStatus::Dropped => {
                         dropped_deltas = dropped_deltas.saturating_add(1);
@@ -4004,20 +4012,18 @@ async fn forward_fanout_to_peer(
                 }
 
                 if dropped_deltas > 0 {
-                    state
-                        .hub
-                        .notify_peer_reliable(
-                            conn_id,
-                            "stream.gap",
-                            json!({
-                                "instance_id": ev_inst,
-                                "turn_id": turn_id,
-                                "kind": "delta",
-                                "skipped": dropped_deltas,
-                                "event_seq": last_durable_seq,
-                            }),
-                        )
-                        .await;
+                    peer.reliable(
+                        &state,
+                        "stream.gap",
+                        json!({
+                            "instance_id": ev_inst,
+                            "turn_id": turn_id,
+                            "kind": "delta",
+                            "skipped": dropped_deltas,
+                            "event_seq": last_durable_seq,
+                        }),
+                    )
+                    .await;
                     dropped_deltas = 0;
                 }
 
@@ -4029,10 +4035,7 @@ async fn forward_fanout_to_peer(
                     model_info.as_ref(),
                     state.runtime.pricing(),
                 );
-                state
-                    .hub
-                    .notify_peer_reliable(conn_id, method, payload)
-                    .await;
+                peer.reliable(&state, method, payload).await;
                 if is_terminal {
                     saw_terminal = true;
                     if stop_on_terminal {
@@ -4055,20 +4058,18 @@ async fn forward_fanout_to_peer(
                 if !explicit_subscription {
                     last_durable_seq = last_durable_seq.max(event_seq);
                 }
-                state
-                    .hub
-                    .notify_peer_reliable(
-                        conn_id,
-                        "stream.gap",
-                        json!({
-                            "instance_id": ev_inst,
-                            "turn_id": turn_id.unwrap_or_default(),
-                            "kind": kind,
-                            "skipped": skipped,
-                            "event_seq": last_durable_seq,
-                        }),
-                    )
-                    .await;
+                peer.reliable(
+                    &state,
+                    "stream.gap",
+                    json!({
+                        "instance_id": ev_inst,
+                        "turn_id": turn_id.unwrap_or_default(),
+                        "kind": kind,
+                        "skipped": skipped,
+                        "event_seq": last_durable_seq,
+                    }),
+                )
+                .await;
             }
             Ok(FanoutEvent::StreamLost {
                 instance_id: ev_inst,
@@ -4093,42 +4094,38 @@ async fn forward_fanout_to_peer(
                 } else {
                     last_durable_seq = last_durable_seq.max(resume_from_seq);
                 }
-                state
-                    .hub
-                    .notify_peer_reliable(
-                        conn_id,
-                        "turn.failed",
-                        json!({
-                            "instance_id": ev_inst,
-                            "turn_id": turn_id.unwrap_or_default(),
-                            "code": "stream_lost",
-                            "reason": "stream_lost",
-                            "detail": "event subscription closed before terminal event",
-                            "resume_from_seq": last_durable_seq,
-                            "event_seq": last_durable_seq,
-                        }),
-                    )
-                    .await;
+                peer.reliable(
+                    &state,
+                    "turn.failed",
+                    json!({
+                        "instance_id": ev_inst,
+                        "turn_id": turn_id.unwrap_or_default(),
+                        "code": "stream_lost",
+                        "reason": "stream_lost",
+                        "detail": "event subscription closed before terminal event",
+                        "resume_from_seq": last_durable_seq,
+                        "event_seq": last_durable_seq,
+                    }),
+                )
+                .await;
                 saw_terminal = true;
                 if stop_on_terminal {
                     break;
                 }
             }
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                state
-                    .hub
-                    .notify_peer_reliable(
-                        conn_id,
-                        "stream.gap",
-                        json!({
-                            "instance_id": instance_id,
-                            "turn_id": filter_turn_id.clone().unwrap_or_default(),
-                            "kind": "subscriber_lag",
-                            "skipped": skipped,
-                            "event_seq": last_durable_seq,
-                        }),
-                    )
-                    .await;
+                peer.reliable(
+                    &state,
+                    "stream.gap",
+                    json!({
+                        "instance_id": instance_id,
+                        "turn_id": filter_turn_id.clone().unwrap_or_default(),
+                        "kind": "subscriber_lag",
+                        "skipped": skipped,
+                        "event_seq": last_durable_seq,
+                    }),
+                )
+                .await;
                 if !explicit_subscription {
                     outbox_cursor = last_durable_seq;
                 }
@@ -4145,22 +4142,20 @@ async fn forward_fanout_to_peer(
 
             Err(broadcast::error::RecvError::Closed) => {
                 if !saw_terminal && stop_on_terminal {
-                    state
-                        .hub
-                        .notify_peer_reliable(
-                            conn_id,
-                            "turn.failed",
-                            json!({
-                                "instance_id": instance_id,
-                                "turn_id": filter_turn_id.unwrap_or_default(),
-                                "code": "stream_lost",
-                                "reason": "stream_lost",
-                                "detail": "event stream closed before terminal event",
-                                "resume_from_seq": last_durable_seq,
-                                "event_seq": last_durable_seq,
-                            }),
-                        )
-                        .await;
+                    peer.reliable(
+                        &state,
+                        "turn.failed",
+                        json!({
+                            "instance_id": instance_id,
+                            "turn_id": filter_turn_id.unwrap_or_default(),
+                            "code": "stream_lost",
+                            "reason": "stream_lost",
+                            "detail": "event stream closed before terminal event",
+                            "resume_from_seq": last_durable_seq,
+                            "event_seq": last_durable_seq,
+                        }),
+                    )
+                    .await;
                 }
                 break;
             }
@@ -4192,9 +4187,44 @@ enum OutboxPage {
     Terminal,
 }
 
+struct StreamPeer {
+    conn_id: u64,
+    stream_id: Option<String>,
+}
+
+impl StreamPeer {
+    fn tag(&self, mut payload: Value) -> Value {
+        if let Some(stream_id) = &self.stream_id
+            && let Some(fields) = payload.as_object_mut()
+        {
+            fields.insert("stream_id".into(), json!(stream_id));
+        }
+        payload
+    }
+
+    async fn reliable(&self, state: &DaemonState, method: &str, payload: Value) {
+        state
+            .hub
+            .notify_peer_reliable(self.conn_id, method, self.tag(payload))
+            .await;
+    }
+
+    async fn ephemeral(
+        &self,
+        state: &DaemonState,
+        method: &str,
+        payload: Value,
+    ) -> EphemeralSendStatus {
+        state
+            .hub
+            .notify_peer_ephemeral(self.conn_id, method, self.tag(payload))
+            .await
+    }
+}
+
 struct OutboxReplay<'a> {
     state: &'a DaemonState,
-    conn_id: u64,
+    peer: &'a StreamPeer,
     instance_id: &'a str,
     parsed_id: Option<&'a InstanceId>,
     filter_turn_id: Option<&'a str>,
@@ -4239,10 +4269,7 @@ impl OutboxReplay<'_> {
                 self.model_info,
                 self.state.runtime.pricing(),
             );
-            self.state
-                .hub
-                .notify_peer_reliable(self.conn_id, method, payload)
-                .await;
+            self.peer.reliable(self.state, method, payload).await;
             if terminal && stop_on_terminal {
                 return OutboxPage::Terminal;
             }

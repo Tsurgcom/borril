@@ -141,6 +141,7 @@ class TurnStream:
                     self._resume_interaction_id,
                     self._resume_decision,
                     subscribe_deltas=self._subscribe_deltas,
+                    stream_id=slot.stream_id,
                 )
                 self.turn_id = str(res.get("turn_id") or "") or None
             else:
@@ -152,6 +153,7 @@ class TurnStream:
                     host_truth=self._host_truth,
                     idempotency_key=self._idempotency_key,
                     subscribe_deltas=self._subscribe_deltas,
+                    stream_id=slot.stream_id,
                 )
             slot.turn_id = self.turn_id
         except BaseException:
