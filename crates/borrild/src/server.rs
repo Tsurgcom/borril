@@ -779,7 +779,7 @@ pub async fn serve_connection<R, W>(
                     let _ = reliable_tx.send(SequencedFrame { seq: 0, frame }).await;
                     drop(permit);
                 } else if session.ordered_requests.load(Ordering::Acquire)
-                    && !is_unordered_wait_method(&method)
+                    && !is_unordered_wait_method(&method, &params)
                 {
                     if ordered_tx.send((id, method, params, permit)).await.is_err() {
                         break;
@@ -861,8 +861,12 @@ fn is_registry_write(method: &str) -> bool {
     )
 }
 
-fn is_unordered_wait_method(method: &str) -> bool {
-    matches!(method, "instance.compact" | "command.invoke")
+fn is_unordered_wait_method(method: &str, params: &Value) -> bool {
+    match method {
+        "instance.compact" | "command.invoke" => true,
+        "instance.dispatch" => params.get("parse_commands").and_then(Value::as_bool) == Some(true),
+        _ => false,
+    }
 }
 
 fn is_pre_hello_allowed_method(method: &str) -> bool {

@@ -1,5 +1,6 @@
 from .agent import Agent, Session, TurnStream
 from .client import VALID_HOOK_NAMES, BorrilClient, ToolGroup
+from .commands import Command, CommandInfo, CommandResult, command
 from .events import (
     AgentEvent,
     Cost,
@@ -68,6 +69,9 @@ __all__ = [
     "BorrilSuspendedError",
     "BorrilTurnError",
     "BudgetPolicy",
+    "Command",
+    "CommandInfo",
+    "CommandResult",
     "CompactionReport",
     "Concurrency",
     "ContentPart",
@@ -122,6 +126,7 @@ __all__ = [
     "Usage",
     "UsageSummary",
     "VALID_HOOK_NAMES",
+    "command",
     "WasmPlugin",
     "infer_tool_params_schema",
     "parse_wire_event",

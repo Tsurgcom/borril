@@ -16,6 +16,7 @@ from .client import (
     _StreamClosed,
     _SubscriberSlot,
 )
+from .commands import Command, CommandInfo, CommandResult
 from .events import (
     AgentEvent,
     Suspended,
@@ -92,8 +93,11 @@ class TurnStream:
         resume_interaction_id: Optional[str] = None,
         resume_decision: Optional[ResumeDecision] = None,
         prepare: Optional[Callable[[], Awaitable[None]]] = None,
+        parse_commands: bool = False,
     ) -> None:
         self._client = client
+        self._parse_commands = parse_commands
+        self.command: Optional[CommandResult] = None
         self._prepare = prepare
         self._instance_id = instance_id
         self._port_id = port_id
@@ -150,6 +154,22 @@ class TurnStream:
                     subscribe_deltas=self._subscribe_deltas,
                     stream_id=slot.stream_id,
                 )
+                self.turn_id = str(res.get("turn_id") or "") or None
+            elif self._parse_commands:
+                res = await self._client.dispatch_line(
+                    self._instance_id,
+                    self._port_id,
+                    str((self._payload or {}).get("message", "")),
+                    idempotency_key=self._idempotency_key,
+                    subscribe_deltas=self._subscribe_deltas,
+                    stream_id=slot.stream_id,
+                )
+                if res.get("command") is not None:
+                    self.command = res["command"]
+                    self._terminal_seen = True
+                    self._closed = True
+                    self._cleanup_slot()
+                    return
                 self.turn_id = str(res.get("turn_id") or "") or None
             else:
                 self.turn_id = await self._client.dispatch(
@@ -441,6 +461,110 @@ class Session:
             Send the text with `run` or `stream` then.
         """
         return await self._agent.client.steer(self.instance_id, content)
+
+    async def submit(
+        self,
+        line: str,
+        *,
+        idempotency_key: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> TurnReply | CommandResult:
+        """Sends a line the user typed, running slash commands in it.
+
+        `/compact`, `/model name` and other session commands run on their
+        own. Prompt and skill commands chain: `/review /tests fix this`
+        loads both, then sends `fix this` as the message. A loaded skill
+        stays loaded for the rest of the session. A line with no command is
+        sent as it is. Only text sent through `submit` is read as a command.
+
+        Args:
+            line: The line as typed.
+            idempotency_key: Deduplicates retries of the same line.
+            timeout: Seconds the turn's stream may stay silent; see `stream`.
+
+        Returns:
+            The turn's reply, or the command's result when the line ran a
+            session, handler or UI command. A `"ui"` result is left for the
+            interface to handle, and `switch_to` names the session to
+            continue in after `/new` or `/fork`.
+
+        Raises:
+            BorrilRpcError: The line names an unknown command, chains a
+                command that must stand alone, or has invalid arguments.
+            BorrilTurnError: The turn failed.
+            BorrilSuspendedError: The turn is waiting for an approval.
+        """
+        stream = self.submit_stream(
+            line,
+            idempotency_key=idempotency_key,
+            subscribe_deltas=False,
+            timeout=timeout,
+        )
+        await stream._ensure_started()
+        if stream.command is not None:
+            return stream.command
+        return await _collect(stream)
+
+    def submit_stream(
+        self,
+        line: str,
+        *,
+        idempotency_key: Optional[str] = None,
+        subscribe_deltas: bool = True,
+        timeout: Optional[float] = None,
+    ) -> TurnStream:
+        """Streams the turn a typed line starts, running slash commands in it.
+
+        Works like `submit`. When the line ran a command instead of starting
+        a turn, the stream ends at once and its `command` attribute holds
+        the result.
+
+        Args:
+            line: The line as typed.
+            idempotency_key: Deduplicates retries of the same line.
+            subscribe_deltas: Also stream text and reasoning deltas.
+            timeout: Seconds the stream may stay silent; see `stream`.
+
+        Returns:
+            A stream of the turn's events.
+        """
+        return TurnStream(
+            self._agent.client,
+            self.instance_id,
+            port_id=self._agent.port_id,
+            prepare=self._apply_pending_timezone,
+            payload={"message": line},
+            idempotency_key=idempotency_key,
+            subscribe_deltas=subscribe_deltas,
+            idle_timeout=timeout,
+            parse_commands=True,
+        )
+
+    async def commands(self) -> list[CommandInfo]:
+        """Lists the slash commands this session accepts.
+
+        Returns:
+            Every command with its kind, source and argument schema, for a
+            menu.
+        """
+        return await self._agent.client.command_list(instance_id=self.instance_id)
+
+    async def command(self, name: str, args: Any = None) -> CommandResult:
+        """Runs a session, handler or UI command by name.
+
+        Args:
+            name: Command name without the `/`.
+            args: Arguments matching the command's `args_schema`.
+
+        Returns:
+            The command's result.
+
+        Raises:
+            BorrilRpcError: The command is unknown, is a prompt or skill
+                command (send those with `submit`), or its arguments are
+                invalid.
+        """
+        return await self._agent.client.command_invoke(self.instance_id, name, args)
 
     async def compact(self, instructions: Optional[str] = None) -> CompactionReport:
         """Replaces the session's older history with a summary now.
@@ -848,6 +972,12 @@ class Agent:
         manage_subagents: Also give the model `list_subagents`,
             `resume_subagent` and `discard_subagent` for the subagents it
             spawned. Needs `subagents`.
+        commands: Slash commands users can type, built with `Command` or the
+            `@command` decorator. Built-in commands such as `/compact` and
+            one `/skill-name` per skill are always there; a command with the
+            same name replaces one of them.
+        disabled_commands: Names of commands to remove, built-in ones
+            included.
 
     Raises:
         ValueError: A skill or plugin path holds no valid skill or plugin, two
@@ -900,6 +1030,8 @@ class Agent:
         daemon_args: Sequence[str] = (),
         subagents: Sequence["str | Agent"] = (),
         manage_subagents: bool = False,
+        commands: Sequence[Command] = (),
+        disabled_commands: Sequence[str] = (),
     ) -> None:
         if (client is not None or socket is not None) and (
             sandbox is not None or daemon_args
@@ -943,6 +1075,8 @@ class Agent:
             s.template_id if isinstance(s, Agent) else str(s) for s in subagents
         ]
         self.manage_subagents = manage_subagents
+        self.commands: list[Command] = list(commands)
+        self.disabled_commands: list[str] = list(disabled_commands)
 
         self._providers: list[ProviderSpec] = list(providers)
         if provider is not None:
@@ -1012,7 +1146,7 @@ class Agent:
         self.plugins = resolve_plugins(_reread(self._plugin_sources))
         for prov in self._providers:
             self.client.add_provider(prov)
-        for t in self.tools:
+        for t in self._host_tools():
             self.client.add_tool(t)
         for sk in [*self.skills, *self.pinned_skills]:
             self.client.add_skill(sk)
@@ -1026,7 +1160,7 @@ class Agent:
             else:
                 for prov in self._providers:
                     await self.client.register_provider(prov)
-                for t in self.tools:
+                for t in self._host_tools():
                     await self.client.register_tool(t)
                 for sk in [*self.skills, *self.pinned_skills]:
                     await self.client.register_skill(sk)
@@ -1046,6 +1180,12 @@ class Agent:
             raise
         self._started = True
         return self
+
+    def _host_tools(self) -> list[Tool]:
+        return [
+            *self.tools,
+            *(c.handler for c in self.commands if c.handler is not None),
+        ]
 
     def _attach_callbacks(self, template_id: str) -> None:
         if template_id in self._callback_templates:
@@ -1076,6 +1216,8 @@ class Agent:
             plugins=[p if isinstance(p, str) else p.name for p in self.plugins],
             subagents=self.subagents,
             manage_subagents=self.manage_subagents,
+            commands=self.commands,
+            disabled_commands=self.disabled_commands,
         )
 
     async def _model_template(self, model: str) -> str:

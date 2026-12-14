@@ -9,7 +9,17 @@ from datetime import timedelta
 from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 from test_tools_and_skills import text_reply, tool_use
 
-from borril import Agent, Proactive, ProviderSpec, Reply, TimeSettings, tool
+from borril import (
+    Agent,
+    BorrilRpcError,
+    Command,
+    Proactive,
+    ProviderSpec,
+    Reply,
+    TimeSettings,
+    command,
+    tool,
+)
 
 
 @tool
@@ -188,6 +198,63 @@ class TestCompactAndInspect(unittest.IsolatedAsyncioTestCase):
         finally:
             await mock.stop()
         self.assertIn("keep the numbers", json.dumps(mock.seen_bodies[-1]))
+
+
+@command(arg_hint="<text>")
+def shout(text: str) -> str:
+    """Repeat the text in capitals.
+
+    Args:
+        text: What to repeat.
+    """
+    return text.upper()
+
+
+class TestSlashCommands(unittest.IsolatedAsyncioTestCase):
+    async def test_list_submit_and_invoke(self) -> None:
+        mock = MockSseServer([text_reply("Ok."), text_reply("Plain.")])
+        await mock.start()
+        try:
+            async with mock_agent(
+                mock.base_url,
+                commands=[Command.prompt("terse", "Answer in one word."), shout],
+                disabled_commands=["export"],
+            ) as agent:
+                session = agent.session("u1")
+                listed = {c["name"]: c for c in await session.commands()}
+                self.assertIn("compact", listed)
+                self.assertNotIn("export", listed)
+                self.assertEqual(listed["shout"]["kind"], "handler")
+                self.assertEqual(listed["shout"]["source"], "host")
+                self.assertEqual(listed["shout"]["arg_hint"], "<text>")
+                self.assertIn("text", listed["shout"]["args_schema"]["properties"])
+                self.assertEqual(listed["terse"]["kind"], "prompt")
+
+                reply = await session.submit("/terse what is up")
+                self.assertEqual(reply.text, "Ok.")
+                body = json.dumps(mock.seen_bodies[-1])
+                self.assertIn("Answer in one word.", body)
+                self.assertIn("what is up", body)
+                self.assertNotIn("/terse", body)
+
+                shouted = await session.submit("/shout hello there")
+                self.assertEqual(shouted["kind"], "handler")
+                self.assertIn("HELLO THERE", json.dumps(shouted["result"]))
+                direct = await session.command("shout", {"text": "again"})
+                self.assertIn("AGAIN", json.dumps(direct["result"]))
+
+                with self.assertRaises(BorrilRpcError):
+                    await session.submit("/nope now")
+                compacted = await session.submit("/compact")
+                self.assertEqual(compacted["kind"], "session")
+
+                await session.run("/terse taken literally")
+                self.assertIn("/terse taken literally", json.dumps(mock.seen_bodies[-1]))
+                self.assertEqual(len(mock.seen_bodies), 2)
+                tools = json.dumps(mock.seen_bodies[-1].get("tools", []))
+                self.assertNotIn("command__shout", tools)
+        finally:
+            await mock.stop()
 
 
 if __name__ == "__main__":

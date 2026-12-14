@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Optional, Sequence
 
+from .commands import HANDLER_TOOL_PREFIX, Command, CommandInfo, CommandResult
 from .plugins import Plugin, WasmPlugin
 from .proactive import ProactiveEvent
 from .replies import Reply
@@ -505,7 +506,9 @@ class BorrilClient:
 
     def _resolve_template_tools(self, template: Template) -> list[str]:
         if template.allowed_tools is None:
-            return list(self._tools.keys())
+            return [
+                name for name in self._tools if not name.startswith(HANDLER_TOOL_PREFIX)
+            ]
         resolved: list[str] = []
         for item in template.allowed_tools:
             if isinstance(item, ToolGroup):
@@ -1057,6 +1060,8 @@ class BorrilClient:
         plugins: Optional[list[str | Plugin | WasmPlugin]] = None,
         subagents: Optional[list[str]] = None,
         manage_subagents: bool = False,
+        commands: Optional[list[Command]] = None,
+        disabled_commands: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         """Creates or replaces a template from a model and a list of tools.
 
@@ -1089,6 +1094,11 @@ class BorrilClient:
             manage_subagents: Also give the model `list_subagents`,
                 `resume_subagent` and `discard_subagent` for the subagents it
                 spawned. Needs `subagents`.
+            commands: Slash commands for the template. One with the name of a
+                built-in, skill or plugin command replaces it. Handler
+                commands are registered first if needed.
+            disabled_commands: Names of commands to remove, whatever their
+                source.
 
         Returns:
             The daemon's reply.
@@ -1159,6 +1169,15 @@ class BorrilClient:
             params["subagents"] = list(subagents)
         if manage_subagents:
             params["manage_subagents"] = True
+        if commands:
+            for cmd in commands:
+                if cmd.handler is not None and (
+                    self._tools.get(cmd.handler.name) is not cmd.handler
+                ):
+                    await self.register_tool(cmd.handler)
+            params["commands"] = [cmd.to_wire() for cmd in commands]
+        if disabled_commands:
+            params["disabled_commands"] = list(disabled_commands)
 
         self._simple_templates[id] = params
         return await self._rpc("template.upsert", params)
@@ -1368,6 +1387,106 @@ class BorrilClient:
             params["idempotency_key"] = idempotency_key
         res = await self._rpc("instance.dispatch", params)
         return str(res["turn_id"])
+
+    async def dispatch_line(
+        self,
+        instance_id: str,
+        port: str,
+        text: str,
+        *,
+        idempotency_key: Optional[str] = None,
+        subscribe_deltas: bool = True,
+        stream_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Sends a line a user typed, running it as a command if it is one.
+
+        Only lines sent this way are read as commands. Text that reaches the
+        session any other way, such as a plain dispatch, a scheduled wake or
+        a tool result, is never a command, even when it starts with `/`.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            port: The template's input port.
+            text: The line as the user typed it.
+            idempotency_key: Deduplicates retries of the same line.
+            subscribe_deltas: Also stream text and reasoning deltas.
+            stream_id: Stream that receives the turn's events.
+
+        Returns:
+            `{"turn_id": ...}` when the line started a turn, or
+            `{"turn_id": None, "command": CommandResult}` when it ran a
+            session, handler or UI command.
+
+        Raises:
+            BorrilRpcError: The line names an unknown command, chains a command
+                that must stand alone, or its arguments are invalid.
+        """
+        params: dict[str, Any] = {
+            "instance_id": instance_id,
+            "port_id": port,
+            "payload": {"message": text},
+            "subscribe_deltas": subscribe_deltas,
+            "parse_commands": True,
+        }
+        if stream_id is not None:
+            params["stream_id"] = stream_id
+        if idempotency_key is not None:
+            params["idempotency_key"] = idempotency_key
+        return await self._rpc("instance.dispatch", params, wait=True)
+
+    async def command_list(
+        self,
+        *,
+        template_id: Optional[str] = None,
+        instance_id: Optional[str] = None,
+    ) -> list[CommandInfo]:
+        """Lists the slash commands of a template or of a session's template.
+
+        Args:
+            template_id: The template.
+            instance_id: A session, as `template_id:key`; its template's
+                current commands are listed.
+
+        Returns:
+            Every command, sorted by name, built-ins and skills included.
+
+        Raises:
+            BorrilRpcError: Neither or both arguments were given, or the
+                template is not registered.
+        """
+        params: dict[str, Any] = {}
+        if template_id is not None:
+            params["template_id"] = template_id
+        if instance_id is not None:
+            params["instance_id"] = instance_id
+        res = await self._rpc("command.list", params)
+        return list(res.get("commands") or [])
+
+    async def command_invoke(
+        self, instance_id: str, name: str, args: Any = None
+    ) -> CommandResult:
+        """Runs a session, handler or UI command by name.
+
+        Prompt and skill commands start a turn, so send them with
+        `dispatch_line` instead.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            name: Command name without the `/`.
+            args: Arguments matching the command's `args_schema`.
+
+        Returns:
+            The command's result.
+
+        Raises:
+            BorrilRpcError: The command is unknown, starts a turn, or its
+                arguments are invalid.
+        """
+        params: dict[str, Any] = {"instance_id": instance_id, "name": name}
+        if args is not None:
+            params["args"] = args
+        res = await self._rpc("command.invoke", params, wait=True)
+        return res  # type: ignore[return-value]
 
     async def subscribe(
         self,

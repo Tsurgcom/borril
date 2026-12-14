@@ -1,0 +1,356 @@
+use borril_kernel::{BudgetPolicy, FrameEntry, InstanceId, SkillSummary};
+use borril_providers::{ProviderEvent, ScriptedProvider};
+use borril_runtime::prelude::*;
+use borril_runtime::{
+    BorrilStore, Command, CommandKind, CommandSource, CompactionStatus, ScheduleAt, SessionInput,
+};
+use std::sync::Arc;
+use std::time::Duration;
+
+const GUIDE: &str = "GUIDE-BODY-MARKER";
+const STYLE: &str = "STYLE-BODY-MARKER";
+
+fn skill(id: &str, body: &str) -> SkillSummary {
+    SkillSummary {
+        id: id.into(),
+        summary: format!("The {id} skill."),
+        body_md: Some(body.into()),
+    }
+}
+
+#[derive(serde::Deserialize, JsonSchema)]
+struct EchoArgs {
+    /// What to echo.
+    text: String,
+}
+
+async fn echo(args: EchoArgs, _cx: ToolCx) -> Result<String, ToolError> {
+    Ok(format!("echo: {}", args.text))
+}
+
+struct Shortcuts;
+
+impl Plugin for Shortcuts {
+    fn name(&self) -> &str {
+        "shortcuts"
+    }
+
+    fn register(&self, plugin: &mut PluginRegistrar) {
+        plugin
+            .command(Command::prompt("tldr", "Summarize", "Answer in one line."))
+            .command(Command::prompt("model", "Plugin model", "Plugin override."));
+    }
+}
+
+fn agent() -> AgentDef {
+    AgentDef::new("assistant")
+        .model("mock/m")
+        .available_skill(skill("guide", GUIDE))
+        .available_skill(skill("style", STYLE))
+        .budget_policy(BudgetPolicy {
+            compact_keep_recent_tokens: 50,
+            compact_ahead_percent: 0,
+            idle_evict_ms: 60_000,
+            ..BudgetPolicy::default()
+        })
+        .plugin("shortcuts")
+        .with_tool(tool_fn("shout", echo))
+        .command(Command::handler(tool_fn("echo", echo)))
+        .command(Command::prompt("review", "Review code", "Review this for bugs."))
+        .disable_command("fork")
+}
+
+async fn runtime(
+    store: Arc<dyn BorrilStore>,
+    scripts: Vec<Vec<ProviderEvent>>,
+) -> (BorrilRuntime, Arc<ScriptedProvider>) {
+    let provider = Arc::new(ScriptedProvider::new("mock", scripts));
+    let rt = BorrilRuntime::builder()
+        .store(store)
+        .provider(provider.clone())
+        .plugin(Shortcuts)
+        .schedule_sweep_interval(Duration::from_secs(3600))
+        .agent(agent())
+        .build()
+        .await
+        .unwrap();
+    (rt, provider)
+}
+
+fn memory() -> Arc<dyn BorrilStore> {
+    Arc::new(SqliteStore::open_in_memory().unwrap())
+}
+
+fn text(t: &str) -> Vec<ProviderEvent> {
+    ScriptedProvider::text(t)
+}
+
+fn conversation(request: &borril_kernel::ProjectedRequest) -> String {
+    format!(
+        "{:?} {:?}",
+        request.compaction_summary, request.layer3_messages
+    )
+}
+
+fn request(provider: &ScriptedProvider, index: usize) -> String {
+    conversation(&provider.seen_requests()[index])
+}
+
+async fn frame(rt: &BorrilRuntime, key: &str) -> Vec<FrameEntry> {
+    rt.list_frame_entries(&InstanceId::new("assistant", key), 0, 1000)
+        .await
+        .unwrap()
+}
+
+async fn loaded_skills(rt: &BorrilRuntime, key: &str) -> Vec<String> {
+    frame(rt, key)
+        .await
+        .into_iter()
+        .filter_map(|e| e.metadata.loaded_skill)
+        .collect()
+}
+
+async fn turn(session: &Session, line: &str) -> String {
+    match session.submit(line).await.unwrap() {
+        SessionInput::Turn(t) => t.collect_result().await.unwrap().text,
+        SessionInput::Command(c) => panic!("expected a turn, got {c:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_registry_merges_sources_by_precedence_and_honours_disabled_names() {
+    let (rt, _) = runtime(memory(), vec![]).await;
+    let commands = rt.commands("assistant").await.unwrap();
+    let find = |name: &str| commands.iter().find(|c| c.name == name);
+    assert_eq!(find("guide").unwrap().kind, CommandKind::Skill);
+    assert_eq!(find("guide").unwrap().source, CommandSource::Skill);
+    assert_eq!(find("compact").unwrap().source, CommandSource::Builtin);
+    assert_eq!(find("compact").unwrap().arg_hint.as_deref(), Some("[instructions]"));
+    assert_eq!(find("exit").unwrap().kind, CommandKind::Ui);
+    assert_eq!(find("tldr").unwrap().source, CommandSource::Plugin);
+    assert_eq!(find("tldr").unwrap().plugin.as_deref(), Some("shortcuts"));
+    assert_eq!(find("model").unwrap().source, CommandSource::Plugin);
+    assert_eq!(find("model").unwrap().kind, CommandKind::Prompt);
+    assert_eq!(find("echo").unwrap().kind, CommandKind::Handler);
+    assert_eq!(
+        find("echo").unwrap().args_schema["properties"]["text"]["type"],
+        "string"
+    );
+    assert_eq!(find("review").unwrap().source, CommandSource::Host);
+    assert!(find("fork").is_none());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn prompt_and_skill_commands_chain_and_session_commands_stand_alone() {
+    let (rt, provider) = runtime(memory(), vec![text("one"), text("two"), text("path")]).await;
+    let session = rt.session("assistant", "chain");
+    assert_eq!(turn(&session, "/review /guide /style check this").await, "one");
+    let first = request(&provider, 0);
+    assert!(first.contains("Review this for bugs."));
+    assert!(first.contains(GUIDE) && first.contains(STYLE));
+    assert!(first.contains("check this"));
+    assert!(!first.contains("/review"));
+    assert_eq!(loaded_skills(&rt, "chain").await, ["guide", "style"]);
+
+    assert_eq!(turn(&session, "/guide again").await, "two");
+    let second = request(&provider, 1);
+    assert_eq!(second.matches(GUIDE).count(), 1);
+    assert_eq!(loaded_skills(&rt, "chain").await, ["guide", "style"]);
+
+    for bad in ["/guide /compact now", "/nope", "/review /echo hi"] {
+        let err = session.submit(bad).await.err().expect(bad);
+        assert!(matches!(err, RuntimeError::Validation(_)), "{bad}: {err}");
+    }
+    assert_eq!(provider.seen_requests().len(), 2);
+    assert_eq!(turn(&session, "/etc/hosts is a path").await, "path");
+    assert!(request(&provider, 2).contains("/etc/hosts is a path"));
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_and_handler_commands_run_without_a_turn() {
+    let (rt, provider) = runtime(memory(), vec![text("hello")]).await;
+    let session = rt.session("assistant", "actions");
+    assert_eq!(turn(&session, "hi").await, "hello");
+
+    let SessionInput::Command(echoed) = session.submit("/echo round trip").await.unwrap() else {
+        panic!("/echo is a handler command");
+    };
+    assert_eq!(echoed.result, "echo: round trip");
+    assert!(!echoed.is_error);
+
+    let SessionInput::Command(compacted) = session.submit("/compact keep names").await.unwrap()
+    else {
+        panic!("/compact is a session command");
+    };
+    assert_eq!(compacted.result["status"], "nothing_to_compact");
+
+    let SessionInput::Command(new) = session.submit("/new").await.unwrap() else {
+        panic!("/new is a session command");
+    };
+    let fresh = new.switch_to.unwrap();
+    assert!(fresh.starts_with("actions-") && fresh.len() == "actions-".len() + 8);
+
+    let SessionInput::Command(ui) = session.submit("/exit").await.unwrap() else {
+        panic!("/exit is a ui command");
+    };
+    assert_eq!(ui.kind, CommandKind::Ui);
+
+    assert!(session.submit("/delete").await.is_err());
+    let deleted = session
+        .invoke_command("delete", json!({ "confirm": true }))
+        .await
+        .unwrap();
+    assert!(deleted.switch_to.is_some());
+    assert!(rt.inspect(session.instance_id()).await.unwrap().is_none());
+    assert_eq!(provider.seen_requests().len(), 1);
+    rt.shutdown().await;
+}
+
+fn large_turns() -> Vec<Vec<ProviderEvent>> {
+    vec![text("first"), text("second"), text("SUMMARY"), text("third")]
+}
+
+async fn reopen_and_check(path: &std::path::Path, key: &str, needle: &str) {
+    let store: Arc<dyn BorrilStore> = Arc::new(SqliteStore::open_file(path).unwrap());
+    let (rt, provider) = runtime(store, vec![text("after restart")]).await;
+    let session = rt.session("assistant", key);
+    assert_eq!(session.run("still there?").await.unwrap().text, "after restart");
+    let last = request(&provider, 0);
+    assert_eq!(last.matches(needle).count(), 1, "{last}");
+    assert!(last.contains("SUMMARY"));
+    rt.shutdown().await;
+}
+
+fn temp_db() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("borril-commands-{}.db", uuid_like()))
+}
+
+fn uuid_like() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )
+}
+
+#[tokio::test]
+async fn a_loaded_skill_survives_compaction_and_a_restart() {
+    let path = temp_db();
+    {
+        let store: Arc<dyn BorrilStore> = Arc::new(SqliteStore::open_file(&path).unwrap());
+        let (rt, _) = runtime(store, large_turns()).await;
+        let session = rt.session("assistant", "kept");
+        turn(&session, &format!("/guide {}", "alpha ".repeat(300))).await;
+        session.run("beta ".repeat(300)).await.unwrap();
+        let report = session.compact(None).await.unwrap();
+        assert_eq!(report.status, CompactionStatus::Compacted);
+        let entries = frame(&rt, "kept").await;
+        let carried = entries
+            .iter()
+            .filter(|e| e.metadata.loaded_skill.as_deref() == Some("guide"))
+            .collect::<Vec<_>>();
+        assert_eq!(carried.len(), 2);
+        assert!(carried[1].seq > report.checkpoint_seq);
+        rt.shutdown().await;
+    }
+    reopen_and_check(&path, "kept", GUIDE).await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn a_skill_the_model_loaded_survives_compaction_and_a_restart() {
+    let path = temp_db();
+    {
+        let store: Arc<dyn BorrilStore> = Arc::new(SqliteStore::open_file(&path).unwrap());
+        let (rt, _) = runtime(
+            store,
+            vec![
+                ScriptedProvider::tool_calls([("load_skill", json!({ "skill_id": "style" }))]),
+                text("first"),
+                text("second"),
+                text("SUMMARY"),
+            ],
+        )
+        .await;
+        let session = rt.session("assistant", "model");
+        session.run("alpha ".repeat(300)).await.unwrap();
+        session.run("beta ".repeat(300)).await.unwrap();
+        let report = session.compact(None).await.unwrap();
+        assert_eq!(report.status, CompactionStatus::Compacted);
+        assert_eq!(loaded_skills(&rt, "model").await, ["style"]);
+        rt.shutdown().await;
+    }
+    reopen_and_check(&path, "model", STYLE).await;
+    let _ = std::fs::remove_file(&path);
+}
+
+async fn assert_not_a_command(rt: &BorrilRuntime, provider: &ScriptedProvider, key: &str) {
+    assert!(loaded_skills(rt, key).await.is_empty());
+    let info = rt
+        .inspect(&InstanceId::new("assistant", key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.checkpoint_seq, 0);
+    for r in provider.seen_requests() {
+        let r = conversation(&r);
+        assert!(!r.contains(GUIDE), "{r}");
+    }
+}
+
+#[tokio::test]
+async fn commands_are_plain_text_outside_an_explicit_submit() {
+    let (rt, provider) = runtime(
+        memory(),
+        vec![
+            text("/compact"),
+            ScriptedProvider::tool_calls([("shout", json!({ "text": "/guide /compact" }))]),
+            text("ok"),
+            text("scheduled"),
+            text("bus"),
+        ],
+    )
+    .await;
+    let session = rt.session("assistant", "plain");
+    assert_eq!(session.run("/guide /compact").await.unwrap().text, "/compact");
+    assert!(request(&provider, 0).contains("/guide /compact"));
+
+    let due = 4_000_000_000_000;
+    session
+        .schedule_once(ScheduleAt::EpochMs(due), "/guide wake up")
+        .await
+        .unwrap();
+    session.run("/style use the tool").await.unwrap();
+    assert_eq!(rt.sweep_schedules_at(due).await, 1);
+    for _ in 0..100 {
+        if provider.seen_requests().len() >= 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(request(&provider, 3).contains("/guide wake up"));
+
+    let other = InstanceId::new("assistant", "sender");
+    rt.send_bus_message(
+        &other,
+        session.instance_id(),
+        borril_runtime::DEFAULT_PORT_ID,
+        json!({ "message": "/guide /compact from a peer" }),
+    )
+    .await
+    .unwrap();
+    for _ in 0..100 {
+        if provider.seen_requests().len() >= 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(request(&provider, 4).contains("/guide /compact from a peer"));
+    assert_not_a_command(&rt, &provider, "plain").await;
+    rt.shutdown().await;
+}
