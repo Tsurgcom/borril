@@ -276,9 +276,15 @@ async fn plugin_hooks_run_only_for_enabling_templates_beside_host_hooks() {
             text_turn("b"),
         ],
     ));
+    let shared_provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            tool_call_turn(&[("call_shared", "roll", json!({"sides": 4}))]),
+            text_turn("shared"),
+        ],
+    ));
     let rt = BorrilRuntime::builder()
-        .provider(provider.clone())
-        .hooks(host_hooks.clone())
+        .provider(shared_provider.clone())
         .plugin(Dice {
             hooks: Some(plugin_hooks.clone()),
         })
@@ -290,12 +296,16 @@ async fn plugin_hooks_run_only_for_enabling_templates_beside_host_hooks() {
                 .plugin("plain-roll"),
         )
         .build()
-        .await;
-    let message = match rt {
-        Err(RuntimeError::Validation(message)) => message,
-        _ => panic!("two plugins with the same tool must not both load"),
-    };
-    assert!(message.contains("roll"), "{message}");
+        .await
+        .expect("plugins may share a tool name when no template enables both");
+    rt.session("free", "u").run("roll").await.unwrap();
+    let (rolled, is_error) = tool_result(&shared_provider.seen_requests(), "call_shared");
+    assert!(
+        !is_error,
+        "the free template runs its own plugin's roll: {rolled}"
+    );
+    assert_eq!(plugin_hooks.before_tool.load(Ordering::SeqCst), 0);
+    rt.shutdown().await;
 
     let rt = BorrilRuntime::builder()
         .provider(provider.clone())

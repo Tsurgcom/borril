@@ -198,15 +198,11 @@ fn sweep_one(root: &Path, name: &str, expiry: Duration, now: SystemTime) -> io::
     if !is_current(&file, &lock)? {
         return Ok(Swept::InUse);
     }
-    let last_used = if created {
-        let used = fs::symlink_metadata(&dir)
-            .and_then(|m| m.modified())
-            .unwrap_or(now);
-        file.set_modified(used)?;
-        used
-    } else {
-        file.metadata()?.modified()?
-    };
+    if created {
+        file.set_modified(now)?;
+        return Ok(Swept::Kept);
+    }
+    let last_used = file.metadata()?.modified()?;
     if now.duration_since(last_used).unwrap_or_default() < expiry {
         return Ok(Swept::Kept);
     }

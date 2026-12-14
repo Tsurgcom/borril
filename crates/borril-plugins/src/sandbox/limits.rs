@@ -8,7 +8,7 @@ use std::time::Duration;
 pub(crate) const LIMITS_FAILED: &str = "borril-sandbox: cannot apply resource limits";
 pub(crate) const CGROUP_FAILED: &str = "borril-sandbox: cannot join the command cgroup";
 pub(crate) const SETUP_FAILED_EXIT: i32 = 125;
-const SIGKILL: i32 = 9;
+
 const SIGXCPU: i32 = 24;
 const SIGXFSZ: i32 = 25;
 
@@ -43,8 +43,9 @@ pub struct SandboxLimits {
     pub cpu_time: Option<Duration>,
     /// Bytes of memory. Each process's private writable memory (`RLIMIT_DATA`) is limited to
     /// it, and so is each of the in-memory `/tmp` and `/dev/shm` file systems when bubblewrap
-    /// supports `--size`. With a cgroup
-    /// it is also the command's total, and a command that exceeds it is killed.
+    /// supports `--size`. `RLIMIT_DATA` doesn't count shared memory mappings. With a cgroup
+    /// it is also the command's total, shared memory included, and a command that exceeds it
+    /// is killed.
     pub memory: Option<u64>,
     /// Processes and threads that may exist at once.
     pub processes: Option<u32>,
@@ -347,7 +348,15 @@ impl CommandCgroup {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+impl Drop for CommandCgroup {
+    fn drop(&mut self) {
+        if self.dir.exists() {
+            self.kill();
+            let _ = std::fs::remove_dir(&self.dir);
+        }
     }
 }
 
@@ -392,18 +401,12 @@ pub(crate) fn diagnose(
         );
     }
     if let Some(cpu) = limits.cpu_time
-        && (signal == Some(SIGXCPU)
-            || (signal == Some(SIGKILL) && cgroup.is_none_or(|e| e.oom_kills == 0)))
+        && signal == Some(SIGXCPU)
     {
-        let how = if signal == Some(SIGXCPU) {
-            "by SIGXCPU"
-        } else {
-            "by SIGKILL"
-        };
         add(
             "cpu_time",
             format!(
-                "exit code {} likely means a process was killed {how} after using its {} \
+                "exit code {} likely means a process was killed by SIGXCPU after using its {} \
                  seconds of CPU time",
                 exit_code.unwrap_or_default(),
                 cpu_seconds(cpu)
@@ -551,6 +554,7 @@ mod tests {
         assert_eq!(oom.len(), 1);
         assert_eq!(oom[0].limit, "memory");
         assert!(diagnose(&limits, Some(0), "all good", None).is_empty());
+        assert!(diagnose(&limits, Some(137), "", None).is_empty());
         assert!(diagnose(&SandboxLimits::unlimited(), Some(152), "MemoryError", None).is_empty());
     }
 }

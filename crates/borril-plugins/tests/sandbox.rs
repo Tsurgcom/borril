@@ -806,17 +806,16 @@ fn expiry_sweep_removes_only_stale_workspaces_not_in_use() {
     let busy = sandbox.lease_workspace(&ids[1]).unwrap();
     set_last_use(&sandbox, &ids[1], now - 30 * DAY);
     let report = sandbox.sweep_expired_workspaces_at(now).unwrap();
-    let mut removed = report.removed.clone();
-    removed.sort();
-    let mut expected = vec![sandbox.workspace_dir(&ids[0]), legacy.clone()];
-    expected.sort();
-    assert_eq!(removed, expected);
+    assert_eq!(report.removed, [sandbox.workspace_dir(&ids[0])]);
     assert_eq!(report.in_use, 1);
-    assert_eq!(report.kept, 1);
+    assert_eq!(report.kept, 2, "fresh, and legacy without a lease file");
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     assert!(busy.path().join("file.txt").exists());
     assert!(sandbox.workspace_dir(&ids[2]).join("file.txt").exists());
-    assert!(!legacy.exists());
+    assert!(
+        legacy.exists(),
+        "a workspace without a lease starts its clock when first seen"
+    );
     assert!(root.path().join("not-a-workspace").exists());
     assert!(!PathBuf::from(format!("{}.lock", sandbox.workspace_dir(&ids[0]).display())).exists());
 
@@ -827,8 +826,14 @@ fn expiry_sweep_removes_only_stale_workspaces_not_in_use() {
         [sandbox.workspace_dir(&ids[2])],
         "a released lease counts as use"
     );
-    let report = sandbox.sweep_expired_workspaces_at(now + 8 * DAY).unwrap();
-    assert_eq!(report.removed, [sandbox.workspace_dir(&ids[1])]);
+    let mut removed = sandbox
+        .sweep_expired_workspaces_at(now + 8 * DAY)
+        .unwrap()
+        .removed;
+    removed.sort();
+    let mut expected = vec![sandbox.workspace_dir(&ids[1]), legacy.clone()];
+    expected.sort();
+    assert_eq!(removed, expected);
 
     let never = SandboxPlugin::new(root.path()).expire_after(None);
     never.lease_workspace(&ids[0]).unwrap();
@@ -979,4 +984,61 @@ async fn templates_choose_the_network_by_enabling_a_variant() {
         .expect("enabling both variants fails")
         .to_string();
     assert!(err.contains("which both provide tool"), "{err}");
+}
+
+#[tokio::test]
+async fn variants_isolate_the_network_per_template_when_commands_run() {
+    if !bwrap_works() {
+        eprintln!("skipping: bwrap cannot create namespaces here");
+        return;
+    }
+    let root = TempRoot::new();
+    let check =
+        json!({"command": "grep -c : /proc/net/dev; test -e /etc/resolv.conf && echo resolv"});
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            calls_turn(&[("offline", "bash", check.clone())]),
+            done_turn(),
+            calls_turn(&[("online", "bash", check)]),
+            done_turn(),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .tool_timeout(Duration::from_secs(20))
+        .plugin(SandboxPlugin::new(root.path()))
+        .plugin(
+            SandboxPlugin::new(root.path())
+                .named("sandbox-net")
+                .network(true),
+        )
+        .agent(
+            AgentDef::new("offline")
+                .model("mock/demo-1")
+                .plugin("sandbox"),
+        )
+        .agent(
+            AgentDef::new("online")
+                .model("mock/demo-1")
+                .plugin("sandbox-net"),
+        )
+        .build()
+        .await
+        .unwrap();
+    rt.session("offline", "u").run("check").await.unwrap();
+    rt.session("online", "u").run("check").await.unwrap();
+    rt.shutdown().await;
+    let requests = provider.seen_requests();
+    let interfaces = |id: &str| -> (u32, bool) {
+        let (out, _) = result(&requests, id);
+        let output = out["output"].as_str().unwrap().to_owned();
+        let count = output.lines().next().unwrap().trim().parse().unwrap();
+        (count, output.contains("resolv"))
+    };
+    let (offline, offline_resolv) = interfaces("offline");
+    let (online, _) = interfaces("online");
+    assert_eq!(offline, 1, "only loopback without the network");
+    assert!(!offline_resolv);
+    assert!(online > offline, "sandbox-net shares the host network");
 }

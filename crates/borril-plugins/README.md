@@ -52,15 +52,17 @@ the model reads. A diagnosis from an exit code or the output says "likely", sinc
 can print the same text or exit with the same code.
 
 Resource limits apply to each process separately: a command that starts many processes can
-use the CPU and memory limit once per process. A daemon running as real root may not be
-held to the process limit at all. For limits on the command as a whole, give the
-sandbox a delegated cgroup v2 directory with `SandboxPlugin::cgroup` (`--sandbox-cgroup` in
-`borrild`). Each command then runs in its own child cgroup with `memory.max`,
-`memory.swap.max = 0` and `pids.max`. A command over its memory is killed as a whole and
-reported for certain, and everything in the cgroup is killed when the command times out. The
-directory must be writable by the daemon's user, hold no processes itself, and list
-`memory` and `pids` in its `cgroup.subtree_control`; a systemd service with `Delegate=yes`
-can create one. If it can't be used, `bash` fails with an error saying what to fix.
+use the CPU and memory limit once per process. `RLIMIT_DATA` also doesn't count shared memory
+mappings, so a process can map more shared memory than the limit. A daemon running as real
+root may not be held to the process limit at all. For limits on the command as a whole, give
+the sandbox a delegated cgroup v2 directory with `SandboxPlugin::cgroup` (`--sandbox-cgroup`
+in `borrild`). Each command then runs in its own child cgroup with `memory.max`,
+`memory.swap.max = 0` and `pids.max`. A command over its memory, shared memory included, is
+killed as a whole and reported for certain, and everything in the cgroup is killed when the
+command times out. The directory must be writable by the daemon's user, hold no processes
+itself, and list `memory` and `pids` in its `cgroup.subtree_control`; a systemd service with
+`Delegate=yes` can create one. If it can't be used, `bash` fails with an error saying what to
+fix.
 
 `/dev` is read-only inside the sandbox, apart from `/dev/shm`. Capping `/tmp` and `/dev/shm`
 needs a bubblewrap with the `--size` option; with an older one they run without the cap.
@@ -88,7 +90,8 @@ A sweep never removes a workspace in use. Each workspace `<root>/<hash>` has a l
 `flock` on it for its whole duration and records the time as the last use when it takes and
 releases the lease. The sweep takes the lock exclusively without waiting, skips the
 workspace if that fails, checks the last use again while holding the lock, and then removes
-the directory and the lease file. A call that opened the lease file just before the sweep
+the directory and the lease file. A workspace from before lease files existed gets one when a
+sweep first sees it, and its clock starts then. A call that opened the lease file just before the sweep
 removed it notices after locking that the file is no longer the one at that path, and starts
 again with a new one. Hosts that touch workspace files themselves can hold a
 [`WorkspaceLease`] from `SandboxPlugin::lease_workspace`.
