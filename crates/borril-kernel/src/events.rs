@@ -1,5 +1,6 @@
 use crate::frame::{FrameEntry, ProjectedRequest};
 use crate::state::{PendingToolCall, SuspendedSnapshot};
+use crate::time::ZoneOffset;
 use crate::types::{
     CancelReason, CompactionReason, ConcurrencyClass, CoreProfile, Envelope, InstanceId,
     PendingInteraction, ProfilePatch, ReasoningBlock, ResumeDecision, SteerMessage, StopReason,
@@ -115,7 +116,11 @@ pub enum HostEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KernelEvent {
-    MailboxPop(Envelope),
+    MailboxPop {
+        envelope: Envelope,
+        now_ms: u64,
+        zone: Option<ZoneOffset>,
+    },
     SteeringArrived(SteerMessage),
     HostResume {
         interaction_id: String,
@@ -151,6 +156,7 @@ pub enum KernelEvent {
     ModelCompleted {
         request_id: u64,
         response: ModelResponse,
+        now_ms: u64,
     },
     ModelFailed {
         request_id: u64,
@@ -166,6 +172,7 @@ pub enum KernelEvent {
         batch_id: u64,
         call_id: String,
         outcome: ToolExecutionOutcome,
+        now_ms: u64,
     },
     PortGateResult {
         turn_id: String,

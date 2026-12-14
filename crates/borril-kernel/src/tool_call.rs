@@ -162,6 +162,7 @@ mod tests {
             auto_recall_vault: false,
             auto_recall_limit: 0,
             background_review: false,
+            time: crate::time::TimeSettings::default(),
         }
     }
 

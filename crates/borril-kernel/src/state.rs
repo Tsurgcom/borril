@@ -151,6 +151,8 @@ pub struct SuspendedSnapshot {
     pub stream_gen: u64,
     #[serde(default)]
     pub pending_steers: Vec<SteerMessage>,
+    #[serde(default)]
+    pub time_used_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +222,9 @@ pub struct TurnState {
     pub using_fallback: bool,
     pub phase: TurnPhase,
     pub usage: TokenUsage,
+    pub started_at_ms: u64,
+    pub clock_ms: u64,
+    pub time_used_before_ms: u64,
 }
 
 impl TurnState {
@@ -244,7 +249,24 @@ impl TurnState {
             using_fallback: false,
             phase: TurnPhase::Preparing,
             usage: TokenUsage::default(),
+            started_at_ms: 0,
+            clock_ms: 0,
+            time_used_before_ms: 0,
         }
+    }
+
+    pub fn start_clock(&mut self, now_ms: u64) {
+        self.started_at_ms = now_ms;
+        self.clock_ms = now_ms;
+    }
+
+    pub fn observe_clock(&mut self, now_ms: u64) {
+        self.clock_ms = self.clock_ms.max(now_ms);
+    }
+
+    pub fn time_used_ms(&self) -> u64 {
+        self.time_used_before_ms
+            .saturating_add(self.clock_ms.saturating_sub(self.started_at_ms))
     }
 
     pub fn from_snapshot(snapshot: &SuspendedSnapshot) -> Self {
@@ -272,6 +294,9 @@ impl TurnState {
                 slots: snapshot.batch_slots.clone(),
             },
             usage: snapshot.usage,
+            started_at_ms: 0,
+            clock_ms: 0,
+            time_used_before_ms: snapshot.time_used_ms,
         }
     }
 }
@@ -317,6 +342,7 @@ pub struct InstanceState {
     pub taint_cleared_through_seq: u64,
     pub model_context_window: Option<u32>,
     pub(crate) fallback_model_context_window: Option<u32>,
+    pub last_message_at_ms: Option<u64>,
 }
 
 impl InstanceState {
@@ -357,6 +383,7 @@ impl InstanceState {
             taint_cleared_through_seq: 0,
             model_context_window: None,
             fallback_model_context_window: None,
+            last_message_at_ms: None,
         }
     }
 

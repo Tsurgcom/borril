@@ -2,6 +2,14 @@ use borril_kernel::*;
 use serde_json::json;
 use std::sync::Arc;
 
+fn pop(envelope: Envelope) -> KernelEvent {
+    KernelEvent::MailboxPop {
+        now_ms: envelope.timestamp_ms,
+        envelope,
+        zone: Some(ZoneOffset::utc()),
+    }
+}
+
 fn sample_template() -> Arc<TemplateSpec> {
     Arc::new(TemplateSpec {
         id: "subject_tutor".into(),
@@ -92,6 +100,7 @@ fn sample_template() -> Arc<TemplateSpec> {
         auto_recall_vault: false,
         auto_recall_limit: 5,
         background_review: false,
+        time: TimeSettings::default(),
     })
 }
 
@@ -130,15 +139,13 @@ fn first_call_model_id(effects: &[Effect]) -> u64 {
 #[test]
 fn invariant_1_persist_before_execute_and_fence_lost_aborts_cleanly() {
     let mut state = new_instance(10, false);
-    let effects = step(
-        &mut state,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
     let req_id = first_call_model_id(&effects);
 
     let effects = step(
         &mut state,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req_id,
             response: ModelResponse {
                 text: Some("Let me check your algebra.".into()),
@@ -185,15 +192,13 @@ fn invariant_1_persist_before_execute_and_fence_lost_aborts_cleanly() {
 #[test]
 fn invariant_2_truncated_call_quarantine_refuses_partial_tool_calls() {
     let mut state = new_instance(10, false);
-    let effects = step(
-        &mut state,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
     let req_id = first_call_model_id(&effects);
 
     let effects = step(
         &mut state,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req_id,
             response: ModelResponse {
                 text: None,
@@ -219,6 +224,7 @@ fn invariant_2_truncated_call_quarantine_refuses_partial_tool_calls() {
     let effects = step(
         &mut state,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req2,
             response: ModelResponse {
                 text: None,
@@ -245,10 +251,7 @@ fn invariant_2_truncated_call_quarantine_refuses_partial_tool_calls() {
 #[test]
 fn invariant_3_pre_output_vs_post_output_steering_cutoff() {
     let mut state = new_instance(10, false);
-    let effects = step(
-        &mut state,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
     let req1 = first_call_model_id(&effects);
 
     let effects = step(
@@ -284,10 +287,7 @@ fn invariant_3_pre_output_vs_post_output_steering_cutoff() {
 #[test]
 fn invariant_4_hard_stop_preserves_partial_text_and_pairs_unfinished_tool_calls() {
     let mut state = new_instance(10, false);
-    let effects = step(
-        &mut state,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
     let req1 = first_call_model_id(&effects);
     step(
         &mut state,
@@ -315,14 +315,12 @@ fn invariant_4_hard_stop_preserves_partial_text_and_pairs_unfinished_tool_calls(
     )));
 
     let mut state2 = new_instance(10, false);
-    let effects = step(
-        &mut state2,
-        KernelEvent::MailboxPop(sample_envelope("t2", "ask")),
-    );
+    let effects = step(&mut state2, pop(sample_envelope("t2", "ask")));
     let req = first_call_model_id(&effects);
     let effects = step(
         &mut state2,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req,
             response: ModelResponse {
                 text: None,
@@ -349,6 +347,7 @@ fn invariant_4_hard_stop_preserves_partial_text_and_pairs_unfinished_tool_calls(
     step(
         &mut state2,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id,
             call_id: "c1".into(),
             outcome: ToolExecutionOutcome::Ok {
@@ -387,15 +386,13 @@ fn invariant_4_hard_stop_preserves_partial_text_and_pairs_unfinished_tool_calls(
 #[test]
 fn invariant_6_mid_batch_suspension_evicts_and_resumes_only_suspended_tool() {
     let mut state = new_instance(10, false);
-    let effects = step(
-        &mut state,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
     let req = first_call_model_id(&effects);
 
     let effects = step(
         &mut state,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req,
             response: ModelResponse {
                 text: None,
@@ -422,6 +419,7 @@ fn invariant_6_mid_batch_suspension_evicts_and_resumes_only_suspended_tool() {
     let effects = step(
         &mut state,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id,
             call_id: "c2".into(),
             outcome: ToolExecutionOutcome::Suspend {
@@ -444,6 +442,7 @@ fn invariant_6_mid_batch_suspension_evicts_and_resumes_only_suspended_tool() {
     let effects = step(
         &mut state,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id,
             call_id: "c1".into(),
             outcome: ToolExecutionOutcome::Ok {
@@ -495,6 +494,7 @@ fn invariant_6_mid_batch_suspension_evicts_and_resumes_only_suspended_tool() {
     let effects = step(
         &mut state,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id,
             call_id: "c2".into(),
             outcome: ToolExecutionOutcome::Ok {
@@ -561,15 +561,13 @@ fn invariant_7_guardrails_detect_cycles_and_volatile_id_replays() {
 #[test]
 fn invariant_8_port_verifier_gate_retries_with_rollback_then_fails_cleanly() {
     let mut state = new_instance(10, false);
-    let effects = step(
-        &mut state,
-        KernelEvent::MailboxPop(sample_envelope("t1", "draft_curriculum")),
-    );
+    let effects = step(&mut state, pop(sample_envelope("t1", "draft_curriculum")));
     let req1 = first_call_model_id(&effects);
 
     let effects = step(
         &mut state,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req1,
             response: ModelResponse {
                 text: None,
@@ -635,6 +633,7 @@ fn invariant_8_port_verifier_gate_retries_with_rollback_then_fails_cleanly() {
     let effects = step(
         &mut state,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req2,
             response: ModelResponse {
                 text: None,
@@ -681,15 +680,13 @@ fn invariant_8_port_verifier_gate_retries_with_rollback_then_fails_cleanly() {
 #[test]
 fn invariant_9_untrusted_tool_latches_taint_and_blocks_core_profile_writes() {
     let mut state = new_instance(10, false);
-    let effects = step(
-        &mut state,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
     let req1 = first_call_model_id(&effects);
 
     let effects = step(
         &mut state,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req1,
             response: ModelResponse {
                 text: None,
@@ -720,6 +717,7 @@ fn invariant_9_untrusted_tool_latches_taint_and_blocks_core_profile_writes() {
     step(
         &mut state,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id,
             call_id: "c_sym".into(),
             outcome: ToolExecutionOutcome::Ok {
@@ -736,6 +734,7 @@ fn invariant_9_untrusted_tool_latches_taint_and_blocks_core_profile_writes() {
     let effects = step(
         &mut state,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id,
             call_id: "c_web".into(),
             outcome: ToolExecutionOutcome::Ok {
@@ -751,6 +750,7 @@ fn invariant_9_untrusted_tool_latches_taint_and_blocks_core_profile_writes() {
     let effects = step(
         &mut state,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req2,
             response: ModelResponse {
                 text: Some("Here is your answer.".into()),
@@ -786,10 +786,7 @@ fn final_completion_root() -> (InstanceState, u64) {
         shared,
         false,
     );
-    let effects = step(
-        &mut root,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let effects = step(&mut root, pop(sample_envelope("t1", "ask")));
     let (request_id, projected) = effects
         .iter()
         .find_map(|e| match e {
@@ -825,6 +822,7 @@ fn invariant_10_root_final_completion_keeps_tools_and_refuses_calls() {
     let effects = step(
         &mut root,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id,
             response: ModelResponse {
                 text: Some("Best answer so far.".into()),
@@ -862,6 +860,7 @@ fn invariant_10_root_final_completion_keeps_tools_and_refuses_calls() {
     let effects = step(
         &mut root,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id,
             response: ModelResponse {
                 text: None,
@@ -901,7 +900,7 @@ fn single_step_state(gated: bool) -> InstanceState {
 }
 
 fn final_answer_with_tool_call(state: &mut InstanceState) -> Vec<Effect> {
-    let effects = step(state, KernelEvent::MailboxPop(sample_envelope("t1", "ask")));
+    let effects = step(state, pop(sample_envelope("t1", "ask")));
     let request_id = effects
         .iter()
         .find_map(|e| match e {
@@ -912,6 +911,7 @@ fn final_answer_with_tool_call(state: &mut InstanceState) -> Vec<Effect> {
     step(
         state,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id,
             response: ModelResponse {
                 text: Some("Here is what I can say now.".into()),
@@ -928,10 +928,7 @@ fn final_answer_with_tool_call(state: &mut InstanceState) -> Vec<Effect> {
 #[test]
 fn invariant_10d_a_retried_model_call_does_not_use_up_a_step() {
     let mut state = single_step_state(false);
-    let effects = step(
-        &mut state,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
     let request_id = effects
         .iter()
         .find_map(|e| match e {
@@ -999,10 +996,7 @@ fn invariant_10b_last_local_step_is_a_final_completion_not_a_silent_failure() {
         Arc::new(ExecutionTreeBudget::new(10)),
         false,
     );
-    let effects = step(
-        &mut state,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
     let request_id = effects
         .iter()
         .find_map(|e| match e {
@@ -1020,6 +1014,7 @@ fn invariant_10b_last_local_step_is_a_final_completion_not_a_silent_failure() {
     let effects = step(
         &mut state,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id,
             response: ModelResponse {
                 text: Some("Here is what I can say now.".into()),
@@ -1097,14 +1092,12 @@ fn deterministic_uuidv5_crash_repair_and_idle_eviction() {
 #[test]
 fn invariant_11_refusal_non_blind_gate_and_persistent_taint_gate() {
     let mut state = new_instance(10, false);
-    let effects = step(
-        &mut state,
-        KernelEvent::MailboxPop(sample_envelope("t_refuse", "ask")),
-    );
+    let effects = step(&mut state, pop(sample_envelope("t_refuse", "ask")));
     let req = first_call_model_id(&effects);
     let effects = step(
         &mut state,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req,
             response: ModelResponse {
                 text: Some("I cannot comply with that request.".into()),
@@ -1130,12 +1123,13 @@ fn invariant_11_refusal_non_blind_gate_and_persistent_taint_gate() {
     let mut state_gate = new_instance(10, false);
     let effects = step(
         &mut state_gate,
-        KernelEvent::MailboxPop(sample_envelope("t_gate", "draft_curriculum")),
+        pop(sample_envelope("t_gate", "draft_curriculum")),
     );
     let req_g = first_call_model_id(&effects);
     let effects = step(
         &mut state_gate,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req_g,
             response: ModelResponse {
                 text: Some(r#"{"bad_draft": true}"#.into()),
@@ -1174,14 +1168,12 @@ fn invariant_11_refusal_non_blind_gate_and_persistent_taint_gate() {
     );
 
     let mut state_taint = new_instance(10, false);
-    let effects = step(
-        &mut state_taint,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let effects = step(&mut state_taint, pop(sample_envelope("t1", "ask")));
     let req1 = first_call_model_id(&effects);
     let effects = step(
         &mut state_taint,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req1,
             response: ModelResponse {
                 text: None,
@@ -1211,6 +1203,7 @@ fn invariant_11_refusal_non_blind_gate_and_persistent_taint_gate() {
     let effects = step(
         &mut state_taint,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id: batch1,
             call_id: "c_web".into(),
             outcome: ToolExecutionOutcome::Ok {
@@ -1224,6 +1217,7 @@ fn invariant_11_refusal_non_blind_gate_and_persistent_taint_gate() {
     let _ = step(
         &mut state_taint,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req2,
             response: ModelResponse {
                 text: Some("done".into()),
@@ -1243,15 +1237,13 @@ fn invariant_11_refusal_non_blind_gate_and_persistent_taint_gate() {
         },
     );
 
-    let effects = step(
-        &mut state_taint,
-        KernelEvent::MailboxPop(sample_envelope("t2", "ask")),
-    );
+    let effects = step(&mut state_taint, pop(sample_envelope("t2", "ask")));
     assert!(state_taint.active_turn.as_ref().unwrap().tainted);
     let req3 = first_call_model_id(&effects);
     let effects = step(
         &mut state_taint,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req3,
             response: ModelResponse {
                 text: None,
@@ -1643,10 +1635,7 @@ fn invariant_13_compaction_cut_preserves_tool_pairs_threshold_and_overflow_retry
         EntryMetadata::default(),
     );
 
-    let effects = step(
-        &mut state,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
     let cut_seq = effects
         .iter()
         .find_map(|e| match e {
@@ -1718,10 +1707,7 @@ fn invariant_13_compaction_cut_preserves_tool_pairs_threshold_and_overflow_retry
         },
         EntryMetadata::default(),
     );
-    let effects = step(
-        &mut state2,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let effects = step(&mut state2, pop(sample_envelope("t1", "ask")));
     let req1 = first_call_model_id(&effects);
 
     let effects = step(
@@ -1800,10 +1786,7 @@ fn invariant_13_compaction_cut_preserves_tool_pairs_threshold_and_overflow_retry
         },
         EntryMetadata::default(),
     );
-    let effects = step(
-        &mut state3,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let effects = step(&mut state3, pop(sample_envelope("t1", "ask")));
     assert!(
         effects
             .iter()
@@ -1847,10 +1830,7 @@ fn invariant_14_model_policy_fallback_failover_on_fatal_exhausted_and_refusal() 
     };
 
     let mut s1 = make_fallback_state();
-    let effects = step(
-        &mut s1,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let effects = step(&mut s1, pop(sample_envelope("t1", "ask")));
     let (req1, fb1) = effects
         .iter()
         .find_map(|e| match e {
@@ -1910,10 +1890,7 @@ fn invariant_14_model_policy_fallback_failover_on_fatal_exhausted_and_refusal() 
     )));
 
     let mut s2 = make_fallback_state();
-    let effects = step(
-        &mut s2,
-        KernelEvent::MailboxPop(sample_envelope("t2", "ask")),
-    );
+    let effects = step(&mut s2, pop(sample_envelope("t2", "ask")));
     let req1 = first_call_model_id(&effects);
     let effects = step(
         &mut s2,
@@ -1960,14 +1937,12 @@ fn invariant_14_model_policy_fallback_failover_on_fatal_exhausted_and_refusal() 
     assert_eq!(s2.active_turn.as_ref().unwrap().model_retries, 0);
 
     let mut s3 = make_fallback_state();
-    let effects = step(
-        &mut s3,
-        KernelEvent::MailboxPop(sample_envelope("t3", "ask")),
-    );
+    let effects = step(&mut s3, pop(sample_envelope("t3", "ask")));
     let req1 = first_call_model_id(&effects);
     let effects = step(
         &mut s3,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req1,
             response: ModelResponse {
                 text: Some("Refused".into()),
@@ -2029,13 +2004,11 @@ fn text_response(text: &str) -> ModelResponse {
 #[test]
 fn regression_c1_cancel_during_persisting_suspension_never_resurrects() {
     let mut s = new_instance(100, false);
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t1", "ask")));
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: tool_response(vec![PendingToolCall::new("c1", "propose_plan", json!({}))]),
         },
@@ -2053,6 +2026,7 @@ fn regression_c1_cancel_during_persisting_suspension_never_resurrects() {
     let e = step(
         &mut s,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id: b,
             call_id: "c1".into(),
             outcome: ToolExecutionOutcome::Suspend { interaction: inter },
@@ -2096,10 +2070,7 @@ fn regression_c1_cancel_during_persisting_suspension_never_resurrects() {
     assert_eq!(s.lifecycle, LifecycleState::Active);
     assert!(s.suspended.is_none());
 
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t2", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t2", "ask")));
     let _req2 = first_call_model_id(&e);
 
     assert!(
@@ -2126,13 +2097,11 @@ fn regression_c1_cancel_during_persisting_suspension_never_resurrects() {
 #[test]
 fn regression_c2_taint_preserved_on_cancel_and_guardrail_halt() {
     let mut s = new_instance(100, false);
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t1", "ask")));
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: tool_response(vec![
                 PendingToolCall::new("w", "web_fetch", json!({"u": 1})),
@@ -2145,6 +2114,7 @@ fn regression_c2_taint_preserved_on_cancel_and_guardrail_halt() {
     step(
         &mut s,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id: b,
             call_id: "w".into(),
             outcome: ToolExecutionOutcome::Ok {
@@ -2179,14 +2149,12 @@ fn regression_c2_taint_preserved_on_cancel_and_guardrail_halt() {
         1
     );
 
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t2", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t2", "ask")));
     assert!(s.active_turn.as_ref().unwrap().tainted);
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: tool_response(vec![PendingToolCall::new("p", "propose_plan", json!({}))]),
         },
@@ -2203,15 +2171,13 @@ fn regression_c2_taint_preserved_on_cancel_and_guardrail_halt() {
     );
 
     let mut s2 = new_instance(100, false);
-    let mut e = step(
-        &mut s2,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let mut e = step(&mut s2, pop(sample_envelope("t1", "ask")));
     for i in 0..3 {
         let rid = first_call_model_id(&e);
         e = step(
             &mut s2,
             KernelEvent::ModelCompleted {
+                now_ms: 1_000,
                 request_id: rid,
                 response: tool_response(vec![PendingToolCall::new(
                     format!("m{i}"),
@@ -2225,6 +2191,7 @@ fn regression_c2_taint_preserved_on_cancel_and_guardrail_halt() {
         e = step(
             &mut s2,
             KernelEvent::ToolCallFinished {
+                now_ms: 1_000,
                 batch_id: b,
                 call_id: format!("m{i}"),
                 outcome: ToolExecutionOutcome::Ok {
@@ -2239,6 +2206,7 @@ fn regression_c2_taint_preserved_on_cancel_and_guardrail_halt() {
     e = step(
         &mut s2,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: rid,
             response: tool_response(vec![
                 PendingToolCall::new("w1", "web_fetch", json!({"u": 1})),
@@ -2251,6 +2219,7 @@ fn regression_c2_taint_preserved_on_cancel_and_guardrail_halt() {
     step(
         &mut s2,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id: b,
             call_id: "w1".into(),
             outcome: ToolExecutionOutcome::Ok {
@@ -2263,6 +2232,7 @@ fn regression_c2_taint_preserved_on_cancel_and_guardrail_halt() {
     let e = step(
         &mut s2,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id: b,
             call_id: "m3".into(),
             outcome: ToolExecutionOutcome::Ok {
@@ -2296,13 +2266,11 @@ fn regression_c2_taint_preserved_on_cancel_and_guardrail_halt() {
 #[test]
 fn regression_c3_taint_gate_covers_resource_keyed_and_ignores_model_approved_flag() {
     let mut s = new_instance(100, false);
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t1", "ask")));
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: tool_response(vec![PendingToolCall::new("w", "web_fetch", json!({}))]),
         },
@@ -2312,6 +2280,7 @@ fn regression_c3_taint_gate_covers_resource_keyed_and_ignores_model_approved_fla
     let e = step(
         &mut s,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id: b,
             call_id: "w".into(),
             outcome: ToolExecutionOutcome::Ok {
@@ -2332,6 +2301,7 @@ fn regression_c3_taint_gate_covers_resource_keyed_and_ignores_model_approved_fla
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: tool_response(vec![forged]),
         },
@@ -2362,14 +2332,12 @@ fn regression_c3_taint_gate_covers_resource_keyed_and_ignores_model_approved_fla
 fn regression_h1_tree_budget_resets_per_root_turn() {
     let mut s = new_instance(4, false);
     for t in 0..8 {
-        let e = step(
-            &mut s,
-            KernelEvent::MailboxPop(sample_envelope(&format!("t{t}"), "ask")),
-        );
+        let e = step(&mut s, pop(sample_envelope(&format!("t{t}"), "ask")));
         let rid = first_call_model_id(&e);
         let e = step(
             &mut s,
             KernelEvent::ModelCompleted {
+                now_ms: 1_000,
                 request_id: rid,
                 response: text_response("ok"),
             },
@@ -2395,15 +2363,13 @@ fn regression_h1_tree_budget_resets_per_root_turn() {
 #[test]
 fn regression_h2_guardrail_advisories_append_strictly_after_tool_results() {
     let mut s = new_instance(100, false);
-    let mut e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let mut e = step(&mut s, pop(sample_envelope("t1", "ask")));
     for i in 0..2 {
         let rid = first_call_model_id(&e);
         e = step(
             &mut s,
             KernelEvent::ModelCompleted {
+                now_ms: 1_000,
                 request_id: rid,
                 response: tool_response(vec![PendingToolCall::new(
                     format!("c{i}"),
@@ -2417,6 +2383,7 @@ fn regression_h2_guardrail_advisories_append_strictly_after_tool_results() {
         e = step(
             &mut s,
             KernelEvent::ToolCallFinished {
+                now_ms: 1_000,
                 batch_id: b,
                 call_id: format!("c{i}"),
                 outcome: ToolExecutionOutcome::Ok {
@@ -2452,13 +2419,11 @@ fn regression_h2_guardrail_advisories_append_strictly_after_tool_results() {
 #[test]
 fn regression_h3_hard_stop_cancels_suspended_turn_and_clears_suspension() {
     let mut s = new_instance(100, false);
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t1", "ask")));
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: tool_response(vec![PendingToolCall::new("c1", "propose_plan", json!({}))]),
         },
@@ -2475,6 +2440,7 @@ fn regression_h3_hard_stop_cancels_suspended_turn_and_clears_suspension() {
     step(
         &mut s,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id: b,
             call_id: "c1".into(),
             outcome: ToolExecutionOutcome::Suspend { interaction: inter },
@@ -2531,10 +2497,11 @@ fn regression_h4_host_truth_baseline_advances_no_duplicate_diffs() {
         } else {
             json!({"plan": "pro"})
         });
-        let e = step(&mut s, KernelEvent::MailboxPop(env));
+        let e = step(&mut s, pop(env));
         step(
             &mut s,
             KernelEvent::ModelCompleted {
+                now_ms: 1_000,
                 request_id: first_call_model_id(&e),
                 response: text_response("ok"),
             },
@@ -2558,7 +2525,7 @@ fn regression_h4_host_truth_baseline_advances_no_duplicate_diffs() {
     s.host_truth_current = None;
     let mut env4 = sample_envelope("t4", "ask");
     env4.host_truth = Some(json!({"plan": "pro"}));
-    step(&mut s, KernelEvent::MailboxPop(env4));
+    step(&mut s, pop(env4));
     let diffs_after = s
         .frame
         .entries()
@@ -2583,13 +2550,11 @@ fn regression_h6_taint_persists_across_compaction_and_rehydration_until_explicit
         false,
     );
 
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t1", "ask")));
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: tool_response(vec![PendingToolCall::new("w1", "web_fetch", json!({}))]),
         },
@@ -2599,6 +2564,7 @@ fn regression_h6_taint_persists_across_compaction_and_rehydration_until_explicit
     let e = step(
         &mut s,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id: b,
             call_id: "w1".into(),
             outcome: ToolExecutionOutcome::Ok {
@@ -2611,6 +2577,7 @@ fn regression_h6_taint_persists_across_compaction_and_rehydration_until_explicit
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: text_response(&"summarized untrusted ".repeat(40)),
         },
@@ -2624,10 +2591,7 @@ fn regression_h6_taint_persists_across_compaction_and_rehydration_until_explicit
         },
     );
 
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t2", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t2", "ask")));
     let cut = e
         .iter()
         .find_map(|x| match x {
@@ -2667,10 +2631,7 @@ fn regression_h6_taint_persists_across_compaction_and_rehydration_until_explicit
     rehydrated.tainted = s.tainted;
     rehydrated.frame = FrameLog::from_persisted(post_entries);
 
-    let _e = step(
-        &mut rehydrated,
-        KernelEvent::MailboxPop(sample_envelope("t3", "ask")),
-    );
+    let _e = step(&mut rehydrated, pop(sample_envelope("t3", "ask")));
     assert!(
         rehydrated.active_turn.as_ref().unwrap().tainted,
         "rehydrated instance with tainted summary must stay tainted"
@@ -2701,7 +2662,7 @@ fn regression_h7_resume_restores_full_turn_state_and_serde_roundtrips() {
     let sender = SenderRef::Instance(InstanceId::new("orchestrator", "root"));
     let mut env = sample_envelope("t1", "ask");
     env.sender = sender.clone();
-    let e = step(&mut s, KernelEvent::MailboxPop(env));
+    let e = step(&mut s, pop(env));
     let req1 = first_call_model_id(&e);
 
     let e = step(
@@ -2719,6 +2680,7 @@ fn regression_h7_resume_restores_full_turn_state_and_serde_roundtrips() {
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req2,
             response: tool_response(vec![
                 PendingToolCall::new("c1", "check_sympy", json!({"x": 1})),
@@ -2737,6 +2699,7 @@ fn regression_h7_resume_restores_full_turn_state_and_serde_roundtrips() {
     step(
         &mut s,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id: b,
             call_id: "c1".into(),
             outcome: ToolExecutionOutcome::Ok {
@@ -2749,6 +2712,7 @@ fn regression_h7_resume_restores_full_turn_state_and_serde_roundtrips() {
     let e = step(
         &mut s,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id: b,
             call_id: "c2".into(),
             outcome: ToolExecutionOutcome::Suspend {
@@ -2864,10 +2828,7 @@ fn regression_m1_m2_m4_compaction_overhead_soft_budget_threshold_failure_and_val
         EntryMetadata::default(),
     );
 
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t1", "ask")));
     assert!(
         e.iter().any(|x| matches!(
             x,
@@ -2894,10 +2855,7 @@ fn regression_m1_m2_m4_compaction_overhead_soft_budget_threshold_failure_and_val
 #[test]
 fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails() {
     let mut s = new_instance(10, false);
-    step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    step(&mut s, pop(sample_envelope("t1", "ask")));
     for i in 0..25 {
         let e = step(
             &mut s,
@@ -2912,13 +2870,11 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
     assert_eq!(s.tree_budget.remaining(), 9);
 
     let mut s2 = new_instance(10, false);
-    let e = step(
-        &mut s2,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let e = step(&mut s2, pop(sample_envelope("t1", "ask")));
     let e = step(
         &mut s2,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: tool_response(vec![PendingToolCall::new("c1", "propose_plan", json!({}))]),
         },
@@ -2928,6 +2884,7 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
     step(
         &mut s2,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id: b,
             call_id: "c1".into(),
             outcome: ToolExecutionOutcome::Suspend {
@@ -2971,13 +2928,11 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
     assert!(!e.iter().any(|x| matches!(x, Effect::CallModel { .. })));
 
     let mut s3 = new_instance(10, false);
-    let e = step(
-        &mut s3,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let e = step(&mut s3, pop(sample_envelope("t1", "ask")));
     let e = step(
         &mut s3,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: ModelResponse {
                 text: None,
@@ -3001,13 +2956,11 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
     )));
 
     let mut s4 = new_instance(10, false);
-    let e = step(
-        &mut s4,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let e = step(&mut s4, pop(sample_envelope("t1", "ask")));
     let e = step(
         &mut s4,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: ModelResponse {
                 text: Some("half answer...".into()),
@@ -3024,6 +2977,7 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
     let e = step(
         &mut s4,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: req2,
             response: ModelResponse {
                 text: Some("still cut off...".into()),
@@ -3047,15 +3001,13 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
     )));
 
     let mut s5 = new_instance(20, false);
-    let mut e = step(
-        &mut s5,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let mut e = step(&mut s5, pop(sample_envelope("t1", "ask")));
     for i in 0..6 {
         let rid = first_call_model_id(&e);
         e = step(
             &mut s5,
             KernelEvent::ModelCompleted {
+                now_ms: 1_000,
                 request_id: rid,
                 response: tool_response(vec![PendingToolCall::new(
                     format!("r{i}"),
@@ -3069,6 +3021,7 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
         e = step(
             &mut s5,
             KernelEvent::ToolCallFinished {
+                now_ms: 1_000,
                 batch_id: b,
                 call_id: format!("r{i}"),
                 outcome: ToolExecutionOutcome::Ok {
@@ -3088,10 +3041,7 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
 #[test]
 fn regression_args_error_classified_model_errors_and_backoff_safety() {
     let mut s = new_instance(10, false);
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t1", "ask")));
     let bad_call = PendingToolCall {
         call_id: "bad1".into(),
         tool_name: "propose_plan".into(),
@@ -3102,6 +3052,7 @@ fn regression_args_error_classified_model_errors_and_backoff_safety() {
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: tool_response(vec![bad_call]),
         },
@@ -3132,10 +3083,7 @@ fn regression_args_error_classified_model_errors_and_backoff_safety() {
         Arc::new(ExecutionTreeBudget::new(10)),
         false,
     );
-    let e = step(
-        &mut s_auth,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let e = step(&mut s_auth, pop(sample_envelope("t1", "ask")));
     let e = step(
         &mut s_auth,
         KernelEvent::ModelFailed {
@@ -3164,10 +3112,7 @@ fn regression_args_error_classified_model_errors_and_backoff_safety() {
         Arc::new(ExecutionTreeBudget::new(100)),
         false,
     );
-    let mut e = step(
-        &mut s_ov,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let mut e = step(&mut s_ov, pop(sample_envelope("t1", "ask")));
     for i in 0..58u64 {
         let rid = first_call_model_id(&e);
         let err = if i % 2 == 0 {
@@ -3233,7 +3178,7 @@ fn smaller_fallback_state() -> InstanceState {
 }
 
 fn fail_primary_with_larger_input(state: &mut InstanceState, envelope: Envelope) -> Vec<Effect> {
-    let started = step(state, KernelEvent::MailboxPop(envelope));
+    let started = step(state, pop(envelope));
     let request_id = started
         .iter()
         .find_map(|effect| {
@@ -3367,10 +3312,7 @@ fn executed_calls(effects: &[Effect]) -> Vec<ExecutableToolCall> {
 #[test]
 fn invariant_tool_bridge_executes_deferred_tool_with_its_own_policy() {
     let mut s = bridge_instance();
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t1", "ask")));
     let bridged = PendingToolCall::new(
         "b1",
         CALL_TOOL_NAME,
@@ -3379,6 +3321,7 @@ fn invariant_tool_bridge_executes_deferred_tool_with_its_own_policy() {
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: tool_response(vec![bridged.clone()]),
         },
@@ -3411,6 +3354,7 @@ fn invariant_tool_bridge_executes_deferred_tool_with_its_own_policy() {
     step(
         &mut s,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id: b,
             call_id: "b1".into(),
             outcome: ToolExecutionOutcome::Ok {
@@ -3451,13 +3395,11 @@ fn invariant_tool_bridge_executes_deferred_tool_with_its_own_policy() {
 #[test]
 fn invariant_tool_bridge_settles_bad_targets_without_executing() {
     let mut s = bridge_instance();
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t1", "ask")));
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: tool_response(vec![
                 PendingToolCall::new("u1", CALL_TOOL_NAME, json!({"name": "crm_lookpu"})),
@@ -3493,13 +3435,11 @@ fn invariant_tool_bridge_settles_bad_targets_without_executing() {
 #[test]
 fn invariant_tool_bridge_taint_gate_names_the_deferred_tool_and_edit_rewraps_args() {
     let mut s = bridge_instance();
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t1", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t1", "ask")));
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: tool_response(vec![PendingToolCall::new("w", "web_fetch", json!({}))]),
         },
@@ -3509,6 +3449,7 @@ fn invariant_tool_bridge_taint_gate_names_the_deferred_tool_and_edit_rewraps_arg
     let e = step(
         &mut s,
         KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
             batch_id: b,
             call_id: "w".into(),
             outcome: ToolExecutionOutcome::Ok {
@@ -3522,6 +3463,7 @@ fn invariant_tool_bridge_taint_gate_names_the_deferred_tool_and_edit_rewraps_arg
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: tool_response(vec![PendingToolCall::new(
                 "u",
@@ -3602,13 +3544,11 @@ fn background_instance(is_child: bool) -> InstanceState {
 const LONG_ANSWER_CHARS: usize = 2_000;
 
 fn complete_turn(state: &mut InstanceState, turn_id: &str, answer: &str) -> Vec<Effect> {
-    let e = step(
-        state,
-        KernelEvent::MailboxPop(sample_envelope(turn_id, "ask")),
-    );
+    let e = step(state, pop(sample_envelope(turn_id, "ask")));
     let e = step(
         state,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: text_response(answer),
         },
@@ -3712,10 +3652,7 @@ fn invariant_15b_a_turn_during_background_compaction_runs_uncompacted_and_applie
     let mut s = background_instance(false);
     let cut = start_background(&mut s);
 
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t3", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t3", "ask")));
     let request_id = first_call_model_id(&e);
     let call = e
         .iter()
@@ -3742,6 +3679,7 @@ fn invariant_15b_a_turn_during_background_compaction_runs_uncompacted_and_applie
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id,
             response: text_response("short"),
         },
@@ -3766,7 +3704,7 @@ fn invariant_15c_a_turn_past_the_threshold_waits_for_the_background_summary() {
 
     let mut big = sample_envelope("t3", "ask");
     big.payload = json!({"question": "q".repeat(2_400)});
-    let e = step(&mut s, KernelEvent::MailboxPop(big));
+    let e = step(&mut s, pop(big));
     assert!(
         !e.iter()
             .any(|x| matches!(x, Effect::CallModel { .. } | Effect::CompactContext { .. })),
@@ -3828,10 +3766,7 @@ fn invariant_15d_failed_background_compaction_is_not_retried_every_turn_and_chil
 fn invariant_15e_overflow_cancels_an_unfinished_background_compaction() {
     let mut s = background_instance(false);
     let cut = start_background(&mut s);
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t3", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t3", "ask")));
     let e = step(
         &mut s,
         KernelEvent::ModelFailed {
@@ -3971,10 +3906,7 @@ fn invariant_16b_small_child_failed_disabled_and_background_commits_do_not_arm()
     assert!(armed_idle_compaction(&complete_turn(&mut off, "t2", "short")).is_none());
 
     let mut failed = armed_idle_instance();
-    let e = step(
-        &mut failed,
-        KernelEvent::MailboxPop(sample_envelope("t3", "ask")),
-    );
+    let e = step(&mut failed, pop(sample_envelope("t3", "ask")));
     let e = step(
         &mut failed,
         KernelEvent::ModelFailed {
@@ -4023,7 +3955,7 @@ fn invariant_16c_a_due_idle_compaction_runs_while_idle_and_persists_the_checkpoi
     last_turn.layer3_messages.pop();
     let e2 = step(
         &mut armed_idle_instance(),
-        KernelEvent::MailboxPop(sample_envelope("t3", "ask")),
+        pop(sample_envelope("t3", "ask")),
     );
     let Some(Effect::CallModel { request: next, .. }) =
         e2.iter().find(|x| matches!(x, Effect::CallModel { .. }))
@@ -4062,10 +3994,7 @@ fn invariant_16c_a_due_idle_compaction_runs_while_idle_and_persists_the_checkpoi
 #[test]
 fn invariant_16d_a_due_idle_compaction_is_ignored_during_a_turn_or_when_no_longer_eligible() {
     let mut s = armed_idle_instance();
-    step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t3", "ask")),
-    );
+    step(&mut s, pop(sample_envelope("t3", "ask")));
     assert!(idle_compaction_due(&mut s, false).is_empty());
 
     let mut s = armed_idle_instance();
@@ -4089,10 +4018,7 @@ fn invariant_16e_a_turn_during_an_idle_compaction_runs_uncompacted_and_applies_i
     let (cut, _, _) = idle_compaction(&idle_compaction_due(&mut s, false))
         .map(|(c, r, f)| (c, r.clone(), f))
         .unwrap();
-    let e = step(
-        &mut s,
-        KernelEvent::MailboxPop(sample_envelope("t3", "ask")),
-    );
+    let e = step(&mut s, pop(sample_envelope("t3", "ask")));
     let request_id = first_call_model_id(&e);
     let e = step(
         &mut s,
@@ -4105,6 +4031,7 @@ fn invariant_16e_a_turn_during_an_idle_compaction_runs_uncompacted_and_applies_i
     let e = step(
         &mut s,
         KernelEvent::ModelCompleted {
+            now_ms: 1_000,
             request_id,
             response: text_response("short"),
         },
@@ -4134,7 +4061,7 @@ fn invariant_16f_a_turn_past_the_threshold_waits_for_the_idle_compaction_in_flig
         .0;
     let mut big = sample_envelope("t3", "ask");
     big.payload = json!({"question": "q".repeat(threshold as usize * 4)});
-    let e = step(&mut s, KernelEvent::MailboxPop(big));
+    let e = step(&mut s, pop(big));
     assert!(
         !e.iter()
             .any(|x| matches!(x, Effect::CallModel { .. } | Effect::CompactContext { .. })),
@@ -4198,4 +4125,494 @@ fn invariant_16i_no_idle_compaction_while_summaries_are_not_shrinking_the_contex
     s.background_compaction_stalled = true;
     assert!(idle_compaction_due(&mut s, false).is_empty());
     assert!(s.background_compaction.is_none());
+}
+
+const DEC_14_2026_0805_UTC: u64 = 1_797_235_500_000;
+
+fn berlin() -> ZoneOffset {
+    ZoneOffset {
+        name: "Europe/Berlin".into(),
+        utc_offset_minutes: 60,
+    }
+}
+
+fn instance_with_time(time: TimeSettings) -> InstanceState {
+    let mut template = (*sample_template()).clone();
+    template.time = time;
+    InstanceState::new(
+        InstanceId::new("subject_tutor", "user42:physics"),
+        Arc::new(template),
+        7,
+        Arc::new(ExecutionTreeBudget::new(20)),
+        false,
+    )
+}
+
+fn timed_envelope(turn_id: &str, text: &str, timestamp_ms: u64) -> Envelope {
+    Envelope {
+        turn_id: turn_id.into(),
+        port_id: "ask".into(),
+        sender: SenderRef::Host,
+        payload: json!(text),
+        attachments: vec![],
+        host_truth: None,
+        timestamp_ms,
+    }
+}
+
+fn pop_in(envelope: Envelope, zone: Option<ZoneOffset>) -> KernelEvent {
+    KernelEvent::MailboxPop {
+        now_ms: envelope.timestamp_ms,
+        envelope,
+        zone,
+    }
+}
+
+fn model_request_of(effects: &[Effect]) -> (u64, ProjectedRequest) {
+    effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::CallModel {
+                request_id,
+                request,
+                ..
+            } => Some((*request_id, request.clone())),
+            _ => None,
+        })
+        .expect("expected Effect::CallModel")
+}
+
+fn user_texts(request: &ProjectedRequest) -> Vec<String> {
+    request
+        .layer3_messages
+        .iter()
+        .filter(|m| m.role == ProjectedRole::User)
+        .filter_map(|m| match m.blocks.first() {
+            Some(ProjectedBlock::Text { text }) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_result_texts(request: &ProjectedRequest) -> Vec<serde_json::Value> {
+    request
+        .layer3_messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter_map(|b| match b {
+            ProjectedBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn finish_turn(state: &mut InstanceState, request_id: u64, now_ms: u64) {
+    let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
+    let effects = step(
+        state,
+        KernelEvent::ModelCompleted {
+            request_id,
+            response: text_response("Done."),
+            now_ms,
+        },
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::CommitTurn { .. }))
+    );
+    step(state, KernelEvent::TurnCommitted { turn_id, now_ms });
+}
+
+#[test]
+fn invariant_17_message_stamps_render_once_at_commit() {
+    let mut state = instance_with_time(TimeSettings::default());
+    let t0 = DEC_14_2026_0805_UTC;
+    let first_stamp = "[2026-12-14 Mon 09:05 +01:00 Europe/Berlin]";
+
+    let effects = step(
+        &mut state,
+        pop_in(timed_envelope("t1", "Hello", t0), Some(berlin())),
+    );
+    let (req, request) = model_request_of(&effects);
+    assert_eq!(user_texts(&request), vec![format!("{first_stamp}\nHello")]);
+    let persisted = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::PersistFrameAppend { entries, .. } => entries.last().cloned(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(persisted.metadata.stamp.as_deref(), Some(first_stamp));
+    assert_eq!(
+        persisted.kind,
+        FrameEntryKind::UserInput {
+            port_id: "ask".into(),
+            payload: json!("Hello"),
+            attachments: vec![],
+        }
+    );
+    finish_turn(&mut state, req, t0 + 2_000);
+
+    let t1 = t0 + (3 * 60 + 12) * 60_000;
+    let effects = step(
+        &mut state,
+        pop_in(
+            timed_envelope("t2", "Still there?", t1),
+            Some(ZoneOffset::utc()),
+        ),
+    );
+    let (req, request) = model_request_of(&effects);
+    assert_eq!(
+        user_texts(&request),
+        vec![
+            format!("{first_stamp}\nHello"),
+            "[2026-12-14 Mon 11:17 +00:00 UTC · 3h 12m since last message]\nStill there?"
+                .to_string(),
+        ]
+    );
+    finish_turn(&mut state, req, t1 + 1_000);
+
+    let mut recovered = instance_with_time(TimeSettings::default());
+    recovered.frame = FrameLog::from_persisted(state.frame.entries().to_vec());
+    recovered.last_message_at_ms = state.last_message_at_ms;
+    let replayed = timed_envelope("t2", "Still there?", t1 + 90_000);
+    let effects = step(&mut recovered, pop_in(replayed, Some(berlin())));
+    let (_, request) = model_request_of(&effects);
+    assert_eq!(user_texts(&request).len(), 2);
+    assert!(user_texts(&request)[1].starts_with("[2026-12-14 Mon 11:17 +00:00 UTC"));
+    assert_eq!(recovered.last_message_at_ms, Some(t1));
+
+    let t2 = t1 + 30_000;
+    let effects = step(
+        &mut state,
+        pop_in(timed_envelope("t3", "Quick one", t2), Some(berlin())),
+    );
+    let (_, request) = model_request_of(&effects);
+    let texts = user_texts(&request);
+    assert_eq!(texts[0], format!("{first_stamp}\nHello"));
+    assert_eq!(
+        texts.last().unwrap(),
+        "[2026-12-14 Mon 12:17 +01:00 Europe/Berlin]\nQuick one"
+    );
+}
+
+#[test]
+fn invariant_17b_stamps_follow_the_template_and_the_runtime_zone() {
+    let t0 = DEC_14_2026_0805_UTC;
+    let mut off = instance_with_time(TimeSettings {
+        timestamps: false,
+        ..TimeSettings::default()
+    });
+    let effects = step(
+        &mut off,
+        pop_in(timed_envelope("t1", "Hi", t0), Some(berlin())),
+    );
+    let (_, request) = model_request_of(&effects);
+    assert_eq!(user_texts(&request), vec!["Hi".to_string()]);
+    assert_eq!(off.last_message_at_ms, Some(t0));
+
+    let mut no_zone = instance_with_time(TimeSettings::default());
+    let effects = step(
+        &mut no_zone,
+        pop_in(timed_envelope("t1", "Brief", t0), None),
+    );
+    let (_, request) = model_request_of(&effects);
+    assert_eq!(user_texts(&request), vec!["Brief".to_string()]);
+
+    let mut attachments_only = instance_with_time(TimeSettings::default());
+    let mut env = timed_envelope("t1", "", t0);
+    env.attachments = vec![ContentPart::Image {
+        media_type: "image/png".into(),
+        data_or_url: "https://example.com/a.png".into(),
+    }];
+    let effects = step(&mut attachments_only, pop_in(env, Some(ZoneOffset::utc())));
+    let (_, request) = model_request_of(&effects);
+    let first = &request.layer3_messages[0];
+    assert_eq!(
+        first.blocks[0],
+        ProjectedBlock::Text {
+            text: "[2026-12-14 Mon 08:05 +00:00 UTC]".into()
+        }
+    );
+    assert!(matches!(first.blocks[1], ProjectedBlock::Image { .. }));
+}
+
+fn budget_state(budget: std::time::Duration) -> InstanceState {
+    instance_with_time(TimeSettings {
+        timestamps: false,
+        turn_budget: Some(budget),
+        ..TimeSettings::default()
+    })
+}
+
+fn run_tool(
+    state: &mut InstanceState,
+    request_id: u64,
+    call_id: &str,
+    completed_at: u64,
+    finished_at: u64,
+) -> Vec<Effect> {
+    let effects = step(
+        state,
+        KernelEvent::ModelCompleted {
+            request_id,
+            response: tool_response(vec![PendingToolCall::new(
+                call_id,
+                "check_sympy",
+                json!({"expr": call_id}),
+            )]),
+            now_ms: completed_at,
+        },
+    );
+    let batch_id = first_batch_id(&effects);
+    step(state, KernelEvent::ToolCallsPersisted { batch_id });
+    step(
+        state,
+        KernelEvent::ToolCallFinished {
+            batch_id,
+            call_id: call_id.into(),
+            outcome: ToolExecutionOutcome::Ok {
+                content: json!({"valid": true}),
+                raw_byte_len: 14,
+                profile_patch: None,
+            },
+            now_ms: finished_at,
+        },
+    )
+}
+
+fn notices(state: &InstanceState) -> Vec<String> {
+    state
+        .frame
+        .entries()
+        .iter()
+        .filter_map(|e| match &e.kind {
+            FrameEntryKind::SystemNotice { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn invariant_18_turn_budget_notes_tool_results_and_ends_with_an_answer() {
+    let mut state = budget_state(std::time::Duration::from_secs(600));
+    let start = 1_000_000;
+    let effects = step(
+        &mut state,
+        pop_in(timed_envelope("t1", "Work", start), None),
+    );
+    let (req, _) = model_request_of(&effects);
+
+    let effects = run_tool(&mut state, req, "c1", start + 5_000, start + 250_000);
+    let (req, request) = model_request_of(&effects);
+    assert_eq!(
+        tool_result_texts(&request),
+        vec![json!(
+            "{\"valid\":true}\n\n[time: 4m 10s used, 5m 50s left]"
+        )]
+    );
+    let raw = state
+        .frame
+        .entries()
+        .iter()
+        .find_map(|e| match &e.kind {
+            FrameEntryKind::ToolResult(r) => Some(r.content.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(raw, json!({"valid": true}));
+    assert!(notices(&state).is_empty());
+    assert!(matches!(
+        state.active_turn.as_ref().unwrap().phase,
+        TurnPhase::CallingModel {
+            is_final_completion: false,
+            ..
+        }
+    ));
+
+    let effects = run_tool(&mut state, req, "c2", start + 260_000, start + 699_000);
+    let (req, request) = model_request_of(&effects);
+    assert_eq!(
+        tool_result_texts(&request)[1],
+        json!("{\"valid\":true}\n\n[time: 11m 39s used, 0s left]")
+    );
+    assert!(matches!(
+        state.active_turn.as_ref().unwrap().phase,
+        TurnPhase::CallingModel {
+            is_final_completion: true,
+            ..
+        }
+    ));
+    let notices = notices(&state);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("time budget"));
+
+    let mut answer = tool_response(vec![PendingToolCall::new("c3", "check_sympy", json!({}))]);
+    answer.text = Some("Here is what I have so far.".into());
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            request_id: req,
+            response: answer,
+            now_ms: start + 720_000,
+        },
+    );
+    let refusal = state
+        .frame
+        .entries()
+        .iter()
+        .find_map(|e| match &e.kind {
+            FrameEntryKind::ToolResult(r) if r.call_id == "c3" => Some(r.content.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        refusal,
+        json!("Not run: this turn had used up its time budget.")
+    );
+    let outcome = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::CommitTurn { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        TurnOutcome::Completed { output, .. } if output == json!("Here is what I have so far.")
+    ));
+}
+
+#[test]
+fn invariant_18b_tool_calls_after_the_budget_are_refused_before_a_final_call() {
+    let mut state = budget_state(std::time::Duration::from_secs(60));
+    let start = 5_000;
+    let effects = step(
+        &mut state,
+        pop_in(timed_envelope("t1", "Work", start), None),
+    );
+    let (req, _) = model_request_of(&effects);
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            request_id: req,
+            response: tool_response(vec![PendingToolCall::new("late", "check_sympy", json!({}))]),
+            now_ms: start + 61_000,
+        },
+    );
+    assert!(!effects.iter().any(|e| matches!(
+        e,
+        Effect::PersistToolCalls { .. } | Effect::ExecuteToolBatch { .. }
+    )));
+    let (req, request) = model_request_of(&effects);
+    assert_eq!(
+        tool_result_texts(&request),
+        vec![json!(
+            "Not run: this turn had used up its time budget.\n\n[time: 1m 1s used, 0s left]"
+        )]
+    );
+    assert!(matches!(
+        state.active_turn.as_ref().unwrap().phase,
+        TurnPhase::CallingModel {
+            is_final_completion: true,
+            ..
+        }
+    ));
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            request_id: req,
+            response: text_response("Out of time, here is the summary."),
+            now_ms: start + 62_000,
+        },
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::CommitTurn {
+            outcome: TurnOutcome::Completed { .. },
+            ..
+        }
+    )));
+}
+
+#[test]
+fn invariant_18c_suspension_pauses_the_turn_budget() {
+    let mut state = budget_state(std::time::Duration::from_secs(600));
+    let start = 10_000;
+    let effects = step(
+        &mut state,
+        pop_in(timed_envelope("t1", "Plan", start), None),
+    );
+    let (req, _) = model_request_of(&effects);
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            request_id: req,
+            response: tool_response(vec![PendingToolCall::new("c1", "propose_plan", json!({}))]),
+            now_ms: start + 40_000,
+        },
+    );
+    let batch_id = first_batch_id(&effects);
+    step(&mut state, KernelEvent::ToolCallsPersisted { batch_id });
+    let effects = step(
+        &mut state,
+        KernelEvent::ToolCallFinished {
+            batch_id,
+            call_id: "c1".into(),
+            outcome: ToolExecutionOutcome::Suspend {
+                interaction: PendingInteraction {
+                    interaction_id: "approve".into(),
+                    kind: "approval".into(),
+                    prompt: "ok?".into(),
+                    payload: json!({}),
+                    on_steer: OnSteerPolicy::Keep,
+                },
+            },
+            now_ms: start + 100_000,
+        },
+    );
+    let snapshot = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::PersistSuspension { snapshot, .. } => Some(snapshot.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(snapshot.time_used_ms, 100_000);
+    step(
+        &mut state,
+        KernelEvent::SuspensionPersisted {
+            interaction_id: "approve".into(),
+        },
+    );
+
+    let resumed_at = start + 86_400_000;
+    step(
+        &mut state,
+        KernelEvent::HostResume {
+            interaction_id: "approve".into(),
+            decision: ResumeDecision::Approve,
+            now_ms: resumed_at,
+        },
+    );
+    let effects = step(
+        &mut state,
+        KernelEvent::ToolCallFinished {
+            batch_id,
+            call_id: "c1".into(),
+            outcome: ToolExecutionOutcome::Ok {
+                content: json!("approved"),
+                raw_byte_len: 8,
+                profile_patch: None,
+            },
+            now_ms: resumed_at + 50_000,
+        },
+    );
+    let (_, request) = model_request_of(&effects);
+    assert_eq!(
+        tool_result_texts(&request),
+        vec![json!("approved\n\n[time: 2m 30s used, 7m 30s left]")]
+    );
+    assert!(notices(&state).is_empty());
 }

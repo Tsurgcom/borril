@@ -487,6 +487,8 @@ pub struct TemplateSpec {
     pub auto_recall_limit: usize,
     #[serde(default)]
     pub background_review: bool,
+    #[serde(default)]
+    pub time: crate::time::TimeSettings,
 }
 
 impl TemplateSpec {
@@ -504,6 +506,7 @@ impl TemplateSpec {
 
     pub fn validate(&self) -> Result<(), String> {
         self.budget_policy.validate()?;
+        self.time.validate()?;
         if self.ports.is_empty() {
             return Err(format!("template '{}' declares no ports", self.id));
         }

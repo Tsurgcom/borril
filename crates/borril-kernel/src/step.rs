@@ -13,6 +13,7 @@ use crate::state::{
     BackgroundCompaction, InstanceState, LifecycleState, PendingToolCall, ResumePoint, StreamState,
     SuspendedSnapshot, ToolCallResult, ToolCallSlot, TurnPhase, TurnState,
 };
+use crate::time::{ZoneOffset, render_budget_note, render_message_stamp};
 use crate::tool_call::ResolvedToolCall;
 use crate::types::{
     CancelReason, CompactionReason, ConcurrencyClass, DenialSource, Envelope, FailureCode,
@@ -37,7 +38,11 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
     }
 
     match event {
-        KernelEvent::MailboxPop(env) => handle_mailbox_pop(state, env),
+        KernelEvent::MailboxPop {
+            envelope,
+            now_ms,
+            zone,
+        } => handle_mailbox_pop(state, envelope, now_ms, zone),
         KernelEvent::SteeringArrived(steer) => handle_steering(state, steer),
         KernelEvent::HostResume {
             interaction_id,
@@ -56,12 +61,19 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
         KernelEvent::ModelCompleted {
             request_id,
             response,
-        } => handle_model_completed(state, request_id, response),
+            now_ms,
+        } => {
+            observe_clock(state, now_ms);
+            handle_model_completed(state, request_id, response)
+        }
         KernelEvent::ModelFailed {
             request_id,
             error,
             now_ms,
-        } => handle_model_failed(state, request_id, error, now_ms),
+        } => {
+            observe_clock(state, now_ms);
+            handle_model_failed(state, request_id, error, now_ms)
+        }
         KernelEvent::BackoffElapsed {
             turn_id,
             generation,
@@ -74,7 +86,11 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             batch_id,
             call_id,
             outcome,
-        } => handle_tool_call_finished(state, batch_id, call_id, outcome),
+            now_ms,
+        } => {
+            observe_clock(state, now_ms);
+            handle_tool_call_finished(state, batch_id, call_id, outcome)
+        }
         KernelEvent::SuspensionPersisted { interaction_id } => {
             handle_suspension_persisted(state, interaction_id)
         }
@@ -104,7 +120,33 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
     }
 }
 
-fn handle_mailbox_pop(state: &mut InstanceState, env: Envelope) -> Vec<Effect> {
+fn observe_clock(state: &mut InstanceState, now_ms: u64) {
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.observe_clock(now_ms);
+    }
+}
+
+fn turn_budget_ms(state: &InstanceState) -> Option<u64> {
+    state
+        .template
+        .time
+        .turn_budget
+        .map(|b| u64::try_from(b.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn time_budget_exhausted(state: &InstanceState) -> bool {
+    match (turn_budget_ms(state), state.active_turn.as_ref()) {
+        (Some(budget), Some(turn)) => turn.time_used_ms() >= budget,
+        _ => false,
+    }
+}
+
+fn handle_mailbox_pop(
+    state: &mut InstanceState,
+    env: Envelope,
+    now_ms: u64,
+    zone: Option<ZoneOffset>,
+) -> Vec<Effect> {
     if state.active_turn.is_some() || state.lifecycle == LifecycleState::Suspended {
         return Vec::new();
     }
@@ -194,6 +236,14 @@ fn handle_mailbox_pop(state: &mut InstanceState, env: Envelope) -> Vec<Effect> {
     }
 
     if !already_has_user_input {
+        let stamp = zone
+            .filter(|_| state.template.time.timestamps)
+            .map(|zone| render_message_stamp(env.timestamp_ms, &zone, state.last_message_at_ms));
+        state.last_message_at_ms = Some(
+            state
+                .last_message_at_ms
+                .map_or(env.timestamp_ms, |prev| prev.max(env.timestamp_ms)),
+        );
         let user_entry = state.frame.push(
             env.turn_id.clone(),
             FrameEntryKind::UserInput {
@@ -203,6 +253,7 @@ fn handle_mailbox_pop(state: &mut InstanceState, env: Envelope) -> Vec<Effect> {
             },
             EntryMetadata {
                 timestamp_ms: Some(env.timestamp_ms),
+                stamp,
                 ..Default::default()
             },
         );
@@ -226,12 +277,9 @@ fn handle_mailbox_pop(state: &mut InstanceState, env: Envelope) -> Vec<Effect> {
         state.tainted = true;
     }
 
-    state.active_turn = Some(TurnState::new(
-        env.turn_id,
-        env.port_id,
-        env.sender,
-        state.tainted,
-    ));
+    let mut turn = TurnState::new(env.turn_id, env.port_id, env.sender, state.tainted);
+    turn.start_clock(now_ms);
+    state.active_turn = Some(turn);
 
     effects.extend(advance_from_preparing(state));
     effects
@@ -243,6 +291,10 @@ const FINAL_COMPLETION_NOTICE: &str = "This turn has reached its limit on model 
 
 const FINAL_COMPLETION_TOOL_REFUSAL: &str =
     "Not run: this turn had reached its limit on model calls.";
+
+const TIME_BUDGET_NOTICE: &str = "This turn has used up its time budget. Do not call any more tools. Reply to the user now with your best answer from what you already have, and say briefly what is left undone.";
+
+const TIME_BUDGET_TOOL_REFUSAL: &str = "Not run: this turn had used up its time budget.";
 
 fn model_request(
     state: &InstanceState,
@@ -605,12 +657,19 @@ fn push_tool_result(
             turn.tainted = true;
         }
     }
+    let stamp = turn_budget_ms(state).and_then(|budget| {
+        state
+            .active_turn
+            .as_ref()
+            .map(|turn| render_budget_note(turn.time_used_ms(), budget))
+    });
     let entry = state.frame.push(
         turn_id.to_string(),
         FrameEntryKind::ToolResult(res),
         EntryMetadata {
             tainted: is_tainted,
             interrupted,
+            stamp,
             ..Default::default()
         },
     );
@@ -735,8 +794,9 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         }
     }
 
+    let out_of_time = time_budget_exhausted(state);
     let is_final_completion = match state.tree_budget.reserve(role) {
-        BudgetReservation::Normal { .. } => last_local_step,
+        BudgetReservation::Normal { .. } => last_local_step || out_of_time,
         BudgetReservation::FinalCompletion => true,
         BudgetReservation::Exhausted => {
             return fail_active_turn(
@@ -748,18 +808,25 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
     };
 
     if is_final_completion {
+        let notice_text = if out_of_time {
+            TIME_BUDGET_NOTICE
+        } else {
+            FINAL_COMPLETION_NOTICE
+        };
         let already_noticed = state
             .frame
             .entries()
             .iter()
             .rev()
             .take_while(|e| e.turn_id == turn_id)
-            .any(|e| matches!(&e.kind, FrameEntryKind::SystemNotice { text } if text == FINAL_COMPLETION_NOTICE));
+            .any(
+                |e| matches!(&e.kind, FrameEntryKind::SystemNotice { text } if text == notice_text),
+            );
         if !already_noticed {
             let notice = state.frame.push(
                 turn_id.clone(),
                 FrameEntryKind::SystemNotice {
-                    text: FINAL_COMPLETION_NOTICE.to_string(),
+                    text: notice_text.to_string(),
                 },
                 EntryMetadata::default(),
             );
@@ -1044,6 +1111,10 @@ fn handle_model_completed(
         return refuse_final_completion_tool_calls(state, response);
     }
 
+    if time_budget_exhausted(state) && !response.tool_calls.is_empty() {
+        return refuse_tool_calls_out_of_time(state, response);
+    }
+
     if !response.tool_calls.is_empty() {
         for call in &mut response.tool_calls {
             call.approved = false;
@@ -1141,6 +1212,11 @@ fn refuse_final_completion_tool_calls(
     response: ModelResponse,
 ) -> Vec<Effect> {
     let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
+    let refusal = if time_budget_exhausted(state) {
+        TIME_BUDGET_TOOL_REFUSAL
+    } else {
+        FINAL_COMPLETION_TOOL_REFUSAL
+    };
     let draft = response.structured_output.or_else(|| {
         response
             .text
@@ -1164,11 +1240,11 @@ fn refuse_final_completion_tool_calls(
             ToolCallResult {
                 call_id: call.call_id,
                 tool_name: call.tool_name,
-                content: json!(FINAL_COMPLETION_TOOL_REFUSAL),
+                content: json!(refusal),
                 is_error: true,
                 trust: TrustLevel::Trusted,
                 denial_source: Some(DenialSource::Policy),
-                raw_byte_len: FINAL_COMPLETION_TOOL_REFUSAL.len(),
+                raw_byte_len: refusal.len(),
             },
             false,
         ));
@@ -1185,6 +1261,48 @@ fn refuse_final_completion_tool_calls(
             "execution tree budget exhausted",
         )),
     }
+    effects
+}
+
+fn refuse_tool_calls_out_of_time(
+    state: &mut InstanceState,
+    response: ModelResponse,
+) -> Vec<Effect> {
+    let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
+    let mut entries = vec![state.frame.push(
+        turn_id.clone(),
+        FrameEntryKind::AssistantToolCalls {
+            text: response.text,
+            calls: response.tool_calls.clone(),
+            reasoning_blocks: response.reasoning_blocks,
+        },
+        EntryMetadata::default(),
+    )];
+    state.history_version += 1;
+    for call in response.tool_calls {
+        entries.push(push_tool_result(
+            state,
+            &turn_id,
+            ToolCallResult {
+                call_id: call.call_id,
+                tool_name: call.tool_name,
+                content: json!(TIME_BUDGET_TOOL_REFUSAL),
+                is_error: true,
+                trust: TrustLevel::Trusted,
+                denial_source: Some(DenialSource::Policy),
+                raw_byte_len: TIME_BUDGET_TOOL_REFUSAL.len(),
+            },
+            false,
+        ));
+    }
+    let mut effects = vec![Effect::PersistFrameAppend {
+        fence: state.fence,
+        entries,
+    }];
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.phase = TurnPhase::Preparing;
+    }
+    effects.extend(advance_from_preparing(state));
     effects
 }
 
@@ -1569,6 +1687,7 @@ fn try_settle_tool_batch(state: &mut InstanceState, batch_id: u64) -> Vec<Effect
             compaction_stalled: turn.compaction_stalled,
             stream_gen: turn.stream_gen,
             pending_steers,
+            time_used_ms: turn.time_used_ms(),
         };
         turn.activity_generation += 1;
         turn.phase = TurnPhase::PersistingSuspension {
@@ -1743,7 +1862,7 @@ fn handle_host_resume(
     state: &mut InstanceState,
     interaction_id: String,
     decision: ResumeDecision,
-    _now_ms: u64,
+    now_ms: u64,
 ) -> Vec<Effect> {
     if state.lifecycle != LifecycleState::Suspended || state.active_turn.is_some() {
         return Vec::new();
@@ -1773,6 +1892,7 @@ fn handle_host_resume(
     }
 
     let mut turn = TurnState::from_snapshot(&snapshot);
+    turn.start_clock(now_ms);
     let mut resume_call: Option<ExecutableToolCall> = None;
 
     if let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase {

@@ -4,6 +4,7 @@ pub mod frame;
 pub mod guardrails;
 pub mod state;
 pub mod step;
+pub mod time;
 pub mod tool_call;
 pub mod types;
 
@@ -27,6 +28,10 @@ pub use state::{
     TurnPhase, TurnState, apply_host_truth_diff,
 };
 pub use step::step;
+pub use time::{
+    ActiveHours, ClockTime, DEFAULT_PROACTIVE_MAX_PER_DAY, MIN_PROACTIVE_INTERVAL,
+    ProactiveSettings, TimeSettings, ZoneOffset, render_budget_note, render_message_stamp,
+};
 pub use tool_call::{
     CALL_TOOL_NAME, ResolvedToolCall, SEARCH_TOOLS_NAME, closest_name, edit_distance,
 };

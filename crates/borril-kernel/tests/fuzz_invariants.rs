@@ -23,6 +23,14 @@ impl SplitMix64 {
     }
 }
 
+fn pop(envelope: Envelope) -> KernelEvent {
+    KernelEvent::MailboxPop {
+        now_ms: envelope.timestamp_ms,
+        envelope,
+        zone: Some(ZoneOffset::utc()),
+    }
+}
+
 fn fuzz_template() -> Arc<TemplateSpec> {
     Arc::new(TemplateSpec {
         id: "fuzz_tutor".into(),
@@ -119,6 +127,7 @@ fn fuzz_template() -> Arc<TemplateSpec> {
         auto_recall_vault: false,
         auto_recall_limit: 5,
         background_review: false,
+        time: TimeSettings::default(),
     })
 }
 
@@ -191,11 +200,16 @@ fn assert_wire_projection_invariants(req: &ProjectedRequest, seed: u64, step_num
 
 #[test]
 fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
-    let tpl = fuzz_template();
+    let untimed = fuzz_template();
+    let mut timed = (*untimed).clone();
+    timed.time.turn_budget = Some(std::time::Duration::from_millis(1_500));
+    let timed = Arc::new(timed);
     let tool_names = ["read_tool", "untrusted_fetch", "keyed_write", "excl_write"];
 
     for seed in 1..=300u64 {
         let mut rng = SplitMix64::new(seed);
+        let tpl = if seed % 2 == 0 { &timed } else { &untimed };
+        let budget_ms = tpl.time.turn_budget.map(|b| b.as_millis() as u64);
         let mut state = InstanceState::new(
             InstanceId::new("fuzz_tutor", format!("u_{seed}")),
             tpl.clone(),
@@ -227,7 +241,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                 {
                     turn_counter += 1;
                     let port = if rng.range(4) == 0 { "gated" } else { "ask" };
-                    KernelEvent::MailboxPop(Envelope {
+                    pop(Envelope {
                         turn_id: format!("t{turn_counter}"),
                         port_id: port.into(),
                         sender: SenderRef::Host,
@@ -336,6 +350,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                         },
                     };
                     KernelEvent::ModelCompleted {
+                        now_ms: now_ms.saturating_sub(rng.range(400) as u64),
                         request_id: rid,
                         response: resp,
                     }
@@ -409,6 +424,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                         }
                     };
                     KernelEvent::ToolCallFinished {
+                        now_ms: now_ms.saturating_sub(rng.range(400) as u64),
                         batch_id: bid,
                         call_id: cid,
                         outcome,
@@ -502,6 +518,50 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
             );
 
             let effects = step(&mut state, event);
+
+            let out_of_time = match (budget_ms, state.active_turn.as_ref()) {
+                (Some(budget), Some(turn)) => turn.time_used_ms() >= budget,
+                _ => false,
+            };
+            if out_of_time {
+                assert!(
+                    !effects
+                        .iter()
+                        .any(|e| matches!(e, Effect::PersistToolCalls { .. })),
+                    "seed={seed} step={step_num}: tool calls persisted after the time budget ran out"
+                );
+                if let Some(TurnPhase::CallingModel {
+                    is_final_completion,
+                    ..
+                }) = state.active_turn.as_ref().map(|t| &t.phase)
+                    && effects
+                        .iter()
+                        .any(|e| matches!(e, Effect::CallModel { .. }))
+                {
+                    assert!(
+                        *is_final_completion,
+                        "seed={seed} step={step_num}: model called without a final notice after the time budget ran out"
+                    );
+                }
+            }
+            for eff in &effects {
+                if let Effect::PersistFrameAppend { entries, .. } = eff {
+                    for entry in entries {
+                        if let FrameEntryKind::ToolResult(_) = entry.kind
+                            && budget_ms.is_some()
+                        {
+                            assert!(
+                                entry
+                                    .metadata
+                                    .stamp
+                                    .as_deref()
+                                    .is_some_and(|s| s.starts_with("[time: ")),
+                                "seed={seed} step={step_num}: tool result without a budget note"
+                            );
+                        }
+                    }
+                }
+            }
 
             if ever_tainted {
                 assert!(

@@ -28,6 +28,8 @@ pub struct EntryMetadata {
     pub is_gate_feedback: bool,
     pub is_steer: bool,
     pub timestamp_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,7 +340,8 @@ pub(crate) fn estimate_entry_tokens(entry: &FrameEntry) -> u32 {
             fragments.iter().map(|f| f.text.len() + 12).sum()
         }
     };
-    (bytes as u32).div_ceil(4).saturating_add(4)
+    let stamp_bytes = entry.metadata.stamp.as_ref().map_or(0, |s| s.len() + 2);
+    ((bytes + stamp_bytes) as u32).div_ceil(4).saturating_add(4)
 }
 
 pub fn estimate_static_overhead_tokens(
@@ -551,6 +554,13 @@ pub fn compute_host_truth_diff(baseline: &Value, current: &Value) -> Option<Valu
 
 const TURN_ABORTED_NOTICE: &str = "The previous turn was interrupted on purpose. If any tools or commands were aborted, they may have partially executed.";
 
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
 fn extract_user_text(payload: &Value) -> String {
     match payload {
         Value::String(s) => s.clone(),
@@ -645,6 +655,11 @@ pub fn project_request(
             } => {
                 let mut blocks = Vec::with_capacity(1 + attachments.len());
                 let text = extract_user_text(payload);
+                let text = match &entry.metadata.stamp {
+                    Some(stamp) if text.is_empty() => stamp.clone(),
+                    Some(stamp) => format!("{stamp}\n{text}"),
+                    None => text,
+                };
                 if !text.is_empty() || attachments.is_empty() {
                     blocks.push(ProjectedBlock::Text { text });
                 }
@@ -773,7 +788,12 @@ pub fn project_request(
                     blocks: vec![ProjectedBlock::ToolResult {
                         call_id: res.call_id.clone(),
                         tool_name: res.tool_name.clone(),
-                        content: res.content.clone(),
+                        content: match &entry.metadata.stamp {
+                            Some(note) => {
+                                Value::String(format!("{}\n\n{note}", value_text(&res.content)))
+                            }
+                            None => res.content.clone(),
+                        },
                         is_error: res.is_error,
                         denial_source: res.denial_source,
                     }],
