@@ -953,6 +953,9 @@ async fn handle_request(
         "schedule.list" => (handle_schedule_list(state, params).await, None),
         "schedule.cancel" => (handle_schedule_cancel(state, params).await, None),
         "instance.set_timezone" => (handle_set_timezone(state, params).await, None),
+        "instance.delete" => (handle_instance_delete(state, params).await, None),
+        "instance.delete_key" => (handle_instance_delete_key(state, params).await, None),
+        "instance.export" => (handle_instance_export(state, params).await, None),
         "proactive.check" => (handle_proactive_check(state, params).await, None),
         "subagent.list" => (handle_subagent_list(state, params).await, None),
         "subagent.resume" => (handle_subagent_resume(state, params).await, None),
@@ -2433,6 +2436,9 @@ async fn handle_dispatch(
         Err(RuntimeError::Store(error @ StoreError::IdempotencyConflict { .. })) => {
             return (Err(RpcError::validation(error.to_string())), None);
         }
+        Err(e @ RuntimeError::Deleting(_)) => {
+            return (Err(RpcError::validation(e.to_string())), None);
+        }
         Err(e) => return (Err(RpcError::internal(e.to_string())), None),
     };
 
@@ -2546,9 +2552,9 @@ async fn handle_schedule_create(state: &DaemonState, params: Value) -> Result<Va
         )
         .await
         .map_err(|e| match e {
-            RuntimeError::UnknownTemplate(_) | RuntimeError::Validation(_) => {
-                RpcError::validation(e.to_string())
-            }
+            RuntimeError::UnknownTemplate(_)
+            | RuntimeError::Validation(_)
+            | RuntimeError::Deleting(_) => RpcError::validation(e.to_string()),
             other => RpcError::internal(other.to_string()),
         })?;
     Ok(json!({
@@ -2631,9 +2637,9 @@ impl SubagentParams {
 fn subagent_rpc_error(e: RuntimeError) -> RpcError {
     match e {
         RuntimeError::Validation(message) => RpcError::validation(message),
-        RuntimeError::UnknownTemplate(_) | RuntimeError::SubagentNotAllowed { .. } => {
-            RpcError::validation(e.to_string())
-        }
+        RuntimeError::UnknownTemplate(_)
+        | RuntimeError::SubagentNotAllowed { .. }
+        | RuntimeError::Deleting(_) => RpcError::validation(e.to_string()),
         other => RpcError::internal(other.to_string()),
     }
 }
@@ -2697,10 +2703,76 @@ async fn handle_set_timezone(state: &DaemonState, params: Value) -> Result<Value
         .await
         .map_err(|e| match e {
             RuntimeError::Validation(message) => RpcError::validation(message),
-            RuntimeError::UnknownTemplate(_) => RpcError::validation(e.to_string()),
+            RuntimeError::UnknownTemplate(_) | RuntimeError::Deleting(_) => {
+                RpcError::validation(e.to_string())
+            }
             other => RpcError::internal(other.to_string()),
         })?;
     Ok(json!({ "ok": true, "timezone": timezone }))
+}
+
+#[derive(Deserialize)]
+struct InstanceKeyParams {
+    template_id: String,
+    key: String,
+}
+
+impl InstanceKeyParams {
+    fn parse(params: Value) -> Result<InstanceId, RpcError> {
+        let p: Self =
+            serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+        schedule_instance(&p.template_id, &p.key)
+    }
+}
+
+fn erasure_rpc_error(e: RuntimeError) -> RpcError {
+    match e {
+        RuntimeError::Validation(message) => RpcError::validation(message),
+        RuntimeError::Deleting(_) | RuntimeError::Draining => RpcError::validation(e.to_string()),
+        RuntimeError::Store(StoreError::AlreadyLeased { .. }) => {
+            RpcError::validation(e.to_string())
+        }
+        other => RpcError::internal(other.to_string()),
+    }
+}
+
+async fn handle_instance_delete(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let id = InstanceKeyParams::parse(params)?;
+    let deletion = state
+        .runtime
+        .delete_instance(&id)
+        .await
+        .map_err(erasure_rpc_error)?;
+    serde_json::to_value(&deletion).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct DeleteKeyParams {
+    key: String,
+}
+
+async fn handle_instance_delete_key(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: DeleteKeyParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    if p.key.is_empty() {
+        return Err(RpcError::invalid_params("'key' must be non-empty"));
+    }
+    let deleted = state
+        .runtime
+        .delete_key(&p.key)
+        .await
+        .map_err(erasure_rpc_error)?;
+    Ok(json!({ "key": p.key, "deleted": deleted }))
+}
+
+async fn handle_instance_export(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let id = InstanceKeyParams::parse(params)?;
+    let export = state
+        .runtime
+        .export_instance(&id)
+        .await
+        .map_err(erasure_rpc_error)?;
+    Ok(json!({ "instance_id": id.canonical(), "export": export }))
 }
 
 #[derive(Deserialize)]
@@ -3275,7 +3347,10 @@ async fn handle_vault_insert(state: &DaemonState, params: Value) -> Result<Value
         .runtime
         .vault_insert(&entry)
         .await
-        .map_err(|e| RpcError::internal(e.to_string()))?;
+        .map_err(|e| match e {
+            RuntimeError::Deleting(_) => RpcError::validation(e.to_string()),
+            other => RpcError::internal(other.to_string()),
+        })?;
     Ok(json!({ "ok": true, "id": entry.id }))
 }
 

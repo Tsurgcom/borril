@@ -1823,6 +1823,70 @@ class BorrilClient:
         )
         return res.get("timezone")
 
+    async def instance_delete(self, template_id: str, key: str) -> dict[str, Any]:
+        """Deletes everything stored for a session and its subagents.
+
+        Stops the session and its subagents, then removes their history, queued
+        messages, approvals, schedules, vault memories, artifacts, traces and
+        plugin data such as sandbox workspaces. A later message starts a new,
+        empty conversation. Deleting a session with nothing stored succeeds.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+
+        Returns:
+            What was removed: `instance_id`, `existed`, the counts
+            `history_entries`, `messages`, `events`, `vault_entries`,
+            `artifacts`, `traces` and `schedules`, and `subagents`, the IDs of
+            the subagent instances removed with it.
+
+        Raises:
+            BorrilRpcError: The session did not stop in time, a plugin could
+                not remove its data, or the store failed. Retrying is safe.
+        """
+        return await self._rpc(
+            "instance.delete", {"template_id": template_id, "key": key}
+        )
+
+    async def instance_delete_key(self, key: str) -> list[dict[str, Any]]:
+        """Deletes everything stored under a key in every agent of the daemon.
+
+        Args:
+            key: Session key, such as a user id.
+
+        Returns:
+            One deletion report, as returned by `instance_delete`, for each
+            session that had data stored.
+
+        Raises:
+            BorrilRpcError: A deletion failed. Sessions before it are already
+                deleted; retrying finishes the rest.
+        """
+        res = await self._rpc("instance.delete_key", {"key": key})
+        return list(res.get("deleted") or [])
+
+    async def instance_export(
+        self, template_id: str, key: str
+    ) -> Optional[dict[str, Any]]:
+        """Returns everything stored for a session and its subagents.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+
+        Returns:
+            The export, or `None` when nothing is stored. It holds `state`,
+            `history`, `messages`, `events`, `vault`, `schedules`, `artifacts`
+            and `traces`, and `subagents`, each with its `record` and its own
+            `export`. Files a plugin keeps, such as a sandbox workspace, are not
+            included.
+        """
+        res = await self._rpc(
+            "instance.export", {"template_id": template_id, "key": key}
+        )
+        return res.get("export")
+
     async def proactive_check(self, template_id: str, key: str) -> dict[str, Any]:
         """Runs a proactive check for a session now, outside its schedule.
 

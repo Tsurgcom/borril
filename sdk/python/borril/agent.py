@@ -580,6 +580,31 @@ class Session:
             self.template_id, self.key, subagent_id
         )
 
+    async def delete(self) -> dict[str, Any]:
+        """Deletes everything stored for this session, so the agent forgets it.
+
+        Stops the session and its subagents, then removes their history,
+        queued messages, approvals, schedules, vault memories, artifacts,
+        traces and plugin data such as the sandbox workspace. The session
+        stays usable: its next message starts a new, empty conversation.
+
+        Returns:
+            What was removed, as described in `BorrilClient.instance_delete`.
+
+        Raises:
+            BorrilRpcError: The deletion failed. Retrying is safe.
+        """
+        return await self._agent.client.instance_delete(self.template_id, self.key)
+
+    async def export(self) -> Optional[dict[str, Any]]:
+        """Returns everything stored for this session and its subagents.
+
+        Returns:
+            The export as described in `BorrilClient.instance_export`, or `None` when
+            nothing is stored.
+        """
+        return await self._agent.client.instance_export(self.template_id, self.key)
+
     async def fork(self, new_key: str) -> "Session":
         target = Session(
             self._agent, new_key, template_id=self.template_id, model=self.model
@@ -983,6 +1008,24 @@ class Agent:
             The session.
         """
         return Session(self, key, timezone=timezone)
+
+    async def delete_user(self, key: str) -> list[dict[str, Any]]:
+        """Deletes everything the daemon stores under a session key, in every agent.
+
+        Use it when a user asks for their data to be erased. It deletes the
+        session with this key in each agent of the daemon, not only this one,
+        with their subagents, as `Session.delete` does.
+
+        Args:
+            key: Session key, such as a user id.
+
+        Returns:
+            One deletion report for each session that had data stored.
+
+        Raises:
+            BorrilRpcError: A deletion failed. Retrying is safe.
+        """
+        return await self.client.instance_delete_key(key)
 
     def stream(
         self,
