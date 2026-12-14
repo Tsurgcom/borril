@@ -1,0 +1,21 @@
+[package]
+name = "borril-plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Built-in plugins for Borril agents, starting with a bubblewrap sandbox"
+
+[dependencies]
+borril-kernel = { path = "../borril-kernel" }
+borril-runtime = { path = "../borril-runtime" }
+cap-std = "4.0"
+schemars = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["process"] }
+
+[dev-dependencies]
+borril-providers = { path = "../borril-providers" }
+tokio = { workspace = true, features = ["test-util"] }
+uuid.workspace = true

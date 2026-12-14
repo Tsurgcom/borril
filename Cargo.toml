@@ -4,6 +4,7 @@ members = [
     "crates/borril-kernel",
     "crates/borril-providers",
     "crates/borril-runtime",
+    "crates/borril-plugins",
     "crates/borrild",
     "crates/borril-eval",
 ]
