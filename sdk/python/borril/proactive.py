@@ -8,7 +8,12 @@ from typing import Any, Optional
 class ProactiveEvent:
     """Something that happened because of a proactive wake, passed to `Agent.on_proactive`.
 
-    Checks that decide not to act, or are skipped, send no event.
+    Checks that decide not to act, or are skipped, send no event. The daemon
+    stores every event but `"turn_started"`, and sends stored events in order
+    once a host that registered the template is connected, so they also cover
+    time the host was away and proactive turns that recovery ended after a
+    restart. A failed check is also listed in the session's `events_since` as a
+    `ProactiveCheckFailed` event.
 
     Attributes:
         kind: `"turn_started"`, `"turn_suspended"`, `"turn_finished"` or
@@ -20,6 +25,8 @@ class ProactiveEvent:
         outcome: For `"turn_finished"`: `"completed"`, `"failed"` or `"gate_failed"`.
         text: The turn's answer when it completed with text.
         error: What went wrong, for `"check_failed"` and failed turns.
+        cursor: Position of a stored event in the daemon's event log, or `None`
+            for `"turn_started"`. Later events have larger cursors.
         data: The raw notification from the daemon.
     """
 
@@ -31,6 +38,7 @@ class ProactiveEvent:
     outcome: Optional[str] = None
     text: Optional[str] = None
     error: Optional[str] = None
+    cursor: Optional[int] = None
     data: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -46,6 +54,7 @@ class ProactiveEvent:
         """
         output = params.get("output")
         error = params.get("error")
+        cursor = params.get("cursor")
         if error is None and params.get("detail") is not None:
             error = str(params["detail"])
         return cls(
@@ -57,5 +66,6 @@ class ProactiveEvent:
             outcome=params.get("outcome"),
             text=output if isinstance(output, str) else None,
             error=error,
+            cursor=cursor if isinstance(cursor, int) else None,
             data=dict(params),
         )

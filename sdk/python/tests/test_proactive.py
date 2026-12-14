@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
+import tempfile
 import unittest
+import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
+from test_borril_uds_e2e import BORRILD_BIN, MockSseServer, spawn_borrild
 
 from borril import (
     Agent,
@@ -261,6 +265,72 @@ class TestProactive(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wire["instructions"], "Watch for delays.")
         with self.assertRaises(TypeError):
             Proactive(timedelta(hours=2), "Watch for delays.").to_wire()
+
+
+class TestProactiveReconnect(unittest.IsolatedAsyncioTestCase):
+    async def test_a_reconnect_delivers_each_stored_event_once(self) -> None:
+        revoked = (401, "Unauthorized", '{"error":{"message":"key revoked"}}')
+        mock_llm = MockSseServer([revoked, revoked])
+        await mock_llm.start()
+        sock = Path(tempfile.gettempdir()) / f"borril_pro_{uuid.uuid4().hex}.sock"
+        proc = await spawn_borrild(sock)
+        try:
+            agent = Agent(
+                model="anthropic_mock/claude-sonnet-5-5",
+                name="nudger",
+                socket=sock,
+                provider=ProviderSpec(
+                    id="anthropic_mock",
+                    kind="anthropic",
+                    base_url=mock_llm.base_url,
+                    api_key="sk-mock",
+                ),
+                time=TimeSettings(proactive=Proactive(instructions="Check in.")),
+            )
+            async with agent:
+                client = agent.client
+                session = agent.session("ana")
+                failed = await session.check_proactive()
+                self.assertEqual(failed["outcome"], "failed")
+                for _ in range(200):
+                    if client._unclaimed_proactive.get(agent.template_id):
+                        break
+                    await asyncio.sleep(0.025)
+                self.assertTrue(client._unclaimed_proactive.get(agent.template_id))
+                events: list[ProactiveEvent] = []
+                agent.on_proactive(events.append)
+                first = await wait_for(events, "check_failed")
+                self.assertEqual(first.key, "ana")
+                self.assertIn("key revoked", first.error or "")
+                self.assertIsNotNone(first.cursor)
+
+                old_conn = client.conn_id
+                assert client._writer is not None
+                client._writer.transport.abort()
+
+                async def reconnected() -> None:
+                    while client.conn_id == old_conn:
+                        await asyncio.sleep(0.02)
+
+                await asyncio.wait_for(reconnected(), timeout=10)
+                again = await session.check_proactive()
+                self.assertEqual(again["outcome"], "failed")
+                for _ in range(200):
+                    if len(events) >= 2:
+                        break
+                    await asyncio.sleep(0.025)
+                await asyncio.sleep(0.2)
+                self.assertEqual([e.kind for e in events], ["check_failed"] * 2)
+                assert first.cursor is not None and events[1].cursor is not None
+                self.assertGreater(events[1].cursor, first.cursor)
+
+                client._dispatch_proactive("proactive.check_failed", first.data)
+                await asyncio.sleep(0.05)
+                self.assertEqual(len(events), 2)
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+            await mock_llm.stop()
 
 
 if __name__ == "__main__":

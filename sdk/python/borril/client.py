@@ -53,6 +53,7 @@ VALID_HOOK_NAMES: frozenset[str] = frozenset(
 )
 
 _logger = logging.getLogger("borril")
+_MAX_UNCLAIMED_PROACTIVE = 1000
 _daemon_logger = logging.getLogger("borril.daemon")
 
 _DAEMON_LOG_LEVELS: dict[str, int] = {
@@ -266,6 +267,8 @@ class BorrilClient:
         self._subscribers: dict[str, list[_SubscriberSlot]] = {}
         self._proactive_handlers: dict[str, list[ProactiveCallback]] = {}
         self._active_proactive: set[asyncio.Task[None]] = set()
+        self._proactive_cursors: dict[str, int] = {}
+        self._unclaimed_proactive: dict[str, deque[ProactiveEvent]] = {}
 
         self._last_event_seq: dict[str, int] = {}
         self._tool_args_cache: dict[str, dict[str, Any]] = {}
@@ -671,6 +674,8 @@ class BorrilClient:
                 "opt_out_notifications": self.opt_out_notifications,
             },
         }
+        if self.role == "host" and self._proactive_cursors:
+            hello_params["proactive_cursors"] = dict(self._proactive_cursors)
         hello = await self._rpc("host.hello", hello_params)
         self.daemon_boot_id = hello.get("daemon_boot_id")
         self.conn_id = hello.get("conn_id")
@@ -1929,6 +1934,14 @@ class BorrilClient:
     def on_proactive(self, template_id: str, callback: ProactiveCallback) -> None:
         """Calls `callback` for each proactive event of a template's sessions.
 
+        The daemon keeps the end and suspension of proactive turns and failed
+        checks until a host that registered the template is connected, so
+        events from while the host was away, or from recovery after a restart,
+        arrive once it registers the template. Events that arrive before the
+        template's first callback is registered are passed to that callback.
+        After a reconnect the client asks for the events it missed, and each
+        event reaches the callbacks once.
+
         Args:
             template_id: Template whose proactive turns to receive.
             callback: Function or coroutine function taking a `ProactiveEvent`.
@@ -1936,13 +1949,31 @@ class BorrilClient:
                 callback does not hold up other messages.
         """
         self._proactive_handlers.setdefault(template_id, []).append(callback)
+        for event in self._unclaimed_proactive.pop(template_id, ()):
+            self._start_proactive_callback(callback, event)
 
     def _dispatch_proactive(self, method: str, params: dict[str, Any]) -> None:
         event = ProactiveEvent.from_wire(method, params)
-        for callback in list(self._proactive_handlers.get(event.template_id, [])):
-            task = asyncio.create_task(self._run_proactive_callback(callback, event))
-            self._active_proactive.add(task)
-            task.add_done_callback(self._active_proactive.discard)
+        if event.cursor is not None:
+            if event.cursor <= self._proactive_cursors.get(event.template_id, 0):
+                return
+            self._proactive_cursors[event.template_id] = event.cursor
+        callbacks = list(self._proactive_handlers.get(event.template_id, []))
+        if not callbacks:
+            unclaimed = self._unclaimed_proactive.setdefault(
+                event.template_id, deque(maxlen=_MAX_UNCLAIMED_PROACTIVE)
+            )
+            unclaimed.append(event)
+            return
+        for callback in callbacks:
+            self._start_proactive_callback(callback, event)
+
+    def _start_proactive_callback(
+        self, callback: ProactiveCallback, event: ProactiveEvent
+    ) -> None:
+        task = asyncio.create_task(self._run_proactive_callback(callback, event))
+        self._active_proactive.add(task)
+        task.add_done_callback(self._active_proactive.discard)
 
     async def _run_proactive_callback(
         self, callback: ProactiveCallback, event: ProactiveEvent
@@ -2321,7 +2352,7 @@ class BorrilClient:
                 not self._closing
                 and self.auto_reconnect
                 and not self._managed_stdio
-                and self._subscribers
+                and (self._subscribers or self._proactive_handlers)
             ):
                 reconnected = await self._reconnect_and_resubscribe()
             if not reconnected:
