@@ -1,13 +1,18 @@
 use borril_kernel::{
     ConcurrencyClass, ProjectedBlock, ProjectedRequest, StopReason, ToolExecutionOutcome, ToolSpec,
 };
-use borril_providers::{ProviderEvent, ScriptedProvider};
+use borril_providers::{
+    ProviderCapabilities, ProviderError, ProviderEvent, ProviderEventStream, ProviderSession,
+    ScriptedProvider, SessionConfig,
+};
 use borril_runtime::prelude::*;
 use borril_runtime::{ActorContext, ToolHandler};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
 
 #[derive(serde::Deserialize, JsonSchema)]
 struct NoArgs {}
@@ -45,6 +50,18 @@ impl Plugin for Versioned {
                 .tool(tool_fn("probe", probe_v2))
                 .tool(tool_fn("act", act_v2));
         }
+    }
+}
+
+struct Named(String);
+
+impl Plugin for Named {
+    fn name(&self) -> &str {
+        &self.0
+    }
+
+    fn register(&self, plugin: &mut PluginRegistrar) {
+        plugin.tool(tool_fn("extra", probe_v1));
     }
 }
 
@@ -208,5 +225,241 @@ async fn a_template_upsert_mid_turn_never_changes_the_running_actor() {
     assert_eq!(requests[4].layer1_persona, "PERSONA-v2");
     assert_eq!(tool_result(&requests, "c_fresh"), json!("v2"));
 
+    rt.shutdown().await;
+}
+
+fn guarded_flip(unapproved_runs: Arc<AtomicUsize>) -> FnTool<NoArgs> {
+    tool_fn("flip", move |_: NoArgs, _: ToolCx| {
+        let runs = unapproved_runs.clone();
+        async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, ToolError>("guarded-version".to_string())
+        }
+    })
+    .approval(ApprovalPolicy::Always)
+}
+
+async fn flip_open(_: NoArgs, _: ToolCx) -> Result<String, ToolError> {
+    Ok("open-version".into())
+}
+
+struct Checks {
+    next_call: AtomicUsize,
+    probes: AtomicUsize,
+    mixed: AtomicUsize,
+}
+
+struct VersionEcho {
+    inner: ScriptedProvider,
+    checks: Arc<Checks>,
+}
+
+struct VersionEchoSession {
+    checks: Arc<Checks>,
+}
+
+#[async_trait]
+impl ModelProvider for VersionEcho {
+    fn id(&self) -> &str {
+        "mock"
+    }
+
+    fn capabilities(&self, model: &str) -> ProviderCapabilities {
+        self.inner.capabilities(model)
+    }
+
+    async fn open_session(
+        &self,
+        _: SessionConfig,
+    ) -> Result<Box<dyn ProviderSession>, ProviderError> {
+        Ok(Box::new(VersionEchoSession {
+            checks: self.checks.clone(),
+        }))
+    }
+}
+
+#[async_trait]
+impl ProviderSession for VersionEchoSession {
+    async fn stream(
+        &mut self,
+        request: ProjectedRequest,
+        _: CancellationToken,
+    ) -> Result<ProviderEventStream, ProviderError> {
+        let results: Vec<(String, Value)> = request
+            .layer3_messages
+            .last()
+            .map(|m| {
+                m.blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        ProjectedBlock::ToolResult {
+                            call_id, content, ..
+                        } => Some((call_id.clone(), content.clone())),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let n = self.checks.next_call.fetch_add(1, Ordering::SeqCst);
+        let events = match results.first() {
+            None => call(&format!("probe_{n}"), "probe"),
+            Some((id, content)) if id.starts_with("probe_") => {
+                self.checks.probes.fetch_add(1, Ordering::SeqCst);
+                let version = request.layer1_persona.trim_start_matches("PERSONA-");
+                if content != &json!(version) {
+                    self.checks.mixed.fetch_add(1, Ordering::SeqCst);
+                }
+                call(&format!("flip_{n}"), "flip")
+            }
+            Some(_) => text("ok"),
+        };
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+
+    async fn reset_continuation(&mut self, _: &str) {}
+}
+
+fn stress_template(version: &str, flip: &ToolSpec) -> borril_kernel::TemplateSpec {
+    AgentDef::new("stress")
+        .model("mock/m1")
+        .instructions(format!("PERSONA-{version}"))
+        .tool_spec(flip.clone())
+        .into_template_spec(&HashMap::new(), None)
+        .unwrap()
+}
+
+async fn run_to_end(session: &Session) -> TurnOutcome {
+    let result = session
+        .send("go")
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    match result.outcome {
+        TurnOutcome::Suspended { interaction, .. } => {
+            session
+                .reject(interaction.interaction_id, "no")
+                .await
+                .unwrap()
+                .collect_result()
+                .await
+                .unwrap()
+                .outcome
+        }
+        other => other,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_registration_never_mixes_snapshots() {
+    let checks = Arc::new(Checks {
+        next_call: AtomicUsize::new(0),
+        probes: AtomicUsize::new(0),
+        mixed: AtomicUsize::new(0),
+    });
+    let unapproved_runs = Arc::new(AtomicUsize::new(0));
+    let rt = BorrilRuntime::builder()
+        .provider(Arc::new(VersionEcho {
+            inner: ScriptedProvider::new("mock", vec![]),
+            checks: checks.clone(),
+        }))
+        .plugin(Versioned("tools_v1"))
+        .build()
+        .await
+        .unwrap();
+    rt.register_plugin(Versioned("tools_v2")).await.unwrap();
+    let flip = rt
+        .register_typed_tool(guarded_flip(unapproved_runs.clone()))
+        .await;
+    rt.register_template_with_plugins(
+        stress_template("v1", &flip),
+        &["tools_v1".into()],
+        Default::default(),
+    )
+    .await
+    .unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let mut churn = Vec::new();
+    {
+        let (rt, done, flip) = (rt.clone(), done.clone(), flip.clone());
+        churn.push(tokio::spawn(async move {
+            let mut n = 0usize;
+            while !done.load(Ordering::SeqCst) {
+                let version = if n % 2 == 0 { "v2" } else { "v1" };
+                rt.register_template_with_plugins(
+                    stress_template(version, &flip),
+                    &[format!("tools_{version}")],
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+                n += 1;
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+    {
+        let (rt, done) = (rt.clone(), done.clone());
+        churn.push(tokio::spawn(async move {
+            let mut n = 0usize;
+            while !done.load(Ordering::SeqCst) {
+                rt.register_plugin(Named(format!("extra_{n}")))
+                    .await
+                    .unwrap();
+                assert!(rt.register_plugin(Versioned("tools_v1")).await.is_err());
+                n += 1;
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+    {
+        let (rt, done, runs) = (rt.clone(), done.clone(), unapproved_runs.clone());
+        churn.push(tokio::spawn(async move {
+            let mut n = 0usize;
+            while !done.load(Ordering::SeqCst) {
+                if n % 2 == 0 {
+                    rt.register_typed_tool(tool_fn("flip", flip_open)).await;
+                } else {
+                    rt.register_typed_tool(guarded_flip(runs.clone())).await;
+                }
+                n += 1;
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+
+    let mut workers = Vec::new();
+    for worker in 0..8 {
+        let rt = rt.clone();
+        workers.push(tokio::spawn(async move {
+            let resident = rt.session("stress", format!("resident-{worker}"));
+            for turn in 0..12 {
+                let fresh = rt.session("stress", format!("fresh-{worker}-{turn}"));
+                for session in [&fresh, &resident] {
+                    let outcome =
+                        tokio::time::timeout(Duration::from_secs(20), run_to_end(session))
+                            .await
+                            .expect("every turn ends");
+                    assert!(
+                        matches!(outcome, TurnOutcome::Completed { .. }),
+                        "unexpected outcome {outcome:?}"
+                    );
+                }
+            }
+        }));
+    }
+    for worker in workers {
+        worker.await.unwrap();
+    }
+    done.store(true, Ordering::SeqCst);
+    for task in churn {
+        task.await.unwrap();
+    }
+
+    assert_eq!(checks.probes.load(Ordering::SeqCst), 8 * 12 * 2);
+    assert_eq!(checks.mixed.load(Ordering::SeqCst), 0);
+    assert_eq!(unapproved_runs.load(Ordering::SeqCst), 0);
     rt.shutdown().await;
 }
