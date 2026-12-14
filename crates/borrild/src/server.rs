@@ -3290,11 +3290,7 @@ async fn handle_instance_undo(state: &DaemonState, params: Value) -> Result<Valu
 
 async fn handle_instance_redo(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
     let id = InstanceIdParams::parse(params)?;
-    let report = state
-        .runtime
-        .redo(&id)
-        .await
-        .map_err(head_move_rpc_error)?;
+    let report = state.runtime.redo(&id).await.map_err(head_move_rpc_error)?;
     serde_json::to_value(&report).map_err(|e| RpcError::internal(e.to_string()))
 }
 

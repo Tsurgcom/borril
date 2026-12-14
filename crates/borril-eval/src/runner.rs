@@ -381,6 +381,8 @@ struct RecordingSession {
     wire_violations: Arc<Mutex<Vec<String>>>,
     prefix_violations: Arc<Mutex<Vec<String>>>,
     last_session_request: Option<ProjectedRequest>,
+    session_requests: Vec<ProjectedRequest>,
+    rewound: bool,
     wire_history: Arc<Mutex<WireHistory>>,
     cache_lineage: Option<(String, String)>,
 }
@@ -420,6 +422,8 @@ impl ModelProvider for RecordingProvider {
             wire_violations: self.wire_violations.clone(),
             prefix_violations: self.prefix_violations.clone(),
             last_session_request: None,
+            session_requests: Vec::new(),
+            rewound: false,
             wire_history: self.wire_history.clone(),
             cache_lineage,
         }))
@@ -458,7 +462,20 @@ impl ProviderSession for RecordingSession {
                 guard.push(format!("req[{req_index}]: {err}"));
             }
         }
-        if let Some(prev) = &self.last_session_request {
+        let rewound = std::mem::take(&mut self.rewound);
+        if rewound {
+            let p_errs =
+                crate::wire::validate_prefix_after_rewind(&self.session_requests, &request);
+            if !p_errs.is_empty() {
+                let mut guard = self
+                    .prefix_violations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for err in p_errs {
+                    guard.push(format!("req[{req_index}]: {err}"));
+                }
+            }
+        } else if let Some(prev) = &self.last_session_request {
             let p_errs = crate::wire::validate_prefix_stability(&[prev.clone(), request.clone()]);
             if !p_errs.is_empty() {
                 let mut guard = self
@@ -470,7 +487,16 @@ impl ProviderSession for RecordingSession {
                 }
             }
         }
-        if let Some(lineage) = &self.cache_lineage {
+        if rewound {
+            if let Some(lineage) = &self.cache_lineage {
+                self.wire_history
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(lineage.clone())
+                    .or_default()
+                    .push(crate::wire::render_for_prefix_check(&request));
+            }
+        } else if let Some(lineage) = &self.cache_lineage {
             let rendered = crate::wire::render_for_prefix_check(&request);
             let mut history = self.wire_history.lock().unwrap_or_else(|e| e.into_inner());
             let earlier = history.entry(lineage.clone()).or_default();
@@ -487,6 +513,7 @@ impl ProviderSession for RecordingSession {
             }
         }
         self.last_session_request = Some(request.clone());
+        self.session_requests.push(request.clone());
         self.seen_overrides
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -543,6 +570,9 @@ impl ProviderSession for RecordingSession {
     }
 
     async fn reset_continuation(&mut self, reason: &str) {
+        if reason == borril_providers::HEAD_MOVED_RESET {
+            self.rewound = true;
+        }
         self.reset_reasons
             .lock()
             .unwrap_or_else(|e| e.into_inner())

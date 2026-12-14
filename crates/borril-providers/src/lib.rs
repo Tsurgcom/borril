@@ -176,6 +176,11 @@ pub trait ProviderSession: Send {
     async fn reset_continuation(&mut self, reason: &str);
 }
 
+/// The `reset_continuation` reason given after an undo, redo or edit moved the conversation head.
+///
+/// The next request no longer extends the last one, so stateful continuations must start over.
+pub const HEAD_MOVED_RESET: &str = "head_moved";
+
 #[derive(Clone, Default)]
 pub struct ScriptedProvider {
     id: String,

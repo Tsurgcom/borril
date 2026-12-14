@@ -16,6 +16,6 @@ pub use runner::{
     collect_until_suspended, extract_tools_from_frame,
 };
 pub use wire::{
-    RenderedRequest, render_for_prefix_check, validate_prefix_stability, validate_wire_prefix,
-    validate_wire_request,
+    RenderedRequest, render_for_prefix_check, validate_prefix_after_rewind,
+    validate_prefix_stability, validate_wire_prefix, validate_wire_request,
 };

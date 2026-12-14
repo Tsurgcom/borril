@@ -3747,3 +3747,113 @@ async fn run_case_30_pos_deferred_tool_bridge() -> CaseReport {
 async fn eval_30_pos_deferred_tool_bridge() {
     assert_case_passed(run_case_30_pos_deferred_tool_bridge().await);
 }
+
+fn request_texts(req: &ProjectedRequest) -> Vec<String> {
+    req.layer3_messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter_map(|b| match b {
+            ProjectedBlock::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn eval_undo_and_edit_are_explicit_prefix_boundaries() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let primary = Arc::new(RecordingProvider::new(
+        "primary",
+        vec![
+            RecordingProvider::text_turn("first answer"),
+            RecordingProvider::text_turn("second answer"),
+            RecordingProvider::text_turn("replacement answer"),
+            RecordingProvider::text_turn("edited answer"),
+        ],
+    ));
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    rt.register_template(base_template("primary"))
+        .await
+        .unwrap();
+    let id = InstanceId::new("tutor", "eval-undo");
+
+    let mut turn_ids = Vec::new();
+    for q in ["first question", "second question"] {
+        let (turn_id, mut rx) = rt
+            .dispatch(&id, "ask", json!({ "q": q }), None, None)
+            .await
+            .unwrap();
+        collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+        turn_ids.push(turn_id);
+    }
+
+    let report = rt.undo(&id, 1).await.unwrap();
+    assert_eq!(report.turn_ids, vec![turn_ids[1].clone()]);
+    let (_, mut rx) = rt
+        .dispatch(&id, "ask", json!({"q": "other question"}), None, None)
+        .await
+        .unwrap();
+    collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+
+    let edited = rt
+        .edit(
+            &id,
+            &turn_ids[0],
+            "ask",
+            json!({"q": "edited question"}),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut rx = edited.dispatch.events;
+    collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+
+    assert_eq!(primary.prefix_violations(), Vec::<String>::new());
+    assert_eq!(primary.wire_violations(), Vec::<String>::new());
+    assert_eq!(
+        primary
+            .reset_reasons()
+            .iter()
+            .filter(|r| r.as_str() == borril_providers::HEAD_MOVED_RESET)
+            .count(),
+        2
+    );
+
+    let seen = primary.seen_requests();
+    assert_eq!(seen.len(), 4);
+    let after_undo = &seen[2];
+    assert_eq!(
+        after_undo.layer3_messages[..seen[0].layer3_messages.len()],
+        seen[0].layer3_messages[..]
+    );
+    let undone_texts = request_texts(after_undo).join("\n");
+    assert!(!undone_texts.contains("second"), "{undone_texts}");
+    assert!(undone_texts.contains("other question"), "{undone_texts}");
+    let after_edit = request_texts(&seen[3]).join("\n");
+    assert!(after_edit.contains("edited question"), "{after_edit}");
+    assert!(!after_edit.contains("first"), "{after_edit}");
+    assert!(!after_edit.contains("other"), "{after_edit}");
+
+    assert!(
+        !validate_prefix_stability(&[seen[1].clone(), seen[2].clone()]).is_empty(),
+        "without the head-move boundary the request after an undo is a violation"
+    );
+    assert!(validate_prefix_after_rewind(&seen[..2], &seen[2]).is_empty());
+    assert!(validate_prefix_after_rewind(&seen[..3], &seen[3]).is_empty());
+    let mut mutated = seen[2].clone();
+    mutated.layer3_messages[0].blocks = vec![ProjectedBlock::Text {
+        text: "rewritten history".into(),
+    }];
+    assert!(
+        !validate_prefix_after_rewind(&seen[..2], &mutated).is_empty(),
+        "a request after a head move that extends no earlier request is a violation"
+    );
+    let mut persona_changed = seen[3].clone();
+    persona_changed.layer1_persona.push_str(" Changed.");
+    assert!(
+        !validate_prefix_after_rewind(&seen[..3], &persona_changed).is_empty(),
+        "a head move back to the start still keeps the system prompt"
+    );
+}

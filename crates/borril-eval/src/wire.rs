@@ -216,6 +216,68 @@ pub fn validate_prefix_stability(requests: &[ProjectedRequest]) -> Vec<String> {
     errors
 }
 
+/// Checks the first request after a head move against the requests sent before it.
+///
+/// An undo, redo or edit is the only boundary where a request may stop extending the one just
+/// before it. The request must then extend one of the `earlier` requests of the same session,
+/// both as projected and as every adapter renders it, so the provider can serve it from the cache
+/// written at that boundary. A head move back to before the first message keeps only the system
+/// prompt and tools, so a request that shares no message with any earlier one must instead repeat
+/// everything but the conversation of an earlier request.
+pub fn validate_prefix_after_rewind(
+    earlier: &[ProjectedRequest],
+    next: &ProjectedRequest,
+) -> Vec<String> {
+    if earlier.is_empty() {
+        return Vec::new();
+    }
+    let restarted = earlier.iter().all(|prev| {
+        prev.layer3_messages
+            .iter()
+            .all(|p| next.layer3_messages.iter().all(|n| n.seq != p.seq))
+    });
+    let mut errors = Vec::new();
+    let projected_ok = earlier.iter().any(|prev| {
+        same_outer_layers(prev, next)
+            && (restarted || next.layer3_messages.starts_with(&prev.layer3_messages))
+    });
+    if !projected_ok {
+        errors.push(format!(
+            "request after a head move extends none of the {} earlier requests",
+            earlier.len()
+        ));
+    }
+    if restarted {
+        return errors;
+    }
+    let rendered_next = render_for_prefix_check(next);
+    let rendered_earlier: Vec<RenderedRequest> =
+        earlier.iter().map(render_for_prefix_check).collect();
+    for (idx, target) in WIRE_TARGETS.iter().enumerate() {
+        let next_body = &rendered_next.bodies[idx];
+        if !rendered_earlier
+            .iter()
+            .any(|prev| body_extends(&prev.bodies[idx], next_body, target.messages_key).is_ok())
+        {
+            errors.push(format!(
+                "{}: request after a head move extends no earlier request",
+                target.name
+            ));
+        }
+    }
+    errors
+}
+
+fn same_outer_layers(a: &ProjectedRequest, b: &ProjectedRequest) -> bool {
+    let strip = |r: &ProjectedRequest| ProjectedRequest {
+        layer3_messages: Vec::new(),
+        stream_gen: 0,
+        estimated_input_tokens: 0,
+        ..r.clone()
+    };
+    strip(a) == strip(b)
+}
+
 struct WireTarget {
     name: &'static str,
     messages_key: &'static str,

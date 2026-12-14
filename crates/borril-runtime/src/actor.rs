@@ -29,14 +29,14 @@ use borril_kernel::{
     BackgroundCompaction, CancelReason, CancelScope, CompactionReason, ConcurrencyClass,
     ContextFragment, Effect, EntryMetadata, Envelope, ExecutionTreeBudget, FailureCode,
     FragmentKind, FragmentRole, FrameEntryKind, FrameLog, HeadMoveRefusal, HeadMoveReport,
-    HostEvent, InstanceId, InstanceState, KernelEvent, LifecycleState,
-    ModelError, ModelResponse, PendingToolCall, ProjectedRequest, ReasoningBlock, ReasoningEffort,
-    ResumeDecision, SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage,
-    ToolExecutionOutcome, TurnOutcome, TurnPhase, ZoneOffset, project_request,
+    HostEvent, InstanceId, InstanceState, KernelEvent, LifecycleState, ModelError, ModelResponse,
+    PendingToolCall, ProjectedRequest, ReasoningBlock, ReasoningEffort, ResumeDecision,
+    SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage, ToolExecutionOutcome,
+    TurnOutcome, TurnPhase, ZoneOffset, project_request,
 };
 use borril_providers::{
-    CacheMode, CacheRetention, ModelProvider, PricingRegistry, ProviderCapabilities, ProviderError,
-    ProviderEvent, ProviderSession, SessionConfig,
+    CacheMode, CacheRetention, HEAD_MOVED_RESET, ModelProvider, PricingRegistry,
+    ProviderCapabilities, ProviderError, ProviderEvent, ProviderSession, SessionConfig,
 };
 use futures::{FutureExt, StreamExt};
 use serde_json::Value;
@@ -1859,15 +1859,14 @@ async fn handle_actor_command(
             let Some(sender) = take_reply(&reply) else {
                 return false;
             };
-            let pending = match retry_store_op(|| handles.store.pending_mailbox_count(&state.id))
-                .await
-            {
-                Ok(n) => n,
-                Err(err) => {
-                    let _ = sender.send(Err(err.into()));
-                    return false;
-                }
-            };
+            let pending =
+                match retry_store_op(|| handles.store.pending_mailbox_count(&state.id)).await {
+                    Ok(n) => n,
+                    Err(err) => {
+                        let _ = sender.send(Err(err.into()));
+                        return false;
+                    }
+                };
             let queued_messages = u32::try_from(pending).unwrap_or(u32::MAX);
             let now_ms = now_epoch_ms();
             let op_id = format!("headmove_{}", uuid::Uuid::new_v4().simple());
@@ -1922,6 +1921,16 @@ async fn handle_actor_command(
                     return false;
                 }
             };
+            let report = match &event {
+                HostEvent::TurnsUndone(report) | HostEvent::TurnsRedone(report) => report.clone(),
+                other => {
+                    snapshot.restore(state);
+                    let _ = sender.send(Err(crate::RuntimeError::Validation(format!(
+                        "unexpected host event for a head move: {other:?}"
+                    ))));
+                    return false;
+                }
+            };
             let res = retry_store_op(|| {
                 handles.store.apply_head_move_fenced(
                     &state.id,
@@ -1957,10 +1966,8 @@ async fn handle_actor_command(
                         observed,
                     }
                     .into()));
-                    let effects = borril_kernel::step(
-                        state,
-                        KernelEvent::FenceLost { expected, observed },
-                    );
+                    let effects =
+                        borril_kernel::step(state, KernelEvent::FenceLost { expected, observed });
                     return drive_effects(
                         state,
                         effects,
@@ -1983,10 +1990,12 @@ async fn handle_actor_command(
                     return false;
                 }
             }
-            let report = match &event {
-                HostEvent::TurnsUndone(report) | HostEvent::TurnsRedone(report) => report.clone(),
-                _ => unreachable!("head moves emit TurnsUndone or TurnsRedone"),
-            };
+            if let Some(session) = provider_session.lock().await.as_mut() {
+                session.reset_continuation(HEAD_MOVED_RESET).await;
+            }
+            if let Some(session) = fallback_session.lock().await.as_mut() {
+                session.reset_continuation(HEAD_MOVED_RESET).await;
+            }
             exec.cancel_background_review();
             handles.events.emit_host(event);
             let _ = sender.send(Ok(report));
