@@ -9,6 +9,7 @@ use crate::frame::{
     project_request, select_compaction_cut,
 };
 use crate::guardrails::{OutcomeObservation, PreExecVerdict, ResultStubDecision};
+use crate::rewind;
 use crate::state::{
     BackgroundCompaction, InstanceState, LifecycleState, PendingToolCall, ResumePoint, StreamState,
     SuspendedSnapshot, ToolCallResult, ToolCallSlot, TurnPhase, TurnState,
@@ -128,6 +129,31 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             use_fallback,
             instructions,
         } => handle_compact_requested(state, &port_id, use_fallback, instructions),
+        KernelEvent::UndoRequested {
+            op_id,
+            turns,
+            queued_messages,
+            now_ms,
+        } => rewind::handle_undo(state, op_id, turns, queued_messages, now_ms),
+        KernelEvent::RedoRequested {
+            op_id,
+            queued_messages,
+            now_ms,
+        } => rewind::handle_redo(state, op_id, queued_messages, now_ms),
+        KernelEvent::EditRequested {
+            replaces_turn_id,
+            envelope,
+            queued_messages,
+            now_ms,
+            zone,
+        } => handle_edit(
+            state,
+            replaces_turn_id,
+            envelope,
+            queued_messages,
+            now_ms,
+            zone,
+        ),
         KernelEvent::FenceLost { .. } => unreachable!(),
     }
 }
@@ -190,8 +216,64 @@ fn handle_mailbox_pop(
         ];
     }
 
+    start_turn(state, env, now_ms, zone, turn_started_at_ms, None)
+}
+
+fn handle_edit(
+    state: &mut InstanceState,
+    replaces_turn_id: String,
+    env: Envelope,
+    queued_messages: u32,
+    now_ms: u64,
+    zone: Option<ZoneOffset>,
+) -> Vec<Effect> {
+    let from_seq = match rewind::edit_start_seq(
+        state,
+        &replaces_turn_id,
+        &env.turn_id,
+        &env.port_id,
+        queued_messages,
+    ) {
+        Ok(seq) => seq,
+        Err(refusal) => {
+            return vec![Effect::HeadMoveRefused {
+                op_id: env.turn_id,
+                refusal,
+            }];
+        }
+    };
+    state.idle_since_ms = None;
+    let (marker, report, mut effects) =
+        rewind::rewind_to(state, env.turn_id.clone(), from_seq, now_ms);
+    effects.extend(start_turn(
+        state,
+        env,
+        now_ms,
+        zone,
+        None,
+        Some((marker, HostEvent::TurnsUndone(report))),
+    ));
+    effects
+}
+
+fn start_turn(
+    state: &mut InstanceState,
+    env: Envelope,
+    now_ms: u64,
+    zone: Option<ZoneOffset>,
+    turn_started_at_ms: Option<u64>,
+    head_move: Option<(FrameEntry, HostEvent)>,
+) -> Vec<Effect> {
     let mut effects = Vec::new();
     let mut new_entries = Vec::new();
+    let reconcile_profile = state.frame.head_moved();
+    let (head_move_event, dispatch) = match head_move {
+        Some((marker, event)) => {
+            new_entries.push(marker);
+            (Some(event), Some(env.clone()))
+        }
+        None => (None, None),
+    };
 
     let already_has_user_input =
         state.frame.entries().iter().any(|e| {
@@ -240,6 +322,20 @@ fn handle_mailbox_pop(
         state.core_profile_baseline = Some(state.core_profile.clone());
     }
 
+    if reconcile_profile && !already_has_user_input {
+        for patch in rewind::profile_reconciliation(state) {
+            new_entries.push(state.frame.push(
+                env.turn_id.clone(),
+                FrameEntryKind::ProfilePatchNotice { patch },
+                EntryMetadata {
+                    timestamp_ms: Some(env.timestamp_ms),
+                    ..Default::default()
+                },
+            ));
+            state.history_version += 1;
+        }
+    }
+
     if !already_has_user_input {
         for preamble in env.preamble {
             if preamble
@@ -265,6 +361,7 @@ fn handle_mailbox_pop(
         let stamp = zone
             .filter(|_| state.template.time.timestamps)
             .map(|zone| render_message_stamp(env.timestamp_ms, &zone, state.last_message_at_ms));
+        let previous_message_at_ms = state.last_message_at_ms;
         state.last_message_at_ms = Some(
             state
                 .last_message_at_ms
@@ -280,6 +377,7 @@ fn handle_mailbox_pop(
             EntryMetadata {
                 timestamp_ms: Some(env.timestamp_ms),
                 stamp,
+                previous_message_at_ms,
                 ..Default::default()
             },
         );
@@ -287,7 +385,15 @@ fn handle_mailbox_pop(
         state.history_version += 1;
     }
 
-    if !new_entries.is_empty() {
+    if let Some(event) = head_move_event {
+        effects.push(Effect::PersistHeadMove {
+            fence: state.fence,
+            entries: new_entries,
+            last_message_at_ms: state.last_message_at_ms,
+            event,
+            dispatch,
+        });
+    } else if !new_entries.is_empty() {
         effects.push(Effect::PersistFrameAppend {
             fence: state.fence,
             entries: new_entries,

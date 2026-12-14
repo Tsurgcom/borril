@@ -2,6 +2,7 @@ pub mod budget;
 pub mod events;
 pub mod frame;
 pub mod guardrails;
+pub mod rewind;
 pub mod state;
 pub mod step;
 pub mod time;
@@ -15,13 +16,14 @@ pub use events::{
 };
 pub use frame::{
     EntryMetadata, FrameEntry, FrameEntryKind, FrameLog, ProjectedBlock, ProjectedMessage,
-    ProjectedRequest, ProjectedRole, compute_host_truth_diff, deterministic_repair_id,
+    ProjectedRequest, ProjectedRole, RedoStash, compute_host_truth_diff, deterministic_repair_id,
     estimate_static_overhead_tokens, project_request, select_compaction_cut,
 };
 pub use guardrails::{
     GuardrailConfig, GuardrailState, OutcomeObservation, OutcomeReport, PreExecVerdict,
     ResultStubDecision, hash_tool_call, hash_tool_result,
 };
+pub use rewind::{HeadMoveRefusal, HeadMoveReport, UndoneSideEffect};
 pub use state::{
     BackgroundCompaction, InstanceState, LEGACY_TRUNCATED_ARGS_KEY, LifecycleState,
     PendingToolCall, ResumePoint, StreamState, SuspendedSnapshot, ToolCallResult, ToolCallSlot,

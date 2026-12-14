@@ -1,4 +1,5 @@
 use crate::frame::{FrameEntry, ProjectedRequest};
+use crate::rewind::{HeadMoveRefusal, HeadMoveReport};
 use crate::state::{PendingToolCall, SuspendedSnapshot};
 use crate::time::ZoneOffset;
 use crate::types::{
@@ -122,6 +123,8 @@ pub enum HostEvent {
         check_id: String,
         error: String,
     },
+    TurnsUndone(HeadMoveReport),
+    TurnsRedone(HeadMoveReport),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,6 +223,25 @@ pub enum KernelEvent {
         use_fallback: bool,
         instructions: Option<String>,
     },
+
+    UndoRequested {
+        op_id: String,
+        turns: u32,
+        queued_messages: u32,
+        now_ms: u64,
+    },
+    RedoRequested {
+        op_id: String,
+        queued_messages: u32,
+        now_ms: u64,
+    },
+    EditRequested {
+        replaces_turn_id: String,
+        envelope: Envelope,
+        queued_messages: u32,
+        now_ms: u64,
+        zone: Option<ZoneOffset>,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -301,6 +323,18 @@ pub enum Effect {
         port_id: String,
         draft: Value,
         attempt: u8,
+    },
+
+    PersistHeadMove {
+        fence: u64,
+        entries: Vec<FrameEntry>,
+        last_message_at_ms: Option<u64>,
+        event: HostEvent,
+        dispatch: Option<Envelope>,
+    },
+    HeadMoveRefused {
+        op_id: String,
+        refusal: HeadMoveRefusal,
     },
 
     EmitHostEvent(HostEvent),

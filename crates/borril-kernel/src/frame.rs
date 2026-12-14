@@ -34,6 +34,8 @@ pub struct EntryMetadata {
     /// is carried past every compaction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loaded_skill: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_message_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +74,19 @@ pub enum FrameEntryKind {
     RecalledContext {
         fragments: Vec<ContextFragment>,
     },
+    Rewind {
+        from_seq: u64,
+        to_seq: u64,
+    },
+    Redo {
+        rewind_seq: u64,
+    },
+}
+
+impl FrameEntryKind {
+    pub fn is_head_move(&self) -> bool {
+        matches!(self, Self::Rewind { .. } | Self::Redo { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,12 +104,20 @@ pub struct UsageAnchor {
     pub calibrated_ratio: f32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedoStash {
+    pub rewind_seq: u64,
+    pub entries: Vec<FrameEntry>,
+}
+
 #[derive(Clone, Debug)]
 pub struct FrameLog {
     entries: Arc<Vec<FrameEntry>>,
     next_seq: u64,
     usage_anchor: Option<UsageAnchor>,
     last_tainted_seq: u64,
+    redo_stack: Vec<RedoStash>,
+    head_moved: bool,
 }
 
 impl Default for FrameLog {
@@ -110,23 +133,124 @@ impl FrameLog {
             next_seq: 1,
             usage_anchor: None,
             last_tainted_seq: 0,
+            redo_stack: Vec::new(),
+            head_moved: false,
         }
     }
 
-    pub fn from_persisted(entries: Vec<FrameEntry>) -> Self {
-        let max_seq = entries.iter().map(|e| e.seq).max().unwrap_or(0);
-        let last_tainted_seq = entries
+    pub fn from_persisted(mut raw: Vec<FrameEntry>) -> Self {
+        raw.sort_by_key(|e| e.seq);
+        let max_seq = raw.iter().map(|e| e.seq).max().unwrap_or(0);
+        let last_tainted_seq = raw
             .iter()
             .filter(|e| e.metadata.tainted)
             .map(|e| e.seq)
             .max()
             .unwrap_or(0);
-        Self {
-            entries: Arc::new(entries),
+        let mut log = Self {
+            entries: Arc::new(Vec::with_capacity(raw.len())),
             next_seq: max_seq.saturating_add(1),
             usage_anchor: None,
             last_tainted_seq,
+            redo_stack: Vec::new(),
+            head_moved: false,
+        };
+        for entry in raw {
+            match entry.kind {
+                FrameEntryKind::Rewind { from_seq, .. } => {
+                    log.hide_suffix(entry.seq, from_seq);
+                }
+                FrameEntryKind::Redo { rewind_seq } => {
+                    if log
+                        .redo_stack
+                        .last()
+                        .is_some_and(|top| top.rewind_seq == rewind_seq)
+                    {
+                        log.restore_top();
+                    }
+                }
+                _ => {
+                    log.redo_stack.clear();
+                    log.head_moved = false;
+                    Arc::make_mut(&mut log.entries).push(entry);
+                }
+            }
         }
+        log
+    }
+
+    pub fn redo_top(&self) -> Option<&RedoStash> {
+        self.redo_stack.last()
+    }
+
+    pub fn head_moved(&self) -> bool {
+        self.head_moved
+    }
+
+    pub fn rewind(
+        &mut self,
+        turn_id: impl Into<String>,
+        from_seq: u64,
+        metadata: EntryMetadata,
+    ) -> (FrameEntry, Vec<FrameEntry>) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let hidden = self.hide_suffix(seq, from_seq);
+        let to_seq = hidden.last().map_or(from_seq, |e| e.seq);
+        let entry = FrameEntry {
+            seq,
+            turn_id: turn_id.into(),
+            kind: FrameEntryKind::Rewind { from_seq, to_seq },
+            metadata,
+        };
+        (entry, hidden)
+    }
+
+    pub fn redo(
+        &mut self,
+        turn_id: impl Into<String>,
+        metadata: EntryMetadata,
+    ) -> Option<(FrameEntry, Vec<FrameEntry>)> {
+        let rewind_seq = self.redo_stack.last()?.rewind_seq;
+        let restored = self.restore_top();
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let entry = FrameEntry {
+            seq,
+            turn_id: turn_id.into(),
+            kind: FrameEntryKind::Redo { rewind_seq },
+            metadata,
+        };
+        Some((entry, restored))
+    }
+
+    fn hide_suffix(&mut self, rewind_seq: u64, from_seq: u64) -> Vec<FrameEntry> {
+        let entries = Arc::make_mut(&mut self.entries);
+        let split = entries.partition_point(|e| e.seq < from_seq);
+        let hidden = entries.split_off(split);
+        if self
+            .usage_anchor
+            .as_ref()
+            .is_some_and(|a| a.anchor_seq >= from_seq)
+        {
+            self.usage_anchor = None;
+        }
+        self.redo_stack.push(RedoStash {
+            rewind_seq,
+            entries: hidden.clone(),
+        });
+        self.head_moved = true;
+        hidden
+    }
+
+    fn restore_top(&mut self) -> Vec<FrameEntry> {
+        let Some(stash) = self.redo_stack.pop() else {
+            return Vec::new();
+        };
+        Arc::make_mut(&mut self.entries).extend(stash.entries.iter().cloned());
+        self.usage_anchor = None;
+        self.head_moved = true;
+        stash.entries
     }
 
     pub fn last_tainted_seq(&self) -> u64 {
@@ -157,7 +281,10 @@ impl FrameLog {
     ) -> FrameEntry {
         let seq = self.next_seq;
         self.next_seq += 1;
+        debug_assert!(!kind.is_head_move());
         let is_structural_edit = matches!(kind, FrameEntryKind::ContextEdit { .. });
+        self.redo_stack.clear();
+        self.head_moved = false;
         if metadata.tainted {
             self.last_tainted_seq = seq;
         }
@@ -339,7 +466,9 @@ pub(crate) fn estimate_entry_tokens(entry: &FrameEntry) -> u32 {
             ProfilePatch::Retire { slot, key } => slot.len() + key.len() + 8,
         },
         FrameEntryKind::SystemNotice { text } => text.len(),
-        FrameEntryKind::ContextEdit { .. } => 0,
+        FrameEntryKind::ContextEdit { .. }
+        | FrameEntryKind::Rewind { .. }
+        | FrameEntryKind::Redo { .. } => 0,
         FrameEntryKind::RecalledContext { fragments } => {
             fragments.iter().map(|f| f.text.len() + 12).sum()
         }
@@ -874,7 +1003,9 @@ pub fn project_request(
                     });
                 }
             }
-            FrameEntryKind::ContextEdit { .. } => {}
+            FrameEntryKind::ContextEdit { .. }
+            | FrameEntryKind::Rewind { .. }
+            | FrameEntryKind::Redo { .. } => {}
             FrameEntryKind::RecalledContext { fragments } => {
                 if let Some(text) = render_recalled_fragments(fragments) {
                     messages.push(ProjectedMessage {
