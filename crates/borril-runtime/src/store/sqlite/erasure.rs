@@ -30,6 +30,10 @@ const INSTANCE_IDS_WITH_KEY: &str = "SELECT id FROM (
      WHERE instr(id, ':') > 1 AND substr(id, instr(id, ':') + 1) = ?1
      ORDER BY id";
 
+const TEMPLATES_WITH_COLON_FOR_KEY: &str = "SELECT template_id FROM instances
+     WHERE instr(template_id, ':') > 0 AND instance_id = template_id || ':' || ?1
+     ORDER BY template_id";
+
 fn vault_namespace(instance_id: &str) -> String {
     format!("vault:{instance_id}")
 }
@@ -202,7 +206,14 @@ pub(super) fn instances_with_key(
     conn: &Connection,
     key: &str,
 ) -> Result<Vec<InstanceId>, StoreError> {
-    Ok(parse_ids(strings(conn, INSTANCE_IDS_WITH_KEY, key)?))
+    let mut ids = parse_ids(strings(conn, INSTANCE_IDS_WITH_KEY, key)?);
+    for template_id in strings(conn, TEMPLATES_WITH_COLON_FOR_KEY, key)? {
+        let id = InstanceId::new(template_id, key);
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
 }
 
 pub(super) fn instance_exists(conn: &Connection, instance_id: &str) -> Result<bool, StoreError> {

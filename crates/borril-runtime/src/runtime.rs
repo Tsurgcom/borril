@@ -1586,7 +1586,9 @@ impl BorrilRuntime {
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError::Validation`] when a plugin isn't registered, two plugins
+    /// Returns [`RuntimeError::Validation`] when the template id is empty or contains `:`,
+    /// which separates the template from the key in an instance id, when a plugin isn't
+    /// registered, two plugins
     /// provide the same tool, or a plugin tool or skill clashes with one the template
     /// already has under the same name, and the same errors as
     /// [`register_template`](Self::register_template).
@@ -1596,6 +1598,12 @@ impl BorrilRuntime {
         plugins: &[String],
         mut skill_resources: crate::skills::SkillResources,
     ) -> Result<(), RuntimeError> {
+        if template.id.is_empty() || template.id.contains(':') {
+            return Err(RuntimeError::Validation(format!(
+                "invalid template id '{}': must be non-empty and must not contain ':'",
+                template.id
+            )));
+        }
         let provider_id = &template.model_policy.primary.provider;
         if !self.inner.providers.read().await.contains_key(provider_id) {
             return Err(RuntimeError::UnknownProvider(provider_id.clone()));
