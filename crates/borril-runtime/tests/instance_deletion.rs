@@ -139,6 +139,12 @@ fn script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
             "spawn_subagent",
             json!({"template_id": "worker", "brief": "wait at the gate"}),
         ),
+        "CHIEF" if has_result(request, "c_hire") => text("chief done"),
+        "CHIEF" => call(
+            "c_hire",
+            "spawn_subagent",
+            json!({"template_id": "dumper", "brief": "dump it"}),
+        ),
         "DUMPER" if has_result(request, "c_dump") => text("dumped"),
         "DUMPER" => call("c_dump", "dump", json!({})),
         "WORKER" if has_result(request, "c_gate") => text("worker done"),
@@ -341,6 +347,12 @@ async fn runtime_with_gate(
                 .tools(["dump"]),
         )
         .agent(
+            AgentDef::new("chief")
+                .model("mock/m1")
+                .instructions("CHIEF")
+                .subagents(["dumper"]),
+        )
+        .agent(
             AgentDef::new("notes")
                 .model("mock/m1")
                 .instructions("NOTES"),
@@ -454,6 +466,18 @@ async fn deleting_a_user_removes_every_row_and_a_restart_brings_nothing_back() {
     assert_eq!(recall_hits(&path, "jasmine"), 1);
     assert!(alice.export().await.unwrap().is_none());
     assert!(alice.subagents().await.unwrap().is_empty());
+    let waiting = match export.subagents[0].record.outcome.as_ref() {
+        Some(TurnOutcome::Suspended { interaction, .. }) => interaction.interaction_id.clone(),
+        other => panic!("expected the subagent to wait for an approval, got {other:?}"),
+    };
+    assert!(
+        alice
+            .answer_subagent(&subagent_id, &waiting, ResumeDecision::Approve)
+            .await
+            .is_err()
+    );
+    assert!(alice.approve(waiting).await.is_err());
+    assert_eq!(table_counts(&path), only_bob);
     assert!(
         rt.vault_recall(alice.instance_id(), "marmalade", 5)
             .await
@@ -1322,6 +1346,34 @@ async fn a_spill_still_in_flight_when_the_tool_is_aborted_cannot_land_after_the_
         .unwrap();
     assert_eq!(stored, Ok(false));
     let _ = tokio::time::timeout(Duration::from_secs(5), turn).await;
+    assert!(all_empty(&path), "{:?}", table_counts(&path));
+    rt.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn fenced_turn_writes_still_land_for_live_turns_and_their_subagents() {
+    let path = temp_db();
+    let rt = runtime(
+        Arc::new(SqliteStore::open_file(&path).unwrap()),
+        Janitor::default(),
+    )
+    .await;
+    let uma = InstanceId::new("chief", "uma");
+    let result = rt.session("chief", "uma").run("delegate").await.unwrap();
+    assert_eq!(result.text, "chief done");
+
+    let export = rt.export_instance(&uma).await.unwrap().unwrap();
+    assert_eq!(export.traces.len(), 2);
+    let [child] = export.subagents.as_slice() else {
+        panic!("expected one subagent, got {}", export.subagents.len());
+    };
+    assert_eq!(child.export.artifacts.len(), 1);
+    assert_eq!(child.export.traces.len(), 2);
+
+    let deleted = rt.delete_instance(&uma).await.unwrap();
+    assert_eq!(deleted.artifacts, 1);
+    assert_eq!(deleted.traces, 4);
     assert!(all_empty(&path), "{:?}", table_counts(&path));
     rt.shutdown().await;
     let _ = std::fs::remove_file(&path);
