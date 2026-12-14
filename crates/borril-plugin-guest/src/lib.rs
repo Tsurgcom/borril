@@ -17,7 +17,7 @@ pub use serde_json;
 /// supports it.
 pub const ABI_VERSION: i32 = 2;
 
-/// How important a [`log`] line is. The host maps it to the `tracing` level of the same name.
+/// How important a [`log`](fn@log) line is. The host maps it to the `tracing` level of the same name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
     /// Something failed.

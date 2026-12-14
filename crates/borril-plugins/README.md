@@ -199,9 +199,9 @@ are part of the agent's cached prompt prefix and don't change during a conversat
 ## WebAssembly plugins
 
 A WebAssembly plugin is one `.wasm` file holding a manifest and tools. It runs in
-[wasmi](https://github.com/wasmi-labs/wasmi), a pure-Rust interpreter, with no imports: no
-WASI, files, network or clock. That makes it a good fit for pure computation such as
-conversions, parsers, validators and scoring.
+[wasmi](https://github.com/wasmi-labs/wasmi), a pure-Rust interpreter, with no WASI, files
+or network. Its only imports write a log line and read the clock. That makes it a good fit
+for pure computation such as conversions, parsers, validators and scoring.
 
 ### Writing one in Rust
 
@@ -209,7 +209,7 @@ The [`borril-plugin-guest`](../borril-plugin-guest) crate provides the plumbing.
 tools as plain functions over `serde` argument types, then export a `PluginDef`:
 
 ```rust,ignore
-use borril_plugin_guest::PluginDef;
+use borril_plugin_guest::{log, PluginDef};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -221,7 +221,9 @@ struct CountArgs {
 }
 
 fn count_words(args: CountArgs) -> Result<usize, String> {
-    Ok(args.text.split_whitespace().count())
+    let words = args.text.split_whitespace().count();
+    log!("counted {words} words");
+    Ok(words)
 }
 
 fn plugin() -> PluginDef {
@@ -235,7 +237,9 @@ borril_plugin_guest::export!(plugin);
 
 with `crate-type = ["cdylib"]` and dependencies on `borril-plugin-guest`, `serde` (with
 `derive`) and `schemars`. As with Rust tools, the doc comment on the argument type is the
-tool description and field doc comments describe the parameters. Build it with:
+tool description and field doc comments describe the parameters. `log!` writes to the
+host's log and `now_ms()` reads the host's clock. A tool that panics fails with the panic
+message and its source location, which the model sees as the tool error. Build it with:
 
 ```sh
 cargo build --release --target wasm32-unknown-unknown
@@ -271,16 +275,39 @@ loads it through the daemon. Agents enable it by the name in its manifest.
 The module is compiled once when it loads, and every agent that enables the plugin shares
 that compiled code. Each tool call creates a fresh instance, runs on a blocking thread and
 then drops the instance, so calls never share guest state and an idle plugin holds no
-instance memory. [`WasmLimits`] bounds each call: fuel (about one unit per instruction,
-1e9 by default), linear memory (64 MiB), wall time (10 s) and result size (1 MiB). At most
-`max_concurrent_calls` (4) calls of one plugin run at once. Cancelling the turn stops a
-running call. A trap, an exhausted limit or a guest error becomes a tool error the model
-sees, never a failed turn.
+instance memory. [`WasmLimits`] bounds each call:
 
-Tools are trusted, since their output depends only on the arguments. A tool's `effect`
-decides whether its calls may run in parallel.
+| Limit | Default | Accepted by `borrild` | `borrild` flag | Python `WasmPlugin` | `limits` field on the wire |
+| --- | --- | --- | --- | --- | --- |
+| Fuel, about one unit per instruction | 10^9 | 1 to 10^12 | `--wasm-fuel N` | `fuel=` | `fuel` |
+| Linear memory | 64 MiB | 64 KiB to 4 GiB | `--wasm-memory-mb N` | `memory_mb=` | `memory_bytes` |
+| Wall time | 10 s | 1 ms to 10 min | `--wasm-timeout-ms N` | `timeout=`, seconds or `timedelta` | `timeout_ms` |
+| Result size, in bytes of JSON | 1 MiB | 1 B to 8 MiB | `--wasm-max-output-bytes N` | `max_output_bytes=` | `max_output_bytes` |
+| Calls of the plugin running at once | 4 | 1 to 256 | `--wasm-max-concurrency N` | `max_concurrency=` | `max_concurrent_calls` |
 
-### ABI, version 1
+The flags set the daemon's defaults. `registry.load_wasm_plugin {path, limits}` overrides
+any of them for one plugin, and its reply reports the limits in effect:
+
+```python
+convert = WasmPlugin("./plugins/convert.wasm", fuel=50_000_000, timeout=2, memory_mb=16)
+agent = Agent(model=..., plugins=[convert])
+```
+
+`borrild` rejects limits outside those bounds with [`WasmLimits::validate`]; Rust hosts can
+set any limits with [`WasmPlugin::from_bytes_with_limits`] or [`WasmPlugin::limits`].
+Loading reads the manifest under the plugin's own limits, so a module that can't start
+within them fails to load instead of failing every call. Loaded plugins are immutable:
+loading a module that is already loaded, from any path, with the same effective limits
+does nothing, and with other limits is an error until the daemon restarts.
+
+The limits cover the whole call, including the module's start function, which runs at the
+beginning of every call. Cancelling the turn stops a running call. A trap, a panic, an
+exhausted limit or a guest error becomes a tool error the model sees, never a failed turn.
+
+Tools are trusted, since their output depends only on the arguments and the clock. A
+tool's `effect` decides whether its calls may run in parallel.
+
+### ABI, version 2
 
 Any language can implement the ABI. A module exports a memory named `memory` and these
 functions. Pointers and lengths are byte offsets into that memory. A *result* is an `i64`
@@ -288,16 +315,32 @@ packing a pointer in the high 32 bits and a length in the low 32 bits.
 
 | Export | Signature | Does |
 | --- | --- | --- |
-| `borril_abi_version` | `() -> i32` | Returns `1`. Other versions are rejected when the module loads. |
+| `borril_abi_version` | `() -> i32` | Returns `2`. Versions 1 and 2 load; others are rejected. |
 | `borril_alloc` | `(len: i32) -> i32` | Returns a buffer of `len` bytes for the host to write into. |
 | `borril_free` | `(ptr: i32, len: i32)` | Releases a buffer from `borril_alloc` or a result. The host may skip it, since it drops the instance after each call. |
 | `borril_manifest` | `() -> i64` | Returns the manifest as UTF-8 JSON. |
 | `borril_call` | `(name_ptr, name_len, args_ptr, args_len: i32) -> i64` | Runs the named tool on JSON arguments and returns its reply as UTF-8 JSON. |
+| `borril_panic_message` | `() -> i64` | Optional. Returns the UTF-8 message of the panic that made the call trap, or `0` for none. The host reads at most 4 KiB. |
 
 To call a tool the host allocates two buffers with `borril_alloc`, writes the tool name and
 the JSON arguments into them, and calls `borril_call`. The reply is `{"ok": <any JSON>}`,
 whose value the model receives, or `{"error": "<message>"}`, which the model receives as a
-tool error.
+tool error. If the call traps on `unreachable` instead, which is how a Rust panic ends, the
+host calls `borril_panic_message` on the same instance and reports `panicked: <message>`.
+
+A module may import these functions from the module `borril`, and nothing else:
+
+| Import | Signature | Does |
+| --- | --- | --- |
+| `borril_log` | `(level: i32, ptr: i32, len: i32)` | Writes the UTF-8 text at `ptr` to the host's `tracing` log, with the plugin and tool as fields. Levels are 1 error, 2 warn, 3 info, 4 debug and 5 trace; lower values log as errors and higher ones as trace. The host keeps at most 1 KiB of a line, 100 lines per call and 100 lines per second for the plugin, replaces control characters with spaces, and drops the rest, and text outside the memory, with one warning per call. |
+| `borril_now_ms` | `() -> i64` | Returns the wall-clock time in milliseconds since the Unix epoch. |
+
+A start function runs at the beginning of every call, under that call's limits. The host
+moves it to the reserved export `borril:start` when the module loads, so a module must not
+export that name itself.
+
+Version 1 is version 2 without the imports and `borril_panic_message`, and a module that
+reports version 1 may not import anything. Modules built for version 1 load unchanged.
 
 The manifest:
 
@@ -322,12 +365,15 @@ The manifest:
 `parameters` is a JSON schema of type object and defaults to one with no properties.
 Unknown fields are rejected, so later ABI versions can add fields safely.
 
-### Regenerating the test fixture
+### Regenerating the test fixtures
 
-`tests/fixtures/unit_convert.wasm` is the example plugin, built with:
+`tests/fixtures/unit_convert.wasm` is the example plugin. `tests/fixtures/probe.wasm` is
+built from `tests/fixtures/probe`, a plugin whose tools log, read the clock and panic.
+Rebuild both whenever `borril-plugin-guest`, the example or the probe changes:
 
 ```sh
-cargo build --release --target wasm32-unknown-unknown -p unit-convert
-cp "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/unit_convert.wasm" \
-  crates/borril-plugins/tests/fixtures/
+cargo build --release --target wasm32-unknown-unknown -p unit-convert -p borril-plugin-probe
+out="${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release"
+cp "$out/unit_convert.wasm" crates/borril-plugins/tests/fixtures/
+cp "$out/borril_plugin_probe.wasm" crates/borril-plugins/tests/fixtures/probe.wasm
 ```

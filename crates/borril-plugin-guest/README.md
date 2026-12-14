@@ -48,5 +48,10 @@ with `Agent(plugins=["./words.wasm"])`.
   describe the parameters.
 - A tool returns any `Serialize` value, or an error whose text the model sees.
 - Tools are read-only unless built with `Tool::new(name, f).mutating()`.
-- Each call runs in a fresh instance with no imports, so a plugin keeps no state between
-  calls and has no file, network or clock access. A panic becomes a tool error.
+- `log!("...")` and `log!(Level::Warn, "...")` write to the host's log, which the model
+  doesn't see, and `now_ms()` returns the host's clock in milliseconds since the Unix epoch.
+- A panic becomes a tool error that carries the panic message and its source location.
+- Each call runs in a fresh instance, so a plugin keeps no state between calls, and it has
+  no file or network access.
+- The crate implements plugin ABI version 2, so its plugins need a Borril that loads
+  version 2.
