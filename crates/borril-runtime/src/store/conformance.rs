@@ -106,6 +106,7 @@ fn sample_envelope(turn_id: &str, ts: u64) -> Envelope {
         attachments: Vec::new(),
         host_truth: None,
         timestamp_ms: ts,
+        preamble: Vec::new(),
     }
 }
 
@@ -296,6 +297,7 @@ async fn dispatch<S: BorrilStore + ?Sized>(store: &S, due: &DueSchedule) -> Enqu
         attachments: Vec::new(),
         host_truth: None,
         timestamp_ms: 0,
+        preamble: Vec::new(),
     };
     store
         .enqueue_mailbox(&due.instance_id, &envelope, Some(&due.dispatch_id))
