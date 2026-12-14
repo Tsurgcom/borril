@@ -911,6 +911,7 @@ class Agent:
         self._model_templates: set[str] = set()
         self._proactive_callbacks: list[ProactiveCallback] = []
         self._reply_callbacks: list[ReplyCallback] = []
+        self._callback_templates: set[str] = set()
         self._sync_loop: Optional[asyncio.AbstractEventLoop] = None
         self._owns_client = client is None
         if client is not None:
@@ -963,6 +964,7 @@ class Agent:
             BorrilRpcError: The daemon rejected a tool, skill, plugin or the
                 template.
         """
+        self._attach_callbacks(self.template_id)
         self.skills, self.pinned_skills = resolve_skills(
             _reread(self._skill_sources), _reread(self._pinned_skill_sources)
         )
@@ -1004,6 +1006,15 @@ class Agent:
         self._started = True
         return self
 
+    def _attach_callbacks(self, template_id: str) -> None:
+        if template_id in self._callback_templates:
+            return
+        self._callback_templates.add(template_id)
+        for callback in self._proactive_callbacks:
+            self.client.on_proactive(template_id, callback)
+        for reply_callback in self._reply_callbacks:
+            self.client.on_reply(template_id, reply_callback)
+
     async def _upsert_template(self, template_id: str, model: str) -> None:
         await self.client.upsert_template(
             id=template_id,
@@ -1033,10 +1044,7 @@ class Agent:
         if template_id not in self._model_templates:
             await self._upsert_template(template_id, model)
             self._model_templates.add(template_id)
-            for callback in self._proactive_callbacks:
-                self.client.on_proactive(template_id, callback)
-            for reply_callback in self._reply_callbacks:
-                self.client.on_reply(template_id, reply_callback)
+            self._attach_callbacks(template_id)
         return template_id
 
     async def close(self) -> None:
@@ -1092,7 +1100,7 @@ class Agent:
             ```
         """
         self._proactive_callbacks.append(callback)
-        for template_id in [self.template_id, *self._model_templates]:
+        for template_id in self._callback_templates:
             self.client.on_proactive(template_id, callback)
         return callback
 
@@ -1130,7 +1138,7 @@ class Agent:
             ```
         """
         self._reply_callbacks.append(callback)
-        for template_id in [self.template_id, *self._model_templates]:
+        for template_id in self._callback_templates:
             self.client.on_reply(template_id, callback)
         return callback
 

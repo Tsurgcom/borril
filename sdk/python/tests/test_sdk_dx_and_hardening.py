@@ -596,3 +596,29 @@ class TestOfflineSessions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.text, "Paris is sunny.")
             self.assertEqual(sessions, ["alice"])
             self.assertTrue((await session.inspect())["found"])
+
+    async def test_reply_callbacks_follow_a_template_renamed_before_start(
+        self,
+    ) -> None:
+        agent = Agent(
+            model="anthropic/claude-sonnet-5-5",
+            provider=ProviderSpec.scripted("anthropic", ["Hi."]),
+            borrild_bin=BORRILD_BIN,
+        )
+
+        @agent.on_reply
+        def early(reply: object) -> None:
+            pass
+
+        agent.template_id = "renamed"
+        async with agent:
+
+            @agent.on_reply
+            def late(reply: object) -> None:
+                pass
+
+            handlers = agent.client._reply_handlers
+            self.assertEqual(set(handlers), {"renamed"})
+            self.assertEqual(handlers["renamed"], [early, late])
+            await agent.start()
+            self.assertEqual(handlers["renamed"], [early, late])
