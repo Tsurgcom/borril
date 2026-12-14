@@ -4391,6 +4391,148 @@ mod tests {
         }
     }
 
+    fn user_entry(seq: u64, turn_id: &str, text: &str) -> FrameEntry {
+        FrameEntry {
+            seq,
+            turn_id: turn_id.into(),
+            kind: FrameEntryKind::UserInput {
+                port_id: "chat".into(),
+                payload: json!({ "text": text }),
+                attachments: Vec::new(),
+            },
+            metadata: Default::default(),
+        }
+    }
+
+    fn rewind_marker(seq: u64, from_seq: u64, to_seq: u64) -> (FrameEntry, HostEvent) {
+        let entry = FrameEntry {
+            seq,
+            turn_id: format!("headmove_{seq}"),
+            kind: FrameEntryKind::Rewind { from_seq, to_seq },
+            metadata: Default::default(),
+        };
+        let event = HostEvent::TurnsUndone(borril_kernel::HeadMoveReport {
+            op_id: entry.turn_id.clone(),
+            marker_seq: seq,
+            from_seq,
+            to_seq,
+            turn_ids: Vec::new(),
+            side_effects: Vec::new(),
+        });
+        (entry, event)
+    }
+
+    #[tokio::test]
+    async fn head_move_is_refused_whole_while_a_message_is_queued() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("assistant", "head-move");
+        let claim = store
+            .claim_and_hydrate(&id, "boot", 30_000, 1_000)
+            .await
+            .unwrap();
+        store
+            .append_frame_fenced(
+                &id,
+                claim.fence,
+                &[user_entry(1, "t1", "kept"), user_entry(2, "t2", "undone")],
+                &[],
+                None,
+                30_000,
+                1_001,
+            )
+            .await
+            .unwrap();
+        store
+            .vault_insert(&VaultEntry {
+                id: "v2".into(),
+                namespace: format!("vault:{}", id.canonical()),
+                category: "fact".into(),
+                content: "undone fact".into(),
+                source_turn_id: "t2".into(),
+                confidence: 1.0,
+                citation_count: 0,
+                last_cited_at_ms: None,
+                created_at_ms: 1_001,
+            })
+            .await
+            .unwrap();
+        store
+            .enqueue_mailbox(&id, &sample_envelope("queued", 1_002), None)
+            .await
+            .unwrap();
+        assert_eq!(store.pending_mailbox_count(&id).await.unwrap(), 1);
+
+        let (marker, event) = rewind_marker(3, 2, 2);
+        let edit = sample_envelope("edited", 1_003);
+        let refused = store
+            .apply_head_move_fenced(
+                &id,
+                claim.fence,
+                std::slice::from_ref(&marker),
+                &event,
+                Some(1_000),
+                Some(&edit),
+                30_000,
+                1_003,
+            )
+            .await;
+        assert!(matches!(
+            refused,
+            Err(StoreError::MailboxBusy { pending: 1, .. })
+        ));
+        assert_eq!(store.list_frame_entries(&id, 0, 10).await.unwrap().len(), 2);
+        assert_eq!(store.pending_mailbox_count(&id).await.unwrap(), 1);
+        assert_eq!(store.events_since(&id, 0, 10).await.unwrap().len(), 0);
+
+        let queued = store
+            .pop_mailbox_fenced(&id, claim.fence)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .set_mailbox_status_fenced(&id, claim.fence, queued.row_id, "done")
+            .await
+            .unwrap();
+        store
+            .apply_head_move_fenced(
+                &id,
+                claim.fence,
+                std::slice::from_ref(&marker),
+                &event,
+                Some(1_000),
+                Some(&edit),
+                30_000,
+                1_004,
+            )
+            .await
+            .unwrap();
+        let visible = store.list_frame_entries(&id, 0, 10).await.unwrap();
+        assert_eq!(visible, vec![user_entry(1, "t1", "kept")]);
+        assert_eq!(store.pending_mailbox_count(&id).await.unwrap(), 1);
+        assert_eq!(
+            store
+                .pop_mailbox_fenced(&id, claim.fence)
+                .await
+                .unwrap()
+                .unwrap()
+                .envelope,
+            edit
+        );
+        assert_eq!(store.events_since(&id, 0, 10).await.unwrap().len(), 1);
+        let namespace = format!("vault:{}", id.canonical());
+        assert!(
+            store
+                .vault_recall(&namespace, "undone", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let export = store.export_instance(&id, 1_005).await.unwrap().unwrap();
+        assert_eq!(export.hidden_history_seqs, vec![2, 3]);
+        assert_eq!(export.history.len(), 3);
+        assert_eq!(export.vault.len(), 1);
+    }
+
     #[tokio::test]
     async fn idempotency_key_requires_the_original_request_content() {
         let store = SqliteStore::open_in_memory().unwrap();
