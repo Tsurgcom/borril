@@ -88,13 +88,13 @@ runtime shuts down; a Rust host calls it on its own schedule.
 A sweep never removes a workspace in use. Each workspace `<root>/<hash>` has a lease file
 `<root>/<hash>.lock` beside it, out of reach of the sandbox. Every tool call takes a shared
 `flock` on it for its whole duration and records the time as the last use when it takes and
-releases the lease. The sweep takes the lock exclusively without waiting, skips the
-workspace if that fails, checks the last use again while holding the lock, and then removes
-the directory and the lease file. A workspace from before lease files existed gets one when a
-sweep first sees it, and its clock starts then. A call that opened the lease file just before the sweep
-removed it notices after locking that the file is no longer the one at that path, and starts
-again with a new one. Hosts that touch workspace files themselves can hold a
-[`WorkspaceLease`] from `SandboxPlugin::lease_workspace`.
+releases the lease. The sweep takes the lock exclusively without waiting, skips the workspace if
+that fails, checks the last use again while holding the lock, and then removes the directory and
+the lease file. A workspace from before lease files existed gets one when a sweep first sees it,
+and its clock starts then. A call that opened the lease file just before the sweep removed it
+notices after locking that the file is no longer the one at that path, and starts again with a
+new one. Hosts that touch workspace files themselves can hold a [`WorkspaceLease`] from
+`SandboxPlugin::lease_workspace`.
 
 `SandboxPlugin::remove_workspace` deletes one instance's workspace, waiting for calls that
 are using it. The runtime has no instance deletion yet, so nothing calls it automatically;
