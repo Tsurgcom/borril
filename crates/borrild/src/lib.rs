@@ -39,6 +39,8 @@ pub struct BuiltinPlugins {
     pub sandbox_expiry: Option<Duration>,
     /// How often expired workspaces are looked for.
     pub sandbox_sweep_every: Duration,
+    /// Host paths mounted read-only at the same place inside the sandbox.
+    pub sandbox_read_only_paths: Vec<PathBuf>,
 }
 
 const MIB: u64 = 1 << 20;
@@ -58,6 +60,7 @@ impl BuiltinPlugins {
             sandbox_quota: Some(1 << 30),
             sandbox_expiry: Some(7 * DAY),
             sandbox_sweep_every: Duration::from_secs(60 * 60),
+            sandbox_read_only_paths: Vec::new(),
         }
     }
 
@@ -80,6 +83,7 @@ impl BuiltinPlugins {
         }
         let takes_value = [
             "--sandbox-bwrap",
+            "--sandbox-read-only",
             "--sandbox-cgroup",
             "--sandbox-cpu-secs",
             "--sandbox-memory-mib",
@@ -111,6 +115,11 @@ impl BuiltinPlugins {
         match flag {
             "--sandbox-bwrap" => self.sandbox_bwrap = PathBuf::from(&raw),
             "--sandbox-cgroup" => self.sandbox_cgroup = Some(PathBuf::from(&raw)),
+            "--sandbox-read-only" => {
+                let path = PathBuf::from(&raw);
+                borril_plugins::check_read_only_path(&path)?;
+                self.sandbox_read_only_paths.push(path);
+            }
             "--sandbox-cpu-secs" => limits.cpu_time = number()?.map(Duration::from_secs),
             "--sandbox-memory-mib" => limits.memory = number()?.map(|n| n.saturating_mul(MIB)),
             "--sandbox-max-procs" => limits.processes = count()?,
@@ -136,6 +145,9 @@ impl BuiltinPlugins {
             .expire_after(self.sandbox_expiry);
         if let Some(cgroup) = &self.sandbox_cgroup {
             sandbox = sandbox.cgroup(cgroup);
+        }
+        for path in &self.sandbox_read_only_paths {
+            sandbox = sandbox.read_only_path(path);
         }
         sandbox
     }

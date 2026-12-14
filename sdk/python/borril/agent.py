@@ -528,6 +528,29 @@ class Session:
             self.template_id, self.key, context=context, force=force
         )
 
+    async def workspace(self) -> Path:
+        """Returns this session's sandbox workspace directory, creating it if needed.
+
+        The `sandbox` plugin mounts it at `/workspace`, so files the host
+        writes here before a turn are there for the agent, and files the agent
+        writes stay here between turns and restarts. The path is on the
+        daemon's machine.
+
+        Returns:
+            The workspace directory.
+
+        Raises:
+            BorrilRpcError: The daemon has no built-in sandbox.
+
+        Examples:
+            ```python
+            workspace = await session.workspace()
+            (workspace / "data.csv").write_text(export_csv())
+            await session.run("Summarise data.csv")
+            ```
+        """
+        return await self._agent.client.sandbox_workspace(self.template_id, self.key)
+
     async def subagents(self) -> list[Subagent]:
         """Lists the subagents this session's agent spawned, oldest first.
 

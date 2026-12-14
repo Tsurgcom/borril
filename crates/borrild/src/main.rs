@@ -247,7 +247,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "borrild {}\nUsage: borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|:memory:] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--sandbox-root DIR] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json]",
+                    "borrild {}\nUsage: borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|:memory:] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--sandbox-root DIR] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json]",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -348,6 +348,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     builtin_plugins.sandbox_root = sandbox_root.clone();
     borrild::register_builtin_plugins(&runtime, &builtin_plugins).await?;
+    daemon_cfg.sandbox_root = Some(sandbox_root.clone());
 
     let shutdown = CancellationToken::new();
     let shutdown_sig = shutdown.clone();

@@ -168,6 +168,9 @@ pub struct DaemonConfig {
     pub wasm_plugins: Vec<std::path::PathBuf>,
     /// Limits for WebAssembly plugins that a load request doesn't override.
     pub wasm_limits: borril_plugins::WasmLimits,
+    /// Directory of the built-in sandbox's workspaces, which `sandbox.workspace` reports.
+    /// `None` when the daemon offers no sandbox.
+    pub sandbox_root: Option<std::path::PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -180,6 +183,7 @@ impl Default for DaemonConfig {
             env_policy: EnvPolicy::from_env(),
             wasm_plugins: Vec::new(),
             wasm_limits: borril_plugins::WasmLimits::default(),
+            sandbox_root: None,
         }
     }
 }
@@ -965,6 +969,7 @@ async fn handle_request(
         "instance.delete_key" => (handle_instance_delete_key(state, params).await, None),
         "instance.export" => (handle_instance_export(state, params).await, None),
         "proactive.check" => (handle_proactive_check(state, params).await, None),
+        "sandbox.workspace" => (handle_sandbox_workspace(state, params).await, None),
         "subagent.list" => (handle_subagent_list(state, params).await, None),
         "subagent.resume" => (handle_subagent_resume(state, params).await, None),
         "subagent.answer" => (handle_subagent_answer(state, params).await, None),
@@ -2546,6 +2551,24 @@ struct ScheduleTargetParams {
     key: String,
     #[serde(default)]
     schedule_id: Option<String>,
+}
+
+async fn handle_sandbox_workspace(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: ScheduleTargetParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = schedule_instance(&p.template_id, &p.key)?;
+    let root = state.config.sandbox_root.clone().ok_or_else(|| {
+        RpcError::validation("this daemon has no built-in sandbox, so sessions have no workspace")
+    })?;
+    let path = tokio::task::spawn_blocking(move || {
+        borril_plugins::SandboxPlugin::new(root)
+            .lease_workspace(&id)
+            .map(|lease| lease.path().to_path_buf())
+    })
+    .await
+    .map_err(|e| RpcError::internal(e.to_string()))?
+    .map_err(|e| RpcError::internal(format!("workspace not created: {e}")))?;
+    Ok(json!({ "path": path }))
 }
 
 fn schedule_instance(template_id: &str, key: &str) -> Result<InstanceId, RpcError> {

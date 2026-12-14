@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -80,6 +81,14 @@ class TestSandboxSettings(unittest.TestCase):
             Sandbox(network="yes")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             Sandbox(root="")
+        with self.assertRaises(ValueError):
+            Sandbox(read_only_paths=["relative/dir"])
+        with self.assertRaises(TypeError):
+            Sandbox(read_only_paths="/opt")  # type: ignore[arg-type]
+        self.assertEqual(
+            Sandbox(read_only_paths=["/opt/a", Path("/tmp/b")]).to_args(),
+            ["--sandbox-read-only", "/opt/a", "--sandbox-read-only", "/tmp/b"],
+        )
         with self.assertRaises(TypeError):
             BorrilClient.local(sandbox={"network": True}, borrild_bin=BORRILD_BIN)  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
@@ -148,6 +157,40 @@ class TestSandboxOverStdio(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             await mock_llm.stop()
+
+    async def test_hosts_seed_the_workspace_and_mount_read_only_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as project:
+            (Path(project) / "notes.txt").write_text("from the project\n")
+            command = f"cat seed.txt {project}/notes.txt; touch {project}/x 2>&1"
+            mock_llm = MockSseServer(
+                [tool_use("toolu_r", "bash", {"command": command}), text_reply("ok")]
+            )
+            await mock_llm.start()
+            try:
+                async with Agent(
+                    name="seeded",
+                    model=MODEL,
+                    plugins=["sandbox"],
+                    provider=mock_provider(mock_llm),
+                    borrild_bin=BORRILD_BIN,
+                    sandbox=Sandbox(read_only_paths=[project]),
+                ) as agent:
+                    session = agent.session("alice")
+                    workspace = await session.workspace()
+                    self.assertTrue(workspace.is_dir())
+                    self.assertEqual(workspace, await session.workspace())
+                    self.assertNotEqual(
+                        workspace, await agent.session("bob").workspace()
+                    )
+                    (workspace / "seed.txt").write_text("seeded by the host\n")
+                    await session.run("Read them.")
+                output = " ".join(bash_output(mock_llm.seen_bodies[-1], "toolu_r"))
+                self.assertIn("seeded by the host", output)
+                self.assertIn("from the project", output)
+                self.assertIn("Read-only", output)
+                self.assertFalse((Path(project) / "x").exists())
+            finally:
+                await mock_llm.stop()
 
     async def test_network_flag_offers_sandbox_net_and_keeps_sandbox_offline(
         self,

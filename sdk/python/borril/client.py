@@ -2011,6 +2011,25 @@ class BorrilClient:
             params["force"] = True
         return await self._rpc("proactive.check", params)
 
+    async def sandbox_workspace(self, template_id: str, key: str) -> Path:
+        """Returns a session's sandbox workspace directory, creating it if needed.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+
+        Returns:
+            The directory on the daemon's machine that the sandbox mounts at
+            `/workspace` for this session.
+
+        Raises:
+            BorrilRpcError: The daemon has no built-in sandbox.
+        """
+        res = await self._rpc(
+            "sandbox.workspace", {"template_id": template_id, "key": key}
+        )
+        return Path(res["path"])
+
     def on_proactive(self, template_id: str, callback: ProactiveCallback) -> None:
         """Calls `callback` for each proactive event of a template's sessions.
 

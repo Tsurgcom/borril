@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, Sequence, Union
 
 PathLike = Union[str, Path]
 
@@ -50,13 +50,26 @@ class Sandbox:
         root: Directory for the workspaces. Defaults to `<db>.sandbox`, or a
             temporary directory for an in-memory database.
         bwrap: The `bwrap` executable, by path or by name on `PATH`.
+        read_only_paths: Absolute host paths mounted read-only at the same
+            place inside the sandbox, such as a project the agent may read but
+            not change, or a toolchain under `/opt`. Paths under `/tmp` work;
+            `/`, `/tmp` itself and paths under `/proc`, `/dev` or `/workspace`
+            are refused.
+
+    To put files into a session's workspace, or read what the agent left
+    there, use the directory `Session.workspace()` returns.
 
     Examples:
         ```python
         Agent(
             model="anthropic/claude-sonnet-5-5",
             plugins=["sandbox"],
-            sandbox=Sandbox(cpu_secs=30, memory_mib=512, quota_mib=200),
+            sandbox=Sandbox(
+                cpu_secs=30,
+                memory_mib=512,
+                quota_mib=200,
+                read_only_paths=["/home/me/src/project"],
+            ),
         )
         ```
     """
@@ -72,8 +85,16 @@ class Sandbox:
     cgroup: Optional[PathLike] = None
     root: Optional[PathLike] = None
     bwrap: Optional[PathLike] = None
+    read_only_paths: Sequence[PathLike] = ()
 
     def __post_init__(self) -> None:
+        if isinstance(self.read_only_paths, (str, Path)):
+            raise TypeError("read_only_paths must be a list of paths")
+        paths = tuple(Path(p) for p in self.read_only_paths)
+        for path in paths:
+            if not path.is_absolute():
+                raise ValueError(f"read-only path {str(path)!r} must be absolute")
+        object.__setattr__(self, "read_only_paths", paths)
         if not isinstance(self.network, bool):
             raise TypeError("network must be True or False")
         for name, (_, most) in _LIMITS.items():
@@ -113,4 +134,6 @@ class Sandbox:
                 value = getattr(self, field.name)
                 if value is not None:
                     args.extend([_PATHS[field.name], str(value)])
+        for path in self.read_only_paths:
+            args.extend(["--sandbox-read-only", str(path)])
         return args
