@@ -877,3 +877,55 @@ async fn a_run_cut_off_by_a_crash_reads_as_stopped_and_resumes_once_its_lease_ex
     assert_eq!(probes.load(Ordering::SeqCst), 1);
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn nested_subagents_progress_when_every_fanout_slot_is_taken() {
+    let router = Router::new(tree_script);
+    let rt = BorrilRuntime::builder()
+        .provider(router.clone())
+        .max_subagent_fanout(2)
+        .agent(
+            AgentDef::new("boss")
+                .model("mock/m1")
+                .instructions("BOSS")
+                .subagents(["helper"]),
+        )
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m1")
+                .instructions("HELPER")
+                .subagents(["leaf"]),
+        )
+        .agent(AgentDef::new("leaf").model("mock/m1").instructions("LEAF"))
+        .build()
+        .await
+        .unwrap();
+    let parent = InstanceId::new("boss", "alice");
+    let results = tokio::time::timeout(
+        Duration::from_secs(10),
+        rt.spawn_subagent_batch(
+            &parent_ctx(&parent, "c_batch"),
+            vec![dig(), dig()],
+            Duration::from_millis(10),
+        ),
+    )
+    .await
+    .expect("nested subagents deadlocked with every slot taken")
+    .unwrap();
+    assert_eq!(results.len(), 2);
+    assert_ne!(results[0].subagent_id, results[1].subagent_id);
+    for result in &results {
+        assert_eq!(
+            result.status,
+            SubagentStatus::Completed,
+            "{:?}",
+            result.outcome
+        );
+        let helper = InstanceId::new("helper", result.subagent_id.clone());
+        let leaves = rt.subagents(&helper).await.unwrap();
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].status, SubagentStatus::Completed);
+    }
+    assert_eq!(router.requests_for("LEAF").len(), 2);
+    rt.shutdown().await;
+}
