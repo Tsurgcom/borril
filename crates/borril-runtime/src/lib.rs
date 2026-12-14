@@ -35,7 +35,8 @@ pub use agent_def::{AgentDef, DEFAULT_PORT_ID};
 pub use borril_kernel::{ActiveHours, ClockTime, ProactiveSettings, TimeSettings};
 pub use builder::RuntimeBuilder;
 pub use compaction::{
-    CompactionSummaryOutput, deterministic_fallback_digest, run_compaction_summary,
+    CompactionReport, CompactionStatus, CompactionSummaryOutput, deterministic_fallback_digest,
+    run_compaction_summary,
 };
 pub use context::ActorContext;
 pub use events::{AgentEvent, GapChannel, SequencedAgentEvent, ToolProgress};

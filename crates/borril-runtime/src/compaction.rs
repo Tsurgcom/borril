@@ -9,6 +9,33 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+/// How a compaction requested with [`BorrilRuntime::compact`](crate::BorrilRuntime::compact) ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionStatus {
+    /// The older history was replaced by a summary.
+    Compacted,
+    /// The history is too short to cut: everything is within the recent turns that stay verbatim.
+    NothingToCompact,
+    /// The summary could not be written; the history is unchanged.
+    Failed,
+}
+
+/// The result of a requested compaction.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompactionReport {
+    /// How the request ended.
+    pub status: CompactionStatus,
+    /// `true` when a summary was already being written and the request waited for it instead
+    /// of starting a second one; the request's instructions were not used then.
+    pub joined: bool,
+    /// The history sequence number the summary covers, after the request finished.
+    pub checkpoint_seq: u64,
+    /// Why the summary failed, when `status` is `Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 const COMPACTION_SYSTEM_PROMPT: &str = "\
 You are a context compaction summarizer. Condense the prior conversation history into a concise, \
 factual handoff summary that allows the agent to seamlessly continue its work. \
@@ -148,6 +175,7 @@ pub async fn run_compaction_summary(
     context_window: Option<u32>,
     entries_to_summarize: &[FrameEntry],
     previous_summary: Option<&str>,
+    instructions: Option<&str>,
     cancel: CancellationToken,
 ) -> CompactionSummaryOutput {
     let provider_id = provider.id().to_string();
@@ -161,7 +189,11 @@ pub async fn run_compaction_summary(
         if cancel.is_cancelled() {
             break;
         }
-        let prompt_body = render_compaction_prompt_capped(slice, previous_summary, prompt_cap);
+        let mut prompt_body = render_compaction_prompt_capped(slice, previous_summary, prompt_cap);
+        if let Some(extra) = instructions {
+            prompt_body.push_str("\n\nThe user asked for this summary with these instructions: ");
+            prompt_body.push_str(extra);
+        }
         let estimated_input_tokens = (prompt_body.len() as u32).div_ceil(4).saturating_add(64);
         let request = ProjectedRequest {
             layer1_persona: COMPACTION_SYSTEM_PROMPT.to_string(),
@@ -537,6 +569,7 @@ mod tests {
             None,
             &sample_entries(),
             None,
+            None,
             CancellationToken::new(),
         )
         .await;
@@ -571,6 +604,7 @@ mod tests {
             None,
             &sample_entries(),
             Some("Earlier goal: study mechanics."),
+            None,
             CancellationToken::new(),
         )
         .await;

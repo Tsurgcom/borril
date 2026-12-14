@@ -969,6 +969,7 @@ async fn handle_request(
         "instance.delete" => (handle_instance_delete(state, params).await, None),
         "instance.delete_key" => (handle_instance_delete_key(state, params).await, None),
         "instance.export" => (handle_instance_export(state, params).await, None),
+        "instance.compact" => (handle_instance_compact(state, params).await, None),
         "proactive.check" => (handle_proactive_check(state, params).await, None),
         "sandbox.workspace" => (handle_sandbox_workspace(state, params).await, None),
         "subagent.list" => (handle_subagent_list(state, params).await, None),
@@ -2981,12 +2982,35 @@ async fn handle_steer(state: &DaemonState, params: Value) -> Result<Value, RpcEr
     let p: SteerParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
-    state
+    let applied = state
         .runtime
         .steer(&id, p.content)
         .await
         .map_err(|e| RpcError::internal(e.to_string()))?;
-    Ok(json!({ "action": "queued" }))
+    Ok(json!({
+        "action": if applied { "queued" } else { "not_applied" },
+        "applied": applied,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CompactParams {
+    template_id: String,
+    key: String,
+    #[serde(default)]
+    instructions: Option<String>,
+}
+
+async fn handle_instance_compact(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: CompactParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = schedule_instance(&p.template_id, &p.key)?;
+    let report = state
+        .runtime
+        .compact(&id, p.instructions)
+        .await
+        .map_err(erasure_rpc_error)?;
+    serde_json::to_value(&report).map_err(|e| RpcError::internal(e.to_string()))
 }
 
 #[derive(Deserialize)]

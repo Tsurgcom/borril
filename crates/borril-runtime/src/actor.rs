@@ -1,4 +1,7 @@
-use crate::compaction::{CachedCompactionError, run_cached_compaction, run_compaction_summary};
+use crate::compaction::{
+    CachedCompactionError, CompactionReport, CompactionStatus, run_cached_compaction,
+    run_compaction_summary,
+};
 use crate::context::ActorContext;
 use crate::events::{AgentEvent, GapChannel, SequencedAgentEvent, host_event_turn_id};
 use crate::hooks::{
@@ -399,6 +402,20 @@ impl EventSubscription {
     }
 }
 
+pub(crate) type SteerReply = Arc<StdMutex<Option<oneshot::Sender<bool>>>>;
+pub(crate) type CompactReply =
+    Arc<StdMutex<Option<oneshot::Sender<Result<CompactionReport, String>>>>>;
+
+fn take_reply<T>(reply: &Arc<StdMutex<Option<T>>>) -> Option<T> {
+    reply.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+struct CompactWaiter {
+    reply: oneshot::Sender<Result<CompactionReport, String>>,
+    target_seq: u64,
+    joined: bool,
+}
+
 pub enum ActorControlCommand {
     Cancel { reason: CancelReason },
 }
@@ -409,6 +426,12 @@ pub enum ActorCommand {
     },
     Steer {
         steer: SteerMessage,
+        reply: SteerReply,
+        _residency_guard: OwnedRwLockReadGuard<()>,
+    },
+    Compact {
+        instructions: Option<String>,
+        reply: CompactReply,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
     Resume {
@@ -825,6 +848,9 @@ struct ActorExecutionState {
     instance_tainted: bool,
     pending_mailbox_item: Option<crate::store::QueuedMailboxItem>,
     pending_commands: std::collections::VecDeque<ActorCommand>,
+    deferred_compactions: std::collections::VecDeque<ActorCommand>,
+    compact_waiters: Vec<CompactWaiter>,
+    last_background_compaction_error: Option<String>,
     idle_compaction_maybe_stored: bool,
     tool_policies: Option<(u64, Arc<ToolPolicies>)>,
 }
@@ -854,6 +880,9 @@ impl ActorExecutionState {
             instance_tainted: initially_tainted,
             pending_mailbox_item: None,
             pending_commands: std::collections::VecDeque::new(),
+            deferred_compactions: std::collections::VecDeque::new(),
+            compact_waiters: Vec::new(),
+            last_background_compaction_error: None,
             idle_compaction_maybe_stored: true,
             tool_policies: None,
         }
@@ -1074,6 +1103,29 @@ async fn run_instance_actor_inner(
     lease_interval.tick().await;
 
     loop {
+        settle_compact_waiters(&state, &mut exec);
+        if state.active_turn.is_none()
+            && let Some(cmd) = exec.deferred_compactions.pop_front()
+        {
+            if handle_actor_command(
+                cmd,
+                &mut state,
+                &handles,
+                &residency_gate,
+                &kernel_bridge_tx,
+                &internal_tx,
+                &mut exec,
+                &provider_session,
+                &fallback_session,
+                cleanup,
+                &mut cmd_rx,
+            )
+            .await
+            {
+                return;
+            }
+            continue;
+        }
         if let Some(item) = exec.pending_mailbox_item.take()
             && state.active_turn.is_none()
             && state.lifecycle == LifecycleState::Active
@@ -1306,11 +1358,19 @@ async fn run_instance_actor_inner(
             }
             ActorInternalEvent::CompactionTaskDone {
                 turn_id,
-                reason: reason @ (CompactionReason::Background | CompactionReason::Idle),
+                reason:
+                    reason @ (CompactionReason::Background
+                    | CompactionReason::Idle
+                    | CompactionReason::Manual),
                 new_checkpoint_seq,
                 outcome,
             } => {
                 exec.background_compaction_cancel = None;
+                exec.last_background_compaction_error = match &outcome {
+                    CompactionTaskOutcome::Declined { detail }
+                    | CompactionTaskOutcome::Failed { detail } => Some(detail.clone()),
+                    _ => None,
+                };
                 match outcome {
                     CompactionTaskOutcome::Completed { summary, degraded } => {
                         handles.events.emit_agent_event(AgentEvent::Compaction {
@@ -1685,7 +1745,7 @@ async fn handle_actor_command(
             }
             false
         }
-        ActorCommand::Steer { steer, .. } => {
+        ActorCommand::Steer { steer, reply, .. } => {
             if let Some(stream_task) = exec.active_stream.as_ref()
                 && stream_task.output_emitted.load(Ordering::Acquire)
             {
@@ -1696,7 +1756,11 @@ async fn handle_actor_command(
                     },
                 );
             }
+            let applied = state.accepts_steer();
             let effects = borril_kernel::step(state, KernelEvent::SteeringArrived(steer));
+            if let Some(sender) = take_reply(&reply) {
+                let _ = sender.send(applied);
+            }
             sync_live_turn(state, &handles.live_turn, exec.turn_started_ms);
             drive_effects(
                 state,
@@ -1838,6 +1902,86 @@ async fn handle_actor_command(
             )
             .await
         }
+        ActorCommand::Compact {
+            instructions,
+            reply,
+            _residency_guard,
+        } => {
+            if state.lifecycle == LifecycleState::Suspended {
+                if let Some(sender) = take_reply(&reply) {
+                    let _ = sender.send(Err(
+                        "the instance is suspended on an interaction; resolve it first".into(),
+                    ));
+                }
+                return false;
+            }
+            if let Some(bg) = state.background_compaction.as_ref() {
+                if let Some(sender) = take_reply(&reply) {
+                    exec.compact_waiters.push(CompactWaiter {
+                        reply: sender,
+                        target_seq: bg.new_checkpoint_seq,
+                        joined: true,
+                    });
+                }
+                return false;
+            }
+            if state.active_turn.is_some() {
+                exec.deferred_compactions.push_back(ActorCommand::Compact {
+                    instructions,
+                    reply,
+                    _residency_guard,
+                });
+                return false;
+            }
+            let Some(sender) = take_reply(&reply) else {
+                return false;
+            };
+            let Some(port_id) = state.template.ports.first().map(|p| p.id.clone()) else {
+                let _ = sender.send(Err("the template has no input port".into()));
+                return false;
+            };
+            exec.last_background_compaction_error = None;
+            let effects = borril_kernel::step(
+                state,
+                KernelEvent::CompactRequested {
+                    port_id,
+                    use_fallback: false,
+                    instructions,
+                },
+            );
+            match state.background_compaction.as_ref() {
+                Some(bg) if bg.reason == CompactionReason::Manual && bg.summary.is_none() => {
+                    exec.compact_waiters.push(CompactWaiter {
+                        reply: sender,
+                        target_seq: bg.new_checkpoint_seq,
+                        joined: false,
+                    });
+                }
+                _ => {
+                    let _ = sender.send(Ok(CompactionReport {
+                        status: CompactionStatus::NothingToCompact,
+                        joined: false,
+                        checkpoint_seq: state.checkpoint_seq,
+                        detail: None,
+                    }));
+                }
+            }
+            drive_effects(
+                state,
+                effects,
+                handles,
+                residency_gate,
+                kernel_bridge_tx,
+                internal_tx,
+                exec,
+                provider_session,
+                fallback_session,
+                cleanup,
+                cmd_rx,
+                false,
+            )
+            .await
+        }
         ActorCommand::RecordProactiveFailure {
             check_id,
             error,
@@ -1927,6 +2071,34 @@ async fn handle_actor_command(
             });
             false
         }
+    }
+}
+
+fn settle_compact_waiters(state: &InstanceState, exec: &mut ActorExecutionState) {
+    if exec.compact_waiters.is_empty() || state.background_compaction.is_some() {
+        return;
+    }
+    for waiter in exec.compact_waiters.drain(..) {
+        let report = if state.checkpoint_seq >= waiter.target_seq {
+            CompactionReport {
+                status: CompactionStatus::Compacted,
+                joined: waiter.joined,
+                checkpoint_seq: state.checkpoint_seq,
+                detail: None,
+            }
+        } else {
+            CompactionReport {
+                status: CompactionStatus::Failed,
+                joined: waiter.joined,
+                checkpoint_seq: state.checkpoint_seq,
+                detail: Some(
+                    exec.last_background_compaction_error
+                        .clone()
+                        .unwrap_or_else(|| "the summary was discarded".into()),
+                ),
+            }
+        };
+        let _ = waiter.reply.send(Ok(report));
     }
 }
 
@@ -2375,6 +2547,7 @@ async fn drive_effects(
                 new_checkpoint_seq,
                 entries_to_summarize,
                 previous_summary,
+                instructions,
                 request,
                 use_fallback,
                 thinking_floor_seq,
@@ -2384,7 +2557,7 @@ async fn drive_effects(
                 let idle = reason == CompactionReason::Idle;
                 let background = matches!(
                     reason,
-                    CompactionReason::Background | CompactionReason::Idle
+                    CompactionReason::Background | CompactionReason::Idle | CompactionReason::Manual
                 );
                 let slot = if background {
                     &mut exec.background_compaction_cancel
@@ -2571,6 +2744,7 @@ async fn drive_effects(
                                             Some(transcript_window),
                                             &entries_to_summarize,
                                             previous_summary.as_deref(),
+                                            instructions.as_deref(),
                                             compact_cancel.clone(),
                                         )
                                         .await;
@@ -2590,6 +2764,7 @@ async fn drive_effects(
                                                     Some(window),
                                                     &entries_to_summarize,
                                                     previous_summary.as_deref(),
+                                                    instructions.as_deref(),
                                                     compact_cancel.clone(),
                                                 )
                                                 .await

@@ -399,8 +399,56 @@ impl Session {
         }
     }
 
-    pub async fn steer(&self, message: impl Into<String>) -> Result<(), RuntimeError> {
+    /// Adds a message to the running turn, returning `true` when the model will read it there.
+    ///
+    /// `false` means nothing was added because no turn could read it: send the text as a
+    /// normal message instead. See [`BorrilRuntime::steer`](crate::BorrilRuntime::steer).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the session cannot be loaded.
+    pub async fn steer(&self, message: impl Into<String>) -> Result<bool, RuntimeError> {
         self.runtime.steer(&self.instance_id, message).await
+    }
+
+    /// Replaces the session's older history with a summary now, with optional instructions
+    /// for what the summary keeps.
+    ///
+    /// See [`BorrilRuntime::compact`](crate::BorrilRuntime::compact) for what happens while a
+    /// turn or another summary is running.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the session is suspended on an interaction or cannot be loaded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use borril_runtime::{AgentDef, BorrilRuntime, CompactionStatus};
+    /// # use borril_providers::ScriptedProvider;
+    /// # use std::sync::Arc;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let runtime = BorrilRuntime::builder()
+    ///     .provider(Arc::new(ScriptedProvider::new(
+    ///         "scripted",
+    ///         vec![ScriptedProvider::text("Hello!")],
+    ///     )))
+    ///     .agent(AgentDef::new("assistant").model("scripted/model"))
+    ///     .build()
+    ///     .await?;
+    /// let session = runtime.session("assistant", "user-42");
+    /// session.run("Hi").await?;
+    /// let report = session.compact(Some("keep names".into())).await?;
+    /// assert_eq!(report.status, CompactionStatus::NothingToCompact);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn compact(
+        &self,
+        instructions: Option<String>,
+    ) -> Result<crate::CompactionReport, RuntimeError> {
+        self.runtime.compact(&self.instance_id, instructions).await
     }
 
     pub async fn cancel(&self) {

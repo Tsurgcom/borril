@@ -4,6 +4,7 @@ use crate::actor::{
     build_instance_state, fresh_turn_tree_budget, now_epoch_ms, run_instance_actor,
 };
 use crate::builder::RuntimeBuilder;
+use crate::compaction::CompactionReport;
 use crate::context::ActorContext;
 use crate::events::AgentEvent;
 use crate::hooks::{HookHandler, HookSlot};
@@ -2265,13 +2266,26 @@ impl BorrilRuntime {
         Ok((turn_id, agent_events))
     }
 
+    /// Adds a message to the running turn, returning `true` when the model will read it there.
+    ///
+    /// A steer reaches the turn's next model call. A steer that arrives once the final answer
+    /// is streaming makes the turn continue with one more call that reads it. `false` means
+    /// nothing was added: no turn is running, the turn is suspended on an interaction (one
+    /// whose steer policy is cancel is cancelled), or the turn is already committing. Send the
+    /// text as a normal message then.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the instance cannot be loaded.
     pub async fn steer(
         &self,
         instance_id: &InstanceId,
         content: impl Into<String>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         let content = content.into();
         let ts = now_epoch_ms();
+        let (tx, rx) = oneshot::channel();
+        let reply: crate::actor::SteerReply = Arc::new(StdMutex::new(Some(tx)));
         let _ = self
             .inner
             .send_command_with_retry(instance_id, move |guard| ActorCommand::Steer {
@@ -2279,10 +2293,48 @@ impl BorrilRuntime {
                     content: content.clone(),
                     timestamp_ms: ts,
                 },
+                reply: reply.clone(),
                 _residency_guard: guard,
             })
             .await?;
-        Ok(())
+        Ok(rx.await.unwrap_or(false))
+    }
+
+    /// Replaces the instance's older history with a summary now, instead of waiting for the
+    /// context to fill.
+    ///
+    /// `instructions` are added to the summary prompt, for example what to keep. The recent
+    /// turns stay verbatim, as with automatic compaction. If a turn is running, the summary
+    /// starts when it ends. If a summary is already being written, the request waits for that
+    /// one (`joined` in the report) and never starts a second.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the instance is suspended on an interaction, cannot be loaded, or is
+    /// unloaded before the summary finishes.
+    pub async fn compact(
+        &self,
+        instance_id: &InstanceId,
+        instructions: Option<String>,
+    ) -> Result<CompactionReport, RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        let reply: crate::actor::CompactReply = Arc::new(StdMutex::new(Some(tx)));
+        let _ = self
+            .inner
+            .send_command_with_retry(instance_id, move |guard| ActorCommand::Compact {
+                instructions: instructions.clone(),
+                reply: reply.clone(),
+                _residency_guard: guard,
+            })
+            .await?;
+        match rx.await {
+            Ok(Ok(report)) => Ok(report),
+            Ok(Err(detail)) => Err(RuntimeError::Validation(detail)),
+            Err(_) => Err(RuntimeError::Validation(format!(
+                "instance '{}' was unloaded before the compaction finished",
+                instance_id.canonical()
+            ))),
+        }
     }
 
     pub async fn cancel(&self, instance_id: &InstanceId, scope: CancelScope) {

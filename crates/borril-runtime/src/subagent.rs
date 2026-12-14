@@ -2107,6 +2107,7 @@ impl ChildLoop {
                     new_checkpoint_seq,
                     entries_to_summarize,
                     previous_summary,
+                    instructions: _,
                     request,
                     use_fallback,
                     thinking_floor_seq,
@@ -2460,6 +2461,7 @@ impl ChildLoop {
                     Some(window),
                     &entries_to_summarize,
                     previous_summary.as_deref(),
+                    None,
                     self.driver.cancel.child_token(),
                 )
                 .await
