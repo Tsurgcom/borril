@@ -347,6 +347,7 @@ pub mod abi {
     }
 
     pub fn alloc(len: i32) -> i32 {
+        install_panic_hook();
         if len <= 0 {
             return 0;
         }
