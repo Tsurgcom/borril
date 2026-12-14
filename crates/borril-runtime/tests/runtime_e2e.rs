@@ -174,7 +174,13 @@ async fn wait_for_turn_finished(rx: &mut EventSubscription) -> (String, TurnOutc
 
 #[tokio::test]
 async fn e2e_streaming_fence_scrubber_and_zero_ram_hibernation() {
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    streaming_fence_scrubber_and_zero_ram_hibernation(Arc::new(
+        SqliteStore::open_in_memory().unwrap(),
+    ))
+    .await;
+}
+
+async fn streaming_fence_scrubber_and_zero_ram_hibernation(store: Arc<dyn BorrilStore>) {
     let provider = Arc::new(ScriptedProvider::new(
         "scripted",
         vec![
@@ -486,7 +492,13 @@ async fn e2e_port_verifier_gate_retries_with_stream_reset_then_passes() {
 
 #[tokio::test]
 async fn e2e_boot_crash_reaper_and_isolated_fts5_vault_with_citation_boost() {
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    boot_crash_reaper_and_isolated_vault_with_citation_boost(Arc::new(
+        SqliteStore::open_in_memory().unwrap(),
+    ))
+    .await;
+}
+
+async fn boot_crash_reaper_and_isolated_vault_with_citation_boost(store: Arc<dyn BorrilStore>) {
     let id_a = InstanceId::new("tutor", "alice:physics");
     let id_b = InstanceId::new("tutor", "bob:physics");
 
@@ -1268,7 +1280,50 @@ async fn e2e_subagent_batch_prefix_cache_gate_staggers_siblings_until_leader_ttf
 
 #[tokio::test]
 async fn e2e_concurrent_cold_hydration_and_idempotent_dispatch_never_fail() {
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    concurrent_cold_hydration_and_idempotent_dispatch_never_fail(Arc::new(
+        SqliteStore::open_in_memory().unwrap(),
+    ))
+    .await;
+}
+
+#[cfg(feature = "postgres")]
+mod pg_support;
+
+#[cfg(feature = "postgres")]
+mod on_postgres {
+    use super::*;
+
+    async fn with_postgres<F, Fut>(scenario: F)
+    where
+        F: FnOnce(Arc<dyn BorrilStore>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let Some(url) = super::pg_support::url() else {
+            return;
+        };
+        let schema = super::pg_support::PgSchema::new(&url);
+        scenario(Arc::new(schema.open().await)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e2e_postgres_streaming_turns_hibernate_and_rehydrate() {
+        with_postgres(streaming_fence_scrubber_and_zero_ram_hibernation).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e2e_postgres_boot_reaper_and_vault_recall() {
+        with_postgres(boot_crash_reaper_and_isolated_vault_with_citation_boost).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e2e_postgres_concurrent_cold_hydration_and_idempotent_dispatch() {
+        with_postgres(concurrent_cold_hydration_and_idempotent_dispatch_never_fail).await;
+    }
+}
+
+async fn concurrent_cold_hydration_and_idempotent_dispatch_never_fail(
+    store: Arc<dyn BorrilStore>,
+) {
     let scripts: Vec<Vec<ProviderEvent>> = (0..8)
         .map(|i| {
             vec![
