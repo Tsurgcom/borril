@@ -559,6 +559,7 @@ struct ActiveTier {
     tokens: usize,
     token_delay: Duration,
     waves: usize,
+    sync: SqliteSynchronous,
 }
 
 async fn active_tier(cfg: ActiveTier) -> Res<Value> {
@@ -576,7 +577,7 @@ async fn active_tier(cfg: ActiveTier) -> Res<Value> {
         provider.clone(),
         agent,
         Duration::from_secs(60),
-        SqliteSynchronous::default(),
+        cfg.sync,
     )
     .await?;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -645,6 +646,7 @@ async fn active_tier(cfg: ActiveTier) -> Res<Value> {
     Ok(json!({
         "turns": timings.len(),
         "width": cfg.width,
+        "synchronous": cfg.sync.as_pragma_str(),
         "tokens_per_turn": cfg.tokens,
         "simulated_provider_ms_per_turn": round(provider_ms),
         "aborted": aborted,
@@ -726,61 +728,438 @@ async fn long_conversation(turns: usize) -> Res<Value> {
     };
     let first = avg(&per_turn[..fifth]);
     let last = avg(&per_turn[per_turn.len() - fifth..]);
+    let fifths: Vec<Value> = per_turn
+        .chunks(fifth)
+        .map(|chunk| {
+            let (cpu, wchar, rss) = avg(chunk);
+            json!({ "cpu_ms_per_turn": cpu, "wchar_per_turn": wchar, "max_rss_mb": rss })
+        })
+        .collect();
     Ok(json!({
         "turns": per_turn.len(),
         "compactions": compactions,
         "frame_entries": info.frame_entry_count,
-        "first_fifth": { "cpu_ms_per_turn": first.0, "wchar_per_turn": first.1, "rss_mb": first.2 },
-        "last_fifth": { "cpu_ms_per_turn": last.0, "wchar_per_turn": last.1, "rss_mb": last.2 },
+        "by_fifth": fifths,
         "cpu_growth_ratio": round(last.0 / first.0.max(0.01)),
         "wchar_growth_ratio": round(last.1 / first.1.max(1.0)),
         "files": store_files(&db),
     }))
 }
 
-async fn run_sweep(full: bool) -> Res<Value> {
+#[derive(Default)]
+struct WireState {
+    responses: std::collections::HashMap<u64, Value>,
+    started: std::collections::HashMap<String, Instant>,
+    finished: std::collections::HashMap<String, (Instant, bool)>,
+    closed: bool,
+}
+
+struct WireHost {
+    stdin: Mutex<std::process::ChildStdin>,
+    state: Mutex<WireState>,
+    changed: std::sync::Condvar,
+    next_id: AtomicU64,
+}
+
+impl WireHost {
+    fn send(&self, method: &str, params: Value) -> Res<u64> {
+        use std::io::Write;
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let body = serde_json::to_vec(
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        )?;
+        let mut stdin = self.stdin.lock().unwrap();
+        stdin.write_all(&(body.len() as u32).to_be_bytes())?;
+        stdin.write_all(&body)?;
+        stdin.flush()?;
+        Ok(id)
+    }
+
+    fn call(&self, method: &str, params: Value) -> Res<Value> {
+        let id = self.send(method, params)?;
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(reply) = state.responses.remove(&id) {
+                return match reply.get("error") {
+                    Some(error) => Err(format!("{method}: {error}").into()),
+                    None => Ok(reply["result"].clone()),
+                };
+            }
+            if state.closed {
+                return Err(format!("{method}: daemon closed the connection").into());
+            }
+            state = self
+                .changed
+                .wait_timeout(state, Duration::from_secs(1))
+                .unwrap()
+                .0;
+        }
+    }
+
+    fn wait_turn(&self, turn_id: &str) -> Res<(Option<Instant>, Instant)> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some((done, ok)) = state.finished.remove(turn_id) {
+                if !ok {
+                    return Err(format!("turn {turn_id} did not complete").into());
+                }
+                return Ok((state.started.remove(turn_id), done));
+            }
+            if state.closed {
+                return Err("daemon closed the connection".into());
+            }
+            state = self
+                .changed
+                .wait_timeout(state, Duration::from_secs(1))
+                .unwrap()
+                .0;
+        }
+    }
+
+    fn read_loop(&self, mut stdout: std::process::ChildStdout) {
+        use std::io::Read;
+        loop {
+            let mut len = [0u8; 4];
+            if stdout.read_exact(&mut len).is_err() {
+                break;
+            }
+            let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+            if stdout.read_exact(&mut body).is_err() {
+                break;
+            }
+            let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+                continue;
+            };
+            let now = Instant::now();
+            let mut state = self.state.lock().unwrap();
+            if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+                state.responses.insert(id, msg);
+            } else if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                let turn_id = msg["params"]["turn_id"].as_str().unwrap_or("").to_string();
+                match method {
+                    "turn.started" => {
+                        state.started.insert(turn_id, now);
+                    }
+                    "turn.completed" => {
+                        state.finished.insert(turn_id, (now, true));
+                    }
+                    "turn.failed" | "turn.gate_failed" | "turn.suspended" => {
+                        state.finished.insert(turn_id, (now, false));
+                    }
+                    _ => continue,
+                }
+            }
+            drop(state);
+            self.changed.notify_all();
+        }
+        self.state.lock().unwrap().closed = true;
+        self.changed.notify_all();
+    }
+}
+
+fn proc_status_kb(pid: u32, key: &str) -> u64 {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix(key))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn proc_wchar(pid: u32) -> u64 {
+    fs::read_to_string(format!("/proc/{pid}/io"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("wchar:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn borrild_path() -> Res<PathBuf> {
+    if let Some(path) = env::var_os("BORRILD") {
+        return Ok(PathBuf::from(path));
+    }
+    let exe = env::current_exe()?;
+    let path = exe
+        .parent()
+        .and_then(Path::parent)
+        .map(|dir| dir.join("borrild"))
+        .ok_or("cannot locate borrild")?;
+    if !path.exists() {
+        return Err(format!("{} is missing; build it or set BORRILD", path.display()).into());
+    }
+    Ok(path)
+}
+
+fn latency_summary(mut queue: Vec<f64>, mut total: Vec<f64>, elapsed: f64) -> Value {
+    queue.sort_by(f64::total_cmp);
+    total.sort_by(f64::total_cmp);
+    json!({
+        "turns": total.len(),
+        "throughput_turns_per_s": round(total.len() as f64 / elapsed),
+        "queue_delay_ms": { "p50": percentile(&queue, 50), "p99": percentile(&queue, 99) },
+        "turn_ms": { "p50": percentile(&total, 50), "p99": percentile(&total, 99) },
+    })
+}
+
+fn daemon_run(db: &Path, turns: usize, width: usize) -> Res<Value> {
+    let mut child = Command::new(borrild_path()?)
+        .arg("--stdio")
+        .arg("--db")
+        .arg(db)
+        .arg("--log-level")
+        .arg("error")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    let host = Arc::new(WireHost {
+        stdin: Mutex::new(child.stdin.take().ok_or("no stdin")?),
+        state: Mutex::new(WireState::default()),
+        changed: std::sync::Condvar::new(),
+        next_id: AtomicU64::new(1),
+    });
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let reader = {
+        let host = host.clone();
+        std::thread::spawn(move || host.read_loop(stdout))
+    };
+    let result = (|| -> Res<Value> {
+        host.call(
+            "host.hello",
+            json!({
+                "protocol_version": "0.3",
+                "min_protocol_version": "0.1",
+                "max_protocol_version": "0.3",
+                "host_id": "scale-sweep",
+                "role": "host",
+            }),
+        )?;
+        host.call(
+            "registry.register_provider",
+            json!({
+                "id": "probe",
+                "kind": "scripted",
+                "replies": vec![json!({ "text": REPLY_TEXT }); turns],
+            }),
+        )?;
+        host.call(
+            "registry.register_template",
+            json!({
+                "id": "wire",
+                "version": "1",
+                "persona": "probe",
+                "model_policy": { "primary": { "provider": "probe", "model": "scripted" } },
+                "budget_policy": {
+                    "max_steps_per_turn": 20,
+                    "max_model_retries": 3,
+                    "max_context_tokens": 128_000,
+                    "idle_evict_ms": 500,
+                },
+                "ports": [{
+                    "id": "main",
+                    "output_schema": null,
+                    "stream_mode": "LiveText",
+                    "has_verifier_gate": false,
+                    "max_gate_retries": 0,
+                }],
+            }),
+        )?;
+        let cpu_before = proc_cpu_ms(&format!("/proc/{pid}/stat"));
+        let host_cpu_before = proc_cpu_ms("/proc/self/stat");
+        let wchar_before = proc_wchar(pid);
+        let next = Arc::new(AtomicU64::new(0));
+        let timings: Arc<Mutex<Vec<(f64, f64)>>> = Arc::default();
+        let failure: Arc<Mutex<Option<String>>> = Arc::default();
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..width {
+                let (host, next, timings, failure) = (&host, &next, &timings, &failure);
+                scope.spawn(move || {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::SeqCst) as usize;
+                        if index >= turns {
+                            break;
+                        }
+                        let sent = Instant::now();
+                        let run = host
+                            .call(
+                                "instance.dispatch",
+                                json!({
+                                    "instance_id": format!("wire:w{index}"),
+                                    "port_id": "main",
+                                    "payload": { "message": INPUT },
+                                }),
+                            )
+                            .and_then(|reply| {
+                                let turn_id = reply["turn_id"].as_str().unwrap_or("").to_string();
+                                host.wait_turn(&turn_id)
+                            });
+                        match run {
+                            Ok((first, done)) => {
+                                let total = (done - sent).as_secs_f64() * 1000.0;
+                                let queue = first.map(|f| (f - sent).as_secs_f64() * 1000.0);
+                                timings
+                                    .lock()
+                                    .unwrap()
+                                    .push((queue.unwrap_or(total), total));
+                            }
+                            Err(e) => {
+                                *failure.lock().unwrap() = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(error) = failure.lock().unwrap().take() {
+            return Err(error.into());
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        let timings = timings.lock().unwrap().clone();
+        let done = timings.len().max(1) as f64;
+        let mut summary = latency_summary(
+            timings.iter().map(|t| t.0).collect(),
+            timings.iter().map(|t| t.1).collect(),
+            elapsed,
+        );
+        summary["daemon_cpu_ms_per_turn"] = json!(round(
+            (proc_cpu_ms(&format!("/proc/{pid}/stat")) - cpu_before) / done
+        ));
+        summary["host_cpu_ms_per_turn"] = json!(round(
+            (proc_cpu_ms("/proc/self/stat") - host_cpu_before) / done
+        ));
+        summary["daemon_wchar_per_turn"] = json!((proc_wchar(pid) - wchar_before) / done as u64);
+        summary["daemon_rss_mb"] = json!(mb(proc_status_kb(pid, "VmRSS:")));
+        summary["daemon_peak_rss_mb"] = json!(mb(proc_status_kb(pid, "VmHWM:")));
+        Ok(summary)
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+    result
+}
+
+const REPLY_TEXT: &str = "probe completed";
+
+async fn embedded_run(db: &Path, turns: usize, width: usize) -> Res<Value> {
+    let provider = ScriptedProvider::new("probe", vec![ScriptedProvider::text(REPLY_TEXT); turns])
+        .without_recording();
+    let agent = AgentDef::new("wire")
+        .model("probe/scripted")
+        .idle_evict(Duration::from_millis(500));
+    let rt = runtime(
+        db,
+        provider,
+        agent,
+        Duration::from_secs(60),
+        SqliteSynchronous::default(),
+    )
+    .await?;
+    let before = Snap::take();
+    let started = Instant::now();
+    let results = stream::iter(0..turns)
+        .map(|i| drive_turn(&rt, "wire", format!("w{i}")))
+        .buffer_unordered(width)
+        .collect::<Vec<_>>()
+        .await;
+    let elapsed = started.elapsed().as_secs_f64();
+    let after = Snap::take();
+    rt.shutdown().await;
+    let mut queue = Vec::new();
+    let mut total = Vec::new();
+    for r in results {
+        let t = r?;
+        queue.push(t.queue_ms);
+        total.push(t.total_ms);
+    }
+    let mut summary = latency_summary(queue, total, elapsed);
+    summary["cpu_ms_per_turn"] = json!(round((after.cpu_ms - before.cpu_ms) / turns as f64));
+    summary["wchar_per_turn"] = json!((after.wchar - before.wchar) / turns as u64);
+    Ok(summary)
+}
+
+async fn daemon_tier(turns: usize, width: usize) -> Res<Value> {
+    let embedded = {
+        let scratch = Scratch::new("embedded")?;
+        embedded_run(&scratch.db(), turns, width).await?
+    };
+    let scratch = Scratch::new("daemon")?;
+    let db = scratch.db();
+    let daemon = tokio::task::spawn_blocking(move || {
+        daemon_run(&db, turns, width).map_err(|e| e.to_string())
+    })
+    .await??;
+    Ok(json!({ "width": width, "embedded": embedded, "daemon_stdio": daemon }))
+}
+
+fn outcome(result: Res<Value>) -> Value {
+    result.unwrap_or_else(|e| json!({ "error": e.to_string() }))
+}
+
+async fn run_sweep(full: bool, tiers: &str) -> Res<Value> {
+    let on = |tier: &str| tiers == "all" || tiers.split(',').any(|t| t == tier);
     let mut report = serde_json::Map::new();
     report.insert("mode".into(), json!(if full { "full" } else { "smoke" }));
     report.insert("calibration".into(), calibrate()?);
     let mut skipped = Vec::new();
 
-    let writes = WritesTier {
-        instances: if full { 200 } else { 20 },
-        lease: Duration::from_secs(if full { 60 } else { 3 }),
-        idle_window: Duration::from_secs(if full { 65 } else { 10 }),
-        waves: 2,
-    };
-    match preflight("writes", 200) {
-        Some(reason) => skipped.push(reason),
-        None => {
-            report.insert("writes".into(), writes_tier(writes).await?);
+    if on("writes") {
+        let writes = WritesTier {
+            instances: if full { 200 } else { 20 },
+            lease: Duration::from_secs(if full { 60 } else { 3 }),
+            idle_window: Duration::from_secs(if full { 65 } else { 10 }),
+            waves: 2,
+        };
+        match preflight("writes", 200) {
+            Some(reason) => skipped.push(reason),
+            None => {
+                report.insert("writes".into(), outcome(writes_tier(writes).await));
+            }
         }
     }
 
-    let idle_tiers: &[usize] = if full {
-        &[1_000, 10_000, 100_000]
-    } else {
-        &[1_000]
-    };
-    report.insert(
-        "idle_fleet".into(),
-        idle_fleet(idle_tiers, if full { 30 } else { 5 }).await?,
-    );
+    if on("idle") {
+        let idle_tiers: &[usize] = if full {
+            &[1_000, 10_000, 100_000]
+        } else {
+            &[1_000]
+        };
+        report.insert(
+            "idle_fleet".into(),
+            outcome(idle_fleet(idle_tiers, if full { 30 } else { 5 }).await),
+        );
+    }
 
-    let active: Vec<(usize, usize)> = if full {
+    if on("daemon") {
+        report.insert(
+            "daemon".into(),
+            outcome(daemon_tier(if full { 1_000 } else { 100 }, 16).await),
+        );
+    }
+
+    let active: Vec<(usize, usize, SqliteSynchronous)> = if !on("active") {
+        Vec::new()
+    } else if full {
         vec![
-            (100, 16),
-            (1_000, 16),
-            (1_000, 64),
-            (1_000, 256),
-            (10_000, 64),
-            (10_000, 256),
+            (100, 16, SqliteSynchronous::Full),
+            (1_000, 16, SqliteSynchronous::Full),
+            (1_000, 64, SqliteSynchronous::Full),
+            (1_000, 256, SqliteSynchronous::Full),
+            (1_000, 256, SqliteSynchronous::Normal),
+            (10_000, 256, SqliteSynchronous::Full),
         ]
     } else {
-        vec![(100, 8), (100, 32)]
+        vec![
+            (100, 8, SqliteSynchronous::Full),
+            (100, 32, SqliteSynchronous::Full),
+            (100, 32, SqliteSynchronous::Normal),
+        ]
     };
     let mut active_out = Vec::new();
-    for (turns, width) in active {
+    for (turns, width, sync) in active {
         if let Some(reason) = preflight(&format!("active {turns}x{width}"), 500) {
             skipped.push(reason);
             break;
@@ -789,26 +1168,29 @@ async fn run_sweep(full: bool) -> Res<Value> {
             skipped.push(format!("active {turns}x{width}: rss limit"));
             break;
         }
-        active_out.push(
+        active_out.push(outcome(
             active_tier(ActiveTier {
                 turns,
                 width,
                 tokens: 100,
                 token_delay: Duration::from_millis(5),
                 waves: 4,
+                sync,
             })
-            .await?,
-        );
+            .await,
+        ));
     }
     report.insert("active".into(), Value::Array(active_out));
 
-    match preflight("long conversation", 200) {
-        Some(reason) => skipped.push(reason),
-        None => {
-            report.insert(
-                "long_conversation".into(),
-                long_conversation(if full { 200 } else { 40 }).await?,
-            );
+    if on("long") {
+        match preflight("long conversation", 200) {
+            Some(reason) => skipped.push(reason),
+            None => {
+                report.insert(
+                    "long_conversation".into(),
+                    outcome(long_conversation(if full { 300 } else { 40 }).await),
+                );
+            }
         }
     }
     report.insert("skipped".into(), json!(skipped));
@@ -835,8 +1217,14 @@ fn main() -> Res<()> {
         println!("{}", serde_json::to_string(&report)?);
         return Ok(());
     }
-    let [mode, scratch] = args.as_slice() else {
-        return Err("usage: scale_sweep smoke|full SCRATCH_DIR".into());
+    let (mode, scratch, tiers) = match args.as_slice() {
+        [mode, scratch] => (mode, scratch, "all"),
+        [mode, scratch, tiers] => (mode, scratch, tiers.as_str()),
+        _ => {
+            return Err(
+                "usage: scale_sweep smoke|full SCRATCH_DIR [writes,idle,daemon,active,long]".into(),
+            );
+        }
     };
     let full = match mode.as_str() {
         "smoke" => false,
@@ -849,7 +1237,7 @@ fn main() -> Res<()> {
         .set(scratch.clone())
         .map_err(|_| "scratch root set twice")?;
     start_watchdog();
-    let result = rt.block_on(run_sweep(full));
+    let result = rt.block_on(run_sweep(full, tiers));
     let _ = fs::remove_dir_all(&scratch);
     println!("{}", serde_json::to_string_pretty(&result?)?);
     Ok(())

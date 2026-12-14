@@ -139,6 +139,12 @@ Undo restores, reverts or leaves alone each part of the instance's state:
 
 Hidden entries stay stored. `history` leaves them out, `export` includes them marked as hidden, and deleting the instance erases them with everything else. Subscribers get `TurnsUndone` or `TurnsRedone` with the affected turns, and event cursors stay valid. After a crash, replaying the markers in the stored log rebuilds the head and the redo stack.
 
+## Writes scale with new data, and hibernated agents write nothing
+
+Each durable step appends rows for what it adds and updates the instance row's small counters, never anything proportional to the history, the summary or the baselines. Streamed text, reasoning and tool progress stay in memory and reach the store only as the entry that ends the step. A hibernated instance writes nothing: sweepers only read until something is due. A resident instance's only write without new data is its lease, renewed when a third of it has run out, and a commit that already renewed it skips the timer. A resident instance keeps in memory only the entries a reload would read, those from the checkpoint on.
+
+A harness that rewrites a log per appended chunk turns a long streamed tool run into gigabytes of writes, and at fleet scale a write per idle agent per tick costs more than the work itself. Extending the lease on every commit moved its index entry and added a page to each step. A per-instance lease still costs one small write per resident agent every third of the lease; a heartbeat per process instead of per instance would remove it, but it changes how a takeover proves the owner is gone. Entries before the checkpoint are already summarized and kept in the store, so holding them in memory only made a long-lived resident agent grow and scan more on every step. The scale sweep example in `borril-eval` measures bytes written per turn and per idle minute, memory and CPU, and `disk_writes.rs` keeps the per-turn page budget and the silent idle fleet in the test suite.
+
 ## The model never owns the truth
 
 Memory has three lanes. Host truth is read-only data supplied by the application and sent as diffs. The core profile is a small typed record the model may patch within fixed bounds. The vault is searchable long-term history. Memories recalled from it are appended to the log just before the message they were recalled for, marked as untrusted reference notes.
