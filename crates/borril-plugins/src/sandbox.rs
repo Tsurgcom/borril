@@ -1,24 +1,35 @@
+mod limits;
+mod workspace;
+
+pub use limits::SandboxLimits;
+pub use workspace::{SweepReport, WorkspaceLease};
+
 use borril_kernel::{InstanceId, TrustLevel};
 use borril_runtime::{Plugin, PluginRegistrar, ToolCx, ToolError, tool_fn};
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
+use limits::{
+    CGROUP_FAILED, CommandCgroup, HostLimits, LIMITS_FAILED, SETUP_FAILED_EXIT, cgroup_join_script,
+    check_cgroup_parent, diagnose, diagnoses_json, format_bytes,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::{Duration, SystemTime};
 use tokio::sync::OnceCell;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(25);
 const DEFAULT_MAX_OUTPUT: usize = 32 * 1024;
+const DEFAULT_QUOTA: u64 = 1 << 30;
+const DEFAULT_EXPIRY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024;
@@ -63,7 +74,11 @@ const NETWORK_FILES: &[&str] = &[
 /// cancelled. If `bwrap` is missing or can't create namespaces, `bash` fails with an error
 /// saying what to fix; it never runs a command unsandboxed.
 ///
-/// The sandbox does not limit memory, CPU, disk use or process count.
+/// Each command runs under [`SandboxLimits`], and a result says which limit a command
+/// likely ran into. A workspace has a size quota, 1 GiB by default, and a workspace nobody
+/// has used for 7 days is removed by
+/// [`sweep_expired_workspaces`](Self::sweep_expired_workspaces), which `borrild` runs
+/// periodically. Calls hold a [`WorkspaceLease`], so a sweep never removes a workspace in use.
 ///
 /// # Examples
 ///
@@ -86,12 +101,17 @@ pub struct SandboxPlugin {
 
 #[derive(Clone, Debug)]
 struct SandboxConfig {
+    name: String,
     root: PathBuf,
     network: bool,
     bwrap: PathBuf,
     timeout: Duration,
     max_output: usize,
     read_only_paths: Vec<PathBuf>,
+    limits: SandboxLimits,
+    cgroup: Option<PathBuf>,
+    quota: Option<u64>,
+    expiry: Option<Duration>,
 }
 
 impl SandboxPlugin {
@@ -99,14 +119,48 @@ impl SandboxPlugin {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             config: SandboxConfig {
+                name: "sandbox".into(),
                 root: root.into(),
                 network: false,
                 bwrap: PathBuf::from("bwrap"),
                 timeout: DEFAULT_TIMEOUT,
                 max_output: DEFAULT_MAX_OUTPUT,
                 read_only_paths: Vec::new(),
+                limits: SandboxLimits::default(),
+                cgroup: None,
+                quota: Some(DEFAULT_QUOTA),
+                expiry: Some(DEFAULT_EXPIRY),
             },
         }
+    }
+
+    /// Registers the plugin under another name than `sandbox`.
+    ///
+    /// Use it to offer differently configured sandboxes side by side, such as one with the
+    /// network on that only some agents enable. Variants with the same root share the
+    /// workspaces, so an agent keeps its files when it switches between them. An agent can
+    /// enable only one of them, since their tools have the same names.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_plugins::SandboxPlugin;
+    /// use borril_runtime::prelude::*;
+    ///
+    /// let root = "/var/lib/my-app/sandbox";
+    /// let builder = BorrilRuntime::builder()
+    ///     .plugin(SandboxPlugin::new(root))
+    ///     .plugin(SandboxPlugin::new(root).named("sandbox-net").network(true))
+    ///     .agent(AgentDef::new("coder").model("anthropic/claude-sonnet-5-5").plugin("sandbox"))
+    ///     .agent(
+    ///         AgentDef::new("researcher")
+    ///             .model("anthropic/claude-sonnet-5-5")
+    ///             .plugin("sandbox-net"),
+    ///     );
+    /// ```
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.config.name = name.into();
+        self
     }
 
     /// Lets commands use the network. Off by default.
@@ -151,26 +205,123 @@ impl SandboxPlugin {
         self
     }
 
+    /// Sets the resource limits of each command, [`SandboxLimits::default`] unless set.
+    pub fn limits(mut self, limits: SandboxLimits) -> Self {
+        self.config.limits = limits;
+        self
+    }
+
+    /// Runs each command in its own cgroup under `parent`, a cgroup v2 directory.
+    ///
+    /// The memory and process limits then apply to the command as a whole, and a command
+    /// that uses more memory is killed and reported as such. `parent` must be writable by
+    /// the daemon's user, hold no processes itself, and enable the `memory` and `pids`
+    /// controllers for its children (`+memory +pids` in its `cgroup.subtree_control`), for
+    /// example a subgroup of a systemd service with `Delegate=yes`. If it can't be used,
+    /// `bash` fails with an error instead of running the command without it.
+    pub fn cgroup(mut self, parent: impl Into<PathBuf>) -> Self {
+        self.config.cgroup = Some(parent.into());
+        self
+    }
+
+    /// Sets the most bytes an instance's workspace may hold, 1 GiB by default. `None`
+    /// removes the quota.
+    ///
+    /// `write_file` and `edit_file` refuse a write that would exceed it. `bash` can't be
+    /// stopped partway, so a command may overshoot by what it writes before it ends, and its
+    /// result then says the workspace is over quota. Files are counted by the larger of their
+    /// size and the disk space they take up. For a hard limit, put the root on a file system
+    /// with quotas or a size limit.
+    pub fn workspace_quota(mut self, bytes: impl Into<Option<u64>>) -> Self {
+        self.config.quota = bytes.into();
+        self
+    }
+
+    /// Sets how long a workspace may go unused before a sweep removes it, 7 days by default.
+    /// `None` keeps workspaces until they are removed explicitly.
+    pub fn expire_after(mut self, unused_for: impl Into<Option<Duration>>) -> Self {
+        self.config.expiry = unused_for.into();
+        self
+    }
+
     /// Returns the workspace directory of an instance, whether or not it exists yet.
     pub fn workspace_dir(&self, instance: &InstanceId) -> PathBuf {
-        workspace_dir(&self.config.root, instance)
+        workspace::workspace_dir(&self.config.root, instance)
+    }
+
+    /// Holds an instance's workspace in use, creating it if needed, until the lease is dropped.
+    ///
+    /// Blocks while the workspace is being removed. Call it from a blocking context, such as
+    /// `tokio::task::spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the root or the workspace can't be created or locked.
+    pub fn lease_workspace(&self, instance: &InstanceId) -> io::Result<WorkspaceLease> {
+        workspace::acquire(&self.config.root, instance)
+    }
+
+    /// Removes an instance's workspace and returns whether it existed.
+    ///
+    /// Waits for calls that are using it to finish. Use it when the host deletes a user's
+    /// data. Call it from a blocking context, such as `tokio::task::spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the workspace can't be locked or removed.
+    pub fn remove_workspace(&self, instance: &InstanceId) -> io::Result<bool> {
+        workspace::remove(&self.config.root, instance)
+    }
+
+    /// Removes every workspace unused for longer than the expiry period, as of now.
+    ///
+    /// See [`sweep_expired_workspaces_at`](Self::sweep_expired_workspaces_at).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the root can't be read.
+    pub fn sweep_expired_workspaces(&self) -> io::Result<SweepReport> {
+        self.sweep_expired_workspaces_at(SystemTime::now())
+    }
+
+    /// Removes every workspace unused for longer than the expiry period, as of `now`.
+    ///
+    /// A workspace counts as used when a lease on it is taken or released. Workspaces with a
+    /// lease held, including every tool call in progress, are skipped, and a call that starts
+    /// during the sweep waits for the sweep to finish with its workspace. Does nothing when
+    /// [`expire_after`](Self::expire_after) is `None`. Blocks on file system work, so call it
+    /// from a blocking context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the root can't be read. Workspaces that can't be removed
+    /// are listed in [`SweepReport::failed`].
+    pub fn sweep_expired_workspaces_at(&self, now: SystemTime) -> io::Result<SweepReport> {
+        match self.config.expiry {
+            Some(expiry) => workspace::sweep(&self.config.root, expiry, now),
+            None => Ok(SweepReport::default()),
+        }
     }
 }
 
 impl Plugin for SandboxPlugin {
     fn name(&self) -> &str {
-        "sandbox"
+        &self.config.name
     }
 
     fn description(&self) -> &str {
-        "A private workspace per agent, with file tools and bash in a bubblewrap sandbox."
+        if self.config.network {
+            "A private workspace per agent, with file tools and bash in a bubblewrap sandbox with network access."
+        } else {
+            "A private workspace per agent, with file tools and bash in a bubblewrap sandbox."
+        }
     }
 
     fn register(&self, plugin: &mut PluginRegistrar) {
         let sandbox = Arc::new(Sandbox {
             config: self.config.clone(),
-            probe: OnceCell::new(),
-            base_args: OnceLock::new(),
+            prepared: OnceCell::new(),
+            cgroup_counter: AtomicU64::new(0),
         });
         let bash_trust = if sandbox.config.network {
             TrustLevel::UntrustedExternal
@@ -193,7 +344,7 @@ impl Plugin for SandboxPlugin {
                 async move {
                     let offset = args.offset.unwrap_or(1).max(1);
                     let limit = args.limit.unwrap_or(DEFAULT_READ_LINES).max(1);
-                    s.with_workspace(&cx, &args.path, move |dir, path| {
+                    s.with_workspace(&cx, &args.path, move |dir, path, _| {
                         read_file(dir, path, offset, limit)
                     })
                     .await
@@ -207,8 +358,8 @@ impl Plugin for SandboxPlugin {
                 let s = s.clone();
                 async move {
                     let content = args.content;
-                    s.with_workspace(&cx, &args.path, move |dir, path| {
-                        write_file(dir, path, &content)
+                    s.with_workspace(&cx, &args.path, move |dir, path, quota| {
+                        write_file(dir, path, &content, quota)
                     })
                     .await
                 }
@@ -221,8 +372,8 @@ impl Plugin for SandboxPlugin {
                 let s = s.clone();
                 async move {
                     let (old, new) = (args.old_string, args.new_string);
-                    s.with_workspace(&cx, &args.path, move |dir, path| {
-                        edit_file(dir, path, &old, &new)
+                    s.with_workspace(&cx, &args.path, move |dir, path, quota| {
+                        edit_file(dir, path, &old, &new, quota)
                     })
                     .await
                 }
@@ -236,7 +387,7 @@ impl Plugin for SandboxPlugin {
                 async move {
                     let recursive = args.recursive.unwrap_or(false);
                     let path = args.path.unwrap_or_else(|| ".".into());
-                    s.with_workspace(&cx, &path, move |dir, path| {
+                    s.with_workspace(&cx, &path, move |dir, path, _| {
                         list_files(dir, path, recursive)
                     })
                     .await
@@ -304,8 +455,45 @@ struct ListFilesArgs {
 
 struct Sandbox {
     config: SandboxConfig,
-    probe: OnceCell<()>,
-    base_args: OnceLock<Vec<OsString>>,
+    prepared: OnceCell<Prepared>,
+    cgroup_counter: AtomicU64,
+}
+
+struct Prepared {
+    base_args: Vec<OsString>,
+    preamble: String,
+}
+
+struct Quota<'a> {
+    dir: &'a Path,
+    limit: Option<u64>,
+}
+
+impl Quota<'_> {
+    fn check(&self, ws: &Dir, path: &Path, new_len: u64) -> Result<(), ToolError> {
+        let Some(limit) = self.limit else {
+            return Ok(());
+        };
+        let used = workspace::disk_usage(self.dir)
+            .map_err(|e| ToolError::model(format!("cannot measure the workspace: {e}")))?;
+        let replaced = ws
+            .symlink_metadata(path)
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map_or(0, |meta| meta.len());
+        let after = used.saturating_sub(replaced).saturating_add(new_len);
+        if after <= limit {
+            return Ok(());
+        }
+        Err(ToolError::model(format!(
+            "workspace quota exceeded: writing {} would bring the workspace to {}, over its \
+             quota of {} ({} used now). Delete files you no longer need with bash, then try again.",
+            path.display(),
+            format_bytes(after),
+            format_bytes(limit),
+            format_bytes(used)
+        )))
+    }
 }
 
 enum Ending {
@@ -321,7 +509,7 @@ impl Sandbox {
         } else {
             "Commands have no network access."
         };
-        format!(
+        let mut text = format!(
             "You have a private workspace that keeps its files between turns. Use `read_file`, \
              `write_file`, `edit_file` and `list_files` with paths relative to it; they also \
              accept paths starting with /workspace/. `bash` runs a command with `bash -lc` in an \
@@ -330,17 +518,36 @@ impl Sandbox {
              command is stopped after {} seconds and can't read input, so don't start \
              interactive programs or servers. Prefer `edit_file` for small changes to a file.",
             self.config.timeout.as_secs()
-        )
+        );
+        if let Some(limits) = self.config.limits.describe() {
+            text.push_str(&format!(" Each command may use at most {limits}."));
+        }
+        if let Some(quota) = self.config.quota {
+            text.push_str(&format!(
+                " The workspace holds at most {}; writes beyond that are refused, so delete \
+                 files you no longer need.",
+                format_bytes(quota)
+            ));
+        }
+        if let Some(expiry) = self.config.expiry {
+            let days = expiry.as_secs() / 86_400;
+            let span = match days {
+                0 => format!("{} hours", (expiry.as_secs() / 3600).max(1)),
+                1 => "1 day".into(),
+                n => format!("{n} days"),
+            };
+            text.push_str(&format!(" A workspace left unused for {span} is deleted."));
+        }
+        text
     }
 
-    fn ensure_workspace(&self, instance: &InstanceId) -> Result<PathBuf, ToolError> {
-        let dir = workspace_dir(&self.config.root, instance);
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|e| ToolError::model(format!("cannot create the workspace: {e}")))?;
-        Ok(dir)
+    async fn lease(&self, instance: &InstanceId) -> Result<WorkspaceLease, ToolError> {
+        let root = self.config.root.clone();
+        let instance = instance.clone();
+        tokio::task::spawn_blocking(move || workspace::acquire(&root, &instance))
+            .await
+            .map_err(|e| ToolError::fatal(format!("workspace task failed: {e}")))?
+            .map_err(|e| ToolError::model(format!("cannot open the workspace: {e}")))
     }
 
     async fn with_workspace<T, F>(
@@ -351,16 +558,22 @@ impl Sandbox {
     ) -> Result<T, ToolError>
     where
         T: Send + 'static,
-        F: FnOnce(&Dir, &Path) -> Result<T, ToolError> + Send + 'static,
+        F: FnOnce(&Dir, &Path, &Quota<'_>) -> Result<T, ToolError> + Send + 'static,
     {
         let path = workspace_path(raw_path)?;
-        let this = self.clone();
+        let root = self.config.root.clone();
+        let limit = self.config.quota;
         let instance = cx.instance_id.clone();
         tokio::task::spawn_blocking(move || {
-            let root = this.ensure_workspace(&instance)?;
-            let dir = Dir::open_ambient_dir(&root, ambient_authority())
+            let lease = workspace::acquire(&root, &instance)
                 .map_err(|e| ToolError::model(format!("cannot open the workspace: {e}")))?;
-            op(&dir, &path)
+            let dir = Dir::open_ambient_dir(lease.path(), ambient_authority())
+                .map_err(|e| ToolError::model(format!("cannot open the workspace: {e}")))?;
+            let quota = Quota {
+                dir: lease.path(),
+                limit,
+            };
+            op(&dir, &path, &quota)
         })
         .await
         .map_err(|e| ToolError::fatal(format!("workspace task failed: {e}")))?
@@ -387,87 +600,106 @@ impl Sandbox {
         })
     }
 
-    fn base_args(&self) -> &[OsString] {
-        self.base_args.get_or_init(|| {
-            let mut args: Vec<OsString> = Vec::new();
-            let mut push = |items: &[&str]| args.extend(items.iter().map(OsString::from));
-            push(&[
-                "--unshare-all",
-                "--die-with-parent",
-                "--new-session",
-                "--clearenv",
-                "--cap-drop",
-                "ALL",
-                "--hostname",
-                "sandbox",
-                "--setenv",
-                "PATH",
-                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                "--setenv",
-                "HOME",
-                "/workspace",
-                "--setenv",
-                "LANG",
-                "C.UTF-8",
-                "--setenv",
-                "TERM",
-                "dumb",
-                "--setenv",
-                "TMPDIR",
-                "/tmp",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-            ]);
-            if self.config.network {
-                push(&["--share-net"]);
-            }
-            for dir in SYSTEM_DIRS {
-                let path = Path::new(dir);
-                match std::fs::symlink_metadata(path) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        if let Ok(target) = std::fs::read_link(path) {
-                            args.push("--symlink".into());
-                            args.push(target.into_os_string());
-                            args.push(path.into());
-                        }
+    fn base_args(&self, sized_tmpfs: bool) -> Vec<OsString> {
+        let mut args: Vec<OsString> = Vec::new();
+        let mut push = |items: &[&str]| args.extend(items.iter().map(OsString::from));
+        push(&[
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--clearenv",
+            "--cap-drop",
+            "ALL",
+            "--hostname",
+            "sandbox",
+            "--setenv",
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "--setenv",
+            "HOME",
+            "/workspace",
+            "--setenv",
+            "LANG",
+            "C.UTF-8",
+            "--setenv",
+            "TERM",
+            "dumb",
+            "--setenv",
+            "TMPDIR",
+            "/tmp",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+        ]);
+        if self.config.network {
+            push(&["--share-net"]);
+        }
+        for dir in SYSTEM_DIRS {
+            let path = Path::new(dir);
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    if let Ok(target) = std::fs::read_link(path) {
+                        args.push("--symlink".into());
+                        args.push(target.into_os_string());
+                        args.push(path.into());
                     }
-                    Ok(meta) if meta.is_dir() => {
-                        args.extend(["--ro-bind".into(), path.into(), path.into()]);
-                    }
-                    _ => {}
                 }
+                Ok(meta) if meta.is_dir() => {
+                    args.extend(["--ro-bind".into(), path.into(), path.into()]);
+                }
+                _ => {}
             }
-            let network_files: &[&str] = if self.config.network {
-                NETWORK_FILES
-            } else {
-                &[]
-            };
-            for file in SYSTEM_FILES.iter().chain(network_files) {
-                args.extend(["--ro-bind-try".into(), (*file).into(), (*file).into()]);
+        }
+        let network_files: &[&str] = if self.config.network {
+            NETWORK_FILES
+        } else {
+            &[]
+        };
+        for file in SYSTEM_FILES.iter().chain(network_files) {
+            args.extend(["--ro-bind-try".into(), (*file).into(), (*file).into()]);
+        }
+        for path in &self.config.read_only_paths {
+            args.extend([
+                "--ro-bind".into(),
+                path.clone().into_os_string(),
+                path.clone().into_os_string(),
+            ]);
+        }
+        args.extend(["--proc", "/proc", "--dev", "/dev"].map(OsString::from));
+        let tmpfs_size = self
+            .config
+            .limits
+            .memory
+            .filter(|_| sized_tmpfs)
+            .map(|bytes| OsString::from(bytes.to_string()));
+        for dest in ["/dev/shm", "/tmp"] {
+            if let Some(size) = &tmpfs_size {
+                args.extend(["--size".into(), size.clone()]);
             }
-            for path in &self.config.read_only_paths {
-                args.extend([
-                    "--ro-bind".into(),
-                    path.clone().into_os_string(),
-                    path.clone().into_os_string(),
-                ]);
+            args.extend(["--tmpfs".into(), dest.into()]);
+            if dest == "/dev/shm" {
+                args.extend(["--remount-ro", "/dev"].map(OsString::from));
             }
-            args.extend(
-                ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
-                    .iter()
-                    .map(OsString::from),
-            );
-            args
-        })
+        }
+        args
     }
 
-    async fn probe(&self, bwrap: &Path) -> Result<(), ToolError> {
-        self.probe
+    async fn prepare(&self, bwrap: &Path) -> Result<&Prepared, ToolError> {
+        self.prepared
             .get_or_try_init(|| async {
+                if let Some(parent) = &self.config.cgroup {
+                    check_cgroup_parent(parent, &self.config.limits)?;
+                }
+                let sized_tmpfs = bwrap_supports_size(bwrap).await;
+                let prepared = Prepared {
+                    base_args: self.base_args(sized_tmpfs),
+                    preamble: limits::preamble(&self.config.limits, &HostLimits::read()),
+                };
                 let mut cmd = tokio::process::Command::new(bwrap);
-                cmd.args(self.base_args())
-                    .args(["--remount-ro", "/", "--", "/bin/true"])
+                cmd.args(&prepared.base_args)
+                    .args(["--remount-ro", "/", "--", "/bin/bash", "-c"])
+                    .arg(&prepared.preamble)
+                    .args(["borril-sandbox", "true"])
                     .env_clear()
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -481,9 +713,15 @@ impl Sandbox {
                     })?
                     .map_err(|e| spawn_error(bwrap, e))?;
                 if output.status.success() {
-                    return Ok(());
+                    return Ok(prepared);
                 }
                 let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains(LIMITS_FAILED) {
+                    return Err(ToolError::model(
+                        "sandbox unavailable: the sandbox could not apply its resource limits. \
+                         Commands are never run without their limits.",
+                    ));
+                }
                 Err(ToolError::model(format!(
                     "sandbox unavailable: bubblewrap could not create a sandbox ({}). It needs \
                      unprivileged user namespaces: set the sysctl \
@@ -495,35 +733,52 @@ impl Sandbox {
                 )))
             })
             .await
-            .map(|_| ())
     }
 
     async fn bash(self: Arc<Self>, args: BashArgs, cx: ToolCx) -> Result<Value, ToolError> {
         let bwrap = self.bwrap()?;
-        let this = self.clone();
-        let instance = cx.instance_id.clone();
-        let workspace = tokio::task::spawn_blocking(move || this.ensure_workspace(&instance))
-            .await
-            .map_err(|e| ToolError::fatal(format!("workspace task failed: {e}")))??;
-        self.probe(&bwrap).await?;
+        let prepared = self.prepare(&bwrap).await?;
+        let lease = self.lease(&cx.instance_id).await?;
+        let limits = self.config.limits;
 
         let timeout = args
             .timeout_secs
             .map(|secs| Duration::from_secs(secs.max(1)))
             .unwrap_or(self.config.timeout)
             .min(self.config.timeout);
+        let cgroup = match &self.config.cgroup {
+            Some(parent) => Some(CommandCgroup::create(
+                parent,
+                &limits,
+                &self.cgroup_counter,
+            )?),
+            None => None,
+        };
         let (reader, writer) = io::pipe()
             .map_err(|e| ToolError::fatal(format!("cannot create an output pipe: {e}")))?;
         let writer_clone = writer
             .try_clone()
             .map_err(|e| ToolError::fatal(format!("cannot create an output pipe: {e}")))?;
-        let mut cmd = tokio::process::Command::new(&bwrap);
-        cmd.args(self.base_args())
+        let mut cmd = match &cgroup {
+            Some(cgroup) => {
+                let mut cmd = tokio::process::Command::new("/bin/sh");
+                cmd.arg("-c")
+                    .arg(cgroup_join_script())
+                    .arg("borril-sandbox")
+                    .arg(cgroup.procs())
+                    .arg(&bwrap);
+                cmd
+            }
+            None => tokio::process::Command::new(&bwrap),
+        };
+        cmd.args(&prepared.base_args)
             .arg("--bind")
-            .arg(&workspace)
+            .arg(lease.path())
             .arg("/workspace")
             .args(["--chdir", "/workspace", "--remount-ro", "/", "--"])
-            .args(["/bin/bash", "-lc"])
+            .args(["/bin/bash", "-c"])
+            .arg(&prepared.preamble)
+            .arg("borril-sandbox")
             .arg(&args.command)
             .env_clear()
             .stdin(Stdio::null())
@@ -532,7 +787,15 @@ impl Sandbox {
             .kill_on_drop(true);
         let spawned = cmd.spawn();
         drop(cmd);
-        let mut child = spawned.map_err(|e| spawn_error(&bwrap, e))?;
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                if let Some(cgroup) = cgroup {
+                    cgroup.remove().await;
+                }
+                return Err(spawn_error(&bwrap, e));
+            }
+        };
         let max_output = self.config.max_output;
         let collector = tokio::task::spawn_blocking(move || collect_output(reader, max_output));
 
@@ -545,36 +808,98 @@ impl Sandbox {
             () = cx.cancel.cancelled() => Ending::Cancelled,
         };
         if !matches!(ending, Ending::Exited(_)) {
+            if let Some(cgroup) = &cgroup {
+                cgroup.kill();
+            }
             let _ = child.kill().await;
         }
         let output = collector
             .await
             .map_err(|e| ToolError::fatal(format!("reading command output failed: {e}")))?;
-        Ok(match ending {
+        let events = cgroup.as_ref().map(CommandCgroup::events);
+        if let Some(cgroup) = cgroup {
+            cgroup.remove().await;
+        }
+
+        let mut notes: Vec<String> = Vec::new();
+        let mut result = match ending {
             Ending::Exited(status) => {
-                let mut result = json!({ "exit_code": status.code(), "output": output });
+                let code = status.code();
+                if code == Some(SETUP_FAILED_EXIT)
+                    && (output.contains(LIMITS_FAILED) || output.contains(CGROUP_FAILED))
+                {
+                    return Err(ToolError::model(format!(
+                        "sandbox unavailable: {}. Commands are never run without their limits.",
+                        output.trim()
+                    )));
+                }
+                let mut result = json!({ "exit_code": code });
                 if let Some(signal) = status.signal() {
                     result["signal"] = json!(signal);
                 }
+                let found = diagnose(&limits, code, &output, events);
+                if !found.is_empty() {
+                    notes.extend(found.iter().map(|d| format!("limit: {}", d.message)));
+                    result["limits"] = diagnoses_json(&found);
+                }
                 result
             }
-            Ending::TimedOut => json!({
-                "exit_code": null,
-                "timed_out": true,
-                "output": format!("{output}\n[command stopped after {} seconds]", timeout.as_secs()),
-            }),
-            Ending::Cancelled => json!({
-                "exit_code": null,
-                "cancelled": true,
-                "output": format!("{output}\n[command stopped because the call was cancelled]"),
-            }),
-        })
+            Ending::TimedOut => {
+                notes.push(format!(
+                    "command stopped after {} seconds",
+                    timeout.as_secs()
+                ));
+                json!({ "exit_code": null, "timed_out": true })
+            }
+            Ending::Cancelled => {
+                notes.push("command stopped because the call was cancelled".into());
+                json!({ "exit_code": null, "cancelled": true })
+            }
+        };
+
+        if let Some(quota) = self.config.quota {
+            let dir = lease.path().to_path_buf();
+            let used = tokio::task::spawn_blocking(move || workspace::disk_usage(&dir))
+                .await
+                .map_err(|e| ToolError::fatal(format!("workspace task failed: {e}")))?
+                .map_err(|e| ToolError::model(format!("cannot measure the workspace: {e}")))?;
+            if used > quota {
+                notes.push(format!(
+                    "workspace quota exceeded: the workspace holds {}, over its quota of {}. \
+                     Delete files you no longer need; writes are refused until it is under",
+                    format_bytes(used),
+                    format_bytes(quota)
+                ));
+                result["workspace"] = json!({
+                    "used_bytes": used,
+                    "quota_bytes": quota,
+                    "over_quota": true,
+                });
+            }
+        }
+        drop(lease);
+
+        let mut output = output;
+        for note in notes {
+            output.push_str(&format!("\n[{note}]"));
+        }
+        result["output"] = json!(output);
+        Ok(result)
     }
 }
 
-fn workspace_dir(root: &Path, instance: &InstanceId) -> PathBuf {
-    let digest = Sha256::digest(instance.canonical().as_bytes());
-    root.join(format!("{digest:x}"))
+async fn bwrap_supports_size(bwrap: &Path) -> bool {
+    let help = tokio::process::Command::new(bwrap)
+        .arg("--help")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(PROBE_TIMEOUT, help).await {
+        Ok(Ok(output)) => String::from_utf8_lossy(&output.stdout).contains("--size"),
+        _ => false,
+    }
 }
 
 fn spawn_error(bwrap: &Path, err: io::Error) -> ToolError {
@@ -673,7 +998,13 @@ fn read_file(dir: &Dir, path: &Path, offset: usize, limit: usize) -> Result<Valu
     Ok(result)
 }
 
-fn write_file(dir: &Dir, path: &Path, content: &str) -> Result<Value, ToolError> {
+fn write_file(
+    dir: &Dir,
+    path: &Path,
+    content: &str,
+    quota: &Quota<'_>,
+) -> Result<Value, ToolError> {
+    quota.check(dir, path, content.len() as u64)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         dir.create_dir_all(parent)
             .map_err(|e| io_error(parent, e))?;
@@ -682,7 +1013,13 @@ fn write_file(dir: &Dir, path: &Path, content: &str) -> Result<Value, ToolError>
     Ok(json!({ "path": path, "bytes_written": content.len() }))
 }
 
-fn edit_file(dir: &Dir, path: &Path, old: &str, new: &str) -> Result<Value, ToolError> {
+fn edit_file(
+    dir: &Dir,
+    path: &Path,
+    old: &str,
+    new: &str,
+    quota: &Quota<'_>,
+) -> Result<Value, ToolError> {
     if old.is_empty() {
         return Err(ToolError::model("old_string must not be empty"));
     }
@@ -694,6 +1031,7 @@ fn edit_file(dir: &Dir, path: &Path, old: &str, new: &str) -> Result<Value, Tool
         ))),
         1 => {
             let updated = text.replacen(old, new, 1);
+            quota.check(dir, path, updated.len() as u64)?;
             dir.write(path, &updated).map_err(|e| io_error(path, e))?;
             Ok(json!({ "path": path, "replaced": 1 }))
         }
@@ -815,8 +1153,8 @@ mod tests {
     #[test]
     fn workspace_dirs_are_hashed_per_instance() {
         let root = Path::new("/r");
-        let a = workspace_dir(root, &InstanceId::new("t", "../../etc"));
-        let b = workspace_dir(root, &InstanceId::new("t", "other"));
+        let a = workspace::workspace_dir(root, &InstanceId::new("t", "../../etc"));
+        let b = workspace::workspace_dir(root, &InstanceId::new("t", "other"));
         assert_ne!(a, b);
         assert_eq!(a.parent(), Some(root));
         assert_eq!(a.file_name().unwrap().len(), 64);
