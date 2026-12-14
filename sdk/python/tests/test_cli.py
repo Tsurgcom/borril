@@ -126,6 +126,25 @@ class TestDoctor(unittest.TestCase):
             self.assertEqual(set(check), {"name", "status", "detail"})
             self.assertNotEqual(check["status"], "fail")
 
+    def test_redaction_spares_lookalike_variables_and_hides_leaked_secrets(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = str(Path(tmp) / f"{FAKE_KEY}.db")
+            env = _env(
+                ANTHROPIC_API_KEY=FAKE_KEY,
+                BORRIL_DB=db,
+                ANSIBLE_HOST_KEY_CHECKING="false",
+                GIT_AUTHOR_NAME="borrild",
+            )
+            result = _borril("doctor", "--json", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(FAKE_KEY, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertIs(report["ok"], True)
+        self.assertEqual(report["borrild"]["path"], str(BORRILD_BIN))
+        self.assertEqual(report["db"]["path"], str(Path(tmp) / "***.db"))
+
     def test_missing_daemon_fails_with_a_fix(self) -> None:
         env = _env(BORRILD_BIN="/nonexistent/borrild")
         result = _borril("doctor", "--json", env=env)
@@ -357,6 +376,26 @@ class TestRun(unittest.TestCase):
         self.assertIn("My cat is Miso.", bodies[1])
         self.assertIn("Noted: your cat is Miso.", bodies[1])
         self.assertNotIn("Miso", bodies[2])
+
+    def test_repl_and_run_share_a_session(self) -> None:
+        mock = self._mock(
+            [_anthropic_text("Noted: Miso."), _anthropic_text("Your cat is Miso.")]
+        )
+        session = ["--session", "r", "--db", self.db]
+        repl = _borril(
+            "repl",
+            str(self.agent_file),
+            *session,
+            "--no-usage",
+            env=_env(MOCK_URL=mock.server.base_url),
+            stdin="My cat is Miso.\n",
+        )
+        self.assertEqual(repl.returncode, 0, repl.stderr)
+        self.assertIn("Noted: Miso.", repl.stdout)
+        then = self._run(mock, "What is my cat called?", *session)
+        self.assertEqual(then.returncode, 0, then.stderr)
+        self.assertEqual(then.stdout, "Your cat is Miso.\n")
+        self.assertIn("Noted: Miso.", json.dumps(mock.server.seen_bodies[1]))
 
 
 class TestDatabaseOption(unittest.TestCase):

@@ -56,7 +56,10 @@ exit status:
   130  interrupted"""
 
 _RANDOM_TEMPLATE_ID = re.compile(r"agent_[0-9a-f]{8}")
-_SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH", re.IGNORECASE)
+_SECRET_NAME = re.compile(
+    r"(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)(?:_|$)",
+    re.IGNORECASE,
+)
 
 
 class UsageError(SystemExit):
@@ -464,12 +467,28 @@ async def _probe_daemon(path: Path) -> dict[str, Any]:
     return {"hello": hello, "stats": stats, "registry": registry}
 
 
-def _redact(text: str) -> str:
-    for name, value in os.environ.items():
-        value = value.strip()
-        if len(value) >= 4 and _SECRET_NAME.search(name) and value in text:
-            text = text.replace(value, "***")
-    return text
+def _secret_values() -> list[str]:
+    return sorted(
+        {
+            value.strip()
+            for name, value in os.environ.items()
+            if _SECRET_NAME.search(name) and len(value.strip()) >= 8
+        },
+        key=len,
+        reverse=True,
+    )
+
+
+def _redact(value: Any, secrets: Sequence[str]) -> Any:
+    if isinstance(value, str):
+        for secret in secrets:
+            value = value.replace(secret, "***")
+        return value
+    if isinstance(value, dict):
+        return {k: _redact(v, secrets) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact(v, secrets) for v in value]
+    return value
 
 
 def _doctor_report(db_flag: Optional[str]) -> dict[str, Any]:
@@ -629,12 +648,12 @@ def _format_doctor(report: dict[str, Any]) -> str:
 
 
 def _cmd_doctor(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
-    report = _doctor_report(args.db)
+    report = _redact(_doctor_report(args.db), _secret_values())
     if args.json:
         text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     else:
         text = _format_doctor(report)
-    out.write(_redact(text))
+    out.write(text)
     out.flush()
     return 0 if report["ok"] else 1
 
