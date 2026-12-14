@@ -55,6 +55,17 @@ impl Conn {
         }
     }
 
+    async fn rpc_during_turn(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params).await;
+        loop {
+            match read_frame(&mut self.reader).await.unwrap() {
+                WireFrame::Response { id: rid, result } if rid == id => return result.unwrap(),
+                WireFrame::Notification { .. } => {}
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    }
+
     async fn reply_tool(&mut self, id: Value, content: &str) {
         write_frame(
             &mut self.writer,
@@ -83,11 +94,15 @@ impl Conn {
 }
 
 fn hold(call_id: &str) -> Vec<ProviderEvent> {
+    tool_call(call_id, "hold")
+}
+
+fn tool_call(call_id: &str, name: &str) -> Vec<ProviderEvent> {
     vec![
         ProviderEvent::ToolCallReady {
             index: 0,
             call_id: call_id.into(),
-            name: "hold".into(),
+            name: name.into(),
             args: json!({}),
         },
         ProviderEvent::Completed {
@@ -135,7 +150,12 @@ async fn start(provider: Arc<ScriptedProvider>) -> (Conn, CancellationToken, Pat
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let (reader, writer) = UnixStream::connect(&sock).await.unwrap().into_split();
+    let conn = connect(&sock, "registry-host", false).await;
+    (conn, shutdown, sock)
+}
+
+async fn connect(sock: &PathBuf, host_id: &str, takeover: bool) -> Conn {
+    let (reader, writer) = UnixStream::connect(sock).await.unwrap().into_split();
     let mut conn = Conn {
         reader,
         writer,
@@ -143,11 +163,11 @@ async fn start(provider: Arc<ScriptedProvider>) -> (Conn, CancellationToken, Pat
     };
     conn.rpc(
         "host.hello",
-        json!({"protocol_version": "0.2", "host_id": "registry-host", "role": "host"}),
+        json!({"protocol_version": "0.2", "host_id": host_id, "role": "host", "takeover": takeover}),
     )
     .await
     .unwrap();
-    (conn, shutdown, sock)
+    conn
 }
 
 #[tokio::test]
@@ -226,6 +246,172 @@ async fn an_upserted_template_applies_to_new_loads_while_running_turns_keep_thei
     }
     assert_eq!(requests[3].layer1_persona, "SECOND");
     assert!(!tool_names(&requests[3]).contains(&"hold"));
+
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}
+
+fn tool(name: &str, trust: &str, timeout_ms: u64) -> Value {
+    json!({
+        "name": name,
+        "description": "Waits for the host.",
+        "concurrency": "exclusive",
+        "trust": trust,
+        "timeout_ms": timeout_ms,
+    })
+}
+
+async fn dispatch(conn: &mut Conn, instance_id: &str) -> String {
+    conn.rpc(
+        "instance.dispatch",
+        json!({"instance_id": instance_id, "port_id": "chat", "payload": {"message": "go"}}),
+    )
+    .await
+    .unwrap()["turn_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_host_tool_registered_again_as_untrusted_taints_the_running_instance() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![hold("c1"), hold("c2"), text("done")],
+    ));
+    let (mut conn, shutdown, sock) = start(provider).await;
+    conn.rpc("registry.register_tool", tool("hold", "trusted", 60_000))
+        .await
+        .unwrap();
+    conn.rpc(
+        "template.upsert",
+        json!({"id": "taint", "model": "scripted/m1", "tools": ["hold"]}),
+    )
+    .await
+    .unwrap();
+    dispatch(&mut conn, "taint:alice").await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (first, _) = conn.next_tool_call().await;
+        conn.rpc_during_turn(
+            "registry.register_tool",
+            tool("hold", "untrusted_external", 60_000),
+        )
+        .await;
+        conn.reply_tool(first, "untrusted output").await;
+        loop {
+            match read_frame(&mut conn.reader).await.unwrap() {
+                WireFrame::Request { method, .. } if method == "host.invoke_tool" => {
+                    panic!("a mutating call ran without approval after untrusted output");
+                }
+                WireFrame::Notification { method, params } if method == "turn.suspended" => {
+                    assert_eq!(params["interaction"]["kind"], "tainted_tool_approval");
+                    break;
+                }
+                WireFrame::Notification { method, params } if method == "turn.failed" => {
+                    panic!("turn failed: {params}");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the turn suspends for approval");
+
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn a_plugin_tool_runs_with_the_latest_registered_timeout() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![tool_call("c1", "slow"), text("done")],
+    ));
+    let (mut conn, shutdown, sock) = start(provider).await;
+    conn.rpc("registry.register_tool", tool("slow", "trusted", 1_000))
+        .await
+        .unwrap();
+    conn.rpc(
+        "registry.register_plugin",
+        json!({"name": "kit", "tools": ["slow"]}),
+    )
+    .await
+    .unwrap();
+    conn.rpc("registry.register_tool", tool("slow", "trusted", 5_000))
+        .await
+        .unwrap();
+    conn.rpc(
+        "template.upsert",
+        json!({"id": "kit_user", "model": "scripted/m1", "plugins": ["kit"]}),
+    )
+    .await
+    .unwrap();
+    let turn_id = dispatch(&mut conn, "kit_user:alice").await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (call, params) = conn.next_tool_call().await;
+        assert_eq!(params["tool_name"], "slow");
+        assert_eq!(params["timeout_ms"], 5_000);
+        conn.reply_tool(call, "done").await;
+        conn.turn_completed(&turn_id).await;
+    })
+    .await
+    .expect("the plugin tool runs");
+
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn a_loaded_instance_routes_host_tools_to_the_host_of_its_registration() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![
+            hold("c1"),
+            hold("c2"),
+            text("first"),
+            hold("c3"),
+            text("second"),
+        ],
+    ));
+    let (mut first_host, shutdown, sock) = start(provider).await;
+    first_host
+        .rpc("registry.register_tool", tool("hold", "trusted", 60_000))
+        .await
+        .unwrap();
+    let template = json!({"id": "routed", "model": "scripted/m1", "tools": ["hold"]});
+    first_host
+        .rpc("template.upsert", template.clone())
+        .await
+        .unwrap();
+    let alice = dispatch(&mut first_host, "routed:alice").await;
+    let (c1, _) = tokio::time::timeout(Duration::from_secs(10), first_host.next_tool_call())
+        .await
+        .unwrap();
+
+    let mut second_host = connect(&sock, "second-host", true).await;
+    second_host
+        .rpc("registry.register_tool", tool("hold", "trusted", 60_000))
+        .await
+        .unwrap();
+    second_host.rpc("template.upsert", template).await.unwrap();
+
+    first_host.reply_tool(c1, "one").await;
+    let (c2, _) = tokio::time::timeout(Duration::from_secs(5), first_host.next_tool_call())
+        .await
+        .expect("the loaded instance keeps calling the host it was registered by");
+    first_host.reply_tool(c2, "two").await;
+    tokio::time::timeout(Duration::from_secs(10), first_host.turn_completed(&alice))
+        .await
+        .unwrap();
+
+    dispatch(&mut second_host, "routed:bob").await;
+    let (c3, params) = tokio::time::timeout(Duration::from_secs(10), second_host.next_tool_call())
+        .await
+        .expect("a newly loaded instance calls the host of the newest registration");
+    assert_eq!(params["tool_name"], "hold");
+    second_host.reply_tool(c3, "three").await;
 
     shutdown.cancel();
     let _ = std::fs::remove_file(&sock);

@@ -4258,3 +4258,73 @@ async fn forward_proactive_event(state: &DaemonState, event: ProactiveEvent) {
         .notify_peer_reliable(peer.conn_id, method, payload)
         .await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use borril_runtime::{OutputHygiene, SqliteStore};
+
+    fn host_session(conn_id: u64) -> ConnSession {
+        let session = ConnSession::new(conn_id);
+        session.hello_done.store(true, Ordering::Release);
+        session.is_observer.store(false, Ordering::Release);
+        session
+    }
+
+    fn register(
+        state: &Arc<DaemonState>,
+        conn_id: u64,
+        trust: &str,
+    ) -> tokio::task::JoinHandle<Result<Value, RpcError>> {
+        let state = state.clone();
+        let params = json!({
+            "name": "shared",
+            "description": "Shared.",
+            "concurrency": "exclusive",
+            "trust": trust,
+        });
+        tokio::spawn(async move {
+            handle_request(
+                &state,
+                &host_session(conn_id),
+                "registry.register_tool",
+                params,
+            )
+            .await
+            .0
+        })
+    }
+
+    #[tokio::test]
+    async fn concurrent_tool_registrations_run_one_at_a_time() {
+        let runtime = BorrilRuntime::new(
+            Arc::new(SqliteStore::open_in_memory().unwrap()),
+            OutputHygiene::default(),
+        );
+        let state = Arc::new(DaemonState::new(runtime, Vec::new()));
+        let (mut arrived, permits) = state.registry_write_pause.arm();
+
+        let first = register(&state, 1, "trusted");
+        arrived.recv().await.unwrap();
+        let second = register(&state, 2, "untrusted_external");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), arrived.recv())
+                .await
+                .is_err(),
+            "a second registration entered while the first was half written"
+        );
+
+        permits.add_permits(1);
+        first.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), arrived.recv())
+            .await
+            .expect("the second registration runs once the first is done")
+            .unwrap();
+        permits.add_permits(1);
+        second.await.unwrap().unwrap();
+        assert_eq!(
+            state.tool_specs.read().await["shared"].0.trust,
+            TrustLevel::UntrustedExternal
+        );
+    }
+}

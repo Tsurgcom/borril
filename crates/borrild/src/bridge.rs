@@ -1472,3 +1472,116 @@ impl HookHandler for RemoteHostHooks {
             .await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(conn_id: u64) -> PeerConnection {
+        let (reliable_tx, _) = mpsc::channel(8);
+        let (ephemeral_tx, _) = mpsc::channel(8);
+        PeerConnection {
+            conn_id,
+            reliable_tx,
+            ephemeral_tx,
+            next_stream_seq: Arc::new(AtomicU64::new(1)),
+            closed: Arc::new(AtomicBool::new(false)),
+            opt_out_notifications: Arc::new(RwLock::new(HashSet::new())),
+        }
+    }
+
+    fn owner(conn_id: u64, host_id: &str) -> OwnerRef {
+        OwnerRef {
+            conn_id,
+            host_id: host_id.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn host_hello_and_disconnect_finish_while_a_hook_call_resolves_its_owner() {
+        let hub = Arc::new(PeerRpcHub::new());
+        hub.register_connection(peer(1)).await;
+        hub.register_connection(peer(2)).await;
+        hub.promote_host_peer(1, "a".into(), false).await.unwrap();
+        hub.set_owner_hooks(
+            &owner(1, "a"),
+            Some(OwnerHookRegistration::new(
+                ["before_tool".to_string()],
+                1_000,
+                HashMap::new(),
+                HashMap::new(),
+            )),
+        )
+        .await;
+
+        let (mut arrived, permits) = hub.hook_owner_pause.arm();
+        let resolving = tokio::spawn({
+            let hub = hub.clone();
+            async move { hub.resolve_hook_owner("unowned:key").await.is_some() }
+        });
+        arrived.recv().await.unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            hub.promote_host_peer(2, "b".into(), true),
+        )
+        .await
+        .expect("a host hello is not blocked by a hook call")
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), hub.detach_peer(1))
+            .await
+            .expect("a disconnect is not blocked by a hook call");
+
+        permits.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), resolving)
+            .await
+            .expect("the hook call finishes")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_tools_route_by_template_generation_and_drop_dead_generations() {
+        let hub = PeerRpcHub::new();
+        for conn_id in [1, 2] {
+            hub.register_connection(peer(conn_id)).await;
+        }
+        hub.record_tool_owner("x".into(), owner(1, "a")).await;
+        hub.record_tool_owner("y".into(), owner(1, "a")).await;
+        hub.record_template_owner(
+            "t".into(),
+            1,
+            &HashSet::from([1]),
+            &["x".into(), "y".into()],
+            owner(1, "a"),
+        )
+        .await;
+        hub.record_tool_owner("x".into(), owner(2, "b")).await;
+        hub.record_template_owner(
+            "t".into(),
+            2,
+            &HashSet::from([1, 2]),
+            &["x".into()],
+            owner(2, "b"),
+        )
+        .await;
+
+        assert_eq!(hub.resolve_tool_peer("t", 1, "x").await.unwrap().conn_id, 1);
+        assert_eq!(hub.resolve_tool_peer("t", 2, "x").await.unwrap().conn_id, 2);
+        assert_eq!(hub.resolve_tool_peer("t", 3, "x").await.unwrap().conn_id, 2);
+
+        hub.record_template_owner(
+            "t".into(),
+            3,
+            &HashSet::from([3]),
+            &["x".into()],
+            owner(2, "b"),
+        )
+        .await;
+        let generations: Vec<u64> = hub.template_tool_owners.read().await["t"]
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(generations, vec![3]);
+        assert!(!hub.template_tool_owners.read().await["t"][&3].contains_key("y"));
+    }
+}
