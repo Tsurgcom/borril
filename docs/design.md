@@ -126,6 +126,8 @@ Undo restores, reverts or leaves alone each part of the instance's state:
   - **Side effects** are not undone: tool calls that ran, subagents, schedules and memory writes. The undo result lists the tool calls and profile writes so a UI can warn about them.
   - **Epoch snapshot:** undoing the first turn keeps the snapshot that turn froze. No cached prefix existed before it.
   - **Idle-compaction deadline:** recomputed when it fires.
+  - **Timezone:** set by the host, not by a turn.
+  - **Guardrail loop state, tree budget and turn clock:** they belong to a turn and reset when it commits, so they are already clear when the instance is idle.
 
 Hidden entries stay stored. `history` leaves them out, `export` includes them marked as hidden, and deleting the instance erases them with everything else. Subscribers get `TurnsUndone` or `TurnsRedone` with the affected turns, and event cursors stay valid. After a crash, replaying the markers in the stored log rebuilds the head and the redo stack.
 

@@ -705,6 +705,46 @@ fn undo_never_lowers_taint() {
 }
 
 #[test]
+fn redo_and_edit_never_lower_taint() {
+    let mut log = Log::new();
+    let mut s = instance(false);
+    text_turn(&mut log, &mut s, "t1", 1_000, json!({}));
+    tool_turn(
+        &mut log,
+        &mut s,
+        "t2",
+        2_000,
+        "web_fetch",
+        TrustLevel::UntrustedExternal,
+        None,
+    );
+    undo(&mut s, 1);
+    redo(&mut s);
+    assert!(s.tainted, "redo must not clear taint");
+
+    edit(&mut s, "t2", envelope("e2", "edited", 3_000, json!({})), 0);
+    assert!(s.frame.entries().iter().all(|e| !e.metadata.tainted));
+    assert!(s.tainted, "editing the tainting turn must not clear taint");
+    assert!(s.active_turn.as_ref().unwrap().tainted);
+}
+
+#[test]
+fn undoing_every_turn_keeps_the_frozen_host_truth_baseline() {
+    let mut log = Log::new();
+    let mut s = instance(false);
+    text_turn(&mut log, &mut s, "t1", 1_000, json!({}));
+    text_turn(&mut log, &mut s, "t2", 2_000, json!({"km": 5}));
+    assert_eq!(s.host_truth_baseline, json!({}));
+    undo(&mut s, 2);
+    assert!(s.frame.entries().is_empty());
+
+    log.step(&mut s, pop(envelope("t3", "q t3", 3_000, json!({"km": 8}))));
+    assert_eq!(s.host_truth_baseline, json!({}));
+    assert!(s.frame.entries().iter().any(|e| e.turn_id == "t3"
+        && matches!(&e.kind, FrameEntryKind::HostTruthDiff { diff } if *diff == json!({"km": 8}))));
+}
+
+#[test]
 fn undone_side_effects_are_reported_and_profile_writes_stay_visible() {
     let mut log = Log::new();
     let mut s = instance(false);
@@ -742,11 +782,21 @@ fn undone_side_effects_are_reported_and_profile_writes_stay_visible() {
     }));
     assert_eq!(s.core_profile, profile, "profile writes are not reverted");
 
-    log.step(&mut s, pop(envelope("t3", "q t3", 3_000, json!({}))));
+    let started = log.step(&mut s, pop(envelope("t3", "q t3", 3_000, json!({}))));
     assert!(s.frame.entries().iter().any(|e| e.turn_id == "t3"
         && matches!(&e.kind, FrameEntryKind::ProfilePatchNotice { patch: p } if *p == patch)));
     let (_, view) = s.baselines_after_compaction(s.frame.last_seq());
     assert_eq!(view, s.core_profile);
+    answer(&mut log, &mut s, "t3", &started);
+
+    let (event, _) = report(&undo(&mut s, 1));
+    let HostEvent::TurnsUndone(r) = event else {
+        panic!("expected TurnsUndone")
+    };
+    assert!(
+        r.side_effects.is_empty(),
+        "a re-announced profile write is not a write of the undone turn: {r:?}"
+    );
 }
 
 #[test]

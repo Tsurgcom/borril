@@ -283,7 +283,7 @@ fn start_turn(
         });
 
     if let Some(truth) = env.host_truth {
-        if state.frame.is_empty() && state.host_truth_baseline == json!({}) {
+        if state.frame.last_seq() == 0 && state.host_truth_baseline == json!({}) {
             state.host_truth_baseline = truth.clone();
             state.host_truth_current = Some(truth);
         } else if !already_has_user_input {

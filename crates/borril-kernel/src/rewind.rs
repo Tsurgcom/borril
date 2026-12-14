@@ -77,23 +77,26 @@ impl HeadMoveReport {
     fn new(op_id: String, marker_seq: u64, entries: &[FrameEntry]) -> Self {
         let mut turn_ids: Vec<String> = Vec::new();
         let mut side_effects = Vec::new();
+        let mut user_input_seen = false;
         for entry in entries {
             if !turn_ids.contains(&entry.turn_id) {
                 turn_ids.push(entry.turn_id.clone());
+                user_input_seen = false;
             }
             match &entry.kind {
-                FrameEntryKind::ToolResult(res) => side_effects.push(UndoneSideEffect::ToolCall {
-                    turn_id: entry.turn_id.clone(),
-                    call_id: res.call_id.clone(),
-                    tool_name: res.tool_name.clone(),
-                    is_error: res.is_error,
-                }),
-                FrameEntryKind::ProfilePatchNotice { patch } => {
-                    side_effects.push(UndoneSideEffect::ProfilePatch {
+                FrameEntryKind::UserInput { .. } => user_input_seen = true,
+                FrameEntryKind::ToolResult(res) if res.denial_source.is_none() => side_effects
+                    .push(UndoneSideEffect::ToolCall {
+                        turn_id: entry.turn_id.clone(),
+                        call_id: res.call_id.clone(),
+                        tool_name: res.tool_name.clone(),
+                        is_error: res.is_error,
+                    }),
+                FrameEntryKind::ProfilePatchNotice { patch } if user_input_seen => side_effects
+                    .push(UndoneSideEffect::ProfilePatch {
                         turn_id: entry.turn_id.clone(),
                         patch: patch.clone(),
-                    })
-                }
+                    }),
                 _ => {}
             }
         }
