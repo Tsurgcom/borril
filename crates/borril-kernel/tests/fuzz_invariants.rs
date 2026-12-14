@@ -207,6 +207,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
     let timed = Arc::new(timed);
     let tool_names = ["read_tool", "untrusted_fetch", "keyed_write", "excl_write"];
 
+    let mut head_moves = [0usize; 3];
     for seed in 1..=300u64 {
         let mut rng = SplitMix64::new(seed);
         let tpl = if seed % 2 == 0 { &timed } else { &untimed };
@@ -220,6 +221,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
         );
 
         let mut ever_tainted = false;
+        let mut persisted_log: Vec<FrameEntry> = Vec::new();
         let mut persisted_batches: HashSet<u64> = HashSet::new();
         let mut seen_interactions: Vec<String> = Vec::new();
         let mut known_req_ids: Vec<u64> = vec![1];
@@ -237,7 +239,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
         for step_num in 0..100usize {
             now_ms += 50;
 
-            let choice = rng.range(20);
+            let choice = rng.range(24);
             let event = match choice {
                 0..=2
                     if state.active_turn.is_none() && state.lifecycle == LifecycleState::Active =>
@@ -527,8 +529,50 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                     use_fallback: false,
                     instructions: Some(format!("focus {step_num}")),
                 },
+                20 => KernelEvent::UndoRequested {
+                    op_id: format!("u{step_num}"),
+                    turns: rng.range(3) as u32 + 1,
+                    queued_messages: u32::from(rng.range(6) == 0),
+                    now_ms,
+                },
+                21 => KernelEvent::RedoRequested {
+                    op_id: format!("r{step_num}"),
+                    queued_messages: 0,
+                    now_ms,
+                },
+                22 => {
+                    let targets: Vec<String> = state
+                        .frame
+                        .entries()
+                        .iter()
+                        .filter(|e| matches!(e.kind, FrameEntryKind::UserInput { .. }))
+                        .map(|e| e.turn_id.clone())
+                        .collect();
+                    let replaces = if targets.is_empty() {
+                        "missing".to_string()
+                    } else {
+                        targets[rng.range(targets.len())].clone()
+                    };
+                    turn_counter += 1;
+                    KernelEvent::EditRequested {
+                        replaces_turn_id: replaces,
+                        envelope: Envelope {
+                            turn_id: format!("t{turn_counter}"),
+                            port_id: "ask".into(),
+                            sender: SenderRef::Host,
+                            payload: json!({"q": format!("edited {turn_counter}")}),
+                            attachments: vec![],
+                            host_truth: Some(json!({"step": turn_counter % 3})),
+                            timestamp_ms: now_ms,
+                        },
+                        queued_messages: 0,
+                        now_ms,
+                        zone: Some(ZoneOffset::utc()),
+                    }
+                }
                 _ => KernelEvent::IdleTimerFired { now_ms },
             };
+            let visible_before = state.frame.entries().to_vec();
 
             let was_aborted_or_length_or_filter = matches!(
                 &event,
@@ -568,11 +612,59 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                         .suspended
                         .as_ref()
                         .map_or(0, |s| s.pending_steers.len());
+                if effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::PersistHeadMove { .. }))
+                {
+                    accepted_steers = recorded;
+                }
                 assert_eq!(
                     recorded, accepted_steers,
                     "seed={seed} step={step_num}: an accepted steer was lost or duplicated"
                 );
             }
+
+            for eff in &effects {
+                match eff {
+                    Effect::PersistFrameAppend { entries, .. }
+                    | Effect::PersistHeadMove { entries, .. } => {
+                        if let Effect::PersistHeadMove {
+                            event, dispatch, ..
+                        } = eff
+                        {
+                            let i = match (event, dispatch) {
+                                (_, Some(_)) => 2,
+                                (HostEvent::TurnsRedone(_), _) => 1,
+                                _ => 0,
+                            };
+                            head_moves[i] += 1;
+                        }
+                        persisted_log.extend(entries.iter().cloned())
+                    }
+                    Effect::PersistToolCalls {
+                        assistant_entry, ..
+                    } => persisted_log.push(assistant_entry.clone()),
+                    Effect::HeadMoveRefused { .. } => assert_eq!(
+                        state.frame.entries(),
+                        visible_before.as_slice(),
+                        "seed={seed} step={step_num}: a refused head move changed the log"
+                    ),
+                    _ => {}
+                }
+            }
+            assert!(
+                state
+                    .frame
+                    .entries()
+                    .windows(2)
+                    .all(|w| w[0].seq < w[1].seq),
+                "seed={seed} step={step_num}: visible entries out of order"
+            );
+            assert_eq!(
+                FrameLog::from_persisted(persisted_log.clone()).entries(),
+                state.frame.entries(),
+                "seed={seed} step={step_num}: the persisted log does not replay to the live head"
+            );
 
             let out_of_time = match (budget_ms, state.active_turn.as_ref()) {
                 (Some(budget), Some(turn)) => turn.time_used_ms() >= budget,
@@ -725,4 +817,8 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
             }
         }
     }
+    assert!(
+        head_moves.iter().all(|n| *n > 0),
+        "undo, redo and edit must each be accepted at least once: {head_moves:?}"
+    );
 }

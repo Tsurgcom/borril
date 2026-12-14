@@ -595,7 +595,14 @@ fn undo_is_refused_with_queued_messages_or_pending_steers() {
             timestamp_ms: 4_000,
         }),
     );
-    assert_eq!(s.pending_steers.len(), 1);
+    assert!(
+        s.pending_steers.is_empty(),
+        "an idle instance takes no steers"
+    );
+    s.pending_steers.push_back(SteerMessage {
+        content: "also add hills".into(),
+        timestamp_ms: 4_000,
+    });
     assert_eq!(refusal(&undo(&mut s, 1)), HeadMoveRefusal::PendingSteers);
     assert_eq!(refusal(&redo(&mut s)), HeadMoveRefusal::PendingSteers);
     assert_eq!(s.frame.entries().last().unwrap().turn_id, "t3");

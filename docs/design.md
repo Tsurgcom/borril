@@ -107,6 +107,28 @@ History entries are never edited. Requests are projected in three layers: a stat
 
 Provider prompt caches only pay off when the request prefix stays byte-identical, so anything that rewrites earlier context, even a timestamp, throws the cache away. Models that preserve thinking also check that each replayed thinking block still sits after the exact prefix that produced it, and they can reject a request that edited it. Keeping old entries also keeps every turn auditable and replayable. The regression suite renders every request for each wire adapter and fails if a request doesn't extend the one before it.
 
+## Undo moves a head
+
+Undo, redo and message editing never delete or rewrite entries. Undoing the last n turns appends a rewind marker that hides the entries from the first undone turn onwards. Projection, compaction and token estimates read only what is visible. Redo appends a marker that shows the most recently hidden range again. A redo stays possible until a new entry is appended or a compaction runs. Editing a message rewinds to just before that turn and starts the edited message as a new turn. The marker, the new message and the mailbox row for the new turn are written in one transaction. Redo cannot bring back what an edit replaced, because that would need a branch tree. The instance keeps its key, so `fork` is not used. Undo and redo are host-only operations. They are never tools and never triggered by model or tool text. They run only when the instance is idle: no running or suspended turn, no pending steers and no queued messages. Otherwise they are refused rather than queued, because those messages were written against the current head.
+
+Undo stops at the latest compaction's horizon, the last entry its summary request saw. Warm compaction resends the whole conversation, including the tail it keeps, so a summary can describe any turn up to that horizon. Restoring the previous summary, checkpoint and baselines would need a history of checkpoints, and a summary that has been swapped in was written from a warm cache that a restored one would not share. The cost is that once a summary is swapped in, nothing before it can be undone. A background summary that has not been swapped in yet and saw an undone turn is discarded. A compaction after an undo ends the redo.
+
+Below the horizon, the summary, checkpoint and both baselines are unchanged. That is why the first request after an undo is byte-identical to the request at that boundary, and why the provider cache still holds it. The replay gate treats a rewind as an explicit boundary.
+
+Undo restores, reverts or leaves alone each part of the instance's state:
+
+- **Derived from the visible log, so reverted:** host-truth state for the next diff, recalled context, the token-usage anchor, and anything else projected from entries. Sticky skills follow this rule once they exist.
+- **Snapshotted with each message, so restored:** the last-message time. It is recorded on each user message as the previous value.
+- **Never reverted:** taint, the core profile, the vault, side effects, the epoch snapshot and the idle-compaction deadline.
+  - **Taint** never decreases. No path lowers it today, and undo must not be the first. Hidden text may also live on outside the context, in files, subagents or schedules.
+  - **Core profile:** writes made in undone turns stay. The next turn re-announces them as profile notices, so the model's view matches the stored profile.
+  - **Vault:** recall skips entries whose source turn is hidden.
+  - **Side effects** are not undone: tool calls that ran, subagents, schedules and memory writes. The undo result lists the tool calls and profile writes so a UI can warn about them.
+  - **Epoch snapshot:** undoing the first turn keeps the snapshot that turn froze. No cached prefix existed before it.
+  - **Idle-compaction deadline:** recomputed when it fires.
+
+Hidden entries stay stored. `history` leaves them out, `export` includes them marked as hidden, and deleting the instance erases them with everything else. Subscribers get `TurnsUndone` or `TurnsRedone` with the affected turns, and event cursors stay valid. After a crash, replaying the markers in the stored log rebuilds the head and the redo stack.
+
 ## The model never owns the truth
 
 Memory has three lanes. Host truth is read-only data supplied by the application and sent as diffs. The core profile is a small typed record the model may patch within fixed bounds. The vault is searchable long-term history. Memories recalled from it are appended to the log just before the message they were recalled for, marked as untrusted reference notes.
