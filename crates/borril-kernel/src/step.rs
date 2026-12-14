@@ -334,6 +334,7 @@ fn model_request(
     projected
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compaction_effect(
     state: &InstanceState,
     reason: CompactionReason,
