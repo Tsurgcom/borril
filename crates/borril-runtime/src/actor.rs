@@ -6,7 +6,8 @@ use crate::hooks::{
     HookHandler, OnYieldDecision, OnYieldInput,
 };
 use crate::proactive::{
-    ProactivePrep, ProactiveReply, ProactiveRequest, proactive_event_for_host_event,
+    ProactivePrep, ProactiveReply, ProactiveRequest, check_instruction,
+    proactive_event_for_host_event,
 };
 use crate::runtime::{GlobalTools, RuntimeConfig, RuntimeInner, TemplateEntry};
 use crate::store::{BorrilStore, LiveTurnStatus, StoreError, TraceRecord, VaultEntry};
@@ -431,7 +432,8 @@ pub enum ActorCommand {
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
     ProactiveCheck {
-        instruction: String,
+        instructions: String,
+        zone: ZoneOffset,
         port_id: String,
         now_ms: u64,
         reply: ProactiveReply,
@@ -1765,7 +1767,8 @@ async fn handle_actor_command(
             .await
         }
         ActorCommand::ProactiveCheck {
-            instruction,
+            instructions,
+            zone,
             port_id,
             now_ms,
             reply,
@@ -1783,6 +1786,10 @@ async fn handle_actor_command(
             } else {
                 let cancel = CancellationToken::new();
                 exec.active_proactive_cancel = Some(cancel.clone());
+                let instruction = check_instruction(
+                    &instructions,
+                    &borril_kernel::render_message_stamp(now_ms, &zone, state.last_message_at_ms),
+                );
                 ProactivePrep::Ready(Box::new(proactive_request(
                     state,
                     handles,

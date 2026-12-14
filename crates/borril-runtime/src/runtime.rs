@@ -522,14 +522,6 @@ impl RuntimeInner {
             .map(|e| e.spec.clone())
     }
 
-    pub(crate) fn instance_timezone(
-        &self,
-        _instance_id: &InstanceId,
-        template: &TemplateSpec,
-    ) -> Option<String> {
-        template.time.timezone.clone()
-    }
-
     pub(crate) async fn send_command_with_retry<F>(
         self: &Arc<Self>,
         instance_id: &InstanceId,

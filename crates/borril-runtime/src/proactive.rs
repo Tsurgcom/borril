@@ -2,10 +2,10 @@ use crate::actor::{ActorCommand, now_epoch_ms};
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
 use crate::store::{DueSchedule, Schedule, ScheduleCreator, ScheduleKind, StoreError, TraceRecord};
 use crate::stream::FenceScrubber;
+use crate::time::zone_offset_at;
 use borril_kernel::{
     ClockTime, Envelope, HostEvent, InstanceId, PendingInteraction, ProactiveSettings,
     ProjectedRequest, SenderRef, TemplateSpec, TokenUsage, TurnOutcome, ZoneOffset,
-    render_message_stamp,
 };
 use borril_providers::{
     CacheRetention, ModelProvider, PricingRegistry, ProviderEvent, SessionConfig,
@@ -278,21 +278,6 @@ fn parse_decision(raw: &str) -> Decision {
     }
 }
 
-pub(crate) fn resolve_zone(name: Option<&str>, at_ms: u64) -> Result<ZoneOffset, String> {
-    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
-        return Ok(ZoneOffset::utc());
-    };
-    let tz =
-        jiff::tz::TimeZone::get(name).map_err(|e| format!("unknown time zone '{name}': {e}"))?;
-    let at = jiff::Timestamp::from_millisecond(i64::try_from(at_ms).unwrap_or(i64::MAX))
-        .map_err(|e| format!("time out of range: {e}"))?;
-    let seconds = tz.to_offset(at).seconds();
-    Ok(ZoneOffset {
-        name: name.to_string(),
-        utc_offset_minutes: seconds / 60,
-    })
-}
-
 fn local_day_and_time(now_ms: u64, zone: &ZoneOffset) -> (i64, ClockTime) {
     let local_ms =
         i64::try_from(now_ms).unwrap_or(i64::MAX) + i64::from(zone.utc_offset_minutes) * 60_000;
@@ -313,7 +298,7 @@ fn uses_today(schedule: &Schedule, day: i64) -> u64 {
     }
 }
 
-fn check_instruction(settings: &ProactiveSettings, stamp: &str) -> String {
+pub(crate) fn check_instruction(instructions: &str, stamp: &str) -> String {
     format!(
         "{stamp} Proactive check. This is a private check, not a message from the user, and \
          nothing you write here is shown to anyone.\n\nStanding instructions:\n{}\n\n\
@@ -321,7 +306,7 @@ fn check_instruction(settings: &ProactiveSettings, stamp: &str) -> String {
          doing it now clearly helps the user; when in doubt, don't act. Do not call tools. \
          Reply with JSON only, either {{\"act\": false}} or {{\"act\": true, \"message\": \
          \"<what to do now, written to yourself>\"}}.",
-        settings.instructions.trim()
+        instructions.trim()
     )
 }
 
@@ -479,13 +464,15 @@ impl RuntimeInner {
             }
             return skipped(ProactiveSkip::Disabled);
         };
-        let zone = match resolve_zone(
-            self.instance_timezone(instance_id, &template).as_deref(),
-            now_ms,
-        ) {
-            Ok(zone) => zone,
-            Err(error) => return ProactiveOutcome::Failed { error },
+        let zone_name = match self.store.instance_timezone(instance_id).await {
+            Ok(stored) => stored.or_else(|| template.time.timezone.clone()),
+            Err(error) => {
+                return ProactiveOutcome::Failed {
+                    error: format!("could not read the instance time zone: {error}"),
+                };
+            }
         };
+        let zone = zone_offset_at(zone_name.as_deref(), now_ms);
         let (day, local_time) = local_day_and_time(now_ms, &zone);
         if let Some(hours) = settings.active_hours
             && !hours.contains(local_time)
@@ -520,13 +507,13 @@ impl RuntimeInner {
             return skipped(ProactiveSkip::DailyLimit);
         }
 
-        let instruction = check_instruction(&settings, &render_message_stamp(now_ms, &zone, None));
         let (reply_tx, reply_rx) = oneshot::channel();
         let reply: ProactiveReply = Arc::new(StdMutex::new(Some(reply_tx)));
         let port_id = schedule.port_id.clone();
         let sent = self
             .send_command_with_retry(instance_id, |guard| ActorCommand::ProactiveCheck {
-                instruction: instruction.clone(),
+                instructions: settings.instructions.clone(),
+                zone: zone.clone(),
                 port_id: port_id.clone(),
                 now_ms,
                 reply: reply.clone(),
@@ -861,17 +848,14 @@ mod tests {
     }
 
     #[test]
-    fn zones_resolve_offsets_and_local_days() {
+    fn local_days_and_times_follow_the_zone() {
         let dec_14_2026_0805_utc = 1_797_235_500_000;
-        let berlin = resolve_zone(Some("Europe/Berlin"), dec_14_2026_0805_utc).unwrap();
-        assert_eq!(berlin.utc_offset_minutes, 60);
+        let berlin = zone_offset_at(Some("Europe/Berlin"), dec_14_2026_0805_utc);
         let (_, time) = local_day_and_time(dec_14_2026_0805_utc, &berlin);
         assert_eq!(time.to_string(), "09:05");
-        let honolulu = resolve_zone(Some("Pacific/Honolulu"), dec_14_2026_0805_utc).unwrap();
+        let honolulu = zone_offset_at(Some("Pacific/Honolulu"), dec_14_2026_0805_utc);
         let (utc_day, _) = local_day_and_time(dec_14_2026_0805_utc, &ZoneOffset::utc());
         let (local_day, time) = local_day_and_time(dec_14_2026_0805_utc, &honolulu);
         assert_eq!((local_day, time.to_string()), (utc_day - 1, "22:05".into()));
-        assert_eq!(resolve_zone(None, 0).unwrap(), ZoneOffset::utc());
-        assert!(resolve_zone(Some("Mars/Olympus"), 0).is_err());
     }
 }

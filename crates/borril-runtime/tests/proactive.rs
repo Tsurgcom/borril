@@ -259,7 +259,7 @@ async fn deciding_to_act_starts_a_real_proactive_turn() {
     let check = &requests[1];
     let instruction = serde_json::to_string(check.layer3_messages.last().unwrap()).unwrap();
     assert!(instruction.contains(INSTRUCTIONS));
-    assert!(instruction.contains("+00:00 UTC]"));
+    assert!(instruction.contains("+00:00 UTC · "));
     assert!(requests[2].layer3_messages.len() > requests[0].layer3_messages.len());
     assert!(!mentions_check(&requests[2]));
     assert_eq!(
@@ -374,6 +374,7 @@ async fn active_hours_follow_the_instance_time_zone() {
         vec![
             completed_turn("Hello."),
             completed_turn(r#"{"act": false}"#),
+            completed_turn(r#"{"act": false}"#),
         ],
     ));
     let rt = build_runtime(
@@ -413,7 +414,31 @@ async fn active_hours_follow_the_instance_time_zone() {
     assert_eq!(requests.len(), 2);
     let instruction = serde_json::to_string(requests[1].layer3_messages.last().unwrap()).unwrap();
     assert!(
-        instruction.contains(" 08:30 +05:30 Asia/Kolkata]"),
+        instruction.contains(" 08:30 +05:30 Asia/Kolkata · "),
+        "{instruction}"
+    );
+    assert!(instruction.contains("since last message]"), "{instruction}");
+
+    session.set_timezone("America/New_York").await.unwrap();
+    rt.sweep_schedules_at(midnight + 4 * DAY_MS + 3 * HOUR_MS)
+        .await;
+    assert_eq!(
+        next_check(&mut feed).await,
+        ProactiveOutcome::Skipped {
+            reason: ProactiveSkip::OutsideActiveHours
+        }
+    );
+    rt.sweep_schedules_at(midnight + 4 * DAY_MS + 14 * HOUR_MS)
+        .await;
+    assert!(matches!(
+        next_check(&mut feed).await,
+        ProactiveOutcome::Declined { .. }
+    ));
+    let requests = provider.seen_requests();
+    assert_eq!(requests.len(), 3);
+    let instruction = serde_json::to_string(requests[2].layer3_messages.last().unwrap()).unwrap();
+    assert!(
+        instruction.contains(" 09:00 -05:00 America/New_York · "),
         "{instruction}"
     );
 }
@@ -530,7 +555,11 @@ async fn checks_skip_busy_and_suspended_instances_without_piling_up() {
         .raw_tool("fetch_page", Arc::new(UntrustedFetch))
         .agent(
             agent(None, proactive(None, 4))
-                .scheduling(true)
+                .time(TimeSettings {
+                    scheduling: true,
+                    proactive: Some(proactive(None, 4)),
+                    ..TimeSettings::default()
+                })
                 .tool_spec(tool_spec("wait_for_job", TrustLevel::Trusted))
                 .tool_spec(tool_spec("fetch_page", TrustLevel::UntrustedExternal)),
         )
@@ -755,7 +784,10 @@ async fn repeating_firings_coalesce_while_one_is_still_queued() {
         .agent(
             AgentDef::new("assistant")
                 .model("scripted/model")
-                .scheduling(true)
+                .time(TimeSettings {
+                    scheduling: true,
+                    ..TimeSettings::default()
+                })
                 .tool_spec(tool_spec("fetch_page", TrustLevel::UntrustedExternal)),
         )
         .build()
