@@ -847,8 +847,12 @@ impl BorrilRuntime {
         }
     }
 
-    /// Lists the stored proactive events after `after_cursor`, oldest first: the suspension and
-    /// end of proactive turns, and failed proactive checks.
+    /// Lists the stored events of wakes after `after_cursor`, oldest first: the suspension and
+    /// end of proactive turns and of turns started by schedules, and failed proactive checks.
+    ///
+    /// These are the replies of turns the host did not start.
+    /// [`is_proactive_turn`] and [`is_scheduled_turn`](crate::is_scheduled_turn) tell them
+    /// apart.
     ///
     /// Unlike [`subscribe_proactive`](Self::subscribe_proactive), this reads the store, so it
     /// also returns events from before a restart, including proactive turns that recovery ended.

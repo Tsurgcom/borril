@@ -9,7 +9,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Sequence, TextIO
 
-from .client import BorrilClient, ProactiveCallback, _StreamClosed, _SubscriberSlot
+from .client import (
+    BorrilClient,
+    ProactiveCallback,
+    ReplyCallback,
+    _StreamClosed,
+    _SubscriberSlot,
+)
 from .events import (
     AgentEvent,
     Suspended,
@@ -447,7 +453,7 @@ class Session:
 
         The schedule is durable: with a database file it survives daemon restarts, and it
         wakes a hibernated session when it fires. The scheduled turn runs like any other,
-        so read its result with `history` or by subscribing to the instance.
+        and its reply reaches `Agent.on_reply` callbacks.
 
         Args:
             message: Text, or a JSON payload as for `run`.
@@ -789,7 +795,7 @@ class Agent:
             its standing instructions on an interval, or when
             `Session.check_proactive` reports an event, and starts a turn only
             when the model decides to act. Receive those turns with
-            `on_proactive`.
+            `on_reply`, or every proactive event with `on_proactive`.
         sandbox: Limits, quota, expiry and network for the private daemon's
             built-in sandbox. `None` keeps the daemon's defaults, with no
             network.
@@ -903,6 +909,7 @@ class Agent:
         self._started = False
         self._model_templates: set[str] = set()
         self._proactive_callbacks: list[ProactiveCallback] = []
+        self._reply_callbacks: list[ReplyCallback] = []
         self._sync_loop: Optional[asyncio.AbstractEventLoop] = None
         self._owns_client = client is None
         if client is not None:
@@ -1027,6 +1034,8 @@ class Agent:
             self._model_templates.add(template_id)
             for callback in self._proactive_callbacks:
                 self.client.on_proactive(template_id, callback)
+            for reply_callback in self._reply_callbacks:
+                self.client.on_reply(template_id, reply_callback)
         return template_id
 
     async def close(self) -> None:
@@ -1084,6 +1093,44 @@ class Agent:
         self._proactive_callbacks.append(callback)
         for template_id in [self.template_id, *self._model_templates]:
             self.client.on_proactive(template_id, callback)
+        return callback
+
+    def on_reply(self, callback: ReplyCallback) -> ReplyCallback:
+        """Calls `callback` with the reply of every turn the host did not start.
+
+        Those are turns started by a schedule, including reminders the agent
+        set with `schedule_wakeup`, and turns started by proactive checks. The
+        callback receives a `Reply` when such a turn ends or stops to wait for
+        an approval; turns the host started through `run`, `stream` or `print`
+        never reach it. Replies come from the daemon's store, starting when the
+        daemon started, so none is lost while the host is busy or reconnecting,
+        and each arrives once. Borril never contacts users itself: the callback
+        decides how a reply reaches them. It may be a plain function or a
+        coroutine function and runs as its own task. Usable as a decorator.
+
+        Args:
+            callback: Function or coroutine function taking a `Reply`.
+
+        Returns:
+            The callback, unchanged.
+
+        Examples:
+            ```python
+            agent = Agent(
+                name="assistant",
+                model="anthropic/claude-sonnet-5-5",
+                time=TimeSettings(scheduling=True),
+            )
+
+            @agent.on_reply
+            async def deliver(reply: Reply) -> None:
+                if reply.text:
+                    await push_to_user(reply.key, reply.text)
+            ```
+        """
+        self._reply_callbacks.append(callback)
+        for template_id in [self.template_id, *self._model_templates]:
+            self.client.on_reply(template_id, callback)
         return callback
 
     def session(

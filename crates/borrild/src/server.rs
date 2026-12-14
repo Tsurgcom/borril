@@ -24,7 +24,8 @@ use borril_runtime::{
     ApprovalPolicy, BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, NewSchedule,
     Plugin, PluginRegistrar, ProactiveEvent, ProactiveEventRecord, RuntimeError,
     SequencedHostEvent, StoreError, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry,
-    canonical_timezone, is_proactive_turn, scheduling_tool_specs, subagent_tool_specs,
+    canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
+    subagent_tool_specs,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -4720,6 +4721,7 @@ async fn proactive_notification(
 ) -> Option<(&'static str, Value)> {
     let record = entry.record;
     let (template_id, key) = record.instance_id.split_once(':')?;
+    let scheduled = is_scheduled_turn(&record.turn_id);
     let (method, mut payload) = match record.event {
         HostEvent::ProactiveCheckFailed { check_id, error } => (
             "proactive.check_failed",
@@ -4729,7 +4731,11 @@ async fn proactive_notification(
             turn_id,
             interaction,
         } => (
-            "proactive.turn_suspended",
+            if scheduled {
+                "schedule.turn_suspended"
+            } else {
+                "proactive.turn_suspended"
+            },
             json!({ "turn_id": turn_id, "interaction": interaction }),
         ),
         HostEvent::TurnFinished { turn_id, outcome } => {
@@ -4746,7 +4752,12 @@ async fn proactive_notification(
             if let Some(obj) = fields.as_object_mut() {
                 obj.remove("stream_seq");
             }
-            ("proactive.turn_finished", fields)
+            let method = if scheduled {
+                "schedule.turn_finished"
+            } else {
+                "proactive.turn_finished"
+            };
+            (method, fields)
         }
         _ => return None,
     };
@@ -4755,7 +4766,8 @@ async fn proactive_notification(
     payload["key"] = json!(key);
     payload["event_seq"] = json!(record.event_seq);
     payload["cursor"] = json!(entry.cursor);
-    payload["proactive"] = json!(true);
+    payload["proactive"] = json!(!scheduled);
+    payload["source"] = json!(if scheduled { "schedule" } else { "proactive" });
     Some((method, payload))
 }
 

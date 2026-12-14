@@ -38,6 +38,20 @@ pub const ONE_OFF_SCHEDULE_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 const MAX_AGENT_MESSAGE_CHARS: usize = 4_000;
 const SCHEDULED_TURN_PREFIX: &str = "turn_sched_";
+
+/// Returns whether a turn was started by a schedule, including wake-ups the agent set itself.
+///
+/// # Examples
+///
+/// ```
+/// use borril_runtime::is_scheduled_turn;
+///
+/// assert!(is_scheduled_turn("turn_sched_sch_0c4f_1"));
+/// assert!(!is_scheduled_turn("turn_0c4f"));
+/// ```
+pub fn is_scheduled_turn(turn_id: &str) -> bool {
+    turn_id.starts_with(SCHEDULED_TURN_PREFIX)
+}
 const SWEEP_PAGE_SIZE: usize = 64;
 const MAX_CONCURRENT_WAKES: usize = 4;
 

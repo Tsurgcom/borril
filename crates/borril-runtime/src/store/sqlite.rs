@@ -3367,7 +3367,8 @@ impl BorrilStore for SqliteStore {
                      FROM durable_events
                      WHERE cursor > ?1
                        AND (?2 IS NULL OR substr(instance_id, 1, length(?2) + 1) = ?2 || ':')
-                       AND ((turn_id LIKE 'turn\\_proactive\\_%' ESCAPE '\\'
+                       AND (((turn_id LIKE 'turn\\_proactive\\_%' ESCAPE '\\'
+                              OR turn_id LIKE 'turn\\_sched\\_%' ESCAPE '\\')
                              AND (event_json LIKE '{\"TurnFinished\"%'
                                   OR event_json LIKE '{\"TurnSuspended\"%'))
                             OR event_json LIKE '{\"ProactiveCheckFailed\"%')
@@ -5544,6 +5545,21 @@ mod tests {
         let later = store.proactive_events_after(None, head, 10).await.unwrap();
         assert_eq!(later.len(), 1);
         assert_eq!(later[0].record.turn_id, "turn_proactive_c");
+
+        append(
+            &buddy2,
+            vec![finished("turn_sched_sch_1_1"), finished("turn_plain_2")],
+        )
+        .await;
+        let scheduled = store
+            .proactive_events_after(None, later[0].cursor, 10)
+            .await
+            .unwrap();
+        let turns: Vec<_> = scheduled
+            .iter()
+            .map(|e| e.record.turn_id.as_str())
+            .collect();
+        assert_eq!(turns, ["turn_sched_sch_1_1"]);
     }
 
     #[tokio::test]

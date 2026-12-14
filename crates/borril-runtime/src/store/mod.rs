@@ -146,7 +146,8 @@ pub struct DurableEventRecord {
     pub created_at_ms: u64,
 }
 
-/// A durable event of a proactive wake, with its position in the store's event log.
+/// A durable event of a proactive or scheduled wake, with its position in the store's event
+/// log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProactiveEventRecord {
     /// Position in the store's event log across all instances. Later events have larger cursors.
@@ -930,8 +931,9 @@ pub trait BorrilStore: Send + Sync {
         Ok(0)
     }
 
-    /// Lists durable proactive events after `after_cursor`, oldest first: the end or suspension
-    /// of proactive turns and failed proactive checks, for one template or all of them.
+    /// Lists durable events of wakes after `after_cursor`, oldest first: the end or suspension
+    /// of proactive and scheduled turns, and failed proactive checks, for one template or all
+    /// of them.
     ///
     /// # Errors
     ///

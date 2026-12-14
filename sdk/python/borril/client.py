@@ -17,6 +17,7 @@ from typing import Any, AsyncIterator, Callable, Optional, Sequence
 
 from .plugins import Plugin, WasmPlugin
 from .proactive import ProactiveEvent
+from .replies import Reply
 from .sandbox import Sandbox
 from .schedules import Interval, Schedule, schedule_timing
 from .skills import Skill
@@ -83,6 +84,15 @@ def _parse_daemon_log_line(line: str) -> tuple[int, str, dict[str, Any]]:
 
 
 ProactiveCallback = Callable[[ProactiveEvent], Any]
+ReplyCallback = Callable[[Reply], Any]
+_REPLY_METHODS = frozenset(
+    {
+        "proactive.turn_finished",
+        "proactive.turn_suspended",
+        "schedule.turn_finished",
+        "schedule.turn_suspended",
+    }
+)
 
 _EPHEMERAL_EVENT_TYPES: frozenset[str] = frozenset(
     {"stream.delta", "stream.reasoning_delta"}
@@ -271,6 +281,8 @@ class BorrilClient:
         self._active_proactive: set[asyncio.Task[None]] = set()
         self._proactive_cursors: dict[str, int] = {}
         self._unclaimed_proactive: dict[str, deque[ProactiveEvent]] = {}
+        self._reply_handlers: dict[str, list[ReplyCallback]] = {}
+        self._unclaimed_replies: dict[str, deque[Reply]] = {}
 
         self._last_event_seq: dict[str, int] = {}
         self._tool_args_cache: dict[str, dict[str, Any]] = {}
@@ -2051,12 +2063,48 @@ class BorrilClient:
         for event in self._unclaimed_proactive.pop(template_id, ()):
             self._start_proactive_callback(callback, event)
 
+    def on_reply(self, template_id: str, callback: ReplyCallback) -> None:
+        """Calls `callback` with the reply of each turn of a template's sessions
+        that the host did not start: turns started by schedules and by
+        proactive checks.
+
+        Replies are delivered from the daemon's store like proactive events:
+        those that arrive before the template's first callback is registered
+        are passed to that callback, and after a reconnect each reply reaches
+        the callbacks once.
+
+        Args:
+            template_id: Template whose replies to receive.
+            callback: Function or coroutine function taking a `Reply`. It runs
+                as its own task on the client's event loop.
+        """
+        self._reply_handlers.setdefault(template_id, []).append(callback)
+        for reply in self._unclaimed_replies.pop(template_id, ()):
+            self._start_proactive_callback(callback, reply)
+
     def _dispatch_proactive(self, method: str, params: dict[str, Any]) -> None:
-        event = ProactiveEvent.from_wire(method, params)
-        if event.cursor is not None:
-            if event.cursor <= self._proactive_cursors.get(event.template_id, 0):
+        template_id = str(params.get("template_id", ""))
+        cursor = params.get("cursor")
+        if isinstance(cursor, int):
+            if cursor <= self._proactive_cursors.get(template_id, 0):
                 return
-            self._proactive_cursors[event.template_id] = event.cursor
+            self._proactive_cursors[template_id] = cursor
+        if method in _REPLY_METHODS:
+            self._dispatch_reply(Reply.from_wire(method, params))
+        if method.startswith("proactive."):
+            self._dispatch_proactive_event(ProactiveEvent.from_wire(method, params))
+
+    def _dispatch_reply(self, reply: Reply) -> None:
+        callbacks = list(self._reply_handlers.get(reply.template_id, []))
+        if not callbacks:
+            self._unclaimed_replies.setdefault(
+                reply.template_id, deque(maxlen=_MAX_UNCLAIMED_PROACTIVE)
+            ).append(reply)
+            return
+        for callback in callbacks:
+            self._start_proactive_callback(callback, reply)
+
+    def _dispatch_proactive_event(self, event: ProactiveEvent) -> None:
         callbacks = list(self._proactive_handlers.get(event.template_id, []))
         if not callbacks:
             unclaimed = self._unclaimed_proactive.setdefault(
@@ -2068,14 +2116,14 @@ class BorrilClient:
             self._start_proactive_callback(callback, event)
 
     def _start_proactive_callback(
-        self, callback: ProactiveCallback, event: ProactiveEvent
+        self, callback: Callable[[Any], Any], event: ProactiveEvent | Reply
     ) -> None:
         task = asyncio.create_task(self._run_proactive_callback(callback, event))
         self._active_proactive.add(task)
         task.add_done_callback(self._active_proactive.discard)
 
     async def _run_proactive_callback(
-        self, callback: ProactiveCallback, event: ProactiveEvent
+        self, callback: Callable[[Any], Any], event: ProactiveEvent | Reply
     ) -> None:
         try:
             result = callback(event)
@@ -2084,7 +2132,8 @@ class BorrilClient:
         except asyncio.CancelledError:
             raise
         except Exception:
-            _logger.exception("proactive callback failed for %s", event.instance_id)
+            kind = "reply" if isinstance(event, Reply) else "proactive"
+            _logger.exception("%s callback failed for %s", kind, event.instance_id)
 
     async def bus_send(
         self,
@@ -2438,7 +2487,7 @@ class BorrilClient:
                             cb_task = self._active_callbacks.pop(rid, None)
                             if cb_task is not None:
                                 cb_task.cancel()
-                    elif method.startswith("proactive."):
+                    elif method.startswith("proactive.") or method in _REPLY_METHODS:
                         self._dispatch_proactive(method, params)
                     else:
                         if method == "turn.suspended":
@@ -2468,7 +2517,11 @@ class BorrilClient:
                 not self._closing
                 and self.auto_reconnect
                 and not self._managed_stdio
-                and (self._subscribers or self._proactive_handlers)
+                and (
+                    self._subscribers
+                    or self._proactive_handlers
+                    or self._reply_handlers
+                )
             ):
                 reconnected = await self._reconnect_and_resubscribe()
             if not reconnected:

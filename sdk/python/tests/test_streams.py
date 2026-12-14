@@ -3,11 +3,12 @@ from __future__ import annotations
 import asyncio
 import unittest
 from collections import Counter
+from datetime import timedelta
 
 from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 from test_tools_and_skills import text_reply, tool_use
 
-from borril import Agent, ProviderSpec, tool
+from borril import Agent, Proactive, ProviderSpec, Reply, TimeSettings, tool
 
 
 @tool
@@ -99,6 +100,62 @@ class TestStreamsOnOneInstance(unittest.IsolatedAsyncioTestCase):
         finally:
             await mock.stop()
         self.assertIn("turn.completed", seen)
+
+
+class TestReplies(unittest.IsolatedAsyncioTestCase):
+    async def test_replies_of_turns_the_host_did_not_start_reach_on_reply(
+        self,
+    ) -> None:
+        mock = MockSseServer(
+            [
+                text_reply("Hi."),
+                text_reply("Time to call Sam."),
+                text_reply('{"act": true, "message": "Remind them of the report."}'),
+                text_reply("Your report is due."),
+            ]
+        )
+        await mock.start()
+        try:
+            agent = mock_agent(
+                mock.base_url,
+                time=TimeSettings(
+                    scheduling=True,
+                    proactive=Proactive(
+                        every=timedelta(hours=2), instructions="Remind of deadlines."
+                    ),
+                ),
+            )
+            replies: list[Reply] = []
+            agent.on_reply(replies.append)
+
+            async def wait_for(count: int) -> None:
+                for _ in range(400):
+                    if len(replies) >= count:
+                        return
+                    await asyncio.sleep(0.025)
+                raise AssertionError(f"only {replies}")
+
+            async with agent:
+                session = agent.session("ana")
+                await session.run("Hello")
+                await session.schedule("Remind me to call Sam.", delay=0.05)
+                await wait_for(1)
+                acted = await session.check_proactive()
+                self.assertEqual(acted["outcome"], "acted")
+                await wait_for(2)
+                await asyncio.sleep(0.3)
+        finally:
+            await mock.stop()
+
+        self.assertEqual(len(replies), 2, replies)
+        scheduled, proactive = replies
+        self.assertEqual(scheduled.source, "schedule")
+        self.assertEqual(scheduled.key, "ana")
+        self.assertEqual(scheduled.outcome, "completed")
+        self.assertEqual(scheduled.text, "Time to call Sam.")
+        self.assertEqual(proactive.source, "proactive")
+        self.assertEqual(proactive.turn_id, acted["turn_id"])
+        self.assertEqual(proactive.text, "Your report is due.")
 
 
 if __name__ == "__main__":

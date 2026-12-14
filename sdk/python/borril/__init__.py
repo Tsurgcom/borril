@@ -20,6 +20,7 @@ from .events import (
 from .plugins import Plugin, WasmPlugin
 from .proactive import ProactiveEvent
 from .repl import Repl
+from .replies import Reply
 from .sandbox import Sandbox
 from .schedules import Schedule
 from .subagents import Subagent, SubagentResult
@@ -84,6 +85,7 @@ __all__ = [
     "ReasoningDelta",
     "ReasoningEffort",
     "Repl",
+    "Reply",
     "ResumeDecision",
     "Sandbox",
     "Retrying",
