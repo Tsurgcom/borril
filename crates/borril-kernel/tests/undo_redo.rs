@@ -79,6 +79,7 @@ fn envelope(turn_id: &str, text: &str, ts: u64, truth: Value) -> Envelope {
         attachments: vec![],
         host_truth: Some(truth),
         timestamp_ms: ts,
+        preamble: Vec::new(),
     }
 }
 
@@ -686,6 +687,34 @@ fn a_host_compaction_blocks_head_moves_while_it_runs_and_then_becomes_the_floor(
         }
     );
     assert_eq!(refusal(&redo(&mut s)), HeadMoveRefusal::NothingToRedo);
+}
+
+#[test]
+fn a_skill_loaded_in_an_undone_turn_is_unloaded_and_redo_loads_it_again() {
+    let (mut log, mut s, _) = three_turns();
+    let mut env = envelope("t4", "with skill", 4_000, json!({}));
+    env.preamble = vec![InputPreamble {
+        text: "<skill id=\"review\">\nreview carefully\n</skill>".into(),
+        loaded_skill: Some("review".into()),
+    }];
+    let started = log.step(&mut s, pop(env.clone()));
+    answer(&mut log, &mut s, "t4", &started);
+    let has_skill = |s: &InstanceState| bytes(&boundary(s)).contains("review carefully");
+    assert!(has_skill(&s));
+
+    report(&undo(&mut s, 1));
+    assert!(!has_skill(&s));
+    report(&redo(&mut s));
+    assert!(has_skill(&s));
+
+    report(&undo(&mut s, 1));
+    env.turn_id = "t5".into();
+    let started = log.step(&mut s, pop(env));
+    answer(&mut log, &mut s, "t5", &started);
+    assert!(
+        has_skill(&s),
+        "loading the skill again after undo adds it back"
+    );
 }
 
 #[test]

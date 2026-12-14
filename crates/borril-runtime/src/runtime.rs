@@ -2558,6 +2558,7 @@ impl BorrilRuntime {
             attachments,
             host_truth,
             timestamp_ms: now_epoch_ms(),
+            preamble: Vec::new(),
         };
         let turn_id = envelope.turn_id.clone();
         let (undone, events) = self

@@ -117,7 +117,7 @@ Below the horizon, the summary, checkpoint and both baselines are unchanged. Tha
 
 Undo restores, reverts or leaves alone each part of the instance's state:
 
-- **Derived from the visible log, so reverted:** host-truth state for the next diff, recalled context, the token-usage anchor, and anything else projected from entries. Sticky skills follow this rule once they exist.
+- **Derived from the visible log, so reverted:** host-truth state for the next diff, recalled context, the token-usage anchor, loaded skills, and anything else projected from entries. A skill loaded in an undone turn is unloaded, and redo loads it again.
 - **Snapshotted with each message, so restored:** the last-message time. It is recorded on each user message as the previous value.
 - **Never reverted:** taint, the core profile, the vault, side effects, the epoch snapshot and the idle-compaction deadline.
   - **Taint** never decreases. No path lowers it today, and undo must not be the first. Hidden text may also live on outside the context, in files, subagents or schedules.

@@ -564,6 +564,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                             attachments: vec![],
                             host_truth: Some(json!({"step": turn_counter % 3})),
                             timestamp_ms: now_ms,
+                            preamble: Vec::new(),
                         },
                         queued_messages: 0,
                         now_ms,
