@@ -45,8 +45,8 @@ agent = Agent(
     # tools=[log_workout],
 )
 
-if __name__ == "__main__":
-    agent.repl()
+# start the repl
+agent.repl()
 ```
 
 That coach is about as small as an agent gets — almost too simple. For the fuller picture — typed tools, durable per-student sessions, host-owned state and streaming — read on.
