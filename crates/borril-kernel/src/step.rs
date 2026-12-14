@@ -145,15 +145,7 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             envelope,
             queued_messages,
             now_ms,
-            zone,
-        } => handle_edit(
-            state,
-            replaces_turn_id,
-            envelope,
-            queued_messages,
-            now_ms,
-            zone,
-        ),
+        } => rewind::handle_edit(state, replaces_turn_id, envelope, queued_messages, now_ms),
         KernelEvent::FenceLost { .. } => unreachable!(),
     }
 }
@@ -216,46 +208,7 @@ fn handle_mailbox_pop(
         ];
     }
 
-    start_turn(state, env, now_ms, zone, turn_started_at_ms, None)
-}
-
-fn handle_edit(
-    state: &mut InstanceState,
-    replaces_turn_id: String,
-    env: Envelope,
-    queued_messages: u32,
-    now_ms: u64,
-    zone: Option<ZoneOffset>,
-) -> Vec<Effect> {
-    let from_seq = match rewind::edit_start_seq(
-        state,
-        &replaces_turn_id,
-        &env.turn_id,
-        &env.port_id,
-        queued_messages,
-    ) {
-        Ok(seq) => seq,
-        Err(refusal) => {
-            return vec![Effect::HeadMoveRefused {
-                op_id: env.turn_id,
-                refusal,
-            }];
-        }
-    };
-    state.idle_since_ms = None;
-    let recalled = std::mem::take(&mut state.recalled_context);
-    let (marker, report, mut effects) =
-        rewind::rewind_to(state, env.turn_id.clone(), from_seq, now_ms);
-    state.recalled_context = recalled;
-    effects.extend(start_turn(
-        state,
-        env,
-        now_ms,
-        zone,
-        None,
-        Some((marker, HostEvent::TurnsUndone(report))),
-    ));
-    effects
+    start_turn(state, env, now_ms, zone, turn_started_at_ms)
 }
 
 fn start_turn(
@@ -264,19 +217,10 @@ fn start_turn(
     now_ms: u64,
     zone: Option<ZoneOffset>,
     turn_started_at_ms: Option<u64>,
-    head_move: Option<(FrameEntry, HostEvent)>,
 ) -> Vec<Effect> {
     let mut effects = Vec::new();
     let mut new_entries = Vec::new();
     let reconcile_profile = state.frame.head_moved();
-    let (head_move_event, dispatch) = match head_move {
-        Some((marker, event)) => {
-            new_entries.push(marker);
-            (Some(event), Some(env.clone()))
-        }
-        None => (None, None),
-    };
-
     let already_has_user_input =
         state.frame.entries().iter().any(|e| {
             e.turn_id == env.turn_id && matches!(e.kind, FrameEntryKind::UserInput { .. })
@@ -387,15 +331,7 @@ fn start_turn(
         state.history_version += 1;
     }
 
-    if let Some(event) = head_move_event {
-        effects.push(Effect::PersistHeadMove {
-            fence: state.fence,
-            entries: new_entries,
-            last_message_at_ms: state.last_message_at_ms,
-            event,
-            dispatch,
-        });
-    } else if !new_entries.is_empty() {
+    if !new_entries.is_empty() {
         effects.push(Effect::PersistFrameAppend {
             fence: state.fence,
             entries: new_entries,

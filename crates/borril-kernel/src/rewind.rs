@@ -1,7 +1,7 @@
 use crate::events::{Effect, HostEvent};
 use crate::frame::{EntryMetadata, FrameEntry, FrameEntryKind};
 use crate::state::{InstanceState, LifecycleState};
-use crate::types::{CoreProfile, ProfilePatch};
+use crate::types::{CoreProfile, Envelope, ProfilePatch};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -274,6 +274,35 @@ pub(crate) fn handle_redo(
         last_message_at_ms: state.last_message_at_ms,
         event: HostEvent::TurnsRedone(report),
         dispatch: None,
+    });
+    effects
+}
+
+pub(crate) fn handle_edit(
+    state: &mut InstanceState,
+    replaces_turn_id: String,
+    envelope: Envelope,
+    queued_messages: u32,
+    now_ms: u64,
+) -> Vec<Effect> {
+    let op_id = envelope.turn_id.clone();
+    let from_seq = match edit_start_seq(
+        state,
+        &replaces_turn_id,
+        &envelope.turn_id,
+        &envelope.port_id,
+        queued_messages,
+    ) {
+        Ok(seq) => seq,
+        Err(refusal) => return refuse(op_id, refusal),
+    };
+    let (marker, report, mut effects) = rewind_to(state, op_id, from_seq, now_ms);
+    effects.push(Effect::PersistHeadMove {
+        fence: state.fence,
+        entries: vec![marker],
+        last_message_at_ms: state.last_message_at_ms,
+        event: HostEvent::TurnsUndone(report),
+        dispatch: Some(envelope),
     });
     effects
 }

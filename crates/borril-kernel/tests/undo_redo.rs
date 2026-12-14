@@ -302,7 +302,6 @@ fn edit(s: &mut InstanceState, replaces: &str, env: Envelope, queued: u32) -> Ve
             now_ms: env.timestamp_ms,
             envelope: env,
             queued_messages: queued,
-            zone: Some(ZoneOffset::utc()),
         },
     )
 }
@@ -722,7 +721,9 @@ fn redo_and_edit_never_lower_taint() {
     redo(&mut s);
     assert!(s.tainted, "redo must not clear taint");
 
-    edit(&mut s, "t2", envelope("e2", "edited", 3_000, json!({})), 0);
+    let env = envelope("e2", "edited", 3_000, json!({}));
+    edit(&mut s, "t2", env.clone(), 0);
+    step(&mut s, pop(env));
     assert!(s.frame.entries().iter().all(|e| !e.metadata.tainted));
     assert!(s.tainted, "editing the tainting turn must not clear taint");
     assert!(s.active_turn.as_ref().unwrap().tainted);
@@ -800,17 +801,13 @@ fn undone_side_effects_are_reported_and_profile_writes_stay_visible() {
 }
 
 #[test]
-fn edit_rewinds_and_sends_the_new_message_atomically() {
+fn edit_rewinds_and_queues_the_new_message_in_one_write() {
     let (mut log, mut s, boundaries) = three_turns();
-    let e = edit(
-        &mut s,
-        "t2",
-        envelope("e2", "edited t2", 5_000, json!({"km": 7})),
-        0,
-    );
+    let env = envelope("e2", "edited t2", 5_000, json!({"km": 7}));
+    let e = edit(&mut s, "t2", env.clone(), 0);
     log.record(&e);
 
-    let persisted: Vec<_> = e
+    let writes: Vec<_> = e
         .iter()
         .filter(|x| {
             matches!(
@@ -819,31 +816,46 @@ fn edit_rewinds_and_sends_the_new_message_atomically() {
             )
         })
         .collect();
-    assert_eq!(persisted.len(), 1, "one transaction: {e:?}");
+    assert_eq!(writes.len(), 1, "one transaction: {e:?}");
     let Effect::PersistHeadMove {
         entries,
         event: HostEvent::TurnsUndone(r),
         dispatch: Some(dispatch),
         last_message_at_ms,
         ..
-    } = persisted[0]
+    } = writes[0]
     else {
         panic!("expected PersistHeadMove with a dispatch")
     };
     assert_eq!(r.turn_ids, vec!["t2".to_string(), "t3".to_string()]);
     assert!(matches!(
-        entries.first().unwrap().kind,
-        FrameEntryKind::Rewind { .. }
+        entries[..],
+        [FrameEntry {
+            kind: FrameEntryKind::Rewind { .. },
+            ..
+        }]
     ));
-    assert!(matches!(
-        entries.last().unwrap().kind,
-        FrameEntryKind::UserInput { .. }
-    ));
-    assert_eq!(dispatch.turn_id, "e2");
-    assert_eq!(*last_message_at_ms, Some(5_000));
-    let user = entries.last().unwrap();
-    assert_eq!(user.metadata.previous_message_at_ms, Some(1_000));
+    assert_eq!(dispatch, &env);
+    assert_eq!(*last_message_at_ms, Some(1_000));
+    assert!(s.active_turn.is_none());
 
+    assert_eq!(
+        refusal(&step(
+            &mut s,
+            KernelEvent::RedoRequested {
+                op_id: "r".into(),
+                queued_messages: 1,
+                now_ms: 0,
+            }
+        )),
+        HeadMoveRefusal::QueuedMessages { count: 1 },
+        "the queued edit blocks redo until it runs"
+    );
+
+    let started = log.step(&mut s, pop(env));
+    let user = s.frame.entries().last().unwrap();
+    assert!(matches!(user.kind, FrameEntryKind::UserInput { .. }));
+    assert_eq!(user.metadata.previous_message_at_ms, Some(1_000));
     let request = log.requests.last().unwrap();
     assert_extends(&boundaries[1], request);
     let added = &request.layer3_messages[boundaries[1].layer3_messages.len()..];
@@ -862,47 +874,35 @@ fn edit_rewinds_and_sends_the_new_message_atomically() {
     );
 
     assert_eq!(refusal(&redo(&mut s)), HeadMoveRefusal::Busy);
-    answer(&mut log, &mut s, "e2", &e);
+    answer(&mut log, &mut s, "e2", &started);
     assert_eq!(refusal(&redo(&mut s)), HeadMoveRefusal::NothingToRedo);
 
-    let mut rehydrated = instance(false);
-    rehydrated.frame = FrameLog::from_persisted(log.persisted.clone());
-    assert_eq!(rehydrated.frame.entries(), s.frame.entries());
+    let rehydrated = FrameLog::from_persisted(log.persisted.clone());
+    assert_eq!(rehydrated.entries(), s.frame.entries());
 }
 
 #[test]
-fn an_edit_keeps_the_recall_made_for_the_edited_message() {
-    let (_, mut s, _) = three_turns();
-    s.recalled_context = vec![ContextFragment {
-        kind: FragmentKind::VaultRecall,
-        role: FragmentRole::User,
-        text: "prefers trails".into(),
-    }];
-    let e = edit(
-        &mut s,
-        "t3",
-        envelope("e3", "edited t3", 5_000, json!({})),
-        0,
-    );
-    let (_, entries) = report(&e);
-    assert!(
-        entries
-            .iter()
-            .any(|x| matches!(&x.kind, FrameEntryKind::RecalledContext { fragments } if fragments[0].text == "prefers trails"))
-    );
-}
-
-#[test]
-fn an_edit_replayed_after_a_crash_does_not_rewind_twice() {
-    let (mut log, mut s, _) = three_turns();
+fn an_edit_recovered_after_a_crash_runs_its_message_once() {
+    let (mut log, mut s, boundaries) = three_turns();
     let env = envelope("e2", "edited t2", 5_000, json!({}));
     let e = edit(&mut s, "t2", env.clone(), 0);
     log.record(&e);
 
     let mut rehydrated = instance(false);
     rehydrated.frame = FrameLog::from_persisted(log.persisted.clone());
-    let visible = rehydrated.frame.entries().to_vec();
-    let e = step(&mut rehydrated, pop(env));
+    rehydrated.host_truth_baseline = s.host_truth_baseline.clone();
+    rehydrated.core_profile_baseline = s.core_profile_baseline.clone();
+    assert_eq!(bytes(&boundary(&rehydrated)), bytes(&boundaries[1]));
+    let e = log.step(&mut rehydrated, pop(env.clone()));
+    assert!(
+        e.iter()
+            .any(|x| matches!(x, Effect::PersistFrameAppend { .. }))
+    );
+
+    let mut again = instance(false);
+    again.frame = FrameLog::from_persisted(log.persisted.clone());
+    let visible = again.frame.entries().to_vec();
+    let e = step(&mut again, pop(env));
     assert!(
         !e.iter().any(|x| matches!(
             x,
@@ -910,8 +910,8 @@ fn an_edit_replayed_after_a_crash_does_not_rewind_twice() {
         )),
         "{e:?}"
     );
-    assert_eq!(rehydrated.frame.entries(), visible.as_slice());
-    assert!(rehydrated.active_turn.is_some());
+    assert_eq!(again.frame.entries(), visible.as_slice());
+    assert!(again.active_turn.is_some());
 }
 
 #[test]
@@ -954,10 +954,12 @@ fn edit_after_undo_drops_the_redo_and_refuses_unknown_targets() {
         "a refused edit changes nothing"
     );
 
-    let e = edit(&mut s, "t2", envelope("e2", "x", 5_000, json!({})), 0);
+    let env = envelope("e2", "x", 5_000, json!({}));
+    let e = edit(&mut s, "t2", env.clone(), 0);
     assert!(
         e.iter()
             .any(|x| matches!(x, Effect::PersistHeadMove { .. }))
     );
+    step(&mut s, pop(env));
     assert!(s.frame.redo_top().is_none());
 }

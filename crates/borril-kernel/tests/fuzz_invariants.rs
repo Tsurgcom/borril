@@ -567,7 +567,6 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                         },
                         queued_messages: 0,
                         now_ms,
-                        zone: Some(ZoneOffset::utc()),
                     }
                 }
                 _ => KernelEvent::IdleTimerFired { now_ms },

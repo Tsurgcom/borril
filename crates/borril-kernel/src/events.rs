@@ -240,7 +240,6 @@ pub enum KernelEvent {
         envelope: Envelope,
         queued_messages: u32,
         now_ms: u64,
-        zone: Option<ZoneOffset>,
     },
 }
 
