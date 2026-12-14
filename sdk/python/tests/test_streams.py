@@ -75,6 +75,31 @@ class TestStreamsOnOneInstance(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Counter(watched)["tool.finished"], 1, watched)
         self.assertEqual(Counter(watched)["turn.completed"], 1, watched)
 
+    async def test_a_subscription_waiting_for_turns_does_not_idle_out(self) -> None:
+        mock = MockSseServer([text_reply("Later.")])
+        await mock.start()
+        try:
+            async with mock_agent(mock.base_url, stream_idle_timeout=0.2) as agent:
+                session = agent.session("u1")
+                seen: list[str] = []
+
+                async def watch() -> None:
+                    async for ev in agent.client.subscribe_stream(
+                        session.instance_id, subscribe_deltas=False
+                    ):
+                        seen.append(ev.type)
+                        if ev.is_terminal:
+                            return
+
+                watcher = asyncio.create_task(watch())
+                await asyncio.sleep(1.0)
+                self.assertFalse(watcher.done())
+                await session.run("Anything new?")
+                await asyncio.wait_for(watcher, 10)
+        finally:
+            await mock.stop()
+        self.assertIn("turn.completed", seen)
+
 
 if __name__ == "__main__":
     unittest.main()

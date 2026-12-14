@@ -1391,15 +1391,42 @@ class BorrilClient:
         until_terminal: bool = False,
         idle_timeout: Optional[float] = None,
     ) -> AsyncIterator[BorrilEvent]:
+        """Yields an instance's stored and live events, oldest first.
 
+        Most hosts want `Agent.on_reply` instead, which delivers the replies of
+        turns the host did not start.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            after_seq: Replay stored events after this sequence number first;
+                `0` replays the whole history.
+            turn_id: Only events of this turn.
+            subscribe_deltas: Also yield text and reasoning deltas.
+            until_terminal: Stop after the first turn ends or suspends.
+            idle_timeout: Seconds without an event, while no turn runs or waits
+                in the queue, before giving up with `TimeoutError`. A
+                subscription for one turn or `until_terminal` defaults to the
+                client's `stream_idle_timeout`; one that waits for any number of
+                future turns never times out unless this is set.
+
+        Yields:
+            Each event.
+
+        Raises:
+            TimeoutError: The subscription was idle for `idle_timeout`.
+            ConnectionError: The connection closed and could not be restored.
+        """
         slot = _SubscriberSlot(
             queue=asyncio.Queue(maxsize=self.stream_queue_size),
             turn_id=turn_id,
         )
         self._subscribe_slot(instance_id, slot)
         sub_id: Optional[str] = None
+        waits_for_turns = turn_id is None and not until_terminal
         effective_timeout = (
-            self.stream_idle_timeout if idle_timeout is None else idle_timeout
+            idle_timeout
+            if idle_timeout is not None or waits_for_turns
+            else self.stream_idle_timeout
         )
         try:
             res = await self.subscribe(
