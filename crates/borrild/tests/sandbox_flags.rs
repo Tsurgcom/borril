@@ -114,6 +114,30 @@ fn borrild_rejects_bad_sandbox_flags() {
     }
 }
 
+#[test]
+fn borrild_refuses_read_only_paths_the_sandbox_cannot_mount() {
+    let bin = env!("CARGO_BIN_EXE_borrild");
+    let root = std::env::temp_dir().join(format!("borril-ro-{}", Uuid::new_v4()));
+    let workspaces = root.join("workspaces");
+    for (path, problem) in [
+        ("relative/dir", "must be absolute"),
+        ("/tmp", "hide the sandbox's own files"),
+        (root.to_str().unwrap(), "overlaps the workspace root"),
+    ] {
+        let out = std::process::Command::new(bin)
+            .args(["--stdio", "--db", ":memory:", "--sandbox-root"])
+            .arg(&workspaces)
+            .args(["--sandbox-read-only", path])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{path}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(problem), "{path}: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn bwrap_works() -> bool {
     std::process::Command::new("bwrap")
         .args(["--unshare-all", "--ro-bind", "/", "/", "true"])

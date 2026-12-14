@@ -205,12 +205,11 @@ impl SandboxPlugin {
     ///
     /// # Panics
     ///
-    /// Panics if `path` is relative, or is `/`, `/tmp`, or `/proc`, `/dev` or `/workspace`
-    /// or a path under them, which the sandbox mounts itself. [`check_read_only_path`] tells
-    /// whether a path can be mounted without panicking.
+    /// Panics if [`check_read_only_path`] refuses `path`: it is relative, a path the sandbox
+    /// mounts itself, or overlaps the workspace root.
     pub fn read_only_path(mut self, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        if let Err(problem) = check_read_only_path(&path) {
+        if let Err(problem) = check_read_only_path(&self.config.root, &path) {
             panic!("{problem}");
         }
         self.config.read_only_paths.push(path);
@@ -318,16 +317,25 @@ impl SandboxPlugin {
     }
 }
 
-/// Checks that a host path can be mounted with [`SandboxPlugin::read_only_path`].
+/// Checks that a host path can be mounted with [`SandboxPlugin::read_only_path`] in a
+/// sandbox whose workspaces are under `root`.
 ///
 /// # Errors
 ///
-/// Returns why the path can't be mounted: it is relative, or is `/`, `/tmp`, or `/proc`,
-/// `/dev` or `/workspace` or a path under them, which the sandbox mounts itself.
-pub fn check_read_only_path(path: &Path) -> Result<(), String> {
+/// Returns why the path can't be mounted: it is relative or contains `..`; it is `/`,
+/// `/tmp`, or `/proc`, `/dev` or `/workspace` or a path under them, which the sandbox mounts
+/// itself; or it holds `root` or lies inside it, which would show agents each other's
+/// workspaces.
+pub fn check_read_only_path(root: &Path, path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err(format!(
             "sandbox read-only path '{}' must be absolute",
+            path.display()
+        ));
+    }
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Err(format!(
+            "sandbox read-only path '{}' must not contain '..'",
             path.display()
         ));
     }
@@ -345,6 +353,15 @@ pub fn check_read_only_path(path: &Path) -> Result<(), String> {
         return Err(format!(
             "sandbox read-only path '{}' is under {owned}, which the sandbox mounts itself",
             path.display()
+        ));
+    }
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    if root.starts_with(path) || path.starts_with(&root) {
+        return Err(format!(
+            "sandbox read-only path '{}' overlaps the workspace root '{}', which would show \
+             agents each other's workspaces",
+            path.display(),
+            root.display()
         ));
     }
     Ok(())
@@ -1233,17 +1250,23 @@ mod tests {
 
     #[test]
     fn read_only_paths_the_sandbox_owns_are_refused() {
-        assert!(check_read_only_path(Path::new("/opt/tools")).is_ok());
-        assert!(check_read_only_path(Path::new("/tmp/project")).is_ok());
+        let root = Path::new("/srv/borril/workspaces");
+        assert!(check_read_only_path(root, Path::new("/opt/tools")).is_ok());
+        assert!(check_read_only_path(root, Path::new("/tmp/project")).is_ok());
+        assert!(check_read_only_path(root, Path::new("/srv/borril/projects")).is_ok());
         for bad in [
             "relative",
             "/",
             "/tmp",
+            "/tmp/../proc",
             "/proc/1",
             "/dev/null",
             "/workspace/a",
+            "/srv/borril",
+            "/srv/borril/workspaces",
+            "/srv/borril/workspaces/abc",
         ] {
-            assert!(check_read_only_path(Path::new(bad)).is_err(), "{bad}");
+            assert!(check_read_only_path(root, Path::new(bad)).is_err(), "{bad}");
         }
         let refused = std::panic::catch_unwind(|| SandboxPlugin::new("/r").read_only_path("/dev"));
         assert!(refused.is_err());

@@ -142,6 +142,24 @@ class TestNetworkGate(unittest.IsolatedAsyncioTestCase):
         finally:
             await mock_llm.stop()
 
+    async def test_only_sandboxed_agents_have_a_workspace(self) -> None:
+        mock_llm = MockSseServer([])
+        await mock_llm.start()
+        try:
+            async with Agent(
+                model=MODEL,
+                provider=mock_provider(mock_llm),
+                borrild_bin=BORRILD_BIN,
+            ) as agent:
+                with self.assertRaises(BorrilRpcError) as raised:
+                    await agent.session("alice").workspace()
+                self.assertIn("sandbox plugin", raised.exception.message)
+                with self.assertRaises(BorrilRpcError) as raised:
+                    await agent.client.sandbox_workspace("missing", "alice")
+                self.assertIn("unknown template", raised.exception.message)
+        finally:
+            await mock_llm.stop()
+
 
 class TestSandboxOverStdio(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:

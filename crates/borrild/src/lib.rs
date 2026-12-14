@@ -116,9 +116,7 @@ impl BuiltinPlugins {
             "--sandbox-bwrap" => self.sandbox_bwrap = PathBuf::from(&raw),
             "--sandbox-cgroup" => self.sandbox_cgroup = Some(PathBuf::from(&raw)),
             "--sandbox-read-only" => {
-                let path = PathBuf::from(&raw);
-                borril_plugins::check_read_only_path(&path)?;
-                self.sandbox_read_only_paths.push(path);
+                self.sandbox_read_only_paths.push(PathBuf::from(&raw));
             }
             "--sandbox-cpu-secs" => limits.cpu_time = number()?.map(Duration::from_secs),
             "--sandbox-memory-mib" => limits.memory = number()?.map(|n| n.saturating_mul(MIB)),
@@ -163,11 +161,17 @@ impl BuiltinPlugins {
 ///
 /// # Errors
 ///
-/// Returns [`RuntimeError::Validation`] when a plugin of the same name is already registered.
+/// Returns [`RuntimeError::Validation`] when a plugin of the same name is already registered,
+/// or when [`borril_plugins::check_read_only_path`] refuses one of
+/// [`BuiltinPlugins::sandbox_read_only_paths`].
 pub async fn register_builtin_plugins(
     runtime: &BorrilRuntime,
     plugins: &BuiltinPlugins,
 ) -> Result<(), RuntimeError> {
+    for path in &plugins.sandbox_read_only_paths {
+        borril_plugins::check_read_only_path(&plugins.sandbox_root, path)
+            .map_err(RuntimeError::Validation)?;
+    }
     let sandbox = plugins.sandbox();
     runtime
         .register_plugin(sandbox.clone().network(false))

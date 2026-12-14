@@ -546,7 +546,8 @@ class Session:
             The workspace directory.
 
         Raises:
-            BorrilRpcError: The daemon has no built-in sandbox.
+            BorrilRpcError: The daemon has no built-in sandbox, or the agent
+                uses neither `sandbox` nor `sandbox-net`.
 
         Examples:
             ```python

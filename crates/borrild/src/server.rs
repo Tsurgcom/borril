@@ -2614,6 +2614,25 @@ async fn handle_sandbox_workspace(state: &DaemonState, params: Value) -> Result<
     let root = state.config.sandbox_root.clone().ok_or_else(|| {
         RpcError::validation("this daemon has no built-in sandbox, so sessions have no workspace")
     })?;
+    match state.runtime.template_plugins(&p.template_id).await {
+        None => {
+            return Err(RpcError::validation(format!(
+                "unknown template '{}'",
+                p.template_id
+            )));
+        }
+        Some(plugins)
+            if !plugins
+                .iter()
+                .any(|name| name == "sandbox" || name == "sandbox-net") =>
+        {
+            return Err(RpcError::validation(format!(
+                "template '{}' does not use the sandbox plugin, so its sessions have no workspace",
+                p.template_id
+            )));
+        }
+        Some(_) => {}
+    }
     let path = tokio::task::spawn_blocking(move || {
         borril_plugins::SandboxPlugin::new(root)
             .lease_workspace(&id)

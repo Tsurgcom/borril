@@ -2035,7 +2035,8 @@ class BorrilClient:
             `/workspace` for this session.
 
         Raises:
-            BorrilRpcError: The daemon has no built-in sandbox.
+            BorrilRpcError: The daemon has no built-in sandbox, the template is
+                not registered, or it uses neither `sandbox` nor `sandbox-net`.
         """
         res = await self._rpc(
             "sandbox.workspace", {"template_id": template_id, "key": key}
