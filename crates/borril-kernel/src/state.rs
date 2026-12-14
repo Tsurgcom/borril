@@ -11,6 +11,17 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+/// The estimated size of an instance's context against its compaction threshold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    /// Estimated input tokens of the next model call, summary and static prompt included.
+    pub tokens: u32,
+    /// The size at which a turn compacts the history before calling the model.
+    pub compaction_threshold: u32,
+    /// The model's context window, or the template's budget when the model has none.
+    pub context_window: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LifecycleState {
     Active,
@@ -430,6 +441,20 @@ impl InstanceState {
 
     pub fn set_fallback_model_context_window(&mut self, window: Option<u32>) {
         self.fallback_model_context_window = window.filter(|w| *w > 0);
+    }
+
+    /// How full the context of the instance's first port is, measured on the primary model.
+    ///
+    /// Returns `None` when the template has no port.
+    pub fn context_usage(&self) -> Option<ContextUsage> {
+        let port = self.template.ports.first()?;
+        let window = self.context_window_for(false);
+        let budget = &self.template.budget_policy;
+        Some(ContextUsage {
+            tokens: crate::step::estimate_current_tokens(self, &port.id),
+            compaction_threshold: budget.effective_compaction_threshold(window),
+            context_window: budget.effective_context_window(window),
+        })
     }
 
     pub(crate) fn context_window_for(&self, using_fallback: bool) -> Option<u32> {

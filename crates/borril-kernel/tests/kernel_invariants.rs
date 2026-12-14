@@ -5058,7 +5058,12 @@ fn busy_a_steer_before_output_restarts_the_call_and_after_output_continues_the_t
     );
     let flush_at = e
         .iter()
-        .position(|x| matches!(x, Effect::EmitHostEvent(HostEvent::StreamFlushBarrier { .. })))
+        .position(|x| {
+            matches!(
+                x,
+                Effect::EmitHostEvent(HostEvent::StreamFlushBarrier { .. })
+            )
+        })
         .expect("the streamed answer is flushed");
     let call_at = e
         .iter()
@@ -5135,7 +5140,10 @@ fn busy_b_a_steer_during_tool_execution_reaches_the_next_call_once() {
         .iter()
         .position(|x| x.metadata.is_steer)
         .unwrap();
-    assert!(results_at < steer_at, "a steer never splits a tool call from its result");
+    assert!(
+        results_at < steer_at,
+        "a steer never splits a tool call from its result"
+    );
 
     let mut d = new_instance(10, false);
     tool_turn_executing(&mut d);
@@ -5199,12 +5207,18 @@ fn busy_d_background_compaction_does_not_take_steers_but_runs_dispatches() {
     let mut s = background_instance(false);
     let cut = start_background(&mut s);
     assert!(s.active_turn.is_none());
-    assert!(!s.accepts_steer(), "no turn is running, so a steer would not be read");
+    assert!(
+        !s.accepts_steer(),
+        "no turn is running, so a steer would not be read"
+    );
     assert!(step(&mut s, steer("idle steer")).is_empty());
     assert!(s.pending_steers.is_empty());
 
     let e = step(&mut s, pop(sample_envelope("t3", "ask")));
-    assert!(call_request(&e).is_some(), "a dispatch starts a turn: {e:?}");
+    assert!(
+        call_request(&e).is_some(),
+        "a dispatch starts a turn: {e:?}"
+    );
     assert!(s.accepts_steer());
     step(&mut s, steer("mid turn"));
     let e = step(
@@ -5214,7 +5228,10 @@ fn busy_d_background_compaction_does_not_take_steers_but_runs_dispatches() {
             result: Ok("S1".into()),
         },
     );
-    assert!(e.is_empty(), "the summary waits for the turn boundary: {e:?}");
+    assert!(
+        e.is_empty(),
+        "the summary waits for the turn boundary: {e:?}"
+    );
     assert_eq!(steer_entries(&s, "mid turn"), 1);
 }
 
@@ -5338,7 +5355,10 @@ fn invariant_17_a_requested_compaction_summarizes_once_with_the_host_instruction
 #[test]
 fn invariant_17b_a_requested_compaction_is_ignored_when_busy_suspended_child_or_empty() {
     let mut fresh = new_instance(10, false);
-    assert!(compact_requested(&mut fresh, None).is_empty(), "nothing to compact");
+    assert!(
+        compact_requested(&mut fresh, None).is_empty(),
+        "nothing to compact"
+    );
 
     let mut busy = manual_compaction_instance();
     step(&mut busy, pop(sample_envelope("t3", "ask")));

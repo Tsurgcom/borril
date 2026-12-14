@@ -501,11 +501,26 @@ pub struct ResidentEntry {
     pub residency_gate: Arc<RwLock<()>>,
     pub events: EventBus,
     pub live_turn: Arc<StdMutex<Option<LiveTurnStatus>>>,
+    pub(crate) context_usage: ContextUsageSlot,
     pub(crate) template: Arc<TemplateSpec>,
     pub(crate) timezone: Arc<StdMutex<Option<String>>>,
     pub(crate) template_generation: u64,
     pub(crate) pinned_tools: PinnedTools,
     pub(crate) stopped: CancellationToken,
+}
+
+pub(crate) type ContextUsageSlot = Arc<StdMutex<Option<borril_kernel::state::ContextUsage>>>;
+
+impl ResidentEntry {
+    pub(crate) fn fill_inspection(&self, info: &mut crate::store::InstanceInspection) {
+        info.resident = true;
+        info.active_turn = self
+            .live_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        info.context = *self.context_usage.lock().unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 pub struct ActorHandles {
@@ -523,6 +538,7 @@ pub struct ActorHandles {
     pub residents: Arc<RwLock<HashMap<String, ResidentEntry>>>,
     pub events: EventBus,
     pub live_turn: Arc<StdMutex<Option<LiveTurnStatus>>>,
+    pub(crate) context_usage: ContextUsageSlot,
     pub lease_ms: u64,
     pub boot_id: String,
     pub config: Arc<StdMutex<RuntimeConfig>>,
@@ -851,6 +867,7 @@ struct ActorExecutionState {
     deferred_compactions: std::collections::VecDeque<ActorCommand>,
     compact_waiters: Vec<CompactWaiter>,
     last_background_compaction_error: Option<String>,
+    context_marker: Option<(u64, u64)>,
     idle_compaction_maybe_stored: bool,
     tool_policies: Option<(u64, Arc<ToolPolicies>)>,
 }
@@ -883,6 +900,7 @@ impl ActorExecutionState {
             deferred_compactions: std::collections::VecDeque::new(),
             compact_waiters: Vec::new(),
             last_background_compaction_error: None,
+            context_marker: None,
             idle_compaction_maybe_stored: true,
             tool_policies: None,
         }
@@ -1103,6 +1121,14 @@ async fn run_instance_actor_inner(
     lease_interval.tick().await;
 
     loop {
+        let context_marker = (state.history_version, state.checkpoint_seq);
+        if exec.context_marker != Some(context_marker) {
+            exec.context_marker = Some(context_marker);
+            *handles
+                .context_usage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = state.context_usage();
+        }
         settle_compact_waiters(&state, &mut exec);
         if state.active_turn.is_none()
             && let Some(cmd) = exec.deferred_compactions.pop_front()
@@ -2557,7 +2583,9 @@ async fn drive_effects(
                 let idle = reason == CompactionReason::Idle;
                 let background = matches!(
                     reason,
-                    CompactionReason::Background | CompactionReason::Idle | CompactionReason::Manual
+                    CompactionReason::Background
+                        | CompactionReason::Idle
+                        | CompactionReason::Manual
                 );
                 let slot = if background {
                     &mut exec.background_compaction_cancel

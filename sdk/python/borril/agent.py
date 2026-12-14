@@ -428,12 +428,52 @@ class Session:
         )
 
     async def steer(self, content: str) -> dict[str, Any]:
+        """Adds a message to the running turn.
+
+        Args:
+            content: The message for the model.
+
+        Returns:
+            `{"applied": True, ...}` when the model will read it in this turn.
+            `applied` is `False` when no turn could read it: none is running, the
+            turn is suspended on an approval, or its answer is being committed.
+            Send the text with `run` or `stream` then.
+        """
         return await self._agent.client.steer(self.instance_id, content)
+
+    async def compact(self, instructions: Optional[str] = None) -> dict[str, Any]:
+        """Replaces the session's older history with a summary now.
+
+        The recent turns stay verbatim. A running turn ends first, and a summary
+        already being written is reused rather than started twice.
+
+        Args:
+            instructions: Added to the summary prompt, for example what to keep.
+
+        Returns:
+            The report described in `BorrilClient.instance_compact`.
+
+        Raises:
+            BorrilRpcError: The session is suspended on an interaction.
+        """
+        return await self._agent.client.instance_compact(
+            self.template_id, self.key, instructions=instructions
+        )
 
     async def cancel(self, *, scope: str = "turn") -> dict[str, Any]:
         return await self._agent.client.cancel(self.instance_id, scope=scope)
 
     async def inspect(self) -> dict[str, Any]:
+        """Reads the session's state without loading it.
+
+        Returns:
+            `{"found": bool, "instance": {...}}`. The instance holds `lifecycle`,
+            `active_turn`, `usage_summary` and `last_turn_usage` (tokens in and
+            out, `tokens_cached` and `tokens_cache_write`, `total_cost_usd`),
+            `context` (`tokens`, `compaction_threshold`, `context_window`; `None`
+            while the session is not loaded), `idle_compaction_due_at_ms`,
+            `last_model_call_at_ms` and `prompt_cache_expires_at_ms`.
+        """
         return await self._agent.client.inspect(self.instance_id)
 
     async def history(self, *, after_seq: int = 0, limit: int = 100) -> dict[str, Any]:

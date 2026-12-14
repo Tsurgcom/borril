@@ -695,7 +695,26 @@ fn handle_background_compaction_finished(
     }
 }
 
-fn estimate_current_tokens(state: &InstanceState, port_id: &str) -> u32 {
+fn drain_steers_into_frame(state: &mut InstanceState, turn_id: &str) -> Vec<FrameEntry> {
+    let mut entries = Vec::new();
+    while let Some(steer) = state.pending_steers.pop_front() {
+        entries.push(state.frame.push(
+            turn_id.to_string(),
+            FrameEntryKind::SystemNotice {
+                text: steer.content,
+            },
+            EntryMetadata {
+                is_steer: true,
+                timestamp_ms: Some(steer.timestamp_ms),
+                ..Default::default()
+            },
+        ));
+        state.history_version += 1;
+    }
+    entries
+}
+
+pub(crate) fn estimate_current_tokens(state: &InstanceState, port_id: &str) -> u32 {
     let overhead = estimate_static_overhead_tokens(
         &state.template,
         port_id,
@@ -785,22 +804,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         );
     }
 
-    let mut steer_entries = Vec::new();
-    while let Some(steer) = state.pending_steers.pop_front() {
-        let entry = state.frame.push(
-            turn_id.clone(),
-            FrameEntryKind::SystemNotice {
-                text: steer.content,
-            },
-            EntryMetadata {
-                is_steer: true,
-                timestamp_ms: Some(steer.timestamp_ms),
-                ..Default::default()
-            },
-        );
-        steer_entries.push(entry);
-        state.history_version += 1;
-    }
+    let steer_entries = drain_steers_into_frame(state, &turn_id);
     if !steer_entries.is_empty() {
         effects.push(Effect::PersistFrameAppend {
             fence: state.fence,
@@ -2705,6 +2709,7 @@ fn cancel_suspended_turn(state: &mut InstanceState, detail: impl Into<String>) -
 
     let turn_id = snapshot.turn_id.clone();
     state.active_turn = Some(TurnState::from_snapshot(&snapshot));
+    state.pending_steers = snapshot.pending_steers.into_iter().collect();
 
     let mut effects = Vec::new();
     let entries = persist_cancelled_slots(state, &turn_id, snapshot.batch_slots);
@@ -2875,14 +2880,21 @@ fn handle_turn_committed(state: &mut InstanceState, turn_id: String, now_ms: u64
         state.frame.invalidate_usage_anchor();
     }
     state.active_turn = None;
-    state.pending_steers.clear();
+    let mut effects = Vec::new();
+    let unread = drain_steers_into_frame(state, &turn_id);
+    if !unread.is_empty() {
+        effects.push(Effect::PersistFrameAppend {
+            fence: state.fence,
+            entries: unread,
+        });
+    }
     state.idle_since_ms = Some(now_ms);
     state.reset_turn_budget();
     let completed = matches!(outcome, TurnOutcome::Completed { .. });
-    let mut effects = vec![Effect::EmitHostEvent(HostEvent::TurnFinished {
+    effects.push(Effect::EmitHostEvent(HostEvent::TurnFinished {
         turn_id,
         outcome,
-    })];
+    }));
     if state
         .background_compaction
         .as_ref()

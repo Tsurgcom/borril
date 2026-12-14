@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import unittest
 from collections import Counter
 from datetime import timedelta
@@ -156,6 +157,37 @@ class TestReplies(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proactive.source, "proactive")
         self.assertEqual(proactive.turn_id, acted["turn_id"])
         self.assertEqual(proactive.text, "Your report is due.")
+
+
+class TestCompactAndInspect(unittest.IsolatedAsyncioTestCase):
+    async def test_compact_inspect_and_an_idle_steer(self) -> None:
+        mock = MockSseServer(
+            [text_reply("One."), text_reply("Two."), text_reply("Summary.")]
+        )
+        await mock.start()
+        try:
+            async with mock_agent(mock.base_url) as agent:
+                session = agent.session("u1")
+                await session.run("first " * 25_000)
+                steer = await session.steer("late")
+                self.assertFalse(steer["applied"])
+                await session.run("second " * 15_000)
+                info = (await session.inspect())["instance"]
+                self.assertGreater(info["context"]["tokens"], 0)
+                self.assertGreater(info["context"]["compaction_threshold"], 0)
+                self.assertGreater(
+                    info["prompt_cache_expires_at_ms"], info["last_model_call_at_ms"]
+                )
+                self.assertEqual(info["last_turn_usage"]["tokens_out"], 5)
+                report = await session.compact("keep the numbers")
+                self.assertEqual(report["status"], "compacted")
+                self.assertFalse(report["joined"])
+                after = (await session.inspect())["instance"]
+                self.assertEqual(after["checkpoint_seq"], report["checkpoint_seq"])
+                self.assertGreater(after["checkpoint_seq"], info["checkpoint_seq"])
+        finally:
+            await mock.stop()
+        self.assertIn("keep the numbers", json.dumps(mock.seen_bodies[-1]))
 
 
 if __name__ == "__main__":

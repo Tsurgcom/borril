@@ -1987,6 +1987,33 @@ class BorrilClient:
         )
         return res.get("export")
 
+    async def instance_compact(
+        self, template_id: str, key: str, *, instructions: Optional[str] = None
+    ) -> dict[str, Any]:
+        """Replaces a session's older history with a summary now.
+
+        Waits for a running turn to end first. If a summary is already being
+        written, waits for that one instead of starting a second.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+            instructions: Added to the summary prompt, for example what to keep.
+
+        Returns:
+            The report: `status` (`"compacted"`, `"nothing_to_compact"` or
+            `"failed"`), `joined` (`True` when it waited for a summary already
+            running, whose instructions were used instead), `checkpoint_seq`, and
+            `detail` when it failed.
+
+        Raises:
+            BorrilRpcError: The session is suspended on an interaction.
+        """
+        params: dict[str, Any] = {"template_id": template_id, "key": key}
+        if instructions is not None:
+            params["instructions"] = instructions
+        return await self._rpc("instance.compact", params, wait=True)
+
     async def proactive_check(
         self,
         template_id: str,

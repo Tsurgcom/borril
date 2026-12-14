@@ -1087,10 +1087,33 @@ fn insert_outbox_events(
     Ok(())
 }
 
-fn query_instance_metrics(conn: &Connection, id_str: &str) -> Result<MetricsSummary, StoreError> {
+const MODEL_CALL_EVENTS: &str = "('model_call', 'subagent_model_call', 'proactive_check')";
+
+fn query_last_model_call(
+    conn: &Connection,
+    id_str: &str,
+) -> Result<Option<(String, u64)>, StoreError> {
+    conn.query_row(
+        "SELECT root_turn_id, MAX(created_at_ms - latency_ms, 0)
+         FROM traces
+         WHERE instance_id = ?1 AND event_type IN ('model_call', 'proactive_check')
+         ORDER BY id DESC LIMIT 1",
+        params![id_str],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)),
+    )
+    .optional()
+    .map_err(map_sql_err)
+}
+
+fn query_instance_metrics(
+    conn: &Connection,
+    id_str: &str,
+    root_turn_id: Option<&str>,
+) -> Result<MetricsSummary, StoreError> {
     let row = conn
         .query_row(
-            "SELECT COUNT(*),
+            &format!(
+                "SELECT COUNT(*),
                     COALESCE(SUM(tokens_in), 0),
                     COALESCE(SUM(tokens_cached), 0),
                     COALESCE(SUM(tokens_cache_write), 0),
@@ -1099,8 +1122,10 @@ fn query_instance_metrics(conn: &Connection, id_str: &str) -> Result<MetricsSumm
                     COALESCE(AVG(latency_ms), 0.0),
                     COALESCE(SUM(cost_microdollars), 0)
              FROM traces
-             WHERE instance_id = ?1 AND event_type IN ('model_call', 'subagent_model_call', 'proactive_check')",
-            params![id_str],
+             WHERE instance_id = ?1 AND event_type IN {MODEL_CALL_EVENTS}
+               AND (?2 IS NULL OR root_turn_id = ?2)"
+            ),
+            params![id_str, root_turn_id],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)? as u64,
@@ -1203,7 +1228,12 @@ fn load_inspection_for_row(
             |r| r.get::<_, i64>(0),
         )
         .unwrap_or(0) as u64;
-    let usage_summary = query_instance_metrics(conn, &id_str)?;
+    let usage_summary = query_instance_metrics(conn, &id_str, None)?;
+    let last_call = query_last_model_call(conn, &id_str)?;
+    let last_turn_usage = match &last_call {
+        Some((root, _)) => Some(query_instance_metrics(conn, &id_str, Some(root))?),
+        None => None,
+    };
     let (idle_compaction_due_at_ms, idle_compaction_cache_expires_at_ms): (
         Option<i64>,
         Option<i64>,
@@ -1236,8 +1266,12 @@ fn load_inspection_for_row(
         active_turn: None,
         active_subagents: 0,
         usage_summary,
+        last_turn_usage,
         idle_compaction_due_at_ms: idle_compaction_due_at_ms.map(|v| v as u64),
         idle_compaction_cache_expires_at_ms: idle_compaction_cache_expires_at_ms.map(|v| v as u64),
+        last_model_call_at_ms: last_call.map(|(_, at)| at),
+        prompt_cache_expires_at_ms: None,
+        context: None,
     })
 }
 

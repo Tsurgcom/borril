@@ -832,6 +832,7 @@ impl RuntimeInner {
         let sub = events.subscribe();
         let agent_sub = events.subscribe_agent_events();
         let live_turn = Arc::new(StdMutex::new(None));
+        let context_usage: crate::actor::ContextUsageSlot = Arc::new(StdMutex::new(None));
 
         let gates_snapshot = Arc::new(self.gates.read().await.clone());
         let handles = ActorHandles {
@@ -849,6 +850,7 @@ impl RuntimeInner {
             residents: self.residents.clone(),
             events: events.clone(),
             live_turn: live_turn.clone(),
+            context_usage: context_usage.clone(),
             lease_ms: cfg.lease_ms,
             boot_id: self.boot_id.clone(),
             config: self.config.clone(),
@@ -866,6 +868,7 @@ impl RuntimeInner {
                     residency_gate: residency_gate.clone(),
                     events,
                     live_turn,
+                    context_usage,
                     template: template_for_parent,
                     timezone,
                     template_generation: entry.generation,
@@ -2457,32 +2460,58 @@ impl BorrilRuntime {
             .events)
     }
 
+    /// Reads an instance's stored state, live turn, context size, cache expiry and usage
+    /// without loading it.
+    ///
+    /// Returns `None` when the instance does not exist. `context` is only measured while the
+    /// instance is loaded.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be read.
     pub async fn inspect(
         &self,
         instance_id: &InstanceId,
     ) -> Result<Option<InstanceInspection>, RuntimeError> {
         let key = instance_id.canonical();
-        let (resident, live_turn) = {
-            let map = self.inner.residents.read().await;
-            match map.get(&key) {
-                Some(entry) => (
-                    true,
-                    entry
-                        .live_turn
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone(),
-                ),
-                None => (false, None),
-            }
-        };
         let mut info = self.inner.store.inspect_instance(instance_id).await?;
         if let Some(ref mut i) = info {
-            i.resident = resident;
-            i.active_turn = live_turn;
+            {
+                let map = self.inner.residents.read().await;
+                if let Some(entry) = map.get(&key) {
+                    entry.fill_inspection(i);
+                }
+            }
             i.active_subagents = self.active_subagent_count_for(instance_id);
+            self.fill_prompt_cache_expiry(i).await;
         }
         Ok(info)
+    }
+
+    async fn fill_prompt_cache_expiry(&self, info: &mut InstanceInspection) {
+        let Some(last_call) = info.last_model_call_at_ms else {
+            return;
+        };
+        let Ok(entry) = self.inner.template_entry(&info.template_id).await else {
+            return;
+        };
+        let model = &entry.spec.model_policy.primary;
+        let Some(provider) = self
+            .inner
+            .providers
+            .read()
+            .await
+            .get(&model.provider)
+            .cloned()
+        else {
+            return;
+        };
+        let caps = provider.capabilities(&model.model);
+        let ttl_secs = caps
+            .idle_compaction_ttl_secs
+            .unwrap_or(caps.default_cache_ttl_secs);
+        info.prompt_cache_expires_at_ms =
+            Some(last_call.saturating_add(u64::from(ttl_secs) * 1_000));
     }
 
     pub async fn list_instances(
@@ -2525,7 +2554,6 @@ impl BorrilRuntime {
                         }
                         info.resident = true;
                         info.active_turn = live_turn;
-                        info.active_subagents = self.active_subagent_count_for(&id);
                         rows.push(info);
                     }
                 }
@@ -2536,27 +2564,33 @@ impl BorrilRuntime {
                     .then_with(|| a.instance_id.cmp(&b.instance_id))
             });
             let limit = query.limit.clamp(1, 500);
-            let out: Vec<InstanceInspection> =
+            let mut out: Vec<InstanceInspection> =
                 rows.into_iter().skip(query.offset).take(limit).collect();
+            self.decorate_rows(&mut out).await;
             return Ok(out);
         }
 
         let mut rows = self.inner.store.list_instances(query).await?;
-        let res_map = self.inner.residents.read().await;
-        for row in &mut rows {
-            if let Some(entry) = res_map.get(&row.instance_id) {
-                row.resident = true;
-                row.active_turn = entry
-                    .live_turn
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-            }
-            if let Some((tpl, key)) = row.instance_id.split_once(':') {
-                row.active_subagents = self.active_subagent_count_for(&InstanceId::new(tpl, key));
+        self.decorate_rows(&mut rows).await;
+        Ok(rows)
+    }
+
+    async fn decorate_rows(&self, rows: &mut [InstanceInspection]) {
+        {
+            let res_map = self.inner.residents.read().await;
+            for row in rows.iter_mut() {
+                if let Some(entry) = res_map.get(&row.instance_id) {
+                    entry.fill_inspection(row);
+                }
+                if let Some((tpl, key)) = row.instance_id.split_once(':') {
+                    row.active_subagents =
+                        self.active_subagent_count_for(&InstanceId::new(tpl, key));
+                }
             }
         }
-        Ok(rows)
+        for row in rows.iter_mut() {
+            self.fill_prompt_cache_expiry(row).await;
+        }
     }
 
     pub async fn list_frame_entries(

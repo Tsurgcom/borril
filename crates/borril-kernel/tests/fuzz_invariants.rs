@@ -228,6 +228,8 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
         let mut pending_commit_turn: Option<String> = None;
         let mut pending_gate: Option<(String, u64)> = None;
         let mut pending_backoff: Option<(String, u64)> = None;
+        let mut accepted_steers: usize = 0;
+        let mut steers_evicted = false;
         let mut turn_counter: u64 = 0;
         let mut call_counter: u64 = 0;
         let mut now_ms: u64 = 1_000;
@@ -536,11 +538,40 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                     )
             );
 
+            if matches!(event, KernelEvent::SteeringArrived(_)) && state.accepts_steer() {
+                accepted_steers += 1;
+            }
+            if matches!(
+                event,
+                KernelEvent::FenceLost { .. }
+                    | KernelEvent::CancelRequested {
+                        reason: CancelReason::DaemonHandoff
+                    }
+            ) {
+                steers_evicted = true;
+            }
             let effects = step(&mut state, event);
             assert!(
                 state.active_turn.is_some() || state.pending_steers.is_empty(),
                 "seed={seed} step={step_num}: a steer outlived its turn"
             );
+            if !steers_evicted {
+                let recorded = state
+                    .frame
+                    .entries()
+                    .iter()
+                    .filter(|e| e.metadata.is_steer)
+                    .count()
+                    + state.pending_steers.len()
+                    + state
+                        .suspended
+                        .as_ref()
+                        .map_or(0, |s| s.pending_steers.len());
+                assert_eq!(
+                    recorded, accepted_steers,
+                    "seed={seed} step={step_num}: an accepted steer was lost or duplicated"
+                );
+            }
 
             let out_of_time = match (budget_ms, state.active_turn.as_ref()) {
                 (Some(budget), Some(turn)) => turn.time_used_ms() >= budget,

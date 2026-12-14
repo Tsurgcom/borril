@@ -308,10 +308,24 @@ pub struct InstanceInspection {
     pub active_turn: Option<LiveTurnStatus>,
     pub active_subagents: usize,
     pub usage_summary: MetricsSummary,
+    /// Usage and cost of the most recent turn that called a model, subagents included.
+    #[serde(default)]
+    pub last_turn_usage: Option<MetricsSummary>,
     #[serde(default)]
     pub idle_compaction_due_at_ms: Option<u64>,
     #[serde(default)]
     pub idle_compaction_cache_expires_at_ms: Option<u64>,
+    /// When the last model request started, in epoch milliseconds.
+    #[serde(default)]
+    pub last_model_call_at_ms: Option<u64>,
+    /// When the provider's prompt cache for the last request expires: the last request's start
+    /// plus the cache lifetime the model catalog gives for the template's primary provider.
+    #[serde(default)]
+    pub prompt_cache_expires_at_ms: Option<u64>,
+    /// How full the context is against the compaction threshold. `None` while the instance is
+    /// not loaded; it is measured again when the instance next loads.
+    #[serde(default)]
+    pub context: Option<borril_kernel::state::ContextUsage>,
 }
 
 /// An idle compaction whose deadline has passed, taken from the store by the runtime's sweeper.
