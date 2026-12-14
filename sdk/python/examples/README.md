@@ -19,6 +19,25 @@ ANTHROPIC_API_KEY=... uv run --project sdk/python python -m borril repl sdk/pyth
 
 Type `/help` in the REPL for its commands. `/model provider/model` switches models and keeps the conversation, and `/history` shows it. Ctrl-C interrupts a turn, and Ctrl-D exits.
 
+## The `borril` command
+
+Installing the SDK also installs a `borril` command; `python -m borril` is the same. `borril doctor` shows the SDK and daemon versions, where `borrild` was found, which providers have credentials (variable names only, never values), whether bubblewrap is available for the sandbox plugin, and the database that `run` would use. It exits with 1 when a check fails. Add `--json` for machine output.
+
+```sh
+uv run --project sdk/python borril doctor
+```
+
+`borril run` sends one message to the `Agent` defined in a file and streams the turn. The message comes from the argument or from stdin. The same `--session` and `--db` continue the conversation across runs. `--model` overrides the agent's model, `--agent` picks one of several agents in the file, and `--json` prints the final reply as a JSON object.
+
+```sh
+ANTHROPIC_API_KEY=... uv run --project sdk/python borril run sdk/python/examples/00_minimal_agent.py \
+    "Where should I picnic this weekend?" --session me --db borril.db
+ANTHROPIC_API_KEY=... uv run --project sdk/python borril run sdk/python/examples/00_minimal_agent.py \
+    "And what should I bring?" --session me --db borril.db --json
+```
+
+`borril run` exits with 0 when the turn completed, 1 when it failed, 2 on a usage or configuration error, 3 when it is suspended awaiting approval or input, and 130 when interrupted.
+
 ## Streaming with a typed tool
 
 The weather demo starts a managed `borrild --stdio` process, streams a response and tool events, then sends a second turn in the same session.
