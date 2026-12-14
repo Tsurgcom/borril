@@ -4,14 +4,30 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Union
+from typing import Any, Iterable, Mapping, Union
 
 SkillSource = Union["Skill", str, "os.PathLike[str]"]
 
 _NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _MAX_SKILL_BYTES = 16 * 1024
+_MAX_RESOURCE_BYTES = 64 * 1024
+_MAX_RESOURCE_FILES = 64
+_MAX_RESOURCE_DEPTH = 4
+_MAX_RESOURCES_TOTAL = 8 * 1024 * 1024
+_RESOURCE_DIRS = ("assets", "references")
+_RESOURCE_SUFFIXES = {
+    ".md",
+    ".txt",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".csv",
+    ".tsv",
+    ".xml",
+}
 
 
 @dataclass(frozen=True)
@@ -25,6 +41,10 @@ class Skill:
     `SKILL.md` file in the Agent Skills format and passed to `Agent(skills=...)`
     by path.
 
+    A skill can carry text resources, such as reference documents. They are
+    not put in the prompt: when the model loads the skill it sees their
+    paths, and it reads one with the built-in `read_skill_resource` tool.
+
     A skill is immutable once registered with a daemon: registering a
     different body or version under the same name fails until that daemon
     restarts.
@@ -36,6 +56,9 @@ class Skill:
         instructions: Markdown body the model follows once the skill is
             loaded.
         version: Version recorded with the skill.
+        resources: Text files the model can read on demand, keyed by
+            skill-relative path such as `references/api.md`. At most 64
+            files of 64 KiB each.
 
     Examples:
         ```python
@@ -52,11 +75,25 @@ class Skill:
     description: str
     instructions: str
     version: str = "1.0.0"
+    resources: Mapping[str, str] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
         for field_name in ("name", "description", "instructions"):
             if not str(getattr(self, field_name)).strip():
                 raise ValueError(f"skill {field_name} must not be empty")
+        resources = dict(sorted(dict(self.resources).items()))
+        if len(resources) > _MAX_RESOURCE_FILES:
+            raise ValueError(
+                f"skill {self.name} has more than {_MAX_RESOURCE_FILES} resources"
+            )
+        for rel, text in resources.items():
+            if not isinstance(rel, str) or not isinstance(text, str):
+                raise TypeError("skill resources map str paths to str contents")
+            if len(text.encode("utf-8")) > _MAX_RESOURCE_BYTES:
+                raise ValueError(
+                    f"skill resource {rel} exceeds {_MAX_RESOURCE_BYTES} bytes"
+                )
+        object.__setattr__(self, "resources", resources)
 
     @classmethod
     def from_path(cls, path: str | os.PathLike[str]) -> "Skill":
@@ -68,8 +105,11 @@ class Skill:
         limits match Borril's Rust loader. The frontmatter parser handles
         plain, quoted and block scalars but is not a full YAML parser.
 
-        Only `SKILL.md` is read. Files under `assets/` or `references/` are
-        not sent to the daemon, so the instructions must not depend on them.
+        Text files under `assets/` and `references/` become the skill's
+        resources, with the same rules as Borril's Rust loader: files ending
+        in `.md`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv`, `.tsv`
+        or `.xml`, at most four directories deep, skipping hidden names. Other
+        files are ignored.
 
         Args:
             path: The skill directory, or its `SKILL.md` file.
@@ -81,8 +121,9 @@ class Skill:
             ValueError: The file is missing required frontmatter, the name is
                 not a lowercase hyphenated identifier of at most 64 characters
                 matching its directory, the description is empty or longer
-                than 1024 characters, the instructions are empty, or the file
-                is larger than 16 KiB.
+                than 1024 characters, the instructions are empty, the file
+                is larger than 16 KiB, or a resource is a symlink, is not
+                UTF-8, or breaks the size limits.
             OSError: The file cannot be read.
         """
         file = Path(path)
@@ -112,7 +153,12 @@ class Skill:
             raise ValueError(f"{file}: description must contain 1-1024 characters")
         if not body:
             raise ValueError(f"{file}: skill instructions are empty")
-        return cls(name=name, description=description, instructions=body)
+        return cls(
+            name=name,
+            description=description,
+            instructions=body,
+            resources=_read_resources(file.parent),
+        )
 
     @classmethod
     def discover(cls, path: str | os.PathLike[str]) -> list["Skill"]:
@@ -151,13 +197,78 @@ class Skill:
 
     def to_wire(self) -> dict[str, Any]:
         """Returns the `registry.register_skill` parameters for this skill."""
-        return {
+        wire: dict[str, Any] = {
             "id": self.name,
             "version": self.version,
             "summary": self.description,
             "body_md": self.instructions,
             "sha256": self.sha256,
         }
+        if self.resources:
+            wire["resources"] = dict(self.resources)
+        return wire
+
+
+def _read_resources(skill_dir: Path) -> dict[str, str]:
+    resources: dict[str, str] = {}
+    total = 0
+
+    def walk(directory: Path, prefix: str, depth: int) -> None:
+        nonlocal total
+        for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+            name = entry.name
+            if (
+                name.startswith(".")
+                or "\\" in name
+                or "`" in name
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+            ):
+                continue
+            rel = f"{prefix}/{name}"
+            if entry.is_symlink():
+                raise ValueError(
+                    f"{entry}: symlinked skill resources are not supported"
+                )
+            if entry.is_dir():
+                if depth >= _MAX_RESOURCE_DEPTH:
+                    raise ValueError(
+                        f"{entry}: skill resource directory nesting is too deep"
+                    )
+                walk(entry, rel, depth + 1)
+            elif entry.is_file() and entry.suffix.lower() in _RESOURCE_SUFFIXES:
+                if len(resources) >= _MAX_RESOURCE_FILES:
+                    raise ValueError(
+                        f"{entry}: skill has more than {_MAX_RESOURCE_FILES} resources"
+                    )
+                if len(rel.encode("utf-8")) > 220 or '"' in rel:
+                    raise ValueError(
+                        f"{entry}: resource path must be at most 220 bytes "
+                        "and contain no double quotes"
+                    )
+                data = entry.read_bytes()
+                if len(data) > _MAX_RESOURCE_BYTES:
+                    raise ValueError(
+                        f"{entry}: file exceeds {_MAX_RESOURCE_BYTES} bytes"
+                    )
+                total += len(data)
+                if total > _MAX_RESOURCES_TOTAL:
+                    raise ValueError(
+                        f"{skill_dir}: resources exceed {_MAX_RESOURCES_TOTAL} bytes"
+                    )
+                try:
+                    resources[rel] = data.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise ValueError(
+                        f"{entry}: skill files must be UTF-8 text"
+                    ) from exc
+
+    for folder in _RESOURCE_DIRS:
+        path = skill_dir / folder
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise ValueError(f"{path}: resource directory must be a real directory")
+        if path.is_dir():
+            walk(path, folder, 1)
+    return resources
 
 
 def resolve_skills(

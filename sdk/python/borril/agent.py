@@ -17,6 +17,7 @@ from .events import (
     TurnReply,
     parse_wire_event,
 )
+from .plugins import Plugin, PluginSource, resolve_plugins
 from .schedules import Interval, Schedule
 from .skills import SkillSource, resolve_skills
 from .terminal import TerminalPrinter
@@ -494,11 +495,16 @@ class Agent:
         skills: Skills the model loads on demand with the built-in
             `load_skill` tool. Each entry is a `Skill`, a path to a skill
             directory containing `SKILL.md`, or a path to a directory of
-            skill directories. Only `SKILL.md` is sent to the daemon; files
-            under `assets/` or `references/` are not available to the model.
+            skill directories. Text files under a skill's `assets/` or
+            `references/` are sent too, and the model reads them on demand
+            with `read_skill_resource`.
         pinned_skills: Skills whose instructions are always in the prompt.
             Takes the same entries as `skills`. A skill listed in both is
             pinned.
+        plugins: Plugins to enable. A bare name such as `"sandbox"` enables a
+            plugin built into the daemon. A `Plugin`, or a path to a plugin
+            directory (starting with `.`, `~` or containing `/`), is loaded
+            and registered once per connection however many agents use it.
         name: Template id. Defaults to a random id.
         provider: Extra model provider to register.
         providers: Extra model providers to register.
@@ -525,8 +531,8 @@ class Agent:
             database file in `db` so schedules survive a restart.
 
     Raises:
-        ValueError: A skill path holds no valid skill, or two different
-            skills share a name.
+        ValueError: A skill or plugin path holds no valid skill or plugin, two
+            different skills share a name, or a plugin is listed twice.
 
     Examples:
         ```python
@@ -534,6 +540,7 @@ class Agent:
             model="anthropic/claude-sonnet-5-5",
             tools=[get_weather],
             skills=["./skills"],
+            plugins=["sandbox"],
         ) as agent:
             reply = await agent.run("Weather in Paris?")
         ```
@@ -547,6 +554,7 @@ class Agent:
         tools: Sequence[Tool | Callable[..., Any]] = (),
         skills: Sequence[SkillSource] = (),
         pinned_skills: Sequence[SkillSource] = (),
+        plugins: Sequence[PluginSource] = (),
         name: Optional[str] = None,
         provider: Optional[ProviderSpec] = None,
         providers: Sequence[ProviderSpec] = (),
@@ -572,6 +580,7 @@ class Agent:
         self.instructions = instructions
         self.tools: list[Tool] = [t if isinstance(t, Tool) else Tool(t) for t in tools]
         self.skills, self.pinned_skills = resolve_skills(skills, pinned_skills)
+        self.plugins: list[str | Plugin] = resolve_plugins(plugins)
         self.template_id = _slugify(name) if name else f"agent_{uuid.uuid4().hex[:8]}"
         self.port_id = port_id
         self.stream_mode = stream_mode
@@ -614,14 +623,15 @@ class Agent:
     async def start(self) -> "Agent":
         """Connects to the daemon and registers the agent.
 
-        Registers the agent's providers, tools and skills, then creates its
-        template. `async with Agent(...)` calls this for you.
+        Registers the agent's providers, tools, skills and plugins, then
+        creates its template. `async with Agent(...)` calls this for you.
 
         Returns:
             The agent itself.
 
         Raises:
-            BorrilRpcError: The daemon rejected a tool, skill or the template.
+            BorrilRpcError: The daemon rejected a tool, skill, plugin or the
+                template.
         """
         for prov in self._providers:
             self.client.add_provider(prov)
@@ -629,6 +639,9 @@ class Agent:
             self.client.add_tool(t)
         for sk in [*self.skills, *self.pinned_skills]:
             self.client.add_skill(sk)
+        host_plugins = [p for p in self.plugins if isinstance(p, Plugin)]
+        for plugin in host_plugins:
+            self.client.add_plugin(plugin)
 
         try:
             if self._owns_client:
@@ -640,6 +653,8 @@ class Agent:
                     await self.client.register_tool(t)
                 for sk in [*self.skills, *self.pinned_skills]:
                     await self.client.register_skill(sk)
+                for plugin in host_plugins:
+                    await self.client.register_plugin(plugin)
 
             await self._upsert_template(self.template_id, self.model)
         except BaseException:
@@ -669,6 +684,7 @@ class Agent:
             max_context_tokens=self.max_context_tokens,
             idle_evict_ms=self.idle_evict_ms,
             scheduling=self.scheduling,
+            plugins=[p if isinstance(p, str) else p.name for p in self.plugins],
         )
 
     async def _model_template(self, model: str) -> str:

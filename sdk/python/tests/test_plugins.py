@@ -1,0 +1,337 @@
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from typing import Any
+
+from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
+from test_tools_and_skills import text_reply, tool_use, write_skill
+
+from borril import Agent, BorrilClient, Plugin, ProviderSpec, Skill, tool
+from borril.plugins import resolve_plugins
+
+
+def tool_results(body: dict) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for message in body.get("messages", []):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if block.get("type") == "tool_result":
+                out[block["tool_use_id"]] = block.get("content")
+    return out
+
+
+def tool_uses(calls: list[tuple[str, str, dict]]) -> str:
+    events = [
+        "event: message_start\n"
+        'data: {"type":"message_start","message":{"usage":{"input_tokens":20}}}\n\n'
+    ]
+    for index, (call_id, name, args) in enumerate(calls):
+        partial = json.dumps(json.dumps(args))
+        events.append(
+            "event: content_block_start\n"
+            f'data: {{"type":"content_block_start","index":{index},"content_block":{{"type":"tool_use","id":"{call_id}","name":"{name}","input":{{}}}}}}\n\n'
+            "event: content_block_delta\n"
+            f'data: {{"type":"content_block_delta","index":{index},"delta":{{"type":"input_json_delta","partial_json":{partial}}}}}\n\n'
+            "event: content_block_stop\n"
+            f'data: {{"type":"content_block_stop","index":{index}}}\n\n'
+        )
+    events.append(
+        "event: message_delta\n"
+        'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}\n\n'
+        "event: message_stop\n"
+        'data: {"type":"message_stop"}\n\n'
+    )
+    return "".join(events)
+
+
+def mock_provider(server: MockSseServer) -> ProviderSpec:
+    return ProviderSpec(
+        id="anthropic_mock",
+        kind="anthropic",
+        base_url=server.base_url,
+        api_key="sk-mock",
+    )
+
+
+def bwrap_works() -> bool:
+    if shutil.which("bwrap") is None:
+        return False
+    probe = subprocess.run(
+        ["bwrap", "--unshare-all", "--ro-bind", "/", "/", "true"],
+        capture_output=True,
+    )
+    return probe.returncode == 0
+
+
+@tool
+def add_note(text: str) -> str:
+    """Save a note.
+
+    Args:
+        text: The note.
+    """
+    return f"saved: {text}"
+
+
+class TestPluginDefinitions(unittest.TestCase):
+    def test_plugin_validates_its_name_and_wraps_tools(self) -> None:
+        with self.assertRaises(ValueError):
+            Plugin("Not Valid")
+
+        def lookup(word: str) -> str:
+            """Look a word up."""
+            return word
+
+        plugin = Plugin(
+            "glossary",
+            tools=[lookup],
+            skills=[
+                Skill(name="terms", description="Terms.", instructions="Use terms.")
+            ],
+            instructions="  Check the glossary.  ",
+            description="Team words.",
+        )
+        self.assertEqual(
+            plugin.to_wire(),
+            {
+                "name": "glossary",
+                "description": "Team words.",
+                "tools": ["lookup"],
+                "skills": ["terms"],
+                "pinned_skills": [],
+                "instructions": "Check the glossary.",
+            },
+        )
+
+    def test_skill_from_path_reads_text_resources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = write_skill(
+                Path(tmp), "pdf-forms", "name: pdf-forms\ndescription: Forms.", "Body."
+            )
+            (skill_dir / "references").mkdir()
+            (skill_dir / "references" / "fields.md").write_text("FIELDS")
+            (skill_dir / "references" / "image.png").write_bytes(b"\x89PNG")
+            (skill_dir / "references" / ".hidden.md").write_text("hidden")
+            (skill_dir / "assets" / "deep").mkdir(parents=True)
+            (skill_dir / "assets" / "deep" / "data.json").write_text("{}")
+            skill = Skill.from_path(skill_dir)
+            self.assertEqual(
+                skill.resources,
+                {"assets/deep/data.json": "{}", "references/fields.md": "FIELDS"},
+            )
+            self.assertEqual(skill.to_wire()["resources"], skill.resources)
+            self.assertEqual(hash(skill), hash(Skill.from_path(skill_dir)))
+
+            (skill_dir / "references" / "link.md").symlink_to(
+                skill_dir / "references" / "fields.md"
+            )
+            with self.assertRaises(ValueError):
+                Skill.from_path(skill_dir)
+
+        plain = Skill(name="plain", description="d", instructions="i")
+        self.assertNotIn("resources", plain.to_wire())
+
+    def test_from_path_loads_tools_instructions_and_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "notes"
+            root.mkdir()
+            (root / "plugin.py").write_text(
+                textwrap.dedent(
+                    '''
+                    """Note taking for agents.
+
+                    More detail that is not part of the description.
+                    """
+
+                    from borril import tool
+
+
+                    @tool
+                    def add_note(text: str) -> str:
+                        """Save a note."""
+                        return text
+
+
+                    def helper() -> None:
+                        pass
+                    '''
+                )
+            )
+            (root / "INSTRUCTIONS.md").write_text("Write things down.\n")
+            write_skill(
+                root / "skills",
+                "note-style",
+                "name: note-style\ndescription: Note style.",
+                "Keep notes short.",
+            )
+            plugin = Plugin.from_path(root)
+            self.assertEqual(plugin.name, "notes")
+            self.assertEqual(plugin.description, "Note taking for agents.")
+            self.assertEqual([t.name for t in plugin.tools], ["add_note"])
+            self.assertEqual(plugin.instructions, "Write things down.")
+            self.assertEqual([s.name for s in plugin.skills], ["note-style"])
+
+            resolved = resolve_plugins(["sandbox", str(root)])
+            self.assertEqual(resolved[0], "sandbox")
+            self.assertIsInstance(resolved[1], Plugin)
+            with self.assertRaises(ValueError):
+                resolve_plugins([str(root), plugin])
+            with self.assertRaises(ValueError):
+                resolve_plugins(["sandbox", "sandbox"])
+
+            explicit = Path(tmp) / "explicit"
+            explicit.mkdir()
+            (explicit / "plugin.py").write_text(
+                "from borril import Plugin\nplugin = Plugin('custom-name')\n"
+            )
+            (explicit / "INSTRUCTIONS.md").write_text("ignored")
+            loaded = Plugin.from_path(explicit)
+            self.assertEqual(loaded.name, "custom-name")
+            self.assertEqual(loaded.instructions, "")
+
+
+class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
+    async def test_builtin_sandbox_writes_and_runs_a_file(self) -> None:
+        if not bwrap_works():
+            self.skipTest("bwrap cannot create namespaces here")
+        mock_llm = MockSseServer(
+            [
+                tool_use(
+                    "toolu_w",
+                    "write_file",
+                    {"path": "hello.sh", "content": "echo hello from $(pwd)\n"},
+                ),
+                tool_use("toolu_b", "bash", {"command": "bash hello.sh"}),
+                text_reply("Ran it."),
+            ]
+        )
+        await mock_llm.start()
+        try:
+            async with Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                instructions="Code carefully.",
+                plugins=["sandbox"],
+                provider=mock_provider(mock_llm),
+                borrild_bin=BORRILD_BIN,
+            ) as agent:
+                reply = await agent.run("Write and run a script.")
+                self.assertEqual(reply.text, "Ran it.")
+
+                first = mock_llm.seen_bodies[0]
+                names = [t["name"] for t in first["tools"]]
+                for expected in ("bash", "read_file", "write_file", "edit_file"):
+                    self.assertIn(expected, names)
+                self.assertIn('<plugin name="sandbox">', first["system"][0]["text"])
+
+                results = tool_results(mock_llm.seen_bodies[-1])
+                written = json.dumps(results["toolu_w"])
+                self.assertIn("bytes_written", written)
+                ran = json.dumps(results["toolu_b"])
+                self.assertIn("hello from /workspace", ran)
+                self.assertIn("exit_code", ran)
+
+                listed = await agent.client.registry_list(include=["plugins"])
+                sandbox = next(p for p in listed["plugins"] if p["name"] == "sandbox")
+                self.assertEqual(sandbox["source"], "builtin")
+        finally:
+            await mock_llm.stop()
+
+    async def test_python_plugin_is_registered_once_for_many_agents(self) -> None:
+        mock_llm = MockSseServer(
+            [
+                tool_uses(
+                    [
+                        ("toolu_n", "add_note", {"text": "milk"}),
+                        ("toolu_s", "load_skill", {"skill_id": "note-style"}),
+                    ]
+                ),
+                text_reply("Noted."),
+                text_reply("Second agent."),
+            ]
+        )
+        await mock_llm.start()
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = write_skill(
+                Path(tmp),
+                "note-style",
+                "name: note-style\ndescription: How to write notes.",
+                "NOTE-BODY: keep notes short.",
+            )
+            (skill_dir / "references").mkdir()
+            (skill_dir / "references" / "format.md").write_text("FORMAT-CONTENT")
+            notes = Plugin(
+                "notes",
+                tools=[add_note],
+                skills=[skill_dir],
+                instructions="NOTES-INSTRUCTIONS: write things down.",
+                description="Note taking.",
+            )
+            client = BorrilClient.local(borrild_bin=BORRILD_BIN)
+            await client.connect()
+            sent: list[str] = []
+            original_rpc = client._rpc
+
+            async def counting_rpc(
+                method: str, params: Any, *args: Any, **kw: Any
+            ) -> Any:
+                sent.append(method)
+                return await original_rpc(method, params, *args, **kw)
+
+            client._rpc = counting_rpc  # type: ignore[method-assign]
+            try:
+                first = Agent(
+                    model="anthropic_mock/claude-sonnet-4-5",
+                    plugins=[notes],
+                    provider=mock_provider(mock_llm),
+                    client=client,
+                )
+                second = Agent(
+                    model="anthropic_mock/claude-sonnet-4-5",
+                    plugins=[notes],
+                    client=client,
+                )
+                await first.start()
+                await second.start()
+                self.assertEqual(sent.count("registry.register_plugin"), 1)
+
+                reply = await first.run("Remember milk.")
+                self.assertEqual(reply.text, "Noted.")
+                body = mock_llm.seen_bodies[0]
+                self.assertIn("add_note", [t["name"] for t in body["tools"]])
+                self.assertIn("NOTES-INSTRUCTIONS", json.dumps(body["system"]))
+                self.assertNotIn("NOTE-BODY", json.dumps(body["system"]))
+
+                results = tool_results(mock_llm.seen_bodies[1])
+                self.assertIn("saved: milk", json.dumps(results["toolu_n"]))
+                loaded = json.dumps(results["toolu_s"])
+                self.assertIn("NOTE-BODY", loaded)
+                self.assertIn("references/format.md", loaded)
+                self.assertNotIn("FORMAT-CONTENT", loaded)
+
+                reply = await second.run("Hi.")
+                self.assertEqual(reply.text, "Second agent.")
+                self.assertIn(
+                    "NOTES-INSTRUCTIONS", json.dumps(mock_llm.seen_bodies[-1]["system"])
+                )
+
+                listed = await client.registry_list(include=["plugins", "skills"])
+                plugin = next(p for p in listed["plugins"] if p["name"] == "notes")
+                self.assertEqual(plugin["source"], "host")
+                self.assertEqual(plugin["tools"], ["add_note"])
+                skill = next(s for s in listed["skills"] if s["id"] == "note-style")
+                self.assertEqual(skill["resources"], ["references/format.md"])
+            finally:
+                await client.close()
+                await mock_llm.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

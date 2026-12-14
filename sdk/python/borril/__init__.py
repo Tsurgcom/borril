@@ -17,6 +17,7 @@ from .events import (
     Usage,
     parse_wire_event,
 )
+from .plugins import Plugin
 from .repl import Repl
 from .schedules import Schedule
 from .terminal import TerminalPrinter
@@ -70,6 +71,7 @@ __all__ = [
     "ModelPricing",
     "ModelRef",
     "OnSteerPolicy",
+    "Plugin",
     "Port",
     "ProviderSpec",
     "RawEvent",

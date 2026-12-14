@@ -350,6 +350,7 @@ class Template:
     auto_recall_limit: int = 5
     background_review: bool = False
     scheduling: bool = False
+    plugins: list[str] = field(default_factory=list)
 
     def to_wire(self, resolved_tools: Optional[list[str]] = None) -> dict[str, Any]:
         wire_tools = (
@@ -357,7 +358,7 @@ class Template:
             if resolved_tools is not None
             else [str(t) for t in (self.allowed_tools or [])]
         )
-        return {
+        wire: dict[str, Any] = {
             "id": self.id,
             "version": self.version,
             "persona": self.persona,
@@ -377,6 +378,9 @@ class Template:
             "background_review": self.background_review,
             "scheduling": self.scheduling,
         }
+        if self.plugins:
+            wire["plugins"] = list(self.plugins)
+        return wire
 
 
 @dataclass(frozen=True)

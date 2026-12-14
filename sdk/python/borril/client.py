@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Optional
 
+from .plugins import Plugin
 from .schedules import Interval, Schedule, schedule_timing
 from .skills import Skill
 from .terminal import format_call
@@ -226,6 +227,8 @@ class BorrilClient:
         self._pricing: dict[str, ModelPricing] = {}
         self._skills: dict[str, Skill] = {}
         self._tools: dict[str, Tool] = {}
+        self._plugins: dict[str, Plugin] = {}
+        self._plugins_sent: set[str] = set()
         self._gates: dict[str, Callable[..., Any]] = {}
         self._hooks: dict[str, Callable[..., Any]] = {}
         self._hook_timeout_ms: int = 15_000
@@ -320,6 +323,7 @@ class BorrilClient:
             or self._simple_templates
             or self._providers
             or self._skills
+            or self._plugins
             or self._pricing
         ):
             return "host"
@@ -349,6 +353,32 @@ class BorrilClient:
             skill: The skill. Templates refer to it by `skill.name`.
         """
         self._skills[skill.name] = skill
+
+    def add_plugin(self, plugin: Plugin) -> None:
+        """Adds a plugin to register with the daemon on connect.
+
+        Its tools and skills are added to the client as well. Adding the same
+        plugin object again does nothing.
+
+        Args:
+            plugin: The plugin. Templates enable it by `plugin.name`.
+
+        Raises:
+            ValueError: A different plugin with the same name was already
+                added.
+        """
+        existing = self._plugins.get(plugin.name)
+        if existing is plugin:
+            return
+        if existing is not None:
+            raise ValueError(
+                f"a different plugin named '{plugin.name}' was already added"
+            )
+        self._plugins[plugin.name] = plugin
+        for t in plugin.tools:
+            self._tools[t.name] = t
+        for sk in [*plugin.skills, *plugin.pinned_skills]:
+            self._skills[sk.name] = sk
 
     def add_template(self, template: Template) -> None:
         self._templates[template.id] = template
@@ -569,6 +599,10 @@ class BorrilClient:
                 await self._rpc("registry.register_skill", sk.to_wire())
             for tool_obj in self._tools.values():
                 await self._send_register_tool(tool_obj)
+            self._plugins_sent.clear()
+            for plugin in self._plugins.values():
+                await self._rpc("registry.register_plugin", plugin.to_wire())
+                self._plugins_sent.add(plugin.name)
             for tpl in self._templates.values():
                 resolved = self._resolve_template_tools(tpl)
                 await self._rpc("registry.register_template", tpl.to_wire(resolved))
@@ -784,6 +818,35 @@ class BorrilClient:
         tool_obj = self.add_tool(tool_or_fn)
         return await self._send_register_tool(tool_obj)
 
+    async def register_plugin(self, plugin: Plugin) -> dict[str, Any]:
+        """Registers a plugin, with its tools and skills, on the connected daemon.
+
+        A plugin is sent once per connection: registering it again, for
+        example from a second agent sharing this client, does nothing.
+
+        Args:
+            plugin: The plugin. Templates enable it by `plugin.name`.
+
+        Returns:
+            The daemon's reply.
+
+        Raises:
+            ValueError: A different plugin with the same name was already
+                added to this client.
+            BorrilRpcError: The daemon rejected a tool, a skill or the plugin,
+                for example because a different plugin has that name.
+        """
+        self.add_plugin(plugin)
+        if plugin.name in self._plugins_sent:
+            return {"ok": True, "name": plugin.name}
+        for t in plugin.tools:
+            await self._send_register_tool(t)
+        for sk in [*plugin.skills, *plugin.pinned_skills]:
+            await self._rpc("registry.register_skill", sk.to_wire())
+        reply = await self._rpc("registry.register_plugin", plugin.to_wire())
+        self._plugins_sent.add(plugin.name)
+        return reply
+
     async def register_template(self, template: Template) -> dict[str, Any]:
         self._validate_template_gates(template)
         self._templates[template.id] = template
@@ -809,6 +872,7 @@ class BorrilClient:
         idle_evict_ms: Optional[int] = None,
         version: str = "0.1.0",
         scheduling: bool = False,
+        plugins: Optional[list[str | Plugin]] = None,
     ) -> dict[str, Any]:
         """Creates or replaces a template from a model and a list of tools.
 
@@ -832,6 +896,9 @@ class BorrilClient:
             version: Template version.
             scheduling: Give the model the `schedule_wakeup`, `list_schedules`
                 and `cancel_schedule` tools so it can follow up later.
+            plugins: Plugins to enable, by name for plugins built into the
+                daemon or as `Plugin` objects, which are registered first if
+                needed.
 
         Returns:
             The daemon's reply.
@@ -870,6 +937,17 @@ class BorrilClient:
             "version": version,
         }
         params.update({k: v for k, v in skill_names.items() if v})
+        plugin_names: list[str] = []
+        for entry in plugins or []:
+            if isinstance(entry, Plugin):
+                await self.register_plugin(entry)
+                plugin_names.append(entry.name)
+            elif isinstance(entry, str):
+                plugin_names.append(entry)
+            else:
+                raise TypeError(f"Unsupported plugin entry: {entry!r}")
+        if plugin_names:
+            params["plugins"] = plugin_names
         if fallback_model is not None:
             params["fallback_model"] = fallback_model
         if reasoning_effort is not None:

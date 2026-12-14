@@ -1,0 +1,188 @@
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+from pathlib import Path
+from typing import Any, Callable, Sequence, Union
+
+from .skills import Skill, SkillSource, resolve_skills
+from .tools import Tool
+
+PluginSource = Union["Plugin", str, "os.PathLike[str]"]
+
+_NAME_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+
+
+class Plugin:
+    """A named bundle of tools, skills and instructions that agents enable.
+
+    A plugin is registered with the daemon once per connection, however many
+    agents use it, and the daemon shares it between all of them. An agent
+    enables it with `Agent(plugins=[my_plugin])`. Its tools run in this
+    process, like the agent's own tools. Its skills join the agent's skills,
+    and its instructions are appended to the agent's instructions.
+
+    Plugins built into the daemon, such as `sandbox`, are enabled by name
+    instead: `Agent(plugins=["sandbox"])`.
+
+    Args:
+        name: Name the plugin is registered under: 1 to 64 lowercase letters,
+            digits, `-` or `_`.
+        tools: Functions or `Tool` objects. Plain functions are wrapped with
+            `tool`.
+        skills: Skills the model loads on demand. Each entry is a `Skill`, a
+            skill directory, or a directory of skill directories.
+        pinned_skills: Skills whose instructions are always in the prompt.
+        instructions: Text appended to the instructions of every agent that
+            enables the plugin.
+        description: One-line description shown in `registry_list`.
+
+    Raises:
+        ValueError: The name is invalid, a skill path holds no valid skill, or
+            two different skills share a name.
+
+    Examples:
+        ```python
+        notes = Plugin(
+            "notes",
+            tools=[add_note, search_notes],
+            skills=["./skills/note-taking"],
+            instructions="Write down anything the user asks you to remember.",
+        )
+        agent = Agent(model=..., plugins=["sandbox", notes])
+        ```
+    """
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        tools: Sequence[Tool | Callable[..., Any]] = (),
+        skills: Sequence[SkillSource] = (),
+        pinned_skills: Sequence[SkillSource] = (),
+        instructions: str = "",
+        description: str = "",
+    ) -> None:
+        if not _NAME_RE.match(name):
+            raise ValueError(
+                f"plugin name {name!r} must be 1-64 lowercase letters, digits, '-' or '_'"
+            )
+        self.name = name
+        self.description = description
+        self.instructions = instructions.strip()
+        self.tools: list[Tool] = [t if isinstance(t, Tool) else Tool(t) for t in tools]
+        self.skills, self.pinned_skills = resolve_skills(skills, pinned_skills)
+
+    @classmethod
+    def from_path(cls, path: str | os.PathLike[str]) -> "Plugin":
+        """Loads a plugin from a directory.
+
+        The directory name is the plugin name. Everything in it is optional:
+
+        - `plugin.py`: if it defines a module-level `plugin` that is a
+          `Plugin`, that object is returned as is and nothing else is read.
+          Otherwise every module-level `Tool`, such as a function decorated
+          with `@tool`, becomes one of the plugin's tools, and the module
+          docstring's first paragraph its description.
+        - `INSTRUCTIONS.md`: the instructions.
+        - `skills/`: skill directories, each with a `SKILL.md`.
+
+        ```text
+        plugins/notes/
+            plugin.py
+            INSTRUCTIONS.md
+            skills/note-taking/SKILL.md
+        ```
+
+        `plugin.py` is imported as a regular module, so it runs with the
+        host's permissions. Load only plugins you trust.
+
+        Args:
+            path: The plugin directory.
+
+        Returns:
+            The plugin.
+
+        Raises:
+            ValueError: The path is not a directory, its name is not a valid
+                plugin name, or a skill is invalid.
+            OSError: A file cannot be read.
+        """
+        root = Path(path)
+        if not root.is_dir():
+            raise ValueError(f"{root}: not a plugin directory")
+        name = Path(os.path.abspath(root)).name
+        tools: list[Tool] = []
+        description = ""
+        module_file = root / "plugin.py"
+        if module_file.is_file():
+            module_name = "borril_plugin_" + re.sub(r"\W", "_", name)
+            spec = importlib.util.spec_from_file_location(module_name, module_file)
+            if spec is None or spec.loader is None:
+                raise ValueError(f"{module_file}: cannot be imported")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            defined = getattr(module, "plugin", None)
+            if isinstance(defined, Plugin):
+                return defined
+            tools = [
+                value for value in vars(module).values() if isinstance(value, Tool)
+            ]
+            doc = (module.__doc__ or "").strip()
+            description = " ".join(doc.split("\n\n", 1)[0].split())
+        instructions_file = root / "INSTRUCTIONS.md"
+        instructions = (
+            instructions_file.read_text(encoding="utf-8")
+            if instructions_file.is_file()
+            else ""
+        )
+        skills_dir = root / "skills"
+        skills: list[Skill] = []
+        if skills_dir.is_dir() and any(
+            (child / "SKILL.md").is_file() for child in skills_dir.iterdir()
+        ):
+            skills = Skill.discover(skills_dir)
+        return cls(
+            name,
+            tools=tools,
+            skills=skills,
+            instructions=instructions,
+            description=description,
+        )
+
+    def to_wire(self) -> dict[str, Any]:
+        """Returns the `registry.register_plugin` parameters for this plugin."""
+        return {
+            "name": self.name,
+            "description": self.description,
+            "tools": [t.name for t in self.tools],
+            "skills": [s.name for s in self.skills],
+            "pinned_skills": [s.name for s in self.pinned_skills],
+            "instructions": self.instructions,
+        }
+
+    def __repr__(self) -> str:
+        return f"Plugin({self.name!r}, tools={[t.name for t in self.tools]!r})"
+
+
+def resolve_plugins(entries: Sequence[PluginSource]) -> list[str | Plugin]:
+    if isinstance(entries, (str, os.PathLike, Plugin)):
+        entries = [entries]
+    out: list[str | Plugin] = []
+    for entry in entries:
+        if isinstance(entry, Plugin):
+            out.append(entry)
+        elif isinstance(entry, os.PathLike) or (
+            isinstance(entry, str)
+            and (entry.startswith((".", "~")) or "/" in entry or os.sep in entry)
+        ):
+            out.append(Plugin.from_path(os.path.expanduser(os.fspath(entry))))
+        elif isinstance(entry, str):
+            out.append(entry)
+        else:
+            raise TypeError(f"expected a plugin name, path or Plugin, got {entry!r}")
+    names = [p if isinstance(p, str) else p.name for p in out]
+    if len(set(names)) != len(names):
+        raise ValueError(f"a plugin is listed more than once: {names}")
+    return out
