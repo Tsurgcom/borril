@@ -344,6 +344,7 @@ class Template:
     allowed_mounts: list[str] = field(default_factory=list)
     allowed_subagents: list[str] = field(default_factory=list)
     max_subagent_depth: int = 3
+    manage_subagents: bool = False
     core_profile_schema: CoreProfileSchema = field(default_factory=CoreProfileSchema)
     budget_policy: BudgetPolicy = field(default_factory=BudgetPolicy)
     gate_timeout_ms: int = 30_000
@@ -382,6 +383,8 @@ class Template:
             wire["time"] = self.time.to_wire()
         if self.plugins:
             wire["plugins"] = list(self.plugins)
+        if self.manage_subagents:
+            wire["manage_subagents"] = True
         return wire
 
 

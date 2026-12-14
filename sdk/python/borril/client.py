@@ -19,6 +19,7 @@ from .proactive import ProactiveEvent
 from .sandbox import Sandbox
 from .schedules import Interval, Schedule, schedule_timing
 from .skills import Skill
+from .subagents import Subagent, SubagentResult
 from .terminal import format_call
 from .timekeeping import TimeSettings
 from .tools import Tool, ToolArgumentError, tool
@@ -1035,6 +1036,8 @@ class BorrilClient:
         version: str = "0.1.0",
         time: Optional[TimeSettings] = None,
         plugins: Optional[list[str | Plugin | WasmPlugin]] = None,
+        subagents: Optional[list[str]] = None,
+        manage_subagents: bool = False,
     ) -> dict[str, Any]:
         """Creates or replaces a template from a model and a list of tools.
 
@@ -1062,6 +1065,11 @@ class BorrilClient:
             plugins: Plugins to enable, by name for plugins built into the
                 daemon or already loaded, or as `Plugin` or `WasmPlugin`
                 objects, which are registered or loaded first if needed.
+            subagents: Template ids the model may delegate to with the built-in
+                `spawn_subagent` tool.
+            manage_subagents: Also give the model `list_subagents`,
+                `resume_subagent` and `discard_subagent` for the subagents it
+                spawned. Needs `subagents`.
 
         Returns:
             The daemon's reply.
@@ -1128,6 +1136,10 @@ class BorrilClient:
             params["idle_evict_ms"] = idle_evict_ms
         if time is not None:
             params["time"] = time.to_wire()
+        if subagents:
+            params["subagents"] = list(subagents)
+        if manage_subagents:
+            params["manage_subagents"] = True
 
         self._simple_templates[id] = params
         return await self._rpc("template.upsert", params)
@@ -1690,6 +1702,98 @@ class BorrilClient:
         )
         return bool(res.get("cancelled"))
 
+    async def subagent_list(self, template_id: str, key: str) -> list[Subagent]:
+        """Lists the subagents a session's agent spawned, oldest first.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+
+        Returns:
+            The session's subagents with their task, status and latest outcome. A
+            subagent whose run was interrupted is reported as `"stopped"`.
+        """
+        res = await self._rpc("subagent.list", {"template_id": template_id, "key": key})
+        return [Subagent.from_wire(s) for s in res.get("subagents", [])]
+
+    async def subagent_resume(
+        self,
+        template_id: str,
+        key: str,
+        subagent_id: str,
+        message: Optional[str] = None,
+        *,
+        timeout: Optional[float] = None,
+    ) -> SubagentResult:
+        """Continues one of a session's subagents and waits for the run to end.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+            subagent_id: ID of the subagent.
+            message: Instructions for a new turn after the subagent's history. Without
+                one, a stopped subagent continues its task, a waiting one asks for its
+                approval again on the session, and a completed one returns its result.
+            timeout: Seconds to wait for the run, or `None` to wait until it ends.
+
+        Returns:
+            How the run ended.
+
+        Raises:
+            BorrilRpcError: The session has no such subagent, it is already running, or
+                the message is too long.
+        """
+        params: dict[str, Any] = {
+            "template_id": template_id,
+            "key": key,
+            "subagent_id": subagent_id,
+        }
+        if message is not None:
+            params["message"] = message
+        res = await self._rpc(
+            "subagent.resume", params, timeout=timeout, wait=timeout is None
+        )
+        return SubagentResult.from_wire(res)
+
+    async def subagent_stop(self, template_id: str, key: str, subagent_id: str) -> bool:
+        """Stops a running subagent of a session and keeps its work.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+            subagent_id: ID of the subagent.
+
+        Returns:
+            True if the subagent was running and has stopped, False if it was not running.
+
+        Raises:
+            BorrilRpcError: The session has no such subagent.
+        """
+        res = await self._rpc(
+            "subagent.stop",
+            {"template_id": template_id, "key": key, "subagent_id": subagent_id},
+        )
+        return bool(res.get("stopped"))
+
+    async def subagent_discard(
+        self, template_id: str, key: str, subagent_id: str
+    ) -> bool:
+        """Deletes a subagent of a session, its own subagents and all of their work.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+            subagent_id: ID of the subagent.
+
+        Returns:
+            True if the subagent was deleted, False if the session has no such subagent.
+        """
+        res = await self._rpc(
+            "subagent.discard",
+            {"template_id": template_id, "key": key, "subagent_id": subagent_id},
+        )
+        return bool(res.get("discarded"))
+
     async def set_timezone(
         self, template_id: str, key: str, timezone: Optional[str]
     ) -> Optional[str]:
@@ -1917,6 +2021,7 @@ class BorrilClient:
         params: dict[str, Any],
         *,
         timeout: Optional[float] = None,
+        wait: bool = False,
     ) -> Any:
         if self._writer is None:
             raise ConnectionError(
@@ -1927,7 +2032,9 @@ class BorrilClient:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] = loop.create_future()
         self._pending[rpc_id] = fut
-        effective_timeout = self.rpc_timeout if timeout is None else timeout
+        effective_timeout = (
+            None if wait else self.rpc_timeout if timeout is None else timeout
+        )
 
         try:
             await write_frame(
