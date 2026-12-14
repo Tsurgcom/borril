@@ -944,6 +944,7 @@ async fn e2e_subagent_cleanroom_warmfork_narrowing_budget_and_hitl_proxying() {
         .unwrap();
 
     let parent_id = InstanceId::new("tutor", "parent_warm_1");
+    rt.prewarm(&parent_id).await.unwrap();
     let synth_ctx = ActorContext {
         template_generation: 0,
         instance_id: parent_id.clone(),
@@ -1237,6 +1238,7 @@ async fn e2e_subagent_batch_prefix_cache_gate_staggers_siblings_until_leader_ttf
         })
         .collect();
 
+    rt.prewarm(&parent_ctx.instance_id).await.unwrap();
     let results = rt
         .spawn_subagent_batch(&parent_ctx, reqs, Duration::from_secs(2))
         .await

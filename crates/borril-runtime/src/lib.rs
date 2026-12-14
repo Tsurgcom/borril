@@ -5,6 +5,7 @@ pub mod agent_def;
 pub mod builder;
 pub mod compaction;
 pub mod context;
+mod erasure;
 pub mod events;
 pub mod fn_tool;
 pub mod hooks;
@@ -61,7 +62,8 @@ pub use session::{Session, TurnInput, TurnResult, TurnStream};
 pub use store::sqlite::SqliteStore;
 pub use store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DueIdleCompaction, DueSchedule,
-    DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceInspection,
+    DurableEventRecord, EnqueueResult, ExportedInstanceState, ExportedMessage, ExportedSubagent,
+    GcStats, HydratedInstance, InstanceDeletion, InstanceExport, InstanceInspection,
     InstanceListQuery, LiveTurnStatus, MetricsGroup, MetricsQuery, MetricsSummary, RetentionPolicy,
     Schedule, ScheduleCreator, ScheduleKind, SqliteOptions, SqliteSynchronous, StoreError,
     SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, VaultEntry,

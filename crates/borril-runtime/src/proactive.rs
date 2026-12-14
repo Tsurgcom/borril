@@ -397,6 +397,11 @@ impl RuntimeInner {
         let Some(in_flight) = self.try_begin_proactive(&firing.schedule_id) else {
             return;
         };
+        if self.is_deleting(&firing.instance_id)
+            || matches!(self.store.get_schedule(&firing.schedule_id).await, Ok(None))
+        {
+            return;
+        }
         let inner = self.clone();
         self.spawn_background_task(async move {
             let dispatch_id = format!(
@@ -481,6 +486,7 @@ impl RuntimeInner {
         }
         let schedule = match self.store.get_schedule(&schedule_id).await {
             Ok(Some(schedule)) => schedule,
+            Ok(None) if from_schedule => return skipped(ProactiveSkip::Disabled),
             Ok(None) => {
                 self.arm_proactive(instance_id, &template).await;
                 match self.store.get_schedule(&schedule_id).await {
@@ -510,16 +516,19 @@ impl RuntimeInner {
         let (reply_tx, reply_rx) = oneshot::channel();
         let reply: ProactiveReply = Arc::new(StdMutex::new(Some(reply_tx)));
         let port_id = schedule.port_id.clone();
-        let sent = self
-            .send_command_with_retry(instance_id, |guard| ActorCommand::ProactiveCheck {
-                instructions: settings.instructions.clone(),
-                zone: zone.clone(),
-                port_id: port_id.clone(),
-                now_ms,
-                reply: reply.clone(),
-                _residency_guard: guard,
-            })
-            .await;
+        let make_check = |guard| ActorCommand::ProactiveCheck {
+            instructions: settings.instructions.clone(),
+            zone: zone.clone(),
+            port_id: port_id.clone(),
+            now_ms,
+            reply: reply.clone(),
+            _residency_guard: guard,
+        };
+        let sent = if from_schedule {
+            self.send_command_to_existing(instance_id, make_check).await
+        } else {
+            self.send_command_with_retry(instance_id, make_check).await
+        };
         drop(reply);
         if let Err(error) = sent {
             return ProactiveOutcome::Failed {
@@ -612,8 +621,7 @@ impl RuntimeInner {
             timestamp_ms: now_epoch_ms(),
         };
         let turn_id = match self
-            .store
-            .enqueue_mailbox(instance_id, &envelope, Some(&dispatch_id))
+            .enqueue_admitted(instance_id, &envelope, Some(&dispatch_id))
             .await
         {
             Ok(enqueued) => {
@@ -627,7 +635,7 @@ impl RuntimeInner {
                 }
                 enqueued.turn_id
             }
-            Err(StoreError::IdempotencyConflict { .. }) => {
+            Err(RuntimeError::Store(StoreError::IdempotencyConflict { .. })) => {
                 return skipped(ProactiveSkip::Busy);
             }
             Err(error) => {

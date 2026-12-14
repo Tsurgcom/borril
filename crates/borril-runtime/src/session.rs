@@ -3,7 +3,7 @@ use crate::agent_def::DEFAULT_PORT_ID;
 use crate::events::AgentEvent;
 use crate::runtime::{BorrilRuntime, RuntimeError};
 use crate::schedules::{NewSchedule, ScheduleAt};
-use crate::store::{Schedule, SubagentRecord};
+use crate::store::{InstanceDeletion, InstanceExport, Schedule, SubagentRecord};
 use crate::subagent::SubagentResult;
 use borril_kernel::{
     CancelScope, ContentPart, DenialSource, HostEvent, InstanceId, ResumeDecision, TokenUsage,
@@ -636,5 +636,29 @@ impl Session {
         &self,
     ) -> Result<crate::proactive::ProactiveOutcome, RuntimeError> {
         self.runtime.check_proactive(&self.instance_id).await
+    }
+
+    /// Deletes everything stored for this session and its subagents, so the agent forgets it.
+    ///
+    /// See [`BorrilRuntime::delete_instance`]. The session stays usable: its next message
+    /// starts a new, empty conversation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`BorrilRuntime::delete_instance`].
+    pub async fn delete(&self) -> Result<InstanceDeletion, RuntimeError> {
+        self.runtime.delete_instance(&self.instance_id).await
+    }
+
+    /// Returns everything stored for this session and its subagents, or `None` when nothing is
+    /// stored.
+    ///
+    /// See [`BorrilRuntime::export_instance`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] if the store cannot be read.
+    pub async fn export(&self) -> Result<Option<InstanceExport>, RuntimeError> {
+        self.runtime.export_instance(&self.instance_id).await
     }
 }

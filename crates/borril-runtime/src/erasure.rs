@@ -1,0 +1,389 @@
+use crate::actor::{ActorControlCommand, now_epoch_ms};
+use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
+use crate::store::{EnqueueResult, InstanceDeletion, InstanceExport};
+use borril_kernel::{CancelReason, Envelope, InstanceId};
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+const STOP_ATTEMPTS: usize = 3;
+
+pub(crate) struct DeletingGuard<'a> {
+    inner: &'a RuntimeInner,
+    key: String,
+}
+
+impl Drop for DeletingGuard<'_> {
+    fn drop(&mut self) {
+        let mut deleting = self
+            .inner
+            .deleting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = deleting.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                deleting.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl RuntimeInner {
+    pub(crate) fn is_deleting(&self, instance_id: &InstanceId) -> bool {
+        self.deleting_canonical(&instance_id.canonical())
+    }
+
+    pub(crate) fn deleting_canonical(&self, canonical: &str) -> bool {
+        self.deleting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(canonical)
+    }
+
+    pub(crate) fn reject_if_deleting(&self, instance_id: &InstanceId) -> Result<(), RuntimeError> {
+        if self.is_deleting(instance_id) {
+            return Err(RuntimeError::Deleting(instance_id.canonical()));
+        }
+        Ok(())
+    }
+
+    fn begin_deleting(&self, instance_id: &InstanceId) -> DeletingGuard<'_> {
+        let key = instance_id.canonical();
+        *self
+            .deleting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.clone())
+            .or_default() += 1;
+        DeletingGuard { inner: self, key }
+    }
+
+    pub(crate) async fn admitted<T, F, Fut>(
+        &self,
+        instance_id: &InstanceId,
+        write: F,
+    ) -> Result<T, RuntimeError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, RuntimeError>>,
+    {
+        let _lock = self.acquire_instance_lock(instance_id).await;
+        self.reject_if_deleting(instance_id)?;
+        write().await
+    }
+
+    pub(crate) async fn enqueue_admitted(
+        &self,
+        instance_id: &InstanceId,
+        envelope: &Envelope,
+        idempotency_key: Option<&str>,
+    ) -> Result<EnqueueResult, RuntimeError> {
+        self.admitted(instance_id, || async {
+            Ok(self
+                .store
+                .enqueue_mailbox(instance_id, envelope, idempotency_key)
+                .await?)
+        })
+        .await
+    }
+
+    async fn stop_resident(&self, instance_id: &InstanceId) -> Result<(), RuntimeError> {
+        let resident = {
+            let map = self.residents.read().await;
+            map.get(&instance_id.canonical())
+                .map(|entry| (entry.ctrl_tx.clone(), entry.stopped.clone()))
+        };
+        let Some((ctrl_tx, stopped)) = resident else {
+            return Ok(());
+        };
+        let _ = ctrl_tx.send(ActorControlCommand::Cancel {
+            reason: CancelReason::DaemonHandoff,
+        });
+        tokio::time::timeout(STOP_TIMEOUT, stopped.cancelled())
+            .await
+            .map_err(|_| {
+                RuntimeError::Validation(format!(
+                    "instance '{}' did not stop within {}s; nothing was deleted",
+                    instance_id.canonical(),
+                    STOP_TIMEOUT.as_secs()
+                ))
+            })
+    }
+
+    fn forget_instance(&self, instance_id: &InstanceId) {
+        let key = instance_id.canonical();
+        self.session_approved_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.subagent_semaphores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.proxied_interactions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(instance, _), _| instance != &key);
+    }
+
+    async fn stop_subagents(
+        &self,
+        instance_id: &InstanceId,
+        tree: &[InstanceId],
+    ) -> Result<(), RuntimeError> {
+        let mut doomed: HashSet<String> = tree.iter().map(InstanceId::canonical).collect();
+        doomed.insert(instance_id.canonical());
+        let deadline = tokio::time::Instant::now() + STOP_TIMEOUT;
+        loop {
+            let live: Vec<_> = self
+                .active_subagents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(key, entry)| {
+                    doomed.contains(key.as_str())
+                        || doomed.contains(&entry.parent_canonical)
+                        || doomed.contains(&entry.root_canonical)
+                })
+                .map(|(_, entry)| entry.cancel.clone())
+                .collect();
+            if live.is_empty() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RuntimeError::Validation(format!(
+                    "subagents of instance '{}' did not stop within {}s; nothing was deleted",
+                    instance_id.canonical(),
+                    STOP_TIMEOUT.as_secs()
+                )));
+            }
+            for cancel in live {
+                cancel.cancel();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn run_plugin_cleanup(&self, instances: &[InstanceId]) -> Result<(), RuntimeError> {
+        let mut plugins: Vec<_> = self.plugins.read().await.values().cloned().collect();
+        plugins.sort_by(|a, b| a.info.name.cmp(&b.info.name));
+        for loaded in plugins {
+            for instance_id in instances {
+                let plugin = loaded.plugin.clone();
+                let instance = instance_id.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    plugin
+                        .on_instance_deleted(&instance)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                if let Err(message) = outcome {
+                    tracing::warn!(
+                        plugin = %loaded.info.name,
+                        instance_id = %instance_id.canonical(),
+                        %message,
+                        "plugin could not remove a deleted instance's data"
+                    );
+                    return Err(RuntimeError::PluginCleanup {
+                        plugin: loaded.info.name.clone(),
+                        instance_id: instance_id.canonical(),
+                        message,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn delete_instance(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+    ) -> Result<InstanceDeletion, RuntimeError> {
+        if self.is_shutting_down() {
+            return Err(RuntimeError::Draining);
+        }
+        let _deleting = self.begin_deleting(instance_id);
+        let tree = self.store.subagent_tree(instance_id).await?;
+        let _deleting_tree: Vec<_> = tree.iter().map(|id| self.begin_deleting(id)).collect();
+        self.stop_resident(instance_id).await?;
+        self.stop_subagents(instance_id, &tree).await?;
+        for child in &tree {
+            self.stop_resident(child).await?;
+        }
+        let mut doomed = vec![instance_id.clone()];
+        doomed.extend(tree.iter().cloned());
+        let mut attempts = 0;
+        let deletion = loop {
+            attempts += 1;
+            self.stop_resident(instance_id).await?;
+            let lock = self.acquire_instance_lock(instance_id).await;
+            let resident = self
+                .residents
+                .read()
+                .await
+                .contains_key(&instance_id.canonical());
+            if resident {
+                drop(lock);
+                if attempts >= STOP_ATTEMPTS {
+                    return Err(RuntimeError::Validation(format!(
+                        "instance '{}' kept restarting; nothing was deleted",
+                        instance_id.canonical()
+                    )));
+                }
+                continue;
+            }
+            self.run_plugin_cleanup(&doomed).await?;
+            let deletion = self
+                .store
+                .delete_instance(instance_id, &self.boot_id, now_epoch_ms())
+                .await?;
+            for id in &doomed {
+                self.forget_instance(id);
+            }
+            drop(lock);
+            break deletion;
+        };
+        let late: Vec<InstanceId> = deletion
+            .subagents
+            .iter()
+            .filter(|id| !doomed.iter().any(|d| &d.canonical() == *id))
+            .filter_map(|id| {
+                id.split_once(':')
+                    .map(|(template_id, key)| InstanceId::new(template_id, key))
+            })
+            .collect();
+        for id in &late {
+            self.forget_instance(id);
+        }
+        self.prune_instance_lock(instance_id).await;
+        self.run_plugin_cleanup(&late).await?;
+        Ok(deletion)
+    }
+}
+
+impl BorrilRuntime {
+    /// Deletes everything stored for an instance, so the agent forgets that conversation.
+    ///
+    /// Stops the instance and every subagent below it first, ending running turns without a
+    /// result. Then every registered plugin removes what it keeps for each of them through
+    /// [`Plugin::on_instance_deleted`](crate::Plugin::on_instance_deleted), such as a sandbox
+    /// workspace. Last, one store transaction removes their history, mailbox, pending
+    /// approvals, schedules (proactive ones too), vault memories and their search index, core
+    /// profile, artifacts, traces and subagent records, including subagents that are
+    /// suspended or stopped, at any depth.
+    ///
+    /// While the deletion runs, dispatches, resumes, subagent runs and schedule firings for
+    /// the instance fail with [`RuntimeError::Deleting`], and schedule firings already under
+    /// way are dropped, so nothing brings the deleted data back, not even a restart. A
+    /// dispatch after the deletion starts a new, empty conversation. Forks made with
+    /// [`fork`](Self::fork) are independent copies and are not deleted. Deleting an instance
+    /// with nothing stored succeeds with [`InstanceDeletion::existed`] set to `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Draining`] during shutdown, [`RuntimeError::Validation`] if the
+    /// instance or a subagent does not stop in time, [`RuntimeError::Store`] if the store fails
+    /// or another process holds a lease on one of them, and [`RuntimeError::PluginCleanup`] if
+    /// a plugin can't remove its data, in which case the store is left untouched. Deletion is
+    /// idempotent, so retry after an error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::prelude::*;
+    /// use borril_providers::{ProviderEvent, ScriptedProvider};
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let reply = vec![
+    /// #     ProviderEvent::TextDelta("Noted.".into()),
+    /// #     ProviderEvent::Completed {
+    /// #         stop_reason: borril_kernel::StopReason::EndTurn,
+    /// #         usage: Default::default(),
+    /// #     },
+    /// # ];
+    /// # let provider = std::sync::Arc::new(ScriptedProvider::new("mock", vec![reply]));
+    /// let rt = BorrilRuntime::builder()
+    /// #   .provider(provider)
+    ///     .agent(AgentDef::new("assistant").model("mock/demo-1"))
+    ///     .build()
+    ///     .await?;
+    /// let session = rt.session("assistant", "user-42");
+    /// session.run("My name is Ada.").await?;
+    ///
+    /// let deleted = rt.delete_instance(session.instance_id()).await?;
+    /// assert!(deleted.existed);
+    /// assert!(rt.export_instance(session.instance_id()).await?.is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn delete_instance(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<InstanceDeletion, RuntimeError> {
+        self.inner().delete_instance(instance_id).await
+    }
+
+    /// Deletes everything stored under `key` in every agent, such as all of one user's data.
+    ///
+    /// Runs [`delete_instance`](Self::delete_instance) for the instance with that key in each
+    /// registered agent and in each agent the store still holds data for. Instances under
+    /// other keys are not touched, including forks and sessions copied to a new key.
+    ///
+    /// Returns the deletions of the instances that had data stored, ordered by instance ID.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`delete_instance`](Self::delete_instance), from the first instance that
+    /// fails. Instances before it are already deleted; retry to finish.
+    pub async fn delete_key(&self, key: &str) -> Result<Vec<InstanceDeletion>, RuntimeError> {
+        let mut instances: BTreeSet<(String, String)> = self
+            .inner()
+            .templates
+            .read()
+            .await
+            .keys()
+            .map(|template_id| (template_id.clone(), key.to_string()))
+            .collect();
+        for id in self.inner().store.instances_with_key(key).await? {
+            instances.insert((id.template_id, id.key));
+        }
+        let mut deleted = Vec::new();
+        for (template_id, key) in instances {
+            let deletion = self
+                .delete_instance(&InstanceId::new(template_id, key))
+                .await?;
+            if deletion.existed {
+                deleted.push(deletion);
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Returns everything stored for an instance, for a user's data request, or `None` when
+    /// nothing is stored.
+    ///
+    /// The export holds the instance's state and core profile, its full history, mailbox
+    /// messages, durable events, vault memories, every schedule including cancelled and
+    /// proactive ones, artifacts with their content, and traces. Each subagent it spawned is
+    /// in [`InstanceExport::subagents`] with its record and the same data, recursively. It
+    /// serializes to JSON. Files a plugin keeps outside the store, such as a sandbox
+    /// workspace, are not included.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] if the store cannot be read.
+    pub async fn export_instance(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Option<InstanceExport>, RuntimeError> {
+        Ok(self
+            .inner()
+            .store
+            .export_instance(instance_id, now_epoch_ms())
+            .await?)
+    }
+}

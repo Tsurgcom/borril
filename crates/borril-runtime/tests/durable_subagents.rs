@@ -330,6 +330,7 @@ async fn a_stopped_subagent_resumes_with_its_history() {
     let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
     let rt = gated_runtime(store, router.clone(), probes.clone(), entered_tx).await;
     let parent = InstanceId::new("boss", "alice");
+    rt.prewarm(&parent).await.unwrap();
     let session = rt.session("boss", "alice");
 
     let spawner = rt.clone();
@@ -424,6 +425,7 @@ async fn a_restart_reattaches_to_the_subagent_without_repeating_its_tools() {
         entered_tx.clone(),
     )
     .await;
+    first.prewarm(&parent).await.unwrap();
     let spawner = first.clone();
     let ctx = parent_ctx(&parent, "c_spawn");
     let spawn = tokio::spawn(async move { spawner.spawn_subagent(&ctx, dig()).await });
@@ -835,6 +837,7 @@ async fn a_run_cut_off_by_a_crash_reads_as_stopped_and_resumes_once_its_lease_ex
     let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
     let rt = gated_runtime(store.clone(), router.clone(), probes.clone(), entered_tx).await;
     let parent = InstanceId::new("boss", "alice");
+    rt.prewarm(&parent).await.unwrap();
     let session = rt.session("boss", "alice");
 
     let spawner = rt.clone();
@@ -906,6 +909,7 @@ async fn nested_subagents_progress_when_every_fanout_slot_is_taken() {
         .await
         .unwrap();
     let parent = InstanceId::new("boss", "alice");
+    rt.prewarm(&parent).await.unwrap();
     let results = tokio::time::timeout(
         Duration::from_secs(10),
         rt.spawn_subagent_batch(

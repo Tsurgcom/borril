@@ -919,6 +919,46 @@ fn removing_a_workspace_waits_for_its_lease() {
 }
 
 #[tokio::test]
+async fn deleting_an_instance_removes_its_workspace() {
+    let root = TempRoot::new();
+    let sandbox = SandboxPlugin::new(root.path());
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            calls_turn(&[(
+                "w",
+                "write_file",
+                json!({"path": "diary.txt", "content": "private"}),
+            )]),
+            done_turn(),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider)
+        .plugin(sandbox.clone())
+        .agent(
+            AgentDef::new("coder")
+                .model("mock/demo-1")
+                .plugin("sandbox"),
+        )
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("coder", "ida");
+    let other = InstanceId::new("coder", "jo");
+    drop(sandbox.lease_workspace(&other).unwrap());
+    session.run("write it").await.unwrap();
+    let workspace = sandbox.workspace_dir(session.instance_id());
+    assert!(workspace.join("diary.txt").exists());
+
+    session.delete().await.unwrap();
+    assert!(!workspace.exists());
+    assert!(sandbox.workspace_dir(&other).exists());
+    session.delete().await.unwrap();
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn templates_choose_the_network_by_enabling_a_variant() {
     let root = TempRoot::new();
     let provider = Arc::new(ScriptedProvider::new(

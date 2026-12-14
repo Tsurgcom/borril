@@ -3,7 +3,7 @@ use crate::runtime::{BorrilRuntime, RuntimeError};
 use crate::skills::{FileSkillCatalog, SkillResources, skill_resources_from_text};
 use crate::tools::ToolHandler;
 use crate::typed_tool::{ApprovalPolicy, Tool, tool_spec_of};
-use borril_kernel::{SkillSummary, ToolSpec};
+use borril_kernel::{InstanceId, SkillSummary, ToolSpec};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -77,6 +77,26 @@ pub trait Plugin: Send + Sync + 'static {
     /// Called once, when the plugin is registered. Errors from registrar methods that
     /// validate their input are reported when the runtime loads the plugin.
     fn register(&self, plugin: &mut PluginRegistrar);
+
+    /// Removes what the plugin keeps outside the store for an instance whose data is deleted.
+    ///
+    /// [`BorrilRuntime::delete_instance`] calls it on every registered plugin for the instance
+    /// and for each subagent instance below it, after they have stopped and before their
+    /// stored data is removed. A retried deletion calls it again, so it must succeed when
+    /// there is nothing left to remove. It runs on a blocking thread and may do file system
+    /// work. Does nothing by default.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the data can't be removed. The deletion then fails with
+    /// [`RuntimeError::PluginCleanup`], leaves the store untouched, and can be retried.
+    fn on_instance_deleted(
+        &self,
+        instance: &InstanceId,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _ = instance;
+        Ok(())
+    }
 }
 
 type TypedFactory = Box<dyn FnOnce(&BorrilRuntime) -> Arc<dyn ToolHandler> + Send>;
@@ -251,7 +271,7 @@ pub(crate) struct LoadedPlugin {
     pub(crate) pinned_skills: Vec<SkillSummary>,
     pub(crate) skill_resources: SkillResources,
     pub(crate) hooks: Option<Arc<dyn HookHandler>>,
-    _plugin: Arc<dyn Plugin>,
+    pub(crate) plugin: Arc<dyn Plugin>,
 }
 
 pub(crate) fn valid_plugin_name(name: &str) -> bool {
@@ -354,7 +374,7 @@ pub(crate) fn load_plugin(
         pinned_skills,
         skill_resources: registrar.skill_resources,
         hooks,
-        _plugin: plugin,
+        plugin,
     })
 }
 

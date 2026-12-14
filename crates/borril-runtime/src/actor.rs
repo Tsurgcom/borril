@@ -475,6 +475,7 @@ pub struct ResidentEntry {
     pub(crate) timezone: Arc<StdMutex<Option<String>>>,
     pub(crate) template_generation: u64,
     pub(crate) pinned_tools: PinnedTools,
+    pub(crate) stopped: CancellationToken,
 }
 
 pub struct ActorHandles {
@@ -4531,6 +4532,7 @@ fn spawn_background_review(
     let prompt_cache_key = state.id.canonical();
     let provider = handles.provider.clone();
     let store = handles.store.clone();
+    let weak_runtime = handles.runtime.clone();
     let runtime = handles.runtime.upgrade();
 
     let fut = async move {
@@ -4620,7 +4622,21 @@ fn spawn_background_review(
                 last_cited_at_ms: None,
                 created_at_ms: now_epoch_ms(),
             };
-            let _ = store.vault_insert(&entry).await;
+            match weak_runtime.upgrade() {
+                Some(rt) => {
+                    let _ = rt
+                        .admitted(&instance_id, || async {
+                            if !cancel.is_cancelled() {
+                                store.vault_insert(&entry).await?;
+                            }
+                            Ok(())
+                        })
+                        .await;
+                }
+                None => {
+                    let _ = store.vault_insert(&entry).await;
+                }
+            }
         }
     };
 

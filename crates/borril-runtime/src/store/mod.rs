@@ -515,6 +515,84 @@ pub struct SubagentSeed {
     pub tainted: bool,
 }
 
+/// What [`BorrilStore::delete_instance`] removed for an instance and the subagents it ran.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceDeletion {
+    /// Canonical ID of the deleted instance, `template_id:key`.
+    pub instance_id: String,
+    /// Whether the store held anything for the instance before the deletion.
+    pub existed: bool,
+    /// Conversation history entries removed.
+    pub history_entries: u64,
+    /// Mailbox messages removed, whether queued, running or done.
+    pub messages: u64,
+    /// Durable host events removed.
+    pub events: u64,
+    /// Vault memories removed, together with their search index rows.
+    pub vault_entries: u64,
+    /// Artifacts removed.
+    pub artifacts: u64,
+    /// Trace records removed.
+    pub traces: u64,
+    /// Schedules removed, including proactive ones.
+    pub schedules: u64,
+    /// Canonical IDs of the subagent instances removed with it, at any depth.
+    pub subagents: Vec<String>,
+}
+
+/// The stored state of an instance, as part of an [`InstanceExport`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExportedInstanceState {
+    pub lifecycle: String,
+    pub core_profile: CoreProfile,
+    pub compaction_summary: Option<String>,
+    pub host_truth: Value,
+    pub suspended: Option<Value>,
+    pub timezone: Option<String>,
+    pub last_active_at_ms: u64,
+    pub last_message_at_ms: Option<u64>,
+    pub updated_at_ms: u64,
+}
+
+/// A mailbox message, as part of an [`InstanceExport`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExportedMessage {
+    pub status: String,
+    pub attempts: u32,
+    pub envelope: Envelope,
+    pub created_at_ms: u64,
+}
+
+/// A subagent an exported instance spawned, as part of an [`InstanceExport`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExportedSubagent {
+    /// The subagent's record, with its task and last outcome.
+    pub record: SubagentRecord,
+    /// Everything stored for the subagent's own instance, including its own subagents.
+    pub export: InstanceExport,
+}
+
+/// Everything the store holds for an instance and the subagents it ran, for a user's data request.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InstanceExport {
+    pub instance_id: String,
+    pub template_id: String,
+    pub key: String,
+    pub exported_at_ms: u64,
+    /// The instance's own state, or `None` when it has never run.
+    pub state: Option<ExportedInstanceState>,
+    pub history: Vec<FrameEntry>,
+    pub messages: Vec<ExportedMessage>,
+    pub events: Vec<DurableEventRecord>,
+    pub vault: Vec<VaultEntry>,
+    /// All schedules, including cancelled, finished and proactive ones.
+    pub schedules: Vec<Schedule>,
+    pub artifacts: Vec<ArtifactRecord>,
+    pub traces: Vec<TraceRecord>,
+    /// Subagents the instance spawned, each with its own data.
+    pub subagents: Vec<ExportedSubagent>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct InstanceListQuery {
     pub template_id: Option<String>,
@@ -864,6 +942,72 @@ pub trait BorrilStore: Send + Sync {
         Ok(false)
     }
 
+    /// Removes everything stored for an instance and the subagents it ran, in one transaction.
+    ///
+    /// Idempotent: deleting an instance with nothing stored returns a deletion with `existed`
+    /// set to `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AlreadyLeased`] while another owner than `owner_boot_id` holds a
+    /// live lease on the instance, and [`StoreError`] when the store cannot be written.
+    async fn delete_instance(
+        &self,
+        _instance_id: &InstanceId,
+        _owner_boot_id: &str,
+        _now_ms: u64,
+    ) -> Result<InstanceDeletion, StoreError> {
+        Err(StoreError::Db(
+            "this store does not support deleting instances".into(),
+        ))
+    }
+
+    /// Returns everything stored for an instance and the subagents it ran, or `None` when
+    /// nothing is stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn export_instance(
+        &self,
+        _instance_id: &InstanceId,
+        _now_ms: u64,
+    ) -> Result<Option<InstanceExport>, StoreError> {
+        Err(StoreError::Db(
+            "this store does not support exporting instances".into(),
+        ))
+    }
+
+    /// Lists the instances with anything stored under `key`, in any template.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn instances_with_key(&self, _key: &str) -> Result<Vec<InstanceId>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Lists the subagent instances below an instance at any depth, parents before children.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn subagent_tree(
+        &self,
+        _instance_id: &InstanceId,
+    ) -> Result<Vec<InstanceId>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Returns whether the store holds the instance or a queued message for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn instance_exists(&self, _instance_id: &InstanceId) -> Result<bool, StoreError> {
+        Ok(true)
+    }
+
     async fn rearm_failed_schedule(
         &self,
         _schedule_id: &str,
@@ -881,8 +1025,9 @@ pub trait BorrilStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] when the store cannot write, or when the subagent ID belongs to
-    /// another parent or names an instance that is not a subagent.
+    /// Returns [`StoreError`] when the store cannot write, when the parent instance does not
+    /// exist (so a spawn cannot outlive the parent's deletion), or when the subagent ID belongs
+    /// to another parent or names an instance that is not a subagent.
     async fn create_subagent(
         &self,
         _record: &SubagentRecord,

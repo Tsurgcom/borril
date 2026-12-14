@@ -1,9 +1,12 @@
+mod erasure;
+
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
-    DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceInspection,
-    InstanceListQuery, MetricsGroup, MetricsQuery, MetricsSummary, QueuedMailboxItem,
-    RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind, SqliteOptions, SqliteSynchronous,
-    StoreError, SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
+    DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
+    InstanceExport, InstanceInspection, InstanceListQuery, MetricsGroup, MetricsQuery,
+    MetricsSummary, QueuedMailboxItem, RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind,
+    SqliteOptions, SqliteSynchronous, StoreError, SubagentRecord, SubagentSeed, SubagentStatus,
+    TraceQuery, TraceRecord, VaultEntry,
 };
 use async_trait::async_trait;
 use borril_kernel::{
@@ -3373,6 +3376,66 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
+    async fn delete_instance(
+        &self,
+        instance_id: &InstanceId,
+        owner_boot_id: &str,
+        now_ms: u64,
+    ) -> Result<InstanceDeletion, StoreError> {
+        let id_str = instance_id.canonical();
+        let owner_boot_id = owner_boot_id.to_string();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let deletion = erasure::delete_instance(&tx, &id_str, &owner_boot_id, now_ms)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(deletion)
+        })
+        .await
+    }
+
+    async fn export_instance(
+        &self,
+        instance_id: &InstanceId,
+        now_ms: u64,
+    ) -> Result<Option<InstanceExport>, StoreError> {
+        let id = instance_id.clone();
+        self.run_blocking(move |conn| {
+            let tx = conn.transaction().map_err(map_sql_err)?;
+            let export = erasure::export_instance(&tx, &id, now_ms)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(export)
+        })
+        .await
+    }
+
+    async fn instances_with_key(&self, key: &str) -> Result<Vec<InstanceId>, StoreError> {
+        let key = key.to_string();
+        self.run_blocking(move |conn| erasure::instances_with_key(conn, &key))
+            .await
+    }
+
+    async fn subagent_tree(&self, instance_id: &InstanceId) -> Result<Vec<InstanceId>, StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            Ok(erasure::subagent_tree(conn, &id_str)?
+                .into_iter()
+                .filter_map(|id| {
+                    id.split_once(':')
+                        .map(|(template_id, key)| InstanceId::new(template_id, key))
+                })
+                .collect())
+        })
+        .await
+    }
+
+    async fn instance_exists(&self, instance_id: &InstanceId) -> Result<bool, StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| erasure::instance_exists(conn, &id_str))
+            .await
+    }
+
     async fn get_schedule(&self, schedule_id: &str) -> Result<Option<Schedule>, StoreError> {
         let schedule_id = schedule_id.to_string();
         self.run_blocking(move |conn| {
@@ -3485,6 +3548,19 @@ impl BorrilStore for SqliteStore {
                     )));
                 }
                 return Ok((existing, false));
+            }
+            let parent_exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM instances WHERE instance_id = ?1)",
+                    params![record.parent_id],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            if !parent_exists {
+                return Err(StoreError::Db(format!(
+                    "parent instance '{}' does not exist",
+                    record.parent_id
+                )));
             }
             let id_str = record.instance_id().canonical();
             let taken: bool = tx
@@ -4886,6 +4962,16 @@ mod tests {
 
         let parent = InstanceId::new("boss", "alice");
         let record = subagent_record("sub_a", &parent);
+        assert!(
+            store
+                .create_subagent(&record, &SubagentSeed::default())
+                .await
+                .is_err()
+        );
+        store
+            .claim_and_hydrate(&parent, "boot", 1_000, 1)
+            .await
+            .unwrap();
         let seed = SubagentSeed {
             frame_entries: vec![timed_entry(1, 5, true), timed_entry(2, 6, false)],
             host_truth_baseline: json!({}),
@@ -4973,6 +5059,298 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    const ERASED_TABLES: [&str; 9] = [
+        "instances",
+        "frame_entries",
+        "mailbox",
+        "durable_events",
+        "vault_entries",
+        "artifacts",
+        "traces",
+        "schedules",
+        "subagents",
+    ];
+
+    async fn table_counts(store: &SqliteStore) -> Vec<(&'static str, i64)> {
+        store
+            .run_blocking(|conn| {
+                ERASED_TABLES
+                    .iter()
+                    .map(|table| {
+                        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                            .map(|n| (*table, n))
+                            .map_err(map_sql_err)
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn fts_hits(store: &SqliteStore, word: &str) -> i64 {
+        let word = word.to_string();
+        store
+            .run_blocking(move |conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM vault_fts WHERE vault_fts MATCH ?1",
+                    params![word],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn seed_user(store: &SqliteStore, key: &str) -> (InstanceId, Vec<InstanceId>) {
+        let root = InstanceId::new("boss", key);
+        let root_str = root.canonical();
+        store
+            .claim_and_hydrate(&root, "boot", 1_000, 1)
+            .await
+            .unwrap();
+        let r = root_str.clone();
+        store
+            .run_blocking(move |conn| {
+                conn.execute(
+                    "INSERT INTO frame_entries
+                     (instance_id, seq, turn_id, kind_json, metadata_json, created_at_ms)
+                     VALUES (?1, 1, 't1', ?2, '{}', 1)",
+                    params![
+                        r,
+                        serde_json::to_string(&timed_entry(1, 1, true).kind).unwrap()
+                    ],
+                )
+                .map_err(map_sql_err)?;
+                conn.execute(
+                    "INSERT INTO durable_events
+                     (instance_id, event_seq, turn_id, event_json, created_at_ms)
+                     VALUES (?1, 1, 't1', ?2, 1)",
+                    params![
+                        r,
+                        serde_json::to_string(&HostEvent::TurnStarted {
+                            turn_id: "t1".into(),
+                            port_id: "ask".into(),
+                        })
+                        .unwrap()
+                    ],
+                )
+                .map_err(map_sql_err)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store
+            .enqueue_mailbox(&root, &sample_envelope("t2", 2), None)
+            .await
+            .unwrap();
+        store
+            .vault_insert(&VaultEntry {
+                id: format!("v_{key}"),
+                namespace: format!("vault:{root_str}"),
+                category: "fact".into(),
+                content: format!("{key} likes marmalade{key}"),
+                source_turn_id: "t1".into(),
+                confidence: 1.0,
+                citation_count: 0,
+                last_cited_at_ms: None,
+                created_at_ms: 1,
+            })
+            .await
+            .unwrap();
+        store
+            .create_schedule(
+                &Schedule {
+                    schedule_id: format!("sch_{key}"),
+                    instance_id: root_str.clone(),
+                    kind: ScheduleKind::Once,
+                    next_fire_at_ms: Some(5_000),
+                    interval_ms: None,
+                    port_id: "ask".into(),
+                    message: json!({ "message": "wake" }),
+                    created_by: ScheduleCreator::Agent,
+                    fire_count: 0,
+                    last_dispatch_id: None,
+                    cancelled_at_ms: None,
+                    created_at_ms: 1,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let child = subagent_record(&format!("sub_{key}"), &root);
+        let seed = SubagentSeed {
+            frame_entries: vec![timed_entry(1, 5, true)],
+            host_truth_baseline: json!({}),
+            ..Default::default()
+        };
+        store.create_subagent(&child, &seed).await.unwrap();
+        let child_id = child.instance_id();
+        let mut grandchild = subagent_record(&format!("sub_{key}_deep"), &child_id);
+        grandchild.root_id = root_str.clone();
+        grandchild.depth = 2;
+        grandchild.status = SubagentStatus::Waiting;
+        store
+            .create_subagent(&grandchild, &SubagentSeed::default())
+            .await
+            .unwrap();
+        let grandchild_id = grandchild.instance_id();
+        for (id, artifact) in [(&root, "a"), (&child_id, "b"), (&grandchild_id, "c")] {
+            store
+                .store_artifact(&ArtifactRecord {
+                    artifact_id: format!("art_{key}_{artifact}"),
+                    instance_id: id.canonical(),
+                    turn_id: "t1".into(),
+                    bookmark_key: None,
+                    content_type: "text/plain".into(),
+                    byte_len: 3,
+                    sha256: "abc".into(),
+                    content: "abc".into(),
+                    created_at_ms: 1,
+                })
+                .await
+                .unwrap();
+            store
+                .append_trace(&TraceRecord {
+                    id: 0,
+                    instance_id: id.canonical(),
+                    turn_id: "t1".into(),
+                    root_turn_id: "t1".into(),
+                    step_index: 0,
+                    event_type: "model_call".into(),
+                    provider: None,
+                    model: None,
+                    tokens_in: 1,
+                    tokens_cached: 0,
+                    tokens_cache_write: 0,
+                    tokens_out: 1,
+                    tokens_reasoning: 0,
+                    cost_microdollars: 0,
+                    latency_ms: 1,
+                    payload: json!({}),
+                    created_at_ms: 1,
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .enqueue_mailbox(&grandchild_id, &sample_envelope("t3", 3), None)
+            .await
+            .unwrap();
+        (root, vec![child_id, grandchild_id])
+    }
+
+    #[tokio::test]
+    async fn deleting_an_instance_removes_its_subagent_tree_and_recall_and_nothing_else() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (bob, _) = seed_user(&store, "bob").await;
+        let only_bob = table_counts(&store).await;
+        let (alice, subagents) = seed_user(&store, "alice").await;
+        assert_eq!(fts_hits(&store, "marmaladealice").await, 1);
+
+        let export = store.export_instance(&alice, 9).await.unwrap().unwrap();
+        assert_eq!(export.history.len(), 1);
+        assert_eq!(export.messages.len(), 1);
+        assert_eq!(export.events.len(), 1);
+        assert_eq!(export.vault.len(), 1);
+        assert_eq!(export.schedules.len(), 1);
+        assert_eq!(export.artifacts.len(), 1);
+        assert_eq!(export.traces.len(), 1);
+        assert!(export.state.is_some());
+        assert_eq!(export.subagents.len(), 1);
+        let child = &export.subagents[0];
+        assert_eq!(child.record.subagent_id, "sub_alice");
+        assert_eq!(child.export.history.len(), 1);
+        assert_eq!(child.export.subagents.len(), 1);
+        let deep = &child.export.subagents[0];
+        assert_eq!(deep.record.status, SubagentStatus::Waiting);
+        assert_eq!(deep.export.messages.len(), 1);
+        assert!(serde_json::to_value(&export).is_ok());
+
+        assert_eq!(
+            store.subagent_tree(&alice).await.unwrap(),
+            subagents.clone()
+        );
+        assert_eq!(
+            store.instances_with_key("alice").await.unwrap(),
+            vec![alice.clone()]
+        );
+
+        store
+            .claim_and_hydrate(&subagents[1], "other-boot", 60_000, 10)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.delete_instance(&alice, "boot", 20).await,
+            Err(StoreError::AlreadyLeased { instance_id }) if instance_id == subagents[1].canonical()
+        ));
+        assert_eq!(store.subagent_tree(&alice).await.unwrap().len(), 2);
+
+        let deleted = store.delete_instance(&alice, "boot", 70_000).await.unwrap();
+        assert!(deleted.existed);
+        assert_eq!(
+            deleted.subagents,
+            subagents
+                .iter()
+                .map(InstanceId::canonical)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(deleted.history_entries, 2);
+        assert_eq!(deleted.messages, 2);
+        assert_eq!(deleted.vault_entries, 1);
+        assert_eq!(deleted.artifacts, 3);
+        assert_eq!(deleted.traces, 3);
+        assert_eq!(deleted.schedules, 1);
+        assert_eq!(table_counts(&store).await, only_bob);
+        assert_eq!(fts_hits(&store, "marmaladealice").await, 0);
+        assert_eq!(fts_hits(&store, "marmaladebob").await, 1);
+        assert!(store.export_instance(&alice, 9).await.unwrap().is_none());
+        assert!(store.export_instance(&bob, 9).await.unwrap().is_some());
+        assert!(store.instances_with_key("alice").await.unwrap().is_empty());
+        assert!(
+            store
+                .take_due_schedules(u64::MAX / 2, 10)
+                .await
+                .unwrap()
+                .iter()
+                .all(|due| due.instance_id == bob)
+        );
+
+        let again = store.delete_instance(&alice, "boot", 70_000).await.unwrap();
+        assert!(!again.existed);
+        assert!(again.subagents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_subagent_is_not_recorded_once_its_parent_is_deleted() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let parent = InstanceId::new("boss", "carol");
+        store
+            .claim_and_hydrate(&parent, "boot", 1_000, 1)
+            .await
+            .unwrap();
+        store.delete_instance(&parent, "boot", 2).await.unwrap();
+        assert!(
+            store
+                .create_subagent(
+                    &subagent_record("sub_late", &parent),
+                    &SubagentSeed::default()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            table_counts(&store)
+                .await
+                .iter()
+                .map(|(_, n)| n)
+                .sum::<i64>(),
+            0
         );
     }
 }

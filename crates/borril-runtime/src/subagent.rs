@@ -779,6 +779,14 @@ impl RuntimeInner {
                 run.record.subagent_id
             )));
         }
+        let owners = [
+            run.record.instance_id().canonical(),
+            run.record.parent_id.clone(),
+            run.driver.root_instance_id.canonical(),
+        ];
+        if let Some(deleting) = owners.into_iter().find(|id| self.deleting_canonical(id)) {
+            return Err(RuntimeError::Deleting(deleting));
+        }
         map.insert(
             key.clone(),
             ActiveSubagentEntry {
@@ -1062,7 +1070,8 @@ impl BorrilRuntime {
     ///
     /// Returns [`RuntimeError::SubagentNotAllowed`] when the caller's template doesn't allow the
     /// child template, [`RuntimeError::SubagentDepthExceeded`] past the depth limit, and
-    /// [`RuntimeError::Store`] when the record can't be written.
+    /// [`RuntimeError::Store`] when the record can't be written, including when the caller's
+    /// instance does not exist in the store.
     pub async fn spawn_subagent(
         &self,
         parent_ctx: &ActorContext,

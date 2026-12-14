@@ -1710,6 +1710,7 @@ async fn m8_subagent_fanout_cap_and_hitl_proxy_timeout() {
         })
         .collect();
 
+    rt.prewarm(&parent_ctx.instance_id).await.unwrap();
     let results = rt
         .spawn_subagent_batch(&parent_ctx, reqs, Duration::from_millis(10))
         .await
@@ -2196,6 +2197,7 @@ async fn c3_and_m9_virtual_time_tool_timeout_and_cancel_scope_tree_vs_turn() {
         cancel: CancellationToken::new(),
     };
 
+    rt2.prewarm(&root_id).await.unwrap();
     let rt_spawn = rt2.clone();
     let child_handle = tokio::spawn(async move {
         rt_spawn

@@ -225,7 +225,11 @@ impl BorrilRuntime {
             cancelled_at_ms: None,
             created_at_ms: now_epoch_ms(),
         };
-        self.store().create_schedule(&record, None, None).await?;
+        self.inner()
+            .admitted(instance_id, || async {
+                Ok(self.store().create_schedule(&record, None, None).await?)
+            })
+            .await?;
         Ok(record)
     }
 
@@ -301,13 +305,29 @@ async fn deliver_firing(inner: &std::sync::Arc<RuntimeInner>, firing: DueSchedul
         host_truth: None,
         timestamp_ms: now_epoch_ms(),
     };
-    match inner
-        .store
-        .enqueue_mailbox(&firing.instance_id, &envelope, Some(&firing.dispatch_id))
-        .await
-    {
+    let enqueued = inner
+        .admitted(&firing.instance_id, || async {
+            if inner
+                .store
+                .get_schedule(&firing.schedule_id)
+                .await?
+                .is_none()
+            {
+                return Err(RuntimeError::NotFound(firing.instance_id.canonical()));
+            }
+            Ok(inner
+                .store
+                .enqueue_mailbox(&firing.instance_id, &envelope, Some(&firing.dispatch_id))
+                .await?)
+        })
+        .await;
+    match enqueued {
         Ok(_) => {}
-        Err(StoreError::IdempotencyConflict { .. }) => {
+        Err(RuntimeError::Deleting(_) | RuntimeError::NotFound(_)) => {
+            tracing::debug!(schedule_id = %firing.schedule_id, "schedule firing dropped for a deleted instance");
+            return false;
+        }
+        Err(RuntimeError::Store(StoreError::IdempotencyConflict { .. })) => {
             tracing::warn!(
                 schedule_id = %firing.schedule_id,
                 dispatch_id = %firing.dispatch_id,

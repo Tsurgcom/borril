@@ -263,8 +263,10 @@ impl SandboxPlugin {
 
     /// Removes an instance's workspace and returns whether it existed.
     ///
-    /// Waits for calls that are using it to finish. Use it when the host deletes a user's
-    /// data. Call it from a blocking context, such as `tokio::task::spawn_blocking`.
+    /// Waits for calls that are using it to finish.
+    /// [`BorrilRuntime::delete_instance`](borril_runtime::BorrilRuntime::delete_instance) calls
+    /// it for every instance it deletes. Call it from a blocking context, such as
+    /// `tokio::task::spawn_blocking`.
     ///
     /// # Errors
     ///
@@ -315,6 +317,14 @@ impl Plugin for SandboxPlugin {
         } else {
             "A private workspace per agent, with file tools and bash in a bubblewrap sandbox."
         }
+    }
+
+    fn on_instance_deleted(
+        &self,
+        instance: &InstanceId,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.remove_workspace(instance)?;
+        Ok(())
     }
 
     fn register(&self, plugin: &mut PluginRegistrar) {
