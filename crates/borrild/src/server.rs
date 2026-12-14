@@ -22,7 +22,7 @@ use borril_runtime::skills::{
 };
 use borril_runtime::{
     BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, NewSchedule, Plugin,
-    PluginRegistrar, ProactiveEvent, ProactiveOutcome, RuntimeError, SequencedHostEvent,
+    PluginRegistrar, ProactiveEvent, ProactiveEventRecord, RuntimeError, SequencedHostEvent,
     StoreError, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry, canonical_timezone,
     is_proactive_turn, scheduling_tool_specs, subagent_tool_specs,
 };
@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, mpsc};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
@@ -379,6 +379,8 @@ pub struct DaemonState {
     mounts: RwLock<HashMap<String, RegisteredMount>>,
     subscriptions: RwLock<HashMap<String, (u64, CancellationToken)>>,
     registry_writes: Mutex<()>,
+    proactive_cursors: Mutex<HashMap<String, u64>>,
+    proactive_wake: Notify,
     #[doc(hidden)]
     pub registry_write_pause: crate::bridge::TestPause,
 }
@@ -411,6 +413,8 @@ impl DaemonState {
             mounts: RwLock::new(HashMap::new()),
             subscriptions: RwLock::new(HashMap::new()),
             registry_writes: Mutex::new(()),
+            proactive_cursors: Mutex::new(HashMap::new()),
+            proactive_wake: Notify::new(),
             registry_write_pause: Default::default(),
         }
     }
@@ -989,6 +993,8 @@ struct HelloParams {
     takeover: bool,
     #[serde(default)]
     capabilities: ClientCapabilities,
+    #[serde(default)]
+    proactive_cursors: HashMap<String, u64>,
 }
 
 async fn handle_hello(
@@ -1010,6 +1016,10 @@ async fn handle_hello(
         (None, Some(true)) => "observer",
         (None, Some(false)) | (None, None) => "host",
     };
+
+    if effective_role == "host" && !p.proactive_cursors.is_empty() {
+        rewind_proactive_cursors(state, p.proactive_cursors).await;
+    }
 
     let role = match effective_role {
         "host" => {
@@ -1865,6 +1875,7 @@ async fn record_template_owner(
         .hub
         .record_template_owner(template_id.to_string(), generation, &live, tools, owner)
         .await;
+    state.proactive_wake.notify_one();
 }
 
 async fn handle_register_template(
@@ -4427,6 +4438,9 @@ fn format_host_event_fields(
     }
 }
 
+const PROACTIVE_PUMP_PAGE: usize = 256;
+const PROACTIVE_PUMP_TICK: Duration = Duration::from_secs(1);
+
 pub(crate) fn spawn_proactive_forwarder(state: &Arc<DaemonState>) {
     let mut feed = state.runtime.subscribe_proactive();
     let shutdown = state.daemon_shutdown.clone();
@@ -4444,69 +4458,182 @@ pub(crate) fn spawn_proactive_forwarder(state: &Arc<DaemonState>) {
             let Some(state) = weak.upgrade() else {
                 break;
             };
-            forward_proactive_event(&state, event).await;
+            match event {
+                ProactiveEvent::TurnStarted {
+                    instance_id,
+                    turn_id,
+                } => forward_proactive_turn_started(&state, &instance_id, turn_id).await,
+                _ => state.proactive_wake.notify_one(),
+            }
+        }
+    });
+    let shutdown = state.daemon_shutdown.clone();
+    let weak = Arc::downgrade(state);
+    state.tasks.spawn(async move {
+        let mut last_head = None;
+        loop {
+            let Some(state) = weak.upgrade() else {
+                break;
+            };
+            let woken = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                () = state.proactive_wake.notified() => true,
+                () = tokio::time::sleep(PROACTIVE_PUMP_TICK) => false,
+            };
+            let head = match state.runtime.event_log_head().await {
+                Ok(head) => head,
+                Err(error) => {
+                    eprintln!("borrild warning: proactive events not read: {error}");
+                    continue;
+                }
+            };
+            if woken || last_head != Some(head) {
+                pump_proactive_events(&state, head).await;
+                last_head = Some(head);
+            }
         }
     });
 }
 
-async fn forward_proactive_event(state: &DaemonState, event: ProactiveEvent) {
-    let instance_id = event.instance_id().clone();
-    let canonical = instance_id.canonical();
-    let (method, mut payload) = match event {
-        ProactiveEvent::Checked {
-            outcome: ProactiveOutcome::Failed { error },
-            ..
-        } => ("proactive.check_failed", json!({ "error": error })),
-        ProactiveEvent::Checked { .. } => return,
-        ProactiveEvent::TurnStarted { turn_id, .. } => {
-            ("proactive.turn_started", json!({ "turn_id": turn_id }))
+async fn rewind_proactive_cursors(state: &DaemonState, cursors: HashMap<String, u64>) {
+    let Ok(head) = state.runtime.event_log_head().await else {
+        return;
+    };
+    let mut known = state.proactive_cursors.lock().await;
+    for (template_id, cursor) in cursors {
+        known.insert(template_id, cursor.min(head));
+    }
+    state.proactive_wake.notify_one();
+}
+
+async fn pump_proactive_events(state: &DaemonState, head: u64) {
+    let boot = match state.runtime.proactive_boot_cursor().await {
+        Ok(boot) => boot,
+        Err(error) => {
+            eprintln!("borrild warning: proactive events not read: {error}");
+            return;
         }
-        ProactiveEvent::TurnSuspended {
+    };
+    let mut cursors = state.proactive_cursors.lock().await;
+    for template_id in state.hub.owned_templates().await {
+        let mut cursor = cursors.get(&template_id).copied().unwrap_or(boot);
+        if cursor >= head {
+            continue;
+        }
+        let Some(peer) = state.hub.resolve_template_owner_peer(&template_id).await else {
+            continue;
+        };
+        loop {
+            let page = match state
+                .runtime
+                .proactive_events_after(Some(&template_id), cursor, PROACTIVE_PUMP_PAGE)
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    eprintln!("borrild warning: proactive events not read: {error}");
+                    break;
+                }
+            };
+            let full = page.len() == PROACTIVE_PUMP_PAGE;
+            let mut delivered = true;
+            for entry in page {
+                let next = entry.cursor;
+                if let Some((method, payload)) = proactive_notification(state, entry).await
+                    && !state
+                        .hub
+                        .notify_peer_reliable(peer.conn_id, method, payload)
+                        .await
+                {
+                    delivered = false;
+                    break;
+                }
+                cursor = next;
+            }
+            if !delivered {
+                break;
+            }
+            if !full {
+                cursor = cursor.max(head);
+                break;
+            }
+        }
+        cursors.insert(template_id, cursor);
+    }
+}
+
+async fn proactive_notification(
+    state: &DaemonState,
+    entry: ProactiveEventRecord,
+) -> Option<(&'static str, Value)> {
+    let record = entry.record;
+    let (template_id, key) = record.instance_id.split_once(':')?;
+    let (method, mut payload) = match record.event {
+        HostEvent::ProactiveCheckFailed { check_id, error } => (
+            "proactive.check_failed",
+            json!({ "check_id": check_id, "error": error }),
+        ),
+        HostEvent::TurnSuspended {
             turn_id,
             interaction,
-            ..
         } => (
             "proactive.turn_suspended",
             json!({ "turn_id": turn_id, "interaction": interaction }),
         ),
-        ProactiveEvent::TurnFinished {
-            turn_id, outcome, ..
-        } => {
-            let model_info = state
-                .runtime
-                .template_primary_model(&instance_id.template_id)
-                .await;
+        HostEvent::TurnFinished { turn_id, outcome } => {
+            let model_info = state.runtime.template_primary_model(template_id).await;
             let (finished, mut fields) = format_host_event_fields(
-                &canonical,
+                &record.instance_id,
                 HostEvent::TurnFinished { turn_id, outcome },
-                0,
+                record.event_seq,
                 0,
                 model_info.as_ref(),
                 state.runtime.pricing(),
             );
             fields["outcome"] = json!(finished.trim_start_matches("turn."));
             if let Some(obj) = fields.as_object_mut() {
-                obj.remove("event_seq");
                 obj.remove("stream_seq");
             }
             ("proactive.turn_finished", fields)
         }
+        _ => return None,
     };
-    payload["instance_id"] = json!(canonical);
-    payload["template_id"] = json!(instance_id.template_id);
-    payload["key"] = json!(instance_id.key);
+    payload["instance_id"] = json!(record.instance_id);
+    payload["template_id"] = json!(template_id);
+    payload["key"] = json!(key);
+    payload["event_seq"] = json!(record.event_seq);
+    payload["cursor"] = json!(entry.cursor);
     payload["proactive"] = json!(true);
+    Some((method, payload))
+}
+
+async fn forward_proactive_turn_started(
+    state: &DaemonState,
+    instance_id: &InstanceId,
+    turn_id: String,
+) {
+    let canonical = instance_id.canonical();
+    let payload = json!({
+        "turn_id": turn_id,
+        "instance_id": canonical,
+        "template_id": instance_id.template_id,
+        "key": instance_id.key,
+        "proactive": true,
+    });
     let Ok(peer) = state
         .hub
         .resolve_template_peer(&instance_id.template_id)
         .await
     else {
-        eprintln!("borrild warning: no host is connected to receive {method} for {canonical}");
+        eprintln!(
+            "borrild warning: no host is connected to receive proactive.turn_started for {canonical}"
+        );
         return;
     };
     state
         .hub
-        .notify_peer_reliable(peer.conn_id, method, payload)
+        .notify_peer_reliable(peer.conn_id, "proactive.turn_started", payload)
         .await;
 }
 

@@ -401,7 +401,11 @@ impl Drop for ProactiveInFlight {
 }
 
 impl RuntimeInner {
-    pub(crate) async fn publish_recovered_proactive_turns(&self, after_cursor: u64) {
+    pub(crate) async fn publish_recovered_proactive_turns(
+        &self,
+        after_cursor: u64,
+        reaped: &[String],
+    ) {
         let mut cursor = after_cursor;
         loop {
             let page = match self
@@ -418,6 +422,9 @@ impl RuntimeInner {
             let full = page.len() == RECOVERY_PAGE_SIZE;
             for entry in page {
                 cursor = entry.cursor;
+                if !reaped.contains(&entry.record.instance_id) {
+                    continue;
+                }
                 let Some((template_id, key)) = entry.record.instance_id.split_once(':') else {
                     continue;
                 };

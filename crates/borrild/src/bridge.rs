@@ -308,6 +308,20 @@ impl PeerRpcHub {
         self.resolve_default_host_peer().await
     }
 
+    pub async fn owned_templates(&self) -> Vec<String> {
+        self.template_owners.read().await.keys().cloned().collect()
+    }
+
+    pub async fn resolve_template_owner_peer(&self, template_id: &str) -> Option<PeerConnection> {
+        let owner = self
+            .template_owners
+            .read()
+            .await
+            .get(template_id)
+            .cloned()?;
+        self.resolve_owner_peer(&owner).await.ok()
+    }
+
     pub async fn record_gate_owner(&self, gate_key: String, owner: OwnerRef) {
         self.gate_owners.write().await.insert(gate_key, owner);
     }
@@ -473,22 +487,23 @@ impl PeerRpcHub {
         conn_id: u64,
         method: impl Into<String>,
         params: Value,
-    ) {
+    ) -> bool {
         let method = method.into();
         let peer = self.peers.read().await.get(&conn_id).cloned();
-        if let Some(conn) = peer {
-            if conn.opt_out_notifications.read().await.contains(&method) {
-                return;
-            }
-            let seq = conn.next_seq();
-            let _ = conn
-                .reliable_tx
-                .send(SequencedFrame {
-                    seq,
-                    frame: WireFrame::notification(method, params),
-                })
-                .await;
+        let Some(conn) = peer else {
+            return false;
+        };
+        if conn.opt_out_notifications.read().await.contains(&method) {
+            return true;
         }
+        let seq = conn.next_seq();
+        conn.reliable_tx
+            .send(SequencedFrame {
+                seq,
+                frame: WireFrame::notification(method, params),
+            })
+            .await
+            .is_ok()
     }
 
     pub async fn notify_peer_ephemeral(

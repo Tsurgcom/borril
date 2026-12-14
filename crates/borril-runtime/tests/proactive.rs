@@ -1,14 +1,15 @@
 use async_trait::async_trait;
 use borril_kernel::{
-    ActiveHours, ConcurrencyClass, Envelope, FrameEntryKind, HostEvent, InstanceId,
-    ProactiveSettings, ReasoningEffort, SenderRef, StopReason, TimeSettings, TokenUsage,
-    ToolExecutionOutcome, ToolSpec, TrustLevel, TurnOutcome,
+    ActiveHours, ConcurrencyClass, EntryMetadata, Envelope, FailureCode, FrameEntry,
+    FrameEntryKind, HostEvent, InstanceId, ProactiveSettings, ReasoningEffort, SenderRef,
+    StopReason, TimeSettings, TokenUsage, ToolExecutionOutcome, ToolSpec, TrustLevel, TurnOutcome,
 };
 use borril_providers::{CacheRetention, ProviderError, ProviderEvent, ScriptedProvider};
 use borril_runtime::{
-    ActorContext, AgentDef, BorrilRuntime, BorrilStore, MetricsQuery, ProactiveEvent,
-    ProactiveOutcome, ProactiveSkip, ProactiveSubscription, RetentionPolicy, Schedule, ScheduleAt,
-    ScheduleCreator, ScheduleKind, SqliteStore, ToolHandler, TraceQuery, is_proactive_turn,
+    ActorContext, AgentDef, BorrilRuntime, BorrilStore, MetricsQuery, OutputHygiene,
+    ProactiveEvent, ProactiveOutcome, ProactiveSkip, ProactiveSubscription, RetentionPolicy,
+    Schedule, ScheduleAt, ScheduleCreator, ScheduleKind, SqliteStore, ToolHandler, TraceQuery,
+    is_proactive_turn,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -660,7 +661,11 @@ async fn provider_failures_reach_the_host() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let provider = Arc::new(ScriptedProvider::new(
         "scripted",
-        vec![completed_turn("Hello."), failed_turn()],
+        vec![
+            completed_turn("Hello."),
+            failed_turn(),
+            completed_turn("Welcome back."),
+        ],
     ));
     let rt = build_runtime(
         store.clone(),
@@ -679,6 +684,116 @@ async fn provider_failures_reach_the_host() {
         other => panic!("expected the check to fail, got {other:?}"),
     }
     assert_eq!(user_inputs(&rt, &id).await.len(), 1);
+
+    let stored = rt
+        .events_since(&id, 0, 1_000)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|record| matches!(record.event, HostEvent::ProactiveCheckFailed { .. }))
+        .expect("the failed check is stored with the instance's events");
+    let HostEvent::ProactiveCheckFailed { check_id, error } = &stored.event else {
+        unreachable!();
+    };
+    assert!(error.contains("key revoked"), "{error}");
+    assert_eq!(&stored.turn_id, check_id);
+    let boot = rt.proactive_boot_cursor().await.unwrap();
+    let listed = rt
+        .proactive_events_after(Some("assistant"), boot, 10)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].record, stored);
+    assert!(
+        rt.proactive_events_after(Some("other"), boot, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    session.run("I'm back").await.unwrap();
+    assert_eq!(user_inputs(&rt, &id).await.len(), 2);
+    let after = rt.events_since(&id, stored.event_seq, 1_000).await.unwrap();
+    assert!(after.iter().any(|record| matches!(
+        &record.event,
+        HostEvent::TurnFinished {
+            outcome: TurnOutcome::Completed { .. },
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn recovery_reports_the_proactive_turns_it_ends() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let id = InstanceId::new("assistant", "hal");
+    let now = now_ms();
+    let turn_id = "turn_proactive_interrupted";
+    let envelope = Envelope {
+        turn_id: turn_id.into(),
+        port_id: "main".into(),
+        sender: SenderRef::Host,
+        payload: json!({"text": "Proactive check"}),
+        attachments: Vec::new(),
+        host_truth: None,
+        timestamp_ms: now,
+    };
+    store.enqueue_mailbox(&id, &envelope, None).await.unwrap();
+    let lease = store
+        .claim_and_hydrate(&id, "previous-boot", 60_000, now)
+        .await
+        .unwrap();
+    store
+        .pop_mailbox_fenced(&id, lease.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .append_frame_fenced(
+            &id,
+            lease.fence,
+            &[FrameEntry {
+                seq: 1,
+                turn_id: turn_id.into(),
+                kind: FrameEntryKind::AssistantToolCalls {
+                    text: None,
+                    calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
+                },
+                metadata: EntryMetadata::default(),
+            }],
+            &[],
+            None,
+            60_000,
+            now,
+        )
+        .await
+        .unwrap();
+    store
+        .renew_lease_fenced(&id, lease.fence, now - 1, now)
+        .await
+        .unwrap();
+
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    let mut feed = rt.subscribe_proactive();
+    assert_eq!(rt.reap_orphans_on_boot().await.unwrap(), [id.canonical()]);
+    match next_event(&mut feed).await {
+        ProactiveEvent::TurnFinished {
+            instance_id,
+            turn_id: ended,
+            outcome: TurnOutcome::Failed { code, .. },
+        } => {
+            assert_eq!(instance_id, id);
+            assert_eq!(ended, turn_id);
+            assert_eq!(code, FailureCode::RecoveryRequired);
+        }
+        other => panic!("expected the recovered turn to finish, got {other:?}"),
+    }
+    let boot = rt.proactive_boot_cursor().await.unwrap();
+    let listed = rt.proactive_events_after(None, boot, 10).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].record.turn_id, turn_id);
+    assert_eq!(rt.event_log_head().await.unwrap(), listed[0].cursor);
 }
 
 #[tokio::test]

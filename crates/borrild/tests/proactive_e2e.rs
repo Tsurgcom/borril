@@ -1,6 +1,9 @@
-use borril_kernel::{StopReason, TokenUsage};
+use borril_kernel::{
+    EntryMetadata, Envelope, FrameEntry, FrameEntryKind, InstanceId, SenderRef, StopReason,
+    TokenUsage,
+};
 use borril_providers::{ProviderError, ProviderEvent, ScriptedProvider};
-use borril_runtime::{BorrilRuntime, OutputHygiene, SqliteStore};
+use borril_runtime::{BorrilRuntime, BorrilStore, OutputHygiene, SqliteStore};
 use borrild::wire::{WireFrame, read_frame, write_frame};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -195,6 +198,8 @@ async fn proactive_turns_and_failures_reach_the_host_that_registered_the_templat
     assert_eq!(finished["outcome"], "completed");
     assert_eq!(finished["output"], "How did the move go?");
     assert_eq!(finished["proactive"], true);
+    let finished_cursor = finished["cursor"].as_u64().unwrap();
+    assert!(finished["event_seq"].as_u64().unwrap() > 0);
 
     let events = host
         .call(
@@ -222,6 +227,29 @@ async fn proactive_turns_and_failures_reach_the_host_that_registered_the_templat
     let note = host.notification("proactive.check_failed").await;
     assert_eq!(note["key"], "u1");
     assert!(note["error"].as_str().unwrap().contains("key revoked"));
+    assert!(note["cursor"].as_u64().unwrap() > finished_cursor);
+    let check_id = note["check_id"].as_str().unwrap();
+    let events = host
+        .call(
+            "instance.events_since",
+            json!({ "instance_id": "buddy:u1", "after_seq": 0 }),
+        )
+        .await
+        .unwrap();
+    let stored = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["turn_id"] == check_id)
+        .expect("the failed check is stored with the instance's events");
+    assert_eq!(stored["proactive"], true);
+    assert!(
+        stored["event"]["ProactiveCheckFailed"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("key revoked")
+    );
+    assert_eq!(stored["event_seq"], note["event_seq"]);
 
     let unknown = host
         .call(
@@ -230,6 +258,163 @@ async fn proactive_turns_and_failures_reach_the_host_that_registered_the_templat
         )
         .await;
     assert!(unknown.is_err());
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;
+}
+
+async fn connect(sock: &std::path::Path, cursors: Value) -> Host {
+    let (reader, writer) = UnixStream::connect(sock).await.unwrap().into_split();
+    let mut host = Host {
+        reader,
+        writer,
+        next_id: 0,
+        notifications: VecDeque::new(),
+    };
+    host.call(
+        "host.hello",
+        json!({
+            "protocol_version": "0.3",
+            "host_id": "late-host",
+            "role": "host",
+            "proactive_cursors": cursors,
+        }),
+    )
+    .await
+    .unwrap();
+    host.call(
+        "template.upsert",
+        json!({
+            "id": "buddy",
+            "model": "scripted/m1",
+            "time": { "proactive": { "instructions": "Check in." } },
+        }),
+    )
+    .await
+    .unwrap();
+    host
+}
+
+async fn leave_a_proactive_turn_interrupted(store: &SqliteStore, id: &InstanceId) {
+    let now = now_ms();
+    let turn_id = "turn_proactive_interrupted";
+    let envelope = Envelope {
+        turn_id: turn_id.into(),
+        port_id: "main".into(),
+        sender: SenderRef::Host,
+        payload: json!({"text": "Proactive check"}),
+        attachments: Vec::new(),
+        host_truth: None,
+        timestamp_ms: now,
+    };
+    store.enqueue_mailbox(id, &envelope, None).await.unwrap();
+    let lease = store
+        .claim_and_hydrate(id, "previous-boot", 60_000, now)
+        .await
+        .unwrap();
+    store
+        .pop_mailbox_fenced(id, lease.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .append_frame_fenced(
+            id,
+            lease.fence,
+            &[FrameEntry {
+                seq: 1,
+                turn_id: turn_id.into(),
+                kind: FrameEntryKind::AssistantToolCalls {
+                    text: None,
+                    calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
+                },
+                metadata: EntryMetadata::default(),
+            }],
+            &[],
+            None,
+            60_000,
+            now,
+        )
+        .await
+        .unwrap();
+    store
+        .renew_lease_fenced(id, lease.fence, now - 1, now)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stored_proactive_events_wait_for_a_host_and_replay_after_a_reconnect() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    leave_a_proactive_turn_interrupted(&store, &InstanceId::new("buddy", "u0")).await;
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![vec![ProviderEvent::Error(ProviderError::AuthFatal {
+            detail: "key revoked".into(),
+        })]],
+    ));
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(provider).await;
+    let checker = rt.clone();
+
+    let sock = std::env::temp_dir().join(format!("borrild_pro_{}.sock", Uuid::new_v4().simple()));
+    let shutdown = CancellationToken::new();
+    let daemon = tokio::spawn({
+        let sock = sock.clone();
+        let shutdown = shutdown.clone();
+        async move { borrild::run_daemon(rt, &sock, shutdown).await.unwrap() }
+    });
+    for _ in 0..80 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mut first = connect(&sock, json!({})).await;
+    let recovered = first.notification("proactive.turn_finished").await;
+    assert_eq!(recovered["key"], "u0");
+    assert_eq!(recovered["turn_id"], "turn_proactive_interrupted");
+    assert_eq!(recovered["outcome"], "failed");
+    assert_eq!(recovered["proactive"], true);
+    let recovered_cursor = recovered["cursor"].as_u64().unwrap();
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let failed = checker
+        .session("buddy", "u1")
+        .check_proactive()
+        .await
+        .unwrap();
+    assert!(matches!(
+        failed,
+        borril_runtime::ProactiveOutcome::Failed { .. }
+    ));
+
+    let mut late = connect(&sock, json!({})).await;
+    let note = late.notification("proactive.check_failed").await;
+    assert_eq!(note["key"], "u1");
+    assert!(note["error"].as_str().unwrap().contains("key revoked"));
+    let failed_cursor = note["cursor"].as_u64().unwrap();
+    assert!(failed_cursor > recovered_cursor);
+    assert!(
+        late.notifications
+            .iter()
+            .all(|(method, _)| method != "proactive.turn_finished")
+    );
+    drop(late);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut back = connect(&sock, json!({ "buddy": recovered_cursor })).await;
+    let replayed = back.notification("proactive.check_failed").await;
+    assert_eq!(replayed["cursor"], failed_cursor);
+    assert_eq!(replayed["check_id"], note["check_id"]);
+    assert!(
+        back.notifications
+            .iter()
+            .all(|(method, _)| method != "proactive.turn_finished")
+    );
 
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;

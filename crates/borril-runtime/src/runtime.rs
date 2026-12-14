@@ -1855,7 +1855,9 @@ impl BorrilRuntime {
             .reap_orphaned_leases(&self.inner.boot_id, now_epoch_ms())
             .await?;
         if !reaped.is_empty() {
-            self.inner.publish_recovered_proactive_turns(before).await;
+            self.inner
+                .publish_recovered_proactive_turns(before, &reaped)
+                .await;
         }
         Ok(reaped)
     }
