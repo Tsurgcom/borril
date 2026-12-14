@@ -1,57 +1,54 @@
-mod common;
-
-use common::tool_description;
-
 use borril_kernel::{StopReason, TokenUsage};
 use borril_providers::{AnthropicMessagesProvider, ModelProvider, ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-struct GetWeather;
-
-#[derive(Debug, Deserialize, JsonSchema)]
+/// Fetch current weather conditions for a city.
+#[derive(Deserialize, JsonSchema)]
 struct WeatherArgs {
-    #[schemars(description = tool_description("get_weather.city"))]
+    /// City name, e.g. "Paris" or "Tokyo".
     city: String,
+    /// Temperature unit; defaults to celsius.
     #[serde(default)]
-    #[schemars(description = tool_description("get_weather.unit"))]
-    unit: Option<String>,
+    unit: Unit,
 }
 
-#[async_trait]
-impl Tool for GetWeather {
-    type Args = WeatherArgs;
+#[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Unit {
+    #[default]
+    Celsius,
+    Fahrenheit,
+}
 
-    fn name(&self) -> &str {
-        "get_weather"
-    }
+#[derive(Serialize)]
+struct Weather {
+    city: String,
+    temperature: i32,
+    unit: Unit,
+    condition: &'static str,
+}
 
-    fn description(&self) -> &str {
-        tool_description("get_weather")
-    }
-
-    fn effect(&self) -> ToolEffect {
-        ToolEffect::ReadOnly
-    }
-
-    async fn call(&self, args: WeatherArgs, cx: ToolCx) -> Result<ToolOutput, ToolError> {
-        cx.progress
-            .send_text(format!("Looking up weather for {}...", args.city));
-        let unit = args.unit.as_deref().unwrap_or("celsius");
-        let (temp, condition) = match args.city.to_lowercase().as_str() {
-            "paris" => (18, "partly cloudy"),
-            "berlin" => (15, "crisp breeze"),
-            "tokyo" => (22, "clear skies"),
-            _ => (20, "mild"),
-        };
-        Ok(ToolOutput::json(json!({
-            "city": args.city,
-            "temperature": temp,
-            "unit": unit,
-            "condition": condition,
-        })))
-    }
+async fn get_weather(args: WeatherArgs, cx: ToolCx) -> Result<Weather, ToolError> {
+    cx.progress
+        .send_text(format!("Looking up weather for {}...", args.city));
+    let (celsius, condition) = match args.city.to_lowercase().as_str() {
+        "paris" => (18, "partly cloudy"),
+        "berlin" => (15, "crisp breeze"),
+        "tokyo" => (22, "clear skies"),
+        _ => (20, "mild"),
+    };
+    let temperature = match args.unit {
+        Unit::Celsius => celsius,
+        Unit::Fahrenheit => celsius * 9 / 5 + 32,
+    };
+    Ok(Weather {
+        city: args.city,
+        temperature,
+        unit: args.unit,
+        condition,
+    })
 }
 
 fn demo_provider() -> Arc<dyn ModelProvider> {
@@ -104,17 +101,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         (
             Arc::new(AnthropicMessagesProvider::from_env()?),
-            "anthropic/claude-sonnet-4-6",
+            "anthropic/claude-sonnet-5-5",
         )
     };
 
     let rt = BorrilRuntime::builder()
         .provider(provider)
-        .tool(GetWeather)
         .agent(
             AgentDef::new("assistant")
                 .model(model)
-                .tool("get_weather")
+                .with_tool(tool_fn("get_weather", get_weather))
                 .instructions("Always call get_weather before answering weather questions."),
         )
         .build()

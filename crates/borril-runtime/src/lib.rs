@@ -32,6 +32,7 @@ pub use compaction::{
 };
 pub use context::ActorContext;
 pub use events::{AgentEvent, GapChannel, SequencedAgentEvent, ToolProgress};
+pub use fn_tool::{FnTool, tool_fn};
 pub use hooks::{
     AfterCompactInput, AfterToolInput, BeforeCompactDecision, BeforeCompactInput,
     BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, HookHandler, OnYieldDecision,
@@ -66,4 +67,3 @@ pub use typed_tool::{
     ApprovalPolicy, IntoToolOutput, ProgressSink, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
     ToolRegistrationMeta, TypedToolAdapter, args_schema, tool_spec_of,
 };
-pub use fn_tool::{FnTool, tool_fn};

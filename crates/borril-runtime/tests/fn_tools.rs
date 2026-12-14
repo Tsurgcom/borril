@@ -92,12 +92,14 @@ fn tool_call_turn(calls: &[(&str, &str, Value)]) -> Vec<ProviderEvent> {
     let mut events: Vec<ProviderEvent> = calls
         .iter()
         .enumerate()
-        .map(|(index, (call_id, name, args))| ProviderEvent::ToolCallReady {
-            index,
-            call_id: (*call_id).into(),
-            name: (*name).into(),
-            args: args.clone(),
-        })
+        .map(
+            |(index, (call_id, name, args))| ProviderEvent::ToolCallReady {
+                index,
+                call_id: (*call_id).into(),
+                name: (*name).into(),
+                args: args.clone(),
+            },
+        )
         .collect();
     events.push(ProviderEvent::Completed {
         stop_reason: StopReason::ToolUse,
@@ -138,7 +140,9 @@ fn doc_comments_become_tool_and_parameter_descriptions() {
     let (schema, description) = args_schema::<WeatherArgs>();
     assert_eq!(
         description.as_deref(),
-        Some("Fetch current weather conditions for a city.\n\nReturns the temperature and a short summary.")
+        Some(
+            "Fetch current weather conditions for a city.\n\nReturns the temperature and a short summary."
+        )
     );
     assert_eq!(
         schema["properties"]["city"]["description"],
@@ -170,9 +174,10 @@ fn explicit_descriptions_override_doc_comments() {
     );
     let fn_tool = tool_fn("weather", get_weather).description("Weather, explicitly.");
     assert_eq!(tool_spec_of(&fn_tool).description, "Weather, explicitly.");
-    let undocumented = tool_fn("echo", |args: Undocumented, _cx| async move {
-        Ok(args.value)
-    });
+    let undocumented = tool_fn(
+        "echo",
+        |args: Undocumented, _cx| async move { Ok(args.value) },
+    );
     assert_eq!(tool_spec_of(&undocumented).description, "");
 }
 
@@ -195,7 +200,10 @@ fn fn_tool_modifiers_set_spec_policies() {
     assert!(tuned.deferred);
 
     let keyed = tool_spec_of(&tool_fn("weather", get_weather).keyed("db"));
-    assert_eq!(keyed.concurrency, ConcurrencyClass::ResourceKeyed("db".into()));
+    assert_eq!(
+        keyed.concurrency,
+        ConcurrencyClass::ResourceKeyed("db".into())
+    );
 }
 
 #[tokio::test]

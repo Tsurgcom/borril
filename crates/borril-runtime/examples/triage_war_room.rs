@@ -1,92 +1,48 @@
-mod common;
-
-use common::tool_description;
-
 use borril_kernel::{StopReason, TokenUsage};
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
 use serde::Deserialize;
 use std::sync::Arc;
 
-struct InspectMetrics;
-
-#[derive(Debug, Deserialize, JsonSchema)]
+/// Read p99 latency and 5xx error rates for a production service.
+#[derive(Deserialize, JsonSchema)]
 struct InspectMetricsArgs {
-    #[schemars(description = tool_description("inspect_metrics.service"))]
+    /// Service name to inspect, e.g. "checkout-api".
     service: String,
 }
 
-#[async_trait]
-impl Tool for InspectMetrics {
-    type Args = InspectMetricsArgs;
-
-    fn name(&self) -> &str {
-        "inspect_metrics"
-    }
-
-    fn description(&self) -> &str {
-        tool_description("inspect_metrics")
-    }
-
-    fn effect(&self) -> ToolEffect {
-        ToolEffect::ReadOnly
-    }
-
-    async fn call(&self, args: InspectMetricsArgs, _cx: ToolCx) -> Result<ToolOutput, ToolError> {
-        Ok(ToolOutput::json(json!({
-            "service": args.service,
-            "current_release": "v2.14.0",
-            "previous_release": "v2.13.4",
-            "error_rate_pct": 14.8,
-            "p99_ms": 1840
-        })))
-    }
+async fn inspect_metrics(args: InspectMetricsArgs, _cx: ToolCx) -> Result<Value, ToolError> {
+    Ok(json!({
+        "service": args.service,
+        "current_release": "v2.14.0",
+        "previous_release": "v2.13.4",
+        "error_rate_pct": 14.8,
+        "p99_ms": 1840
+    }))
 }
 
-struct RollbackDeployment;
-
-#[derive(Debug, Deserialize, JsonSchema)]
+/// Roll back a production service to a previous known-good release.
+#[derive(Deserialize, JsonSchema)]
 struct RollbackArgs {
-    #[schemars(description = tool_description("rollback_deployment.service"))]
+    /// Target service to roll back.
     service: String,
-    #[schemars(description = tool_description("rollback_deployment.target_release"))]
+    /// Release tag to restore.
     target_release: String,
-    #[schemars(description = tool_description("rollback_deployment.reason"))]
+    /// Concise incident rationale for the audit log.
     reason: String,
 }
 
-#[async_trait]
-impl Tool for RollbackDeployment {
-    type Args = RollbackArgs;
-
-    fn name(&self) -> &str {
-        "rollback_deployment"
-    }
-
-    fn description(&self) -> &str {
-        tool_description("rollback_deployment")
-    }
-
-    fn effect(&self) -> ToolEffect {
-        ToolEffect::Mutating
-    }
-
-    fn approval(&self) -> ApprovalPolicy {
-        ApprovalPolicy::Always
-    }
-
-    async fn call(&self, args: RollbackArgs, cx: ToolCx) -> Result<ToolOutput, ToolError> {
-        cx.progress.send_text(format!(
-            "Rolling back {} -> {}...",
-            args.service, args.target_release
-        ));
-        Ok(ToolOutput::json(json!({
-            "service": args.service,
-            "active_release": args.target_release,
-            "status": "rolled_back",
-            "reason": args.reason
-        })))
-    }
+async fn rollback_deployment(args: RollbackArgs, cx: ToolCx) -> Result<Value, ToolError> {
+    cx.progress.send_text(format!(
+        "Rolling back {} -> {}...",
+        args.service, args.target_release
+    ));
+    Ok(json!({
+        "service": args.service,
+        "active_release": args.target_release,
+        "status": "rolled_back",
+        "reason": args.reason
+    }))
 }
 
 fn commander_provider() -> Arc<ScriptedProvider> {
@@ -153,12 +109,15 @@ fn commander_provider() -> Arc<ScriptedProvider> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = BorrilRuntime::builder()
         .provider(commander_provider())
-        .tool(InspectMetrics)
-        .tool(RollbackDeployment)
         .agent(
             AgentDef::new("incident_commander")
                 .model("sim/commander-v1")
-                .tools(["inspect_metrics", "rollback_deployment"])
+                .with_tool(tool_fn("inspect_metrics", inspect_metrics))
+                .with_tool(
+                    tool_fn("rollback_deployment", rollback_deployment)
+                        .mutating()
+                        .approval(ApprovalPolicy::Always),
+                )
                 .instructions(
                     "Investigate production alerts with inspect_metrics before proposing rollbacks.",
                 ),
