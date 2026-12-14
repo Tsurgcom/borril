@@ -4130,15 +4130,14 @@ fn spawn_turn_pump(
                         HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
                     );
                     let head_move = is_head_move_event(&h.event);
-                    if is_terminal || head_move {
-                        if let Some(ref id) = parsed_id
-                            && let Ok(recs) = state.runtime.events_since(id, durable_seq, 32).await
-                            && let Some(rec) = recs.into_iter().rev().find(|r| {
-                                r.turn_id == ev_turn_id && is_head_move_event(&r.event) == head_move
-                            })
-                        {
-                            durable_seq = rec.event_seq;
-                        }
+                    if (is_terminal || head_move)
+                        && let Some(ref id) = parsed_id
+                        && let Ok(recs) = state.runtime.events_since(id, durable_seq, 32).await
+                        && let Some(rec) = recs.into_iter().rev().find(|r| {
+                            r.turn_id == ev_turn_id && is_head_move_event(&r.event) == head_move
+                        })
+                    {
+                        durable_seq = rec.event_seq;
                     }
                     if is_terminal {
                         saw_terminal = true;

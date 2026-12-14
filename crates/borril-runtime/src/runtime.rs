@@ -2565,7 +2565,7 @@ impl BorrilRuntime {
                 instance_id,
                 crate::actor::HeadMoveRequest::Edit {
                     replaces_turn_id: replaces_turn_id.to_string(),
-                    envelope,
+                    envelope: Box::new(envelope),
                 },
             )
             .await?;

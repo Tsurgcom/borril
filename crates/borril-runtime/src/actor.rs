@@ -415,7 +415,7 @@ pub enum HeadMoveRequest {
     Redo,
     Edit {
         replaces_turn_id: String,
-        envelope: Envelope,
+        envelope: Box<Envelope>,
     },
 }
 
@@ -1887,7 +1887,7 @@ async fn handle_actor_command(
                     envelope,
                 } => KernelEvent::EditRequested {
                     replaces_turn_id,
-                    envelope,
+                    envelope: *envelope,
                     queued_messages,
                     now_ms,
                 },
