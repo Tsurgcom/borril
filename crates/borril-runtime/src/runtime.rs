@@ -2321,13 +2321,19 @@ impl BorrilRuntime {
     ///
     /// # Errors
     ///
-    /// Fails when the instance is suspended on an interaction, cannot be loaded, or is
-    /// unloaded before the summary finishes.
+    /// Fails with [`RuntimeError::NotFound`] when the instance has never been used, and fails
+    /// when it is suspended on an interaction, cannot be loaded, or is unloaded before the
+    /// summary finishes.
     pub async fn compact(
         &self,
         instance_id: &InstanceId,
         instructions: Option<String>,
     ) -> Result<CompactionReport, RuntimeError> {
+        if !self.is_resident(instance_id).await
+            && !self.inner.store.instance_exists(instance_id).await?
+        {
+            return Err(RuntimeError::NotFound(instance_id.canonical()));
+        }
         let (tx, rx) = oneshot::channel();
         let reply: crate::actor::CompactReply = Arc::new(StdMutex::new(Some(tx)));
         let _ = self

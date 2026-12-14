@@ -777,7 +777,9 @@ pub async fn serve_connection<R, W>(
                     };
                     let _ = reliable_tx.send(SequencedFrame { seq: 0, frame }).await;
                     drop(permit);
-                } else if session.ordered_requests.load(Ordering::Acquire) {
+                } else if session.ordered_requests.load(Ordering::Acquire)
+                    && !is_unordered_wait_method(&method)
+                {
                     if ordered_tx.send((id, method, params, permit)).await.is_err() {
                         break;
                     }
@@ -856,6 +858,10 @@ fn is_registry_write(method: &str) -> bool {
             | "registry.register_template"
             | "template.upsert"
     )
+}
+
+fn is_unordered_wait_method(method: &str) -> bool {
+    matches!(method, "instance.compact")
 }
 
 fn is_pre_hello_allowed_method(method: &str) -> bool {
@@ -3009,7 +3015,10 @@ async fn handle_instance_compact(state: &DaemonState, params: Value) -> Result<V
         .runtime
         .compact(&id, p.instructions)
         .await
-        .map_err(erasure_rpc_error)?;
+        .map_err(|e| match e {
+            RuntimeError::NotFound(_) => RpcError::validation(e.to_string()),
+            other => erasure_rpc_error(other),
+        })?;
     serde_json::to_value(&report).map_err(|e| RpcError::internal(e.to_string()))
 }
 

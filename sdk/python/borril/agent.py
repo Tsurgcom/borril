@@ -37,6 +37,7 @@ from .types import (
     BorrilRpcError,
     BorrilSuspendedError,
     BorrilTurnError,
+    CompactionReport,
     ContentPart,
     ProviderSpec,
     ReasoningEffort,
@@ -441,7 +442,7 @@ class Session:
         """
         return await self._agent.client.steer(self.instance_id, content)
 
-    async def compact(self, instructions: Optional[str] = None) -> dict[str, Any]:
+    async def compact(self, instructions: Optional[str] = None) -> CompactionReport:
         """Replaces the session's older history with a summary now.
 
         The recent turns stay verbatim. A running turn ends first, and a summary

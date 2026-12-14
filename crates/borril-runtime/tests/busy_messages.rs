@@ -475,6 +475,16 @@ async fn busy_e_a_suspended_turn_refuses_steers_and_queues_dispatches_until_reso
 }
 
 #[tokio::test]
+async fn compacting_an_unknown_session_creates_nothing() {
+    let h = Harness::new(vec![], quiet_budget(), 100_000).await;
+    let id = InstanceId::new("busy", "ghost");
+    let err = h.runtime.compact(&id, None).await.unwrap_err();
+    assert!(matches!(err, RuntimeError::NotFound(_)));
+    assert!(h.runtime.inspect(&id).await.unwrap().is_none());
+    h.runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn inspect_reports_context_cache_expiry_and_last_turn_usage() {
     let h = Harness::new(
         vec![vec![

@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Optional, Sequence
+from typing import Any, Awaitable, Callable, Optional, Sequence, TypedDict
 
 from .events import Suspended, ToolResult, TurnFailed
 from .skills import Skill
@@ -31,6 +31,92 @@ class StreamMode(str, Enum):
     LIVE_TEXT = "LiveText"
     BUFFERED_GATED = "BufferedGated"
     LIVE_WITH_ROLLBACK = "LiveWithRollback"
+
+
+class ContextUsage(TypedDict):
+    """How full a session's context is.
+
+    Attributes:
+        tokens: Estimated input tokens of the next model call.
+        compaction_threshold: Size at which a turn compacts before calling the model.
+        context_window: The model's context window.
+    """
+
+    tokens: int
+    compaction_threshold: int
+    context_window: int
+
+
+class UsageSummary(TypedDict, total=False):
+    """Token use and cost of model calls.
+
+    Attributes:
+        total_calls: Number of model calls.
+        tokens_in: Input tokens, cached ones included.
+        tokens_cached: Input tokens read from the prompt cache.
+        tokens_cache_write: Input tokens written to the prompt cache.
+        tokens_out: Output tokens.
+        tokens_reasoning: Reasoning tokens.
+        cache_hit_rate: `tokens_cached / tokens_in`.
+        total_cost_usd: Cost in US dollars.
+    """
+
+    total_calls: int
+    tokens_in: int
+    tokens_cached: int
+    tokens_cache_write: int
+    tokens_out: int
+    tokens_reasoning: int
+    cache_hit_rate: float
+    avg_latency_ms: float
+    cost_microdollars: int
+    total_cost_usd: float
+
+
+class InstanceInspection(TypedDict, total=False):
+    """A session's state as `Session.inspect` reports it.
+
+    Attributes:
+        lifecycle: `"active"`, `"suspended"` and so on.
+        resident: Whether the session is loaded.
+        active_turn: The running turn, with its `phase`, or `None`.
+        usage_summary: Usage of every model call so far.
+        last_turn_usage: Usage of the latest turn that called a model.
+        context: Context size, or `None` while the session is not loaded.
+        idle_compaction_due_at_ms: When an idle compaction is due, if armed.
+        last_model_call_at_ms: When the last model request started.
+        prompt_cache_expires_at_ms: When the prompt cache of that request expires.
+    """
+
+    instance_id: str
+    template_id: str
+    lifecycle: str
+    resident: bool
+    checkpoint_seq: int
+    active_turn: Optional[dict[str, Any]]
+    suspended_interaction: Optional[dict[str, Any]]
+    usage_summary: UsageSummary
+    last_turn_usage: Optional[UsageSummary]
+    context: Optional[ContextUsage]
+    idle_compaction_due_at_ms: Optional[int]
+    last_model_call_at_ms: Optional[int]
+    prompt_cache_expires_at_ms: Optional[int]
+
+
+class CompactionReport(TypedDict, total=False):
+    """How a requested compaction ended.
+
+    Attributes:
+        status: `"compacted"`, `"nothing_to_compact"` or `"failed"`.
+        joined: Whether it waited for a summary that was already running.
+        checkpoint_seq: The history position the summary covers.
+        detail: Why it failed.
+    """
+
+    status: str
+    joined: bool
+    checkpoint_seq: int
+    detail: str
 
 
 class OnSteerPolicy(str, Enum):
