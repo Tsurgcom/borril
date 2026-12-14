@@ -137,7 +137,7 @@ pub(crate) fn tool_policies(
                     schema_conflicts.insert(
                         spec.name.clone(),
                         format!(
-                            "tool '{}' was registered again with different parameters since this conversation started, so the call was not run; it will be available again with its new parameters after the agent reloads",
+                            "tool '{}' was registered again with different parameters, so this call did not run",
                             spec.name
                         ),
                     );
