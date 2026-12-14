@@ -1,6 +1,9 @@
 use crate::actor::{ActorCommand, now_epoch_ms};
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
-use crate::store::{DueSchedule, Schedule, ScheduleCreator, ScheduleKind, StoreError, TraceRecord};
+use crate::store::{
+    DueSchedule, ProactiveEventRecord, Schedule, ScheduleCreator, ScheduleKind, StoreError,
+    TraceRecord,
+};
 use crate::stream::FenceScrubber;
 use crate::time::zone_offset_at;
 use borril_kernel::{
@@ -22,6 +25,8 @@ use uuid::Uuid;
 
 const PROACTIVE_TURN_PREFIX: &str = "turn_proactive_";
 const PROACTIVE_SCHEDULE_PREFIX: &str = "proactive:";
+const PROACTIVE_CHECK_PREFIX: &str = "proactive_check_";
+const RECOVERY_PAGE_SIZE: usize = 256;
 const MAX_PROACTIVE_MESSAGE_CHARS: usize = 4_000;
 /// Longest event context, in characters, that a host may pass to a proactive check.
 pub const MAX_PROACTIVE_CONTEXT_CHARS: usize = 4_000;
@@ -187,6 +192,9 @@ pub(crate) fn proactive_channel() -> broadcast::Sender<ProactiveEvent> {
 
 #[doc(hidden)]
 pub type ProactiveReply = Arc<StdMutex<Option<oneshot::Sender<ProactivePrep>>>>;
+
+#[doc(hidden)]
+pub type FailureReply = Arc<StdMutex<Option<oneshot::Sender<bool>>>>;
 
 #[doc(hidden)]
 pub enum ProactivePrep {
@@ -393,6 +401,59 @@ impl Drop for ProactiveInFlight {
 }
 
 impl RuntimeInner {
+    pub(crate) async fn publish_recovered_proactive_turns(&self, after_cursor: u64) {
+        let mut cursor = after_cursor;
+        loop {
+            let page = match self
+                .store
+                .proactive_events_after(None, cursor, RECOVERY_PAGE_SIZE)
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%error, "recovered proactive turns not reported");
+                    return;
+                }
+            };
+            let full = page.len() == RECOVERY_PAGE_SIZE;
+            for entry in page {
+                cursor = entry.cursor;
+                let Some((template_id, key)) = entry.record.instance_id.split_once(':') else {
+                    continue;
+                };
+                if let HostEvent::TurnFinished { turn_id, outcome } = entry.record.event {
+                    self.publish_proactive(ProactiveEvent::TurnFinished {
+                        instance_id: InstanceId::new(template_id, key),
+                        turn_id,
+                        outcome,
+                    });
+                }
+            }
+            if !full {
+                return;
+            }
+        }
+    }
+
+    async fn record_check_failure(self: &Arc<Self>, instance_id: &InstanceId, error: &str) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let reply: FailureReply = Arc::new(StdMutex::new(Some(reply_tx)));
+        let check_id = format!("{PROACTIVE_CHECK_PREFIX}{}", Uuid::new_v4().simple());
+        let sent = self
+            .send_command_with_retry(instance_id, |guard| ActorCommand::RecordProactiveFailure {
+                check_id: check_id.clone(),
+                error: error.to_string(),
+                reply: reply.clone(),
+                _residency_guard: guard,
+            })
+            .await;
+        drop(reply);
+        let recorded = sent.is_ok() && matches!(reply_rx.await, Ok(true));
+        if !recorded {
+            tracing::warn!(instance_id = %instance_id.canonical(), %error, "proactive check failure not recorded");
+        }
+    }
+
     pub(crate) async fn arm_proactive(&self, instance_id: &InstanceId, template: &TemplateSpec) {
         let Some(settings) = template.time.proactive.as_ref() else {
             return;
@@ -476,6 +537,7 @@ impl RuntimeInner {
         match &outcome {
             ProactiveOutcome::Failed { error } => {
                 tracing::warn!(instance_id = %instance_id.canonical(), %error, "proactive check failed");
+                self.record_check_failure(instance_id, error).await;
             }
             other => {
                 tracing::debug!(instance_id = %instance_id.canonical(), outcome = ?other, "proactive check finished");
@@ -776,6 +838,89 @@ impl BorrilRuntime {
             rx: self.inner().proactive_events.subscribe(),
             missed: 0,
         }
+    }
+
+    /// Lists the stored proactive events after `after_cursor`, oldest first: the suspension and
+    /// end of proactive turns, and failed proactive checks.
+    ///
+    /// Unlike [`subscribe_proactive`](Self::subscribe_proactive), this reads the store, so it
+    /// also returns events from before a restart, including proactive turns that recovery ended.
+    /// Pass the last [`ProactiveEventRecord::cursor`] seen to read on from there, and
+    /// [`proactive_boot_cursor`](Self::proactive_boot_cursor) to read only what happened since
+    /// this runtime booted. `template_id` limits the list to one template's instances.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] when the store cannot be read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use borril_runtime::{BorrilRuntime, OutputHygiene, SqliteStore};
+    /// # use std::sync::Arc;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let runtime = BorrilRuntime::new(
+    ///     Arc::new(SqliteStore::open_in_memory()?),
+    ///     OutputHygiene::default(),
+    /// );
+    /// let mut cursor = runtime.proactive_boot_cursor().await?;
+    /// for entry in runtime.proactive_events_after(Some("assistant"), cursor, 100).await? {
+    ///     println!("{}: {:?}", entry.record.instance_id, entry.record.event);
+    ///     cursor = entry.cursor;
+    /// }
+    /// # let _ = cursor;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn proactive_events_after(
+        &self,
+        template_id: Option<&str>,
+        after_cursor: u64,
+        limit: usize,
+    ) -> Result<Vec<ProactiveEventRecord>, RuntimeError> {
+        Ok(self
+            .inner()
+            .store
+            .proactive_events_after(template_id, after_cursor, limit)
+            .await?)
+    }
+
+    /// Returns the event cursor from when this runtime booted: proactive events after it
+    /// happened in this runtime's lifetime, or were written by recovery as it booted.
+    ///
+    /// The cursor is taken by [`reap_orphans_on_boot`](Self::reap_orphans_on_boot), or on the
+    /// first call here if that has not run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] when the store cannot be read.
+    pub async fn proactive_boot_cursor(&self) -> Result<u64, RuntimeError> {
+        let inner = self.inner();
+        if let Some(cursor) = *inner
+            .boot_event_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return Ok(cursor);
+        }
+        let head = inner.store.durable_event_cursor().await?;
+        Ok(*inner
+            .boot_event_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(head))
+    }
+
+    /// Returns the cursor of the newest stored event of any kind, or 0 when there are none.
+    ///
+    /// Every proactive event stored so far has a cursor at or below it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] when the store cannot be read.
+    pub async fn event_log_head(&self) -> Result<u64, RuntimeError> {
+        Ok(self.inner().store.durable_event_cursor().await?)
     }
 
     /// Runs a proactive check for one instance now, outside its schedule.

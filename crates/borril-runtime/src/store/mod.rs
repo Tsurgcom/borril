@@ -75,6 +75,8 @@ pub struct RetentionPolicy {
     pub instance_id: Option<String>,
     pub prune_artifacts: bool,
     pub prune_traces: bool,
+    /// Deletes durable events, except the newest in the store, which keeps event cursors
+    /// increasing.
     pub prune_durable_events: bool,
     pub prune_done_mailbox: bool,
     pub prune_compacted_frames: bool,
@@ -144,6 +146,15 @@ pub struct DurableEventRecord {
     pub turn_id: String,
     pub event: HostEvent,
     pub created_at_ms: u64,
+}
+
+/// A durable event of a proactive wake, with its position in the store's event log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProactiveEventRecord {
+    /// Position in the store's event log across all instances. Later events have larger cursors.
+    pub cursor: u64,
+    /// The event.
+    pub record: DurableEventRecord,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -909,6 +920,31 @@ pub trait BorrilStore: Send + Sync {
         Err(StoreError::Db(
             "this store does not support instance time zones".into(),
         ))
+    }
+
+    /// Returns the position of the newest durable event across all instances, or 0 when there
+    /// are none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn durable_event_cursor(&self) -> Result<u64, StoreError> {
+        Ok(0)
+    }
+
+    /// Lists durable proactive events after `after_cursor`, oldest first: the end or suspension
+    /// of proactive turns and failed proactive checks, for one template or all of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn proactive_events_after(
+        &self,
+        _template_id: Option<&str>,
+        _after_cursor: u64,
+        _limit: usize,
+    ) -> Result<Vec<ProactiveEventRecord>, StoreError> {
+        Ok(Vec::new())
     }
 
     /// Returns the time zone stored for an instance, or `None` when it follows its template.

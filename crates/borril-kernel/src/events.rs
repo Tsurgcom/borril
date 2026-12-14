@@ -112,6 +112,10 @@ pub enum HostEvent {
         turn_id: String,
         outcome: TurnOutcome,
     },
+    ProactiveCheckFailed {
+        check_id: String,
+        error: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

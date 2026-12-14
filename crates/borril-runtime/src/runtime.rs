@@ -219,6 +219,7 @@ pub(crate) struct RuntimeInner {
     pub(crate) registry_generation: Arc<AtomicU64>,
     template_generations: AtomicU64,
     pub(crate) deleting: StdMutex<HashMap<String, usize>>,
+    pub(crate) boot_event_cursor: StdMutex<Option<u64>>,
 }
 
 impl RuntimeInner {
@@ -998,6 +999,7 @@ impl BorrilRuntime {
                     registry_generation: Arc::new(AtomicU64::new(0)),
                     template_generations: AtomicU64::new(0),
                     deleting: StdMutex::new(HashMap::new()),
+                    boot_event_cursor: StdMutex::new(None),
                 }
             }),
         };
@@ -1841,11 +1843,21 @@ impl BorrilRuntime {
     }
 
     pub async fn reap_orphans_on_boot(&self) -> Result<Vec<String>, RuntimeError> {
-        Ok(self
+        let before = self.inner.store.durable_event_cursor().await?;
+        self.inner
+            .boot_event_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(before);
+        let reaped = self
             .inner
             .store
             .reap_orphaned_leases(&self.inner.boot_id, now_epoch_ms())
-            .await?)
+            .await?;
+        if !reaped.is_empty() {
+            self.inner.publish_recovered_proactive_turns(before).await;
+        }
+        Ok(reaped)
     }
 
     pub async fn wake_queued_instances(&self) -> Result<usize, RuntimeError> {

@@ -3070,7 +3070,7 @@ async fn handle_events_since(state: &DaemonState, params: Value) -> Result<Value
     let events: Vec<Value> = events
         .into_iter()
         .map(|record| {
-            let proactive = is_proactive_turn(&record.turn_id);
+            let proactive = is_proactive_host_event(&record.event);
             let mut out = json!(record);
             if proactive {
                 out["proactive"] = json!(true);
@@ -4196,8 +4196,16 @@ fn host_event_turn_id(ev: &HostEvent) -> &str {
         | HostEvent::SubagentProgress { turn_id, .. }
         | HostEvent::GateRetrying { turn_id, .. }
         | HostEvent::TurnSuspended { turn_id, .. }
-        | HostEvent::TurnFinished { turn_id, .. } => turn_id.as_str(),
+        | HostEvent::TurnFinished { turn_id, .. }
+        | HostEvent::ProactiveCheckFailed {
+            check_id: turn_id, ..
+        } => turn_id.as_str(),
     }
+}
+
+fn is_proactive_host_event(ev: &HostEvent) -> bool {
+    matches!(ev, HostEvent::ProactiveCheckFailed { .. })
+        || is_proactive_turn(host_event_turn_id(ev))
 }
 
 fn format_host_event(
@@ -4208,7 +4216,7 @@ fn format_host_event(
     model_info: Option<&(String, String)>,
     pricing: &borril_providers::PricingRegistry,
 ) -> (&'static str, Value) {
-    let proactive = is_proactive_turn(host_event_turn_id(&ev));
+    let proactive = is_proactive_host_event(&ev);
     let (method, mut payload) =
         format_host_event_fields(instance_id, ev, event_seq, stream_seq, model_info, pricing);
     if proactive {
@@ -4232,6 +4240,16 @@ fn format_host_event_fields(
     };
 
     match ev {
+        HostEvent::ProactiveCheckFailed { check_id, error } => (
+            "proactive_check.failed",
+            json!({
+                "instance_id": instance_id,
+                "check_id": check_id,
+                "error": error,
+                "event_seq": event_seq,
+                "stream_seq": stream_seq,
+            }),
+        ),
         HostEvent::TurnStarted { turn_id, port_id } => (
             "turn.started",
             json!({

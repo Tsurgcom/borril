@@ -7,7 +7,7 @@ use crate::hooks::{
 };
 use crate::policy::{PinnedTools, ToolPolicies, stricter_concurrency, tool_policies};
 use crate::proactive::{
-    ProactivePrep, ProactiveReply, ProactiveRequest, check_instruction,
+    FailureReply, ProactivePrep, ProactiveReply, ProactiveRequest, check_instruction,
     proactive_event_for_host_event,
 };
 use crate::runtime::{GlobalTools, RuntimeConfig, RuntimeInner, TemplateEntry};
@@ -430,6 +430,12 @@ pub enum ActorCommand {
     },
     SnapshotForWarmFork {
         reply: oneshot::Sender<WarmForkSnapshot>,
+        _residency_guard: OwnedRwLockReadGuard<()>,
+    },
+    RecordProactiveFailure {
+        check_id: String,
+        error: String,
+        reply: FailureReply,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
     ProactiveCheck {
@@ -1831,6 +1837,35 @@ async fn handle_actor_command(
                 false,
             )
             .await
+        }
+        ActorCommand::RecordProactiveFailure {
+            check_id,
+            error,
+            reply,
+            ..
+        } => {
+            let event = HostEvent::ProactiveCheckFailed { check_id, error };
+            let recorded = handles
+                .store
+                .append_frame_fenced(
+                    &state.id,
+                    state.fence,
+                    &[],
+                    std::slice::from_ref(&event),
+                    None,
+                    handles.lease_ms,
+                    now_epoch_ms(),
+                )
+                .await
+                .is_ok();
+            if recorded {
+                handles.events.emit_host(event);
+            }
+            let sender = reply.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(sender) = sender {
+                let _ = sender.send(recorded);
+            }
+            false
         }
         ActorCommand::ProactiveCheck {
             instructions,

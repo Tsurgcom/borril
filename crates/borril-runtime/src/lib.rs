@@ -65,9 +65,10 @@ pub use store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DueIdleCompaction, DueSchedule,
     DurableEventRecord, EnqueueResult, ExportedInstanceState, ExportedMessage, ExportedSubagent,
     GcStats, HydratedInstance, InstanceDeletion, InstanceExport, InstanceInspection,
-    InstanceListQuery, LiveTurnStatus, MetricsGroup, MetricsQuery, MetricsSummary, RetentionPolicy,
-    Schedule, ScheduleCreator, ScheduleKind, SqliteOptions, SqliteSynchronous, StoreError,
-    SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
+    InstanceListQuery, LiveTurnStatus, MetricsGroup, MetricsQuery, MetricsSummary,
+    ProactiveEventRecord, RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind, SqliteOptions,
+    SqliteSynchronous, StoreError, SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery,
+    TraceRecord, VaultEntry,
 };
 pub use stream::{FenceScrubber, RunawayStreamWatch};
 pub use subagent::{

@@ -4,9 +4,9 @@ use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
     InstanceExport, InstanceInspection, InstanceListQuery, MetricsGroup, MetricsQuery,
-    MetricsSummary, QueuedMailboxItem, RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind,
-    SqliteOptions, SqliteSynchronous, StoreError, SubagentRecord, SubagentSeed, SubagentStatus,
-    TraceQuery, TraceRecord, VaultEntry,
+    MetricsSummary, ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule,
+    ScheduleCreator, ScheduleKind, SqliteOptions, SqliteSynchronous, StoreError, SubagentRecord,
+    SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
 };
 use async_trait::async_trait;
 use borril_kernel::{
@@ -953,7 +953,10 @@ fn insert_outbox_events(
             | HostEvent::SubagentProgress { turn_id, .. }
             | HostEvent::GateRetrying { turn_id, .. }
             | HostEvent::TurnSuspended { turn_id, .. }
-            | HostEvent::TurnFinished { turn_id, .. } => turn_id.as_str(),
+            | HostEvent::TurnFinished { turn_id, .. }
+            | HostEvent::ProactiveCheckFailed {
+                check_id: turn_id, ..
+            } => turn_id.as_str(),
         };
         let ev_json = serde_json::to_string(ev)?;
         tx.execute(
@@ -3310,6 +3313,75 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
+    async fn durable_event_cursor(&self) -> Result<u64, StoreError> {
+        self.run_blocking(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(MAX(rowid), 0) FROM durable_events",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|cursor| cursor.max(0) as u64)
+            .map_err(map_sql_err)
+        })
+        .await
+    }
+
+    async fn proactive_events_after(
+        &self,
+        template_id: Option<&str>,
+        after_cursor: u64,
+        limit: usize,
+    ) -> Result<Vec<ProactiveEventRecord>, StoreError> {
+        let template_id = template_id.map(str::to_string);
+        let after = after_cursor.min(i64::MAX as u64) as i64;
+        let limit = limit.clamp(1, 1000) as i64;
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rowid, instance_id, event_seq, turn_id, event_json, created_at_ms
+                     FROM durable_events
+                     WHERE rowid > ?1
+                       AND (?2 IS NULL OR substr(instance_id, 1, length(?2) + 1) = ?2 || ':')
+                       AND ((turn_id LIKE 'turn\\_proactive\\_%' ESCAPE '\\'
+                             AND (event_json LIKE '{\"TurnFinished\"%'
+                                  OR event_json LIKE '{\"TurnSuspended\"%'))
+                            OR event_json LIKE '{\"ProactiveCheckFailed\"%')
+                     ORDER BY rowid ASC
+                     LIMIT ?3",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![after, template_id, limit], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (cursor, instance_id, event_seq, turn_id, event_json, created_at_ms) in rows {
+                out.push(ProactiveEventRecord {
+                    cursor: cursor.max(0) as u64,
+                    record: DurableEventRecord {
+                        instance_id,
+                        event_seq: event_seq.max(0) as u64,
+                        turn_id,
+                        event: serde_json::from_str(&event_json)?,
+                        created_at_ms: created_at_ms.max(0) as u64,
+                    },
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     async fn instance_timezone(
         &self,
         instance_id: &InstanceId,
@@ -3820,7 +3892,10 @@ impl BorrilStore for SqliteStore {
                     .map_err(map_sql_err)? as u64;
             }
             if p.prune_durable_events {
-                let (sql, vals) = build_delete("durable_events", None);
+                let (sql, vals) = build_delete(
+                    "durable_events",
+                    Some("rowid < (SELECT MAX(rowid) FROM durable_events)"),
+                );
                 stats.durable_events_deleted = tx
                     .execute(&sql, rusqlite::params_from_iter(vals))
                     .map_err(map_sql_err)? as u64;
@@ -5355,5 +5430,97 @@ mod tests {
                 .sum::<i64>(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn proactive_events_list_by_template_in_cursor_order_and_cursors_survive_gc() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let finished = |turn_id: &str| HostEvent::TurnFinished {
+            turn_id: turn_id.into(),
+            outcome: TurnOutcome::Completed {
+                output: json!({"text": "hi"}),
+                usage: TokenUsage::default(),
+            },
+        };
+        let failed_check = HostEvent::ProactiveCheckFailed {
+            check_id: "proactive_check_1".into(),
+            error: "key revoked".into(),
+        };
+        let buddy = InstanceId::new("buddy", "u1");
+        let buddy2 = InstanceId::new("buddy2", "u1");
+        let mut fences = std::collections::HashMap::new();
+        for id in [&buddy, &buddy2] {
+            store
+                .enqueue_mailbox(id, &sample_envelope("seed", 1_000), None)
+                .await
+                .unwrap();
+            let claimed = store
+                .claim_and_hydrate(id, "boot-1", 30_000, 1_000)
+                .await
+                .unwrap();
+            fences.insert(id.canonical(), claimed.fence);
+        }
+        let append = |id: &InstanceId, events: Vec<HostEvent>| {
+            let store = &store;
+            let fence = fences[&id.canonical()];
+            let id = id.clone();
+            async move {
+                store
+                    .append_frame_fenced(&id, fence, &[], &events, None, 30_000, 1_100)
+                    .await
+                    .unwrap();
+            }
+        };
+        assert_eq!(store.durable_event_cursor().await.unwrap(), 0);
+        append(
+            &buddy,
+            vec![
+                HostEvent::TurnStarted {
+                    turn_id: "turn_proactive_a".into(),
+                    port_id: "main".into(),
+                },
+                finished("turn_proactive_a"),
+                finished("turn_plain"),
+            ],
+        )
+        .await;
+        append(&buddy2, vec![finished("turn_proactive_b")]).await;
+        append(&buddy, vec![failed_check.clone()]).await;
+
+        let all = store.proactive_events_after(None, 0, 10).await.unwrap();
+        let turns: Vec<_> = all.iter().map(|e| e.record.turn_id.as_str()).collect();
+        assert_eq!(
+            turns,
+            ["turn_proactive_a", "turn_proactive_b", "proactive_check_1"]
+        );
+        assert!(all.windows(2).all(|w| w[0].cursor < w[1].cursor));
+        let only_buddy = store
+            .proactive_events_after(Some("buddy"), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(only_buddy.len(), 2);
+        assert_eq!(only_buddy[1].record.event, failed_check);
+        assert_eq!(only_buddy[1].record.event_seq, 4);
+        let after_first = store
+            .proactive_events_after(Some("buddy"), only_buddy[0].cursor, 10)
+            .await
+            .unwrap();
+        assert_eq!(after_first.len(), 1);
+        let head = store.durable_event_cursor().await.unwrap();
+        assert_eq!(head, only_buddy[1].cursor);
+
+        store
+            .gc(&RetentionPolicy {
+                instance_id: Some(buddy.canonical()),
+                prune_durable_events: true,
+                ..RetentionPolicy::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.durable_event_cursor().await.unwrap(), head);
+        append(&buddy2, vec![finished("turn_proactive_c")]).await;
+        let later = store.proactive_events_after(None, head, 10).await.unwrap();
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].record.turn_id, "turn_proactive_c");
     }
 }
