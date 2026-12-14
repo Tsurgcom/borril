@@ -770,6 +770,8 @@ fn record_subagent_outcome(
     Ok(())
 }
 
+const KEEP_NEWEST_DURABLE_EVENT: &str = "rowid < (SELECT MAX(rowid) FROM durable_events)";
+
 const INSTANCE_DATA_TABLES: [&str; 7] = [
     "frame_entries",
     "mailbox",
@@ -3835,8 +3837,13 @@ impl BorrilStore for SqliteStore {
             }
             for (sub_id, id_str) in &doomed {
                 for table in INSTANCE_DATA_TABLES {
+                    let keep = if table == "durable_events" {
+                        format!(" AND {KEEP_NEWEST_DURABLE_EVENT}")
+                    } else {
+                        String::new()
+                    };
                     tx.execute(
-                        &format!("DELETE FROM {table} WHERE instance_id = ?1"),
+                        &format!("DELETE FROM {table} WHERE instance_id = ?1{keep}"),
                         params![id_str],
                     )
                     .map_err(map_sql_err)?;
@@ -3894,7 +3901,7 @@ impl BorrilStore for SqliteStore {
             if p.prune_durable_events {
                 let (sql, vals) = build_delete(
                     "durable_events",
-                    Some("rowid < (SELECT MAX(rowid) FROM durable_events)"),
+                    Some(KEEP_NEWEST_DURABLE_EVENT),
                 );
                 stats.durable_events_deleted = tx
                     .execute(&sql, rusqlite::params_from_iter(vals))

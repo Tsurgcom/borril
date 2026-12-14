@@ -974,7 +974,10 @@ class Agent:
         function or a coroutine function; it runs as its own task on the event
         loop, so keep plain functions quick. Borril never contacts users itself:
         the callback decides whether a proactive reply becomes a notification.
-        Usable as a decorator.
+        Events other than `"turn_started"` are stored, so those from while the
+        host was away or from recovery after a restart arrive once the agent
+        starts, and a reconnect delivers each of them once. Usable as a
+        decorator.
 
         Args:
             callback: Function or coroutine function taking a `ProactiveEvent`.

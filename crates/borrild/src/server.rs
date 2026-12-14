@@ -1017,16 +1017,25 @@ async fn handle_hello(
         (None, Some(false)) | (None, None) => "host",
     };
 
-    if effective_role == "host" && !p.proactive_cursors.is_empty() {
-        rewind_proactive_cursors(state, p.proactive_cursors).await;
-    }
-
     let role = match effective_role {
         "host" => {
+            let head = if p.proactive_cursors.is_empty() {
+                None
+            } else {
+                state.runtime.event_log_head().await.ok()
+            };
+            let mut cursors = state.proactive_cursors.lock().await;
             state
                 .hub
                 .promote_host_peer(session.conn_id, p.host_id.clone(), p.takeover)
                 .await?;
+            if let Some(head) = head {
+                for (template_id, cursor) in p.proactive_cursors {
+                    cursors.insert(template_id, cursor.min(head));
+                }
+                state.proactive_wake.notify_one();
+            }
+            drop(cursors);
             session.is_observer.store(false, Ordering::Release);
             "host"
         }
@@ -4494,17 +4503,6 @@ pub(crate) fn spawn_proactive_forwarder(state: &Arc<DaemonState>) {
             }
         }
     });
-}
-
-async fn rewind_proactive_cursors(state: &DaemonState, cursors: HashMap<String, u64>) {
-    let Ok(head) = state.runtime.event_log_head().await else {
-        return;
-    };
-    let mut known = state.proactive_cursors.lock().await;
-    for (template_id, cursor) in cursors {
-        known.insert(template_id, cursor.min(head));
-    }
-    state.proactive_wake.notify_one();
 }
 
 async fn pump_proactive_events(state: &DaemonState, head: u64) {

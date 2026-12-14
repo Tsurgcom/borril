@@ -554,6 +554,13 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                 }
             }
             for eff in &effects {
+                assert!(
+                    !matches!(
+                        eff,
+                        Effect::EmitHostEvent(HostEvent::ProactiveCheckFailed { .. })
+                    ),
+                    "seed={seed} step={step_num}: the kernel reported a proactive check, which only the runtime runs"
+                );
                 if let Effect::PersistFrameAppend { entries, .. } = eff {
                     for entry in entries {
                         if let FrameEntryKind::ToolResult(_) = entry.kind
