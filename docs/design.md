@@ -149,3 +149,9 @@ Live models are slow, costly and nondeterministic, so a gate built on them eithe
 Delegation to subagents is available but bounded, and it isn't the default.
 
 Controlled studies show multi-agent setups help on some decomposable tasks and hurt on sequential ones, often at several times the cost ([Kim et al.](https://arxiv.org/abs/2512.08296v3), [HarnessTax](https://arxiv.org/abs/2612.05657)). Wider fan-out should earn its place per workload with measured results.
+
+## Subagents are durable instances
+
+A subagent runs as its own instance. Its ID is derived from the parent instance, turn and tool call, and its record keeps the parent link, the task and the latest outcome. The record and the child's starting history are written before the child runs, so spawning again for the same call reattaches: a finished child returns its stored result and a stopped one continues with its history. Cancelling the parent's turn, stopping the child or restarting the daemon stops it with its history kept, and only an explicit discard deletes it, together with its own subagents. A running child keeps the template snapshot it was spawned with, and a resumed child loads the current one, like any instance that reloads. A parent gives its fan-out slot back while it waits on its own children.
+
+Delegated work can take hours, and a harness that treats an interrupted worker as dead makes the user pay for it again. Running children on the same suspend, persist and resume primitive as chats and approvals gives them the same restart guarantees without a second engine. Deriving the ID from the tool call is what lets a repeated spawn find its child instead of starting a twin that repeats its side effects. A parent that held its slot while its children waited for one could leave a saturated tree waiting forever.
