@@ -698,7 +698,7 @@ impl RuntimeInner {
             }),
             created_at_ms: now_epoch_ms(),
         };
-        if let Err(error) = self.store.append_trace(&trace).await {
+        if let Err(error) = self.store.append_instance_trace(&trace).await {
             tracing::warn!(%error, instance_id = %instance_id.canonical(), "proactive check trace not recorded");
         }
         let decision = if called_tools {

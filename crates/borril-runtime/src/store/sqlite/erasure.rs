@@ -74,76 +74,62 @@ pub(super) fn parse_ids(ids: Vec<String>) -> Vec<InstanceId> {
         .collect()
 }
 
-fn collect_subagent_ids(value: &Value, out: &mut BTreeSet<String>) {
-    match value {
-        Value::Object(map) => {
-            for (key, item) in map {
-                match item {
-                    Value::String(id) if key == "subagent_id" && id.starts_with("sub_") => {
-                        out.insert(id.clone());
-                    }
-                    other => collect_subagent_ids(other, out),
-                }
-            }
-        }
-        Value::Array(items) => items
-            .iter()
-            .for_each(|item| collect_subagent_ids(item, out)),
-        _ => {}
-    }
+const UNRECORDED_SUBAGENT: &str =
+    "substr(c.instance_id, instr(c.instance_id, ':') + 1) LIKE 'sub\\_%' ESCAPE '\\'
+     AND c.instance_id NOT IN (SELECT instance_id FROM instances)
+     AND c.instance_id NOT IN (SELECT instance_id FROM subagents)";
+
+pub(super) fn remove_unowned_legacy_subagents(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE unowned_legacy_subagents AS
+         SELECT DISTINCT c.instance_id AS id
+         FROM (SELECT instance_id FROM artifacts UNION SELECT instance_id FROM traces) AS c
+         WHERE {UNRECORDED_SUBAGENT}
+           AND NOT EXISTS (
+               SELECT 1 FROM traces child
+               JOIN traces owner ON owner.root_turn_id = child.root_turn_id
+               WHERE child.instance_id = c.instance_id
+                 AND owner.instance_id != c.instance_id
+                 AND owner.instance_id IN (SELECT instance_id FROM instances));
+         DELETE FROM artifacts WHERE instance_id IN (SELECT id FROM unowned_legacy_subagents);
+         DELETE FROM traces WHERE instance_id IN (SELECT id FROM unowned_legacy_subagents);
+         DROP TABLE unowned_legacy_subagents;"
+    ))
+    .map_err(map_sql_err)
 }
 
 fn legacy_subagents(conn: &Connection, instance_id: &str) -> Result<Vec<String>, StoreError> {
-    let mut named = BTreeSet::new();
-    for sql in [
-        "SELECT kind_json FROM frame_entries
-         WHERE instance_id = ?1 AND instr(kind_json, '\"subagent_id\"') > 0",
-        "SELECT content FROM artifacts
-         WHERE instance_id = ?1 AND instr(content, '\"subagent_id\"') > 0",
-    ] {
-        for text in strings(conn, sql, instance_id)? {
-            if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                collect_subagent_ids(&value, &mut named);
-            }
-        }
-    }
-    let mut found = Vec::new();
-    for subagent_id in named {
-        found.extend(strings(
-            conn,
-            "SELECT DISTINCT instance_id FROM artifacts
-             WHERE instr(instance_id, ':') > 1
-               AND substr(instance_id, instr(instance_id, ':') + 1) = ?1
-               AND instance_id NOT IN (SELECT instance_id FROM instances)
-               AND instance_id NOT IN (SELECT instance_id FROM subagents)
-             ORDER BY instance_id",
-            &subagent_id,
-        )?);
-    }
-    Ok(found)
+    strings(
+        conn,
+        &format!(
+            "SELECT DISTINCT c.instance_id FROM traces c
+             WHERE c.root_turn_id IN (SELECT root_turn_id FROM traces WHERE instance_id = ?1)
+               AND c.instance_id != ?1
+               AND {UNRECORDED_SUBAGENT}
+             ORDER BY c.instance_id"
+        ),
+        instance_id,
+    )
 }
 
 fn deletion_tree(conn: &Connection, instance_id: &str) -> Result<Vec<String>, StoreError> {
-    let mut seen = BTreeSet::from([instance_id.to_string()]);
-    let mut tree = Vec::new();
-    for id in subagent_tree(conn, instance_id)? {
-        seen.insert(id.clone());
-        tree.push(id);
-    }
-    let mut cursor = 0;
-    let mut owners = vec![instance_id.to_string()];
-    owners.extend(tree.iter().cloned());
-    while cursor < owners.len() {
-        let owner = owners[cursor].clone();
-        cursor += 1;
-        for legacy in legacy_subagents(conn, &owner)? {
-            if seen.insert(legacy.clone()) {
-                tree.push(legacy.clone());
-                owners.push(legacy);
-            }
+    let mut tree = subagent_tree(conn, instance_id)?;
+    for legacy in legacy_subagents(conn, instance_id)? {
+        if !tree.contains(&legacy) {
+            tree.push(legacy);
         }
     }
     Ok(tree)
+}
+
+pub(super) fn instance_alive(conn: &Connection, instance_id: &str) -> Result<bool, StoreError> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM instances
+                        WHERE instance_id = ?1 AND lifecycle != 'deleting')",
+        params![instance_id],
+        |r| r.get::<_, bool>(0),
+    )
+    .map_err(map_sql_err)
 }
 
 pub(super) fn turn_alive(
@@ -168,13 +154,16 @@ pub(super) fn begin_deletion(
     owner_boot_id: &str,
     lease_ms: u64,
     now_ms: u64,
+    take_over: bool,
 ) -> Result<Vec<InstanceId>, StoreError> {
     let root = instance.canonical();
     let lease_expires_at_ms = now_ms.saturating_add(lease_ms) as i64;
     let tree = deletion_tree(tx, &root)?;
     let doomed: Vec<&String> = std::iter::once(&root).chain(&tree).collect();
-    for id in &doomed {
-        reject_foreign_lease(tx, id, owner_boot_id, now_ms)?;
+    if !take_over {
+        for id in &doomed {
+            reject_foreign_lease(tx, id, owner_boot_id, now_ms)?;
+        }
     }
     for id in &doomed {
         tx.execute(
@@ -215,18 +204,27 @@ pub(super) fn begin_deletion(
 
 pub(super) fn pending_deletions(
     conn: &mut Connection,
+    owner_boot_id: &str,
     now_ms: u64,
+    take_over: bool,
 ) -> Result<Vec<InstanceId>, StoreError> {
     let mut stmt = conn
         .prepare(
             "SELECT instance_id FROM instances
              WHERE lifecycle = 'deleting'
-               AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?1)
+               AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?1
+                    OR (?3 AND (owner_boot_id IS NULL OR owner_boot_id != ?2)))
+               AND instance_id NOT IN (
+                   SELECT s.instance_id FROM subagents s
+                   JOIN instances p ON p.instance_id = s.parent_id
+                   WHERE p.lifecycle = 'deleting')
              ORDER BY instance_id",
         )
         .map_err(map_sql_err)?;
     let ids = stmt
-        .query_map(params![now_ms as i64], |r| r.get::<_, String>(0))
+        .query_map(params![now_ms as i64, owner_boot_id, take_over], |r| {
+            r.get::<_, String>(0)
+        })
         .map_err(map_sql_err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(map_sql_err)?;
@@ -624,6 +622,14 @@ fn export_one(
             subagents.push(ExportedSubagent { record, export });
         }
     }
+    let mut own_artifacts = artifacts(conn, &instance_id)?;
+    let mut own_traces = traces(conn, &instance_id)?;
+    for legacy in legacy_subagents(conn, &instance_id)? {
+        if seen.insert(legacy.clone()) {
+            own_artifacts.extend(artifacts(conn, &legacy)?);
+            own_traces.extend(traces(conn, &legacy)?);
+        }
+    }
     Ok(InstanceExport {
         template_id: instance.template_id.clone(),
         key: instance.key.clone(),
@@ -634,14 +640,8 @@ fn export_one(
         events: events(conn, &instance_id)?,
         vault: vault(conn, &instance_id)?,
         schedules: schedules(conn, &instance_id)?,
-        artifacts: {
-            let mut own = artifacts(conn, &instance_id)?;
-            for legacy in legacy_subagents(conn, &instance_id)? {
-                own.extend(artifacts(conn, &legacy)?);
-            }
-            own
-        },
-        traces: traces(conn, &instance_id)?,
+        artifacts: own_artifacts,
+        traces: own_traces,
         subagents,
         instance_id,
     })

@@ -63,6 +63,7 @@ pub struct RuntimeConfig {
     pub schedule_sweep_interval: Duration,
     pub max_agent_schedules: usize,
     pub min_agent_schedule_delay: Duration,
+    pub exclusive_store: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -80,6 +81,7 @@ impl Default for RuntimeConfig {
             schedule_sweep_interval: Duration::from_secs(1),
             max_agent_schedules: crate::schedules::DEFAULT_MAX_AGENT_SCHEDULES,
             min_agent_schedule_delay: crate::schedules::DEFAULT_MIN_AGENT_SCHEDULE_DELAY,
+            exclusive_store: false,
         }
     }
 }
@@ -1213,6 +1215,17 @@ impl BorrilRuntime {
     pub fn set_speculative_execution(&self, enabled: bool) {
         let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.speculative_execution = enabled;
+    }
+
+    /// Declares whether this runtime is the only process using its store.
+    ///
+    /// When it is, a lease left by an earlier boot belongs to a process that is gone, so
+    /// deleting an instance right after a crash takes that lease over instead of waiting for
+    /// it to expire. Set it only while something such as a lock file keeps every other process
+    /// away from the store; `borrild` does while it holds its database lock.
+    pub fn set_exclusive_store(&self, exclusive: bool) {
+        let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.exclusive_store = exclusive;
     }
 
     /// Lets a tool run without asking again for the rest of an instance's session.

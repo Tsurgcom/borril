@@ -336,6 +336,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         TelemetryExporter::new(tel_cfg),
         catalog.clone(),
     );
+    runtime.set_exclusive_store(true);
     let env_providers = register_providers(&runtime, &catalog, &builtin_provider_ids).await;
 
     let temporary_sandbox = sandbox_root.is_none() && db_path == ":memory:";

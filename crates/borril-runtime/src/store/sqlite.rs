@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const SCHEMA_VERSION: i32 = 12;
+const SCHEMA_VERSION: i32 = 13;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -628,6 +628,10 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
              ALTER TABLE durable_events_v12 RENAME TO durable_events;",
         )
         .map_err(map_sql_err)?;
+    }
+
+    if current_version < 13 {
+        erasure::remove_unowned_legacy_subagents(&tx)?;
     }
 
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -2283,6 +2287,22 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
+    async fn append_instance_trace(&self, trace: &TraceRecord) -> Result<bool, StoreError> {
+        let tr = trace.clone();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            if !erasure::instance_alive(&tx, &tr.instance_id)? {
+                return Ok(false);
+            }
+            insert_trace(&tx, &tr)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(true)
+        })
+        .await
+    }
+
     async fn query_traces(&self, query: &TraceQuery) -> Result<Vec<TraceRecord>, StoreError> {
         let q = query.clone();
         let lim = if q.limit == 0 { 100 } else { q.limit.min(500) } as i64;
@@ -2735,6 +2755,11 @@ impl BorrilStore for SqliteStore {
                 thinking_floor_seq,
             ) = src_row;
 
+            if lifecycle == "deleting" {
+                return Err(StoreError::Db(format!(
+                    "source instance '{src_id}' is being deleted"
+                )));
+            }
             if lifecycle == "active" && !allow_idle_active {
                 return Err(StoreError::AlreadyLeased {
                     instance_id: src_id,
@@ -3594,6 +3619,7 @@ impl BorrilStore for SqliteStore {
         owner_boot_id: &str,
         lease_ms: u64,
         now_ms: u64,
+        take_over: bool,
     ) -> Result<Vec<InstanceId>, StoreError> {
         let id = instance_id.clone();
         let owner_boot_id = owner_boot_id.to_string();
@@ -3601,16 +3627,25 @@ impl BorrilStore for SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
-            let tree = erasure::begin_deletion(&tx, &id, &owner_boot_id, lease_ms, now_ms)?;
+            let tree =
+                erasure::begin_deletion(&tx, &id, &owner_boot_id, lease_ms, now_ms, take_over)?;
             tx.commit().map_err(map_sql_err)?;
             Ok(tree)
         })
         .await
     }
 
-    async fn pending_deletions(&self, now_ms: u64) -> Result<Vec<InstanceId>, StoreError> {
-        self.run_blocking(move |conn| erasure::pending_deletions(conn, now_ms))
-            .await
+    async fn pending_deletions(
+        &self,
+        owner_boot_id: &str,
+        now_ms: u64,
+        take_over: bool,
+    ) -> Result<Vec<InstanceId>, StoreError> {
+        let owner_boot_id = owner_boot_id.to_string();
+        self.run_blocking(move |conn| {
+            erasure::pending_deletions(conn, &owner_boot_id, now_ms, take_over)
+        })
+        .await
     }
 
     async fn instance_exists(&self, instance_id: &InstanceId) -> Result<bool, StoreError> {
@@ -5793,14 +5828,23 @@ mod tests {
 
         assert!(
             store
-                .begin_deletion(&id, "boot", 60_000, 2)
+                .begin_deletion(&id, "boot", 60_000, 2, false)
                 .await
                 .unwrap()
                 .is_empty()
         );
-        assert!(store.pending_deletions(3).await.unwrap().is_empty());
+        assert!(
+            store
+                .pending_deletions("boot", 3, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
-            store.pending_deletions(60_003).await.unwrap(),
+            store
+                .pending_deletions("boot", 60_003, false)
+                .await
+                .unwrap(),
             vec![id.clone()]
         );
         assert_eq!(
@@ -5819,7 +5863,13 @@ mod tests {
         );
 
         store.delete_instance(&id, "boot", 4).await.unwrap();
-        assert!(store.pending_deletions(60_003).await.unwrap().is_empty());
+        assert!(
+            store
+                .pending_deletions("boot", 60_003, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(turn_writes(&store, &id, "late", "t_live").await, [false; 3]);
         assert_eq!(
             table_counts(&store)
@@ -5840,16 +5890,24 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            store.begin_deletion(&id, "boot", 60_000, 500).await,
+            store.begin_deletion(&id, "boot", 60_000, 500, false).await,
             Err(StoreError::AlreadyLeased { .. })
         ));
-        assert!(store.pending_deletions(500).await.unwrap().is_empty());
+        assert!(
+            store
+                .pending_deletions("boot", 500, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         store
-            .begin_deletion(&id, "boot", 60_000, 2_000)
+            .begin_deletion(&id, "boot", 60_000, 2_000, false)
             .await
             .unwrap();
         assert!(matches!(
-            store.begin_deletion(&id, "next-boot", 60_000, 2_001).await,
+            store
+                .begin_deletion(&id, "next-boot", 60_000, 2_001, false)
+                .await,
             Err(StoreError::AlreadyLeased { .. })
         ));
         assert!(matches!(
@@ -5857,14 +5915,23 @@ mod tests {
             Err(StoreError::AlreadyLeased { .. })
         ));
         assert_eq!(
-            store.pending_deletions(62_001).await.unwrap(),
+            store
+                .pending_deletions("next-boot", 62_001, false)
+                .await
+                .unwrap(),
             vec![id.clone()]
         );
         store
-            .begin_deletion(&id, "next-boot", 60_000, 62_001)
+            .begin_deletion(&id, "next-boot", 60_000, 62_001, false)
             .await
             .unwrap();
-        assert!(store.pending_deletions(62_002).await.unwrap().is_empty());
+        assert!(
+            store
+                .pending_deletions("next-boot", 62_002, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             store
                 .delete_instance(&id, "next-boot", 62_002)
@@ -5875,54 +5942,143 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletion_finds_subagent_artifacts_from_before_subagents_were_durable() {
+    async fn an_exclusive_owner_takes_over_leases_of_dead_boots_at_once() {
         let store = SqliteStore::open_in_memory().unwrap();
-        let parent = InstanceId::new("boss", "mia");
-        let legacy = InstanceId::new("helper", "sub_0123abcd");
-        let namesake = InstanceId::new("other", "sub_0123abcd");
-        let unrelated = InstanceId::new("helper", "sub_ffff");
+        let id = InstanceId::new("boss", "lou");
+        let kid = InstanceId::new("helper", "sub_kid");
         store
-            .claim_and_hydrate(&parent, "boot", 1_000, 1)
+            .claim_and_hydrate(&id, "crashed-boot", 60_000, 10)
             .await
             .unwrap();
         store
-            .claim_and_hydrate(&namesake, "boot", 1_000, 1)
+            .create_subagent(&subagent_record("sub_kid", &id), &SubagentSeed::default())
             .await
             .unwrap();
-        let result = json!({ "ToolResult": {
-            "call_id": "c1",
-            "tool_name": "spawn_subagent",
-            "content": { "subagent_id": "sub_0123abcd", "template_id": "helper" },
-            "is_error": false,
-            "trust": "Trusted",
-            "denial_source": null,
-            "raw_byte_len": 10
-        } });
-        let parent_str = parent.canonical();
         store
-            .run_blocking(move |conn| {
-                conn.execute(
-                    "INSERT INTO frame_entries
-                     (instance_id, seq, turn_id, kind_json, metadata_json, created_at_ms)
-                     VALUES (?1, 1, 't1', ?2, '{}', 1)",
-                    params![parent_str, serde_json::to_string(&result).unwrap()],
-                )
-                .map_err(map_sql_err)?;
-                Ok(())
-            })
+            .claim_and_hydrate(&kid, "crashed-boot", 60_000, 10)
             .await
             .unwrap();
-        for (owner, n) in [
-            (&legacy, "a"),
-            (&legacy, "b"),
-            (&namesake, "c"),
-            (&unrelated, "d"),
-        ] {
+        assert_eq!(
             store
-                .store_artifact(&turn_artifact(owner, &format!("art_{n}"), "sub_0123abcd"))
+                .begin_deletion(&id, "boot", 60_000, 20, true)
+                .await
+                .unwrap(),
+            vec![kid.clone()]
+        );
+        assert!(
+            store
+                .pending_deletions("boot", 30, true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .pending_deletions("next-boot", 30, true)
+                .await
+                .unwrap(),
+            vec![id.clone()]
+        );
+        assert!(
+            store
+                .pending_deletions("next-boot", 30, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let deleted = store.delete_instance(&id, "boot", 40).await.unwrap();
+        assert_eq!(deleted.subagents, vec![kid.canonical()]);
+    }
+
+    async fn insert_legacy_rows(
+        store: &SqliteStore,
+        rows: Vec<(InstanceId, &'static str, &'static str, Option<&'static str>)>,
+    ) {
+        for (owner, turn, root_turn, artifact) in rows {
+            let mut trace = turn_trace(&owner, turn);
+            trace.root_turn_id = root_turn.into();
+            store.append_trace(&trace).await.unwrap();
+            if let Some(artifact) = artifact {
+                store
+                    .store_artifact(&turn_artifact(&owner, artifact, turn))
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    fn legacy_world() -> Vec<(InstanceId, &'static str, &'static str, Option<&'static str>)> {
+        vec![
+            (InstanceId::new("boss", "mia"), "turn_mia", "turn_mia", None),
+            (
+                InstanceId::new("helper", "sub_aa"),
+                "sub_aa",
+                "turn_mia",
+                Some("art_a"),
+            ),
+            (
+                InstanceId::new("helper", "sub_aa"),
+                "sub_aa",
+                "turn_mia",
+                Some("art_b"),
+            ),
+            (
+                InstanceId::new("helper", "sub_bb"),
+                "sub_bb",
+                "turn_mia",
+                Some("art_e"),
+            ),
+            (
+                InstanceId::new("other", "sub_aa"),
+                "turn_own",
+                "turn_mia",
+                Some("art_c"),
+            ),
+            (InstanceId::new("boss", "zed"), "turn_zed", "turn_zed", None),
+            (
+                InstanceId::new("helper", "sub_ff"),
+                "sub_ff",
+                "turn_zed",
+                Some("art_d"),
+            ),
+            (
+                InstanceId::new("helper", "sub_gone"),
+                "sub_gone",
+                "turn_gone",
+                Some("art_f"),
+            ),
+        ]
+    }
+
+    async fn claim_all(store: &SqliteStore, keys: &[(&str, &str)]) {
+        for (template, key) in keys {
+            store
+                .claim_and_hydrate(&InstanceId::new(*template, *key), "boot", 1_000, 1)
                 .await
                 .unwrap();
         }
+    }
+
+    async fn artifacts_kept(store: &SqliteStore) -> Vec<String> {
+        let mut kept = Vec::new();
+        for id in ["art_a", "art_b", "art_c", "art_d", "art_e", "art_f"] {
+            if store.load_artifact(id).await.unwrap().is_some() {
+                kept.push(id.to_string());
+            }
+        }
+        kept
+    }
+
+    #[tokio::test]
+    async fn deleting_a_parent_removes_its_subagents_from_before_subagents_were_durable() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        claim_all(
+            &store,
+            &[("boss", "mia"), ("boss", "zed"), ("other", "sub_aa")],
+        )
+        .await;
+        insert_legacy_rows(&store, legacy_world()).await;
+        let parent = InstanceId::new("boss", "mia");
 
         let export = store.export_instance(&parent, 5).await.unwrap().unwrap();
         let exported: Vec<_> = export
@@ -5930,22 +6086,61 @@ mod tests {
             .iter()
             .map(|a| a.artifact_id.as_str())
             .collect();
-        assert_eq!(exported, ["art_a", "art_b"]);
+        assert_eq!(exported, ["art_a", "art_b", "art_e"]);
+        assert_eq!(export.traces.len(), 4);
 
+        let marked = store
+            .begin_deletion(&parent, "boot", 1_000, 5, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            marked,
+            vec![
+                InstanceId::new("helper", "sub_aa"),
+                InstanceId::new("helper", "sub_bb")
+            ]
+        );
         let deleted = store.delete_instance(&parent, "boot", 5).await.unwrap();
-        assert_eq!(deleted.subagents, vec![legacy.canonical()]);
-        assert_eq!(deleted.artifacts, 2);
-        for (id, kept) in [
-            ("art_a", false),
-            ("art_b", false),
-            ("art_c", true),
-            ("art_d", true),
-        ] {
-            assert_eq!(
-                store.load_artifact(id).await.unwrap().is_some(),
-                kept,
-                "{id}"
-            );
-        }
+        assert_eq!(deleted.subagents, ["helper:sub_aa", "helper:sub_bb"]);
+        assert_eq!(deleted.artifacts, 3);
+        assert_eq!(deleted.traces, 4);
+        assert_eq!(artifacts_kept(&store).await, ["art_c", "art_d", "art_f"]);
+    }
+
+    #[tokio::test]
+    async fn upgrading_removes_subagent_rows_from_before_subagents_were_durable_that_no_instance_owns()
+     {
+        let store = SqliteStore::open_in_memory().unwrap();
+        claim_all(
+            &store,
+            &[("boss", "mia"), ("boss", "zed"), ("other", "sub_aa")],
+        )
+        .await;
+        insert_legacy_rows(&store, legacy_world()).await;
+        store
+            .run_blocking(|conn| {
+                conn.execute_batch(
+                    "DELETE FROM instances WHERE instance_id = 'boss:zed';
+                     PRAGMA user_version = 12;",
+                )
+                .map_err(map_sql_err)?;
+                run_migrations(conn)
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.schema_version().await.unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            artifacts_kept(&store).await,
+            ["art_a", "art_b", "art_c", "art_e"]
+        );
+        let orphan_traces = store
+            .query_traces(&TraceQuery {
+                instance_id: Some("helper:sub_ff".into()),
+                limit: 10,
+                ..TraceQuery::default()
+            })
+            .await
+            .unwrap();
+        assert!(orphan_traces.is_empty());
     }
 }

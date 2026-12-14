@@ -1042,34 +1042,45 @@ pub trait BorrilStore: Send + Sync {
 
     /// Marks an instance and the subagents below it as being deleted, and returns the subagents.
     ///
-    /// The marked instances can't be claimed, and their turns can't write artifacts, traces or
-    /// memories, until [`delete_instance`](Self::delete_instance) removes them. The mark is
-    /// durable and leased to `owner_boot_id` for `lease_ms`. Once that lease expires without the
-    /// deletion finishing, [`pending_deletions`](Self::pending_deletions) lists the instance so
-    /// another owner can finish it.
+    /// The marked instances can't be claimed, forked or given subagents, and their turns can't
+    /// write artifacts, traces or memories, until [`delete_instance`](Self::delete_instance)
+    /// removes them. The mark is durable and leased to `owner_boot_id` for `lease_ms`. Once
+    /// that lease expires without the deletion finishing,
+    /// [`pending_deletions`](Self::pending_deletions) lists the instance so it can be finished.
+    /// With `take_over`, leases held by other boots are treated as dead and taken over, which is
+    /// only sound while no other process uses the store.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::AlreadyLeased`] while another owner than `owner_boot_id` holds a
-    /// live lease on one of them, a deletion lease included, and [`StoreError`] when the store
-    /// cannot be written.
+    /// live lease on one of them, a deletion lease included, unless `take_over` is set, and
+    /// [`StoreError`] when the store cannot be written.
     async fn begin_deletion(
         &self,
         instance_id: &InstanceId,
         _owner_boot_id: &str,
         _lease_ms: u64,
         _now_ms: u64,
+        _take_over: bool,
     ) -> Result<Vec<InstanceId>, StoreError> {
         self.subagent_tree(instance_id).await
     }
 
-    /// Lists instances marked by [`begin_deletion`](Self::begin_deletion) whose deletion lease
-    /// expired at `now_ms` before the deletion finished.
+    /// Lists instances marked by [`begin_deletion`](Self::begin_deletion) whose deletion hasn't
+    /// finished and whose deletion lease expired at `now_ms`.
+    ///
+    /// With `take_over`, deletions leased by boots other than `owner_boot_id` are listed even
+    /// while their lease is live, because they are known to be dead.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] when the store cannot be read.
-    async fn pending_deletions(&self, _now_ms: u64) -> Result<Vec<InstanceId>, StoreError> {
+    async fn pending_deletions(
+        &self,
+        _owner_boot_id: &str,
+        _now_ms: u64,
+        _take_over: bool,
+    ) -> Result<Vec<InstanceId>, StoreError> {
         Ok(Vec::new())
     }
 
@@ -1092,6 +1103,18 @@ pub trait BorrilStore: Send + Sync {
     ///
     /// Returns [`StoreError`] when the store cannot be written.
     async fn append_turn_trace(&self, trace: &TraceRecord) -> Result<bool, StoreError> {
+        self.append_trace(trace).await.map(|()| true)
+    }
+
+    /// Appends a trace that belongs to an instance but to none of its turns, such as a
+    /// proactive check, unless the instance is gone or being deleted.
+    ///
+    /// Returns whether it was stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be written.
+    async fn append_instance_trace(&self, trace: &TraceRecord) -> Result<bool, StoreError> {
         self.append_trace(trace).await.map(|()| true)
     }
 

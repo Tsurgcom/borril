@@ -171,6 +171,14 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Declares that the runtime is the only process using its store.
+    ///
+    /// See [`BorrilRuntime::set_exclusive_store`].
+    pub fn exclusive_store(mut self, exclusive: bool) -> Self {
+        self.config.exclusive_store = exclusive;
+        self
+    }
+
     pub fn tool_timeout(mut self, timeout: Duration) -> Self {
         self.config.tool_timeout = timeout;
         self

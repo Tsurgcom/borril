@@ -205,12 +205,19 @@ impl RuntimeInner {
         instance_id: &InstanceId,
         wait_for_lease: bool,
     ) -> Result<Vec<InstanceId>, RuntimeError> {
-        let lease_ms = self.config_snapshot().lease_ms;
+        let config = self.config_snapshot();
+        let lease_ms = config.lease_ms;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(lease_ms) + LEASE_GRACE;
         loop {
             match self
                 .store
-                .begin_deletion(instance_id, &self.boot_id, lease_ms, now_epoch_ms())
+                .begin_deletion(
+                    instance_id,
+                    &self.boot_id,
+                    lease_ms,
+                    now_epoch_ms(),
+                    config.exclusive_store,
+                )
                 .await
             {
                 Ok(tree) => return Ok(tree),
@@ -258,7 +265,7 @@ impl RuntimeInner {
                 drop(lock);
                 if attempts >= STOP_ATTEMPTS {
                     return Err(RuntimeError::Validation(format!(
-                        "instance '{}' kept restarting; nothing was deleted",
+                        "instance '{}' kept restarting; it stays marked for deletion, which is retried",
                         instance_id.canonical()
                     )));
                 }
@@ -279,9 +286,26 @@ impl RuntimeInner {
         Ok(deletion)
     }
 
+    async fn templates_registered(&self, instances: &[InstanceId]) -> bool {
+        let templates = self.templates.read().await;
+        instances
+            .iter()
+            .all(|id| templates.contains_key(&id.template_id))
+    }
+
     pub(crate) async fn finish_pending_deletions(self: &Arc<Self>) -> Result<(), RuntimeError> {
-        for instance_id in self.store.pending_deletions(now_epoch_ms()).await? {
-            if self.is_deleting(&instance_id) {
+        let exclusive = self.config_snapshot().exclusive_store;
+        let pending = self
+            .store
+            .pending_deletions(&self.boot_id, now_epoch_ms(), exclusive)
+            .await?;
+        for instance_id in pending {
+            if self.is_deleting(&instance_id) || self.is_shutting_down() {
+                continue;
+            }
+            let mut owners = self.store.subagent_tree(&instance_id).await?;
+            owners.push(instance_id.clone());
+            if !self.templates_registered(&owners).await {
                 continue;
             }
             if let Err(error) = self.delete_instance(&instance_id, false).await {
@@ -300,27 +324,34 @@ impl BorrilRuntime {
     /// Deletes everything stored for an instance, so the agent forgets that conversation.
     ///
     /// Stops the instance and every subagent below it first, ending running turns without a
-    /// result. Then every registered plugin removes what it keeps for each of them through
+    /// result, and marks them in the store as being deleted. Then every registered plugin
+    /// removes what it keeps for each of them through
     /// [`Plugin::on_instance_deleted`](crate::Plugin::on_instance_deleted), such as a sandbox
     /// workspace. Last, one store transaction removes their history, mailbox, pending
     /// approvals, schedules (proactive ones too), vault memories and their search index, core
-    /// profile, artifacts, traces and subagent records, including subagents that are
+    /// profile, events, artifacts, traces and subagent records, including subagents that are
     /// suspended or stopped, at any depth.
     ///
     /// While the deletion runs, dispatches, resumes, subagent runs and schedule firings for
     /// the instance fail with [`RuntimeError::Deleting`], and schedule firings already under
     /// way are dropped, so nothing brings the deleted data back, not even a restart. A
-    /// dispatch after the deletion starts a new, empty conversation. Forks made with
-    /// [`fork`](Self::fork) are independent copies and are not deleted. Deleting an instance
-    /// with nothing stored succeeds with [`InstanceDeletion::existed`] set to `false`.
+    /// deletion that fails or is cut off after the mark keeps the instance refused and is
+    /// finished in the background once its lease expires, after a restart too. When another
+    /// process holds a lease on the instance, the deletion waits up to one lease duration for
+    /// it to expire; with [`set_exclusive_store`](Self::set_exclusive_store) a lease left by
+    /// an earlier boot is taken over at once. A dispatch after the deletion starts a new,
+    /// empty conversation. Forks made with [`fork`](Self::fork) are independent copies and
+    /// are not deleted. Deleting an instance with nothing stored succeeds with
+    /// [`InstanceDeletion::existed`] set to `false`.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::Draining`] during shutdown, [`RuntimeError::Validation`] if the
-    /// instance or a subagent does not stop in time, [`RuntimeError::Store`] if the store fails
-    /// or another process holds a lease on one of them, and [`RuntimeError::PluginCleanup`] if
-    /// a plugin can't remove its data, in which case the store is left untouched. Deletion is
-    /// idempotent, so retry after an error.
+    /// instance or a subagent does not stop in time, in which case nothing is marked,
+    /// [`RuntimeError::Store`] if the store fails or another process keeps a lease on one of
+    /// them, and [`RuntimeError::PluginCleanup`] if a plugin can't remove its data, in which
+    /// case the store keeps the data and the mark and the deletion is retried. Deletion is
+    /// idempotent, so it is safe to retry after an error.
     ///
     /// # Examples
     ///

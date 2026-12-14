@@ -89,7 +89,8 @@ pub trait Plugin: Send + Sync + 'static {
     /// # Errors
     ///
     /// Returns an error when the data can't be removed. The deletion then fails with
-    /// [`RuntimeError::PluginCleanup`], leaves the store untouched, and can be retried.
+    /// [`RuntimeError::PluginCleanup`] and keeps the stored data, with the instance marked as
+    /// being deleted, and the runtime retries it once the deletion's lease expires.
     fn on_instance_deleted(
         &self,
         instance: &InstanceId,

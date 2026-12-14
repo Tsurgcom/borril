@@ -649,6 +649,50 @@ async fn delete_key_removes_one_user_in_every_agent_and_a_failing_plugin_keeps_t
     rt.shutdown().await;
 }
 
+async fn wait_until_deleted(rt: &BorrilRuntime, instance: &InstanceId) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while rt.export_instance(instance).await.unwrap().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} was never deleted",
+            instance.canonical()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_deletion_a_plugin_failed_is_finished_without_the_host_retrying() {
+    let path = temp_db();
+    let janitor = Janitor::default();
+    let rt = runtime(
+        Arc::new(SqliteStore::open_file(&path).unwrap()),
+        janitor.clone(),
+    )
+    .await;
+    let ivy = InstanceId::new("notes", "ivy");
+    rt.session("notes", "ivy").run("hi").await.unwrap();
+    remember(&rt, &ivy, "tea").await;
+
+    janitor.fail.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        rt.delete_instance(&ivy).await,
+        Err(RuntimeError::PluginCleanup { .. })
+    ));
+    let refused = rt.session("notes", "ivy").run("still there?").await;
+    assert!(
+        matches!(&refused, Err(RuntimeError::Deleting(id)) if *id == ivy.canonical()),
+        "{refused:?}"
+    );
+    janitor.fail.store(false, Ordering::SeqCst);
+    wait_until_deleted(&rt, &ivy).await;
+    assert_eq!(*janitor.removed.lock().unwrap(), vec![ivy.canonical()]);
+    assert!(all_empty(&path), "{:?}", table_counts(&path));
+    assert_eq!(recall_hits(&path, "tea"), 0);
+    rt.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
 fn all_empty(path: &Path) -> bool {
     table_counts(path).iter().all(|(_, n)| *n == 0)
 }
@@ -950,130 +994,130 @@ impl BorrilStore for LaggingStore {
 
     async fn list_recovery_queue_page(
         &self,
-        _limit: usize,
-        _after_instance: Option<&InstanceId>,
+        limit: usize,
+        after_instance: Option<&InstanceId>,
     ) -> Result<Vec<InstanceId>, StoreError> {
         self.inner
-            .list_recovery_queue_page(_limit, _after_instance)
+            .list_recovery_queue_page(limit, after_instance)
             .await
     }
 
     async fn cancel_suspended_instance(
         &self,
-        _instance_id: &InstanceId,
-        _detail: &str,
-        _now_ms: u64,
+        instance_id: &InstanceId,
+        detail: &str,
+        now_ms: u64,
     ) -> Result<bool, StoreError> {
         self.inner
-            .cancel_suspended_instance(_instance_id, _detail, _now_ms)
+            .cancel_suspended_instance(instance_id, detail, now_ms)
             .await
     }
 
     async fn set_instance_tainted_fenced(
         &self,
-        _instance_id: &InstanceId,
-        _expected_fence: u64,
-        _tainted: bool,
-        _now_ms: u64,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        tainted: bool,
+        now_ms: u64,
     ) -> Result<(), StoreError> {
         self.inner
-            .set_instance_tainted_fenced(_instance_id, _expected_fence, _tainted, _now_ms)
+            .set_instance_tainted_fenced(instance_id, expected_fence, tainted, now_ms)
             .await
     }
 
-    async fn gc(&self, _policy: &RetentionPolicy) -> Result<GcStats, StoreError> {
-        self.inner.gc(_policy).await
+    async fn gc(&self, policy: &RetentionPolicy) -> Result<GcStats, StoreError> {
+        self.inner.gc(policy).await
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn arm_idle_compaction_fenced(
         &self,
-        _instance_id: &InstanceId,
-        _expected_fence: u64,
-        _due_at_ms: u64,
-        _cache_expires_at_ms: u64,
-        _port_id: &str,
-        _use_fallback: bool,
-        _now_ms: u64,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        due_at_ms: u64,
+        cache_expires_at_ms: u64,
+        port_id: &str,
+        use_fallback: bool,
+        now_ms: u64,
     ) -> Result<(), StoreError> {
         self.inner
             .arm_idle_compaction_fenced(
-                _instance_id,
-                _expected_fence,
-                _due_at_ms,
-                _cache_expires_at_ms,
-                _port_id,
-                _use_fallback,
-                _now_ms,
+                instance_id,
+                expected_fence,
+                due_at_ms,
+                cache_expires_at_ms,
+                port_id,
+                use_fallback,
+                now_ms,
             )
             .await
     }
 
-    async fn clear_idle_compaction(&self, _instance_id: &InstanceId) -> Result<(), StoreError> {
-        self.inner.clear_idle_compaction(_instance_id).await
+    async fn clear_idle_compaction(&self, instance_id: &InstanceId) -> Result<(), StoreError> {
+        self.inner.clear_idle_compaction(instance_id).await
     }
 
     async fn take_due_idle_compactions(
         &self,
-        _now_ms: u64,
-        _limit: usize,
+        now_ms: u64,
+        limit: usize,
     ) -> Result<Vec<DueIdleCompaction>, StoreError> {
-        self.inner.take_due_idle_compactions(_now_ms, _limit).await
+        self.inner.take_due_idle_compactions(now_ms, limit).await
     }
 
     async fn create_schedule(
         &self,
-        _schedule: &Schedule,
-        _expected_fence: Option<u64>,
-        _max_active: Option<usize>,
+        schedule: &Schedule,
+        expected_fence: Option<u64>,
+        max_active: Option<usize>,
     ) -> Result<(), StoreError> {
         self.inner
-            .create_schedule(_schedule, _expected_fence, _max_active)
+            .create_schedule(schedule, expected_fence, max_active)
             .await
     }
 
-    async fn list_schedules(&self, _instance_id: &InstanceId) -> Result<Vec<Schedule>, StoreError> {
-        self.inner.list_schedules(_instance_id).await
+    async fn list_schedules(&self, instance_id: &InstanceId) -> Result<Vec<Schedule>, StoreError> {
+        self.inner.list_schedules(instance_id).await
     }
 
     async fn cancel_schedule(
         &self,
-        _instance_id: &InstanceId,
-        _schedule_id: &str,
-        _expected_fence: Option<u64>,
-        _now_ms: u64,
+        instance_id: &InstanceId,
+        schedule_id: &str,
+        expected_fence: Option<u64>,
+        now_ms: u64,
     ) -> Result<bool, StoreError> {
         self.inner
-            .cancel_schedule(_instance_id, _schedule_id, _expected_fence, _now_ms)
+            .cancel_schedule(instance_id, schedule_id, expected_fence, now_ms)
             .await
     }
 
     async fn take_due_schedules(
         &self,
-        _now_ms: u64,
-        _limit: usize,
+        now_ms: u64,
+        limit: usize,
     ) -> Result<Vec<DueSchedule>, StoreError> {
-        self.inner.take_due_schedules(_now_ms, _limit).await
+        self.inner.take_due_schedules(now_ms, limit).await
     }
 
     async fn ack_schedule_dispatch(
         &self,
-        _schedule_id: &str,
-        _dispatch_id: &str,
+        schedule_id: &str,
+        dispatch_id: &str,
     ) -> Result<(), StoreError> {
         self.inner
-            .ack_schedule_dispatch(_schedule_id, _dispatch_id)
+            .ack_schedule_dispatch(schedule_id, dispatch_id)
             .await
     }
 
     async fn set_instance_timezone(
         &self,
-        _instance_id: &InstanceId,
-        _timezone: Option<&str>,
-        _now_ms: u64,
+        instance_id: &InstanceId,
+        timezone: Option<&str>,
+        now_ms: u64,
     ) -> Result<(), StoreError> {
         self.inner
-            .set_instance_timezone(_instance_id, _timezone, _now_ms)
+            .set_instance_timezone(instance_id, timezone, now_ms)
             .await
     }
 
@@ -1083,69 +1127,66 @@ impl BorrilStore for LaggingStore {
 
     async fn proactive_events_after(
         &self,
-        _template_id: Option<&str>,
-        _after_cursor: u64,
-        _limit: usize,
+        template_id: Option<&str>,
+        after_cursor: u64,
+        limit: usize,
     ) -> Result<Vec<ProactiveEventRecord>, StoreError> {
         self.inner
-            .proactive_events_after(_template_id, _after_cursor, _limit)
+            .proactive_events_after(template_id, after_cursor, limit)
             .await
     }
 
     async fn instance_timezone(
         &self,
-        _instance_id: &InstanceId,
+        instance_id: &InstanceId,
     ) -> Result<Option<String>, StoreError> {
-        self.inner.instance_timezone(_instance_id).await
+        self.inner.instance_timezone(instance_id).await
     }
 
-    async fn arm_schedule(&self, _schedule: &Schedule) -> Result<(), StoreError> {
-        self.inner.arm_schedule(_schedule).await
+    async fn arm_schedule(&self, schedule: &Schedule) -> Result<(), StoreError> {
+        self.inner.arm_schedule(schedule).await
     }
 
-    async fn get_schedule(&self, _schedule_id: &str) -> Result<Option<Schedule>, StoreError> {
-        self.inner.get_schedule(_schedule_id).await
+    async fn get_schedule(&self, schedule_id: &str) -> Result<Option<Schedule>, StoreError> {
+        self.inner.get_schedule(schedule_id).await
     }
 
     async fn record_schedule_use(
         &self,
-        _schedule_id: &str,
-        _period: i64,
-        _limit: u32,
+        schedule_id: &str,
+        period: i64,
+        limit: u32,
     ) -> Result<bool, StoreError> {
         self.inner
-            .record_schedule_use(_schedule_id, _period, _limit)
+            .record_schedule_use(schedule_id, period, limit)
             .await
     }
 
     async fn delete_instance(
         &self,
-        _instance_id: &InstanceId,
-        _owner_boot_id: &str,
-        _now_ms: u64,
+        instance_id: &InstanceId,
+        owner_boot_id: &str,
+        now_ms: u64,
     ) -> Result<InstanceDeletion, StoreError> {
         self.inner
-            .delete_instance(_instance_id, _owner_boot_id, _now_ms)
+            .delete_instance(instance_id, owner_boot_id, now_ms)
             .await
     }
 
     async fn export_instance(
         &self,
-        _instance_id: &InstanceId,
-        _now_ms: u64,
+        instance_id: &InstanceId,
+        now_ms: u64,
     ) -> Result<Option<InstanceExport>, StoreError> {
-        self.inner.export_instance(_instance_id, _now_ms).await
+        self.inner.export_instance(instance_id, now_ms).await
     }
 
-    async fn instances_with_key(&self, _key: &str) -> Result<Vec<InstanceId>, StoreError> {
-        self.inner.instances_with_key(_key).await
+    async fn instances_with_key(&self, key: &str) -> Result<Vec<InstanceId>, StoreError> {
+        self.inner.instances_with_key(key).await
     }
 
-    async fn subagent_tree(
-        &self,
-        _instance_id: &InstanceId,
-    ) -> Result<Vec<InstanceId>, StoreError> {
-        self.inner.subagent_tree(_instance_id).await
+    async fn subagent_tree(&self, instance_id: &InstanceId) -> Result<Vec<InstanceId>, StoreError> {
+        self.inner.subagent_tree(instance_id).await
     }
 
     async fn begin_deletion(
@@ -1154,14 +1195,26 @@ impl BorrilStore for LaggingStore {
         owner_boot_id: &str,
         lease_ms: u64,
         now_ms: u64,
+        take_over: bool,
     ) -> Result<Vec<InstanceId>, StoreError> {
         self.inner
-            .begin_deletion(instance_id, owner_boot_id, lease_ms, now_ms)
+            .begin_deletion(instance_id, owner_boot_id, lease_ms, now_ms, take_over)
             .await
     }
 
-    async fn pending_deletions(&self, now_ms: u64) -> Result<Vec<InstanceId>, StoreError> {
-        self.inner.pending_deletions(now_ms).await
+    async fn pending_deletions(
+        &self,
+        owner_boot_id: &str,
+        now_ms: u64,
+        take_over: bool,
+    ) -> Result<Vec<InstanceId>, StoreError> {
+        self.inner
+            .pending_deletions(owner_boot_id, now_ms, take_over)
+            .await
+    }
+
+    async fn append_instance_trace(&self, trace: &TraceRecord) -> Result<bool, StoreError> {
+        self.inner.append_instance_trace(trace).await
     }
 
     async fn store_turn_artifact(&self, artifact: &ArtifactRecord) -> Result<bool, StoreError> {
@@ -1186,66 +1239,57 @@ impl BorrilStore for LaggingStore {
 
     async fn vault_insert_for_turn(
         &self,
-        _instance_id: &InstanceId,
+        instance_id: &InstanceId,
         entry: &VaultEntry,
     ) -> Result<bool, StoreError> {
-        self.inner.vault_insert_for_turn(_instance_id, entry).await
+        self.inner.vault_insert_for_turn(instance_id, entry).await
     }
 
-    async fn instance_exists(&self, _instance_id: &InstanceId) -> Result<bool, StoreError> {
-        self.inner.instance_exists(_instance_id).await
+    async fn instance_exists(&self, instance_id: &InstanceId) -> Result<bool, StoreError> {
+        self.inner.instance_exists(instance_id).await
     }
 
     async fn rearm_failed_schedule(
         &self,
-        _schedule_id: &str,
-        _dispatch_id: &str,
-        _next_fire_at_ms: u64,
-        _max_fire_count: u64,
+        schedule_id: &str,
+        dispatch_id: &str,
+        next_fire_at_ms: u64,
+        max_fire_count: u64,
     ) -> Result<bool, StoreError> {
         self.inner
-            .rearm_failed_schedule(
-                _schedule_id,
-                _dispatch_id,
-                _next_fire_at_ms,
-                _max_fire_count,
-            )
+            .rearm_failed_schedule(schedule_id, dispatch_id, next_fire_at_ms, max_fire_count)
             .await
     }
 
     async fn create_subagent(
         &self,
-        _record: &SubagentRecord,
-        _seed: &SubagentSeed,
+        record: &SubagentRecord,
+        seed: &SubagentSeed,
     ) -> Result<(SubagentRecord, bool), StoreError> {
-        self.inner.create_subagent(_record, _seed).await
+        self.inner.create_subagent(record, seed).await
     }
 
-    async fn subagent(&self, _subagent_id: &str) -> Result<Option<SubagentRecord>, StoreError> {
-        self.inner.subagent(_subagent_id).await
+    async fn subagent(&self, subagent_id: &str) -> Result<Option<SubagentRecord>, StoreError> {
+        self.inner.subagent(subagent_id).await
     }
 
     async fn list_subagents(
         &self,
-        _parent_id: &InstanceId,
+        parent_id: &InstanceId,
     ) -> Result<Vec<SubagentRecord>, StoreError> {
-        self.inner.list_subagents(_parent_id).await
+        self.inner.list_subagents(parent_id).await
     }
 
-    async fn begin_subagent_run(
-        &self,
-        _subagent_id: &str,
-        _now_ms: u64,
-    ) -> Result<u32, StoreError> {
-        self.inner.begin_subagent_run(_subagent_id, _now_ms).await
+    async fn begin_subagent_run(&self, subagent_id: &str, now_ms: u64) -> Result<u32, StoreError> {
+        self.inner.begin_subagent_run(subagent_id, now_ms).await
     }
 
     async fn discard_subagent(
         &self,
-        _subagent_id: &str,
-        _now_ms: u64,
+        subagent_id: &str,
+        now_ms: u64,
     ) -> Result<Vec<String>, StoreError> {
-        self.inner.discard_subagent(_subagent_id, _now_ms).await
+        self.inner.discard_subagent(subagent_id, now_ms).await
     }
 }
 
@@ -1302,7 +1346,7 @@ async fn crash_with_lease(path: &Path, instance: &InstanceId, boot: &str, lease_
 }
 
 #[tokio::test]
-async fn deleting_right_after_a_crash_takes_over_the_dead_lease() {
+async fn deleting_right_after_a_crash_waits_out_the_dead_lease() {
     let path = temp_db();
     let olga = InstanceId::new("notes", "olga");
     crash_with_lease(&path, &olga, "crashed-boot", 1_500).await;
@@ -1318,6 +1362,29 @@ async fn deleting_right_after_a_crash_takes_over_the_dead_lease() {
     assert!(deleted.existed);
     assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(*janitor.removed.lock().unwrap(), vec![olga.canonical()]);
+    assert!(all_empty(&path), "{:?}", table_counts(&path));
+    rt.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn an_exclusive_runtime_deletes_right_after_a_crash_without_waiting() {
+    let path = temp_db();
+    let sven = InstanceId::new("notes", "sven");
+    crash_with_lease(&path, &sven, "crashed-boot", 3_600_000).await;
+
+    let janitor = Janitor::default();
+    let rt = runtime(
+        Arc::new(SqliteStore::open_file(&path).unwrap()),
+        janitor.clone(),
+    )
+    .await;
+    rt.set_exclusive_store(true);
+    let started = std::time::Instant::now();
+    let deleted = rt.delete_instance(&sven).await.unwrap();
+    assert!(deleted.existed);
+    assert!(started.elapsed() < Duration::from_millis(900));
+    assert_eq!(*janitor.removed.lock().unwrap(), vec![sven.canonical()]);
     assert!(all_empty(&path), "{:?}", table_counts(&path));
     rt.shutdown().await;
     let _ = std::fs::remove_file(&path);
@@ -1343,7 +1410,7 @@ async fn a_live_lease_elsewhere_blocks_the_deletion_before_any_plugin_runs() {
     assert!(janitor.removed.lock().unwrap().is_empty());
     assert!(
         store
-            .pending_deletions(now_ms() + 3_600_000)
+            .pending_deletions("any-boot", now_ms() + 3_600_000, true)
             .await
             .unwrap()
             .is_empty()
@@ -1369,11 +1436,11 @@ async fn a_deletion_cut_off_by_a_crash_is_finished_once_its_lease_expires() {
     rt.shutdown().await;
     let store = SqliteStore::open_file(&path).unwrap();
     store
-        .begin_deletion(&quinn, "dead-boot", 1_000, now_ms() - 5_000)
+        .begin_deletion(&quinn, "dead-boot", 1_000, now_ms() - 5_000, false)
         .await
         .unwrap();
     store
-        .begin_deletion(&rhea, "dead-boot", 1_000, now_ms())
+        .begin_deletion(&rhea, "dead-boot", 1_000, now_ms(), false)
         .await
         .unwrap();
 
@@ -1403,6 +1470,37 @@ async fn a_deletion_cut_off_by_a_crash_is_finished_once_its_lease_expires() {
         *janitor.removed.lock().unwrap(),
         vec![quinn.canonical(), rhea.canonical()]
     );
+    assert!(all_empty(&path), "{:?}", table_counts(&path));
+    rt.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn an_exclusive_runtime_finishes_a_deletion_cut_off_by_a_crash_without_waiting() {
+    let path = temp_db();
+    let tara = InstanceId::new("notes", "tara");
+    let rt = runtime(
+        Arc::new(SqliteStore::open_file(&path).unwrap()),
+        Janitor::default(),
+    )
+    .await;
+    rt.session("notes", "tara").run("hi").await.unwrap();
+    rt.shutdown().await;
+    SqliteStore::open_file(&path)
+        .unwrap()
+        .begin_deletion(&tara, "dead-boot", 3_600_000, now_ms(), false)
+        .await
+        .unwrap();
+
+    let janitor = Janitor::default();
+    let rt = runtime(
+        Arc::new(SqliteStore::open_file(&path).unwrap()),
+        janitor.clone(),
+    )
+    .await;
+    rt.set_exclusive_store(true);
+    wait_until_deleted(&rt, &tara).await;
+    assert_eq!(*janitor.removed.lock().unwrap(), vec![tara.canonical()]);
     assert!(all_empty(&path), "{:?}", table_counts(&path));
     rt.shutdown().await;
     let _ = std::fs::remove_file(&path);
