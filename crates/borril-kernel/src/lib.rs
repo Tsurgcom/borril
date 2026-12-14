@@ -26,8 +26,8 @@ pub use guardrails::{
     ResultStubDecision, hash_tool_call, hash_tool_result,
 };
 pub use permissions::{
-    ApprovalPolicy, InputOrigin, JudgeDecision, JudgeRequest, JudgeVerdict, Permission,
-    PermissionMode, PermissionSettings, Provenance,
+    Decision, InputOrigin, JudgeDecision, JudgeRequest, JudgeVerdict, Permission, PermissionMode,
+    PermissionSettings, Provenance, decide,
 };
 pub use rewind::{HeadMoveRefusal, HeadMoveReport, UndoneSideEffect};
 pub use state::{

@@ -10,7 +10,7 @@ use crate::frame::{
 };
 use crate::guardrails::{OutcomeObservation, PreExecVerdict, ResultStubDecision};
 use crate::permissions::{
-    InputOrigin, JudgeDecision, JudgeRequest, JudgeVerdict, Permission, PermissionMode, decide,
+    Decision, InputOrigin, JudgeDecision, JudgeRequest, JudgeVerdict, PermissionMode, decide,
 };
 use crate::rewind;
 use crate::state::{
@@ -1139,8 +1139,12 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
 
 fn handle_steering(state: &mut InstanceState, steer: crate::types::SteerMessage) -> Vec<Effect> {
     if state.lifecycle == LifecycleState::Suspended
-        && let Some(suspended) = &state.suspended
+        && let Some(suspended) = state.suspended.as_mut()
     {
+        if suspended.interaction.kind == JUDGE_INTERACTION_KIND {
+            suspended.pending_steers.push(steer);
+            return Vec::new();
+        }
         match suspended.interaction.on_steer {
             OnSteerPolicy::Keep => {
                 return Vec::new();
@@ -1710,9 +1714,9 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
                     turn_tainted,
                     call.approved,
                 ) {
-                    Permission::Run => {}
-                    Permission::RunApproved => call.approved = true,
-                    Permission::Ask => {
+                    Decision::Run => {}
+                    Decision::RunApproved => call.approved = true,
+                    Decision::Ask => {
                         let interaction = ask_interaction(
                             &call.call_id,
                             &effective_name,
@@ -1722,7 +1726,7 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
                         slots.push(ToolCallSlot::AwaitingResume { call, interaction });
                         continue;
                     }
-                    Permission::Judge => {
+                    Decision::Judge => {
                         let request = judge_request(
                             state,
                             &turn_id,
@@ -1837,7 +1841,7 @@ fn handle_tool_call_finished(
     if let Some(turn) = state.active_turn.as_mut() {
         turn.activity_generation += 1;
     }
-    let accept_all = state.permissions.effective_mode() == PermissionMode::AcceptAll;
+    let allow_all = state.permissions.effective_mode() == PermissionMode::AllowAll;
     if trust == TrustLevel::UntrustedExternal
         && !matches!(outcome, ToolExecutionOutcome::Suspend { .. })
     {
@@ -1884,7 +1888,7 @@ fn handle_tool_call_finished(
             };
 
             if let Some(patch) = profile_patch {
-                if call.approved || accept_all {
+                if call.approved || allow_all {
                     turn.approved_profile_patches
                         .push(turn.pending_profile_patches.len());
                     turn.pending_profile_patches.push(patch);

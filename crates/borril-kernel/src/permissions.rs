@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
-    AcceptAll,
+    AllowAll,
     #[default]
     Auto,
     Ask,
@@ -14,7 +14,7 @@ pub enum PermissionMode {
 impl PermissionMode {
     fn strictness(self) -> u8 {
         match self {
-            Self::AcceptAll => 0,
+            Self::AllowAll => 0,
             Self::Auto => 1,
             Self::Ask => 2,
         }
@@ -31,17 +31,20 @@ impl PermissionMode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ApprovalPolicy {
+pub enum Permission {
     #[default]
-    Never,
-    OnRequest,
-    Always,
+    #[serde(alias = "never")]
+    Allow,
+    #[serde(alias = "on_request")]
+    AskIfMutating,
+    #[serde(alias = "always")]
+    Ask,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionSettings {
     pub mode: PermissionMode,
-    pub approvals: BTreeMap<String, ApprovalPolicy>,
+    pub tools: BTreeMap<String, Permission>,
     pub session_grants: BTreeSet<String>,
     pub judge_available: bool,
 }
@@ -54,13 +57,13 @@ impl PermissionSettings {
         }
     }
 
-    pub fn approval(&self, tool_name: &str) -> ApprovalPolicy {
-        self.approvals.get(tool_name).copied().unwrap_or_default()
+    pub fn tool(&self, tool_name: &str) -> Permission {
+        self.tools.get(tool_name).copied().unwrap_or_default()
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Permission {
+pub enum Decision {
     Run,
     RunApproved,
     Judge,
@@ -73,27 +76,27 @@ pub fn decide(
     mutating: bool,
     tainted: bool,
     approved: bool,
-) -> Permission {
+) -> Decision {
     if approved {
-        return Permission::RunApproved;
+        return Decision::RunApproved;
     }
-    let policy = settings.approval(tool_name);
+    let policy = settings.tool(tool_name);
     let needs_approval = match policy {
-        ApprovalPolicy::Never => mutating && tainted,
-        ApprovalPolicy::OnRequest => mutating,
-        ApprovalPolicy::Always => true,
+        Permission::Allow => mutating && tainted,
+        Permission::AskIfMutating => mutating,
+        Permission::Ask => true,
     };
     if !needs_approval {
-        return Permission::Run;
+        return Decision::Run;
     }
     if settings.session_grants.contains(tool_name) {
-        return Permission::RunApproved;
+        return Decision::RunApproved;
     }
     match settings.effective_mode() {
-        PermissionMode::AcceptAll => Permission::RunApproved,
-        _ if policy == ApprovalPolicy::Always => Permission::Ask,
-        PermissionMode::Auto => Permission::Judge,
-        PermissionMode::Ask => Permission::Ask,
+        PermissionMode::AllowAll => Decision::RunApproved,
+        _ if policy == Permission::Ask => Decision::Ask,
+        PermissionMode::Auto => Decision::Judge,
+        PermissionMode::Ask => Decision::Ask,
     }
 }
 
