@@ -102,8 +102,9 @@ agent = Agent(
         proactive=Proactive(
             every=timedelta(hours=2),
             instructions=(
-                "Look at the user's open to-dos. Act only if one is overdue or due "
-                "within two hours and you haven't reminded them of it yet."
+                "Act if a to-do the user added is overdue or due within two hours "
+                "and you haven't reminded them of it yet. When you act, check "
+                "list_todos first, since they may have done it already."
             ),
             active_hours=("08:00", "21:00"),
         ),
@@ -124,14 +125,16 @@ def on_proactive(event: ProactiveEvent) -> None:
 
 
 async def deliver_reminders(session: Session) -> None:
+    state = await session.inspect()
+    latest = state["instance"]["latest_event_seq"] if state["found"] else 0
     async for event in agent.client.subscribe_stream(
-        session.instance_id, subscribe_deltas=False
+        session.instance_id, after_seq=latest, subscribe_deltas=False
     ):
         if event.type == "turn.completed" and event.turn_id.startswith("turn_sched_"):
             notify("reminder", event.data["output"])
 
 
-async def chat(user: str, timezone: str) -> None:
+async def chat(user: str, timezone: Optional[str]) -> None:
     async with agent:
         session = agent.session(user, timezone=timezone)
         reminders = asyncio.create_task(deliver_reminders(session))
@@ -142,15 +145,16 @@ async def chat(user: str, timezone: str) -> None:
                 break
             if line == "/check":
                 result = await session.check_proactive()
-                print(f"[check] {result['outcome']}")
+                print(f"[check] {result['outcome']} {result.get('reason', '')}")
             elif line:
-                await session.print(line, reasoning=False)
+                reply = await session.run(line)
+                print(reply.text)
         reminders.cancel()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="A personal assistant per user.")
     parser.add_argument("--user", default="me", help="whose assistant to talk to")
-    parser.add_argument("--timezone", default="UTC", help="such as Europe/Berlin")
+    parser.add_argument("--timezone", help="such as Europe/Berlin; remembered per user")
     args = parser.parse_args()
     asyncio.run(chat(args.user, args.timezone))

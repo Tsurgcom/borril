@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Optional
+from unittest.mock import patch
 
 from test_borril_uds_e2e import BORRILD_BIN, REPO_ROOT, MockSseServer
 from test_plugins import bwrap_works, tool_results
@@ -49,13 +50,13 @@ def git(repo: Path, *args: str) -> None:
 
 class TestExamplesLoad(unittest.TestCase):
     def test_every_example_defines_an_agent(self) -> None:
-        os.environ.setdefault("BORRILD_BIN", str(BORRILD_BIN))
         scripts = sorted(EXAMPLES.glob("*.py"))
         self.assertGreaterEqual(len(scripts), 6)
-        for script in scripts:
-            with self.subTest(script.name):
-                namespace = runpy.run_path(str(script), run_name="example")
-                self.assertIsInstance(namespace["agent"], Agent)
+        with patch.dict(os.environ, {"BORRILD_BIN": str(BORRILD_BIN)}):
+            for script in scripts:
+                with self.subTest(script.name):
+                    namespace = runpy.run_path(str(script), run_name="example")
+                    self.assertIsInstance(namespace["agent"], Agent)
 
 
 class TestExamplesRun(unittest.IsolatedAsyncioTestCase):
@@ -154,9 +155,9 @@ class TestExamplesRun(unittest.IsolatedAsyncioTestCase):
             )
             last = mock.seen_bodies[-1]
             self.assertIn("Buy milk", result_text(last, "c2"))
-            history = " ".join(user_texts(last))
-            self.assertIn("Put buy milk on my list", history)
-            self.assertIn("Europe/Berlin", history)
+            said = user_texts(last)
+            self.assertIn("Put buy milk on my list", " ".join(said))
+            self.assertIn("Europe/Berlin", said[-1])
             self.assertIn("schedule_wakeup", json.dumps(last["tools"]))
 
     async def test_custom_plugin_tool_reaches_the_model(self) -> None:
