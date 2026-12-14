@@ -67,6 +67,9 @@ impl WasmPluginRegistry {
         .map_err(|e| RpcError::validation(format!("{}: {e}", path.display())))?;
         let manifest = plugin.manifest();
         let name = manifest.name.clone();
+        if let Some(reserved) = crate::reserved_plugin_error(&name) {
+            return Err(RpcError::validation(reserved));
+        }
         let info = json!({
             "ok": true,
             "name": name,

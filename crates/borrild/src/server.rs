@@ -1701,6 +1701,17 @@ async fn register_template_with_plugins(
     resources: SkillResources,
     plugins: &[String],
 ) -> Result<Vec<String>, RpcError> {
+    let offered = state.runtime.list_plugins().await;
+    if let Some(withheld) = plugins
+        .iter()
+        .filter(|name| !offered.iter().any(|info| &info.name == *name))
+        .find_map(|name| crate::withheld_plugin_error(name))
+    {
+        return Err(RpcError::validation(format!(
+            "template '{}' enables {withheld}",
+            template.id
+        )));
+    }
     state
         .runtime
         .register_template_with_plugins(template, plugins, resources)
@@ -1732,6 +1743,9 @@ struct RegisterPluginParams {
 async fn handle_register_plugin(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
     let p: RegisterPluginParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    if let Some(reserved) = crate::reserved_plugin_error(&p.name) {
+        return Err(RpcError::validation(reserved));
+    }
 
     let mut tools = Vec::with_capacity(p.tools.len());
     {

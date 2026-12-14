@@ -22,7 +22,10 @@ use tokio_util::sync::CancellationToken;
 pub struct BuiltinPlugins {
     /// Directory that holds a workspace per agent instance for the `sandbox` plugin.
     pub sandbox_root: PathBuf,
-    /// Whether commands of the `sandbox` plugin may use the network. `sandbox-net` always may.
+    /// Whether to offer `sandbox-net`, the sandbox whose commands may use the network.
+    ///
+    /// `sandbox` never has the network, so a template's plugin name says whether its commands
+    /// can reach it, and only the operator decides whether a networked variant exists.
     pub sandbox_network: bool,
     /// The `bwrap` executable, by path or by name on `PATH`.
     pub sandbox_bwrap: PathBuf,
@@ -39,10 +42,11 @@ pub struct BuiltinPlugins {
 }
 
 const MIB: u64 = 1 << 20;
+const NETWORKED_SANDBOX: &str = "sandbox-net";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 impl BuiltinPlugins {
-    /// Uses `sandbox_root` for workspaces, with the network off, `bwrap` from `PATH`, the
+    /// Uses `sandbox_root` for workspaces, without `sandbox-net`, `bwrap` from `PATH`, the
     /// default limits and quota, and workspaces removed after 7 days unused.
     pub fn new(sandbox_root: impl Into<PathBuf>) -> Self {
         Self {
@@ -139,10 +143,11 @@ impl BuiltinPlugins {
 
 /// Registers the built-in plugins, so templates can enable them by name.
 ///
-/// They are `sandbox`, and `sandbox-net`, the same sandbox with the network on. Both share
-/// the workspaces under [`BuiltinPlugins::sandbox_root`]. When workspaces expire, this also
-/// starts a task that removes expired ones every [`BuiltinPlugins::sandbox_sweep_every`]
-/// until the runtime shuts down.
+/// They are `sandbox`, whose commands have no network, and, only when
+/// [`BuiltinPlugins::sandbox_network`] is set, `sandbox-net`, the same sandbox with the
+/// network on. Both share the workspaces under [`BuiltinPlugins::sandbox_root`]. When
+/// workspaces expire, this also starts a task that removes expired ones every
+/// [`BuiltinPlugins::sandbox_sweep_every`] until the runtime shuts down.
 ///
 /// # Errors
 ///
@@ -153,11 +158,13 @@ pub async fn register_builtin_plugins(
 ) -> Result<(), RuntimeError> {
     let sandbox = plugins.sandbox();
     runtime
-        .register_plugin(sandbox.clone().network(plugins.sandbox_network))
+        .register_plugin(sandbox.clone().network(false))
         .await?;
-    runtime
-        .register_plugin(sandbox.clone().named("sandbox-net").network(true))
-        .await?;
+    if plugins.sandbox_network {
+        runtime
+            .register_plugin(sandbox.clone().named(NETWORKED_SANDBOX).network(true))
+            .await?;
+    }
     if plugins.sandbox_expiry.is_some() {
         start_sandbox_sweeper(
             sandbox,
@@ -166,6 +173,25 @@ pub async fn register_builtin_plugins(
         );
     }
     Ok(())
+}
+
+pub(crate) fn withheld_plugin_error(name: &str) -> Option<String> {
+    (name == NETWORKED_SANDBOX).then(|| {
+        format!(
+            "plugin '{NETWORKED_SANDBOX}' gives sandboxed commands network access, which this \
+             daemon does not allow; start borrild with --sandbox-network to offer it \
+             (Python: Sandbox(network=True)), or enable 'sandbox' for an offline sandbox"
+        )
+    })
+}
+
+pub(crate) fn reserved_plugin_error(name: &str) -> Option<String> {
+    (name == NETWORKED_SANDBOX).then(|| {
+        format!(
+            "plugin name '{NETWORKED_SANDBOX}' is reserved for the built-in sandbox with network \
+             access; give the plugin another name"
+        )
+    })
 }
 
 fn start_sandbox_sweeper(sandbox: SandboxPlugin, every: Duration, stop: CancellationToken) {

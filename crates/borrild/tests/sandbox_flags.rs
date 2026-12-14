@@ -219,7 +219,7 @@ async fn limits_from_flags_reach_sandboxed_commands() {
         .map(|p| p.name)
         .collect();
     assert!(names.contains(&"sandbox".to_owned()), "{names:?}");
-    assert!(names.contains(&"sandbox-net".to_owned()), "{names:?}");
+    assert!(!names.contains(&"sandbox-net".to_owned()), "{names:?}");
     let template = AgentDef::new("coder")
         .model("scripted/demo-1")
         .into_template_spec(&Default::default(), None)
