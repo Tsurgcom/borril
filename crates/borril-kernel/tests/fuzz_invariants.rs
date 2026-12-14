@@ -664,6 +664,18 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                 state.frame.entries(),
                 "seed={seed} step={step_num}: the persisted log does not replay to the live head"
             );
+            let ranges = HiddenRanges::from_markers(&persisted_log);
+            let mut by_ranges: Vec<FrameEntry> = persisted_log
+                .iter()
+                .filter(|e| !ranges.hides(e))
+                .cloned()
+                .collect();
+            by_ranges.sort_by_key(|e| e.seq);
+            assert_eq!(
+                by_ranges.as_slice(),
+                state.frame.entries(),
+                "seed={seed} step={step_num}: hidden ranges disagree with the replayed head"
+            );
 
             let out_of_time = match (budget_ms, state.active_turn.as_ref()) {
                 (Some(budget), Some(turn)) => turn.time_used_ms() >= budget,

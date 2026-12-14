@@ -231,13 +231,16 @@ pub(crate) fn handle_undo(
         return refuse(op_id, HeadMoveRefusal::Compacted { turn_id: target });
     }
     let (marker, report, mut effects) = rewind_to(state, op_id, from_seq, now_ms);
-    effects.push(Effect::PersistHeadMove {
-        fence: state.fence,
-        entries: vec![marker],
-        last_message_at_ms: state.last_message_at_ms,
-        event: HostEvent::TurnsUndone(report),
-        dispatch: None,
-    });
+    effects.insert(
+        0,
+        Effect::PersistHeadMove {
+            fence: state.fence,
+            entries: vec![marker],
+            last_message_at_ms: state.last_message_at_ms,
+            event: HostEvent::TurnsUndone(report),
+            dispatch: None,
+        },
+    );
     effects
 }
 
@@ -268,13 +271,16 @@ pub(crate) fn handle_redo(
     state.recalled_context.clear();
     state.history_version += 1;
     let report = HeadMoveReport::new(op_id, marker.seq, &restored);
-    effects.push(Effect::PersistHeadMove {
-        fence: state.fence,
-        entries: vec![marker],
-        last_message_at_ms: state.last_message_at_ms,
-        event: HostEvent::TurnsRedone(report),
-        dispatch: None,
-    });
+    effects.insert(
+        0,
+        Effect::PersistHeadMove {
+            fence: state.fence,
+            entries: vec![marker],
+            last_message_at_ms: state.last_message_at_ms,
+            event: HostEvent::TurnsRedone(report),
+            dispatch: None,
+        },
+    );
     effects
 }
 
@@ -297,13 +303,16 @@ pub(crate) fn handle_edit(
         Err(refusal) => return refuse(op_id, refusal),
     };
     let (marker, report, mut effects) = rewind_to(state, op_id, from_seq, now_ms);
-    effects.push(Effect::PersistHeadMove {
-        fence: state.fence,
-        entries: vec![marker],
-        last_message_at_ms: state.last_message_at_ms,
-        event: HostEvent::TurnsUndone(report),
-        dispatch: Some(envelope),
-    });
+    effects.insert(
+        0,
+        Effect::PersistHeadMove {
+            fence: state.fence,
+            entries: vec![marker],
+            last_message_at_ms: state.last_message_at_ms,
+            event: HostEvent::TurnsUndone(report),
+            dispatch: Some(envelope),
+        },
+    );
     effects
 }
 

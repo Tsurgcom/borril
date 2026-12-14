@@ -666,7 +666,7 @@ fn undo_discards_an_unapplied_summary_that_saw_the_undone_turns() {
 
     s.background_compaction = Some(background(s.frame.last_seq()));
     let e = undo(&mut s, 1);
-    assert_eq!(e.first(), Some(&Effect::CancelBackgroundCompaction));
+    assert_eq!(e.last(), Some(&Effect::CancelBackgroundCompaction));
     assert!(s.background_compaction.is_none());
 }
 

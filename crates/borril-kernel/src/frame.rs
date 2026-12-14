@@ -89,6 +89,46 @@ impl FrameEntryKind {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HiddenRanges {
+    ranges: Vec<(u64, u64, u64)>,
+}
+
+impl HiddenRanges {
+    pub fn from_markers<'a>(entries: impl IntoIterator<Item = &'a FrameEntry>) -> Self {
+        let mut markers: Vec<&FrameEntry> = entries
+            .into_iter()
+            .filter(|e| e.kind.is_head_move())
+            .collect();
+        markers.sort_by_key(|e| e.seq);
+        let mut ranges: Vec<(u64, u64, u64)> = Vec::new();
+        for marker in markers {
+            match marker.kind {
+                FrameEntryKind::Rewind { from_seq, to_seq } => {
+                    ranges.push((marker.seq, from_seq, to_seq))
+                }
+                FrameEntryKind::Redo { rewind_seq } => ranges.retain(|r| r.0 != rewind_seq),
+                _ => {}
+            }
+        }
+        Self { ranges }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    pub fn hides(&self, entry: &FrameEntry) -> bool {
+        entry.kind.is_head_move() || self.hides_seq(entry.seq)
+    }
+
+    pub fn hides_seq(&self, seq: u64) -> bool {
+        self.ranges
+            .iter()
+            .any(|(_, from, to)| *from <= seq && seq <= *to)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameEntry {
     pub seq: u64,

@@ -15,9 +15,10 @@ pub use events::{
     ToolExecutionOutcome,
 };
 pub use frame::{
-    EntryMetadata, FrameEntry, FrameEntryKind, FrameLog, ProjectedBlock, ProjectedMessage,
-    ProjectedRequest, ProjectedRole, RedoStash, compute_host_truth_diff, deterministic_repair_id,
-    estimate_static_overhead_tokens, project_request, select_compaction_cut,
+    EntryMetadata, FrameEntry, FrameEntryKind, FrameLog, HiddenRanges, ProjectedBlock,
+    ProjectedMessage, ProjectedRequest, ProjectedRole, RedoStash, compute_host_truth_diff,
+    deterministic_repair_id, estimate_static_overhead_tokens, project_request,
+    select_compaction_cut,
 };
 pub use guardrails::{
     GuardrailConfig, GuardrailState, OutcomeObservation, OutcomeReport, PreExecVerdict,
