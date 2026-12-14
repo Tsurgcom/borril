@@ -64,10 +64,13 @@ pub use store::{
     DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceInspection,
     InstanceListQuery, LiveTurnStatus, MetricsGroup, MetricsQuery, MetricsSummary, RetentionPolicy,
     Schedule, ScheduleCreator, ScheduleKind, SqliteOptions, SqliteSynchronous, StoreError,
-    TraceQuery, TraceRecord, VaultEntry,
+    SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
 };
 pub use stream::{FenceScrubber, RunawayStreamWatch};
-pub use subagent::{SubagentRequest, SubagentResult, WarmForkSnapshot};
+pub use subagent::{
+    DISCARD_SUBAGENT_TOOL, LIST_SUBAGENTS_TOOL, MAX_LISTED_SUBAGENTS, MAX_SUBAGENT_MESSAGE_CHARS,
+    RESUME_SUBAGENT_TOOL, SubagentRequest, SubagentResult, WarmForkSnapshot, subagent_tool_specs,
+};
 pub use telemetry::{
     GenAiSpan, TelemetryConfig, TelemetryExporter, format_otlp_json, new_span_id, new_trace_id,
     now_unix_nano, trace_id_from_seed,

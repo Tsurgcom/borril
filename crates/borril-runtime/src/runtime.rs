@@ -16,11 +16,7 @@ use crate::store::{
     InstanceListQuery, MetricsQuery, MetricsSummary, RetentionPolicy, StoreError, TraceQuery,
     TraceRecord, VaultEntry,
 };
-use crate::subagent::{
-    ActiveSubagentEntry, EphemeralSubagentParams, PrefixGateFollower, PrefixGateRole,
-    ProxiedInteractionMap, SubagentRequest, SubagentResult, WarmForkSnapshot,
-    create_prefix_gate_pair, run_ephemeral_subagent,
-};
+use crate::subagent::{ActiveSubagentEntry, ProxiedInteractionMap, WarmForkSnapshot};
 use crate::telemetry::TelemetryExporter;
 use crate::tools::{
     BorrilCallToolHandler, BorrilLoadSkillHandler, BorrilReadArtifactHandler,
@@ -31,13 +27,12 @@ use crate::tools::{
 use crate::typed_tool::{ApprovalPolicy, Tool, ToolRegistrationMeta, TypedToolAdapter};
 use borril_kernel::{
     CALL_TOOL_NAME, CancelReason, CancelScope, ContentPart, Envelope, FrameEntry, InstanceId,
-    ModelRef, ResumeDecision, SEARCH_TOOLS_NAME, SenderRef, SpawnMode, SteerMessage, TemplateSpec,
-    ToolSpec,
+    ModelRef, ResumeDecision, SEARCH_TOOLS_NAME, SenderRef, SteerMessage, TemplateSpec, ToolSpec,
 };
 use borril_providers::{
     ModelCatalog, ModelPricing, ModelProvider, PricingEntry, PricingRegistry, ProviderCapabilities,
 };
-use futures::stream::{self, FuturesOrdered, StreamExt};
+use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -99,13 +94,16 @@ pub(crate) const RESERVED_TOOL_NAMES: &[&str] = &[
     crate::schedules::SCHEDULE_WAKEUP_TOOL,
     crate::schedules::LIST_SCHEDULES_TOOL,
     crate::schedules::CANCEL_SCHEDULE_TOOL,
+    crate::subagent::LIST_SUBAGENTS_TOOL,
+    crate::subagent::RESUME_SUBAGENT_TOOL,
+    crate::subagent::DISCARD_SUBAGENT_TOOL,
 ];
 
 pub(crate) struct TemplateEntry {
     pub(crate) spec: Arc<TemplateSpec>,
     builtins: HashMap<String, Arc<dyn ToolHandler>>,
     pub(crate) plugin_tool_meta: std::collections::BTreeMap<String, (ApprovalPolicy, bool)>,
-    plugin_hooks: Option<Arc<dyn HookHandler>>,
+    pub(crate) plugin_hooks: Option<Arc<dyn HookHandler>>,
     plugins: Vec<Arc<LoadedPlugin>>,
     pub(crate) generation: u64,
 }
@@ -184,23 +182,23 @@ impl ResumeHandle {
 
 pub(crate) struct RuntimeInner {
     pub(crate) store: Arc<dyn BorrilStore>,
-    boot_id: String,
+    pub(crate) boot_id: String,
     config: Arc<StdMutex<RuntimeConfig>>,
-    hygiene: Arc<OutputHygiene>,
-    pricing: Arc<PricingRegistry>,
-    telemetry: TelemetryExporter,
-    hooks: Arc<RwLock<Option<Arc<dyn HookHandler>>>>,
+    pub(crate) hygiene: Arc<OutputHygiene>,
+    pub(crate) pricing: Arc<PricingRegistry>,
+    pub(crate) telemetry: TelemetryExporter,
+    pub(crate) hooks: Arc<RwLock<Option<Arc<dyn HookHandler>>>>,
     shutting_down: AtomicBool,
-    tasks: TaskTracker,
+    pub(crate) tasks: TaskTracker,
     recovery_cancel: CancellationToken,
     recovery_notify: Arc<Notify>,
     recovery_pass: Mutex<()>,
     providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
-    tools: Arc<RwLock<GlobalTools>>,
-    gates: RwLock<HashMap<String, Arc<dyn VerifierGateHandler>>>,
+    pub(crate) tools: Arc<RwLock<GlobalTools>>,
+    pub(crate) gates: RwLock<HashMap<String, Arc<dyn VerifierGateHandler>>>,
     templates: RwLock<HashMap<String, Arc<TemplateEntry>>>,
     plugins: RwLock<HashMap<String, Arc<LoadedPlugin>>>,
-    residents: Arc<RwLock<HashMap<String, ResidentEntry>>>,
+    pub(crate) residents: Arc<RwLock<HashMap<String, ResidentEntry>>>,
     instance_locks: RwLock<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     pub(crate) active_subagents: Arc<StdMutex<HashMap<String, ActiveSubagentEntry>>>,
     pub(crate) proxied_interactions: ProxiedInteractionMap,
@@ -318,7 +316,7 @@ impl RuntimeInner {
             .ok_or_else(|| RuntimeError::UnknownTemplate(template_id.to_string()))
     }
 
-    async fn parent_template(
+    pub(crate) async fn parent_template(
         &self,
         parent_ctx: &ActorContext,
     ) -> Result<Arc<TemplateSpec>, RuntimeError> {
@@ -327,7 +325,7 @@ impl RuntimeInner {
             .active_subagents
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&parent_ctx.turn_id)
+            .get(&parent_ctx.instance_id.canonical())
             .filter(|e| &e.template.id == template_id)
             .map(|e| e.template.clone());
         if let Some(template) = subagent {
@@ -391,14 +389,14 @@ impl RuntimeInner {
                 .active_subagents
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if guard.get(&parent_ctx.turn_id).is_some_and(|e| e.tainted) {
+            if guard.get(&parent_key).is_some_and(|e| e.tainted) {
                 return true;
             }
         }
         false
     }
 
-    fn fanout_semaphore_for(&self, root_instance_id: &InstanceId) -> Arc<Semaphore> {
+    pub(crate) fn fanout_semaphore_for(&self, root_instance_id: &InstanceId) -> Arc<Semaphore> {
         let cap = self.config_snapshot().max_subagent_fanout.max(1);
         let key = root_instance_id.canonical();
         let mut map = self
@@ -439,17 +437,6 @@ impl RuntimeInner {
                 .await?;
             Ok(())
         })
-    }
-
-    pub(crate) async fn spawn_subagent_internal(
-        self: &Arc<Self>,
-        parent_ctx: &ActorContext,
-        req: SubagentRequest,
-    ) -> Result<SubagentResult, RuntimeError> {
-        let rt = BorrilRuntime {
-            inner: self.clone(),
-        };
-        rt.spawn_subagent(parent_ctx, req).await
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {
@@ -808,7 +795,7 @@ impl RuntimeInner {
         Ok((cmd_tx, initial_guard, sub, agent_sub))
     }
 
-    async fn snapshot_parent_for_warm_fork(
+    pub(crate) async fn snapshot_parent_for_warm_fork(
         &self,
         parent_id: &InstanceId,
     ) -> Result<WarmForkSnapshot, RuntimeError> {
@@ -840,143 +827,6 @@ impl RuntimeInner {
             RuntimeError::Validation(format!(
                 "WarmFork parent instance '{key}' dropped snapshot reply"
             ))
-        })
-    }
-
-    async fn prepare_subagent(
-        self: &Arc<Self>,
-        parent_ctx: &ActorContext,
-        req: SubagentRequest,
-        shared_warm_fork: Option<WarmForkSnapshot>,
-        prefix_gate: Option<PrefixGateRole>,
-    ) -> Result<EphemeralSubagentParams, RuntimeError> {
-        if self.is_shutting_down() {
-            return Err(RuntimeError::Draining);
-        }
-
-        let parent_template = self.parent_template(parent_ctx).await?;
-
-        if !parent_template.allows_subagent(&req.template_id) {
-            return Err(RuntimeError::SubagentNotAllowed {
-                parent: parent_template.id.clone(),
-                child: req.template_id,
-            });
-        }
-
-        let child_entry = self.template_entry(&req.template_id).await?;
-        let child_template_arc = child_entry.spec.clone();
-        let port_id = if req.port_id.is_empty() {
-            child_template_arc
-                .ports
-                .first()
-                .map(|p| p.id.clone())
-                .ok_or_else(|| {
-                    RuntimeError::Validation(format!(
-                        "subagent template '{}' has no ports",
-                        req.template_id
-                    ))
-                })?
-        } else {
-            req.port_id
-        };
-        let child_scoped_tools = child_entry.resolve_handlers(&self.tools).await;
-        let pinned_tools = self.pin_tools(&child_entry).await;
-
-        let max_depth = parent_template
-            .max_subagent_depth
-            .min(child_template_arc.max_subagent_depth)
-            .min(8);
-        let child_depth = parent_ctx.depth.saturating_add(1);
-        if child_depth > max_depth {
-            return Err(RuntimeError::SubagentDepthExceeded {
-                depth: child_depth,
-                max_depth,
-            });
-        }
-
-        let mut effective_template = (*child_template_arc).clone();
-        let mut effective_steps = effective_template
-            .budget_policy
-            .max_steps_per_turn
-            .min(parent_template.budget_policy.max_steps_per_turn);
-        if let Some(cap) = req.max_steps_override {
-            effective_steps = effective_steps.min(cap);
-        }
-        effective_template.budget_policy.max_steps_per_turn = effective_steps;
-        effective_template.max_subagent_depth = max_depth;
-
-        let effective_tools = match &req.allowed_tools_override {
-            Some(allowed) => {
-                let narrowed = child_scoped_tools.narrow(allowed);
-                let permitted = narrowed.tool_names();
-                effective_template
-                    .tools
-                    .retain(|t| permitted.iter().any(|n| n == &t.name));
-                narrowed
-            }
-            None => child_scoped_tools,
-        };
-
-        let provider_id = &effective_template.model_policy.primary.provider;
-        let provider = self
-            .providers
-            .read()
-            .await
-            .get(provider_id)
-            .cloned()
-            .ok_or_else(|| RuntimeError::UnknownProvider(provider_id.clone()))?;
-
-        let (brief, warm_fork) = match req.mode {
-            SpawnMode::CleanRoom { brief } => (brief, None),
-            SpawnMode::WarmFork { brief } => {
-                let snap = match shared_warm_fork {
-                    Some(s) => s,
-                    None => {
-                        self.snapshot_parent_for_warm_fork(&parent_ctx.root_instance_id)
-                            .await?
-                    }
-                };
-                (brief, Some(snap))
-            }
-        };
-
-        let root_events = {
-            let map = self.residents.read().await;
-            map.get(&parent_ctx.root_instance_id.canonical())
-                .map(|e| e.events.clone())
-        };
-
-        let parent_tainted = self.is_parent_tainted(parent_ctx).await;
-        let gates_snapshot = Arc::new(self.gates.read().await.clone());
-        let subagent_id = format!("sub_{}", Uuid::new_v4().simple());
-        let child_cancel = parent_ctx.cancel.child_token();
-
-        Ok(EphemeralSubagentParams {
-            subagent_id,
-            child_depth,
-            parent_ctx: parent_ctx.clone(),
-            parent_tainted,
-            root_events,
-            child_template: Arc::new(effective_template),
-            registered_template: child_template_arc,
-            child_tools: effective_tools,
-            provider,
-            pricing: self.pricing.clone(),
-            gates: gates_snapshot,
-            store: self.store.clone(),
-            hygiene: self.hygiene.clone(),
-            hooks: HookSlot::new(self.hooks.clone(), child_entry.plugin_hooks.clone()),
-            telemetry: self.telemetry.clone(),
-            runtime: self.clone(),
-            config: self.config_snapshot(),
-            pinned_tools,
-            template_generation: child_entry.generation,
-            port_id,
-            brief,
-            warm_fork,
-            prefix_gate,
-            child_cancel,
-            fanout_permit: None,
         })
     }
 }
@@ -1046,6 +896,9 @@ impl BorrilRuntime {
         let rt = Self {
             inner: Arc::new_cyclic(|weak| {
                 for (name, handler) in crate::schedules::SchedulingToolHandler::all(weak.clone()) {
+                    builtin_tools.insert(name.into(), Arc::new(handler));
+                }
+                for (name, handler) in crate::subagent::SubagentToolHandler::all(weak.clone()) {
                     builtin_tools.insert(name.into(), Arc::new(handler));
                 }
                 RuntimeInner {
@@ -2265,137 +2118,6 @@ impl BorrilRuntime {
         Ok((turn_id, agent_events))
     }
 
-    pub async fn spawn_subagent(
-        &self,
-        parent_ctx: &ActorContext,
-        req: SubagentRequest,
-    ) -> Result<SubagentResult, RuntimeError> {
-        let sem = self
-            .inner
-            .fanout_semaphore_for(&parent_ctx.root_instance_id);
-        let permit = tokio::select! {
-            biased;
-            () = parent_ctx.cancel.cancelled() => {
-                return Err(RuntimeError::Validation("subagent spawn cancelled while waiting for fanout slot".into()));
-            }
-            p = sem.acquire_owned() => p.map_err(|_| RuntimeError::Draining)?,
-        };
-        let mut params = self
-            .inner
-            .prepare_subagent(parent_ctx, req, None, None)
-            .await?;
-        params.fanout_permit = Some(permit);
-        Ok(run_ephemeral_subagent(params).await)
-    }
-
-    pub async fn spawn_subagent_batch(
-        &self,
-        parent_ctx: &ActorContext,
-        reqs: Vec<SubagentRequest>,
-        stagger_timeout: Duration,
-    ) -> Result<Vec<SubagentResult>, RuntimeError> {
-        if reqs.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let sem = self
-            .inner
-            .fanout_semaphore_for(&parent_ctx.root_instance_id);
-
-        let needs_warm_fork = reqs
-            .iter()
-            .any(|r| matches!(r.mode, SpawnMode::WarmFork { .. }));
-        let shared_warm_fork = if needs_warm_fork {
-            Some(
-                self.inner
-                    .snapshot_parent_for_warm_fork(&parent_ctx.root_instance_id)
-                    .await?,
-            )
-        } else {
-            None
-        };
-
-        let mut group_counts: HashMap<String, usize> = HashMap::new();
-        let group_keys: Vec<String> = reqs
-            .iter()
-            .map(|r| {
-                let key = prefix_group_key(&parent_ctx.root_instance_id, r);
-                *group_counts.entry(key.clone()).or_insert(0) += 1;
-                key
-            })
-            .collect();
-
-        let mut group_followers: HashMap<String, tokio::sync::watch::Receiver<bool>> =
-            HashMap::new();
-        let mut prepared = Vec::with_capacity(reqs.len());
-
-        for (req, group_key) in reqs.into_iter().zip(group_keys) {
-            let role = if group_counts.get(&group_key).copied().unwrap_or(0) >= 2 {
-                if let Some(rx) = group_followers.get(&group_key) {
-                    Some(PrefixGateRole::Follower(PrefixGateFollower::new(
-                        rx.clone(),
-                        stagger_timeout,
-                    )))
-                } else {
-                    let (leader, rx, _) = create_prefix_gate_pair(stagger_timeout);
-                    group_followers.insert(group_key, rx);
-                    Some(PrefixGateRole::Leader(leader))
-                }
-            } else {
-                None
-            };
-            prepared.push(
-                self.inner
-                    .prepare_subagent(parent_ctx, req, shared_warm_fork.clone(), role)
-                    .await?,
-            );
-        }
-
-        let mut ordered = FuturesOrdered::new();
-        for mut params in prepared {
-            let sem = sem.clone();
-            let cancel = params.child_cancel.clone();
-            ordered.push_back(async move {
-                let permit = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
-                        return SubagentResult {
-                            subagent_id: params.subagent_id,
-                            template_id: params.child_template.id.clone(),
-                            outcome: borril_kernel::TurnOutcome::Failed {
-                                code: borril_kernel::FailureCode::Cancelled,
-                                detail: "subagent cancelled while waiting for fanout slot".into(),
-                                usage: borril_kernel::TokenUsage::default(),
-                            },
-                        };
-                    }
-                    p = sem.acquire_owned() => match p {
-                        Ok(p) => p,
-                        Err(_) => {
-                            return SubagentResult {
-                                subagent_id: params.subagent_id,
-                                template_id: params.child_template.id.clone(),
-                                outcome: borril_kernel::TurnOutcome::Failed {
-                                    code: borril_kernel::FailureCode::Cancelled,
-                                    detail: "runtime shutting down".into(),
-                                    usage: borril_kernel::TokenUsage::default(),
-                                },
-                            };
-                        }
-                    },
-                };
-                params.fanout_permit = Some(permit);
-                run_ephemeral_subagent(params).await
-            });
-        }
-
-        let mut results = Vec::new();
-        while let Some(res) = ordered.next().await {
-            results.push(res);
-        }
-        Ok(results)
-    }
-
     pub async fn steer(
         &self,
         instance_id: &InstanceId,
@@ -2808,22 +2530,6 @@ impl BorrilRuntime {
     pub async fn shutdown(&self) {
         let _ = self.shutdown_with_timeout(Duration::from_secs(5)).await;
     }
-}
-
-fn prefix_group_key(parent_id: &InstanceId, req: &SubagentRequest) -> String {
-    let mode_tag = match &req.mode {
-        SpawnMode::CleanRoom { .. } => "clean".to_string(),
-        SpawnMode::WarmFork { .. } => format!("warm:{}", parent_id.canonical()),
-    };
-    let tools_tag = match &req.allowed_tools_override {
-        Some(list) => {
-            let mut sorted = list.clone();
-            sorted.sort();
-            sorted.join(",")
-        }
-        None => "*".to_string(),
-    };
-    format!("{}|{}|{}", req.template_id, mode_tag, tools_tag)
 }
 
 #[cfg(test)]

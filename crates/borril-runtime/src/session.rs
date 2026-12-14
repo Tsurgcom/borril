@@ -3,7 +3,8 @@ use crate::agent_def::DEFAULT_PORT_ID;
 use crate::events::AgentEvent;
 use crate::runtime::{BorrilRuntime, RuntimeError};
 use crate::schedules::{NewSchedule, ScheduleAt};
-use crate::store::Schedule;
+use crate::store::{Schedule, SubagentRecord};
+use crate::subagent::SubagentResult;
 use borril_kernel::{
     CancelScope, ContentPart, DenialSource, HostEvent, InstanceId, ResumeDecision, TokenUsage,
     TurnOutcome,
@@ -512,6 +513,64 @@ impl Session {
     pub async fn cancel_schedule(&self, schedule_id: &str) -> Result<bool, RuntimeError> {
         self.runtime
             .cancel_schedule(&self.instance_id, schedule_id)
+            .await
+    }
+
+    /// Lists the subagents this session's agent spawned, oldest first.
+    ///
+    /// Each record has the subagent's task, status and, once it has ended a run, its outcome.
+    /// A subagent whose run was interrupted is reported as stopped and keeps its work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] if the store cannot be read.
+    pub async fn subagents(&self) -> Result<Vec<SubagentRecord>, RuntimeError> {
+        self.runtime.subagents(&self.instance_id).await
+    }
+
+    /// Continues one of this session's subagents and waits for the run to end.
+    ///
+    /// With a `message`, the subagent gets it as a new turn after its earlier history. Without
+    /// one, a stopped subagent is told to continue its task, a subagent waiting for an approval
+    /// asks for it again on this session, and a completed one returns its stored result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] if this session has no such subagent, it is already
+    /// running, or the message is too long.
+    pub async fn resume_subagent(
+        &self,
+        subagent_id: &str,
+        message: Option<String>,
+    ) -> Result<SubagentResult, RuntimeError> {
+        self.runtime
+            .resume_subagent(&self.instance_id, subagent_id, message)
+            .await
+    }
+
+    /// Stops a running subagent of this session and keeps its work so it can be resumed.
+    ///
+    /// Returns `false` if the subagent was not running.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] if this session has no such subagent.
+    pub async fn stop_subagent(&self, subagent_id: &str) -> Result<bool, RuntimeError> {
+        self.runtime
+            .stop_subagent(&self.instance_id, subagent_id)
+            .await
+    }
+
+    /// Deletes a subagent of this session, its own subagents and all of their work.
+    ///
+    /// Returns `false` if this session has no such subagent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] if the store rejects the delete.
+    pub async fn discard_subagent(&self, subagent_id: &str) -> Result<bool, RuntimeError> {
+        self.runtime
+            .discard_subagent(&self.instance_id, subagent_id)
             .await
     }
 

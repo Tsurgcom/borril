@@ -1,31 +1,54 @@
 use crate::actor::{
     ActiveStreamTask, EventBus, ModelStreamParams, SharedProviderSession, SpeculativeBatch,
-    SpeculativeMap, clear_speculative_reads, now_epoch_ms, run_child_tool_batch,
-    run_tool_batch_within_budget, spawn_model_stream_task, tighten_calls,
+    SpeculativeMap, build_instance_state, clear_speculative_reads, fresh_turn_tree_budget,
+    now_epoch_ms, retry_store_op, run_child_tool_batch, run_tool_batch_within_budget,
+    spawn_model_stream_task, tighten_calls,
 };
 use crate::compaction::{CachedCompactionError, run_cached_compaction, run_compaction_summary};
 use crate::context::ActorContext;
+use crate::hooks::HookSlot;
 use crate::policy::{PinnedTools, ToolPolicies};
-use crate::runtime::{RuntimeConfig, RuntimeInner};
-use crate::store::BorrilStore;
-use crate::telemetry::{
-    GenAiSpan, TelemetryExporter, new_span_id, now_unix_nano, trace_id_from_seed,
-};
-use crate::tools::{OutputHygiene, ScopedToolRegistry, ToolBatchOptions, VerifierGateHandler};
+use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
+use crate::store::{StoreError, SubagentRecord, SubagentSeed, SubagentStatus};
+use crate::telemetry::{GenAiSpan, new_span_id, now_unix_nano, trace_id_from_seed};
+use crate::tools::{ScopedToolRegistry, ToolBatchOptions, ToolHandler, VerifierGateHandler};
+use async_trait::async_trait;
 use borril_kernel::{
-    CancelReason, CancelScope, CompactionReason, CoreProfile, Effect, Envelope, FailureCode,
-    FrameLog, HostEvent, InstanceId, InstanceState, KernelEvent, ResumeDecision, SenderRef,
-    SpawnMode, TemplateSpec, TokenUsage, TurnOutcome,
+    CancelReason, CancelScope, CompactionReason, ConcurrencyClass, CoreProfile, Effect,
+    EntryMetadata, Envelope, ExecutionTreeBudget, FailureCode, FrameEntryKind, FrameLog, HostEvent,
+    InstanceId, InstanceState, KernelEvent, LifecycleState, PendingInteraction, ResumeDecision,
+    SenderRef, SpawnMode, TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolSpec, TrustLevel,
+    TurnOutcome,
 };
-use borril_providers::{CacheRetention, ModelProvider, PricingRegistry, SessionConfig};
-use serde_json::Value;
+use borril_providers::{CacheRetention, ModelProvider, SessionConfig};
+use futures::stream::{FuturesOrdered, StreamExt};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
+/// Name of the built-in tool a parent uses to list the subagents it spawned.
+pub const LIST_SUBAGENTS_TOOL: &str = "list_subagents";
+/// Name of the built-in tool a parent uses to continue a subagent.
+pub const RESUME_SUBAGENT_TOOL: &str = "resume_subagent";
+/// Name of the built-in tool a parent uses to delete a subagent and its work.
+pub const DISCARD_SUBAGENT_TOOL: &str = "discard_subagent";
+/// Longest message, in characters, that may be sent when a subagent is resumed.
+pub const MAX_SUBAGENT_MESSAGE_CHARS: usize = 4_000;
+/// Most subagents `list_subagents` shows, newest first.
+pub const MAX_LISTED_SUBAGENTS: usize = 20;
+
+const LIST_PREVIEW_CHARS: usize = 300;
+const CONTINUE_MESSAGE: &str =
+    "You were stopped before you finished. Continue your task from where you left off.";
+const STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// A copy of a parent's conversation that a warm-forked subagent starts from.
 #[derive(Clone, Debug)]
 pub struct WarmForkSnapshot {
     pub frame: FrameLog,
@@ -40,21 +63,76 @@ pub struct WarmForkSnapshot {
     pub tainted: bool,
 }
 
+/// A subagent to spawn: its template, the port its task goes to, and how it starts.
 #[derive(Clone, Debug)]
 pub struct SubagentRequest {
+    /// Template the subagent runs. The parent's template must allow it.
     pub template_id: String,
+    /// Port that receives the task. Empty means the template's first port.
     pub port_id: String,
+    /// Whether the subagent starts clean or from a copy of the parent's conversation, and its task.
     pub mode: SpawnMode,
+    /// Narrows the subagent to these tools.
     pub allowed_tools_override: Option<Vec<String>>,
+    /// Caps the subagent's model calls per run below what its templates allow.
     pub max_steps_override: Option<u32>,
 }
 
+/// How a subagent run ended, as its parent or the host sees it.
 #[derive(Clone, Debug)]
 pub struct SubagentResult {
+    /// Stable ID of the subagent, used to resume or discard it.
     pub subagent_id: String,
+    /// Template the subagent runs.
     pub template_id: String,
+    /// Where the subagent stands after this run.
+    pub status: SubagentStatus,
+    /// Outcome of the run. A stopped subagent reports a cancelled failure and keeps its work.
     pub outcome: TurnOutcome,
 }
+
+impl SubagentResult {
+    /// Returns the result as the JSON a parent's tool call receives.
+    pub fn to_tool_json(&self) -> Value {
+        let mut out = json!({
+            "subagent_id": self.subagent_id,
+            "template_id": self.template_id,
+            "status": self.status.as_str(),
+            "outcome": self.outcome,
+        });
+        let note = match self.status {
+            SubagentStatus::Stopped => Some(
+                "The subagent was stopped before it finished. Its work so far is kept, and it can be resumed with this subagent_id.",
+            ),
+            SubagentStatus::Waiting => Some(
+                "The subagent is waiting for an approval. Its work so far is kept, and it can be resumed with this subagent_id.",
+            ),
+            _ => None,
+        };
+        if let Some(note) = note {
+            out["note"] = json!(note);
+        }
+        out
+    }
+
+    fn not_run(record: &SubagentRecord, detail: impl Into<String>) -> Self {
+        Self {
+            subagent_id: record.subagent_id.clone(),
+            template_id: record.template_id.clone(),
+            status: match record.status {
+                SubagentStatus::Running => SubagentStatus::Stopped,
+                other => other,
+            },
+            outcome: TurnOutcome::Failed {
+                code: FailureCode::Cancelled,
+                detail: detail.into(),
+                usage: TokenUsage::default(),
+            },
+        }
+    }
+}
+
+type PermitSlot = Arc<StdMutex<Option<OwnedSemaphorePermit>>>;
 
 pub(crate) struct ActiveSubagentEntry {
     pub root_canonical: String,
@@ -63,6 +141,9 @@ pub(crate) struct ActiveSubagentEntry {
     pub tainted: bool,
     pub template: Arc<TemplateSpec>,
     pub template_generation: u64,
+    registration: u64,
+    permit: PermitSlot,
+    semaphore: Arc<Semaphore>,
 }
 
 pub(crate) struct ProxiedInteractionEntry {
@@ -75,36 +156,23 @@ pub(crate) type ProxiedInteractionMap =
     Arc<StdMutex<HashMap<(String, String), ProxiedInteractionEntry>>>;
 
 static NEXT_PROXY_TOKEN: AtomicU64 = AtomicU64::new(1);
+static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) struct PendingSpawnGuard {
-    subagent_id: String,
-    cancel: CancellationToken,
+struct ActiveRegistration {
+    key: String,
+    registration: u64,
     registry: Arc<StdMutex<HashMap<String, ActiveSubagentEntry>>>,
 }
 
-impl PendingSpawnGuard {
-    pub(crate) fn register(
-        subagent_id: String,
-        entry: ActiveSubagentEntry,
-        registry: Arc<StdMutex<HashMap<String, ActiveSubagentEntry>>>,
-    ) -> Self {
-        let cancel = entry.cancel.clone();
-        let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(subagent_id.clone(), entry);
-        drop(guard);
-        Self {
-            subagent_id,
-            cancel,
-            registry,
-        }
-    }
-}
-
-impl Drop for PendingSpawnGuard {
+impl Drop for ActiveRegistration {
     fn drop(&mut self) {
-        self.cancel.cancel();
         let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&self.subagent_id);
+        if guard
+            .get(&self.key)
+            .is_some_and(|e| e.registration == self.registration)
+        {
+            guard.remove(&self.key);
+        }
     }
 }
 
@@ -120,6 +188,40 @@ impl Drop for ProxiedInteractionGuard {
         if guard.get(&self.key).is_some_and(|e| e.token == self.token) {
             guard.remove(&self.key);
         }
+    }
+}
+
+struct StopOnDrop {
+    cancel: CancellationToken,
+    armed: bool,
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.cancel();
+        }
+    }
+}
+
+struct ReleasedPermit {
+    slot: Option<(PermitSlot, Arc<Semaphore>)>,
+}
+
+impl ReleasedPermit {
+    async fn restore(self, cancel: &CancellationToken) {
+        let Some((slot, semaphore)) = self.slot else {
+            return;
+        };
+        let permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            p = semaphore.acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => return,
+            },
+        };
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(permit);
     }
 }
 
@@ -187,429 +289,1648 @@ pub(crate) fn create_prefix_gate_pair(
     (PrefixGateLeader::new(tx), rx, max_wait)
 }
 
-pub(crate) struct EphemeralSubagentParams {
-    pub subagent_id: String,
-    pub child_depth: u8,
-    pub parent_ctx: ActorContext,
-    pub parent_tainted: bool,
-    pub root_events: Option<EventBus>,
-    pub child_template: Arc<TemplateSpec>,
-    pub registered_template: Arc<TemplateSpec>,
-    pub child_tools: ScopedToolRegistry,
-    pub provider: Arc<dyn ModelProvider>,
-    pub pricing: Arc<PricingRegistry>,
-    pub gates: Arc<HashMap<String, Arc<dyn VerifierGateHandler>>>,
-    pub store: Arc<dyn BorrilStore>,
-    pub hygiene: Arc<OutputHygiene>,
-    pub hooks: crate::hooks::HookSlot,
-    pub telemetry: TelemetryExporter,
-    pub runtime: Arc<RuntimeInner>,
-    pub config: RuntimeConfig,
-    pub pinned_tools: PinnedTools,
-    pub template_generation: u64,
-    pub port_id: String,
-    pub brief: Value,
-    pub warm_fork: Option<WarmForkSnapshot>,
-    pub prefix_gate: Option<PrefixGateRole>,
-    pub child_cancel: CancellationToken,
-    pub fanout_permit: Option<OwnedSemaphorePermit>,
+fn prefix_group_key(parent_id: &InstanceId, req: &SubagentRequest) -> String {
+    let mode_tag = match &req.mode {
+        SpawnMode::CleanRoom { .. } => "clean".to_string(),
+        SpawnMode::WarmFork { .. } => format!("warm:{}", parent_id.canonical()),
+    };
+    let tools_tag = match &req.allowed_tools_override {
+        Some(list) => {
+            let mut sorted = list.clone();
+            sorted.sort();
+            sorted.join(",")
+        }
+        None => "*".to_string(),
+    };
+    format!("{}|{}|{}", req.template_id, mode_tag, tools_tag)
 }
 
-pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> SubagentResult {
-    let EphemeralSubagentParams {
-        subagent_id,
-        child_depth,
-        parent_ctx,
-        parent_tainted,
-        root_events,
-        child_template,
-        registered_template,
-        child_tools,
-        provider,
-        pricing,
-        gates,
-        store,
-        hygiene,
-        hooks,
-        telemetry,
-        runtime,
-        config,
-        pinned_tools,
-        template_generation,
-        port_id,
-        brief,
-        warm_fork,
-        mut prefix_gate,
-        child_cancel,
-        fanout_permit: _fanout_permit,
-    } = params;
+fn stable_subagent_id(parent_ctx: &ActorContext, index: usize) -> String {
+    let Some(call_id) = parent_ctx.tool_call_id.as_deref() else {
+        return format!("sub_{}", Uuid::new_v4().simple());
+    };
+    let mut hasher = Sha256::new();
+    for part in [
+        parent_ctx.instance_id.canonical().as_str(),
+        parent_ctx.turn_id.as_str(),
+        call_id,
+        index.to_string().as_str(),
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update([0u8]);
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    format!("sub_{}", &digest[..32])
+}
 
-    let inherited_taint = parent_tainted || warm_fork.as_ref().is_some_and(|w| w.tainted);
-    let template_id = child_template.id.clone();
-    let root_canonical = parent_ctx.root_instance_id.canonical();
-    let parent_canonical = parent_ctx.instance_id.canonical();
-    let _spawn_guard = PendingSpawnGuard::register(
-        subagent_id.clone(),
-        ActiveSubagentEntry {
-            root_canonical: root_canonical.clone(),
-            parent_canonical,
-            cancel: child_cancel.clone(),
-            tainted: inherited_taint,
-            template: registered_template,
-            template_generation,
-        },
-        runtime.active_subagents.clone(),
-    );
+fn effective_template(
+    entry: &TemplateEntry,
+    tools: &ScopedToolRegistry,
+    record: &SubagentRecord,
+) -> (TemplateSpec, ScopedToolRegistry) {
+    let mut template = (*entry.spec).clone();
+    template.budget_policy.max_steps_per_turn = template
+        .budget_policy
+        .max_steps_per_turn
+        .min(record.max_steps)
+        .max(1);
+    template.max_subagent_depth = template.max_subagent_depth.min(record.max_depth);
+    let scoped = match &record.allowed_tools {
+        Some(allowed) => {
+            let narrowed = tools.narrow(allowed);
+            let permitted = narrowed.tool_names();
+            template
+                .tools
+                .retain(|t| permitted.iter().any(|n| n == &t.name));
+            narrowed
+        }
+        None => tools.clone(),
+    };
+    (template, scoped)
+}
 
-    emit_root_progress(
-        &root_events,
-        &parent_ctx.root_turn_id,
-        &subagent_id,
-        "started",
-    );
-
-    let child_instance_id = InstanceId::new(template_id.clone(), subagent_id.clone());
-    let prompt_cache_key = warm_fork
-        .as_ref()
-        .map(|w| w.prompt_cache_key.clone())
-        .unwrap_or_else(|| subagent_id.clone());
-
-    let mut state = InstanceState::new(
-        child_instance_id.clone(),
-        child_template.clone(),
-        1,
-        parent_ctx.tree_budget.clone(),
-        true,
-    );
-    state.set_model_context_window(Some(
-        provider
-            .capabilities(&child_template.model_policy.primary.model)
-            .max_context_tokens,
-    ));
-    if let Some(fallback) = child_template.model_policy.fallback.as_ref() {
-        let fallback_provider = if fallback.provider == provider.id() {
-            Some(provider.clone())
+fn seed_from(
+    fork: Option<WarmForkSnapshot>,
+    child_template: &TemplateSpec,
+    inherited_taint: bool,
+    subagent_id: &str,
+    now_ms: u64,
+) -> SubagentSeed {
+    let mut seed = SubagentSeed {
+        host_truth_baseline: json!({}),
+        tainted: inherited_taint,
+        ..Default::default()
+    };
+    let mut frame = FrameLog::new();
+    if let Some(fork) = fork {
+        seed.thinking_floor_seq = if *fork.template == *child_template {
+            fork.thinking_floor_seq
         } else {
-            runtime.get_provider(&fallback.provider).await
+            fork.frame.last_seq()
         };
-        if let Some(fallback_provider) = fallback_provider {
+        frame = fork.frame;
+        seed.host_truth_baseline = fork.host_truth_baseline;
+        seed.core_profile = fork.core_profile;
+        seed.core_profile_baseline = fork.core_profile_baseline;
+        seed.checkpoint_seq = fork.checkpoint_seq;
+        seed.compaction_summary = fork.compaction_summary;
+    }
+    if inherited_taint && !frame.entries().iter().any(|e| e.metadata.tainted) {
+        frame.push(
+            subagent_id.to_string(),
+            FrameEntryKind::SystemNotice {
+                text: "Inherited untrusted-input taint from parent session.".into(),
+            },
+            EntryMetadata {
+                tainted: true,
+                timestamp_ms: Some(now_ms),
+                ..Default::default()
+            },
+        );
+    }
+    seed.frame_entries = frame.entries().to_vec();
+    seed
+}
+
+fn text_preview(value: &Value) -> String {
+    let text = match value {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => match map.get("message").or_else(|| map.get("text")) {
+            Some(Value::String(s)) => s.clone(),
+            _ => value.to_string(),
+        },
+        other => other.to_string(),
+    };
+    let mut preview: String = text.chars().take(LIST_PREVIEW_CHARS).collect();
+    if preview.len() < text.len() {
+        preview.push('…');
+    }
+    preview
+}
+
+fn outcome_preview(outcome: &TurnOutcome) -> Value {
+    match outcome {
+        TurnOutcome::Completed { output, .. } => json!(text_preview(output)),
+        TurnOutcome::Failed { detail, .. } => json!(text_preview(&json!(detail))),
+        TurnOutcome::GateFailed { diagnostics, .. } => json!(text_preview(&json!(diagnostics))),
+        TurnOutcome::Suspended { interaction, .. } => {
+            json!(text_preview(&json!(interaction.prompt)))
+        }
+    }
+}
+
+/// Who drives a subagent run: a parent's tool call, or the host through a session.
+pub(crate) enum Caller<'a> {
+    Parent(&'a ActorContext),
+    Host(InstanceId),
+}
+
+impl Caller<'_> {
+    fn instance(&self) -> InstanceId {
+        match self {
+            Self::Parent(ctx) => ctx.instance_id.clone(),
+            Self::Host(parent) => parent.clone(),
+        }
+    }
+
+    fn cancel(&self) -> CancellationToken {
+        match self {
+            Self::Parent(ctx) => ctx.cancel.clone(),
+            Self::Host(_) => CancellationToken::new(),
+        }
+    }
+}
+
+enum ChildInput {
+    Send(Value),
+    Continue,
+    Pending,
+}
+
+struct ChildDriver {
+    sender: SenderRef,
+    root_instance_id: InstanceId,
+    root_turn_id: String,
+    tree_budget: Arc<ExecutionTreeBudget>,
+    cancel: CancellationToken,
+    root_events: Option<EventBus>,
+    caller_tainted: bool,
+}
+
+struct ChildRun {
+    record: SubagentRecord,
+    input: ChildInput,
+    template: Arc<TemplateSpec>,
+    tools: ScopedToolRegistry,
+    pinned_tools: PinnedTools,
+    template_generation: u64,
+    provider: Arc<dyn ModelProvider>,
+    hooks: HookSlot,
+    gates: Arc<HashMap<String, Arc<dyn VerifierGateHandler>>>,
+    driver: ChildDriver,
+    prefix_gate: Option<PrefixGateRole>,
+}
+
+enum Prepared {
+    Run(Box<ChildRun>),
+    Settled(SubagentResult),
+}
+
+fn input_for(
+    record: &SubagentRecord,
+    message: Option<Value>,
+    reattach: bool,
+) -> Option<ChildInput> {
+    match (message, record.status) {
+        (Some(message), _) => Some(ChildInput::Send(message)),
+        (None, SubagentStatus::Completed) => None,
+        (None, SubagentStatus::Failed) if reattach => None,
+        (None, SubagentStatus::Waiting) => Some(ChildInput::Pending),
+        (None, _) => Some(ChildInput::Continue),
+    }
+}
+
+impl RuntimeInner {
+    pub(crate) fn is_subagent_live(&self, instance_id: &InstanceId) -> bool {
+        self.active_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&instance_id.canonical())
+    }
+
+    fn release_caller_permit(&self, caller: &InstanceId) -> ReleasedPermit {
+        let found = self
+            .active_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&caller.canonical())
+            .map(|e| (e.permit.clone(), e.semaphore.clone()));
+        let Some((slot, semaphore)) = found else {
+            return ReleasedPermit { slot: None };
+        };
+        let held = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if held.is_none() {
+            return ReleasedPermit { slot: None };
+        }
+        drop(held);
+        ReleasedPermit {
+            slot: Some((slot, semaphore)),
+        }
+    }
+
+    async fn resident_events(&self, instance_id: &InstanceId) -> Option<EventBus> {
+        self.residents
+            .read()
+            .await
+            .get(&instance_id.canonical())
+            .map(|e| e.events.clone())
+    }
+
+    async fn driver_for(
+        self: &Arc<Self>,
+        caller: &Caller<'_>,
+        template: &TemplateSpec,
+    ) -> ChildDriver {
+        match caller {
+            Caller::Parent(ctx) => ChildDriver {
+                sender: SenderRef::Instance(ctx.instance_id.clone()),
+                root_instance_id: ctx.root_instance_id.clone(),
+                root_turn_id: ctx.root_turn_id.clone(),
+                tree_budget: ctx.tree_budget.clone(),
+                cancel: ctx.cancel.child_token(),
+                root_events: self.resident_events(&ctx.root_instance_id).await,
+                caller_tainted: self.is_parent_tainted(ctx).await,
+            },
+            Caller::Host(parent) => ChildDriver {
+                sender: SenderRef::Host,
+                root_instance_id: parent.clone(),
+                root_turn_id: format!("turn_{}", Uuid::new_v4().simple()),
+                tree_budget: fresh_turn_tree_budget(template),
+                cancel: CancellationToken::new(),
+                root_events: self.resident_events(parent).await,
+                caller_tainted: false,
+            },
+        }
+    }
+
+    async fn child_run(
+        self: &Arc<Self>,
+        record: SubagentRecord,
+        input: ChildInput,
+        entry: Arc<TemplateEntry>,
+        driver: ChildDriver,
+        prefix_gate: Option<PrefixGateRole>,
+    ) -> Result<ChildRun, RuntimeError> {
+        let tools = entry.resolve_handlers(&self.tools).await;
+        let pinned_tools = self.pin_tools(&entry).await;
+        let (template, tools) = effective_template(&entry, &tools, &record);
+        let provider_id = &template.model_policy.primary.provider;
+        let provider = self
+            .get_provider(provider_id)
+            .await
+            .ok_or_else(|| RuntimeError::UnknownProvider(provider_id.clone()))?;
+        Ok(ChildRun {
+            record,
+            input,
+            template: Arc::new(template),
+            tools,
+            pinned_tools,
+            template_generation: entry.generation,
+            provider,
+            hooks: HookSlot::new(self.hooks.clone(), entry.plugin_hooks.clone()),
+            gates: Arc::new(self.gates.read().await.clone()),
+            driver,
+            prefix_gate,
+        })
+    }
+
+    async fn prepare_spawn(
+        self: &Arc<Self>,
+        parent_ctx: &ActorContext,
+        req: SubagentRequest,
+        index: usize,
+        shared_warm_fork: Option<WarmForkSnapshot>,
+        prefix_gate: Option<PrefixGateRole>,
+    ) -> Result<Prepared, RuntimeError> {
+        if self.is_shutting_down() {
+            return Err(RuntimeError::Draining);
+        }
+        let parent_template = self.parent_template(parent_ctx).await?;
+        if !parent_template.allows_subagent(&req.template_id) {
+            return Err(RuntimeError::SubagentNotAllowed {
+                parent: parent_template.id.clone(),
+                child: req.template_id,
+            });
+        }
+        let entry = self.template_entry(&req.template_id).await?;
+        let port_id = if req.port_id.is_empty() {
+            entry
+                .spec
+                .ports
+                .first()
+                .map(|p| p.id.clone())
+                .ok_or_else(|| {
+                    RuntimeError::Validation(format!(
+                        "subagent template '{}' has no ports",
+                        req.template_id
+                    ))
+                })?
+        } else {
+            req.port_id.clone()
+        };
+        let max_depth = parent_template
+            .max_subagent_depth
+            .min(entry.spec.max_subagent_depth)
+            .min(8);
+        let child_depth = parent_ctx.depth.saturating_add(1);
+        if child_depth > max_depth {
+            return Err(RuntimeError::SubagentDepthExceeded {
+                depth: child_depth,
+                max_depth,
+            });
+        }
+        let mut max_steps = entry
+            .spec
+            .budget_policy
+            .max_steps_per_turn
+            .min(parent_template.budget_policy.max_steps_per_turn);
+        if let Some(cap) = req.max_steps_override {
+            max_steps = max_steps.min(cap);
+        }
+
+        let subagent_id = stable_subagent_id(parent_ctx, index);
+        if let Some(existing) = self.store.subagent(&subagent_id).await? {
+            return self
+                .reattach(
+                    &Caller::Parent(parent_ctx),
+                    existing,
+                    None,
+                    true,
+                    prefix_gate,
+                )
+                .await;
+        }
+
+        let (task, warm_fork) = match req.mode {
+            SpawnMode::CleanRoom { brief } => (brief, None),
+            SpawnMode::WarmFork { brief } => {
+                let snap = match shared_warm_fork {
+                    Some(s) => s,
+                    None => {
+                        self.snapshot_parent_for_warm_fork(&parent_ctx.root_instance_id)
+                            .await?
+                    }
+                };
+                (brief, Some(snap))
+            }
+        };
+        let now_ms = now_epoch_ms();
+        let child_instance = InstanceId::new(req.template_id.clone(), subagent_id.clone());
+        let mut record = SubagentRecord {
+            subagent_id: subagent_id.clone(),
+            template_id: req.template_id.clone(),
+            parent_id: parent_ctx.instance_id.canonical(),
+            root_id: parent_ctx.root_instance_id.canonical(),
+            parent_turn_id: parent_ctx.turn_id.clone(),
+            parent_call_id: parent_ctx.tool_call_id.clone(),
+            depth: child_depth,
+            port_id,
+            task: task.clone(),
+            warm_fork: warm_fork.is_some(),
+            allowed_tools: req.allowed_tools_override.clone(),
+            max_steps,
+            max_depth,
+            prompt_cache_key: warm_fork
+                .as_ref()
+                .map(|w| w.prompt_cache_key.clone())
+                .unwrap_or_else(|| child_instance.canonical()),
+            seed_seq: 0,
+            status: SubagentStatus::Stopped,
+            outcome: None,
+            runs: 0,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        let driver = self
+            .driver_for(&Caller::Parent(parent_ctx), &entry.spec)
+            .await;
+        let inherited_taint =
+            driver.caller_tainted || warm_fork.as_ref().is_some_and(|w| w.tainted);
+        let tools = entry.resolve_handlers(&self.tools).await;
+        let (child_template, _) = effective_template(&entry, &tools, &record);
+        let seed = seed_from(
+            warm_fork,
+            &child_template,
+            inherited_taint,
+            &subagent_id,
+            now_ms,
+        );
+        record.seed_seq = seed.frame_entries.iter().map(|e| e.seq).max().unwrap_or(0);
+        let (record, created) = self.store.create_subagent(&record, &seed).await?;
+        if !created {
+            return self
+                .reattach(&Caller::Parent(parent_ctx), record, None, true, prefix_gate)
+                .await;
+        }
+        let run = self
+            .child_run(record, ChildInput::Send(task), entry, driver, prefix_gate)
+            .await?;
+        Ok(Prepared::Run(Box::new(run)))
+    }
+
+    async fn reattach(
+        self: &Arc<Self>,
+        caller: &Caller<'_>,
+        record: SubagentRecord,
+        message: Option<Value>,
+        from_spawn: bool,
+        prefix_gate: Option<PrefixGateRole>,
+    ) -> Result<Prepared, RuntimeError> {
+        if self.is_subagent_live(&record.instance_id()) {
+            return Err(RuntimeError::Validation(format!(
+                "subagent '{}' is already running",
+                record.subagent_id
+            )));
+        }
+        let Some(input) = input_for(&record, message, from_spawn) else {
+            let outcome = record.outcome.clone().unwrap_or(TurnOutcome::Failed {
+                code: FailureCode::ModelFatal,
+                detail: "the subagent ended without a recorded outcome".into(),
+                usage: TokenUsage::default(),
+            });
+            return Ok(Prepared::Settled(SubagentResult {
+                subagent_id: record.subagent_id,
+                template_id: record.template_id,
+                status: record.status,
+                outcome,
+            }));
+        };
+        let entry = self.template_entry(&record.template_id).await?;
+        let driver = self.driver_for(caller, &entry.spec).await;
+        let run = self
+            .child_run(record, input, entry, driver, prefix_gate)
+            .await?;
+        Ok(Prepared::Run(Box::new(run)))
+    }
+
+    async fn launch(self: &Arc<Self>, run: ChildRun) -> SubagentResult {
+        let record = run.record.clone();
+        let mut stop = StopOnDrop {
+            cancel: run.driver.cancel.clone(),
+            armed: true,
+        };
+        let rt = self.clone();
+        let handle = self.tasks.spawn(async move { run_child(rt, run).await });
+        let result = match handle.await {
+            Ok(result) => result,
+            Err(error) => {
+                SubagentResult::not_run(&record, format!("subagent task failed: {error}"))
+            }
+        };
+        stop.armed = false;
+        result
+    }
+
+    async fn finish(
+        self: &Arc<Self>,
+        prepared: Vec<Prepared>,
+        caller: &Caller<'_>,
+    ) -> Vec<SubagentResult> {
+        let released = self.release_caller_permit(&caller.instance());
+        let mut ordered = FuturesOrdered::new();
+        for item in prepared {
+            let rt = self.clone();
+            ordered.push_back(async move {
+                match item {
+                    Prepared::Settled(result) => result,
+                    Prepared::Run(run) => rt.launch(*run).await,
+                }
+            });
+        }
+        let mut results = Vec::new();
+        while let Some(res) = ordered.next().await {
+            results.push(res);
+        }
+        released.restore(&caller.cancel()).await;
+        results
+    }
+
+    pub(crate) async fn spawn_subagent_internal(
+        self: &Arc<Self>,
+        parent_ctx: &ActorContext,
+        req: SubagentRequest,
+    ) -> Result<SubagentResult, RuntimeError> {
+        let prepared = self.prepare_spawn(parent_ctx, req, 0, None, None).await?;
+        let mut results = self
+            .finish(vec![prepared], &Caller::Parent(parent_ctx))
+            .await;
+        results
+            .pop()
+            .ok_or_else(|| RuntimeError::Validation("the subagent produced no result".into()))
+    }
+
+    pub(crate) async fn spawn_subagent_batch_internal(
+        self: &Arc<Self>,
+        parent_ctx: &ActorContext,
+        reqs: Vec<SubagentRequest>,
+        stagger_timeout: Duration,
+    ) -> Result<Vec<SubagentResult>, RuntimeError> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let needs_warm_fork = reqs
+            .iter()
+            .any(|r| matches!(r.mode, SpawnMode::WarmFork { .. }));
+        let shared_warm_fork = if needs_warm_fork {
+            Some(
+                self.snapshot_parent_for_warm_fork(&parent_ctx.root_instance_id)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
+        let mut group_counts: HashMap<String, usize> = HashMap::new();
+        let group_keys: Vec<String> = reqs
+            .iter()
+            .map(|r| {
+                let key = prefix_group_key(&parent_ctx.root_instance_id, r);
+                *group_counts.entry(key.clone()).or_insert(0) += 1;
+                key
+            })
+            .collect();
+        let mut group_followers: HashMap<String, watch::Receiver<bool>> = HashMap::new();
+        let mut prepared = Vec::with_capacity(reqs.len());
+        for (index, (req, group_key)) in reqs.into_iter().zip(group_keys).enumerate() {
+            let role = if group_counts.get(&group_key).copied().unwrap_or(0) >= 2 {
+                if let Some(rx) = group_followers.get(&group_key) {
+                    Some(PrefixGateRole::Follower(PrefixGateFollower::new(
+                        rx.clone(),
+                        stagger_timeout,
+                    )))
+                } else {
+                    let (leader, rx, _) = create_prefix_gate_pair(stagger_timeout);
+                    group_followers.insert(group_key, rx);
+                    Some(PrefixGateRole::Leader(leader))
+                }
+            } else {
+                None
+            };
+            prepared.push(
+                self.prepare_spawn(parent_ctx, req, index, shared_warm_fork.clone(), role)
+                    .await?,
+            );
+        }
+        Ok(self.finish(prepared, &Caller::Parent(parent_ctx)).await)
+    }
+
+    pub(crate) async fn resume_subagent_internal(
+        self: &Arc<Self>,
+        caller: Caller<'_>,
+        subagent_id: &str,
+        message: Option<String>,
+    ) -> Result<SubagentResult, RuntimeError> {
+        let record = self.owned_subagent(&caller.instance(), subagent_id).await?;
+        if let Caller::Parent(ctx) = &caller {
+            let parent_template = self.parent_template(ctx).await?;
+            if !parent_template.allows_subagent(&record.template_id) {
+                return Err(RuntimeError::SubagentNotAllowed {
+                    parent: parent_template.id.clone(),
+                    child: record.template_id,
+                });
+            }
+        }
+        let message = match message.map(|m| m.trim().to_string()) {
+            Some(m) if m.chars().count() > MAX_SUBAGENT_MESSAGE_CHARS => {
+                return Err(RuntimeError::Validation(format!(
+                    "a message to a subagent must be at most {MAX_SUBAGENT_MESSAGE_CHARS} characters"
+                )));
+            }
+            Some(m) if !m.is_empty() => Some(json!({ "message": m })),
+            _ => None,
+        };
+        let prepared = self.reattach(&caller, record, message, false, None).await?;
+        let mut results = self.finish(vec![prepared], &caller).await;
+        results
+            .pop()
+            .ok_or_else(|| RuntimeError::Validation("the subagent produced no result".into()))
+    }
+
+    pub(crate) async fn owned_subagent(
+        &self,
+        parent: &InstanceId,
+        subagent_id: &str,
+    ) -> Result<SubagentRecord, RuntimeError> {
+        match self.store.subagent(subagent_id).await? {
+            Some(record) if record.parent_id == parent.canonical() => Ok(record),
+            _ => Err(RuntimeError::Validation(format!(
+                "'{}' has no subagent '{subagent_id}'",
+                parent.canonical()
+            ))),
+        }
+    }
+
+    pub(crate) async fn list_owned_subagents(
+        &self,
+        parent: &InstanceId,
+    ) -> Result<Vec<SubagentRecord>, RuntimeError> {
+        let mut records = self.store.list_subagents(parent).await?;
+        for record in &mut records {
+            if record.status == SubagentStatus::Running
+                && !self.is_subagent_live(&record.instance_id())
+            {
+                record.status = SubagentStatus::Stopped;
+            }
+        }
+        Ok(records)
+    }
+
+    fn live_cancel(&self, instance_id: &InstanceId) -> Option<CancellationToken> {
+        self.active_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&instance_id.canonical())
+            .map(|e| e.cancel.clone())
+    }
+
+    async fn wait_until_idle(&self, instance_id: &InstanceId) {
+        let deadline = tokio::time::Instant::now() + STOP_WAIT;
+        while self.is_subagent_live(instance_id) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub(crate) async fn stop_owned_subagent(
+        &self,
+        parent: &InstanceId,
+        subagent_id: &str,
+    ) -> Result<bool, RuntimeError> {
+        let instance_id = self
+            .owned_subagent(parent, subagent_id)
+            .await?
+            .instance_id();
+        let Some(token) = self.live_cancel(&instance_id) else {
+            return Ok(false);
+        };
+        token.cancel();
+        self.wait_until_idle(&instance_id).await;
+        Ok(true)
+    }
+
+    pub(crate) async fn discard_owned_subagent(
+        &self,
+        parent: &InstanceId,
+        subagent_id: &str,
+    ) -> Result<Vec<String>, RuntimeError> {
+        let Ok(record) = self.owned_subagent(parent, subagent_id).await else {
+            return Ok(Vec::new());
+        };
+        let instance_id = record.instance_id();
+        self.cancel_children_of(&instance_id);
+        if let Some(token) = self.live_cancel(&instance_id) {
+            token.cancel();
+        }
+        self.wait_until_idle(&instance_id).await;
+        let _lock = self.acquire_instance_lock(&instance_id).await;
+        match self
+            .store
+            .discard_subagent(subagent_id, now_epoch_ms())
+            .await
+        {
+            Ok(ids) => Ok(ids),
+            Err(StoreError::AlreadyLeased { instance_id }) => Err(RuntimeError::Validation(
+                format!("subagent instance '{instance_id}' is still running"),
+            )),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+impl BorrilRuntime {
+    /// Spawns a subagent for the caller's turn and waits for its run to end.
+    ///
+    /// The subagent is a durable instance. Its record, with the task, is written before it
+    /// runs, and its ID is derived from the caller's instance, turn and tool call, so spawning
+    /// again for the same call reattaches to it: a finished subagent returns its stored
+    /// result without running again, and a stopped one continues with its history. A
+    /// cancelled caller stops the subagent, which keeps its work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SubagentNotAllowed`] when the caller's template doesn't allow the
+    /// child template, [`RuntimeError::SubagentDepthExceeded`] past the depth limit, and
+    /// [`RuntimeError::Store`] when the record can't be written.
+    pub async fn spawn_subagent(
+        &self,
+        parent_ctx: &ActorContext,
+        req: SubagentRequest,
+    ) -> Result<SubagentResult, RuntimeError> {
+        self.inner().spawn_subagent_internal(parent_ctx, req).await
+    }
+
+    /// Spawns several subagents for the caller's turn and waits for all of them.
+    ///
+    /// Siblings that share a cached prefix wait up to `stagger_timeout` for the first of them
+    /// to warm the provider's cache. Results come back in request order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error from validating or recording a request, before any subagent runs.
+    pub async fn spawn_subagent_batch(
+        &self,
+        parent_ctx: &ActorContext,
+        reqs: Vec<SubagentRequest>,
+        stagger_timeout: Duration,
+    ) -> Result<Vec<SubagentResult>, RuntimeError> {
+        self.inner()
+            .spawn_subagent_batch_internal(parent_ctx, reqs, stagger_timeout)
+            .await
+    }
+
+    /// Lists the subagents an instance spawned, oldest first.
+    ///
+    /// A subagent whose run was interrupted by a restart is reported as stopped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] when the store can't be read.
+    pub async fn subagents(
+        &self,
+        parent: &InstanceId,
+    ) -> Result<Vec<SubagentRecord>, RuntimeError> {
+        self.inner().list_owned_subagents(parent).await
+    }
+
+    /// Continues one of an instance's subagents and waits for the run to end.
+    ///
+    /// With a `message`, the subagent gets it as a new turn after its earlier history. Without
+    /// one, a stopped or failed subagent is told to continue its task, a subagent waiting for
+    /// an approval asks for it again through `parent`, and a completed one returns its result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] when `parent` has no such subagent, it is already
+    /// running, or the message is longer than [`MAX_SUBAGENT_MESSAGE_CHARS`].
+    pub async fn resume_subagent(
+        &self,
+        parent: &InstanceId,
+        subagent_id: &str,
+        message: Option<String>,
+    ) -> Result<SubagentResult, RuntimeError> {
+        self.inner()
+            .resume_subagent_internal(Caller::Host(parent.clone()), subagent_id, message)
+            .await
+    }
+
+    /// Stops a running subagent of `parent`, keeping its history so it can be resumed.
+    ///
+    /// Waits until the subagent has stopped. Returns `false` if it was not running.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] when `parent` has no such subagent.
+    pub async fn stop_subagent(
+        &self,
+        parent: &InstanceId,
+        subagent_id: &str,
+    ) -> Result<bool, RuntimeError> {
+        self.inner().stop_owned_subagent(parent, subagent_id).await
+    }
+
+    /// Deletes a subagent of `parent`, its own subagents and all of their work.
+    ///
+    /// A running subagent is stopped first. Returns `false` if `parent` has no such subagent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] when the subagent can't be stopped in time and
+    /// [`RuntimeError::Store`] when the store can't delete it.
+    pub async fn discard_subagent(
+        &self,
+        parent: &InstanceId,
+        subagent_id: &str,
+    ) -> Result<bool, RuntimeError> {
+        Ok(!self
+            .inner()
+            .discard_owned_subagent(parent, subagent_id)
+            .await?
+            .is_empty())
+    }
+}
+
+struct Progress {
+    events: Option<EventBus>,
+    root_turn_id: String,
+    subagent_id: String,
+}
+
+impl Progress {
+    fn emit(&self, status: &str) {
+        if let Some(bus) = &self.events {
+            bus.emit_host(HostEvent::SubagentProgress {
+                turn_id: self.root_turn_id.clone(),
+                subagent_id: self.subagent_id.clone(),
+                status: status.to_string(),
+            });
+        }
+    }
+}
+
+async fn run_child(rt: Arc<RuntimeInner>, run: ChildRun) -> SubagentResult {
+    let instance_id = run.record.instance_id();
+    let key = instance_id.canonical();
+    let registration = NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed);
+    let permit: PermitSlot = Arc::new(StdMutex::new(None));
+    let semaphore = rt.fanout_semaphore_for(&run.driver.root_instance_id);
+    rt.active_subagents
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key.clone(),
+            ActiveSubagentEntry {
+                root_canonical: run.driver.root_instance_id.canonical(),
+                parent_canonical: run.record.parent_id.clone(),
+                cancel: run.driver.cancel.clone(),
+                tainted: run.driver.caller_tainted,
+                template: run.template.clone(),
+                template_generation: run.template_generation,
+                registration,
+                permit: permit.clone(),
+                semaphore: semaphore.clone(),
+            },
+        );
+    let _registered = ActiveRegistration {
+        key,
+        registration,
+        registry: rt.active_subagents.clone(),
+    };
+
+    let acquired = tokio::select! {
+        biased;
+        () = run.driver.cancel.cancelled() => None,
+        p = semaphore.acquire_owned() => p.ok(),
+    };
+    let Some(acquired) = acquired else {
+        return SubagentResult::not_run(
+            &run.record,
+            "subagent cancelled while waiting for fanout slot",
+        );
+    };
+    *permit.lock().unwrap_or_else(|e| e.into_inner()) = Some(acquired);
+
+    let _lock = rt.acquire_instance_lock(&instance_id).await;
+    let progress = Progress {
+        events: run.driver.root_events.clone(),
+        root_turn_id: run.driver.root_turn_id.clone(),
+        subagent_id: run.record.subagent_id.clone(),
+    };
+    progress.emit(if run.record.runs == 0 {
+        "started"
+    } else {
+        "resumed"
+    });
+    ChildLoop::new(rt.clone(), run, progress).drive().await
+}
+
+enum Flow {
+    Continue,
+    Done(SubagentResult),
+}
+
+enum Decision {
+    Resume(ResumeDecision),
+    Cancelled,
+    TimedOut,
+}
+
+struct ChildLoop {
+    rt: Arc<RuntimeInner>,
+    config: RuntimeConfig,
+    instance_id: InstanceId,
+    record: SubagentRecord,
+    input: Option<ChildInput>,
+    template: Arc<TemplateSpec>,
+    tools: ScopedToolRegistry,
+    pinned_tools: PinnedTools,
+    template_generation: u64,
+    policy_cache: Option<(u64, Arc<ToolPolicies>)>,
+    provider: Arc<dyn ModelProvider>,
+    hooks: HookSlot,
+    gates: Arc<HashMap<String, Arc<dyn VerifierGateHandler>>>,
+    driver: ChildDriver,
+    prefix_gate: Option<PrefixGateRole>,
+    progress: Progress,
+    turn_id: String,
+    holding_lease: bool,
+    taint_persisted: bool,
+    cancel_sent: bool,
+    internal_tx: mpsc::Sender<KernelEvent>,
+    internal_rx: mpsc::Receiver<KernelEvent>,
+    active_stream: Option<ActiveStreamTask>,
+    active_tool_cancel: Option<CancellationToken>,
+    active_gate_cancel: Option<CancellationToken>,
+    active_backoff_cancel: Option<CancellationToken>,
+    speculative_reads: Arc<Mutex<SpeculativeMap>>,
+    speculative_cancel: CancellationToken,
+    speculative_dedup: Arc<StdMutex<HashSet<String>>>,
+    provider_session: SharedProviderSession,
+    fallback_session: SharedProviderSession,
+}
+
+impl ChildLoop {
+    fn new(rt: Arc<RuntimeInner>, run: ChildRun, progress: Progress) -> Self {
+        let (internal_tx, internal_rx) = mpsc::channel::<KernelEvent>(64);
+        let config = rt.config_snapshot();
+        let speculative_cancel = run.driver.cancel.child_token();
+        Self {
+            config,
+            instance_id: run.record.instance_id(),
+            turn_id: String::new(),
+            record: run.record,
+            input: Some(run.input),
+            template: run.template,
+            tools: run.tools,
+            pinned_tools: run.pinned_tools,
+            template_generation: run.template_generation,
+            policy_cache: None,
+            provider: run.provider,
+            hooks: run.hooks,
+            gates: run.gates,
+            driver: run.driver,
+            prefix_gate: run.prefix_gate,
+            progress,
+            holding_lease: false,
+            taint_persisted: false,
+            cancel_sent: false,
+            internal_tx,
+            internal_rx,
+            active_stream: None,
+            active_tool_cancel: None,
+            active_gate_cancel: None,
+            active_backoff_cancel: None,
+            speculative_reads: Arc::new(Mutex::new(HashMap::new())),
+            speculative_cancel,
+            speculative_dedup: Arc::new(StdMutex::new(HashSet::new())),
+            provider_session: Arc::new(Mutex::new(None)),
+            fallback_session: Arc::new(Mutex::new(None)),
+            rt,
+        }
+    }
+
+    fn result(&self, outcome: TurnOutcome) -> SubagentResult {
+        SubagentResult {
+            subagent_id: self.record.subagent_id.clone(),
+            template_id: self.record.template_id.clone(),
+            status: SubagentStatus::from_outcome(&outcome),
+            outcome,
+        }
+    }
+
+    fn failed(&self, code: FailureCode, detail: impl Into<String>) -> SubagentResult {
+        self.result(TurnOutcome::Failed {
+            code,
+            detail: detail.into(),
+            usage: TokenUsage::default(),
+        })
+    }
+
+    fn waiting(&self, interaction: PendingInteraction) -> SubagentResult {
+        self.result(TurnOutcome::Suspended {
+            interaction,
+            usage: TokenUsage::default(),
+        })
+    }
+
+    async fn claim(&mut self) -> Result<InstanceState, Box<SubagentResult>> {
+        let lease_ms = self.config.lease_ms;
+        let hydrated = retry_store_op(|| {
+            self.rt.store.claim_and_hydrate(
+                &self.instance_id,
+                &self.rt.boot_id,
+                lease_ms,
+                now_epoch_ms(),
+            )
+        })
+        .await;
+        let hydrated = match hydrated {
+            Ok(h) => h,
+            Err(StoreError::AlreadyLeased { .. }) => {
+                return Err(Box::new(self.failed(
+                    FailureCode::Cancelled,
+                    "the subagent is still held by an earlier run; try again when its lease expires",
+                )));
+            }
+            Err(error) => {
+                return Err(Box::new(self.failed(
+                    FailureCode::ModelFatal,
+                    format!("could not load the subagent: {error}"),
+                )));
+            }
+        };
+        self.holding_lease = true;
+        self.taint_persisted = hydrated.tainted;
+        let initially_tainted = hydrated.tainted;
+        let mut state = build_instance_state(
+            hydrated,
+            self.template.clone(),
+            self.driver.tree_budget.clone(),
+            true,
+        );
+        state.set_model_context_window(Some(
+            self.provider
+                .capabilities(&self.template.model_policy.primary.model)
+                .max_context_tokens,
+        ));
+        if let Some(fallback) = self.template.model_policy.fallback.as_ref() {
+            let fallback_provider = self.resolve_provider(&fallback.provider).await;
             state.set_fallback_model_context_window(Some(
                 fallback_provider
                     .capabilities(&fallback.model)
                     .max_context_tokens,
             ));
         }
+        if initially_tainted
+            || self.driver.caller_tainted
+            || state.frame.entries().iter().any(|e| e.metadata.tainted)
+        {
+            state.tainted = true;
+        }
+        Ok(state)
     }
 
-    if let Some(fork) = warm_fork {
-        state.thinking_floor_seq = if *fork.template == *child_template {
-            fork.thinking_floor_seq
-        } else {
-            fork.frame.last_seq()
+    async fn resolve_provider(&self, provider_id: &str) -> Arc<dyn ModelProvider> {
+        if provider_id == self.provider.id() {
+            return self.provider.clone();
+        }
+        self.rt
+            .get_provider(provider_id)
+            .await
+            .unwrap_or_else(|| self.provider.clone())
+    }
+
+    fn brief_delivered(&self, state: &InstanceState) -> bool {
+        let prefix = format!("{}.", self.record.subagent_id);
+        state.checkpoint_seq > self.record.seed_seq
+            || state.frame.entries().iter().any(|e| {
+                e.turn_id.starts_with(&prefix) && matches!(e.kind, FrameEntryKind::UserInput { .. })
+            })
+    }
+
+    async fn drive(mut self) -> SubagentResult {
+        let mut state = match self.claim().await {
+            Ok(state) => state,
+            Err(result) => {
+                self.progress.emit(result.status.as_str());
+                return *result;
+            }
         };
-        state.frame = fork.frame;
-        state.host_truth_baseline = fork.host_truth_baseline;
-        state.core_profile = fork.core_profile;
-        state.core_profile_baseline = fork.core_profile_baseline;
-        state.checkpoint_seq = fork.checkpoint_seq;
-        state.compaction_summary = fork.compaction_summary;
+        let result = self.drive_with(&mut state).await;
+        self.shutdown_inflight().await;
+        if self.holding_lease {
+            let lifecycle = if state.lifecycle == LifecycleState::Suspended {
+                "suspended"
+            } else {
+                "hibernated"
+            };
+            let _ = self
+                .rt
+                .store
+                .release_lease_fenced(&self.instance_id, state.fence, lifecycle, now_epoch_ms())
+                .await;
+        }
+        self.progress.emit(result.status.as_str());
+        result
     }
 
-    if inherited_taint {
-        state.tainted = true;
-    }
-    if inherited_taint && !state.frame.entries().iter().any(|e| e.metadata.tainted) {
-        state.frame.push(
-            subagent_id.clone(),
-            borril_kernel::FrameEntryKind::SystemNotice {
-                text: "Inherited untrusted-input taint from parent session.".into(),
+    async fn drive_with(&mut self, state: &mut InstanceState) -> SubagentResult {
+        let input = self.input.take().unwrap_or(ChildInput::Continue);
+        let payload = match input {
+            ChildInput::Pending => match state.suspended.as_ref() {
+                Some(snapshot) => {
+                    self.turn_id = snapshot.turn_id.clone();
+                    let interaction = snapshot.interaction.clone();
+                    let _ = self
+                        .rt
+                        .store
+                        .release_lease_fenced(
+                            &self.instance_id,
+                            state.fence,
+                            "suspended",
+                            now_epoch_ms(),
+                        )
+                        .await;
+                    self.holding_lease = false;
+                    let effects = match self.resume_after_decision(state, interaction).await {
+                        Ok(effects) => effects,
+                        Err(result) => return *result,
+                    };
+                    return self.run_loop(state, effects).await;
+                }
+                None => json!({ "message": CONTINUE_MESSAGE }),
             },
-            borril_kernel::EntryMetadata {
-                tainted: true,
-                timestamp_ms: Some(now_epoch_ms()),
-                ..Default::default()
-            },
-        );
-    }
+            ChildInput::Continue if !self.brief_delivered(state) => self.record.task.clone(),
+            ChildInput::Continue => json!({ "message": CONTINUE_MESSAGE }),
+            ChildInput::Send(payload) => payload,
+        };
 
-    let (internal_tx, mut internal_rx) = mpsc::channel::<KernelEvent>(64);
-    let mut active_stream: Option<ActiveStreamTask> = None;
-    let mut active_tool_cancel: Option<CancellationToken> = None;
-    let mut active_gate_cancel: Option<CancellationToken> = None;
-    let mut active_backoff_cancel: Option<CancellationToken> = None;
-    let mut speculative_reads: Arc<Mutex<SpeculativeMap>> = Arc::new(Mutex::new(HashMap::new()));
-    let mut speculative_cancel = CancellationToken::new();
-    let speculative_dedup: Arc<StdMutex<HashSet<String>>> = Arc::new(StdMutex::new(HashSet::new()));
-    let provider_session: SharedProviderSession = Arc::new(Mutex::new(None));
-    let fallback_session: SharedProviderSession = Arc::new(Mutex::new(None));
+        if state.suspended.is_some() {
+            let effects = self
+                .step(
+                    state,
+                    KernelEvent::CancelRequested {
+                        reason: CancelReason::UserStop {
+                            scope: CancelScope::Turn,
+                        },
+                    },
+                )
+                .await;
+            if let Flow::Done(result) = self.process(state, effects).await {
+                return result;
+            }
+        }
 
-    let env = Envelope {
-        turn_id: subagent_id.clone(),
-        port_id,
-        sender: SenderRef::Instance(parent_ctx.instance_id.clone()),
-        payload: brief,
-        attachments: Vec::new(),
-        host_truth: None,
-        timestamp_ms: now_epoch_ms(),
-    };
-
-    let mut policy_cache: Option<(u64, Arc<ToolPolicies>)> = None;
-    refresh_child_policies(
-        &runtime,
-        &child_template,
-        &pinned_tools,
-        &mut policy_cache,
-        &mut state,
-    )
-    .await;
-    let mut pending_effects = borril_kernel::step(
-        &mut state,
-        KernelEvent::MailboxPop {
-            now_ms: env.timestamp_ms,
-            envelope: env,
-            zone: None,
-            turn_started_at_ms: None,
-        },
-    );
-    let mut final_outcome: Option<TurnOutcome> = None;
-
-    loop {
-        let mut idx = 0;
-        while idx < pending_effects.len() {
-            let effect = pending_effects[idx].clone();
-            idx += 1;
-            let policies = refresh_child_policies(
-                &runtime,
-                &child_template,
-                &pinned_tools,
-                &mut policy_cache,
-                &mut state,
+        let run_number = match self
+            .rt
+            .store
+            .begin_subagent_run(&self.record.subagent_id, now_epoch_ms())
+            .await
+        {
+            Ok(n) => n,
+            Err(error) => {
+                return self.failed(
+                    FailureCode::ModelFatal,
+                    format!("could not record the subagent run: {error}"),
+                );
+            }
+        };
+        self.turn_id = format!("{}.{run_number}", self.record.subagent_id);
+        let now_ms = now_epoch_ms();
+        let envelope = Envelope {
+            turn_id: self.turn_id.clone(),
+            port_id: self.record.port_id.clone(),
+            sender: self.driver.sender.clone(),
+            payload,
+            attachments: Vec::new(),
+            host_truth: None,
+            timestamp_ms: now_ms,
+        };
+        let effects = self
+            .step(
+                state,
+                KernelEvent::MailboxPop {
+                    envelope,
+                    now_ms,
+                    zone: None,
+                    turn_started_at_ms: None,
+                },
             )
             .await;
+        self.run_loop(state, effects).await
+    }
 
-            match effect {
-                Effect::PersistFrameAppend { .. } => {}
-                Effect::PersistToolCalls { batch_id, .. } => {
-                    pending_effects.extend(borril_kernel::step(
-                        &mut state,
-                        KernelEvent::ToolCallsPersisted { batch_id },
-                    ));
-                }
-                Effect::PersistSuspension { snapshot, .. } => {
-                    let interaction = snapshot.interaction.clone();
-                    let interaction_id = interaction.interaction_id.clone();
-
-                    let (resume_tx, resume_rx) = oneshot::channel::<ResumeDecision>();
-                    let token = NEXT_PROXY_TOKEN.fetch_add(1, Ordering::Relaxed);
-                    let key = (root_canonical.clone(), interaction_id.clone());
-                    {
-                        let mut map = runtime
-                            .proxied_interactions
+    async fn run_loop(
+        &mut self,
+        state: &mut InstanceState,
+        effects: Vec<Effect>,
+    ) -> SubagentResult {
+        let renew_every = Duration::from_millis((self.config.lease_ms / 3).max(1_000));
+        let mut lease_tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + renew_every, renew_every);
+        lease_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut flow = self.process(state, effects).await;
+        loop {
+            if let Flow::Done(result) = flow {
+                return result;
+            }
+            let cancel = self.driver.cancel.clone();
+            let event = tokio::select! {
+                biased;
+                () = cancel.cancelled(), if !self.cancel_sent => {
+                    self.cancel_sent = true;
+                    if state.active_turn.is_none() {
+                        return self.failed(FailureCode::Cancelled, "subagent stopped");
+                    }
+                    if let Some(stream) = self.active_stream.as_ref() {
+                        let partial = stream
+                            .visible_text
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        map.insert(
-                            key.clone(),
-                            ProxiedInteractionEntry {
-                                token,
-                                parent_turn_id: parent_ctx.root_turn_id.clone(),
-                                sender: resume_tx,
-                            },
-                        );
-                    }
-                    let _proxy_guard = ProxiedInteractionGuard {
-                        key,
-                        token,
-                        map: runtime.proxied_interactions.clone(),
-                    };
-
-                    let _ = borril_kernel::step(
-                        &mut state,
-                        KernelEvent::SuspensionPersisted {
-                            interaction_id: interaction_id.clone(),
-                        },
-                    );
-                    emit_root_progress(
-                        &root_events,
-                        &parent_ctx.root_turn_id,
-                        &subagent_id,
-                        "suspended",
-                    );
-                    if let Some(ref bus) = root_events {
-                        bus.emit_host(HostEvent::TurnSuspended {
-                            turn_id: parent_ctx.root_turn_id.clone(),
-                            interaction,
-                        });
-                    }
-
-                    enum WaitRes {
-                        Decision(ResumeDecision),
-                        Cancelled,
-                        TimedOut,
-                    }
-                    let wait_res = tokio::select! {
-                        biased;
-                        () = child_cancel.cancelled() => WaitRes::Cancelled,
-                        () = tokio::time::sleep(config.hitl_proxy_timeout) => WaitRes::TimedOut,
-                        res = resume_rx => match res {
-                            Ok(d) => WaitRes::Decision(d),
-                            Err(_) => WaitRes::Cancelled,
-                        },
-                    };
-                    drop(_proxy_guard);
-
-                    match wait_res {
-                        WaitRes::Decision(decision) => {
-                            emit_root_progress(
-                                &root_events,
-                                &parent_ctx.root_turn_id,
-                                &subagent_id,
-                                "resumed",
-                            );
-                            pending_effects.extend(borril_kernel::step(
-                                &mut state,
-                                KernelEvent::HostResume {
-                                    interaction_id,
-                                    decision,
-                                    now_ms: now_epoch_ms(),
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if !partial.is_empty() {
+                            let _ = borril_kernel::step(
+                                state,
+                                KernelEvent::ModelPartialText {
+                                    request_id: stream.request_id,
+                                    accumulated_text: partial,
                                 },
+                            );
+                        }
+                    }
+                    KernelEvent::CancelRequested {
+                        reason: CancelReason::UserStop { scope: CancelScope::Turn },
+                    }
+                }
+                maybe = self.internal_rx.recv() => match maybe {
+                    Some(ev) => {
+                        if matches!(ev, KernelEvent::ModelCompleted { .. } | KernelEvent::ModelFailed { .. }) {
+                            self.active_stream = None;
+                        }
+                        ev
+                    }
+                    None => {
+                        return self.failed(FailureCode::Cancelled, "subagent event channel closed");
+                    }
+                },
+                _ = lease_tick.tick() => {
+                    let now = now_epoch_ms();
+                    match self
+                        .rt
+                        .store
+                        .renew_lease_fenced(
+                            &self.instance_id,
+                            state.fence,
+                            now.saturating_add(self.config.lease_ms),
+                            now,
+                        )
+                        .await
+                    {
+                        Err(StoreError::FenceLost { expected, observed, .. }) => {
+                            KernelEvent::FenceLost { expected, observed }
+                        }
+                        _ => continue,
+                    }
+                }
+            };
+            let effects = self.step(state, event).await;
+            flow = self.process(state, effects).await;
+        }
+    }
+
+    async fn persist_taint(&mut self, state: &InstanceState) {
+        if self.taint_persisted || !self.holding_lease {
+            return;
+        }
+        if state.tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted) {
+            self.taint_persisted = true;
+            let _ = self
+                .rt
+                .store
+                .set_instance_tainted_fenced(&self.instance_id, state.fence, true, now_epoch_ms())
+                .await;
+        }
+    }
+
+    async fn await_decision(&self, interaction: &PendingInteraction) -> Decision {
+        let (resume_tx, resume_rx) = oneshot::channel::<ResumeDecision>();
+        let token = NEXT_PROXY_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let key = (
+            self.driver.root_instance_id.canonical(),
+            interaction.interaction_id.clone(),
+        );
+        self.rt
+            .proxied_interactions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                key.clone(),
+                ProxiedInteractionEntry {
+                    token,
+                    parent_turn_id: self.driver.root_turn_id.clone(),
+                    sender: resume_tx,
+                },
+            );
+        let _proxy_guard = ProxiedInteractionGuard {
+            key,
+            token,
+            map: self.rt.proxied_interactions.clone(),
+        };
+        self.progress.emit("suspended");
+        if let Some(bus) = &self.driver.root_events {
+            bus.emit_host(HostEvent::TurnSuspended {
+                turn_id: self.driver.root_turn_id.clone(),
+                interaction: interaction.clone(),
+            });
+        }
+        tokio::select! {
+            biased;
+            () = self.driver.cancel.cancelled() => Decision::Cancelled,
+            () = tokio::time::sleep(self.config.hitl_proxy_timeout) => Decision::TimedOut,
+            res = resume_rx => match res {
+                Ok(d) => Decision::Resume(d),
+                Err(_) => Decision::Cancelled,
+            },
+        }
+    }
+
+    async fn resume_after_decision(
+        &mut self,
+        state: &mut InstanceState,
+        interaction: PendingInteraction,
+    ) -> Result<Vec<Effect>, Box<SubagentResult>> {
+        let decision = match self.await_decision(&interaction).await {
+            Decision::Resume(decision) => decision,
+            Decision::Cancelled | Decision::TimedOut => {
+                return Err(Box::new(self.waiting(interaction)));
+            }
+        };
+        self.progress.emit("resumed");
+        *state = self.claim().await?;
+        Ok(self
+            .step(
+                state,
+                KernelEvent::HostResume {
+                    interaction_id: interaction.interaction_id,
+                    decision,
+                    now_ms: now_epoch_ms(),
+                },
+            )
+            .await)
+    }
+
+    async fn shutdown_inflight(&mut self) {
+        if let Some(prev) = self.active_stream.take() {
+            prev.cancel_gracefully().await;
+        }
+        for slot in [
+            &mut self.active_tool_cancel,
+            &mut self.active_gate_cancel,
+            &mut self.active_backoff_cancel,
+        ] {
+            if let Some(c) = slot.take() {
+                c.cancel();
+            }
+        }
+        self.speculative_cancel.cancel();
+        clear_speculative_reads(&self.speculative_reads).await;
+    }
+
+    async fn reset_speculation(&mut self) {
+        self.speculative_cancel.cancel();
+        clear_speculative_reads(&self.speculative_reads).await;
+        self.speculative_reads = Arc::new(Mutex::new(HashMap::new()));
+        self.speculative_cancel = self.driver.cancel.child_token();
+    }
+
+    fn tool_ctx(
+        &self,
+        state: &InstanceState,
+        turn_id: String,
+        cancel: CancellationToken,
+    ) -> ActorContext {
+        ActorContext {
+            template_generation: self.template_generation,
+            instance_id: self.instance_id.clone(),
+            root_instance_id: self.driver.root_instance_id.clone(),
+            fence: state.fence,
+            turn_id,
+            root_turn_id: self.driver.root_turn_id.clone(),
+            depth: self.record.depth,
+            tool_call_id: None,
+            tree_budget: self.driver.tree_budget.clone(),
+            cancel,
+        }
+    }
+
+    async fn refresh_policies(&mut self, state: &mut InstanceState) -> Arc<ToolPolicies> {
+        let generation = self.rt.registry_generation.load(Ordering::SeqCst);
+        if let Some((seen, policies)) = self.policy_cache.as_ref()
+            && *seen == generation
+        {
+            state.template = policies.template.clone();
+            return policies.clone();
+        }
+        let policies = Arc::new(
+            self.rt
+                .tool_policies_for(&self.template, &self.pinned_tools)
+                .await,
+        );
+        state.template = policies.template.clone();
+        self.policy_cache = Some((generation, policies.clone()));
+        policies
+    }
+
+    async fn step(&mut self, state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
+        self.refresh_policies(state).await;
+        borril_kernel::step(state, event)
+    }
+
+    async fn process(&mut self, state: &mut InstanceState, mut effects: Vec<Effect>) -> Flow {
+        let mut finished: Option<TurnOutcome> = None;
+        let mut idx = 0;
+        while idx < effects.len() {
+            let effect = effects[idx].clone();
+            idx += 1;
+            let policies = self.refresh_policies(state).await;
+            let lease_ms = self.config.lease_ms;
+            match effect {
+                Effect::PersistFrameAppend { fence, entries } => {
+                    let baseline = state.host_truth_baseline.clone();
+                    let res = retry_store_op(|| {
+                        self.rt.store.append_frame_fenced(
+                            &self.instance_id,
+                            fence,
+                            &entries,
+                            &[],
+                            Some(&baseline),
+                            lease_ms,
+                            now_epoch_ms(),
+                        )
+                    })
+                    .await;
+                    match res {
+                        Ok(()) => {}
+                        Err(StoreError::FenceLost {
+                            expected, observed, ..
+                        }) => effects.extend(borril_kernel::step(
+                            state,
+                            KernelEvent::FenceLost { expected, observed },
+                        )),
+                        Err(error) => return Flow::Done(self.store_failure(error)),
+                    }
+                }
+                Effect::PersistToolCalls {
+                    fence,
+                    batch_id,
+                    assistant_entry,
+                } => {
+                    let res = retry_store_op(|| {
+                        self.rt.store.append_frame_fenced(
+                            &self.instance_id,
+                            fence,
+                            std::slice::from_ref(&assistant_entry),
+                            &[],
+                            None,
+                            lease_ms,
+                            now_epoch_ms(),
+                        )
+                    })
+                    .await;
+                    let ack = match res {
+                        Ok(()) => KernelEvent::ToolCallsPersisted { batch_id },
+                        Err(StoreError::FenceLost {
+                            expected, observed, ..
+                        }) => KernelEvent::FenceLost { expected, observed },
+                        Err(error) => return Flow::Done(self.store_failure(error)),
+                    };
+                    effects.extend(borril_kernel::step(state, ack));
+                }
+                Effect::PersistSuspension { fence, snapshot } => {
+                    let interaction = snapshot.interaction.clone();
+                    let event = HostEvent::TurnSuspended {
+                        turn_id: snapshot.turn_id.clone(),
+                        interaction: interaction.clone(),
+                    };
+                    let res = retry_store_op(|| {
+                        self.rt.store.persist_suspension_fenced(
+                            &self.instance_id,
+                            fence,
+                            &snapshot,
+                            std::slice::from_ref(&event),
+                            now_epoch_ms(),
+                        )
+                    })
+                    .await;
+                    match res {
+                        Ok(()) => {}
+                        Err(StoreError::FenceLost {
+                            expected, observed, ..
+                        }) => {
+                            effects.extend(borril_kernel::step(
+                                state,
+                                KernelEvent::FenceLost { expected, observed },
+                            ));
+                            continue;
+                        }
+                        Err(error) => return Flow::Done(self.store_failure(error)),
+                    }
+                    self.holding_lease = false;
+                    let _ = borril_kernel::step(
+                        state,
+                        KernelEvent::SuspensionPersisted {
+                            interaction_id: interaction.interaction_id.clone(),
+                        },
+                    );
+                    self.shutdown_inflight().await;
+                    effects.truncate(idx);
+                    match self.resume_after_decision(state, interaction).await {
+                        Ok(resumed) => effects.extend(resumed),
+                        Err(result) => return Flow::Done(*result),
+                    }
+                }
+                Effect::ClearSuspension { fence } => {
+                    let res = retry_store_op(|| {
+                        self.rt.store.clear_suspension_fenced(
+                            &self.instance_id,
+                            fence,
+                            now_epoch_ms(),
+                        )
+                    })
+                    .await;
+                    match res {
+                        Ok(()) => {}
+                        Err(StoreError::FenceLost {
+                            expected, observed, ..
+                        }) => {
+                            effects.truncate(idx);
+                            effects.extend(borril_kernel::step(
+                                state,
+                                KernelEvent::FenceLost { expected, observed },
                             ));
                         }
-                        WaitRes::TimedOut => {
-                            emit_root_progress(
-                                &root_events,
-                                &parent_ctx.root_turn_id,
-                                &subagent_id,
-                                "timed_out",
-                            );
-                            final_outcome = Some(TurnOutcome::Failed {
-                                code: FailureCode::Cancelled,
-                                detail: format!(
-                                    "subagent timed out after {}ms awaiting proxied HITL resume",
-                                    config.hitl_proxy_timeout.as_millis()
-                                ),
-                                usage: TokenUsage::default(),
-                            });
-                            break;
-                        }
-                        WaitRes::Cancelled => {
-                            final_outcome = Some(TurnOutcome::Failed {
-                                code: FailureCode::Cancelled,
-                                detail: "subagent cancelled while awaiting proxied HITL resume"
-                                    .into(),
-                                usage: TokenUsage::default(),
-                            });
-                            break;
-                        }
+                        Err(error) => return Flow::Done(self.store_failure(error)),
                     }
                 }
                 Effect::CommitTurn {
-                    turn_id, outcome, ..
+                    fence,
+                    turn_id,
+                    outcome,
+                    ..
                 } => {
-                    final_outcome = Some(outcome);
-                    pending_effects.extend(borril_kernel::step(
-                        &mut state,
-                        KernelEvent::TurnCommitted {
-                            turn_id,
-                            now_ms: now_epoch_ms(),
-                        },
-                    ));
+                    let now = now_epoch_ms();
+                    let res = retry_store_op(|| {
+                        self.rt.store.commit_turn_fenced(
+                            &self.instance_id,
+                            fence,
+                            &turn_id,
+                            &outcome,
+                            &state.core_profile,
+                            state.core_profile_baseline.as_ref(),
+                            lease_ms,
+                            now,
+                        )
+                    })
+                    .await;
+                    if let Some(c) = self.active_gate_cancel.take() {
+                        c.cancel();
+                    }
+                    if let Some(c) = self.active_backoff_cancel.take() {
+                        c.cancel();
+                    }
+                    let ack = match res {
+                        Ok(()) => {
+                            if turn_id == self.turn_id {
+                                finished = Some(outcome);
+                            }
+                            KernelEvent::TurnCommitted {
+                                turn_id,
+                                now_ms: now,
+                            }
+                        }
+                        Err(StoreError::FenceLost {
+                            expected, observed, ..
+                        }) => KernelEvent::FenceLost { expected, observed },
+                        Err(error) => return Flow::Done(self.store_failure(error)),
+                    };
+                    effects.extend(borril_kernel::step(state, ack));
+                }
+                Effect::PersistCheckpoint {
+                    fence,
+                    checkpoint_seq,
+                    summary,
+                    core_profile_baseline,
+                    host_truth_baseline,
+                    thinking_floor_seq,
+                } => {
+                    if let Err(error) = self
+                        .rt
+                        .store
+                        .advance_checkpoint_fenced(
+                            &self.instance_id,
+                            fence,
+                            checkpoint_seq,
+                            &summary,
+                            &core_profile_baseline,
+                            &host_truth_baseline,
+                            thinking_floor_seq,
+                            now_epoch_ms(),
+                        )
+                        .await
+                    {
+                        tracing::warn!(subagent_id = %self.record.subagent_id, %error, "could not persist a subagent checkpoint");
+                    }
                 }
                 Effect::CompactContext {
+                    fence,
                     reason,
                     new_checkpoint_seq,
                     entries_to_summarize,
                     previous_summary,
                     request,
                     use_fallback,
-                    ..
+                    thinking_floor_seq,
+                    host_truth_baseline,
+                    core_profile_baseline,
                 } => {
-                    let start_ns = now_unix_nano();
-                    let conversation_model = match child_template.model_policy.fallback.as_ref() {
-                        Some(fb) if use_fallback => fb,
-                        _ => &child_template.model_policy.primary,
-                    };
-                    let conversation_provider =
-                        resolve_child_provider(&runtime, &provider, &conversation_model.provider)
-                            .await;
-                    let cached = if reason == CompactionReason::Overflow {
-                        Err(CachedCompactionError::ContextOverflow)
-                    } else {
-                        run_cached_compaction(
-                            conversation_provider,
-                            SessionConfig {
-                                model: conversation_model.model.clone(),
-                                prompt_cache_key: Some(prompt_cache_key.clone()),
-                                cache_retention: CacheRetention::Standard,
-                            },
+                    let summary = self
+                        .compact(
+                            reason,
+                            entries_to_summarize,
+                            previous_summary,
                             request,
-                            child_cancel.child_token(),
+                            use_fallback,
+                        )
+                        .await;
+                    if let Err(error) = self
+                        .rt
+                        .store
+                        .advance_checkpoint_fenced(
+                            &self.instance_id,
+                            fence,
+                            new_checkpoint_seq,
+                            &summary,
+                            &core_profile_baseline,
+                            &host_truth_baseline,
+                            thinking_floor_seq,
+                            now_epoch_ms(),
                         )
                         .await
-                    };
-                    let out = match cached {
-                        Ok(out) => out,
-                        Err(err) => {
-                            tracing::warn!(
-                                subagent_id = %subagent_id,
-                                error = %err,
-                                "cache-reusing compaction failed; summarizing a transcript instead"
-                            );
-                            let model_ref = child_template
-                                .model_policy
-                                .utility
-                                .as_ref()
-                                .unwrap_or(conversation_model);
-                            let compact_provider =
-                                resolve_child_provider(&runtime, &provider, &model_ref.provider)
-                                    .await;
-                            let window = compact_provider
-                                .capabilities(&model_ref.model)
-                                .max_context_tokens;
-                            run_compaction_summary(
-                                compact_provider,
-                                model_ref,
-                                Some(window),
-                                &entries_to_summarize,
-                                previous_summary.as_deref(),
-                                child_cancel.child_token(),
-                            )
-                            .await
-                        }
-                    };
-                    if let Some(session) = provider_session.lock().await.as_mut() {
-                        session.reset_continuation("compacted").await;
+                    {
+                        tracing::warn!(subagent_id = %self.record.subagent_id, %error, "could not persist a subagent compaction");
                     }
-                    if let Some(session) = fallback_session.lock().await.as_mut() {
-                        session.reset_continuation("compacted").await;
-                    }
-                    let cost = pricing.calculate(&out.provider_id, &out.model, &out.usage);
-                    telemetry.emit(GenAiSpan {
-                        trace_id: trace_id_from_seed(&parent_ctx.root_turn_id),
-                        span_id: new_span_id(),
-                        parent_span_id: None,
-                        name: "compact".into(),
-                        operation_name: "compact".into(),
-                        provider_name: Some(out.provider_id),
-                        request_model: Some(out.model),
-                        finish_reasons: Vec::new(),
-                        input_tokens: Some(u64::from(out.usage.input_tokens)),
-                        output_tokens: Some(u64::from(out.usage.output_tokens)),
-                        cache_read_tokens: Some(u64::from(out.usage.cached_read_tokens)),
-                        cache_write_tokens: Some(u64::from(out.usage.cache_write_tokens)),
-                        tool_name: None,
-                        tool_call_id: None,
-                        conversation_id: Some(child_instance_id.canonical()),
-                        turn_id: Some(subagent_id.clone()),
-                        cost_usd: Some(cost.total_usd),
-                        is_error: false,
-                        error_message: None,
-                        start_time_unix_nano: start_ns,
-                        end_time_unix_nano: now_unix_nano(),
-                    });
-                    pending_effects.extend(borril_kernel::step(
-                        &mut state,
+                    effects.extend(borril_kernel::step(
+                        state,
                         KernelEvent::CompactionCompleted {
-                            summary: out.summary,
+                            summary,
                             new_checkpoint_seq,
                         },
                     ));
@@ -619,36 +1940,26 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                     request,
                     use_fallback,
                 } => {
-                    if let Some(prev) = active_stream.take() {
+                    if let Some(prev) = self.active_stream.take() {
                         prev.cancel_gracefully().await;
                     }
-                    speculative_cancel.cancel();
-                    clear_speculative_reads(&speculative_reads).await;
-                    speculative_reads = Arc::new(Mutex::new(HashMap::new()));
-                    speculative_cancel = child_cancel.child_token();
-
-                    let (effective_provider, effective_model, effective_session_slot) =
-                        if use_fallback
-                            && let Some(fb) = child_template.model_policy.fallback.as_ref()
-                        {
-                            let fb_provider = if fb.provider == provider.id() {
-                                provider.clone()
-                            } else {
-                                runtime
-                                    .get_provider(&fb.provider)
-                                    .await
-                                    .unwrap_or_else(|| provider.clone())
-                            };
-                            (fb_provider, fb.model.clone(), fallback_session.clone())
-                        } else {
-                            (
-                                provider.clone(),
-                                child_template.model_policy.primary.model.clone(),
-                                provider_session.clone(),
-                            )
-                        };
-
-                    let stream_cancel = child_cancel.child_token();
+                    self.reset_speculation().await;
+                    let (provider, model, session_slot) = if use_fallback
+                        && let Some(fb) = self.template.model_policy.fallback.as_ref()
+                    {
+                        (
+                            self.resolve_provider(&fb.provider).await,
+                            fb.model.clone(),
+                            self.fallback_session.clone(),
+                        )
+                    } else {
+                        (
+                            self.provider.clone(),
+                            self.template.model_policy.primary.model.clone(),
+                            self.provider_session.clone(),
+                        )
+                    };
+                    let stream_cancel = self.driver.cancel.child_token();
                     let output_emitted = Arc::new(AtomicBool::new(false));
                     let visible_text = Arc::new(StdMutex::new(String::new()));
                     let step_index = state
@@ -656,51 +1967,54 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                         .as_ref()
                         .map(|t| t.step_index)
                         .unwrap_or(0);
-                    let step_gate = prefix_gate.take();
-
-                    let child_tainted =
-                        inherited_taint || state.active_turn.as_ref().is_some_and(|t| t.tainted);
+                    let tainted =
+                        state.tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
+                    let turn_id = state
+                        .active_turn
+                        .as_ref()
+                        .map(|t| t.turn_id.clone())
+                        .unwrap_or_else(|| self.turn_id.clone());
                     let handle = spawn_model_stream_task(ModelStreamParams {
                         request_id,
-                        turn_id: subagent_id.clone(),
-                        root_turn_id: parent_ctx.root_turn_id.clone(),
+                        turn_id,
+                        root_turn_id: self.driver.root_turn_id.clone(),
                         step_index,
-                        depth: child_depth,
-                        instance_id: child_instance_id.clone(),
-                        root_instance_id: parent_ctx.root_instance_id.clone(),
+                        depth: self.record.depth,
+                        instance_id: self.instance_id.clone(),
+                        root_instance_id: self.driver.root_instance_id.clone(),
                         fence: state.fence,
-                        prompt_cache_key: prompt_cache_key.clone(),
-                        model_name: effective_model,
+                        prompt_cache_key: self.record.prompt_cache_key.clone(),
+                        model_name: model,
                         template: state.template.clone(),
-                        template_generation,
-                        tree_budget: parent_ctx.tree_budget.clone(),
+                        template_generation: self.template_generation,
+                        tree_budget: self.driver.tree_budget.clone(),
                         request,
-                        session_slot: effective_session_slot,
-                        provider: effective_provider,
-                        pricing: pricing.clone(),
-                        tools: child_tools.clone(),
-                        store: store.clone(),
-                        hygiene: hygiene.clone(),
-                        hooks: hooks.clone(),
-                        telemetry: telemetry.clone(),
+                        session_slot,
+                        provider,
+                        pricing: self.rt.pricing.clone(),
+                        tools: self.tools.clone(),
+                        store: self.rt.store.clone(),
+                        hygiene: self.rt.hygiene.clone(),
+                        hooks: self.hooks.clone(),
+                        telemetry: self.rt.telemetry.clone(),
                         events: None,
-                        internal_tx: internal_tx.clone(),
-                        speculative_reads: speculative_reads.clone(),
-                        speculative_cancel: speculative_cancel.clone(),
-                        speculative_dedup: speculative_dedup.clone(),
-                        speculative_enabled: config.speculative_execution && !child_tainted,
+                        internal_tx: self.internal_tx.clone(),
+                        speculative_reads: self.speculative_reads.clone(),
+                        speculative_cancel: self.speculative_cancel.clone(),
+                        speculative_dedup: self.speculative_dedup.clone(),
+                        speculative_enabled: self.config.speculative_execution && !tainted,
                         speculative_safe_tools: policies.speculative_safe.clone(),
                         approval_policies: policies.approvals.clone(),
-                        scrub_tags: config.scrub_tags.clone(),
-                        tool_timeout: config.tool_timeout,
-                        hook_timeout: config.hook_timeout,
-                        max_error_bytes: config.max_tool_error_bytes,
+                        scrub_tags: self.config.scrub_tags.clone(),
+                        tool_timeout: self.config.tool_timeout,
+                        hook_timeout: self.config.hook_timeout,
+                        max_error_bytes: self.config.max_tool_error_bytes,
                         output_emitted: output_emitted.clone(),
                         visible_text: visible_text.clone(),
-                        prefix_gate: step_gate,
+                        prefix_gate: self.prefix_gate.take(),
                         cancel: stream_cancel.clone(),
                     });
-                    let _ = active_stream.replace(ActiveStreamTask {
+                    self.active_stream = Some(ActiveStreamTask {
                         request_id,
                         cancel: stream_cancel,
                         output_emitted,
@@ -709,22 +2023,16 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                     });
                 }
                 Effect::CancelModelStream { .. } => {
-                    if let Some(prev) = active_stream.take() {
+                    if let Some(prev) = self.active_stream.take() {
                         prev.cancel_gracefully().await;
                     }
-                    speculative_cancel.cancel();
-                    clear_speculative_reads(&speculative_reads).await;
-                    speculative_reads = Arc::new(Mutex::new(HashMap::new()));
-                    speculative_cancel = child_cancel.child_token();
-                    if let Some(session) = provider_session.lock().await.as_mut() {
-                        session
-                            .reset_continuation("subagent_stream_cancelled")
-                            .await;
-                    }
-                    if let Some(session) = fallback_session.lock().await.as_mut() {
-                        session
-                            .reset_continuation("subagent_stream_cancelled")
-                            .await;
+                    self.reset_speculation().await;
+                    for slot in [&self.provider_session, &self.fallback_session] {
+                        if let Some(session) = slot.lock().await.as_mut() {
+                            session
+                                .reset_continuation("subagent_stream_cancelled")
+                                .await;
+                        }
                     }
                 }
                 Effect::ScheduleBackoff {
@@ -732,13 +2040,13 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                     generation,
                     retry_at_ms,
                 } => {
-                    if let Some(c) = active_backoff_cancel.take() {
+                    if let Some(c) = self.active_backoff_cancel.take() {
                         c.cancel();
                     }
-                    let cancel = child_cancel.child_token();
-                    active_backoff_cancel = Some(cancel.clone());
+                    let cancel = self.driver.cancel.child_token();
+                    self.active_backoff_cancel = Some(cancel.clone());
                     let wait_ms = retry_at_ms.saturating_sub(now_epoch_ms());
-                    let tx = internal_tx.clone();
+                    let tx = self.internal_tx.clone();
                     tokio::spawn(async move {
                         tokio::select! {
                             biased;
@@ -750,40 +2058,33 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                     });
                 }
                 Effect::ExecuteToolBatch { batch_id, calls } => {
+                    let tool_cancel = self.driver.cancel.child_token();
+                    self.active_tool_cancel = Some(tool_cancel.clone());
+                    let turn_id = state
+                        .active_turn
+                        .as_ref()
+                        .map(|t| t.turn_id.clone())
+                        .unwrap_or_else(|| self.turn_id.clone());
                     let budget_deadline = state
                         .turn_budget_deadline_ms()
-                        .map(|deadline_ms| (subagent_id.clone(), deadline_ms));
-                    let tool_cancel = child_cancel.child_token();
-                    active_tool_cancel = Some(tool_cancel.clone());
-                    let spec_c = speculative_cancel.clone();
-                    let ctx = ActorContext {
-                        template_generation,
-                        instance_id: child_instance_id.clone(),
-                        root_instance_id: parent_ctx.root_instance_id.clone(),
-                        fence: state.fence,
-                        turn_id: subagent_id.clone(),
-                        root_turn_id: parent_ctx.root_turn_id.clone(),
-                        depth: child_depth,
-                        tool_call_id: None,
-                        tree_budget: parent_ctx.tree_budget.clone(),
-                        cancel: tool_cancel,
-                    };
-                    let registry = child_tools.clone();
-                    let store_c = store.clone();
-                    let hygiene_c = hygiene.clone();
-                    let hooks_c = hooks.snapshot().await;
-                    let telemetry_c = telemetry.clone();
-                    let tx = internal_tx.clone();
+                        .map(|deadline_ms| (turn_id.clone(), deadline_ms));
+                    let ctx = self.tool_ctx(state, turn_id, tool_cancel);
+                    let registry = self.tools.clone();
+                    let store = self.rt.store.clone();
+                    let hygiene = self.rt.hygiene.clone();
+                    let hooks = self.hooks.snapshot().await;
+                    let telemetry = self.rt.telemetry.clone();
+                    let tx = self.internal_tx.clone();
                     let calls = tighten_calls(calls, &policies);
                     let options = ToolBatchOptions {
                         schema_conflicts: policies.schema_conflicts.clone(),
-                        tainted: inherited_taint
+                        tainted: state.tainted
                             || state.active_turn.as_ref().is_some_and(|t| t.tainted),
                         ..ToolBatchOptions::default()
                     };
                     let speculative = SpeculativeBatch {
-                        reads: speculative_reads.clone(),
-                        cancel: spec_c,
+                        reads: self.speculative_reads.clone(),
+                        cancel: self.speculative_cancel.clone(),
                         policies,
                     };
                     let budget_tx = tx.clone();
@@ -792,10 +2093,10 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                             batch_id,
                             calls,
                             registry,
-                            store_c,
-                            hygiene_c,
-                            hooks_c,
-                            Some(telemetry_c),
+                            store,
+                            hygiene,
+                            hooks,
+                            Some(telemetry),
                             ctx,
                             speculative,
                             tx,
@@ -807,8 +2108,8 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                     ));
                 }
                 Effect::CancelToolBatch { .. } => {
-                    speculative_cancel.cancel();
-                    if let Some(c) = active_tool_cancel.take() {
+                    self.speculative_cancel.cancel();
+                    if let Some(c) = self.active_tool_cancel.take() {
                         c.cancel();
                     }
                 }
@@ -819,30 +2120,18 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                     draft,
                     attempt,
                 } => {
-                    if let Some(c) = active_gate_cancel.take() {
+                    if let Some(c) = self.active_gate_cancel.take() {
                         c.cancel();
                     }
-                    let gate_cancel = child_cancel.child_token();
-                    active_gate_cancel = Some(gate_cancel.clone());
-
-                    let gate_key = format!("{}:{}", child_template.id, port_id);
-                    let gate = gates
-                        .get(&gate_key)
-                        .or_else(|| gates.get(&port_id))
+                    let gate_cancel = self.driver.cancel.child_token();
+                    self.active_gate_cancel = Some(gate_cancel.clone());
+                    let gate = self
+                        .gates
+                        .get(&format!("{}:{}", self.template.id, port_id))
+                        .or_else(|| self.gates.get(&port_id))
                         .cloned();
-                    let ctx = ActorContext {
-                        template_generation,
-                        instance_id: child_instance_id.clone(),
-                        root_instance_id: parent_ctx.root_instance_id.clone(),
-                        fence: state.fence,
-                        turn_id: turn_id.clone(),
-                        root_turn_id: parent_ctx.root_turn_id.clone(),
-                        depth: child_depth,
-                        tool_call_id: None,
-                        tree_budget: parent_ctx.tree_budget.clone(),
-                        cancel: gate_cancel.clone(),
-                    };
-                    let tx = internal_tx.clone();
+                    let ctx = self.tool_ctx(state, turn_id.clone(), gate_cancel.clone());
+                    let tx = self.internal_tx.clone();
                     tokio::spawn(async move {
                         let verdict = tokio::select! {
                             biased;
@@ -865,144 +2154,329 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                             .await;
                     });
                 }
-                Effect::EmitHostEvent(HostEvent::TurnFinished { outcome, .. }) => {
-                    final_outcome = Some(outcome);
-                }
-                Effect::EmitHostEvent(_) => {}
                 Effect::SendBusMessage {
                     target,
                     port_id,
                     payload,
                 } => {
-                    let _ = runtime
-                        .send_bus_message(&child_instance_id, &target, port_id, payload)
+                    let _ = self
+                        .rt
+                        .send_bus_message(&self.instance_id, &target, port_id, payload)
                         .await;
                 }
-                Effect::ClearSuspension { .. }
-                | Effect::PersistCheckpoint { .. }
+                Effect::AbortOnFenceLost => {
+                    self.holding_lease = false;
+                    return Flow::Done(self.failed(
+                        FailureCode::Cancelled,
+                        "the subagent lost its lease to another run",
+                    ));
+                }
+                Effect::EmitHostEvent(_)
                 | Effect::CancelBackgroundCompaction
                 | Effect::ArmIdleCompaction { .. }
                 | Effect::SuspendAndEvict { .. }
-                | Effect::EvictToHibernation
-                | Effect::AbortOnFenceLost => {}
+                | Effect::EvictToHibernation => {}
             }
         }
-
-        if let Some(outcome) = final_outcome.take() {
-            if let Some(prev) = active_stream.take() {
-                prev.cancel_gracefully().await;
-            }
-            if let Some(c) = active_tool_cancel.take() {
-                c.cancel();
-            }
-            if let Some(c) = active_gate_cancel.take() {
-                c.cancel();
-            }
-            if let Some(c) = active_backoff_cancel.take() {
-                c.cancel();
-            }
-            speculative_cancel.cancel();
-            clear_speculative_reads(&speculative_reads).await;
-
-            let status = match &outcome {
-                TurnOutcome::Completed { .. } => "completed",
-                _ => "failed",
-            };
-            emit_root_progress(&root_events, &parent_ctx.root_turn_id, &subagent_id, status);
-            return SubagentResult {
-                subagent_id,
-                template_id,
-                outcome,
-            };
+        self.persist_taint(state).await;
+        match finished {
+            Some(outcome) => Flow::Done(self.result(outcome)),
+            None => Flow::Continue,
         }
+    }
 
-        let next_event = tokio::select! {
-            biased;
-            () = child_cancel.cancelled() => {
-                KernelEvent::CancelRequested {
-                    reason: CancelReason::UserStop { scope: CancelScope::Turn },
-                }
-            }
-            maybe_ev = internal_rx.recv() => {
-                match maybe_ev {
-                    Some(ev) => {
-                        if matches!(ev, KernelEvent::ModelCompleted { .. } | KernelEvent::ModelFailed { .. }) {
-                            active_stream = None;
-                        }
-                        ev
-                    }
-                    None => {
-                        emit_root_progress(&root_events, &parent_ctx.root_turn_id, &subagent_id, "failed");
-                        return SubagentResult {
-                            subagent_id,
-                            template_id,
-                            outcome: TurnOutcome::Failed {
-                                code: FailureCode::Cancelled,
-                                detail: "subagent event channel closed".into(),
-                                usage: TokenUsage::default(),
-                            },
-                        };
-                    }
-                }
+    fn store_failure(&self, error: StoreError) -> SubagentResult {
+        tracing::error!(subagent_id = %self.record.subagent_id, %error, "subagent persistence failed");
+        self.failed(
+            FailureCode::ModelFatal,
+            format!("store persistence error: {error}"),
+        )
+    }
+
+    async fn compact(
+        &self,
+        reason: CompactionReason,
+        entries_to_summarize: Vec<borril_kernel::FrameEntry>,
+        previous_summary: Option<String>,
+        request: borril_kernel::ProjectedRequest,
+        use_fallback: bool,
+    ) -> String {
+        let start_ns = now_unix_nano();
+        let conversation_model = match self.template.model_policy.fallback.as_ref() {
+            Some(fb) if use_fallback => fb.clone(),
+            _ => self.template.model_policy.primary.clone(),
+        };
+        let conversation_provider = self.resolve_provider(&conversation_model.provider).await;
+        let cached = if reason == CompactionReason::Overflow {
+            Err(CachedCompactionError::ContextOverflow)
+        } else {
+            run_cached_compaction(
+                conversation_provider,
+                SessionConfig {
+                    model: conversation_model.model.clone(),
+                    prompt_cache_key: Some(self.record.prompt_cache_key.clone()),
+                    cache_retention: CacheRetention::Standard,
+                },
+                request,
+                self.driver.cancel.child_token(),
+            )
+            .await
+        };
+        let out = match cached {
+            Ok(out) => out,
+            Err(err) => {
+                tracing::warn!(
+                    subagent_id = %self.record.subagent_id,
+                    error = %err,
+                    "cache-reusing compaction failed; summarizing a transcript instead"
+                );
+                let model_ref = self
+                    .template
+                    .model_policy
+                    .utility
+                    .clone()
+                    .unwrap_or(conversation_model);
+                let compact_provider = self.resolve_provider(&model_ref.provider).await;
+                let window = compact_provider
+                    .capabilities(&model_ref.model)
+                    .max_context_tokens;
+                run_compaction_summary(
+                    compact_provider,
+                    &model_ref,
+                    Some(window),
+                    &entries_to_summarize,
+                    previous_summary.as_deref(),
+                    self.driver.cancel.child_token(),
+                )
+                .await
             }
         };
-
-        refresh_child_policies(
-            &runtime,
-            &child_template,
-            &pinned_tools,
-            &mut policy_cache,
-            &mut state,
-        )
-        .await;
-        pending_effects = borril_kernel::step(&mut state, next_event);
-    }
-}
-
-async fn refresh_child_policies(
-    runtime: &RuntimeInner,
-    base: &Arc<TemplateSpec>,
-    pinned: &PinnedTools,
-    cache: &mut Option<(u64, Arc<ToolPolicies>)>,
-    state: &mut InstanceState,
-) -> Arc<ToolPolicies> {
-    let generation = runtime.registry_generation.load(Ordering::SeqCst);
-    if let Some((seen, policies)) = cache.as_ref()
-        && *seen == generation
-    {
-        return policies.clone();
-    }
-    let policies = Arc::new(runtime.tool_policies_for(base, pinned).await);
-    state.template = policies.template.clone();
-    *cache = Some((generation, policies.clone()));
-    policies
-}
-
-fn emit_root_progress(
-    root_events: &Option<EventBus>,
-    root_turn_id: &str,
-    subagent_id: &str,
-    status: &str,
-) {
-    if let Some(bus) = root_events {
-        bus.emit_host(HostEvent::SubagentProgress {
-            turn_id: root_turn_id.to_string(),
-            subagent_id: subagent_id.to_string(),
-            status: status.to_string(),
+        for slot in [&self.provider_session, &self.fallback_session] {
+            if let Some(session) = slot.lock().await.as_mut() {
+                session.reset_continuation("compacted").await;
+            }
+        }
+        let cost = self
+            .rt
+            .pricing
+            .calculate(&out.provider_id, &out.model, &out.usage);
+        self.rt.telemetry.emit(GenAiSpan {
+            trace_id: trace_id_from_seed(&self.driver.root_turn_id),
+            span_id: new_span_id(),
+            parent_span_id: None,
+            name: "compact".into(),
+            operation_name: "compact".into(),
+            provider_name: Some(out.provider_id),
+            request_model: Some(out.model),
+            finish_reasons: Vec::new(),
+            input_tokens: Some(u64::from(out.usage.input_tokens)),
+            output_tokens: Some(u64::from(out.usage.output_tokens)),
+            cache_read_tokens: Some(u64::from(out.usage.cached_read_tokens)),
+            cache_write_tokens: Some(u64::from(out.usage.cache_write_tokens)),
+            tool_name: None,
+            tool_call_id: None,
+            conversation_id: Some(self.instance_id.canonical()),
+            turn_id: Some(self.turn_id.clone()),
+            cost_usd: Some(cost.total_usd),
+            is_error: false,
+            error_message: None,
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: now_unix_nano(),
         });
+        out.summary
     }
 }
 
-async fn resolve_child_provider(
-    runtime: &Arc<RuntimeInner>,
-    default: &Arc<dyn ModelProvider>,
-    provider_id: &str,
-) -> Arc<dyn ModelProvider> {
-    if provider_id == default.id() {
-        return default.clone();
+/// Returns the tool specs a parent gets with `manage_subagents(true)`.
+pub fn subagent_tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: LIST_SUBAGENTS_TOOL.into(),
+            description: "List the subagents you spawned, newest first, with their status: \
+                running, waiting (for an approval), stopped (interrupted, work kept), completed \
+                or failed."
+                .into(),
+            params_schema: json!({ "type": "object", "properties": {} }),
+            concurrency: ConcurrencyClass::ReadOnlyParallel,
+            trust: TrustLevel::Trusted,
+            deferred: false,
+        },
+        ToolSpec {
+            name: RESUME_SUBAGENT_TOOL.into(),
+            description: "Continue a subagent you spawned, with all of its earlier work. A \
+                stopped subagent picks up where it stopped. Add a message to give it more \
+                instructions or a follow-up task."
+                .into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "subagent_id": {
+                        "type": "string",
+                        "description": "ID of the subagent, as spawn_subagent or list_subagents returned it."
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Optional instructions for the subagent's next turn."
+                    }
+                },
+                "required": ["subagent_id"]
+            }),
+            concurrency: ConcurrencyClass::Exclusive,
+            trust: TrustLevel::Trusted,
+            deferred: false,
+        },
+        ToolSpec {
+            name: DISCARD_SUBAGENT_TOOL.into(),
+            description: "Delete a subagent you spawned and all of its work. It can't be \
+                resumed afterwards."
+                .into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "subagent_id": {
+                        "type": "string",
+                        "description": "ID of the subagent to delete."
+                    }
+                },
+                "required": ["subagent_id"]
+            }),
+            concurrency: ConcurrencyClass::Exclusive,
+            trust: TrustLevel::Trusted,
+            deferred: false,
+        },
+    ]
+}
+
+#[derive(Clone, Copy)]
+enum SubagentOp {
+    List,
+    Resume,
+    Discard,
+}
+
+pub(crate) struct SubagentToolHandler {
+    runtime: Weak<RuntimeInner>,
+    op: SubagentOp,
+}
+
+impl SubagentToolHandler {
+    pub(crate) fn all(runtime: Weak<RuntimeInner>) -> Vec<(&'static str, Self)> {
+        vec![
+            (
+                LIST_SUBAGENTS_TOOL,
+                Self {
+                    runtime: runtime.clone(),
+                    op: SubagentOp::List,
+                },
+            ),
+            (
+                RESUME_SUBAGENT_TOOL,
+                Self {
+                    runtime: runtime.clone(),
+                    op: SubagentOp::Resume,
+                },
+            ),
+            (
+                DISCARD_SUBAGENT_TOOL,
+                Self {
+                    runtime,
+                    op: SubagentOp::Discard,
+                },
+            ),
+        ]
     }
-    runtime
-        .get_provider(provider_id)
-        .await
-        .unwrap_or_else(|| default.clone())
+}
+
+fn tool_ok(content: Value) -> ToolExecutionOutcome {
+    let raw_byte_len = content.to_string().len();
+    ToolExecutionOutcome::Ok {
+        content,
+        raw_byte_len,
+        profile_patch: None,
+    }
+}
+
+fn tool_err(message: impl Into<String>) -> ToolExecutionOutcome {
+    ToolExecutionOutcome::Error {
+        message: message.into(),
+    }
+}
+
+fn describe(record: &SubagentRecord) -> Value {
+    let mut out = json!({
+        "subagent_id": record.subagent_id,
+        "template_id": record.template_id,
+        "status": record.status.as_str(),
+        "task": text_preview(&record.task),
+        "runs": record.runs,
+    });
+    if let Some(outcome) = &record.outcome {
+        out["result"] = outcome_preview(outcome);
+    }
+    out
+}
+
+#[async_trait]
+impl ToolHandler for SubagentToolHandler {
+    async fn execute(
+        &self,
+        ctx: &ActorContext,
+        args: Value,
+        _approved: bool,
+    ) -> ToolExecutionOutcome {
+        let Some(rt) = self.runtime.upgrade() else {
+            return tool_err("the runtime is shutting down");
+        };
+        let subagent_id = args
+            .get("subagent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        match self.op {
+            SubagentOp::List => match rt.list_owned_subagents(&ctx.instance_id).await {
+                Ok(records) => {
+                    let total = records.len();
+                    let listed: Vec<Value> = records
+                        .iter()
+                        .rev()
+                        .take(MAX_LISTED_SUBAGENTS)
+                        .map(describe)
+                        .collect();
+                    tool_ok(json!({ "subagents": listed, "total": total }))
+                }
+                Err(error) => tool_err(format!("could not list subagents: {error}")),
+            },
+            SubagentOp::Resume => {
+                if subagent_id.is_empty() {
+                    return tool_err("`subagent_id` is required");
+                }
+                let message = args
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                match rt
+                    .resume_subagent_internal(Caller::Parent(ctx), subagent_id, message)
+                    .await
+                {
+                    Ok(result) => tool_ok(result.to_tool_json()),
+                    Err(error) => tool_err(error.to_string()),
+                }
+            }
+            SubagentOp::Discard => {
+                if subagent_id.is_empty() {
+                    return tool_err("`subagent_id` is required");
+                }
+                match rt
+                    .discard_owned_subagent(&ctx.instance_id, subagent_id)
+                    .await
+                {
+                    Ok(ids) if ids.is_empty() => {
+                        tool_err(format!("you have no subagent '{subagent_id}'"))
+                    }
+                    Ok(ids) => tool_ok(json!({ "discarded": ids })),
+                    Err(error) => tool_err(error.to_string()),
+                }
+            }
+        }
+    }
 }
