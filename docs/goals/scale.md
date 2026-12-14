@@ -5,7 +5,7 @@
 One deployment holds many idle agents and many active turns, with known limits.
 
 - Add authenticated workspace principals, per-tenant quotas, worker leases and bounded queues.
-- Add a multi-worker store such as Postgres once SQLite is the measured bottleneck and the recovery contract has conformance tests.
+- Add a Postgres store that passes the store conformance suite, first for a single daemon and then for several workers sharing it under store leases.
 - Bound per-instance caches so memory stays flat after idle eviction.
 - Archive old compacted history off the critical path.
 - Add backup and restore, audit events and operations runbooks.

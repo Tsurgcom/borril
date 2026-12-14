@@ -14,6 +14,12 @@ Tool calls are written to the store before any tool runs. Every state write carr
 
 If the process dies between deciding to call a tool and running it, recovery must know the call was decided. Otherwise it repeats or loses the side effect. Fencing means a stale actor that lost its lease can't overwrite newer state.
 
+## Every store capability is required, and one suite defines it
+
+Every method of the store trait is required: none has a default body. A backend with nothing to do for a method, such as one without a write-ahead log to checkpoint, writes that no-op itself. One conformance suite, generic over the store, states the contract: persisting before execution, fencing and lease takeover, mailbox claims, dead letters and idempotency keys, schedules that fire once across a crash, deletion, forks, event cursors, compaction deadlines, recall namespaces and subagent taint. Every backend runs it, SQLite both in memory and on disk with a restart between steps, and a new backend such as Postgres runs it behind its own cargo feature when a database URL is set. Upgrades from older schemas stay with each backend's own tests. The daemon picks a backend from the scheme of `--db`, with a plain path meaning SQLite.
+
+Defaults that returned empty lists, `false` or success let a new backend compile while it silently skipped schedules, recovery and deletion, and test wrappers that delegated to SQLite skipped them the same way. A missing method is a compile error, and a stubbed one fails the suite, because every check asserts what was stored rather than that a call succeeded. A suite written against SQLite's tables would pass only SQLite, so the checks use nothing but the trait.
+
 ## One instance per user or scope, as a virtual actor
 
 An agent instance is identified by template and key, and serves exactly one user or scope. Instances are loaded on demand and hibernate to zero memory when idle. Chats, tool waits, approvals and subagents all use the same primitive: suspend, persist and resume.

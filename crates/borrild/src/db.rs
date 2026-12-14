@@ -7,7 +7,7 @@ use borril_runtime::{BorrilStore, SqliteStore};
 use crate::sys::{ExclusiveFileLock, acquire_db_lock};
 
 /// Where the daemon keeps its state, parsed from `--db` or `BORRIL_DB`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum StoreLocation {
     /// An in-memory SQLite database that is gone when the daemon exits: `:memory:`.
     Memory,
@@ -108,6 +108,16 @@ impl StoreLocation {
     }
 }
 
+impl fmt::Debug for StoreLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Memory => f.write_str("Memory"),
+            Self::Sqlite(path) => f.debug_tuple("Sqlite").field(path).finish(),
+            Self::Postgres(url) => f.debug_tuple("Postgres").field(&redact_url(url)).finish(),
+        }
+    }
+}
+
 impl fmt::Display for StoreLocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -202,6 +212,7 @@ mod tests {
         let error = location.open().err().unwrap().to_string();
         assert!(error.contains("PostgreSQL"));
         assert!(!error.contains("s3cr3t"));
+        assert!(!format!("{location:?}").contains("s3cr3t"));
         assert!(location.default_sandbox_root().is_err());
         assert_eq!(
             StoreLocation::Sqlite("/data/borril.db".into()).default_sandbox_root(),

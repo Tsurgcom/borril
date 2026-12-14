@@ -28,14 +28,11 @@ pub trait ConformanceBackend: Send + Sync {
     /// Opens a new, empty store and returns it with its location.
     async fn create(&self) -> (Self::Store, Self::Location);
 
-    /// Opens the store at `location` again, as a restarted process would.
+    /// Closes `store` and opens the store at `location` again, as a restarted process would.
     ///
-    /// Returns `None` when the backend keeps nothing once its store is dropped, such as an
-    /// in-memory database. Checks then continue on the store that is already open.
-    async fn reopen(&self, location: &Self::Location) -> Option<Self::Store>;
-
-    /// Returns whether [`reopen`](Self::reopen) opens the same data again.
-    fn durable(&self) -> bool;
+    /// A backend that keeps nothing once its store is closed, such as an in-memory database,
+    /// returns `store` unchanged.
+    async fn reopen(&self, store: Self::Store, location: &Self::Location) -> Self::Store;
 }
 
 macro_rules! checks {
@@ -69,7 +66,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         mailbox_dedupes_by_idempotency_key_across_restarts,
         mailbox_poison_pill_dead_letters_after_max_attempts,
         approval_snapshot_survives_interruption_until_cleared,
-        suspended_instances_wait_for_recovery_until_cancelled,
+        recovery_lists_unclaimed_work_and_suspensions_can_be_cancelled,
         a_schedule_fires_exactly_once_across_a_crash_between_record_and_dispatch,
         schedule_writes_by_the_agent_are_fenced_and_bounded,
         schedules_rearm_and_count_uses_per_period,
@@ -97,14 +94,7 @@ async fn restart<B: ConformanceBackend>(
     store: B::Store,
     location: &B::Location,
 ) -> B::Store {
-    if !backend.durable() {
-        return store;
-    }
-    drop(store);
-    backend
-        .reopen(location)
-        .await
-        .expect("a durable backend reopens its store")
+    backend.reopen(store, location).await
 }
 
 fn sample_envelope(turn_id: &str, ts: u64) -> Envelope {
@@ -322,6 +312,17 @@ async fn assert_nothing_stored<S: BorrilStore + ?Sized>(store: &S, ids: &[Instan
             "{name}"
         );
         assert!(
+            store
+                .query_traces(&TraceQuery {
+                    instance_id: Some(name.clone()),
+                    ..TraceQuery::default()
+                })
+                .await
+                .unwrap()
+                .is_empty(),
+            "{name}"
+        );
+        assert!(
             store.export_instance(id, 1).await.unwrap().is_none(),
             "{name}"
         );
@@ -468,6 +469,10 @@ async fn a_live_lease_excludes_others_and_a_stale_fence_cannot_write<B: Conforma
     assert!(second.fence > first.fence);
 
     let stale = first.fence;
+    let queued = store
+        .enqueue_mailbox(&id, &sample_envelope("q1", 2_002), Some("q1"))
+        .await
+        .unwrap();
     let lost = |result: Result<(), StoreError>, what: &str| {
         assert!(
             matches!(result, Err(StoreError::FenceLost { .. })),
@@ -526,6 +531,22 @@ async fn a_live_lease_excludes_others_and_a_stale_fence_cannot_write<B: Conforma
             .await,
         "release",
     );
+    lost(
+        store
+            .persist_suspension_fenced(&id, stale, &approval("t1", "c1").0, &[], 2_002)
+            .await,
+        "suspend",
+    );
+    lost(
+        store.clear_suspension_fenced(&id, stale, 2_002).await,
+        "clear suspension",
+    );
+    lost(
+        store
+            .set_mailbox_status_fenced(&id, stale, queued.row_id, "done")
+            .await,
+        "mailbox status",
+    );
     assert!(matches!(
         store.pop_mailbox_fenced(&id, stale).await,
         Err(StoreError::FenceLost { .. })
@@ -538,7 +559,26 @@ async fn a_live_lease_excludes_others_and_a_stale_fence_cannot_write<B: Conforma
             .is_empty()
     );
     assert!(store.events_since(&id, 0, 10).await.unwrap().is_empty());
+    assert_eq!(
+        store
+            .inspect_instance(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .mailbox_queued,
+        1
+    );
 
+    let popped = store
+        .pop_mailbox_fenced(&id, second.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(popped.row_id, queued.row_id);
+    store
+        .set_mailbox_status_fenced(&id, second.fence, popped.row_id, "done")
+        .await
+        .unwrap();
     run_turn(&store, &id, second.fence, 1, "t1", 2_005).await;
     store
         .release_lease_fenced(&id, second.fence, "hibernated", 2_006)
@@ -633,7 +673,7 @@ async fn mailbox_dedupes_by_idempotency_key_across_restarts<B: ConformanceBacken
     );
 }
 
-async fn suspended_instances_wait_for_recovery_until_cancelled<B: ConformanceBackend>(
+async fn recovery_lists_unclaimed_work_and_suspensions_can_be_cancelled<B: ConformanceBackend>(
     backend: &B,
     store: B::Store,
     location: &B::Location,
@@ -1530,6 +1570,85 @@ async fn artifacts_and_traces_are_listed_per_instance<B: ConformanceBackend>(
         .unwrap();
     assert_eq!(traces.len(), 1);
     assert_eq!(traces[0].instance_id, id.canonical());
+
+    let metered = TraceRecord {
+        tokens_in: 100,
+        tokens_out: 40,
+        cost_microdollars: 7,
+        ..turn_trace(&id, "t2")
+    };
+    store.append_trace(&metered).await.unwrap();
+    let summary = store
+        .metrics_summary(&MetricsQuery {
+            instance_id: Some(id.canonical()),
+            ..MetricsQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(summary.total_calls, 2);
+    assert_eq!(summary.tokens_in, 100);
+    assert_eq!(summary.tokens_out, 40);
+    assert_eq!(summary.cost_microdollars, 7);
+    let by_turn = store
+        .metrics_summary(&MetricsQuery {
+            instance_id: Some(id.canonical()),
+            root_turn_id: Some("t2".into()),
+            ..MetricsQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_turn.total_calls, 1);
+
+    let proactive = TraceRecord {
+        event_type: "proactive_check".into(),
+        ..turn_trace(&id, "")
+    };
+    assert!(store.append_instance_trace(&proactive).await.unwrap());
+    assert!(
+        !store
+            .append_instance_trace(&turn_trace(&InstanceId::new("assistant", "nobody"), ""))
+            .await
+            .unwrap()
+    );
+
+    store
+        .claim_and_hydrate(&other, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    store
+        .claim_and_hydrate(&InstanceId::new("helper", "h1"), "boot", 60_000, 1)
+        .await
+        .unwrap();
+    let listed: BTreeSet<_> = store
+        .list_instances(&InstanceListQuery {
+            template_id: Some("assistant".into()),
+            lifecycle: None,
+            limit: 10,
+            offset: 0,
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.instance_id)
+        .collect();
+    assert_eq!(listed, BTreeSet::from([id.canonical(), other.canonical()]));
+    let page = store
+        .list_instances(&InstanceListQuery {
+            template_id: None,
+            lifecycle: Some("active".into()),
+            limit: 2,
+            offset: 2,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 1);
+
+    store
+        .begin_deletion(&id, "boot", 60_000, 2, true)
+        .await
+        .unwrap();
+    assert!(!store.append_instance_trace(&proactive).await.unwrap());
+    store.checkpoint_wal().await.unwrap();
 }
 
 fn subagent_record(subagent_id: &str, parent: &InstanceId) -> SubagentRecord {

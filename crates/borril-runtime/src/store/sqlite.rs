@@ -5212,4 +5212,83 @@ mod tests {
             assert_eq!(found.len(), traces, "{}", owner.canonical());
         }
     }
+
+    #[tokio::test]
+    async fn writes_that_arrive_after_a_deletion_leave_no_rows() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("boss", "late");
+        store
+            .claim_and_hydrate(&id, "boot", 1_000, 1)
+            .await
+            .unwrap();
+        store.delete_instance(&id, "boot", 2).await.unwrap();
+        assert!(
+            store
+                .create_subagent(&subagent_record("sub_late", &id), &SubagentSeed::default())
+                .await
+                .is_err()
+        );
+        let memory = VaultEntry {
+            id: "v_late".into(),
+            namespace: format!("vault:{}", id.canonical()),
+            category: "fact".into(),
+            content: "likes tea".into(),
+            source_turn_id: "t1".into(),
+            confidence: 1.0,
+            citation_count: 0,
+            last_cited_at_ms: None,
+            created_at_ms: 3,
+        };
+        assert!(
+            !store
+                .store_turn_artifact(&turn_artifact(&id, "a_late", "t1"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .append_turn_trace(&turn_trace(&id, "t1"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .append_instance_trace(&turn_trace(&id, ""))
+                .await
+                .unwrap()
+        );
+        assert!(!store.vault_insert_for_turn(&id, &memory).await.unwrap());
+        assert_eq!(
+            table_counts(&store)
+                .await
+                .iter()
+                .map(|(_, n)| n)
+                .sum::<i64>(),
+            0
+        );
+        assert_eq!(fts_hits(&store, "tea").await, 0);
+    }
+
+    #[tokio::test]
+    async fn the_mailbox_attempt_limit_is_configurable_and_the_log_id_is_hex() {
+        let store = SqliteStore::open_in_memory().unwrap().with_max_attempts(3);
+        let id = InstanceId::new("assistant", "limited");
+        store
+            .enqueue_mailbox(&id, &sample_envelope("t1", 1), None)
+            .await
+            .unwrap();
+        let lease = store
+            .claim_and_hydrate(&id, "boot", 1_000, 1)
+            .await
+            .unwrap();
+        let popped = store
+            .pop_mailbox_fenced(&id, lease.fence)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(popped.max_attempts, 3);
+        let log_id = store.event_log_id().await.unwrap();
+        assert_eq!(log_id.len(), 32);
+        assert!(log_id.chars().all(|c| c.is_ascii_hexdigit()));
+    }
 }

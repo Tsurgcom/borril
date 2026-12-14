@@ -15,12 +15,8 @@ impl ConformanceBackend for InMemory {
         (SqliteStore::open_in_memory().unwrap(), ())
     }
 
-    async fn reopen(&self, _location: &()) -> Option<SqliteStore> {
-        None
-    }
-
-    fn durable(&self) -> bool {
-        false
+    async fn reopen(&self, store: SqliteStore, _location: &()) -> SqliteStore {
+        store
     }
 }
 
@@ -51,12 +47,9 @@ impl ConformanceBackend for FileBacked {
         (SqliteStore::open_file(&path).unwrap(), TempDb(path))
     }
 
-    async fn reopen(&self, location: &TempDb) -> Option<SqliteStore> {
-        Some(SqliteStore::open_file(&location.0).unwrap())
-    }
-
-    fn durable(&self) -> bool {
-        true
+    async fn reopen(&self, store: SqliteStore, location: &TempDb) -> SqliteStore {
+        drop(store);
+        SqliteStore::open_file(&location.0).unwrap()
     }
 }
 
