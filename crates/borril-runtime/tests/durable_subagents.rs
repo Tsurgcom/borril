@@ -81,6 +81,9 @@ impl ProviderSession for RouterSession {
     ) -> Result<ProviderEventStream, ProviderError> {
         let events = (self.script)(&request);
         self.seen.lock().unwrap().push(request);
+        if events.is_empty() {
+            return Ok(Box::pin(futures::stream::pending()));
+        }
         Ok(Box::pin(futures::stream::iter(events)))
     }
 
@@ -268,6 +271,7 @@ fn parent_ctx(parent: &InstanceId, call_id: &str) -> ActorContext {
         tool_call_id: Some(call_id.into()),
         tree_budget: Arc::new(ExecutionTreeBudget::new(50)),
         cancel: CancellationToken::new(),
+        template_generation: 0,
     }
 }
 
@@ -337,6 +341,7 @@ async fn a_stopped_subagent_resumes_with_its_history() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].status, SubagentStatus::Running);
     let id = listed[0].subagent_id.clone();
+    assert!(session.resume_subagent(&id, None).await.is_err());
     assert!(session.stop_subagent(&id).await.unwrap());
 
     let stopped = spawn.await.unwrap().unwrap();
@@ -927,5 +932,181 @@ async fn nested_subagents_progress_when_every_fanout_slot_is_taken() {
         assert_eq!(leaves[0].status, SubagentStatus::Completed);
     }
     assert_eq!(router.requests_for("LEAF").len(), 2);
+    rt.shutdown().await;
+}
+
+fn delegating_script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
+    let result = last_result(request);
+    if request.layer1_persona == "BOSS" {
+        let brief = if last_user_mentions(request, "hang") {
+            "hang"
+        } else {
+            "dig for gold"
+        };
+        return match result {
+            None => call(
+                "c_spawn",
+                "spawn_subagent",
+                json!({"template_id": "helper", "brief": brief}),
+            ),
+            Some(_) => text("boss done"),
+        };
+    }
+    if last_user_mentions(request, "hang") && result.is_none() {
+        return Vec::new();
+    }
+    helper_script(request)
+}
+
+async fn delegating_runtime(
+    router: Arc<Router>,
+    probes: Arc<AtomicUsize>,
+    entered: mpsc::UnboundedSender<()>,
+    tool_timeout: Duration,
+) -> BorrilRuntime {
+    BorrilRuntime::builder()
+        .provider(router)
+        .tool_timeout(tool_timeout)
+        .tool(Probe { runs: probes })
+        .tool(Gate { entered })
+        .agent(
+            AgentDef::new("boss")
+                .model("mock/m1")
+                .instructions("BOSS")
+                .subagents(["helper"])
+                .manage_subagents(true),
+        )
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m1")
+                .instructions("HELPER")
+                .tools(["probe", "gate"]),
+        )
+        .build()
+        .await
+        .unwrap()
+}
+
+async fn wait_until_stopped(session: &Session) -> String {
+    for _ in 0..500 {
+        if let Some(record) = session.subagents().await.unwrap().first()
+            && record.status == SubagentStatus::Stopped
+        {
+            return record.subagent_id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the subagent never stopped");
+}
+
+#[tokio::test]
+async fn a_parent_turn_sees_a_stopped_subagent_and_resumes_it() {
+    let router = Router::new(delegating_script);
+    let probes = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let rt = delegating_runtime(
+        router.clone(),
+        probes.clone(),
+        entered_tx,
+        Duration::from_secs(30),
+    )
+    .await;
+    let session = rt.session("boss", "alice");
+    let runner = session.clone();
+    let turn = tokio::spawn(async move { runner.run("delegate").await });
+    wait_for(&mut entered_rx).await;
+    let id = session.subagents().await.unwrap()[0].subagent_id.clone();
+    assert!(session.stop_subagent(&id).await.unwrap());
+    assert_eq!(turn.await.unwrap().unwrap().text, "boss done");
+
+    let boss = router.requests_for("BOSS").last().cloned().unwrap();
+    let spawned = result_for(&boss, "c_spawn").unwrap();
+    assert_eq!(spawned["subagent_id"], json!(id), "{spawned}");
+    assert_eq!(spawned["status"], json!("stopped"), "{spawned}");
+    assert!(spawned["note"].as_str().unwrap().contains("resumed"));
+
+    let resumed = session
+        .resume_subagent(&id, Some("finish up".into()))
+        .await
+        .unwrap();
+    assert_eq!(resumed.status, SubagentStatus::Completed);
+    let helper = router.requests_for("HELPER").last().cloned().unwrap();
+    assert!(mentions(&helper, "dig for gold"));
+    assert!(result_for(&helper, "c_probe").is_some());
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_the_parent_turn_stops_the_subagent_with_its_work() {
+    let router = Router::new(delegating_script);
+    let probes = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let rt = delegating_runtime(
+        router.clone(),
+        probes.clone(),
+        entered_tx,
+        Duration::from_secs(30),
+    )
+    .await;
+    let session = rt.session("boss", "alice");
+    let runner = session.clone();
+    let turn = tokio::spawn(async move { runner.run("delegate").await });
+    wait_for(&mut entered_rx).await;
+    session.cancel().await;
+    let _ = turn.await.unwrap();
+    let id = wait_until_stopped(&session).await;
+    let record = &session.subagents().await.unwrap()[0];
+    assert!(matches!(
+        record.outcome,
+        Some(TurnOutcome::Failed {
+            code: FailureCode::Cancelled,
+            ..
+        })
+    ));
+
+    let resumed = session
+        .resume_subagent(&id, Some("finish up".into()))
+        .await
+        .unwrap();
+    assert_eq!(resumed.status, SubagentStatus::Completed);
+    let helper = router.requests_for("HELPER").last().cloned().unwrap();
+    assert!(mentions(&helper, "dig for gold"));
+    assert!(result_for(&helper, "c_probe").is_some());
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_subagent_that_outlives_the_tool_timeout_is_stopped_and_reported() {
+    let router = Router::new(delegating_script);
+    let (entered_tx, _entered_rx) = mpsc::unbounded_channel();
+    let rt = delegating_runtime(
+        router.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        entered_tx,
+        Duration::from_millis(300),
+    )
+    .await;
+    let session = rt.session("boss", "alice");
+    let reply = tokio::time::timeout(Duration::from_secs(10), session.run("hang"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.text, "boss done");
+    let boss = router.requests_for("BOSS").last().cloned().unwrap();
+    let spawned = result_for(&boss, "c_spawn").unwrap();
+    assert_eq!(spawned["status"], json!("stopped"), "{spawned}");
+    let id = spawned["subagent_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        session.subagents().await.unwrap()[0].status,
+        SubagentStatus::Stopped
+    );
+
+    let resumed = session
+        .resume_subagent(&id, Some("finish up".into()))
+        .await
+        .unwrap();
+    assert_eq!(resumed.status, SubagentStatus::Completed);
     rt.shutdown().await;
 }

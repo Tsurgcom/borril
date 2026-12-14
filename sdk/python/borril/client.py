@@ -1735,6 +1735,8 @@ class BorrilClient:
                 one, a stopped subagent continues its task, a waiting one asks for its
                 approval again on the session, and a completed one returns its result.
             timeout: Seconds to wait for the run, or `None` to wait until it ends.
+                With `ordered_requests`, the connection answers nothing else, such as
+                the approval a waiting subagent asks for, until the run ends.
 
         Returns:
             How the run ended.

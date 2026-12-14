@@ -176,6 +176,17 @@ impl Drop for ActiveRegistration {
     }
 }
 
+struct Registered {
+    _guard: ActiveRegistration,
+    permit: PermitSlot,
+    semaphore: Arc<Semaphore>,
+}
+
+enum Launch {
+    Settled(SubagentResult),
+    Run(Box<ChildRun>, Registered),
+}
+
 struct ProxiedInteractionGuard {
     key: (String, String),
     token: u64,
@@ -753,14 +764,56 @@ impl RuntimeInner {
         Ok(Prepared::Run(Box::new(run)))
     }
 
-    async fn launch(self: &Arc<Self>, run: ChildRun) -> SubagentResult {
+    fn register(&self, run: &ChildRun) -> Result<Registered, RuntimeError> {
+        let key = run.record.instance_id().canonical();
+        let registration = NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed);
+        let permit: PermitSlot = Arc::new(StdMutex::new(None));
+        let semaphore = self.fanout_semaphore_for(&run.driver.root_instance_id);
+        let mut map = self
+            .active_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(&key) {
+            return Err(RuntimeError::Validation(format!(
+                "subagent '{}' is already running",
+                run.record.subagent_id
+            )));
+        }
+        map.insert(
+            key.clone(),
+            ActiveSubagentEntry {
+                root_canonical: run.driver.root_instance_id.canonical(),
+                parent_canonical: run.record.parent_id.clone(),
+                cancel: run.driver.cancel.clone(),
+                tainted: run.driver.caller_tainted,
+                template: run.template.clone(),
+                template_generation: run.template_generation,
+                registration,
+                permit: permit.clone(),
+                semaphore: semaphore.clone(),
+            },
+        );
+        Ok(Registered {
+            _guard: ActiveRegistration {
+                key,
+                registration,
+                registry: self.active_subagents.clone(),
+            },
+            permit,
+            semaphore,
+        })
+    }
+
+    async fn launch(self: &Arc<Self>, run: ChildRun, registered: Registered) -> SubagentResult {
         let record = run.record.clone();
         let mut stop = StopOnDrop {
             cancel: run.driver.cancel.clone(),
             armed: true,
         };
         let rt = self.clone();
-        let handle = self.tasks.spawn(async move { run_child(rt, run).await });
+        let handle = self
+            .tasks
+            .spawn(async move { run_child(rt, run, registered).await });
         let result = match handle.await {
             Ok(result) => result,
             Err(error) => {
@@ -775,15 +828,25 @@ impl RuntimeInner {
         self: &Arc<Self>,
         prepared: Vec<Prepared>,
         caller: &Caller<'_>,
-    ) -> Vec<SubagentResult> {
+    ) -> Result<Vec<SubagentResult>, RuntimeError> {
+        let mut launches = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            launches.push(match item {
+                Prepared::Settled(result) => Launch::Settled(result),
+                Prepared::Run(run) => {
+                    let registered = self.register(&run)?;
+                    Launch::Run(run, registered)
+                }
+            });
+        }
         let released = self.release_caller_permit(&caller.instance());
         let mut ordered = FuturesOrdered::new();
-        for item in prepared {
+        for item in launches {
             let rt = self.clone();
             ordered.push_back(async move {
                 match item {
-                    Prepared::Settled(result) => result,
-                    Prepared::Run(run) => rt.launch(*run).await,
+                    Launch::Settled(result) => result,
+                    Launch::Run(run, registered) => rt.launch(*run, registered).await,
                 }
             });
         }
@@ -792,7 +855,7 @@ impl RuntimeInner {
             results.push(res);
         }
         released.restore(&caller.cancel()).await;
-        results
+        Ok(results)
     }
 
     pub(crate) async fn spawn_subagent_internal(
@@ -803,7 +866,7 @@ impl RuntimeInner {
         let prepared = self.prepare_spawn(parent_ctx, req, 0, None, None).await?;
         let mut results = self
             .finish(vec![prepared], &Caller::Parent(parent_ctx))
-            .await;
+            .await?;
         results
             .pop()
             .ok_or_else(|| RuntimeError::Validation("the subagent produced no result".into()))
@@ -861,7 +924,7 @@ impl RuntimeInner {
                     .await?,
             );
         }
-        Ok(self.finish(prepared, &Caller::Parent(parent_ctx)).await)
+        self.finish(prepared, &Caller::Parent(parent_ctx)).await
     }
 
     pub(crate) async fn resume_subagent_internal(
@@ -890,7 +953,7 @@ impl RuntimeInner {
             _ => None,
         };
         let prepared = self.reattach(&caller, record, message, false, None).await?;
-        let mut results = self.finish(vec![prepared], &caller).await;
+        let mut results = self.finish(vec![prepared], &caller).await?;
         results
             .pop()
             .ok_or_else(|| RuntimeError::Validation("the subagent produced no result".into()))
@@ -1116,34 +1179,13 @@ impl Progress {
     }
 }
 
-async fn run_child(rt: Arc<RuntimeInner>, run: ChildRun) -> SubagentResult {
+async fn run_child(rt: Arc<RuntimeInner>, run: ChildRun, registered: Registered) -> SubagentResult {
     let instance_id = run.record.instance_id();
-    let key = instance_id.canonical();
-    let registration = NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed);
-    let permit: PermitSlot = Arc::new(StdMutex::new(None));
-    let semaphore = rt.fanout_semaphore_for(&run.driver.root_instance_id);
-    rt.active_subagents
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            key.clone(),
-            ActiveSubagentEntry {
-                root_canonical: run.driver.root_instance_id.canonical(),
-                parent_canonical: run.record.parent_id.clone(),
-                cancel: run.driver.cancel.clone(),
-                tainted: run.driver.caller_tainted,
-                template: run.template.clone(),
-                template_generation: run.template_generation,
-                registration,
-                permit: permit.clone(),
-                semaphore: semaphore.clone(),
-            },
-        );
-    let _registered = ActiveRegistration {
-        key,
-        registration,
-        registry: rt.active_subagents.clone(),
-    };
+    let Registered {
+        _guard,
+        permit,
+        semaphore,
+    } = registered;
 
     let acquired = tokio::select! {
         biased;
