@@ -2927,25 +2927,14 @@ async fn drive_effects(
                 let calls = tighten_calls(calls, &policies);
                 let turn_tainted =
                     exec.instance_tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
-                let cfg = handles.config_snapshot();
-                let tool_specs: HashMap<String, borril_kernel::ToolSpec> = state
-                    .template
-                    .tools
-                    .iter()
-                    .map(|s| (s.name.clone(), s.clone()))
-                    .collect();
-                let batch_opts = ToolBatchOptions {
-                    tool_timeout: cfg.tool_timeout,
-                    hook_timeout: cfg.hook_timeout,
-                    max_error_bytes: cfg.max_tool_error_bytes,
-                    tool_specs,
-                    approval_policies: policies.approvals.clone(),
+                let batch_opts = tool_batch_options(
+                    &handles.config_snapshot(),
+                    &policies,
                     session_approved_tools,
-                    schema_conflicts: policies.schema_conflicts.clone(),
-                    tainted: turn_tainted,
-                    event_bus: Some(handles.events.clone()),
+                    turn_tainted,
+                    Some(handles.events.clone()),
                     step_index,
-                };
+                );
                 let store = handles.store.clone();
                 let hygiene = handles.hygiene.clone();
                 let hooks = handles.hooks.snapshot().await;
@@ -3227,6 +3216,33 @@ pub(crate) fn tighten_calls(
             call
         })
         .collect()
+}
+
+pub(crate) fn tool_batch_options(
+    cfg: &RuntimeConfig,
+    policies: &ToolPolicies,
+    session_approved_tools: HashSet<String>,
+    tainted: bool,
+    event_bus: Option<EventBus>,
+    step_index: u32,
+) -> ToolBatchOptions {
+    ToolBatchOptions {
+        tool_timeout: cfg.tool_timeout,
+        hook_timeout: cfg.hook_timeout,
+        max_error_bytes: cfg.max_tool_error_bytes,
+        tool_specs: policies
+            .template
+            .tools
+            .iter()
+            .map(|s| (s.name.clone(), s.clone()))
+            .collect(),
+        approval_policies: policies.approvals.clone(),
+        session_approved_tools,
+        schema_conflicts: policies.schema_conflicts.clone(),
+        tainted,
+        event_bus,
+        step_index,
+    }
 }
 
 pub(crate) async fn clear_speculative_reads(map: &Arc<Mutex<SpeculativeMap>>) {

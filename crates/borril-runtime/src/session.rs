@@ -548,6 +548,28 @@ impl Session {
             .await
     }
 
+    /// Answers the approval a waiting subagent of this session asks for and waits for its run.
+    ///
+    /// The subagent continues the turn it suspended, with `decision` applied to the call it
+    /// asked about. While a turn of this session still waits on the subagent, answer with
+    /// [`Session::resume`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::InvalidResume`] if the subagent isn't waiting for
+    /// `interaction_id`, and [`RuntimeError::Validation`] if this session has no such subagent
+    /// or a turn still waits on it.
+    pub async fn answer_subagent(
+        &self,
+        subagent_id: &str,
+        interaction_id: &str,
+        decision: ResumeDecision,
+    ) -> Result<SubagentResult, RuntimeError> {
+        self.runtime
+            .answer_subagent(&self.instance_id, subagent_id, interaction_id, decision)
+            .await
+    }
+
     /// Stops a running subagent of this session and keeps its work so it can be resumed.
     ///
     /// Returns `false` if the subagent was not running.

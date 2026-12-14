@@ -2,7 +2,7 @@ use crate::actor::{
     ActiveStreamTask, EventBus, ModelStreamParams, SharedProviderSession, SpeculativeBatch,
     SpeculativeMap, build_instance_state, clear_speculative_reads, fresh_turn_tree_budget,
     now_epoch_ms, retry_store_op, run_child_tool_batch, run_tool_batch_within_budget,
-    spawn_model_stream_task, tighten_calls,
+    spawn_model_stream_task, tighten_calls, tool_batch_options,
 };
 use crate::compaction::{CachedCompactionError, run_cached_compaction, run_compaction_summary};
 use crate::context::ActorContext;
@@ -11,7 +11,7 @@ use crate::policy::{PinnedTools, ToolPolicies};
 use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
 use crate::store::{StoreError, SubagentRecord, SubagentSeed, SubagentStatus};
 use crate::telemetry::{GenAiSpan, new_span_id, now_unix_nano, trace_id_from_seed};
-use crate::tools::{ScopedToolRegistry, ToolBatchOptions, ToolHandler, VerifierGateHandler};
+use crate::tools::{ScopedToolRegistry, ToolHandler, VerifierGateHandler};
 use async_trait::async_trait;
 use borril_kernel::{
     CancelReason, CancelScope, CompactionReason, ConcurrencyClass, CoreProfile, Effect,
@@ -138,7 +138,7 @@ pub(crate) struct ActiveSubagentEntry {
     pub root_canonical: String,
     pub parent_canonical: String,
     pub cancel: CancellationToken,
-    pub tainted: bool,
+    pub tainted: Arc<AtomicBool>,
     pub template: Arc<TemplateSpec>,
     pub template_generation: u64,
     registration: u64,
@@ -180,6 +180,7 @@ struct Registered {
     _guard: ActiveRegistration,
     permit: PermitSlot,
     semaphore: Arc<Semaphore>,
+    tainted: Arc<AtomicBool>,
 }
 
 enum Launch {
@@ -456,6 +457,10 @@ enum ChildInput {
     Send(Value),
     Continue,
     Pending,
+    Answer {
+        interaction_id: String,
+        decision: ResumeDecision,
+    },
 }
 
 struct ChildDriver {
@@ -769,6 +774,7 @@ impl RuntimeInner {
         let registration = NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed);
         let permit: PermitSlot = Arc::new(StdMutex::new(None));
         let semaphore = self.fanout_semaphore_for(&run.driver.root_instance_id);
+        let tainted = Arc::new(AtomicBool::new(run.driver.caller_tainted));
         let mut map = self
             .active_subagents
             .lock()
@@ -793,7 +799,7 @@ impl RuntimeInner {
                 root_canonical: run.driver.root_instance_id.canonical(),
                 parent_canonical: run.record.parent_id.clone(),
                 cancel: run.driver.cancel.clone(),
-                tainted: run.driver.caller_tainted,
+                tainted: tainted.clone(),
                 template: run.template.clone(),
                 template_generation: run.template_generation,
                 registration,
@@ -809,6 +815,7 @@ impl RuntimeInner {
             },
             permit,
             semaphore,
+            tainted,
         })
     }
 
@@ -962,6 +969,48 @@ impl RuntimeInner {
         };
         let prepared = self.reattach(&caller, record, message, false, None).await?;
         let mut results = self.finish(vec![prepared], &caller).await?;
+        results
+            .pop()
+            .ok_or_else(|| RuntimeError::Validation("the subagent produced no result".into()))
+    }
+
+    pub(crate) async fn answer_subagent_internal(
+        self: &Arc<Self>,
+        parent: &InstanceId,
+        subagent_id: &str,
+        interaction_id: &str,
+        decision: ResumeDecision,
+    ) -> Result<SubagentResult, RuntimeError> {
+        let record = self.owned_subagent(parent, subagent_id).await?;
+        let asked = record.status == SubagentStatus::Waiting
+            && matches!(
+                &record.outcome,
+                Some(TurnOutcome::Suspended { interaction, .. })
+                    if interaction.interaction_id == interaction_id
+            );
+        if !asked {
+            return Err(RuntimeError::InvalidResume {
+                instance_id: record.instance_id().canonical(),
+                interaction_id: interaction_id.to_string(),
+            });
+        }
+        if self.is_subagent_live(&record.instance_id()) {
+            return Err(RuntimeError::Validation(format!(
+                "subagent '{subagent_id}' is running and asks through its parent's turn; answer it with resume on '{}'",
+                parent.canonical()
+            )));
+        }
+        let caller = Caller::Host(parent.clone());
+        let entry = self.template_entry(&record.template_id).await?;
+        let driver = self.driver_for(&caller, &entry.spec).await;
+        let input = ChildInput::Answer {
+            interaction_id: interaction_id.to_string(),
+            decision,
+        };
+        let run = self.child_run(record, input, entry, driver, None).await?;
+        let mut results = self
+            .finish(vec![Prepared::Run(Box::new(run))], &caller)
+            .await?;
         results
             .pop()
             .ok_or_else(|| RuntimeError::Validation("the subagent produced no result".into()))
@@ -1134,6 +1183,31 @@ impl BorrilRuntime {
             .await
     }
 
+    /// Answers the approval a waiting subagent of `parent` asks for and waits for its run to end.
+    ///
+    /// The subagent continues the turn it suspended, with `decision` applied to the call it
+    /// asked about. Use this once no turn of `parent` waits on the subagent, for example after
+    /// the parent's turn moved on or after a restart. While a parent turn still waits, the
+    /// question reaches the host as that turn's suspension, answered with
+    /// [`BorrilRuntime::resume`] on `parent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::InvalidResume`] when the subagent isn't waiting for
+    /// `interaction_id`, and [`RuntimeError::Validation`] when `parent` has no such subagent or
+    /// a parent turn is still waiting on it.
+    pub async fn answer_subagent(
+        &self,
+        parent: &InstanceId,
+        subagent_id: &str,
+        interaction_id: &str,
+        decision: ResumeDecision,
+    ) -> Result<SubagentResult, RuntimeError> {
+        self.inner()
+            .answer_subagent_internal(parent, subagent_id, interaction_id, decision)
+            .await
+    }
+
     /// Stops a running subagent of `parent`, keeping its history so it can be resumed.
     ///
     /// Waits until the subagent has stopped. Returns `false` if it was not running.
@@ -1194,6 +1268,7 @@ async fn run_child(rt: Arc<RuntimeInner>, run: ChildRun, registered: Registered)
         _guard,
         permit,
         semaphore,
+        tainted,
     } = registered;
 
     let acquired = tokio::select! {
@@ -1220,7 +1295,9 @@ async fn run_child(rt: Arc<RuntimeInner>, run: ChildRun, registered: Registered)
     } else {
         "resumed"
     });
-    ChildLoop::new(rt.clone(), run, progress).drive().await
+    ChildLoop::new(rt.clone(), run, progress, tainted)
+        .drive()
+        .await
 }
 
 enum Flow {
@@ -1254,6 +1331,7 @@ struct ChildLoop {
     turn_id: String,
     holding_lease: bool,
     taint_persisted: bool,
+    live_taint: Arc<AtomicBool>,
     cancel_sent: bool,
     internal_tx: mpsc::Sender<KernelEvent>,
     internal_rx: mpsc::Receiver<KernelEvent>,
@@ -1269,7 +1347,12 @@ struct ChildLoop {
 }
 
 impl ChildLoop {
-    fn new(rt: Arc<RuntimeInner>, run: ChildRun, progress: Progress) -> Self {
+    fn new(
+        rt: Arc<RuntimeInner>,
+        run: ChildRun,
+        progress: Progress,
+        live_taint: Arc<AtomicBool>,
+    ) -> Self {
         let (internal_tx, internal_rx) = mpsc::channel::<KernelEvent>(64);
         let config = rt.config_snapshot();
         let speculative_cancel = run.driver.cancel.child_token();
@@ -1292,6 +1375,7 @@ impl ChildLoop {
             progress,
             holding_lease: false,
             taint_persisted: false,
+            live_taint,
             cancel_sent: false,
             internal_tx,
             internal_rx,
@@ -1385,6 +1469,7 @@ impl ChildLoop {
             || state.frame.entries().iter().any(|e| e.metadata.tainted)
         {
             state.tainted = true;
+            self.live_taint.store(true, Ordering::SeqCst);
         }
         Ok(state)
     }
@@ -1459,6 +1544,32 @@ impl ChildLoop {
                 }
                 None => json!({ "message": CONTINUE_MESSAGE }),
             },
+            ChildInput::Answer {
+                interaction_id,
+                decision,
+            } => {
+                return match state.suspended.as_ref() {
+                    Some(snapshot) if snapshot.interaction.interaction_id == interaction_id => {
+                        self.turn_id = snapshot.turn_id.clone();
+                        let effects = self
+                            .step(
+                                state,
+                                KernelEvent::HostResume {
+                                    interaction_id,
+                                    decision,
+                                    now_ms: now_epoch_ms(),
+                                },
+                            )
+                            .await;
+                        self.run_loop(state, effects).await
+                    }
+                    Some(snapshot) => self.waiting(snapshot.interaction.clone()),
+                    None => self.failed(
+                        FailureCode::Cancelled,
+                        "the subagent is no longer waiting for that approval",
+                    ),
+                };
+            }
             ChildInput::Continue if !self.brief_delivered(state) => self.record.task.clone(),
             ChildInput::Continue => json!({ "message": CONTINUE_MESSAGE }),
             ChildInput::Send(payload) => payload,
@@ -1598,10 +1709,14 @@ impl ChildLoop {
     }
 
     async fn persist_taint(&mut self, state: &InstanceState) {
+        let tainted = state.tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
+        if tainted {
+            self.live_taint.store(true, Ordering::SeqCst);
+        }
         if self.taint_persisted || !self.holding_lease {
             return;
         }
-        if state.tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted) {
+        if tainted {
             self.taint_persisted = true;
             let _ = self
                 .rt
@@ -2127,12 +2242,15 @@ impl ChildLoop {
                     let telemetry = self.rt.telemetry.clone();
                     let tx = self.internal_tx.clone();
                     let calls = tighten_calls(calls, &policies);
-                    let options = ToolBatchOptions {
-                        schema_conflicts: policies.schema_conflicts.clone(),
-                        tainted: state.tainted
-                            || state.active_turn.as_ref().is_some_and(|t| t.tainted),
-                        ..ToolBatchOptions::default()
-                    };
+                    let options = tool_batch_options(
+                        &self.rt.config_snapshot(),
+                        &policies,
+                        policies
+                            .granted(&self.rt.session_grants_for(&self.driver.root_instance_id)),
+                        state.tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted),
+                        None,
+                        state.active_turn.as_ref().map_or(0, |t| t.step_index),
+                    );
                     let speculative = SpeculativeBatch {
                         reads: self.speculative_reads.clone(),
                         cancel: self.speculative_cancel.clone(),

@@ -401,7 +401,10 @@ impl RuntimeInner {
                 .active_subagents
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if guard.get(&parent_key).is_some_and(|e| e.tainted) {
+            if guard
+                .get(&parent_key)
+                .is_some_and(|e| e.tainted.load(Ordering::SeqCst))
+            {
                 return true;
             }
         }

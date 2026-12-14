@@ -1,6 +1,6 @@
 use borril_kernel::{
-    ExecutionTreeBudget, FailureCode, ProjectedBlock, ProjectedRequest, ProjectedRole, SpawnMode,
-    StopReason,
+    DenialSource, ExecutionTreeBudget, FailureCode, ProjectedBlock, ProjectedRequest,
+    ProjectedRole, SpawnMode, StopReason,
 };
 use borril_providers::{
     ProviderCapabilities, ProviderError, ProviderEvent, ProviderEventStream, ProviderSession,
@@ -8,7 +8,8 @@ use borril_providers::{
 };
 use borril_runtime::prelude::*;
 use borril_runtime::{
-    ActorContext, BorrilStore, MAX_SUBAGENT_MESSAGE_CHARS, SubagentRequest, SubagentStatus,
+    ActorContext, BorrilStore, MAX_SUBAGENT_MESSAGE_CHARS, SubagentRecord, SubagentRequest,
+    SubagentStatus,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -1113,4 +1114,334 @@ async fn a_subagent_that_outlives_the_tool_timeout_is_stopped_and_reported() {
         .unwrap();
     assert_eq!(resumed.status, SubagentStatus::Completed);
     rt.shutdown().await;
+}
+
+struct GuardedWrite {
+    runs: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for GuardedWrite {
+    type Args = EmptyArgs;
+    fn name(&self) -> &str {
+        "guarded_write"
+    }
+    fn description(&self) -> &str {
+        "Writes something once a person approves."
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Mutating
+    }
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Always
+    }
+    async fn call(&self, _: EmptyArgs, _: ToolCx) -> Result<ToolOutput, ToolError> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutput::text("guarded write done"))
+    }
+}
+
+fn approval_script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
+    let result = last_result(request);
+    if request.layer1_persona == "HELPER" {
+        return match result {
+            Some((id, _)) if id == "c_guarded" => text("helper finished writing"),
+            _ => call("c_guarded", "guarded_write", json!({})),
+        };
+    }
+    match result {
+        None => call(
+            "c_spawn",
+            "spawn_subagent",
+            json!({"template_id": "helper", "brief": "write it"}),
+        ),
+        Some(_) => text("boss done"),
+    }
+}
+
+async fn approval_runtime(
+    store: Arc<SqliteStore>,
+    router: Arc<Router>,
+    writes: Arc<AtomicUsize>,
+) -> BorrilRuntime {
+    BorrilRuntime::builder()
+        .store(store)
+        .provider(router)
+        .tool(GuardedWrite { runs: writes })
+        .agent(
+            AgentDef::new("boss")
+                .model("mock/m1")
+                .instructions("BOSS")
+                .subagents(["helper"]),
+        )
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m1")
+                .instructions("HELPER")
+                .tools(["guarded_write"]),
+        )
+        .build()
+        .await
+        .unwrap()
+}
+
+fn suspended(outcome: &TurnOutcome) -> PendingInteraction {
+    match outcome {
+        TurnOutcome::Suspended { interaction, .. } => interaction.clone(),
+        other => panic!("expected the turn to wait for an approval, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_subagent_asks_its_root_before_a_tool_that_needs_approval() {
+    let writes = Arc::new(AtomicUsize::new(0));
+    let router = Router::new(approval_script);
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let rt = approval_runtime(store, router.clone(), writes.clone()).await;
+
+    let alice = rt.session("boss", "alice");
+    let first = alice.run("go").await.unwrap();
+    let asked = suspended(&first.outcome);
+    assert_eq!(asked.kind, "tool_approval");
+    assert_eq!(asked.payload["tool_name"], json!("guarded_write"));
+    assert_eq!(writes.load(Ordering::SeqCst), 0, "the child wrote unasked");
+    let approved = alice
+        .approve(asked.interaction_id)
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    assert_eq!(approved.text, "boss done");
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    let helper = router.requests_for("HELPER").last().cloned().unwrap();
+    assert_eq!(
+        result_for(&helper, "c_guarded").unwrap(),
+        json!("guarded write done")
+    );
+
+    let bob = rt.session("boss", "bob");
+    let asked = suspended(&bob.run("go").await.unwrap().outcome);
+    let rejected = bob
+        .reject(asked.interaction_id, "not today")
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    assert_eq!(rejected.text, "boss done");
+    assert_eq!(writes.load(Ordering::SeqCst), 1, "a rejected write ran");
+    let helper = router.requests_for("HELPER").last().cloned().unwrap();
+    assert!(
+        result_for(&helper, "c_guarded")
+            .unwrap()
+            .to_string()
+            .contains("not today")
+    );
+    rt.shutdown().await;
+}
+
+fn grandchild_script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
+    let result = last_result(request).map(|(id, _)| id);
+    match (request.layer1_persona.as_str(), result.as_deref()) {
+        ("BOSS", None) => call(
+            "c_spawn",
+            "spawn_subagent",
+            json!({"template_id": "helper", "brief": "read the web, then delegate"}),
+        ),
+        ("BOSS", Some(_)) => text("boss done"),
+        ("HELPER", None) => call("c_web", "fetch_web", json!({})),
+        ("HELPER", Some("c_web")) => call(
+            "c_leaf",
+            "spawn_subagent",
+            json!({"template_id": "leaf", "brief": "write it"}),
+        ),
+        ("HELPER", Some(_)) => text("helper done"),
+        (_, Some("c_leaf_write")) => text("leaf wrote"),
+        _ => call("c_leaf_write", "write", json!({})),
+    }
+}
+
+#[tokio::test]
+async fn a_subagent_that_reads_untrusted_input_passes_its_taint_to_its_own_subagents() {
+    let writes = Arc::new(AtomicUsize::new(0));
+    let router = Router::new(grandchild_script);
+    let rt = BorrilRuntime::builder()
+        .provider(router.clone())
+        .tool(Untrusted)
+        .tool(Write {
+            runs: writes.clone(),
+        })
+        .agent(
+            AgentDef::new("boss")
+                .model("mock/m1")
+                .instructions("BOSS")
+                .subagents(["helper"]),
+        )
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m1")
+                .instructions("HELPER")
+                .tools(["fetch_web"])
+                .subagents(["leaf"]),
+        )
+        .agent(
+            AgentDef::new("leaf")
+                .model("mock/m1")
+                .instructions("LEAF")
+                .tools(["write"]),
+        )
+        .build()
+        .await
+        .unwrap();
+
+    let session = rt.session("boss", "alice");
+    let spawn = suspended(&session.run("go").await.unwrap().outcome);
+    assert_eq!(spawn.kind, "tainted_tool_approval");
+    assert_eq!(spawn.payload["tool_name"], json!("spawn_subagent"));
+    let next = session
+        .approve(spawn.interaction_id)
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        0,
+        "the grandchild wrote unasked"
+    );
+    let write = suspended(&next.outcome);
+    assert_eq!(write.kind, "tainted_tool_approval");
+    assert_eq!(write.payload["tool_name"], json!("write"));
+    let done = session
+        .approve(write.interaction_id)
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    assert_eq!(done.text, "boss done");
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    rt.shutdown().await;
+}
+
+async fn wait_until_waiting(rt: &BorrilRuntime, parent: &InstanceId) -> Vec<SubagentRecord> {
+    for _ in 0..500 {
+        let listed = rt.subagents(parent).await.unwrap();
+        if listed.len() == 2
+            && listed.iter().all(|r| {
+                matches!(
+                    r.status,
+                    SubagentStatus::Waiting | SubagentStatus::Completed
+                )
+            })
+        {
+            return listed;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the subagents never settled");
+}
+
+#[tokio::test]
+async fn a_subagent_waiting_for_approval_survives_a_restart_and_resumes_once_answered() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let writes = Arc::new(AtomicUsize::new(0));
+    let router = Router::new(approval_script);
+    let parent = InstanceId::new("boss", "alice");
+    let write_it = || SubagentRequest {
+        template_id: "helper".into(),
+        port_id: String::new(),
+        mode: SpawnMode::CleanRoom {
+            brief: json!("write it"),
+        },
+        allowed_tools_override: None,
+        max_steps_override: None,
+    };
+
+    let first = approval_runtime(store.clone(), router.clone(), writes.clone()).await;
+    let mut spawns = Vec::new();
+    for call_id in ["c_approve", "c_deny"] {
+        let spawner = first.clone();
+        let ctx = parent_ctx(&parent, call_id);
+        let req = write_it();
+        spawns.push(tokio::spawn(async move {
+            spawner.spawn_subagent(&ctx, req).await
+        }));
+    }
+    let listed = wait_until_waiting(&first, &parent).await;
+    assert_eq!(writes.load(Ordering::SeqCst), 0, "a subagent wrote unasked");
+    for record in &listed {
+        assert_eq!(record.status, SubagentStatus::Waiting);
+    }
+    first.shutdown().await;
+    for spawn in spawns {
+        assert_eq!(
+            spawn.await.unwrap().unwrap().status,
+            SubagentStatus::Waiting
+        );
+    }
+
+    let second = approval_runtime(store.clone(), router.clone(), writes.clone()).await;
+    let listed = second.subagents(&parent).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    let mut answers = Vec::new();
+    for (record, decision) in listed.iter().zip([
+        ResumeDecision::Approve,
+        ResumeDecision::Reject {
+            source: DenialSource::User,
+            reason: "not today".into(),
+        },
+    ]) {
+        assert_eq!(record.status, SubagentStatus::Waiting);
+        let asked = suspended(record.outcome.as_ref().unwrap());
+        assert_eq!(asked.kind, "tool_approval");
+        assert!(
+            second
+                .answer_subagent(
+                    &parent,
+                    &record.subagent_id,
+                    "approve_wrong",
+                    decision.clone()
+                )
+                .await
+                .is_err()
+        );
+        answers.push(
+            second
+                .answer_subagent(
+                    &parent,
+                    &record.subagent_id,
+                    &asked.interaction_id,
+                    decision,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(answers[0].status, SubagentStatus::Completed);
+    assert_eq!(answers[1].status, SubagentStatus::Completed);
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    let helper = router.requests_for("HELPER").last().cloned().unwrap();
+    assert!(
+        result_for(&helper, "c_guarded")
+            .unwrap()
+            .to_string()
+            .contains("not today")
+    );
+    assert!(
+        second
+            .answer_subagent(
+                &parent,
+                &listed[0].subagent_id,
+                "approve_c_guarded",
+                ResumeDecision::Approve
+            )
+            .await
+            .is_err(),
+        "a completed subagent took an answer"
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    second.shutdown().await;
 }
