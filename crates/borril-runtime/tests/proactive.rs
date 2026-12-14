@@ -1,10 +1,10 @@
 use async_trait::async_trait;
 use borril_kernel::{
     ActiveHours, ConcurrencyClass, Envelope, FrameEntryKind, HostEvent, InstanceId,
-    ProactiveSettings, SenderRef, StopReason, TimeSettings, TokenUsage, ToolExecutionOutcome,
-    ToolSpec, TrustLevel, TurnOutcome,
+    ProactiveSettings, ReasoningEffort, SenderRef, StopReason, TimeSettings, TokenUsage,
+    ToolExecutionOutcome, ToolSpec, TrustLevel, TurnOutcome,
 };
-use borril_providers::{ProviderError, ProviderEvent, ScriptedProvider};
+use borril_providers::{CacheRetention, ProviderError, ProviderEvent, ScriptedProvider};
 use borril_runtime::{
     ActorContext, AgentDef, BorrilRuntime, BorrilStore, MetricsQuery, ProactiveEvent,
     ProactiveOutcome, ProactiveSkip, ProactiveSubscription, RetentionPolicy, Schedule, ScheduleAt,
@@ -1244,4 +1244,58 @@ async fn force_bypasses_active_hours_and_the_daily_cap() {
     ));
     wait_for_finished(&rt, &id, 2).await;
     assert_eq!(provider.seen_requests().len(), 4);
+}
+
+#[tokio::test]
+async fn checks_skip_cache_writes_when_cold_and_cap_their_output() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![
+            completed_turn(r#"{"act": false}"#),
+            completed_turn("Hello."),
+            completed_turn(r#"{"act": false}"#),
+            vec![
+                ProviderEvent::TextDelta("{\"act\": true, \"mess".into()),
+                ProviderEvent::Completed {
+                    stop_reason: StopReason::Length,
+                    usage: TokenUsage::default(),
+                },
+            ],
+        ],
+    ));
+    let rt = build_runtime(
+        store.clone(),
+        provider.clone(),
+        agent(None, proactive(None, 4)),
+    )
+    .await;
+    let session = rt.session("assistant", "pam");
+
+    assert!(matches!(
+        session.check_proactive().await.unwrap(),
+        ProactiveOutcome::Declined { .. }
+    ));
+    session.run("Hi").await.unwrap();
+    assert!(matches!(
+        session.check_proactive().await.unwrap(),
+        ProactiveOutcome::Declined { .. }
+    ));
+    match session.check_proactive().await.unwrap() {
+        ProactiveOutcome::Failed { error } => assert!(error.contains("cut off"), "{error}"),
+        other => panic!("expected a truncated decision to fail, got {other:?}"),
+    }
+
+    let configs = provider.seen_session_configs();
+    let overrides = provider.seen_overrides();
+    let cap = Some(borril_runtime::PROACTIVE_CHECK_MAX_OUTPUT_TOKENS);
+    assert_eq!(cap, Some(512));
+    assert_eq!(configs[0].cache_retention, CacheRetention::None);
+    assert_eq!(overrides[0].reasoning_effort, Some(ReasoningEffort::None));
+    assert_eq!(overrides[0].max_output_tokens, cap);
+    assert_eq!(overrides[1].max_output_tokens, None);
+    assert_eq!(configs[2].cache_retention, CacheRetention::Standard);
+    assert_eq!(overrides[2].reasoning_effort, None);
+    assert_eq!(overrides[2].max_output_tokens, cap);
+    assert_eq!(overrides[3].max_output_tokens, cap);
 }

@@ -1682,6 +1682,7 @@ async fn provider_request_overrides_inject_body_headers_and_effort_across_all_ad
         extra_body,
         extra_headers: vec![("x-borril-hook".into(), "override-123".into())],
         reasoning_effort: Some(ReasoningEffort::High),
+        ..Default::default()
     };
 
     let mut ant_cfg = AnthropicConfig::new("sk-ant-test");
@@ -1759,4 +1760,131 @@ async fn provider_request_overrides_inject_body_headers_and_effort_across_all_ad
     assert_eq!(captured[0].body["output_config"]["effort"], "high");
     assert_eq!(captured[1].body["reasoning"]["effort"], "high");
     assert_eq!(captured[2].body["reasoning_effort"], "high");
+}
+
+async fn stream_once(
+    provider: &dyn ModelProvider,
+    model: &str,
+    cache_retention: CacheRetention,
+    overrides: &ProviderRequestOverrides,
+) {
+    let mut session = provider
+        .open_session(SessionConfig {
+            model: model.into(),
+            prompt_cache_key: None,
+            cache_retention,
+        })
+        .await
+        .unwrap();
+    let mut stream = session
+        .stream_with_overrides(
+            sample_projected_request(),
+            overrides.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    while stream.next().await.is_some() {}
+}
+
+#[tokio::test]
+async fn minimal_effort_and_output_caps_render_per_adapter() {
+    let ant_sse = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    );
+    let resp_sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_min\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n";
+    let compat_sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (base_url, seen, server) = spawn_mock_http_server_with_opts(vec![
+        MockResponse::sse_200(ant_sse),
+        MockResponse::sse_200(ant_sse),
+        MockResponse::sse_200(ant_sse),
+        MockResponse::sse_200(resp_sse),
+        MockResponse::sse_200(resp_sse),
+        MockResponse::sse_200(compat_sse),
+    ])
+    .await;
+    let minimal = ProviderRequestOverrides {
+        reasoning_effort: Some(ReasoningEffort::None),
+        max_output_tokens: Some(512),
+        ..Default::default()
+    };
+    let capped = ProviderRequestOverrides {
+        max_output_tokens: Some(512),
+        ..Default::default()
+    };
+
+    let mut ant_cfg = AnthropicConfig::new("sk-ant-test");
+    ant_cfg.base_url = base_url.clone();
+    let anthropic = AnthropicMessagesProvider::new(ant_cfg);
+    stream_once(
+        &anthropic,
+        "claude-opus-4-8",
+        CacheRetention::None,
+        &minimal,
+    )
+    .await;
+    stream_once(
+        &anthropic,
+        "claude-opus-5-5",
+        CacheRetention::None,
+        &minimal,
+    )
+    .await;
+    stream_once(
+        &anthropic,
+        "claude-opus-5-5",
+        CacheRetention::Standard,
+        &capped,
+    )
+    .await;
+
+    let mut resp_cfg = OpenAiResponsesConfig::new("sk-oai-test");
+    resp_cfg.base_url = format!("{base_url}/v1");
+    let responses = OpenAiResponsesProvider::new(resp_cfg);
+    stream_once(&responses, "gpt-5.5", CacheRetention::Standard, &minimal).await;
+    stream_once(
+        &responses,
+        "gpt-6.2-sol",
+        CacheRetention::Standard,
+        &minimal,
+    )
+    .await;
+
+    let mut compat_cfg = OpenAiCompatConfig::openai("sk-oai-test");
+    compat_cfg.base_url = format!("{base_url}/v1");
+    let compat = OpenAiCompatProvider::new(compat_cfg);
+    stream_once(&compat, "gpt-6.2-sol", CacheRetention::Standard, &minimal).await;
+
+    server.await.unwrap();
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 6);
+    let bodies: Vec<&Value> = captured.iter().map(|req| &req.body).collect();
+
+    assert_eq!(bodies[0]["max_tokens"], 512);
+    assert_eq!(bodies[0]["thinking"]["type"], "disabled");
+    assert!(!bodies[0].to_string().contains("cache_control"));
+    assert_eq!(bodies[1]["max_tokens"], 512);
+    assert!(bodies[1].get("thinking").is_none());
+    assert_eq!(bodies[1]["output_config"]["effort"], "low");
+    assert!(!bodies[1].to_string().contains("cache_control"));
+    assert_eq!(bodies[2]["max_tokens"], 512);
+    assert!(bodies[2].to_string().contains("cache_control"));
+    assert!(bodies[2].get("output_config").is_none());
+
+    assert_eq!(bodies[3]["max_output_tokens"], 512);
+    assert_eq!(bodies[3]["reasoning"]["effort"], "none");
+    assert_eq!(bodies[4]["max_output_tokens"], 512);
+    assert_eq!(bodies[4]["reasoning"]["effort"], "low");
+
+    assert_eq!(bodies[5]["reasoning_effort"], "low");
+    let cap = bodies[5]
+        .get("max_completion_tokens")
+        .or_else(|| bodies[5].get("max_tokens"))
+        .unwrap();
+    assert_eq!(cap, 512);
 }

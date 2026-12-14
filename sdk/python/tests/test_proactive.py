@@ -128,6 +128,8 @@ class TestProactive(unittest.IsolatedAsyncioTestCase):
                     )
 
                     check = mock_llm.seen_bodies[1]
+                    self.assertEqual(check["max_tokens"], 512)
+                    self.assertIn("cache_control", json.dumps(check))
                     last_user = json.dumps(check["messages"][-1])
                     self.assertIn("Proactive check", last_user)
                     self.assertRegex(last_user, r"\+0[12]:00 Europe/Berlin[ \]]")
@@ -220,7 +222,11 @@ class TestProactive(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(acted["outcome"], "acted")
                 finished = await wait_for(events, "turn_finished")
                 self.assertEqual(finished.text, "Your flight is 40 minutes late.")
-                check = json.dumps(mock_llm.seen_bodies[0]["messages"][-1])
+                cold_check = mock_llm.seen_bodies[0]
+                self.assertEqual(cold_check["max_tokens"], 512)
+                self.assertNotIn("cache_control", json.dumps(cold_check))
+                self.assertIn("cache_control", json.dumps(mock_llm.seen_bodies[1]))
+                check = json.dumps(cold_check["messages"][-1])
                 self.assertIn(event, check)
                 self.assertIn("Tell the user about delays to their trips.", check)
                 turn = json.dumps(mock_llm.seen_bodies[1]["messages"][-1])

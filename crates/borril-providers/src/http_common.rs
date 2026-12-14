@@ -1171,6 +1171,16 @@ fn truncate_body(s: &str) -> &str {
     &s[..end]
 }
 
+pub(crate) fn lowest_reasoning_effort(supported: &[String]) -> &'static str {
+    if supported.is_empty() {
+        return "none";
+    }
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .find(|level| supported.iter().any(|s| s.eq_ignore_ascii_case(level)))
+        .unwrap_or("none")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

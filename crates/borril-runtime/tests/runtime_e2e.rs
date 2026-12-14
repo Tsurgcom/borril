@@ -2227,6 +2227,7 @@ async fn e2e_hooks_provider_overrides_tool_edit_deny_suspend_and_after_tool() {
                 extra_body,
                 extra_headers: vec![("x-borril-hook".into(), "active".into())],
                 reasoning_effort: Some(ReasoningEffort::High),
+                ..Default::default()
             })
         }
 

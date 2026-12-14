@@ -225,6 +225,13 @@ impl OpenAiResponsesSession {
             overrides.reasoning_effort,
             Some(fc_ids),
         );
+        if let Some(cap) = overrides.max_output_tokens {
+            let capped = body
+                .get("max_output_tokens")
+                .and_then(Value::as_u64)
+                .map_or(u64::from(cap), |current| current.min(u64::from(cap)));
+            body["max_output_tokens"] = json!(capped);
+        }
         if let Some(map) = body.as_object_mut() {
             for (k, v) in &overrides.extra_body {
                 map.insert(k.clone(), v.clone());
@@ -433,7 +440,9 @@ pub fn build_openai_responses_request_body_with_model(
         && caps.reasoning
     {
         let effort_str = match effort {
-            ReasoningEffort::None => "none",
+            ReasoningEffort::None => {
+                crate::http_common::lowest_reasoning_effort(&caps.reasoning_efforts)
+            }
             ReasoningEffort::Low => "low",
             ReasoningEffort::Medium | ReasoningEffort::Adaptive => "medium",
             ReasoningEffort::High => "high",

@@ -5,10 +5,12 @@ use crate::stream::FenceScrubber;
 use crate::time::zone_offset_at;
 use borril_kernel::{
     ClockTime, Envelope, HostEvent, InstanceId, PendingInteraction, ProactiveSettings,
-    ProjectedRequest, SenderRef, TemplateSpec, TokenUsage, TurnOutcome, ZoneOffset,
+    ProjectedRequest, ReasoningEffort, SenderRef, StopReason, TemplateSpec, TokenUsage,
+    TurnOutcome, ZoneOffset,
 };
 use borril_providers::{
-    CacheRetention, ModelProvider, PricingRegistry, ProviderEvent, SessionConfig,
+    CacheRetention, ModelProvider, PricingRegistry, ProviderEvent, ProviderRequestOverrides,
+    SessionConfig,
 };
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -24,6 +26,8 @@ const MAX_PROACTIVE_MESSAGE_CHARS: usize = 4_000;
 /// Longest event context, in characters, that a host may pass to a proactive check.
 pub const MAX_PROACTIVE_CONTEXT_CHARS: usize = 4_000;
 const MS_PER_DAY: i64 = 86_400_000;
+/// Most output tokens a proactive check may use for its decision.
+pub const PROACTIVE_CHECK_MAX_OUTPUT_TOKENS: u32 = 512;
 
 /// Returns whether a turn was started by a proactive wake.
 ///
@@ -198,6 +202,8 @@ pub struct ProactiveRequest {
     pub(crate) model: String,
     pub(crate) pricing: Arc<PricingRegistry>,
     pub(crate) prompt_cache_key: String,
+    pub(crate) cache_retention: CacheRetention,
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
     pub(crate) cancel: CancellationToken,
 }
 
@@ -701,6 +707,8 @@ async fn stream_decision(
         provider,
         model,
         prompt_cache_key,
+        cache_retention,
+        reasoning_effort,
         cancel,
         ..
     } = request;
@@ -708,12 +716,17 @@ async fn stream_decision(
         .open_session(SessionConfig {
             model,
             prompt_cache_key: Some(prompt_cache_key),
-            cache_retention: CacheRetention::Standard,
+            cache_retention,
         })
         .await
         .map_err(|e| format!("could not open a model session: {e}"))?;
+    let overrides = ProviderRequestOverrides {
+        reasoning_effort,
+        max_output_tokens: Some(PROACTIVE_CHECK_MAX_OUTPUT_TOKENS),
+        ..ProviderRequestOverrides::default()
+    };
     let mut stream = session
-        .stream(request, cancel.clone())
+        .stream_with_overrides(request, overrides, cancel.clone())
         .await
         .map_err(|e| format!("the model request failed: {e}"))?;
     let mut scrubber = FenceScrubber::default();
@@ -730,6 +743,14 @@ async fn stream_decision(
             None => break,
             Some(ProviderEvent::TextDelta(chunk)) => text.push_str(&scrubber.push(&chunk)),
             Some(ProviderEvent::ToolCallReady { .. }) => called_tools = true,
+            Some(ProviderEvent::Completed {
+                stop_reason: StopReason::Length,
+                ..
+            }) => {
+                return Err(format!(
+                    "the decision was cut off at {PROACTIVE_CHECK_MAX_OUTPUT_TOKENS} output tokens"
+                ));
+            }
             Some(ProviderEvent::Completed { usage: u, .. }) => {
                 usage = u;
                 break;
