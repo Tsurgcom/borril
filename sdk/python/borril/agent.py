@@ -1661,6 +1661,34 @@ class Agent:
         tools: bool = True,
         usage: bool = True,
     ) -> None:
+        """Chats with the agent in the terminal until the user exits.
+
+        When stdin and stdout are terminals, the agent has not started, and the
+        native `borril` binary is installed, the chat runs in that binary: it
+        shows a `/` command menu, a status line and live streaming, and runs the
+        runtime itself while this process serves the agent's tools. Otherwise,
+        or with `BORRIL_REPL=python`, a plain `input()` chat runs here.
+
+        Args:
+            session: Session key; a fresh one by default.
+            reasoning: Show the model's reasoning.
+            tools: Show tool calls.
+            usage: Show tokens and cost after each turn in the plain chat. The
+                native chat always shows its status line.
+        """
+        from ._clihost import can_attach, run_attached
+
+        cli = can_attach(self)
+        if cli is not None:
+            run_attached(
+                self,
+                cli,
+                session=session,
+                reasoning=reasoning,
+                tools=tools,
+                label=self.template_id,
+            )
+            return
         try:
             self._run_sync(
                 self.arepl(

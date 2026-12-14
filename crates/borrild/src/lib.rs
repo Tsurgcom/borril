@@ -1,5 +1,6 @@
 pub mod bridge;
 pub mod db;
+pub mod launch;
 pub mod server;
 pub mod sys;
 mod wasm;

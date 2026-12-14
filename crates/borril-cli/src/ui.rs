@@ -1,0 +1,958 @@
+use crate::editor::{Action, Editor, MenuItem, QUEUE_PREFIX};
+use crate::sanitize::{clean, clean_line, truncate};
+use crate::screen::{Line, Live, Screen, Tone};
+use crate::status::{Status, status_line};
+use borril_kernel::{PendingInteraction, ResumeDecision, TurnOutcome};
+use borril_runtime::{
+    AgentEvent, BorrilRuntime, CommandInfo, CommandKind, CommandOutcome, InstanceListQuery,
+    RuntimeError, Session, SessionInput, TurnStream,
+};
+use crossterm::event::{Event, EventStream, KeyEventKind};
+use futures::StreamExt;
+use futures::stream::{BoxStream, SelectAll};
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+const PROMPT: &str = "› ";
+const LIVE_TAIL_CHARS: usize = 600;
+
+/// The agent the interface talks to, once its host has registered it.
+#[derive(Clone)]
+pub struct Ready {
+    /// The runtime that runs the agent.
+    pub runtime: BorrilRuntime,
+    /// Template to open sessions of.
+    pub template_id: String,
+    /// Session to open; a fresh one when `None`.
+    pub key: Option<String>,
+}
+
+/// What the interface learns from the process that hosts the agent.
+pub struct HostLink {
+    /// Resolves once the agent is registered, or with the reason it could not be.
+    pub ready: oneshot::Receiver<Result<Ready, String>>,
+    /// Lines the host printed, shown dimmed above the prompt.
+    pub output: mpsc::UnboundedReceiver<String>,
+    /// Cancelled when the host is gone and tools can no longer run.
+    pub closed: CancellationToken,
+}
+
+impl HostLink {
+    /// A link to an agent that is registered already and needs no host process.
+    pub fn ready(ready: Ready) -> Self {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Ok(ready));
+        let (_out_tx, output) = mpsc::unbounded_channel();
+        Self {
+            ready: rx,
+            output,
+            closed: CancellationToken::new(),
+        }
+    }
+}
+
+/// Display settings of the interface.
+#[derive(Clone, Debug)]
+pub struct UiOptions {
+    /// Show the model's reasoning as it streams.
+    pub reasoning: bool,
+    /// Show tool calls and their results.
+    pub tools: bool,
+    /// Use colours.
+    pub color: bool,
+    /// What the interface is attached to, for the banner, such as `agent.py`.
+    pub label: String,
+}
+
+/// An answer to a suspended turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Run the call once.
+    Approve,
+    /// Run the call, and calls of this tool for the rest of the session.
+    ApproveForSession(String),
+    /// Refuse, telling the model why.
+    Reject(String),
+}
+
+/// Asks the person what to do with a suspended turn.
+///
+/// The terminal implementation asks a yes or no question. Hosts that decide approvals
+/// elsewhere, such as with a policy or a judge model, can plug in their own.
+pub trait Approver: Send {
+    /// Lines that describe the pending interaction.
+    fn describe(&self, interaction: &PendingInteraction) -> Vec<Line>;
+    /// The prompt shown while waiting for an answer.
+    fn prompt(&self) -> String;
+    /// Turns the typed answer into a decision, or explains what to type instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns a hint when the answer is not understood.
+    fn decide(&self, interaction: &PendingInteraction, answer: &str) -> Result<Decision, String>;
+}
+
+/// Asks `[y]es / [n]o / [a]lways` in the terminal.
+pub struct TerminalApprover;
+
+fn tool_name(interaction: &PendingInteraction) -> Option<String> {
+    interaction
+        .payload
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+impl Approver for TerminalApprover {
+    fn describe(&self, interaction: &PendingInteraction) -> Vec<Line> {
+        let mut lines = vec![Line::new(
+            format!("? {}", clean_line(&interaction.prompt)),
+            Tone::Notice,
+        )];
+        if let Some(name) = tool_name(interaction) {
+            let args = interaction
+                .payload
+                .get("args")
+                .map(|a| serde_json::to_string_pretty(a).unwrap_or_default())
+                .unwrap_or_default();
+            lines.push(Line::new(format!("  {}", clean_line(&name)), Tone::Tool));
+            for line in clean(&args).lines() {
+                lines.push(Line::new(format!("    {line}"), Tone::Dim));
+            }
+        }
+        lines
+    }
+
+    fn prompt(&self) -> String {
+        "approve? [y]es / [n]o [reason] / [a]lways › ".to_string()
+    }
+
+    fn decide(&self, interaction: &PendingInteraction, answer: &str) -> Result<Decision, String> {
+        let answer = answer.trim();
+        let (word, rest) = answer.split_once(' ').unwrap_or((answer, ""));
+        match word.to_lowercase().as_str() {
+            "y" | "yes" => Ok(Decision::Approve),
+            "a" | "always" => match tool_name(interaction) {
+                Some(name) => Ok(Decision::ApproveForSession(name)),
+                None => Ok(Decision::Approve),
+            },
+            "n" | "no" => Ok(Decision::Reject(if rest.trim().is_empty() {
+                "denied by user".to_string()
+            } else {
+                rest.trim().to_string()
+            })),
+            _ => Err("answer y, n (optionally with a reason) or a".to_string()),
+        }
+    }
+}
+
+enum Job {
+    Submit(Session, String),
+    Invoke(Session, String, Value),
+    Resume(Session, String, Decision),
+}
+
+enum Done {
+    Turn(TurnStream),
+    Command(CommandOutcome),
+    Failed(String),
+}
+
+async fn run_job(job: Job) -> Done {
+    let result: Result<Done, RuntimeError> = match job {
+        Job::Submit(session, text) => session.submit(&text).await.map(|input| match input {
+            SessionInput::Turn(stream) => Done::Turn(stream),
+            SessionInput::Command(outcome) => Done::Command(outcome),
+        }),
+        Job::Invoke(session, name, args) => {
+            session.invoke_command(&name, args).await.map(Done::Command)
+        }
+        Job::Resume(session, interaction_id, decision) => {
+            let stream = match decision {
+                Decision::Approve => {
+                    session
+                        .resume(interaction_id, ResumeDecision::Approve)
+                        .await
+                }
+                Decision::ApproveForSession(tool) => {
+                    session.approve_for_session(interaction_id, tool).await
+                }
+                Decision::Reject(reason) => session.reject(interaction_id, reason).await,
+            };
+            stream.map(Done::Turn)
+        }
+    };
+    result.unwrap_or_else(|e| Done::Failed(e.to_string()))
+}
+
+enum Mode {
+    Normal,
+    Approve(PendingInteraction),
+    ConfirmDelete,
+}
+
+type TurnEvents = BoxStream<'static, (String, Option<AgentEvent>)>;
+
+struct Ui<W: Write> {
+    runtime: Option<BorrilRuntime>,
+    screen: Screen<W>,
+    editor: Editor,
+    opts: UiOptions,
+    approver: Box<dyn Approver>,
+    template_id: Option<String>,
+    session: Option<Session>,
+    commands: Vec<CommandInfo>,
+    pending: VecDeque<Action>,
+    mode: Mode,
+    turns: SelectAll<TurnEvents>,
+    order: VecDeque<String>,
+    buffered: HashMap<String, VecDeque<Option<AgentEvent>>>,
+    partial: Option<(Tone, String)>,
+    streamed_items: HashMap<String, bool>,
+    activity: String,
+    jobs: mpsc::UnboundedSender<Job>,
+    last_interrupt: Option<Instant>,
+    exit: bool,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn fresh_key() -> String {
+    format!("repl-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+}
+
+fn compact_json(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+impl<W: Write> Ui<W> {
+    fn print(&mut self, lines: Vec<Line>) {
+        let _ = self.screen.print(&lines);
+    }
+
+    fn say(&mut self, text: impl Into<String>, tone: Tone) {
+        self.print(vec![Line::new(text, tone)]);
+    }
+
+    fn busy(&self) -> bool {
+        !self.order.is_empty()
+    }
+
+    fn refresh(&mut self) {
+        let mut above = Vec::new();
+        if let Some((tone, text)) = &self.partial
+            && !text.is_empty()
+        {
+            let chars = text.chars().count();
+            let tail: String = text
+                .chars()
+                .skip(chars.saturating_sub(LIVE_TAIL_CHARS))
+                .collect();
+            above.push(Line::new(tail, *tone));
+        }
+        if self.session.is_none() {
+            above.push(Line::new(
+                format!("● loading {}…", self.opts.label),
+                Tone::Dim,
+            ));
+        } else if self.busy() {
+            let queued = self.order.len().saturating_sub(1);
+            let mut text = format!(
+                "● {} · Enter steers · {QUEUE_PREFIX} or Alt+Enter queues · Ctrl-C cancels",
+                self.activity
+            );
+            if queued > 0 {
+                text.push_str(&format!(" · {queued} queued"));
+            }
+            above.push(Line::new(text, Tone::Dim));
+        }
+        let prompt = match &self.mode {
+            Mode::Normal => PROMPT.to_string(),
+            Mode::Approve(_) => self.approver.prompt(),
+            Mode::ConfirmDelete => "delete this session for good? [y/N] › ".to_string(),
+        };
+        let mut below = Vec::new();
+        if let Some((items, selected)) = self.editor.menu() {
+            for (i, item) in items.iter().enumerate() {
+                let hint = item.hint.as_deref().unwrap_or("");
+                let text = format!(
+                    "{} /{:<14} {:<16} {}",
+                    if i == selected { "▸" } else { " " },
+                    item.name,
+                    hint,
+                    item.description
+                );
+                below.push(Line::new(
+                    truncate(&text, 120),
+                    if i == selected {
+                        Tone::Prompt
+                    } else {
+                        Tone::Dim
+                    },
+                ));
+            }
+        }
+        let _ = self.screen.set_live(Live {
+            above,
+            prompt,
+            input: self.editor.text().replace('\n', "↵"),
+            cursor: self.editor.cursor(),
+            below,
+        });
+    }
+
+    fn flush_partial(&mut self) {
+        if let Some((tone, text)) = self.partial.take()
+            && !text.is_empty()
+        {
+            self.print(vec![Line::new(text, tone)]);
+        }
+    }
+
+    fn push_text(&mut self, tone: Tone, delta: &str) {
+        if self.partial.as_ref().is_some_and(|(t, _)| *t != tone) {
+            self.flush_partial();
+        }
+        let (_, buffer) = self.partial.get_or_insert_with(|| (tone, String::new()));
+        buffer.push_str(&clean(delta));
+        if let Some(pos) = buffer.rfind('\n') {
+            let done: String = buffer[..pos].to_string();
+            let rest = buffer[pos + 1..].to_string();
+            *buffer = rest;
+            self.print(vec![Line::new(done, tone)]);
+        }
+    }
+
+    fn set_commands(&mut self, commands: Vec<CommandInfo>) {
+        self.editor.set_commands(
+            commands
+                .iter()
+                .map(|c| MenuItem {
+                    name: c.name.clone(),
+                    hint: c.arg_hint.clone(),
+                    description: clean_line(&c.description),
+                })
+                .collect(),
+        );
+        self.commands = commands;
+    }
+
+    async fn reload_commands(&mut self) {
+        if let (Some(template), Some(rt)) = (&self.template_id, &self.runtime)
+            && let Ok(commands) = rt.commands(template).await
+        {
+            self.set_commands(commands);
+        }
+    }
+
+    async fn open(&mut self, key: String) {
+        let (Some(template), Some(rt)) = (self.template_id.clone(), self.runtime.clone()) else {
+            return;
+        };
+        let session = rt.session(&template, &key);
+        self.session = Some(session.clone());
+        self.mode = Mode::Normal;
+        if let Ok(Some(info)) = rt.inspect(session.instance_id()).await
+            && let Some(interaction) = info.suspended_interaction
+        {
+            self.say("this session is waiting for an answer:", Tone::Notice);
+            let lines = self.approver.describe(&interaction);
+            self.print(lines);
+            self.mode = Mode::Approve(interaction);
+        }
+    }
+
+    async fn on_ready(&mut self, ready: Ready) {
+        self.runtime = Some(ready.runtime.clone());
+        self.template_id = Some(ready.template_id.clone());
+        self.reload_commands().await;
+        let key = ready.key.unwrap_or_else(fresh_key);
+        self.say(
+            format!(
+                "{} · session {key} · /help lists commands · Ctrl-D exits",
+                self.opts.label
+            ),
+            Tone::Dim,
+        );
+        self.open(key).await;
+        while let Some(action) = self.pending.pop_front() {
+            self.on_action(action).await;
+        }
+    }
+
+    fn command_kind(&self, name: &str) -> Option<CommandKind> {
+        self.commands
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.kind)
+    }
+
+    async fn show_status(&mut self) {
+        let (Some(session), Some(rt)) = (&self.session, &self.runtime) else {
+            return;
+        };
+        match rt.inspect(session.instance_id()).await {
+            Ok(Some(info)) => {
+                let line = status_line(&Status::from(&info), now_ms());
+                self.say(line, Tone::Dim);
+            }
+            Ok(None) => self.say("nothing stored for this session yet", Tone::Dim),
+            Err(e) => self.say(format!("status: {e}"), Tone::Error),
+        }
+    }
+
+    async fn list_sessions(&mut self) {
+        let (Some(template), Some(rt)) = (self.template_id.clone(), self.runtime.clone()) else {
+            return;
+        };
+        let query = InstanceListQuery {
+            template_id: Some(template),
+            lifecycle: None,
+            limit: 50,
+            offset: 0,
+        };
+        let current = self
+            .session
+            .as_ref()
+            .map(|s| s.instance_id().key.clone())
+            .unwrap_or_default();
+        match rt.list_instances(&query, false).await {
+            Ok(rows) if rows.is_empty() => self.say("no stored sessions", Tone::Dim),
+            Ok(rows) => {
+                let now = now_ms();
+                let lines = rows
+                    .iter()
+                    .map(|row| {
+                        let key = row
+                            .instance_id
+                            .split_once(':')
+                            .map(|(_, k)| k)
+                            .unwrap_or(&row.instance_id);
+                        let ago = crate::status::duration(
+                            now.saturating_sub(row.last_active_at_ms) / 1_000,
+                        );
+                        Line::new(
+                            format!(
+                                "{} {:<24} {} ago · {} entries",
+                                if key == current { "*" } else { " " },
+                                clean_line(key),
+                                ago,
+                                row.frame_entry_count
+                            ),
+                            Tone::Dim,
+                        )
+                    })
+                    .collect();
+                self.print(lines);
+            }
+            Err(e) => self.say(format!("sessions: {e}"), Tone::Error),
+        }
+    }
+
+    fn help(&mut self) {
+        let mut lines = vec![Line::new("commands:", Tone::Dim)];
+        for c in &self.commands {
+            let kind = match c.kind {
+                CommandKind::Ui => "",
+                CommandKind::Session => "session",
+                CommandKind::Prompt => "prompt",
+                CommandKind::Skill => "skill",
+                CommandKind::Handler => "handler",
+            };
+            lines.push(Line::new(
+                format!(
+                    "  /{:<14} {:<16} {:<8} {}",
+                    c.name,
+                    c.arg_hint.as_deref().unwrap_or(""),
+                    kind,
+                    clean_line(&c.description)
+                ),
+                Tone::Dim,
+            ));
+        }
+        lines.push(Line::new(
+            format!(
+                "while the agent works, Enter steers it; start a line with {QUEUE_PREFIX} or press \
+                 Alt+Enter to send it after the turn instead"
+            ),
+            Tone::Dim,
+        ));
+        self.print(lines);
+    }
+
+    async fn local_command(&mut self, name: &str, rest: &str) -> bool {
+        match name {
+            "exit" | "quit" => self.exit = true,
+            "help" => self.help(),
+            "status" => self.show_status().await,
+            "reasoning" => {
+                self.opts.reasoning = !self.opts.reasoning;
+                let state = if self.opts.reasoning {
+                    "shown"
+                } else {
+                    "hidden"
+                };
+                self.say(format!("reasoning {state}"), Tone::Dim);
+            }
+            "sessions" => self.list_sessions().await,
+            "resume" => {
+                let key = rest.trim();
+                if key.is_empty() {
+                    self.say("usage: /resume KEY (see /sessions)", Tone::Notice);
+                } else {
+                    self.open(key.to_string()).await;
+                    self.say(format!("resumed session {}", clean_line(key)), Tone::Dim);
+                }
+            }
+            "delete" => self.mode = Mode::ConfirmDelete,
+            _ => return false,
+        }
+        true
+    }
+
+    fn queue_job(&self, job: Job) {
+        let _ = self.jobs.send(job);
+    }
+
+    async fn submit(&mut self, line: String, queue: bool) {
+        let Some(session) = self.session.clone() else {
+            self.pending.push_back(if queue {
+                Action::Queue(line)
+            } else {
+                Action::Submit(line)
+            });
+            return;
+        };
+        let trimmed = line.trim_start();
+        if let Some(command) = trimmed.strip_prefix('/') {
+            let (name, rest) = command.split_once(' ').unwrap_or((command, ""));
+            let local = matches!(name, "delete")
+                || self.command_kind(name) == Some(CommandKind::Ui)
+                || (self.commands.is_empty() && matches!(name, "exit" | "quit" | "help"));
+            if local && self.local_command(name, rest).await {
+                return;
+            }
+            if self.command_kind(name).is_some() {
+                self.activity = format!("running /{name}");
+                self.queue_job(Job::Submit(session, line));
+                return;
+            }
+        }
+        if self.busy() && !queue {
+            match session.steer(line.clone()).await {
+                Ok(true) => self.say(format!("↳ {}", clean_line(&line)), Tone::Dim),
+                Ok(false) => self.say(
+                    format!(
+                        "the turn can't take that now; press ↑ and send it with {QUEUE_PREFIX} \
+                         to queue it"
+                    ),
+                    Tone::Notice,
+                ),
+                Err(e) => self.say(format!("steer: {e}"), Tone::Error),
+            }
+            return;
+        }
+        self.queue_job(Job::Submit(session, line));
+    }
+
+    async fn on_action(&mut self, action: Action) {
+        match action {
+            Action::None => {}
+            Action::ClearScreen => {
+                let _ = self.screen.clear();
+            }
+            Action::Exit => self.exit = true,
+            Action::Interrupt => {
+                if self.busy() {
+                    if let Some(session) = &self.session {
+                        session.cancel().await;
+                    }
+                    self.say("cancelling…", Tone::Dim);
+                } else if !self.editor.text().is_empty() {
+                    self.editor.set_text("");
+                } else if self
+                    .last_interrupt
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                {
+                    self.exit = true;
+                } else {
+                    self.last_interrupt = Some(Instant::now());
+                    self.say("press Ctrl-C again or Ctrl-D to exit", Tone::Dim);
+                }
+            }
+            Action::Submit(line) | Action::Queue(line)
+                if matches!(self.mode, Mode::ConfirmDelete) =>
+            {
+                self.mode = Mode::Normal;
+                if matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
+                    if let Some(session) = self.session.clone() {
+                        self.queue_job(Job::Invoke(
+                            session,
+                            "delete".into(),
+                            json!({ "confirm": true }),
+                        ));
+                    }
+                } else {
+                    self.say("kept the session", Tone::Dim);
+                }
+            }
+            Action::Submit(line) if matches!(self.mode, Mode::Approve(_)) => {
+                let Mode::Approve(interaction) = &self.mode else {
+                    return;
+                };
+                let interaction = interaction.clone();
+                match self.approver.decide(&interaction, &line) {
+                    Ok(decision) => {
+                        self.mode = Mode::Normal;
+                        if let Some(session) = self.session.clone() {
+                            self.queue_job(Job::Resume(
+                                session,
+                                interaction.interaction_id.clone(),
+                                decision,
+                            ));
+                        }
+                    }
+                    Err(hint) => self.say(hint, Tone::Notice),
+                }
+            }
+            Action::Submit(line) => self.submit(line, false).await,
+            Action::Queue(line) => self.submit(line, true).await,
+        }
+    }
+
+    fn add_turn(&mut self, stream: TurnStream) {
+        let turn_id = stream.turn_id().to_string();
+        if self.order.contains(&turn_id) {
+            return;
+        }
+        let id = turn_id.clone();
+        let events = stream
+            .map({
+                let id = id.clone();
+                move |ev| (id.clone(), Some(ev))
+            })
+            .chain(futures::stream::once(async move { (id, None) }))
+            .boxed();
+        self.turns.push(events);
+        if self.order.is_empty() {
+            self.activity = "thinking".into();
+        }
+        self.order.push_back(turn_id);
+    }
+
+    async fn on_turn_item(&mut self, turn_id: String, event: Option<AgentEvent>) {
+        self.buffered.entry(turn_id).or_default().push_back(event);
+        while let Some(front) = self.order.front().cloned() {
+            let Some(item) = self.buffered.get_mut(&front).and_then(VecDeque::pop_front) else {
+                break;
+            };
+            match item {
+                Some(ev) => self.render(ev).await,
+                None => {
+                    self.order.pop_front();
+                    self.buffered.remove(&front);
+                    if !self.order.is_empty() {
+                        self.activity = "thinking".into();
+                    }
+                }
+            }
+        }
+    }
+
+    async fn render(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::TurnStarted { .. } => self.activity = "thinking".into(),
+            AgentEvent::MessageStart { item_id, .. } => {
+                self.flush_partial();
+                self.streamed_items.insert(item_id, false);
+                self.activity = "writing".into();
+            }
+            AgentEvent::MessageDelta { item_id, delta, .. } => {
+                self.streamed_items.insert(item_id, true);
+                self.push_text(Tone::Plain, &delta);
+            }
+            AgentEvent::MessageEnd { item_id, text, .. } => {
+                if self.streamed_items.remove(&item_id) != Some(true) && !text.is_empty() {
+                    self.push_text(Tone::Plain, &text);
+                }
+                self.flush_partial();
+            }
+            AgentEvent::ReasoningDelta { delta, .. } => {
+                self.activity = "reasoning".into();
+                if self.opts.reasoning {
+                    self.push_text(Tone::Dim, &delta);
+                }
+            }
+            AgentEvent::ToolCallStarted {
+                tool_name, args, ..
+            } => {
+                self.flush_partial();
+                self.activity = format!("running {}", clean_line(&tool_name));
+                if self.opts.tools {
+                    self.say(
+                        truncate(
+                            &format!(
+                                "⏺ {}({})",
+                                clean_line(&tool_name),
+                                clean_line(&compact_json(&args))
+                            ),
+                            200,
+                        ),
+                        Tone::Tool,
+                    );
+                }
+            }
+            AgentEvent::ToolCallFinished {
+                result, is_error, ..
+            } => {
+                self.activity = "thinking".into();
+                if self.opts.tools {
+                    let text = truncate(&clean_line(&compact_json(&result)), 160);
+                    self.say(
+                        format!("  ⎿ {text}"),
+                        if is_error { Tone::Error } else { Tone::Dim },
+                    );
+                }
+            }
+            AgentEvent::Retrying {
+                attempt, reason, ..
+            } => {
+                self.flush_partial();
+                self.say(
+                    format!("↻ retrying (attempt {attempt}): {}", clean_line(&reason)),
+                    Tone::Dim,
+                );
+            }
+            AgentEvent::StreamReset { reason, .. } => {
+                self.partial = None;
+                self.say(
+                    format!("↻ the reply restarted: {}", clean_line(&reason)),
+                    Tone::Dim,
+                );
+            }
+            AgentEvent::Compaction { reason, .. } => {
+                self.flush_partial();
+                self.say(
+                    format!("⟲ compacted the history ({reason:?})").to_lowercase(),
+                    Tone::Dim,
+                );
+            }
+            AgentEvent::SubagentProgress {
+                subagent_id,
+                status,
+                ..
+            } => self.say(
+                format!(
+                    "  ↳ subagent {} {}",
+                    clean_line(&subagent_id),
+                    clean_line(&status)
+                ),
+                Tone::Dim,
+            ),
+            AgentEvent::Suspended { interaction, .. } => {
+                self.flush_partial();
+                let lines = self.approver.describe(&interaction);
+                self.print(lines);
+                self.mode = Mode::Approve(interaction);
+            }
+            AgentEvent::TurnFinished { outcome, .. } => {
+                self.flush_partial();
+                match outcome {
+                    TurnOutcome::Failed { code, detail, .. } => {
+                        self.say(format!("✗ {code:?}: {}", clean_line(&detail)), Tone::Error)
+                    }
+                    TurnOutcome::GateFailed { .. } => {
+                        self.say("✗ the reply failed its checks", Tone::Error)
+                    }
+                    _ => {}
+                }
+                self.show_status().await;
+            }
+            AgentEvent::Gap { missed, .. } => {
+                self.say(format!("(missed {missed} events)"), Tone::Dim)
+            }
+            AgentEvent::ToolCallProgress { .. } | AgentEvent::Usage { .. } => {}
+        }
+    }
+
+    async fn on_done(&mut self, done: Done) {
+        match done {
+            Done::Turn(stream) => self.add_turn(stream),
+            Done::Failed(error) => self.say(format!("✗ {}", clean_line(&error)), Tone::Error),
+            Done::Command(outcome) => self.on_outcome(outcome).await,
+        }
+        if !self.busy() {
+            self.activity.clear();
+        }
+    }
+
+    async fn on_outcome(&mut self, outcome: CommandOutcome) {
+        let tone = if outcome.is_error {
+            Tone::Error
+        } else {
+            Tone::Dim
+        };
+        match outcome.name.as_str() {
+            "export" => {
+                let key = self
+                    .session
+                    .as_ref()
+                    .map(|s| s.instance_id().key.clone())
+                    .unwrap_or_default();
+                let safe: String = key
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                let path = format!("borril-export-{safe}-{}.json", now_ms());
+                let body = serde_json::to_string_pretty(&outcome.result).unwrap_or_default();
+                match std::fs::write(&path, body) {
+                    Ok(()) => self.say(format!("exported to {path}"), Tone::Dim),
+                    Err(e) => self.say(format!("export: {e}"), Tone::Error),
+                }
+            }
+            "compact" => {
+                let status = outcome
+                    .result
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("done");
+                self.say(format!("⟲ compact: {}", clean_line(status)), tone);
+                self.show_status().await;
+            }
+            "delete" => self.say("deleted the session", tone),
+            _ => {
+                if !outcome.result.is_null() {
+                    let text = match &outcome.result {
+                        Value::String(s) => s.clone(),
+                        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+                    };
+                    self.print(
+                        clean(&text)
+                            .lines()
+                            .map(|l| Line::new(l.to_string(), tone))
+                            .collect(),
+                    );
+                }
+            }
+        }
+        if let Some(key) = outcome.switch_to {
+            self.open(key.clone()).await;
+            self.say(format!("→ session {}", clean_line(&key)), Tone::Dim);
+        }
+        self.reload_commands().await;
+    }
+}
+
+/// Runs the interactive terminal interface until the user exits or the host goes away.
+///
+/// Returns the process exit status: 0 when the user exited, 1 when the host failed or
+/// exited first.
+///
+/// # Errors
+///
+/// Returns an error if the terminal cannot be read or written.
+pub async fn run<W: Write>(
+    mut link: HostLink,
+    out: W,
+    cols: usize,
+    opts: UiOptions,
+    approver: Box<dyn Approver>,
+) -> std::io::Result<i32> {
+    let (jobs_tx, mut jobs_rx) = mpsc::unbounded_channel::<Job>();
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
+    let worker = tokio::spawn(async move {
+        while let Some(job) = jobs_rx.recv().await {
+            if done_tx.send(run_job(job).await).is_err() {
+                break;
+            }
+        }
+    });
+    let color = opts.color;
+    let mut ui = Ui {
+        runtime: None,
+        screen: Screen::new(out, cols, color),
+        editor: Editor::new(),
+        opts,
+        approver,
+        template_id: None,
+        session: None,
+        commands: Vec::new(),
+        pending: VecDeque::new(),
+        mode: Mode::Normal,
+        turns: SelectAll::new(),
+        order: VecDeque::new(),
+        buffered: HashMap::new(),
+        partial: None,
+        streamed_items: HashMap::new(),
+        activity: String::new(),
+        jobs: jobs_tx,
+        last_interrupt: None,
+        exit: false,
+    };
+    ui.refresh();
+    let mut keys = EventStream::new();
+    let mut ready_pending = true;
+    let mut code = 0;
+    loop {
+        tokio::select! {
+            event = keys.next() => match event {
+                Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
+                    let action = ui.editor.handle(key);
+                    ui.on_action(action).await;
+                }
+                Some(Ok(Event::Paste(text))) => ui.editor.paste(&text),
+                Some(Ok(Event::Resize(cols, _))) => ui.screen.resize(cols as usize),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e),
+                None => ui.exit = true,
+            },
+            result = &mut link.ready, if ready_pending => {
+                ready_pending = false;
+                match result {
+                    Ok(Ok(info)) => ui.on_ready(info).await,
+                    Ok(Err(message)) => {
+                        ui.say(format!("✗ {}", clean_line(&message)), Tone::Error);
+                        code = 1;
+                        ui.exit = true;
+                    }
+                    Err(_) => {
+                        ui.say("✗ the agent's host exited before it was ready", Tone::Error);
+                        code = 1;
+                        ui.exit = true;
+                    }
+                }
+            }
+            Some(line) = link.output.recv() => {
+                ui.say(format!("│ {}", clean_line(&line)), Tone::Dim);
+            }
+            () = link.closed.cancelled(), if !ui.exit && !ready_pending => {
+                ui.say("✗ the agent's host process exited", Tone::Error);
+                code = 1;
+                ui.exit = true;
+            }
+            Some((turn_id, event)) = ui.turns.next(), if !ui.turns.is_empty() => {
+                ui.on_turn_item(turn_id, event).await;
+            }
+            Some(done) = done_rx.recv() => ui.on_done(done).await,
+        }
+        if ui.exit {
+            break;
+        }
+        ui.refresh();
+    }
+    let _ = ui.screen.finish();
+    worker.abort();
+    Ok(code)
+}

@@ -217,9 +217,15 @@ The runtime is written once in Rust. Re-implementing it per language would multi
 
 ## The CLI runs agents defined in code
 
-`borril run` and `borril repl` use the `Agent` a Python file defines, with no separate configuration format. `run` maps each turn outcome to a fixed exit status, and a session key with a database file names the same durable instance on every run. `borril doctor` takes the model catalog from the daemon and names credential variables without their values.
+`borril run` and `borril repl` use the `Agent` a Python file defines. The only other format is a small JSON file for agents with no code: a name, a model, instructions, skill directories and built-in plugins, and no tools. `run` maps each turn outcome to a fixed exit status, and a session key with a database file names the same durable instance on every run. `borril doctor` takes the model catalog from the daemon and names credential variables without their values.
 
 A second configuration format would drift from the code that hosts ship. Scripts and CI branch on the exit status, so a turn waiting for approval has to be distinguishable from a failure. The daemon merges `BORRIL_CONFIG` and `--models` into its catalog, so asking it keeps `doctor` truthful without a copy of the catalog in each SDK. Doctor output gets pasted into bug reports, so it must be safe to share.
+
+## The terminal runs the runtime, and Python only hosts the agent
+
+The `borril` command is a native binary that links the daemon and draws the chat itself. For an agent in a Python file it starts Python as a child, and that child is the daemon's only wire peer: it loads the file, registers the agent and serves its tools over the child's stdin and stdout. Before loading the file the child sets those descriptors aside and points stdout at stderr, whose lines the chat shows dimmed. The child's first line is a handshake that names the template, the session and the daemon flags the `Agent` would have started `borrild` with, such as its database. `agent.repl()` runs the same arrangement the other way round: Python starts `borril attach` with two pipes, sends the same handshake and serves the agent. It hands over only when both streams are terminals, the agent has not started and starts its own daemon, and the binary is installed. Otherwise, or with `BORRIL_REPL=python`, the `input()` chat in Python runs. An agent in a JSON file, or one embedded in a Rust host, needs no Python.
+
+Python's start-up and imports take over 100 ms before a Python chat can draw anything. The native chat draws its prompt within a few milliseconds and keeps what the user types until the agent is registered. Keeping the daemon's single wire peer means no second client, approver token or connection-level authority is needed: approvals go through the same suspended turns any host sees, behind an `Approver` that hosts can replace. `borril run FILE.py` still pays Python's start-up, because the tools live there. The interface strips control and escape sequences from all model, tool and host text before printing it, so that text cannot move the cursor or rewrite the screen.
 
 ## Behaviour is gated by deterministic replay
 

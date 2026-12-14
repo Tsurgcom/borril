@@ -269,6 +269,7 @@ class BorrilClient:
         self._managed_args: list[str] = []
         self._managed_proc: Optional[asyncio.subprocess.Process] = None
         self._ephemeral_socket: bool = False
+        self._pipe_fds: Optional[tuple[int, int]] = None
 
         self._next_rpc_id = 1
         self._pending: dict[Any, asyncio.Future[Any]] = {}
@@ -594,7 +595,52 @@ class BorrilClient:
     def _recent_stderr(self) -> str:
         return "\n".join(self._stderr_tail)
 
+    @classmethod
+    def _over_pipes(
+        cls, read_fd: int, write_fd: int, *, like: "BorrilClient"
+    ) -> "BorrilClient":
+        client = cls(
+            host_id=like.host_id,
+            role="host",
+            rpc_timeout=like.rpc_timeout,
+            stream_idle_timeout=like.stream_idle_timeout,
+            ordered_requests=like.ordered_requests,
+            auto_reconnect=False,
+        )
+        client._pipe_fds = (read_fd, write_fd)
+        return client
+
+    def _daemon_flags(self) -> Optional[list[str]]:
+        if self._managed_bin is None:
+            return None
+        flags = ["--db", self._managed_db or ":memory:"]
+        if self._managed_otel_file is not None:
+            flags.extend(["--otel-file", self._managed_otel_file])
+        flags.extend(self._managed_args)
+        return flags
+
+    async def _wait_disconnected(self) -> None:
+        task = self._reader_task
+        if task is not None:
+            await asyncio.wait({task})
+
     async def _open_transport(self) -> None:
+        if self._pipe_fds is not None:
+            read_fd, write_fd = self._pipe_fds
+            self._pipe_fds = None
+            loop = asyncio.get_running_loop()
+            reader = asyncio.StreamReader()
+            await loop.connect_read_pipe(
+                lambda: asyncio.StreamReaderProtocol(reader),
+                os.fdopen(read_fd, "rb", buffering=0),
+            )
+            transport, protocol = await loop.connect_write_pipe(
+                lambda: asyncio.StreamReaderProtocol(asyncio.StreamReader()),
+                os.fdopen(write_fd, "wb", buffering=0),
+            )
+            self._reader = reader
+            self._writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+            return
         if self._managed_bin is not None and self._managed_proc is None:
             if self._managed_stdio:
                 spawn_args = [

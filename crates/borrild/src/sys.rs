@@ -11,6 +11,7 @@ unsafe extern "C" {
     fn geteuid() -> u32;
     fn getppid() -> u32;
     fn umask(mask: u32) -> u32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     #[cfg(target_os = "linux")]
     fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
 }
@@ -21,6 +22,34 @@ pub fn current_euid() -> u32 {
 
 pub fn current_ppid() -> u32 {
     unsafe { getppid() }
+}
+
+/// Takes ownership of a file descriptor the parent process passed down, such as a pipe.
+///
+/// The descriptor is marked close-on-exec so it does not leak into further children.
+///
+/// # Errors
+///
+/// Returns an error if `fd` is a standard stream or is not open.
+pub fn adopt_inherited_fd(fd: i32) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    const F_GETFD: i32 = 1;
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
+    if fd < 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "standard streams cannot be adopted",
+        ));
+    }
+    let flags = unsafe { fcntl(fd, F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { fcntl(fd, F_SETFD, flags | FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
 #[cfg(target_os = "linux")]

@@ -1,0 +1,22 @@
+[package]
+name = "borril-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The borril command: a terminal chat interface for Borril agents"
+
+[[bin]]
+name = "borril"
+path = "src/main.rs"
+
+[dependencies]
+borril-kernel = { path = "../borril-kernel" }
+borril-runtime = { path = "../borril-runtime" }
+borrild = { path = "../borrild" }
+crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events", "event-stream"] }
+futures.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["process", "io-std"] }
+tokio-util.workspace = true
+unicode-width = "0.2"
+uuid.workspace = true

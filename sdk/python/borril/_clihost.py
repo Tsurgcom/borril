@@ -1,0 +1,262 @@
+"""Hosts an agent for the `borril` terminal interface, which runs the runtime itself.
+
+The interface starts `python -m borril._clihost FILE` with the wire protocol on this
+process's stdin and stdout. Before anything else is loaded, those descriptors are set
+aside for the protocol and stdout is pointed at stderr, so a `print` in the user's file
+cannot corrupt a frame. The first line written is a JSON handshake naming the template,
+the session and the daemon flags; after it the agent registers as an ordinary host.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+HANDSHAKE_VERSION = 1
+
+_NATIVE_MAGIC = (
+    b"\x7fELF",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xfe\xed\xfa\xcf",
+)
+
+
+def _write_line(fd: int, payload: dict[str, Any]) -> None:
+    data = (json.dumps(payload) + "\n").encode()
+    while data:
+        written = os.write(fd, data)
+        data = data[written:]
+
+
+def _is_native(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            return f.read(4) in _NATIVE_MAGIC
+    except OSError:
+        return False
+
+
+def find_cli_bin() -> Optional[Path]:
+    """Finds the native `borril` binary, never the Python console script.
+
+    Looks at `BORRIL_CLI_BIN`, then next to the `borrild` binary the SDK would use,
+    then at each `borril` on `PATH` that is a native executable.
+
+    Returns:
+        The binary, or `None` when none is installed.
+    """
+    env = os.environ.get("BORRIL_CLI_BIN")
+    if env:
+        path = Path(env)
+        return path if path.is_file() and _is_native(path) else None
+    from .client import _find_borrild_bin
+
+    try:
+        sibling = _find_borrild_bin().resolve().parent / "borril"
+    except FileNotFoundError:
+        sibling = None
+    if sibling is not None and sibling.is_file() and _is_native(sibling):
+        return sibling
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = Path(entry or ".") / "borril"
+        if (
+            candidate.is_file()
+            and os.access(candidate, os.X_OK)
+            and _is_native(candidate)
+        ):
+            return candidate
+    return None
+
+
+def handshake(agent: Any, session: Optional[str]) -> dict[str, Any]:
+    """Builds the first line the host sends to the interface.
+
+    Args:
+        agent: The `Agent` to serve.
+        session: Session key to open, or `None` for a fresh one.
+
+    Returns:
+        The handshake, or one carrying an `error` when the agent cannot be served.
+    """
+    flags = agent.client._daemon_flags()
+    if flags is None or not agent._owns_client:
+        return {
+            "error": "this Agent connects to a running daemon (socket= or client=); "
+            "the terminal interface runs its own, so start the agent without them"
+        }
+    return {
+        "borril_cli": HANDSHAKE_VERSION,
+        "template_id": agent.template_id,
+        "session": session,
+        "daemon_args": flags,
+    }
+
+
+async def serve(agent: Any, read_fd: int, write_fd: int) -> None:
+    """Registers the agent over the pipes and serves its tools until disconnected.
+
+    Args:
+        agent: The `Agent`, not yet started.
+        read_fd: Pipe the interface writes protocol frames to.
+        write_fd: Pipe the interface reads protocol frames from.
+    """
+    from .client import BorrilClient
+
+    agent.client = BorrilClient._over_pipes(read_fd, write_fd, like=agent.client)
+    agent._owns_client = True
+    agent._callback_templates = set()
+    await agent.start()
+    try:
+        await agent.client._wait_disconnected()
+    finally:
+        try:
+            await agent.close()
+        except Exception:
+            pass
+
+
+def _take_stdio() -> tuple[int, int]:
+    read_fd = os.dup(0)
+    write_fd = os.dup(1)
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+    os.close(devnull)
+    os.dup2(2, 1)
+    return read_fd, write_fd
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Loads the agent file named on the command line and serves it to the interface.
+
+    Args:
+        argv: Arguments without the program name.
+
+    Returns:
+        The exit status: 0 after a clean disconnect, 2 when the agent cannot be loaded.
+    """
+    read_fd, write_fd = _take_stdio()
+    parser = argparse.ArgumentParser(prog="borril._clihost")
+    parser.add_argument("target")
+    parser.add_argument("--agent")
+    parser.add_argument("--model")
+    parser.add_argument("--db")
+    parser.add_argument("--session")
+    args = parser.parse_args(argv)
+    from .cli import UsageError, _find_agent, _prepare
+
+    try:
+        loaded = _find_agent(args.target, args.agent)
+        _prepare(loaded, db=args.db, model=args.model)
+    except UsageError as err:
+        _write_line(write_fd, {"error": err.message.removeprefix("borril: ")})
+        return 2
+    except Exception as err:
+        _write_line(write_fd, {"error": f"{type(err).__name__}: {err}"})
+        return 2
+    hello = handshake(loaded.agent, args.session)
+    _write_line(write_fd, hello)
+    if "error" in hello:
+        return 2
+    try:
+        asyncio.run(serve(loaded.agent, read_fd, write_fd))
+    except KeyboardInterrupt:
+        return 0
+    except Exception as err:
+        sys.stderr.write(f"borril: {type(err).__name__}: {err}\n")
+        return 1
+    return 0
+
+
+def run_attached(
+    agent: Any,
+    cli: Path,
+    *,
+    session: Optional[str],
+    reasoning: bool,
+    tools: bool,
+    label: str,
+) -> int:
+    """Runs the native interface as a child of this process, serving the agent to it.
+
+    Args:
+        agent: The `Agent`, not yet started.
+        cli: The native `borril` binary.
+        session: Session key, or `None` for a fresh one.
+        reasoning: Show the model's reasoning.
+        tools: Show tool calls.
+        label: What the banner calls the agent.
+
+    Returns:
+        The interface's exit status.
+    """
+    host_read, cli_write = os.pipe()
+    cli_read, host_write = os.pipe()
+    _write_line(host_write, handshake(agent, session))
+    command = [
+        str(cli),
+        "attach",
+        "--wire-in",
+        str(cli_read),
+        "--wire-out",
+        str(cli_write),
+        "--label",
+        label,
+    ]
+    if not reasoning:
+        command.append("--no-reasoning")
+    if not tools:
+        command.append("--no-tools")
+    proc = subprocess.Popen(command, pass_fds=(cli_read, cli_write))
+    os.close(cli_read)
+    os.close(cli_write)
+
+    async def host() -> None:
+        loop = asyncio.get_running_loop()
+        exited = loop.run_in_executor(None, proc.wait)
+        served = asyncio.ensure_future(serve(agent, host_read, host_write))
+        await asyncio.wait({exited, served}, return_when=asyncio.FIRST_COMPLETED)
+        if not served.done():
+            served.cancel()
+        await asyncio.gather(served, return_exceptions=True)
+        await exited
+
+    try:
+        asyncio.run(host())
+    except KeyboardInterrupt:
+        proc.terminate()
+        proc.wait()
+    return proc.returncode or 0
+
+
+def can_attach(agent: Any) -> Optional[Path]:
+    """Returns the native interface binary when `agent.repl()` can hand over to it.
+
+    It can when stdin and stdout are terminals, the agent has not started and starts its
+    own daemon, `BORRIL_REPL` is not `python`, and the binary is installed.
+
+    Args:
+        agent: The `Agent`.
+
+    Returns:
+        The binary, or `None` to use the Python interface.
+    """
+    if os.environ.get("BORRIL_REPL", "").lower() == "python":
+        return None
+    if agent._started or not agent._owns_client:
+        return None
+    if agent.client._daemon_flags() is None:
+        return None
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    return find_cli_bin()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -350,6 +350,51 @@ impl RuntimeBuilder {
     }
 }
 
+impl BorrilRuntime {
+    /// Registers an agent on a running runtime, with the tools it carries.
+    ///
+    /// Use this when the runtime was built before the agent was known, such as by a command
+    /// line that reads the agent from a file. Registering an agent under an id that exists
+    /// replaces it for sessions loaded afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] if the agent names no model or provider, a tool it
+    /// carries conflicts with a registered one, or a plugin it enables is unknown.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use borril_providers::ScriptedProvider;
+    /// # use borril_runtime::{AgentDef, BorrilRuntime};
+    /// # use std::sync::Arc;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let rt = BorrilRuntime::builder()
+    ///     .provider(Arc::new(ScriptedProvider::new("scripted", vec![])))
+    ///     .build()
+    ///     .await?;
+    /// rt.register_agent(AgentDef::new("helper").model("scripted/model")).await?;
+    /// assert!(rt.template_generation("helper").await.is_some());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn register_agent(&self, agent: AgentDef) -> Result<(), RuntimeError> {
+        let mut agents = [agent];
+        register_attached_tools(self, &mut agents).await?;
+        let [mut agent] = agents;
+        let providers = self.list_providers().await;
+        let default_provider = (providers.len() == 1).then(|| providers[0].id.clone());
+        let specs = self.registered_tool_specs().await;
+        let skill_resources = agent.take_file_skill_resources();
+        let plugins = agent.take_plugins();
+        let commands = agent.take_commands();
+        let tpl = agent.into_template_spec(&specs, default_provider.as_deref())?;
+        self.register_template_with_commands(tpl, &plugins, skill_resources, commands)
+            .await
+    }
+}
+
 async fn register_attached_tools(
     rt: &BorrilRuntime,
     agents: &mut [AgentDef],

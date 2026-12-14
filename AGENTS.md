@@ -9,7 +9,7 @@ The core idea is to keep decisions apart from I/O. A pure, deterministic kernel 
 The goal is a production harness for agent products: one persistent agent per user, a developer CLI, reliable restart recovery, per-workspace permissions, and measured fleet capacity. `docs/design.md` explains the design decisions, and `docs/goals/` lists what still needs to be done.
 
 ```
-crates/       Rust workspace: kernel, providers, runtime, borrild daemon, eval
+crates/       Rust workspace: kernel, providers, runtime, borrild daemon, borril CLI, eval
 sdk/python/   Python SDK (uv project)
 docs/         Design decisions and goals
 ```
@@ -38,7 +38,7 @@ From the repository root:
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
-cargo build --locked --bin borrild
+cargo build --locked --bin borrild --bin borril
 uv run --locked --project sdk/python ruff format --check sdk/python
 uv run --locked --project sdk/python ruff check sdk/python
 uv run --locked --project sdk/python python -m unittest discover -s sdk/python/tests -v
@@ -46,18 +46,19 @@ uv run --locked --project sdk/python python -m unittest discover -s sdk/python/t
 
 Single test: `cargo test -p borril-runtime --test runtime_e2e -- <name> --exact`.
 
-- Python tests run `target/debug/borrild`. Rebuild it after Rust changes.
+- Python tests run `target/debug/borrild` and `target/debug/borril`. Rebuild them after Rust changes.
 - `mcp_stdio.rs` needs `python3` on `PATH`.
 - Tests never call real model APIs. Use `ScriptedProvider` or `borril-eval`'s `RecordingProvider`.
 
 ## Architecture
 
-`borril-kernel` → `borril-providers` → `borril-runtime` → `borrild`, `borril-eval`. The Python SDK talks only to `borrild`.
+`borril-kernel` → `borril-providers` → `borril-runtime` → `borrild` → `borril-cli`; `borril-eval` sits on the runtime. The Python SDK talks only to `borrild`, or to the daemon linked into `borril`.
 
 - **`borril-kernel`**: pure state machine, `step(&mut InstanceState, KernelEvent) -> Vec<Effect>`. All turn rules live here.
 - **`borril-providers`**: `ModelProvider` trait, three SSE adapters, and `ModelCatalog`. Models are data in `data/models.default.json`.
 - **`borril-runtime`**: Tokio actor per `InstanceId` in `actor.rs`, which feeds events to `step` and executes effects. Embedder API in `builder.rs` and `runtime.rs`. `SqliteStore` behind the `BorrilStore` trait.
 - **`borrild`**: daemon over `--stdio` or a private Unix socket. Length-prefixed JSON-RPC in `wire.rs`, connections in `server.rs`, host callbacks in `bridge.rs`.
+- **`borril-cli`**: the `borril` binary. Terminal chat in `ui.rs` (editor, screen and status are pure and unit-tested), the Python child and `attach` pipes in `host.rs`. Its Python half is `sdk/python/borril/_clihost.py`.
 - **`borril-eval`**: deterministic replay and the `tests/regression_suite.rs` gate.
 
 ## Changes that span files
