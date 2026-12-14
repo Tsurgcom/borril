@@ -5,11 +5,16 @@
 //! second one is answered with the first in context.
 //!
 //! ```sh
-//! ANTHROPIC_API_KEY=... cargo run -p borril-runtime --example minimal
+//! cargo run -p borril-runtime --example minimal
 //! ```
+//!
+//! Without `ANTHROPIC_API_KEY` it runs offline: a `ScriptedProvider` plays Claude's part, and
+//! everything else is real. Set the key to talk to Claude.
 
+use borril_providers::ScriptedProvider;
 use borril_runtime::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Get the weekend weather forecast for a city.
 #[derive(Deserialize, JsonSchema)]
@@ -40,10 +45,40 @@ async fn get_weather(args: ForecastArgs, _cx: ToolCx) -> Result<Forecast, ToolEr
     })
 }
 
+fn offline_model() -> ScriptedProvider {
+    ScriptedProvider::new(
+        "anthropic",
+        vec![
+            ScriptedProvider::tool_calls([
+                ("get_weather", json!({"city": "Paris"})),
+                ("get_weather", json!({"city": "Tokyo"})),
+            ]),
+            ScriptedProvider::text(
+                "Tokyo: sunny, 22 °C and only a 10% chance of rain. Paris is cloudier.",
+            ),
+            ScriptedProvider::text("Light layers and sunglasses; Tokyo will be warm and bright."),
+        ],
+    )
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = BorrilRuntime::builder()
-        .providers_from_catalog()
+    let builder = if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
+        BorrilRuntime::builder().providers_from_catalog()
+    } else {
+        eprintln!(
+            "[offline: a scripted model plays Claude; set ANTHROPIC_API_KEY for the real one]"
+        );
+        BorrilRuntime::builder().provider(Arc::new(offline_model()))
+    };
+    plan_a_picnic(builder, |reply| println!("{reply}\n")).await
+}
+
+async fn plan_a_picnic(
+    builder: RuntimeBuilder,
+    mut on_reply: impl FnMut(&str),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = builder
         .agent(
             AgentDef::new("picnic")
                 .model("anthropic/claude-sonnet-5-5")
@@ -62,9 +97,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "What should I wear there?",
     ] {
         let reply = session.run(question).await?;
-        println!("{}\n", reply.text);
+        on_reply(&reply.text);
     }
 
     runtime.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn runs_offline() {
+        let mut replies = Vec::new();
+        let builder = BorrilRuntime::builder().provider(Arc::new(offline_model()));
+        plan_a_picnic(builder, |reply| replies.push(reply.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(replies.len(), 2);
+        assert!(replies[0].starts_with("Tokyo"), "{replies:?}");
+    }
 }

@@ -7,8 +7,10 @@ Run these commands from the repository root after building the daemon with `carg
 One typed tool and a two-turn conversation in a single session: the agent checks the weekend weather in two cities, recommends the better one for a picnic, then answers a follow-up question using the session history. `agent.ask(..., stream=True)` runs each turn synchronously and streams it to the terminal, showing reasoning, tool calls and the answer. Both turns share the default session. Start here.
 
 ```sh
-ANTHROPIC_API_KEY=... uv run --project sdk/python sdk/python/examples/00_minimal_agent.py
+uv run --project sdk/python sdk/python/examples/00_minimal_agent.py
 ```
+
+Without `ANTHROPIC_API_KEY` it runs offline: `ProviderSpec.scripted` registers a model that plays back fixed replies, and the tools, session and streaming are real. The same provider runs your own agents in tests. Set the key to talk to Claude.
 
 To chat with the same agent yourself, pass `--repl`, which calls `agent.repl()`. You can also open a REPL on any file that defines a module-level `Agent`, without changing the file:
 

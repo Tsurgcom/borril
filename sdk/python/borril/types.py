@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from .events import Suspended, ToolResult, TurnFailed
 from .skills import Skill
@@ -203,9 +203,55 @@ class ProviderSpec:
     extra_headers: list[tuple[str, str]] = field(default_factory=list)
     extra_body: dict[str, Any] = field(default_factory=dict)
     pricing: dict[str, ModelPricing] = field(default_factory=dict)
+    replies: list[dict[str, Any]] = field(default_factory=list)
+
+    @classmethod
+    def scripted(
+        cls,
+        id: str,
+        replies: Sequence[str | Sequence[tuple[str, dict[str, Any]]]],
+    ) -> "ProviderSpec":
+        """Returns a provider that plays back fixed model replies, with no network.
+
+        Use it to run an agent offline, in a demo or a test: everything but the
+        model is real, so tools run, turns are stored and streams carry the
+        usual events. Each model call takes the next reply; once they run out,
+        the model answers with nothing.
+
+        Args:
+            id: Provider id, the part of the agent's model before the `/`.
+                Use the real provider's id, such as `"anthropic"`, to keep the
+                agent's model unchanged.
+            replies: One entry per model call: a string answers with that
+                text, and a list of `(tool_name, args)` pairs calls those tools.
+
+        Returns:
+            The provider, to pass as `Agent(provider=...)`.
+
+        Examples:
+            ```python
+            offline = ProviderSpec.scripted(
+                "anthropic",
+                [[("get_weather", {"city": "Paris"})], "Paris is sunny."],
+            )
+            agent = Agent(model="anthropic/claude-sonnet-5-5", provider=offline)
+            ```
+        """
+        wire: list[dict[str, Any]] = []
+        for reply in replies:
+            if isinstance(reply, str):
+                wire.append({"text": reply})
+            else:
+                calls = [{"name": name, "args": dict(args)} for name, args in reply]
+                if not calls:
+                    raise ValueError("a scripted reply needs text or tool calls")
+                wire.append({"tool_calls": calls})
+        return cls(id=id, kind="scripted", replies=wire)
 
     def to_wire(self) -> dict[str, Any]:
         out: dict[str, Any] = {"id": self.id, "kind": self.kind}
+        if self.replies:
+            out["replies"] = self.replies
         if self.base_url is not None:
             out["base_url"] = self.base_url
         if self.api_key is not None:

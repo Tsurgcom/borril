@@ -15,7 +15,7 @@ use borril_kernel::{
 };
 use borril_providers::{
     AnthropicConfig, AnthropicMessagesProvider, ModelPricing, ModelProvider, OpenAiCompatConfig,
-    OpenAiCompatProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
+    OpenAiCompatProvider, OpenAiResponsesConfig, OpenAiResponsesProvider, ScriptedProvider,
 };
 use borril_runtime::skills::{
     Resources, SkillResources, add_resource_hint, skill_resources_from_text,
@@ -1157,10 +1157,59 @@ struct RegisterProviderParams {
     extra_body: serde_json::Map<String, Value>,
     #[serde(default)]
     pricing: HashMap<String, ModelPricing>,
+    #[serde(default)]
+    replies: Vec<ScriptedReply>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScriptedReply {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ScriptedToolCall>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScriptedToolCall {
+    name: String,
+    #[serde(default)]
+    args: Value,
+}
+
+fn scripted_provider(id: &str, replies: Vec<ScriptedReply>) -> Result<ScriptedProvider, RpcError> {
+    if replies.is_empty() {
+        return Err(RpcError::validation(
+            "scripted provider requires at least one reply in `replies`",
+        ));
+    }
+    let mut script = Vec::with_capacity(replies.len());
+    for reply in replies {
+        match (reply.text, reply.tool_calls.is_empty()) {
+            (Some(text), true) => script.push(ScriptedProvider::text(text)),
+            (None, false) => script.push(ScriptedProvider::tool_calls(
+                reply.tool_calls.into_iter().map(|call| {
+                    let args = if call.args.is_null() {
+                        json!({})
+                    } else {
+                        call.args
+                    };
+                    (call.name, args)
+                }),
+            )),
+            _ => {
+                return Err(RpcError::validation(
+                    "each scripted reply needs either `text` or `tool_calls`",
+                ));
+            }
+        }
+    }
+    Ok(ScriptedProvider::new(id, script))
 }
 
 async fn handle_register_provider(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let p: RegisterProviderParams =
+    let mut p: RegisterProviderParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
 
     let resolved_key = match (p.api_key, p.api_key_env) {
@@ -1264,9 +1313,13 @@ async fn handle_register_provider(state: &DaemonState, params: Value) -> Result<
             let base = cfg.base_url.clone();
             (Arc::new(OpenAiCompatProvider::new(cfg)), Some(base))
         }
+        "scripted" => (
+            Arc::new(scripted_provider(&p.id, std::mem::take(&mut p.replies))?),
+            None,
+        ),
         other => {
             return Err(RpcError::invalid_params(format!(
-                "unknown provider kind '{other}' (expected anthropic, openai, openai_responses, openai_chat, gemini, deepseek, openrouter, llama_cpp, ollama, or openai_compat)"
+                "unknown provider kind '{other}' (expected anthropic, openai, openai_responses, openai_chat, gemini, deepseek, openrouter, llama_cpp, ollama, openai_compat, or scripted)"
             )));
         }
     };

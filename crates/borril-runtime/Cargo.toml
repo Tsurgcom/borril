@@ -29,5 +29,9 @@ tracing = "0.1"
 uuid.workspace = true
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 
+[[example]]
+name = "minimal"
+test = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

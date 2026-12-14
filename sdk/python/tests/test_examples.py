@@ -107,6 +107,26 @@ class TestExamplesRun(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Tokyo is sunnier.", out)
         self.assertIn("Bring sunglasses.", out)
 
+    async def test_minimal_agent_runs_offline_without_a_key(self) -> None:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}
+        env.update(BORRILD_BIN=str(BORRILD_BIN), NO_COLOR="1")
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(EXAMPLES / "00_minimal_agent.py"),
+            cwd=REPO_ROOT,
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), 60)
+        output = out.decode()
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertEqual(output.count('get_weather(city="Paris")'), 1, output)
+        self.assertIn('"condition": "sunny"', output)
+        self.assertIn("Tokyo: sunny", output)
+        self.assertIn("sunglasses", output)
+
     async def test_release_notes_reads_git_and_offers_the_skill(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
