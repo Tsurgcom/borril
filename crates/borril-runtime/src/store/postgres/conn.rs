@@ -162,9 +162,9 @@ impl RustlsConnector {
         }
         let config = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
             .with_safe_default_protocol_versions()
-                .map_err(|e| StoreError::Db(format!("TLS setup failed: {e}")))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            .map_err(|e| StoreError::Db(format!("TLS setup failed: {e}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         Ok(Self(Arc::new(config)))
     }
 }
@@ -252,9 +252,8 @@ pub(super) async fn connect(
         .connect(target.tls.clone())
         .await
         .map_err(|e| match map_pg_err(e) {
-            StoreError::Busy(m) | StoreError::Db(m) => {
-                StoreError::Busy(format!("cannot connect to PostgreSQL: {m}"))
-            }
+            StoreError::Busy(m) => StoreError::Busy(format!("cannot connect to PostgreSQL: {m}")),
+            StoreError::Db(m) => StoreError::Db(format!("cannot connect to PostgreSQL: {m}")),
             other => other,
         })?;
     let driver = tokio::spawn(async move {
@@ -323,13 +322,17 @@ impl std::ops::Deref for PooledClient<'_> {
     type Target = Client;
 
     fn deref(&self) -> &Client {
-        self.client.as_ref().expect("pooled client is present until drop")
+        self.client
+            .as_ref()
+            .expect("pooled client is present until drop")
     }
 }
 
 impl std::ops::DerefMut for PooledClient<'_> {
     fn deref_mut(&mut self) -> &mut Client {
-        self.client.as_mut().expect("pooled client is present until drop")
+        self.client
+            .as_mut()
+            .expect("pooled client is present until drop")
     }
 }
 

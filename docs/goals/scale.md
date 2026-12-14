@@ -5,7 +5,7 @@
 One deployment holds many idle agents and many active turns, with known limits.
 
 - Add authenticated workspace principals, per-tenant quotas, worker leases and bounded queues.
-- Add a Postgres store that passes the store conformance suite, first for a single daemon and then for several workers sharing it under store leases.
+- Let several workers share the Postgres store under store leases. A single daemon on Postgres is done.
 - Bound per-instance caches so memory stays flat after idle eviction.
 - Archive old compacted history off the critical path.
 - Add backup and restore, audit events and operations runbooks.

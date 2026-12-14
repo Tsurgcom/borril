@@ -26,5 +26,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 uuid.workspace = true
 
 [dev-dependencies]
+borril-runtime = { path = "../borril-runtime", features = ["otel", "conformance"] }
 tokio = { workspace = true, features = ["test-util", "process"] }
 wat = "1.264"

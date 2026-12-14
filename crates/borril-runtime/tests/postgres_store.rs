@@ -7,13 +7,13 @@ use borril_kernel::{
     EntryMetadata, Envelope, FrameEntry, FrameEntryKind, HostEvent, InstanceId, SenderRef,
     TokenUsage, TurnOutcome,
 };
+use borril_runtime::store::conformance::{ConformanceBackend, run_conformance};
 use borril_runtime::{
     ArtifactRecord, BorrilStore, PostgresStore, Schedule, ScheduleCreator, ScheduleKind,
     StoreError, VaultEntry,
 };
-use serde_json::json;
-use borril_runtime::store::conformance::{ConformanceBackend, run_conformance};
 use pg_support::PgSchema;
+use serde_json::json;
 
 struct Postgres(String);
 
@@ -85,7 +85,7 @@ async fn concurrent_claims_from_two_handles_lease_an_instance_once() {
     let schema = PgSchema::new(&url);
     let (a, b) = (schema.open().await, schema.open().await);
     for round in 0..20u64 {
-        let id = InstanceId::new("assistant", &format!("race{round}"));
+        let id = InstanceId::new("assistant", format!("race{round}"));
         let (ra, rb) = tokio::join!(
             a.claim_and_hydrate(&id, "boot-a", 60_000, 1_000),
             b.claim_and_hydrate(&id, "boot-b", 60_000, 1_000),
@@ -105,16 +105,41 @@ async fn a_stale_fence_cannot_commit_after_another_handle_takes_over() {
     let schema = PgSchema::new(&url);
     let (a, b) = (schema.open().await, schema.open().await);
     let id = InstanceId::new("assistant", "stale");
-    let old = a.claim_and_hydrate(&id, "boot-a", 100, 1_000).await.unwrap();
-    let new = b.claim_and_hydrate(&id, "boot-b", 60_000, 5_000).await.unwrap();
-    assert!(new.fence > old.fence);
-    let stale = a
-        .append_frame_fenced(&id, old.fence, &[user_entry(1, "t1")], &[], None, 60_000, 6_000)
-        .await;
-    assert!(matches!(stale, Err(StoreError::FenceLost { .. })), "{stale:?}");
-    b.append_frame_fenced(&id, new.fence, &[user_entry(1, "t1")], &[], None, 60_000, 6_000)
+    let old = a
+        .claim_and_hydrate(&id, "boot-a", 100, 1_000)
         .await
         .unwrap();
+    let new = b
+        .claim_and_hydrate(&id, "boot-b", 60_000, 5_000)
+        .await
+        .unwrap();
+    assert!(new.fence > old.fence);
+    let stale = a
+        .append_frame_fenced(
+            &id,
+            old.fence,
+            &[user_entry(1, "t1")],
+            &[],
+            None,
+            60_000,
+            6_000,
+        )
+        .await;
+    assert!(
+        matches!(stale, Err(StoreError::FenceLost { .. })),
+        "{stale:?}"
+    );
+    b.append_frame_fenced(
+        &id,
+        new.fence,
+        &[user_entry(1, "t1")],
+        &[],
+        None,
+        60_000,
+        6_000,
+    )
+    .await
+    .unwrap();
     assert_eq!(b.list_frame_entries(&id, 0, 10).await.unwrap().len(), 1);
 }
 
@@ -126,7 +151,10 @@ async fn concurrent_pops_never_claim_the_same_message_twice() {
     let schema = PgSchema::new(&url);
     let (a, b) = (schema.open().await, schema.open().await);
     let id = InstanceId::new("assistant", "pops");
-    let lease = a.claim_and_hydrate(&id, "boot", 60_000, 1_000).await.unwrap();
+    let lease = a
+        .claim_and_hydrate(&id, "boot", 60_000, 1_000)
+        .await
+        .unwrap();
     for n in 0..40 {
         a.enqueue_mailbox(&id, &envelope(&format!("t{n}"), 1_000 + n), None)
             .await
@@ -221,8 +249,11 @@ async fn event_cursors_never_appear_out_of_order_under_concurrent_writers() {
     for w in 0..writers {
         let store = schema.open().await;
         tasks.push(tokio::spawn(async move {
-            let id = InstanceId::new("assistant", &format!("w{w}"));
-            let lease = store.claim_and_hydrate(&id, "boot", 600_000, 1_000).await.unwrap();
+            let id = InstanceId::new("assistant", format!("w{w}"));
+            let lease = store
+                .claim_and_hydrate(&id, "boot", 600_000, 1_000)
+                .await
+                .unwrap();
             for n in 0..turns {
                 let turn = format!("turn_proactive_{w}_{n}");
                 store
@@ -270,11 +301,22 @@ async fn writes_racing_a_deletion_leave_no_rows() {
     let schema = PgSchema::new(&url);
     let (a, b) = (schema.open().await, schema.open().await);
     for round in 0..10 {
-        let id = InstanceId::new("assistant", &format!("doomed{round}"));
-        let lease = a.claim_and_hydrate(&id, "boot", 60_000, 1_000).await.unwrap();
-        a.append_frame_fenced(&id, lease.fence, &[user_entry(1, "t1")], &[], None, 60_000, 1_000)
+        let id = InstanceId::new("assistant", format!("doomed{round}"));
+        let lease = a
+            .claim_and_hydrate(&id, "boot", 60_000, 1_000)
             .await
             .unwrap();
+        a.append_frame_fenced(
+            &id,
+            lease.fence,
+            &[user_entry(1, "t1")],
+            &[],
+            None,
+            60_000,
+            1_000,
+        )
+        .await
+        .unwrap();
         a.release_lease_fenced(&id, lease.fence, "hibernated", 1_100)
             .await
             .unwrap();
@@ -377,11 +419,18 @@ async fn a_second_owner_is_refused_and_errors_hide_the_password() {
     drop(again);
 
     let secret = "hunter2-not-the-password";
-    let bad = match url.split_once("://").and_then(|(_, rest)| rest.split_once('@')) {
+    let bad = match url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('@'))
+    {
         Some((_, host)) => format!("postgres://borril:{secret}@{host}"),
         None => return,
     };
-    let error = PostgresStore::connect(&bad).await.err().unwrap().to_string();
+    let error = PostgresStore::connect(&bad)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
     assert!(!error.contains(secret), "{error}");
     let unreachable = format!("postgres://borril:{secret}@127.0.0.1:1/none?connect_timeout=2");
     let error = PostgresStore::connect(&unreachable)

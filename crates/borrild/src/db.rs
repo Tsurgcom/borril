@@ -22,6 +22,7 @@ pub struct OpenStore {
     /// The opened store.
     pub store: Arc<dyn BorrilStore>,
     _lock: Option<ExclusiveFileLock>,
+    _owner: Option<OwnerWatchdog>,
 }
 
 impl StoreLocation {
@@ -88,23 +89,60 @@ impl StoreLocation {
     ///
     /// Returns an error when another daemon holds the store, when it can't be opened, or when
     /// this build has no backend for the location.
-    pub fn open(&self) -> Result<OpenStore, Box<dyn std::error::Error>> {
+    pub async fn open(&self) -> Result<OpenStore, Box<dyn std::error::Error>> {
         match self {
             Self::Memory => Ok(OpenStore {
                 store: Arc::new(SqliteStore::open_in_memory()?),
                 _lock: None,
+                _owner: None,
             }),
             Self::Sqlite(path) => {
                 let lock = acquire_db_lock(path)?;
                 Ok(OpenStore {
                     store: Arc::new(SqliteStore::open_file(path)?),
                     _lock: Some(lock),
+                    _owner: None,
                 })
             }
-            Self::Postgres(_) => {
-                Err(format!("{self}: this borrild has no PostgreSQL support").into())
+            #[cfg(feature = "postgres")]
+            Self::Postgres(url) => {
+                let store = borril_runtime::PostgresStore::connect(url)
+                    .await
+                    .map_err(|e| format!("{self}: {e}"))?;
+                let lock = store.lock_exclusive().await.map_err(|e| match e {
+                    borril_runtime::StoreError::AlreadyLeased { .. } => {
+                        format!("{self}: another borrild is using this database schema")
+                    }
+                    other => format!("{self}: {other}"),
+                })?;
+                let shown = self.to_string();
+                let watchdog = tokio::spawn(async move {
+                    lock.lost().await;
+                    tracing::error!(
+                        "{shown}: lost the connection that holds this daemon's claim on the store"
+                    );
+                    std::process::exit(1);
+                });
+                Ok(OpenStore {
+                    store: Arc::new(store),
+                    _lock: None,
+                    _owner: Some(OwnerWatchdog(watchdog)),
+                })
             }
+            #[cfg(not(feature = "postgres"))]
+            Self::Postgres(_) => Err(format!(
+                "{self}: this borrild was built without PostgreSQL support (cargo feature `postgres`)"
+            )
+            .into()),
         }
+    }
+}
+
+struct OwnerWatchdog(tokio::task::JoinHandle<()>);
+
+impl Drop for OwnerWatchdog {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -206,12 +244,59 @@ mod tests {
         assert_eq!(shown("postgres://a:b:c@d@host"), "postgres://a:***@host");
     }
 
-    #[test]
-    fn a_postgres_location_is_refused_and_needs_a_sandbox_root() {
+    #[cfg(not(feature = "postgres"))]
+    #[tokio::test]
+    async fn a_postgres_location_is_refused_without_the_feature() {
         let location = StoreLocation::Postgres("postgres://app:s3cr3t@db/borril".into());
-        let error = location.open().err().unwrap().to_string();
+        let error = location.open().await.err().unwrap().to_string();
         assert!(error.contains("PostgreSQL"));
         assert!(!error.contains("s3cr3t"));
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_postgres_location_opens_once_and_hides_its_password() {
+        let Ok(url) = std::env::var("BORRIL_TEST_POSTGRES_URL") else {
+            eprintln!("skipped: BORRIL_TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let schema = format!("borrild_t_{}", uuid::Uuid::new_v4().simple());
+        let _created = borril_runtime::PostgresStore::connect_with_options(
+            &url,
+            borril_runtime::PostgresOptions {
+                schema: Some(schema.clone()),
+                max_connections: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let scoped = format!("{url}{separator}options=-c%20search_path%3D{schema}");
+        let location = StoreLocation::parse(&scoped).unwrap();
+        let opened = location.open().await.unwrap();
+        let again = location.open().await.err().unwrap().to_string();
+        assert!(again.contains("another borrild"), "{again}");
+        drop(opened);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let reopened = location.open().await.unwrap();
+        drop(reopened);
+
+        let secret = "hunter2-not-the-password";
+        if let Some((_, host)) = url.split_once('@') {
+            let wrong =
+                StoreLocation::parse(&format!("postgres://borril:{secret}@{host}")).unwrap();
+            let error = wrong.open().await.err().unwrap().to_string();
+            assert!(!error.contains(secret), "{error}");
+            assert!(error.contains("***"), "{error}");
+        }
+        borril_runtime::store::postgres::drop_schema(&url, &schema)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn a_postgres_location_hides_its_password_and_needs_a_sandbox_root() {
+        let location = StoreLocation::Postgres("postgres://app:s3cr3t@db/borril".into());
         assert!(!format!("{location:?}").contains("s3cr3t"));
         assert!(location.default_sandbox_root().is_err());
         assert_eq!(

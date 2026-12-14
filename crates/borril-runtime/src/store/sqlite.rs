@@ -716,7 +716,8 @@ pub(super) fn interrupted_tool_outcome() -> TurnOutcome {
     }
 }
 
-pub(super) const SUBAGENT_COLUMNS: &str = "subagent_id, template_id, parent_id, root_id, parent_turn_id,
+pub(super) const SUBAGENT_COLUMNS: &str =
+    "subagent_id, template_id, parent_id, root_id, parent_turn_id,
      parent_call_id, depth, port_id, task_json, warm_fork, allowed_tools_json, max_steps,
      max_depth, prompt_cache_key, seed_seq, status, outcome_json, runs, created_at_ms,
      updated_at_ms";
@@ -1208,7 +1209,8 @@ fn insert_outbox_events(
     Ok(())
 }
 
-pub(super) const MODEL_CALL_EVENTS: &str = "('model_call', 'subagent_model_call', 'proactive_check')";
+pub(super) const MODEL_CALL_EVENTS: &str =
+    "('model_call', 'subagent_model_call', 'proactive_check')";
 
 fn query_last_model_call(
     conn: &Connection,

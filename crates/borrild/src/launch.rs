@@ -22,7 +22,7 @@ pub struct DaemonOptions {
     pub parent_pid: Option<u32>,
     /// Unix socket to listen on.
     pub socket_path: Option<PathBuf>,
-    /// `--db` value: a path, `sqlite://PATH` or `:memory:`.
+    /// `--db` value: a path, `sqlite://PATH`, `:memory:` or a `postgres://` URL.
     pub db: String,
     /// File that OpenTelemetry spans are written to.
     pub otel_file: Option<PathBuf>,
@@ -59,7 +59,7 @@ impl Default for DaemonOptions {
 }
 
 /// The usage line `borrild --help` prints.
-pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--sandbox-root DIR] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json]";
+pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--sandbox-root DIR] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json]";
 
 impl DaemonOptions {
     /// Parses `borrild`'s flags, without the program name.
@@ -225,7 +225,7 @@ pub async fn launch(opts: DaemonOptions) -> Result<Launched, Box<dyn std::error:
     } = opts;
     daemon_cfg.wasm_limits.validate()?;
     let db = StoreLocation::parse(&db)?;
-    let opened = db.open()?;
+    let opened = db.open().await?;
     let store = opened.store.clone();
     let builtin_provider_ids: HashSet<String> = ModelCatalog::with_builtin_defaults()
         .providers()

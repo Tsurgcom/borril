@@ -20,6 +20,12 @@ Every method of the store trait is required: none has a default body. A backend 
 
 Defaults that returned empty lists, `false` or success let a new backend compile while it silently skipped schedules, recovery and deletion, and test wrappers that delegated to SQLite skipped them the same way. A missing method is a compile error, and a stubbed one fails the suite, because every check asserts what was stored rather than that a call succeeded. A suite written against SQLite's tables would pass only SQLite, so the checks use nothing but the trait.
 
+## Postgres keeps the fence in row locks
+
+The Postgres store runs each method in one READ COMMITTED transaction. A fenced write first locks its instance row with `SELECT … FOR UPDATE`, checks the fence and lifecycle under that lock, and commits its writes before releasing it. A claim inserts the row if it is missing and then takes the same lock. Writes for a turn take a shared lock on the row and check that the instance isn't being deleted, so a deletion either waits for them or they see it and write nothing. Deletion and subagent discards lock every row in the tree, recomputing it until it stops growing. Schedules and idle compactions are claimed with `FOR UPDATE SKIP LOCKED` in the same transaction that records the dispatch, so each fire count is handed out once. Durable events take a transaction advisory lock before they get a cursor from a sequence, so cursors become visible in the order they were assigned and a reader paging by cursor never skips one that commits late. One daemon holds a session advisory lock per schema and exits if the connection holding it closes.
+
+SQLite serialises every write behind one connection, and a straight port of its read-then-write steps to a pooled Postgres would race. Row locks keep the same fence and exactly-once rules without SERIALIZABLE retry loops, and they still hold when several workers share the database later. Instance updates write the lease, core profile and host-truth baseline only when they change, and per-turn rows are appended, so a turn's writes do not grow with history. NUL bytes, which Postgres text rejects, are kept in artifacts by storing them as bytes and replaced with U+FFFD in recall entries and summaries.
+
 ## One instance per user or scope, as a virtual actor
 
 An agent instance is identified by template and key, and serves exactly one user or scope. Instances are loaded on demand and hibernate to zero memory when idle. Chats, tool waits, approvals and subagents all use the same primitive: suspend, persist and resume.

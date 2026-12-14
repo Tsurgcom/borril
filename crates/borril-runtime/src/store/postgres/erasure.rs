@@ -12,8 +12,8 @@ use super::{
     vault_from_row,
 };
 use crate::store::{
-    DurableEventRecord, ExportedInstanceState, ExportedMessage, ExportedSubagent,
-    InstanceDeletion, InstanceExport, StoreError, SubagentRecord,
+    DurableEventRecord, ExportedInstanceState, ExportedMessage, ExportedSubagent, InstanceDeletion,
+    InstanceExport, StoreError, SubagentRecord,
 };
 
 const INSTANCE_IDS_WITH_KEY: &str = "SELECT id FROM (
@@ -100,10 +100,7 @@ pub(super) fn parse_ids(ids: Vec<String>) -> Vec<InstanceId> {
         .collect()
 }
 
-async fn lifecycle_for_write(
-    tx: &Transaction<'_>,
-    instance_id: &str,
-) -> Result<bool, StoreError> {
+async fn lifecycle_for_write(tx: &Transaction<'_>, instance_id: &str) -> Result<bool, StoreError> {
     let row = tx
         .query_opt(
             "SELECT lifecycle FROM instances WHERE instance_id = $1 FOR SHARE",
@@ -489,7 +486,9 @@ fn export_one<'a, C: GenericClient + Sync>(
             .collect::<Result<Vec<_>, _>>()?;
         let traces = client
             .query(
-                &format!("SELECT {TRACE_COLUMNS} FROM traces WHERE instance_id = $1 ORDER BY id ASC"),
+                &format!(
+                    "SELECT {TRACE_COLUMNS} FROM traces WHERE instance_id = $1 ORDER BY id ASC"
+                ),
                 &[&id],
             )
             .await

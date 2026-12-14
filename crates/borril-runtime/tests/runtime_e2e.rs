@@ -1321,9 +1321,7 @@ mod on_postgres {
     }
 }
 
-async fn concurrent_cold_hydration_and_idempotent_dispatch_never_fail(
-    store: Arc<dyn BorrilStore>,
-) {
+async fn concurrent_cold_hydration_and_idempotent_dispatch_never_fail(store: Arc<dyn BorrilStore>) {
     let scripts: Vec<Vec<ProviderEvent>> = (0..8)
         .map(|i| {
             vec![

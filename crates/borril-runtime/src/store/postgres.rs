@@ -1302,9 +1302,7 @@ impl BorrilStore for PostgresStore {
         now_ms: u64,
     ) -> Result<(), StoreError> {
         let id_str = instance_id.canonical();
-        let baseline_json = host_truth_baseline
-            .map(serde_json::to_string)
-            .transpose()?;
+        let baseline_json = host_truth_baseline.map(serde_json::to_string).transpose()?;
         let last_message_at_ms = entries
             .iter()
             .filter(|e| matches!(e.kind, FrameEntryKind::UserInput { .. }))
@@ -3291,10 +3289,7 @@ impl BorrilStore for PostgresStore {
             jobs.push((frame_entries_deleted, sql, vals));
         }
         for (counter, sql, vals) in jobs {
-            *counter = tx
-                .execute(&sql, &params(&vals))
-                .await
-                .map_err(map_pg_err)?;
+            *counter = tx.execute(&sql, &params(&vals)).await.map_err(map_pg_err)?;
         }
         tx.commit().await.map_err(map_pg_err)?;
         Ok(stats)
@@ -3340,10 +3335,7 @@ pub async fn wal_position(url: &str) -> Result<u64, StoreError> {
     let target = conn::parse_target(url, None)?;
     let (client, driver) = conn::connect(&target).await?;
     let result = client
-        .query_one(
-            "SELECT (pg_current_wal_lsn() - '0/0'::pg_lsn)::bigint",
-            &[],
-        )
+        .query_one("SELECT (pg_current_wal_lsn() - '0/0'::pg_lsn)::bigint", &[])
         .await
         .map(|row| u64_of(row.get(0)))
         .map_err(map_pg_err);
