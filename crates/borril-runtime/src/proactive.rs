@@ -1,13 +1,15 @@
 use crate::actor::{ActorCommand, now_epoch_ms};
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
-use crate::store::{DueSchedule, Schedule, ScheduleCreator, ScheduleKind, StoreError};
+use crate::store::{DueSchedule, Schedule, ScheduleCreator, ScheduleKind, StoreError, TraceRecord};
 use crate::stream::FenceScrubber;
 use borril_kernel::{
     ClockTime, Envelope, HostEvent, InstanceId, PendingInteraction, ProactiveSettings,
     ProjectedRequest, SenderRef, TemplateSpec, TokenUsage, TurnOutcome, ZoneOffset,
     render_message_stamp,
 };
-use borril_providers::{CacheRetention, ModelProvider, ProviderEvent, SessionConfig};
+use borril_providers::{
+    CacheRetention, ModelProvider, PricingRegistry, ProviderEvent, SessionConfig,
+};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -192,6 +194,7 @@ pub struct ProactiveRequest {
     pub(crate) request: ProjectedRequest,
     pub(crate) provider: Arc<dyn ModelProvider>,
     pub(crate) model: String,
+    pub(crate) pricing: Arc<PricingRegistry>,
     pub(crate) prompt_cache_key: String,
     pub(crate) cancel: CancellationToken,
 }
@@ -353,6 +356,21 @@ pub(crate) fn proactive_schedule_record(
     }
 }
 
+pub(crate) struct ProactiveInFlight {
+    inner: Arc<RuntimeInner>,
+    schedule_id: String,
+}
+
+impl Drop for ProactiveInFlight {
+    fn drop(&mut self) {
+        self.inner
+            .proactive_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.schedule_id);
+    }
+}
+
 impl RuntimeInner {
     pub(crate) async fn arm_proactive(&self, instance_id: &InstanceId, template: &TemplateSpec) {
         let Some(settings) = template.time.proactive.as_ref() else {
@@ -372,18 +390,18 @@ impl RuntimeInner {
         let _ = self.proactive_events.send(event);
     }
 
-    pub(crate) fn try_begin_proactive(&self, schedule_id: &str) -> bool {
+    pub(crate) fn try_begin_proactive(
+        self: &Arc<Self>,
+        schedule_id: &str,
+    ) -> Option<ProactiveInFlight> {
         self.proactive_in_flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(schedule_id.to_string())
-    }
-
-    pub(crate) fn end_proactive(&self, schedule_id: &str) {
-        self.proactive_in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(schedule_id);
+            .then(|| ProactiveInFlight {
+                inner: self.clone(),
+                schedule_id: schedule_id.to_string(),
+            })
     }
 
     pub(crate) async fn deliver_proactive_firing(
@@ -391,9 +409,9 @@ impl RuntimeInner {
         firing: DueSchedule,
         now_ms: u64,
     ) {
-        if !self.try_begin_proactive(&firing.schedule_id) {
+        let Some(in_flight) = self.try_begin_proactive(&firing.schedule_id) else {
             return;
-        }
+        };
         let inner = self.clone();
         self.spawn_background_task(async move {
             let dispatch_id = format!(
@@ -411,7 +429,7 @@ impl RuntimeInner {
             {
                 tracing::warn!(%error, schedule_id = %firing.schedule_id, "proactive firing not acknowledged");
             }
-            inner.end_proactive(&firing.schedule_id);
+            drop(in_flight);
             inner.publish_proactive(ProactiveEvent::Checked {
                 instance_id: firing.instance_id,
                 outcome,
@@ -536,11 +554,44 @@ impl RuntimeInner {
         };
         let cancel = request.cancel.clone();
         let _done = cancel.clone().drop_guard();
+        let provider_id = request.provider.id().to_string();
+        let model = request.model.clone();
+        let pricing = request.pricing.clone();
+        let started = std::time::Instant::now();
         let (text, usage, called_tools) = match stream_decision(*request).await {
             Ok(Some(result)) => result,
             Ok(None) => return skipped(ProactiveSkip::Busy),
             Err(error) => return ProactiveOutcome::Failed { error },
         };
+        let cost = pricing.calculate(&provider_id, &model, &usage);
+        let check_turn_id = format!("proactive_check_{now_ms}");
+        let trace = TraceRecord {
+            id: 0,
+            instance_id: instance_id.canonical(),
+            turn_id: check_turn_id.clone(),
+            root_turn_id: check_turn_id,
+            step_index: 0,
+            event_type: "proactive_check".into(),
+            provider: Some(provider_id),
+            model: Some(model),
+            tokens_in: usage.input_tokens,
+            tokens_cached: usage.cached_read_tokens,
+            tokens_cache_write: usage.cache_write_tokens,
+            tokens_out: usage.output_tokens,
+            tokens_reasoning: usage.reasoning_tokens,
+            cost_microdollars: cost.cost_microdollars,
+            latency_ms: started.elapsed().as_millis() as u64,
+            payload: json!({
+                "cost_usd": cost.total_usd,
+                "cache_savings_usd": cost.cache_savings_usd,
+                "pricing_known": cost.pricing_known,
+                "called_tools": called_tools,
+            }),
+            created_at_ms: now_epoch_ms(),
+        };
+        if let Err(error) = self.store.append_trace(&trace).await {
+            tracing::warn!(%error, instance_id = %instance_id.canonical(), "proactive check trace not recorded");
+        }
         let decision = if called_tools {
             Decision::Malformed
         } else {
@@ -618,6 +669,7 @@ async fn stream_decision(
         model,
         prompt_cache_key,
         cancel,
+        ..
     } = request;
     let mut session = provider
         .open_session(SessionConfig {
@@ -749,11 +801,11 @@ impl BorrilRuntime {
             ));
         }
         let schedule_id = proactive_schedule_id(instance_id);
-        if !inner.try_begin_proactive(&schedule_id) {
+        let Some(in_flight) = inner.try_begin_proactive(&schedule_id) else {
             return Ok(ProactiveOutcome::Skipped {
                 reason: ProactiveSkip::Busy,
             });
-        }
+        };
         let dispatch_id = format!(
             "{PROACTIVE_SCHEDULE_PREFIX}{}:host_{}",
             instance_id.canonical(),
@@ -762,7 +814,7 @@ impl BorrilRuntime {
         let outcome = inner
             .run_proactive_check(instance_id, now_ms, dispatch_id, false)
             .await;
-        inner.end_proactive(&schedule_id);
+        drop(in_flight);
         inner.publish_proactive(ProactiveEvent::Checked {
             instance_id: instance_id.clone(),
             outcome: outcome.clone(),

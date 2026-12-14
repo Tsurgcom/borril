@@ -1,12 +1,14 @@
 use async_trait::async_trait;
 use borril_kernel::{
-    ActiveHours, ConcurrencyClass, FrameEntryKind, HostEvent, InstanceId, ProactiveSettings,
-    StopReason, TimeSettings, TokenUsage, ToolExecutionOutcome, ToolSpec, TrustLevel, TurnOutcome,
+    ActiveHours, ConcurrencyClass, Envelope, FrameEntryKind, HostEvent, InstanceId,
+    ProactiveSettings, SenderRef, StopReason, TimeSettings, TokenUsage, ToolExecutionOutcome,
+    ToolSpec, TrustLevel, TurnOutcome,
 };
 use borril_providers::{ProviderError, ProviderEvent, ScriptedProvider};
 use borril_runtime::{
-    ActorContext, AgentDef, BorrilRuntime, BorrilStore, ProactiveEvent, ProactiveOutcome,
-    ProactiveSkip, ProactiveSubscription, ScheduleAt, SqliteStore, ToolHandler, is_proactive_turn,
+    ActorContext, AgentDef, BorrilRuntime, BorrilStore, MetricsQuery, ProactiveEvent,
+    ProactiveOutcome, ProactiveSkip, ProactiveSubscription, RetentionPolicy, Schedule, ScheduleAt,
+    ScheduleCreator, ScheduleKind, SqliteStore, ToolHandler, TraceQuery, is_proactive_turn,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -332,6 +334,25 @@ async fn declining_leaves_history_and_later_requests_unchanged() {
         rt.events_since(&id, 0, 1_000).await.unwrap().len(),
         events_before
     );
+    let checks = rt
+        .query_traces(&TraceQuery {
+            instance_id: Some(id.canonical()),
+            event_type: Some("proactive_check".into()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0].tokens_in, 100);
+    let metrics = rt
+        .metrics_summary(&MetricsQuery {
+            instance_id: Some(id.canonical()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(metrics.total_calls, 3);
 
     session.run("Are you there?").await.unwrap();
     let requests = provider.seen_requests();
@@ -861,4 +882,65 @@ async fn failed_one_off_schedules_retry_with_backoff_then_give_up() {
     }
     assert!(session.schedules().await.unwrap().is_empty());
     assert_eq!(rt.sweep_schedules_at(fire_at + DAY_MS).await, 0);
+}
+
+#[tokio::test]
+async fn gc_keeps_a_fired_one_off_schedule_until_its_turn_leaves_the_mailbox() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let id = InstanceId::new("assistant", "kim");
+    let now = now_ms();
+    store
+        .create_schedule(
+            &Schedule {
+                schedule_id: "sched_gc".into(),
+                instance_id: id.canonical(),
+                kind: ScheduleKind::Once,
+                next_fire_at_ms: Some(now),
+                interval_ms: None,
+                port_id: "default".into(),
+                message: json!({ "message": "ping" }),
+                created_by: ScheduleCreator::Host,
+                fire_count: 0,
+                last_dispatch_id: None,
+                cancelled_at_ms: None,
+                created_at_ms: now - DAY_MS,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let firing = store.take_due_schedules(now, 8).await.unwrap().remove(0);
+    store
+        .enqueue_mailbox(
+            &id,
+            &Envelope {
+                turn_id: "turn_sched_gc".into(),
+                port_id: "default".into(),
+                sender: SenderRef::Host,
+                payload: json!({ "message": "ping" }),
+                attachments: Vec::new(),
+                host_truth: None,
+                timestamp_ms: now,
+            },
+            Some(&firing.dispatch_id),
+        )
+        .await
+        .unwrap();
+    store
+        .ack_schedule_dispatch(&firing.schedule_id, &firing.dispatch_id)
+        .await
+        .unwrap();
+    let policy = RetentionPolicy {
+        older_than_ms: Some(now),
+        instance_id: None,
+        prune_artifacts: false,
+        prune_traces: false,
+        prune_durable_events: false,
+        prune_done_mailbox: false,
+        prune_compacted_frames: false,
+        prune_finished_schedules: true,
+    };
+    assert_eq!(store.gc(&policy).await.unwrap().schedules_deleted, 0);
+    assert!(store.get_schedule("sched_gc").await.unwrap().is_some());
 }

@@ -837,7 +837,7 @@ fn query_instance_metrics(conn: &Connection, id_str: &str) -> Result<MetricsSumm
                     COALESCE(AVG(latency_ms), 0.0),
                     COALESCE(SUM(cost_microdollars), 0)
              FROM traces
-             WHERE instance_id = ?1 AND event_type IN ('model_call', 'subagent_model_call')",
+             WHERE instance_id = ?1 AND event_type IN ('model_call', 'subagent_model_call', 'proactive_check')",
             params![id_str],
             |r| {
                 Ok((
@@ -2145,8 +2145,9 @@ impl BorrilStore for SqliteStore {
     async fn metrics_summary(&self, query: &MetricsQuery) -> Result<MetricsSummary, StoreError> {
         let q = query.clone();
         self.run_blocking(move |conn| {
-            let mut where_clause =
-                String::from("WHERE event_type IN ('model_call', 'subagent_model_call')");
+            let mut where_clause = String::from(
+                "WHERE event_type IN ('model_call', 'subagent_model_call', 'proactive_check')",
+            );
             let mut vals: Vec<SqlVal> = Vec::new();
             if let Some(ref inst) = q.instance_id {
                 vals.push(SqlVal::Text(inst.clone()));
@@ -3361,7 +3362,13 @@ impl BorrilStore for SqliteStore {
             if p.prune_finished_schedules {
                 let (sql, vals) = build_delete(
                     "schedules",
-                    Some("next_fire_at_ms IS NULL AND dispatch_pending = 0"),
+                    Some(
+                        "next_fire_at_ms IS NULL AND dispatch_pending = 0 AND NOT EXISTS (
+                             SELECT 1 FROM mailbox m
+                             WHERE m.instance_id = schedules.instance_id
+                               AND m.idempotency_key = schedules.last_dispatch_id
+                               AND m.status IN ('queued', 'claimed'))",
+                    ),
                 );
                 stats.schedules_deleted = tx
                     .execute(&sql, rusqlite::params_from_iter(vals))

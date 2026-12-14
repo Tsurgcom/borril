@@ -4338,6 +4338,7 @@ fn proactive_request(
         request,
         provider: handles.provider.clone(),
         model: state.template.model_policy.primary.model.clone(),
+        pricing: handles.pricing.clone(),
         prompt_cache_key: state.id.canonical(),
         cancel,
     }

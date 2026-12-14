@@ -146,6 +146,7 @@ pub(crate) fn retry_for_failed_turn(
             | FailureCode::GuardrailHalted
             | FailureCode::ContentFiltered
             | FailureCode::PoisonMessage
+            | FailureCode::RecoveryRequired
     ) {
         return None;
     }
