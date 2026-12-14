@@ -64,6 +64,23 @@ Capabilities such as a sandbox, a browser or a code runner are reused across man
 
 WebAssembly lets plugins be written in any language and shipped as one file without trusting them with the process. A fresh instance per call means no guest state survives a call or passes between agents, and an idle plugin holds only its compiled code. The modules run in an interpreter, wasmi, rather than a JIT, because plugin tools are short computations and an interpreter keeps the build small and portable. A plugin cannot reach files or the network, so its output depends only on its arguments and the time, nothing untrusted can enter the context through it, and its tools can be trusted. Log lines are rate limited and never reach the model, so a plugin can report what it did without opening a channel into the context. Limits belong to a version instead of changing in place because every agent shares a plugin, and changing them under running turns would make a call's budget depend on when it started.
 
+## Python runs in a pure-Rust interpreter with no host access
+
+The built-in `python` plugin runs short code in Monty, a Python bytecode interpreter written in
+Rust and linked into the host, instead of spawning CPython or loading a native Python library.
+Every call gets a fresh interpreter with no filesystem, environment or network access, and
+sleeps are disabled. Code, execution time, recursion depth, output and concurrency are bounded
+per call, and the result plus printed output come back to the model.
+
+Most calculations an agent asks for need no shell, files or packages, and starting CPython or
+bubblewrap for `2 + 2` costs latency and memory. A pure-Rust interpreter keeps the daemon
+self-contained, starts in microseconds and cannot reach the host even if the model writes a
+file path or imports `os`. Native shared libraries are not an option: they share the daemon's
+address space and privileges, and the design forbids loading them at run time. Memory is left
+to the daemon's deployment limits rather than a per-call ceiling, because Monty's hard memory
+bound needs a worker process and global allocator; code that needs those guarantees, files or
+third-party packages uses the `sandbox` plugin.
+
 ## Sandboxed commands run under limits and workspaces expire
 
 Each sandboxed command runs under resource limits on CPU time, memory, processes, file size and open files, set with `ulimit` inside the sandbox before the command starts, and in a cgroup of its own when the host delegates one. A command that can't get its limits doesn't run. A workspace has a size quota that the file tools enforce and `bash` reports, and a workspace unused for a set time is removed by a periodic sweep. Every call holds a shared lock on a lease file beside the workspace, and the sweep removes a workspace only while holding that lock exclusively.

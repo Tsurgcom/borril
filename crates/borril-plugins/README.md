@@ -22,12 +22,57 @@ name, for example `Agent(plugins=["sandbox"])` in Python.
 
 ## Plugins
 
+- `python` ([`PythonPlugin`]): a lightweight sandboxed Python interpreter for calculations,
+  data processing and short scripts, with no filesystem, network or host access. See
+  [The Python interpreter](#the-python-interpreter).
 - `sandbox` ([`SandboxPlugin`]): a private workspace per agent instance, with `read_file`,
   `write_file`, `edit_file`, `list_files`, and `bash` running inside
   [bubblewrap](https://github.com/containers/bubblewrap) under resource limits. Needs `bwrap`
   installed and unprivileged user namespaces. See [The sandbox](#the-sandbox).
 - WebAssembly plugins ([`WasmPlugin`], cargo feature `wasm`, on by default): tools written in
   any language that compiles to WebAssembly, loaded from a `.wasm` file. See below.
+
+## The Python interpreter
+
+`python` ([`PythonPlugin`]) runs code on every call in a fresh
+[Monty](https://github.com/pydantic/monty) bytecode interpreter, written in Rust and linked into
+the host. It needs no CPython, native library, container or bubblewrap, and starts in
+microseconds. Each call has no filesystem, environment or network access; imports of modules
+outside the built-in standard library subset fail, filesystem and environment functions raise
+`NotImplementedError`, and nothing persists between calls. The subset includes `math`,
+`statistics`, `decimal`, `json`, `re`, `datetime`, `collections`, `itertools`, `functools`,
+`hashlib`, `base64`, `csv`, `tomllib`, `copy`, `bisect`, `random`, `time`, `unicodedata`,
+`typing` and `dataclasses`. Sleeps return immediately.
+
+The tool takes `code` and returns `{"result": ..., "output": ...}`. `output` is everything
+`print` wrote, in order, and `result` is the value of the final expression converted with
+Python's `str()` rules, or `null` when it is `None`. Python exceptions and resource-limit
+violations come back as tool errors with the traceback and any output produced before the
+error. Output is trusted, since it depends only on the code and the clock.
+
+### Python limits
+
+[`PythonLimits`] bounds every call. `borrild` applies its defaults to the built-in `python`
+plugin, and the `--python-*` flags below configure them for the whole daemon.
+
+| Limit | Default | Flag | When it's hit |
+| --- | --- | --- | --- |
+| `timeout` | 5 s | `--python-timeout-secs N` | `TimeoutError: feed time limit exceeded` |
+| `recursion_depth` | 200 | `--python-max-recursion N` | `RecursionError: maximum recursion depth exceeded` |
+| `max_code_bytes` | 64 KiB | `--python-max-code-bytes N` | Rejected before parsing |
+| `max_output_bytes` | 32 KiB | `--python-max-output-bytes N` | `MemoryError: python output limit exceeded`; larger results are truncated |
+| `max_concurrency` | 4 | `--python-max-concurrency N` | Further calls wait for a permit |
+
+The time limit uses Monty's execution clock. A hard wall-clock backstop also returns after
+the timeout plus 250 ms, and cancellation stops the wait. Sleeping is disabled, so code cannot
+hold a call open by sleeping. The limits are bounded: timeout from 100 ms to 10 minutes,
+recursion depth from 1 to 1000, code from 1 byte to 1 MiB, output from 1 byte to 8 MiB, and
+concurrency from 1 to 256.
+
+The interpreter runs in-process, so a call's memory is not capped by a numeric limit of its
+own. For multi-tenant deployments, put the daemon under a memory limit with a cgroup, systemd
+or a container. The `sandbox` plugin is the choice when code needs files, packages or
+process-level limits.
 
 ## The sandbox
 
@@ -142,7 +187,15 @@ Agent(
 | `--sandbox-quota-mib N` | workspace quota |
 | `--sandbox-expire-days N` | days unused before a workspace is removed |
 
-`0` turns a numeric limit off.
+`0` turns a sandbox numeric limit off. Python limits must be positive.
+
+| Flag | Sets |
+| --- | --- |
+| `--python-timeout-secs N` | execution time per Python call |
+| `--python-max-code-bytes N` | largest code argument |
+| `--python-max-output-bytes N` | largest printed output or result |
+| `--python-max-recursion N` | deepest Python call stack |
+| `--python-max-concurrency N` | Python calls running at once |
 
 ## Writing a plugin in Rust
 

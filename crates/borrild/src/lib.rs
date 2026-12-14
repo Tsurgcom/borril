@@ -7,7 +7,7 @@ pub mod wire;
 pub use server::{DaemonConfig, DaemonState, EnvPolicy, serve_connection};
 pub use sys::{ExclusiveFileLock, acquire_db_lock, default_socket_path};
 
-use borril_plugins::{SandboxLimits, SandboxPlugin};
+use borril_plugins::{PythonLimits, PythonPlugin, SandboxLimits, SandboxPlugin};
 use borril_runtime::{BorrilRuntime, RuntimeError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,6 +41,8 @@ pub struct BuiltinPlugins {
     pub sandbox_sweep_every: Duration,
     /// Host paths mounted read-only at the same place inside the sandbox.
     pub sandbox_read_only_paths: Vec<PathBuf>,
+    /// Resource limits of each sandboxed Python call.
+    pub python_limits: PythonLimits,
 }
 
 const MIB: u64 = 1 << 20;
@@ -61,13 +63,14 @@ impl BuiltinPlugins {
             sandbox_expiry: Some(7 * DAY),
             sandbox_sweep_every: Duration::from_secs(60 * 60),
             sandbox_read_only_paths: Vec::new(),
+            python_limits: PythonLimits::default(),
         }
     }
 
-    /// Applies a `--sandbox-*` command-line flag and returns whether it was one.
+    /// Applies a `--sandbox-*` or `--python-*` command-line flag and returns whether it was one.
     ///
-    /// `value` supplies the flag's argument for flags that take one. Numeric limits accept
-    /// `0` for no limit.
+    /// `value` supplies the flag's argument for flags that take one. Sandbox numeric limits
+    /// accept `0` for no limit; Python limits must be positive.
     ///
     /// # Errors
     ///
@@ -79,6 +82,46 @@ impl BuiltinPlugins {
     ) -> Result<bool, String> {
         if flag == "--sandbox-network" {
             self.sandbox_network = true;
+            return Ok(true);
+        }
+        if flag.starts_with("--python-") {
+            let takes_value = [
+                "--python-timeout-secs",
+                "--python-max-code-bytes",
+                "--python-max-output-bytes",
+                "--python-max-recursion",
+                "--python-max-concurrency",
+            ];
+            if !takes_value.contains(&flag) {
+                return Ok(false);
+            }
+            let raw = value().ok_or_else(|| format!("{flag} requires an argument"))?;
+            let number = raw
+                .parse::<u64>()
+                .map_err(|_| format!("{flag} requires a whole number, got '{raw}'"))?;
+            let mut limits = self.python_limits.clone();
+            match flag {
+                "--python-timeout-secs" => limits.timeout = Duration::from_secs(number),
+                "--python-max-code-bytes" => {
+                    limits.max_code_bytes = usize::try_from(number)
+                        .map_err(|_| format!("{flag} is too large: {raw}"))?;
+                }
+                "--python-max-output-bytes" => {
+                    limits.max_output_bytes = usize::try_from(number)
+                        .map_err(|_| format!("{flag} is too large: {raw}"))?;
+                }
+                "--python-max-recursion" => {
+                    limits.recursion_depth = usize::try_from(number)
+                        .map_err(|_| format!("{flag} is too large: {raw}"))?;
+                }
+                "--python-max-concurrency" => {
+                    limits.max_concurrency = usize::try_from(number)
+                        .map_err(|_| format!("{flag} is too large: {raw}"))?;
+                }
+                _ => return Ok(false),
+            }
+            limits.validate().map_err(|e| format!("{flag}: {e}"))?;
+            self.python_limits = limits;
             return Ok(true);
         }
         let takes_value = [
@@ -153,25 +196,34 @@ impl BuiltinPlugins {
 
 /// Registers the built-in plugins, so templates can enable them by name.
 ///
-/// They are `sandbox`, whose commands have no network, and, only when
-/// [`BuiltinPlugins::sandbox_network`] is set, `sandbox-net`, the same sandbox with the
-/// network on. Both share the workspaces under [`BuiltinPlugins::sandbox_root`]. When
-/// workspaces expire, this also starts a task that removes expired ones every
-/// [`BuiltinPlugins::sandbox_sweep_every`] until the runtime shuts down.
+/// They are `python`, a sandboxed Python interpreter without files or network, `sandbox`,
+/// whose commands have no network, and, only when [`BuiltinPlugins::sandbox_network`] is
+/// set, `sandbox-net`, the same sandbox with the network on. Both sandboxes share the
+/// workspaces under [`BuiltinPlugins::sandbox_root`]. When workspaces expire, this also
+/// starts a task that removes expired ones every [`BuiltinPlugins::sandbox_sweep_every`]
+/// until the runtime shuts down.
 ///
 /// # Errors
 ///
 /// Returns [`RuntimeError::Validation`] when a plugin of the same name is already registered,
-/// or when [`borril_plugins::check_read_only_path`] refuses one of
+/// when [`PythonLimits::validate`] refuses [`BuiltinPlugins::python_limits`], or when
+/// [`borril_plugins::check_read_only_path`] refuses one of
 /// [`BuiltinPlugins::sandbox_read_only_paths`].
 pub async fn register_builtin_plugins(
     runtime: &BorrilRuntime,
     plugins: &BuiltinPlugins,
 ) -> Result<(), RuntimeError> {
+    plugins
+        .python_limits
+        .validate()
+        .map_err(RuntimeError::Validation)?;
     for path in &plugins.sandbox_read_only_paths {
         borril_plugins::check_read_only_path(&plugins.sandbox_root, path)
             .map_err(RuntimeError::Validation)?;
     }
+    runtime
+        .register_plugin(PythonPlugin::new().limits(plugins.python_limits.clone()))
+        .await?;
     let sandbox = plugins.sandbox();
     runtime
         .register_plugin(sandbox.clone().network(false))
