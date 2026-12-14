@@ -18,6 +18,7 @@ from .events import (
     parse_wire_event,
 )
 from .plugins import Plugin, PluginSource, WasmPlugin, resolve_plugins
+from .sandbox import Sandbox
 from .schedules import Interval, Schedule
 from .skills import SkillSource, resolve_skills
 from .terminal import TerminalPrinter
@@ -555,7 +556,9 @@ class Agent:
             pinned.
         plugins: Plugins to enable. A bare name such as `"sandbox"` enables a
             plugin built into the daemon; `"sandbox-net"` is the same sandbox
-            with network access. A `Plugin`, or a path to a plugin
+            with network access, which the daemon offers only when started
+            with `--sandbox-network`, as with `Sandbox(network=True)`. A
+            `Plugin`, or a path to a plugin
             directory (starting with `.`, `~` or containing `/`), is loaded
             and registered once per connection however many agents use it.
             A path ending in `.wasm`, or a `WasmPlugin`, is a WebAssembly
@@ -589,10 +592,16 @@ class Agent:
             its standing instructions on an interval and starts a turn only
             when the model decides to act. Receive those turns with
             `on_proactive`.
+        sandbox: Limits, quota, expiry and network for the private daemon's
+            built-in sandbox. `None` keeps the daemon's defaults, with no
+            network.
+        daemon_args: Extra command-line flags for the private daemon.
 
     Raises:
         ValueError: A skill or plugin path holds no valid skill or plugin, two
-            different skills share a name, or a plugin is listed twice.
+            different skills share a name, or a plugin is listed twice, or
+            `sandbox` or `daemon_args` is given with `socket` or `client`,
+            whose daemon was configured by whoever started it.
 
     Examples:
         ```python
@@ -635,7 +644,16 @@ class Agent:
         stream_idle_timeout: Optional[float] = 120.0,
         host_id: str = "borril-agent",
         time: Optional[TimeSettings] = None,
+        sandbox: Optional[Sandbox] = None,
+        daemon_args: Sequence[str] = (),
     ) -> None:
+        if (client is not None or socket is not None) and (
+            sandbox is not None or daemon_args
+        ):
+            raise ValueError(
+                "sandbox and daemon_args configure the daemon the agent starts; "
+                "with socket or client, pass them to whoever starts that daemon"
+            )
         self.model = model
         self.instructions = instructions
         self.tools: list[Tool] = [t if isinstance(t, Tool) else Tool(t) for t in tools]
@@ -679,6 +697,8 @@ class Agent:
                 host_id=host_id,
                 rpc_timeout=rpc_timeout,
                 stream_idle_timeout=stream_idle_timeout,
+                sandbox=sandbox,
+                daemon_args=daemon_args,
             )
 
     async def start(self) -> "Agent":

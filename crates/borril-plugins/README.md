@@ -104,17 +104,34 @@ hosts that delete a user's data call it themselves.
 
 The network is off unless enabled. To let only some agents use it, register a networked
 variant under another name with `SandboxPlugin::named`, and enable one or the other per
-agent. Variants that share a root share workspaces and leases. `borrild` registers `sandbox`,
-with the network off unless started with `--sandbox-network`, and `sandbox-net`, with it on,
-so a Python host chooses with `Agent(plugins=["sandbox-net"])`. With the network on, `bash`
+agent. Variants that share a root share workspaces and leases. With the network on, `bash`
 results are marked untrusted.
+
+`borrild` always registers `sandbox`, which never has the network. Only the operator who
+starts the daemon decides whether agents may have it: with `--sandbox-network` it also
+registers `sandbox-net`, with the network on. Without the flag, a template that enables
+`sandbox-net` is rejected with an error naming the flag, and no host can register a plugin
+of that name. A Python host that starts its own daemon passes the flag with
+`Sandbox(network=True)`, and each agent then chooses:
+
+```python
+from borril import Agent, Sandbox
+
+Agent(
+    model="anthropic/claude-sonnet-5-5",
+    plugins=["sandbox-net"],
+    sandbox=Sandbox(network=True, cpu_secs=30, memory_mib=512),
+)
+```
+
+`Sandbox` sets the other flags below as well; its fields are named after them.
 
 ### `borrild` flags
 
 | Flag | Sets |
 | --- | --- |
 | `--sandbox-root DIR` | where workspaces live, `<db>.sandbox` by default |
-| `--sandbox-network` | network for `sandbox` as well as `sandbox-net` |
+| `--sandbox-network` | offer `sandbox-net`; `sandbox` stays offline |
 | `--sandbox-bwrap PATH` | the `bwrap` executable |
 | `--sandbox-cgroup DIR` | a delegated cgroup v2 directory for per-command cgroups |
 | `--sandbox-cpu-secs N` | CPU time per process |

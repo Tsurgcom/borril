@@ -20,6 +20,7 @@ from .events import (
 from .plugins import Plugin, WasmPlugin
 from .proactive import ProactiveEvent
 from .repl import Repl
+from .sandbox import Sandbox
 from .schedules import Schedule
 from .terminal import TerminalPrinter
 from .timekeeping import Proactive, TimeSettings
@@ -83,6 +84,7 @@ __all__ = [
     "ReasoningEffort",
     "Repl",
     "ResumeDecision",
+    "Sandbox",
     "Retrying",
     "Schedule",
     "Session",

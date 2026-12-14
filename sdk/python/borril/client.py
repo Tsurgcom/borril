@@ -12,10 +12,11 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Optional
+from typing import Any, AsyncIterator, Callable, Optional, Sequence
 
 from .plugins import Plugin, WasmPlugin
 from .proactive import ProactiveEvent
+from .sandbox import Sandbox
 from .schedules import Interval, Schedule, schedule_timing
 from .skills import Skill
 from .terminal import format_call
@@ -136,6 +137,15 @@ def _verify_socket_owner(socket_path: str) -> None:
         )
 
 
+def _daemon_args(sandbox: Optional[Sandbox], extra: Sequence[str]) -> list[str]:
+    if sandbox is not None and not isinstance(sandbox, Sandbox):
+        raise TypeError("sandbox must be a borril.Sandbox")
+    if isinstance(extra, (str, bytes)) or not all(isinstance(a, str) for a in extra):
+        raise TypeError("daemon_args must be a sequence of strings")
+    args = sandbox.to_args() if sandbox is not None else []
+    return [*args, *extra]
+
+
 def _find_borrild_bin(explicit: Optional[str | Path] = None) -> Path:
     if explicit is not None:
         return Path(explicit)
@@ -242,6 +252,7 @@ class BorrilClient:
         self._managed_db: Optional[str] = None
         self._managed_bin: Optional[Path] = None
         self._managed_otel_file: Optional[str] = None
+        self._managed_args: list[str] = []
         self._managed_proc: Optional[asyncio.subprocess.Process] = None
         self._ephemeral_socket: bool = False
 
@@ -293,8 +304,36 @@ class BorrilClient:
         rpc_timeout: float = 30.0,
         stream_idle_timeout: Optional[float] = 120.0,
         ordered_requests: bool = False,
+        sandbox: Optional[Sandbox] = None,
+        daemon_args: Sequence[str] = (),
     ) -> "BorrilClient":
+        """Creates a client that starts its own `borrild` when it connects.
 
+        Args:
+            db: SQLite path for the daemon, or `:memory:`.
+            socket: Serve on this Unix socket instead of over stdio.
+            borrild_bin: Path to the `borrild` binary. Found on `PATH`,
+                through `BORRILD_BIN` or in a Borril checkout by default.
+            otel_file: File the daemon appends OpenTelemetry spans to.
+            host_id: Name the client gives the daemon.
+            rpc_timeout: Seconds to wait for a daemon reply.
+            stream_idle_timeout: Seconds a turn stream may go without events.
+            ordered_requests: Handle daemon requests one at a time, in order.
+            sandbox: Limits, quota, expiry and network for the daemon's
+                built-in sandbox. `None` keeps the daemon's defaults, with no
+                network.
+            daemon_args: Extra `borrild` command-line flags, added after the
+                others.
+
+        Returns:
+            A client that is not connected yet.
+
+        Raises:
+            TypeError: `sandbox` is not a `Sandbox`, or `daemon_args` is not a
+                sequence of strings.
+            FileNotFoundError: No `borrild` binary was found.
+        """
+        managed_args = _daemon_args(sandbox, daemon_args)
         use_stdio = socket is None
         client = cls(
             socket=str(socket) if socket is not None else None,
@@ -309,6 +348,7 @@ class BorrilClient:
         client._managed_db = str(db)
         client._managed_bin = _find_borrild_bin(borrild_bin)
         client._managed_otel_file = str(otel_file) if otel_file is not None else None
+        client._managed_args = managed_args
         client._ephemeral_socket = False
         return client
 
@@ -551,6 +591,7 @@ class BorrilClient:
                 ]
                 if self._managed_otel_file is not None:
                     spawn_args.extend(["--otel-file", self._managed_otel_file])
+                spawn_args.extend(self._managed_args)
                 proc = await asyncio.create_subprocess_exec(
                     *spawn_args,
                     stdin=asyncio.subprocess.PIPE,
@@ -579,6 +620,7 @@ class BorrilClient:
             ]
             if self._managed_otel_file is not None:
                 spawn_args.extend(["--otel-file", self._managed_otel_file])
+            spawn_args.extend(self._managed_args)
             proc = await asyncio.create_subprocess_exec(
                 *spawn_args,
                 stdout=asyncio.subprocess.DEVNULL,
