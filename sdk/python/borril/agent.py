@@ -559,7 +559,8 @@ class Agent:
             directory (starting with `.`, `~` or containing `/`), is loaded
             and registered once per connection however many agents use it.
             A path ending in `.wasm`, or a `WasmPlugin`, is a WebAssembly
-            plugin, which the daemon loads once and shares.
+            plugin, which the daemon loads once and shares. Use a
+            `WasmPlugin` to set its limits.
         name: Template id. Defaults to a random id.
         provider: Extra model provider to register.
         providers: Extra model providers to register.

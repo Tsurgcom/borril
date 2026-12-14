@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 import os
 import re
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable, Sequence, Union
 
@@ -185,29 +187,94 @@ class WasmPlugin:
 
     The daemon compiles the module once and shares it between every agent
     that enables it. Each tool call runs in a fresh, sandboxed instance with
-    no file, network or clock access. The plugin's name, tools and
-    instructions come from the module's manifest, so `name` is known only
-    once the module is loaded.
+    no file or network access; a plugin can only write log lines and read
+    the clock. The plugin's name, tools and instructions come from the
+    module's manifest, so `name` is known only once the module is loaded.
 
     `Agent(plugins=["./plugins/convert.wasm"])` creates one for you: any
-    path ending in `.wasm` is a WebAssembly plugin.
+    path ending in `.wasm` is a WebAssembly plugin. Create one yourself to
+    change the limits each call runs under. A limit left as `None` takes
+    the daemon's default, set with its `--wasm-*` flags. Loaded plugins are
+    immutable, so loading the same module again with other limits fails
+    until the daemon restarts.
 
     Args:
         path: The `.wasm` file. It is resolved to an absolute path here,
             because the daemon may run in another directory.
+        fuel: Fuel for one call, roughly the number of WebAssembly
+            instructions it may run, including the module's start function.
+            The daemon accepts 1 to 10**12 and defaults to 10**9.
+        memory_mb: Largest linear memory of one call, in MiB, up to 4096.
+            Defaults to 64.
+        timeout: Longest one call may run, in seconds or as a `timedelta`,
+            up to 10 minutes. Defaults to 10 seconds.
+        max_output_bytes: Largest result of one call, in bytes of JSON, up
+            to 8 MiB. Defaults to 1 MiB.
+        max_concurrency: Most calls of the plugin that run at once, across
+            all agents, up to 256. Defaults to 4.
+
+    Raises:
+        ValueError: A limit is not a positive number. Upper bounds are
+            checked by the daemon, which raises `BorrilRpcError` on load.
 
     Examples:
         ```python
-        agent = Agent(model=..., plugins=[WasmPlugin("./plugins/convert.wasm")])
+        convert = WasmPlugin(
+            "./plugins/convert.wasm", fuel=50_000_000, timeout=2, memory_mb=16
+        )
+        agent = Agent(model=..., plugins=[convert])
         ```
     """
 
-    def __init__(self, path: str | os.PathLike[str]) -> None:
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        fuel: int | None = None,
+        memory_mb: int | None = None,
+        timeout: float | timedelta | None = None,
+        max_output_bytes: int | None = None,
+        max_concurrency: int | None = None,
+    ) -> None:
         self.path = os.path.abspath(os.path.expanduser(os.fspath(path)))
         self.name: str | None = None
+        limits: dict[str, int] = {}
+        for key, name, value in (
+            ("fuel", "fuel", fuel),
+            ("memory_bytes", "memory_mb", memory_mb),
+            ("max_output_bytes", "max_output_bytes", max_output_bytes),
+            ("max_concurrent_calls", "max_concurrency", max_concurrency),
+        ):
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(
+                    f"{name} must be a positive whole number, got {value!r}"
+                )
+            limits[key] = value * 1024 * 1024 if key == "memory_bytes" else value
+        if timeout is not None:
+            if isinstance(timeout, timedelta):
+                seconds = timeout.total_seconds()
+            elif isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
+                seconds = float(timeout)
+            else:
+                seconds = math.nan
+            if not math.isfinite(seconds) or seconds <= 0:
+                raise ValueError(
+                    f"timeout must be a positive duration, got {timeout!r}"
+                )
+            limits["timeout_ms"] = math.ceil(seconds * 1000)
+        self.limits = limits
+
+    def to_wire(self) -> dict[str, Any]:
+        """Returns the `registry.load_wasm_plugin` parameters for this plugin."""
+        params: dict[str, Any] = {"path": self.path}
+        if self.limits:
+            params["limits"] = dict(self.limits)
+        return params
 
     def __repr__(self) -> str:
-        return f"WasmPlugin({self.path!r}, name={self.name!r})"
+        return f"WasmPlugin({self.path!r}, name={self.name!r}, limits={self.limits!r})"
 
 
 def _tool_definition(t: Tool) -> tuple[Any, ...]:

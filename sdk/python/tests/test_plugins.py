@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -108,6 +109,50 @@ class TestPluginDefinitions(unittest.TestCase):
         self.assertTrue(resolved[2].path.endswith("/x.wasm"))
         with self.assertRaises(ValueError):
             resolve_plugins(["a.wasm", "./a.wasm"])
+
+    def test_wasm_plugin_limits_are_checked_and_sent(self) -> None:
+        plugin = WasmPlugin(
+            "x.wasm",
+            fuel=10,
+            memory_mb=2,
+            timeout=timedelta(milliseconds=1500),
+            max_output_bytes=100,
+            max_concurrency=3,
+        )
+        self.assertEqual(
+            plugin.to_wire(),
+            {
+                "path": plugin.path,
+                "limits": {
+                    "fuel": 10,
+                    "memory_bytes": 2 * 1024 * 1024,
+                    "timeout_ms": 1500,
+                    "max_output_bytes": 100,
+                    "max_concurrent_calls": 3,
+                },
+            },
+        )
+        self.assertEqual(WasmPlugin("x.wasm").to_wire(), {"path": plugin.path})
+        self.assertEqual(
+            WasmPlugin("x.wasm", timeout=0.0001).to_wire()["limits"],
+            {"timeout_ms": 1},
+        )
+        for bad in (
+            {"fuel": 0},
+            {"fuel": -1},
+            {"fuel": 1.5},
+            {"fuel": True},
+            {"memory_mb": 0},
+            {"max_output_bytes": 0},
+            {"max_concurrency": 0},
+            {"timeout": 0},
+            {"timeout": -2.0},
+            {"timeout": float("inf")},
+            {"timeout": timedelta(0)},
+            {"timeout": "5"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                WasmPlugin("x.wasm", **bad)  # type: ignore[arg-type]
 
     def test_plugin_validates_its_name_and_wraps_tools(self) -> None:
         with self.assertRaises(ValueError):
@@ -423,6 +468,68 @@ class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
                 bogus.write_bytes(b"not wasm")
                 with self.assertRaises(BorrilRpcError):
                     await client.load_wasm_plugin(bogus)
+        finally:
+            await client.close()
+            await mock_llm.stop()
+
+    async def test_wasm_plugin_limits_reach_the_daemon(self) -> None:
+        mock_llm = MockSseServer(
+            [
+                tool_use("toolu_l", "list_units", {}),
+                text_reply("Too many units."),
+            ]
+        )
+        await mock_llm.start()
+        client = BorrilClient.local(borrild_bin=BORRILD_BIN)
+        await client.connect()
+        sent: list[str] = []
+        original_rpc = client._rpc
+
+        async def counting_rpc(method: str, params: Any, *args: Any, **kw: Any) -> Any:
+            sent.append(method)
+            return await original_rpc(method, params, *args, **kw)
+
+        client._rpc = counting_rpc  # type: ignore[method-assign]
+        try:
+            limited = WasmPlugin(
+                WASM_FIXTURE,
+                fuel=500_000_000,
+                memory_mb=32,
+                timeout=timedelta(seconds=5),
+                max_output_bytes=100,
+                max_concurrency=2,
+            )
+            agent = Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                plugins=[limited],
+                provider=mock_provider(mock_llm),
+                client=client,
+            )
+            await agent.start()
+            self.assertEqual(limited.name, "unit-convert")
+            reply = await agent.run("Which units do you know?")
+            self.assertEqual(reply.text, "Too many units.")
+            listed = json.dumps(tool_results(mock_llm.seen_bodies[1])["toolu_l"])
+            self.assertIn("more than the 100 byte limit", listed)
+
+            same = WasmPlugin(
+                WASM_FIXTURE,
+                fuel=500_000_000,
+                memory_mb=32,
+                timeout=5,
+                max_output_bytes=100,
+                max_concurrency=2,
+            )
+            await client.load_wasm_plugin(same)
+            self.assertEqual(same.name, "unit-convert")
+            self.assertEqual(sent.count("registry.load_wasm_plugin"), 1)
+
+            with self.assertRaises(BorrilRpcError) as other:
+                await client.load_wasm_plugin(WasmPlugin(WASM_FIXTURE))
+            self.assertIn("other limits", str(other.exception))
+            with self.assertRaises(BorrilRpcError) as absurd:
+                await client.load_wasm_plugin(WasmPlugin(WASM_FIXTURE, fuel=10**15))
+            self.assertIn("fuel must be between", str(absurd.exception))
         finally:
             await client.close()
             await mock_llm.stop()

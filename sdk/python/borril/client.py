@@ -879,8 +879,8 @@ class BorrilClient:
     ) -> WasmPlugin:
         """Loads a WebAssembly plugin into the connected daemon.
 
-        Loading the same module again, from any path, does nothing. The
-        plugin is loaded again after a reconnect.
+        Loading the same module again with the same limits, from any path,
+        does nothing. The plugin is loaded again after a reconnect.
 
         Args:
             plugin: A `WasmPlugin` or the path to a `.wasm` file.
@@ -891,11 +891,13 @@ class BorrilClient:
 
         Raises:
             BorrilRpcError: The file cannot be read, is not a valid plugin,
-                or a different plugin already has its name.
+                a different plugin already has its name, the same module is
+                already loaded with other limits, or a limit is out of
+                bounds.
         """
         wasm = plugin if isinstance(plugin, WasmPlugin) else WasmPlugin(plugin)
         known = self._wasm_plugins.get(wasm.path)
-        if known is not None and known.name is not None:
+        if known is not None and known.name is not None and known.limits == wasm.limits:
             wasm.name = known.name
             return wasm
         await self._send_load_wasm_plugin(wasm)
@@ -903,7 +905,7 @@ class BorrilClient:
         return wasm
 
     async def _send_load_wasm_plugin(self, wasm: WasmPlugin) -> None:
-        reply = await self._rpc("registry.load_wasm_plugin", {"path": wasm.path})
+        reply = await self._rpc("registry.load_wasm_plugin", wasm.to_wire())
         wasm.name = reply["name"]
 
     async def register_template(self, template: Template) -> dict[str, Any]:
