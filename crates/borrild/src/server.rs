@@ -234,6 +234,12 @@ struct ResolvedSkills {
     resources: SkillResources,
 }
 
+#[derive(Clone, Copy)]
+struct HostToolLimits {
+    timeout_ms: u64,
+    max_wall_ms: u64,
+}
+
 #[derive(Clone)]
 struct HostPluginRecord {
     fingerprint: Value,
@@ -366,7 +372,7 @@ pub struct DaemonState {
     pub daemon_shutdown: CancellationToken,
     providers_meta: RwLock<HashMap<String, RegisteredProviderMeta>>,
     skills: RwLock<HashMap<String, Arc<RegisteredSkill>>>,
-    tool_specs: RwLock<HashMap<String, (ToolSpec, u64)>>,
+    tool_specs: RwLock<HashMap<String, (ToolSpec, HostToolLimits)>>,
     host_tool_handlers: RwLock<HashMap<String, Arc<dyn ToolHandler>>>,
     host_plugins: RwLock<HashMap<String, HostPluginRecord>>,
     pub(crate) wasm_plugins: crate::wasm::WasmPluginRegistry,
@@ -1397,19 +1403,22 @@ async fn handle_register_tool(
         deferred: p.deferred,
     };
 
-    state
-        .tool_specs
-        .write()
-        .await
-        .insert(p.name.clone(), (spec.clone(), p.timeout_ms));
-
-    let owner = state.owner_for_conn(conn_id).await;
-    state.hub.record_tool_owner(p.name.clone(), owner).await;
-
     let mut tool = RemoteHostTool::new(p.name.clone(), p.timeout_ms, state.hub.clone());
     if let Some(mw) = p.max_wall_ms {
         tool.max_wall_ms = mw;
     }
+    let limits = HostToolLimits {
+        timeout_ms: tool.timeout_ms,
+        max_wall_ms: tool.max_wall_ms,
+    };
+    state
+        .tool_specs
+        .write()
+        .await
+        .insert(p.name.clone(), (spec.clone(), limits));
+
+    let owner = state.owner_for_conn(conn_id).await;
+    state.hub.record_tool_owner(p.name.clone(), owner).await;
     state
         .hub
         .record_tool_timeout(p.name.clone(), tool.timeout_ms, tool.max_wall_ms);
@@ -1748,12 +1757,20 @@ async fn handle_register_plugin(state: &DaemonState, params: Value) -> Result<Va
     }
 
     let mut tools = Vec::with_capacity(p.tools.len());
+    let mut tool_settings = Vec::with_capacity(p.tools.len());
     {
         let specs = state.tool_specs.read().await;
         let handlers = state.host_tool_handlers.read().await;
         for name in &p.tools {
             match (specs.get(name), handlers.get(name)) {
-                (Some((spec, _)), Some(handler)) => tools.push((spec.clone(), handler.clone())),
+                (Some((spec, limits)), Some(handler)) => {
+                    tool_settings.push(json!({
+                        "spec": spec,
+                        "timeout_ms": limits.timeout_ms,
+                        "max_wall_ms": limits.max_wall_ms,
+                    }));
+                    tools.push((spec.clone(), handler.clone()));
+                }
                 _ => {
                     return Err(RpcError::validation(format!(
                         "plugin '{}' references tool '{name}', which this daemon has no host tool for; register it with registry.register_tool first",
@@ -1776,7 +1793,7 @@ async fn handle_register_plugin(state: &DaemonState, params: Value) -> Result<Va
     .await?;
     let fingerprint = json!({
         "description": p.description,
-        "tools": tools.iter().map(|(spec, _)| spec).collect::<Vec<_>>(),
+        "tools": tool_settings,
         "skills": skills,
         "pinned_skills": pinned_skills,
         "resources": resources
@@ -2180,14 +2197,14 @@ async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Valu
         let map = state.tool_specs.read().await;
         let mut list: Vec<Value> = map
             .values()
-            .map(|(spec, timeout_ms)| {
+            .map(|(spec, limits)| {
                 json!({
                     "name": spec.name,
                     "description": spec.description,
                     "concurrency": spec.concurrency,
                     "trust": spec.trust,
                     "deferred": spec.deferred,
-                    "timeout_ms": timeout_ms,
+                    "timeout_ms": limits.timeout_ms,
                 })
             })
             .collect();
