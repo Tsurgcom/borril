@@ -1,7 +1,7 @@
 use crate::wire::{RpcError, WireFrame};
 use async_trait::async_trait;
 use borril_kernel::{
-    GateVerdict, OnSteerPolicy, PendingInteraction, ProfilePatch, ToolExecutionOutcome,
+    GateVerdict, OnSteerPolicy, PendingInteraction, ProfilePatch, ToolExecutionOutcome, TrustLevel,
 };
 use borril_providers::ProviderRequestOverrides;
 use borril_runtime::{
@@ -1035,6 +1035,7 @@ fn parse_tool_reply_opt(val: Value) -> Result<ToolExecutionOutcome, serde_json::
                 content,
                 raw_byte_len,
                 profile_patch,
+                trust: TrustLevel::Trusted,
             })
         }
         HostToolReply::Error { message, .. } => Ok(ToolExecutionOutcome::Error { message }),
@@ -1065,6 +1066,7 @@ fn outcome_to_wire(outcome: &ToolExecutionOutcome) -> Value {
             content,
             raw_byte_len,
             profile_patch,
+            ..
         } => {
             let mut obj = serde_json::Map::new();
             obj.insert("kind".into(), json!("ok"));

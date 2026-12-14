@@ -402,6 +402,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                                 key: "k".into(),
                                 value: "v".into(),
                             }),
+                            trust: TrustLevel::Trusted,
                         },
                         2 => ToolExecutionOutcome::Error {
                             message: "tool err".into(),

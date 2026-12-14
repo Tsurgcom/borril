@@ -309,6 +309,7 @@ impl ToolHandler for BorrilToolSearchHandler {
             content: out,
             raw_byte_len,
             profile_patch: None,
+            trust: TrustLevel::Trusted,
         }
     }
 }
@@ -515,15 +516,7 @@ impl ToolHandler for BorrilSpawnSubagentHandler {
             max_steps_override: None,
         };
         match rt.spawn_subagent_internal(ctx, req).await {
-            Ok(res) => {
-                let out = res.to_tool_json();
-                let raw_byte_len = out.to_string().len();
-                ToolExecutionOutcome::Ok {
-                    content: out,
-                    raw_byte_len,
-                    profile_patch: None,
-                }
-            }
+            Ok(res) => res.to_tool_outcome(),
             Err(e) => ToolExecutionOutcome::Error {
                 message: e.to_string(),
             },
@@ -619,6 +612,7 @@ impl ToolHandler for BorrilReadArtifactHandler {
                     content: out,
                     raw_byte_len,
                     profile_patch: None,
+                    trust: TrustLevel::Trusted,
                 }
             }
             Ok(None) => ToolExecutionOutcome::Error {
@@ -703,6 +697,7 @@ impl ToolHandler for BorrilLoadSkillHandler {
             content: out,
             raw_byte_len,
             profile_patch: None,
+            trust: TrustLevel::Trusted,
         }
     }
 }
@@ -763,6 +758,7 @@ impl ToolHandler for BorrilVaultRecallHandler {
                     content: out,
                     raw_byte_len,
                     profile_patch: None,
+                    trust: TrustLevel::Trusted,
                 }
             }
             Err(e) => ToolExecutionOutcome::Error {
@@ -1161,6 +1157,32 @@ async fn run_parallel_segment(
     out
 }
 
+fn keep_untrusted(
+    raw: &ToolExecutionOutcome,
+    patched: ToolExecutionOutcome,
+) -> ToolExecutionOutcome {
+    match (raw, patched) {
+        (
+            ToolExecutionOutcome::Ok {
+                trust: TrustLevel::UntrustedExternal,
+                ..
+            },
+            ToolExecutionOutcome::Ok {
+                content,
+                raw_byte_len,
+                profile_patch,
+                ..
+            },
+        ) => ToolExecutionOutcome::Ok {
+            content,
+            raw_byte_len,
+            profile_patch,
+            trust: TrustLevel::UntrustedExternal,
+        },
+        (_, patched) => patched,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_single_tool_call(
     handler: Result<Arc<dyn ToolHandler>, String>,
@@ -1378,7 +1400,7 @@ async fn run_single_tool_call(
                 match tokio::time::timeout(opts.hook_timeout, hook.after_tool(input, raw.clone()))
                     .await
                 {
-                    Ok(patched) => patched,
+                    Ok(patched) => keep_untrusted(&raw, patched),
                     Err(_) => {
                         tracing::warn!(
                             tool = %call.tool_name,
@@ -1398,6 +1420,7 @@ async fn run_single_tool_call(
         ToolExecutionOutcome::Ok {
             content,
             profile_patch,
+            trust,
             ..
         } => {
             let (clean_val, byte_len) = hygiene
@@ -1407,6 +1430,7 @@ async fn run_single_tool_call(
                 content: clean_val,
                 raw_byte_len: byte_len,
                 profile_patch,
+                trust,
             }
         }
         ToolExecutionOutcome::Error { message } => ToolExecutionOutcome::Error {

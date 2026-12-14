@@ -705,6 +705,9 @@ const SUBAGENT_COLUMNS: &str = "subagent_id, template_id, parent_id, root_id, pa
      max_depth, prompt_cache_key, seed_seq, status, outcome_json, runs, created_at_ms,
      updated_at_ms";
 
+const SUBAGENT_TAINT: &str = "COALESCE((SELECT tainted FROM instances
+     WHERE instances.instance_id = subagents.instance_id), 0)";
+
 type SubagentRow = (
     SubagentRecord,
     String,
@@ -736,6 +739,7 @@ fn subagent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRow> {
             runs: row.get::<_, i64>(17)?.clamp(0, i64::from(u32::MAX)) as u32,
             created_at_ms: row.get::<_, i64>(18)?.max(0) as u64,
             updated_at_ms: row.get::<_, i64>(19)?.max(0) as u64,
+            tainted: row.get::<_, i64>(20)? != 0,
         },
         row.get(8)?,
         row.get(10)?,
@@ -762,7 +766,9 @@ fn load_subagent(
     subagent_id: &str,
 ) -> Result<Option<SubagentRecord>, StoreError> {
     conn.query_row(
-        &format!("SELECT {SUBAGENT_COLUMNS} FROM subagents WHERE subagent_id = ?1"),
+        &format!(
+            "SELECT {SUBAGENT_COLUMNS}, {SUBAGENT_TAINT} FROM subagents WHERE subagent_id = ?1"
+        ),
         params![subagent_id],
         subagent_from_row,
     )
@@ -3783,7 +3789,7 @@ impl BorrilStore for SqliteStore {
         self.run_blocking(move |conn| {
             let mut stmt = conn
                 .prepare(&format!(
-                    "SELECT {SUBAGENT_COLUMNS} FROM subagents
+                    "SELECT {SUBAGENT_COLUMNS}, {SUBAGENT_TAINT} FROM subagents
                      WHERE parent_id = ?1 ORDER BY created_at_ms ASC, subagent_id ASC"
                 ))
                 .map_err(map_sql_err)?;
@@ -5045,6 +5051,7 @@ mod tests {
             runs: 0,
             created_at_ms: 10,
             updated_at_ms: 10,
+            tainted: false,
         }
     }
 

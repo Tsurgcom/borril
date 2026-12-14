@@ -32,12 +32,18 @@ pub enum ModelError {
     Auth { detail: String },
 }
 
+fn trusted() -> TrustLevel {
+    TrustLevel::Trusted
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolExecutionOutcome {
     Ok {
         content: Value,
         raw_byte_len: usize,
         profile_patch: Option<ProfilePatch>,
+        #[serde(default = "trusted")]
+        trust: TrustLevel,
     },
     Error {
         message: String,

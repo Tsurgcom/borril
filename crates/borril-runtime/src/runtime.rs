@@ -2686,6 +2686,7 @@ mod snapshot_tests {
                 content: Value::String(self.0.into()),
                 raw_byte_len: self.0.len(),
                 profile_patch: None,
+                trust: TrustLevel::Trusted,
             }
         }
     }

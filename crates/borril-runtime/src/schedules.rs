@@ -475,6 +475,7 @@ fn tool_ok(content: Value) -> ToolExecutionOutcome {
         content,
         raw_byte_len,
         profile_patch: None,
+        trust: TrustLevel::Trusted,
     }
 }
 

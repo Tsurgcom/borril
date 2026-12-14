@@ -526,6 +526,7 @@ impl ToolHandler for WasmToolHandler {
                 content,
                 raw_byte_len,
                 profile_patch: None,
+                trust: TrustLevel::Trusted,
             },
             Ok(Err(message)) => error_outcome(message),
             Err(e) => error_outcome(format!("the plugin call failed: {e}")),

@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use borril_kernel::{
     FragmentKind, FrameEntry, FrameEntryKind, HostEvent, InstanceId, PendingInteraction,
     ProfilePatch, ProjectedBlock, ProjectedRequest, StopReason, TokenUsage, ToolExecutionOutcome,
-    TurnOutcome,
+    TrustLevel, TurnOutcome,
 };
 use borril_providers::{
     CacheMode, ModelProvider, ProviderCapabilities, ProviderError, ProviderEvent,
@@ -635,6 +635,7 @@ impl RecordingTool {
                 content: content.clone(),
                 raw_byte_len,
                 profile_patch: None,
+                trust: TrustLevel::Trusted,
             }
         })
     }
@@ -651,6 +652,7 @@ impl RecordingTool {
                 content: content.clone(),
                 raw_byte_len,
                 profile_patch: Some(patch.clone()),
+                trust: TrustLevel::Trusted,
             }
         })
     }
@@ -689,6 +691,7 @@ impl RecordingTool {
                 content: approved_content.clone(),
                 raw_byte_len,
                 profile_patch: None,
+                trust: TrustLevel::Trusted,
             }
         })
     }

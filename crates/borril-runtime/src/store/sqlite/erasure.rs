@@ -1,6 +1,6 @@
 use super::{
-    SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, map_sql_err, parse_schedule_row, parse_subagent_row,
-    schedule_from_row, subagent_from_row,
+    SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, SUBAGENT_TAINT, map_sql_err, parse_schedule_row,
+    parse_subagent_row, schedule_from_row, subagent_from_row,
 };
 use crate::store::{
     ArtifactRecord, DurableEventRecord, ExportedInstanceState, ExportedMessage, ExportedSubagent,
@@ -435,7 +435,7 @@ fn traces(conn: &Connection, instance_id: &str) -> Result<Vec<TraceRecord>, Stor
 fn child_records(conn: &Connection, parent_id: &str) -> Result<Vec<SubagentRecord>, StoreError> {
     let mut stmt = conn
         .prepare_cached(&format!(
-            "SELECT {SUBAGENT_COLUMNS} FROM subagents
+            "SELECT {SUBAGENT_COLUMNS}, {SUBAGENT_TAINT} FROM subagents
              WHERE parent_id = ?1 ORDER BY created_at_ms ASC, subagent_id ASC"
         ))
         .map_err(map_sql_err)?;

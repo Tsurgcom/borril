@@ -1503,6 +1503,13 @@ fn handle_tool_call_finished(
         concurrency: ConcurrencyClass::Exclusive,
         trust: TrustLevel::Trusted,
     });
+    let trust = match &outcome {
+        ToolExecutionOutcome::Ok {
+            trust: TrustLevel::UntrustedExternal,
+            ..
+        } => TrustLevel::UntrustedExternal,
+        _ => trust,
+    };
 
     if let Some(turn) = state.active_turn.as_mut() {
         turn.activity_generation += 1;
@@ -1528,6 +1535,7 @@ fn handle_tool_call_finished(
             content,
             raw_byte_len,
             profile_patch,
+            ..
         } => {
             let turn = state.active_turn.as_mut().unwrap();
             let report = turn.guardrails.record_outcome(OutcomeObservation {

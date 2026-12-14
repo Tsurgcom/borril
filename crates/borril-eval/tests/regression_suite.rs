@@ -506,6 +506,7 @@ async fn run_case_05_pos_artifact_spill_and_read_artifact_tool() -> CaseReport {
                     }),
                     raw_byte_len: 4100,
                     profile_patch: None,
+                    trust: TrustLevel::Trusted,
                 }
             },
         )),
@@ -2058,6 +2059,7 @@ async fn run_case_24_pos_hooks_provider_overrides_and_before_after_tool() -> Cas
                 ToolExecutionOutcome::Ok {
                     mut content,
                     profile_patch,
+                    trust,
                     ..
                 } => {
                     if let Some(obj) = content.as_object_mut() {
@@ -2068,6 +2070,7 @@ async fn run_case_24_pos_hooks_provider_overrides_and_before_after_tool() -> Cas
                         content,
                         raw_byte_len,
                         profile_patch,
+                        trust,
                     }
                 }
                 other => other,
@@ -2110,6 +2113,7 @@ async fn run_case_24_pos_hooks_provider_overrides_and_before_after_tool() -> Cas
                     content,
                     raw_byte_len,
                     profile_patch: None,
+                    trust: TrustLevel::Trusted,
                 }
             },
         )),

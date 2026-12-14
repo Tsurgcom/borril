@@ -25,6 +25,7 @@ impl ToolHandler for BigSecretTool {
             }),
             raw_byte_len: 4100,
             profile_patch: None,
+            trust: TrustLevel::Trusted,
         }
     }
 }
@@ -57,6 +58,7 @@ impl ToolHandler for PlanApprovalTool {
             content: json!({ "shifted": true }),
             raw_byte_len: 16,
             profile_patch: None,
+            trust: TrustLevel::Trusted,
         }
     }
 }
@@ -846,6 +848,7 @@ impl ToolHandler for WarmForkCallerTool {
                 }),
                 raw_byte_len: 128,
                 profile_patch: None,
+                trust: TrustLevel::Trusted,
             },
             Err(e) => ToolExecutionOutcome::Error {
                 message: e.to_string(),
@@ -2209,6 +2212,7 @@ async fn e2e_hooks_provider_overrides_tool_edit_deny_suspend_and_after_tool() {
                 content,
                 raw_byte_len,
                 profile_patch: None,
+                trust: TrustLevel::Trusted,
             }
         }
     }
@@ -2261,6 +2265,7 @@ async fn e2e_hooks_provider_overrides_tool_edit_deny_suspend_and_after_tool() {
                 ToolExecutionOutcome::Ok {
                     mut content,
                     profile_patch,
+                    trust,
                     ..
                 } => {
                     if let Some(obj) = content.as_object_mut() {
@@ -2271,6 +2276,7 @@ async fn e2e_hooks_provider_overrides_tool_edit_deny_suspend_and_after_tool() {
                         content,
                         raw_byte_len,
                         profile_patch,
+                        trust,
                     }
                 }
                 other => other,

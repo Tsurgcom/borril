@@ -89,9 +89,25 @@ pub struct SubagentResult {
     pub status: SubagentStatus,
     /// Outcome of the run. A stopped subagent reports a cancelled failure and keeps its work.
     pub outcome: TurnOutcome,
+    /// Whether the subagent has read untrusted input, so its outcome may carry injected text.
+    pub tainted: bool,
 }
 
 impl SubagentResult {
+    /// Returns the result as a tool outcome that taints the parent when the subagent is tainted.
+    ///
+    /// A tool that runs a subagent and passes its result to the model should return this, so
+    /// the parent's untrusted-input rules apply to what the subagent read.
+    pub fn to_tool_outcome(&self) -> ToolExecutionOutcome {
+        let content = self.to_tool_json();
+        ToolExecutionOutcome::Ok {
+            raw_byte_len: content.to_string().len(),
+            content,
+            profile_patch: None,
+            trust: trust_of(self.tainted),
+        }
+    }
+
     /// Returns the result as the JSON a parent's tool call receives.
     pub fn to_tool_json(&self) -> Value {
         let mut out = json!({
@@ -128,7 +144,16 @@ impl SubagentResult {
                 detail: detail.into(),
                 usage: TokenUsage::default(),
             },
+            tainted: record.tainted,
         }
+    }
+}
+
+fn trust_of(tainted: bool) -> TrustLevel {
+    if tainted {
+        TrustLevel::UntrustedExternal
+    } else {
+        TrustLevel::Trusted
     }
 }
 
@@ -706,6 +731,7 @@ impl RuntimeInner {
             runs: 0,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            tainted: false,
         };
         let driver = self
             .driver_for(&Caller::Parent(parent_ctx), &entry.spec)
@@ -722,6 +748,7 @@ impl RuntimeInner {
             now_ms,
         );
         record.seed_seq = seed.frame_entries.iter().map(|e| e.seq).max().unwrap_or(0);
+        record.tainted = inherited_taint;
         let (record, created) = self.store.create_subagent(&record, &seed).await?;
         if !created {
             return self
@@ -759,6 +786,7 @@ impl RuntimeInner {
                 template_id: record.template_id,
                 status: record.status,
                 outcome,
+                tainted: record.tainted,
             }));
         };
         let entry = self.template_entry(&record.template_id).await?;
@@ -826,16 +854,18 @@ impl RuntimeInner {
             armed: true,
         };
         let rt = self.clone();
+        let live_taint = registered.tainted.clone();
         let handle = self
             .tasks
             .spawn(async move { run_child(rt, run, registered).await });
-        let result = match handle.await {
+        let mut result = match handle.await {
             Ok(result) => result,
             Err(error) => {
                 SubagentResult::not_run(&record, format!("subagent task failed: {error}"))
             }
         };
         stop.armed = false;
+        result.tainted |= live_taint.load(Ordering::SeqCst);
         result
     }
 
@@ -1043,11 +1073,17 @@ impl RuntimeInner {
         parent: &InstanceId,
     ) -> Result<Vec<SubagentRecord>, RuntimeError> {
         let mut records = self.store.list_subagents(parent).await?;
+        let active = self
+            .active_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for record in &mut records {
-            if record.status == SubagentStatus::Running
-                && !self.is_subagent_live(&record.instance_id())
-            {
-                record.status = SubagentStatus::Stopped;
+            match active.get(&record.instance_id().canonical()) {
+                Some(entry) => record.tainted |= entry.tainted.load(Ordering::SeqCst),
+                None if record.status == SubagentStatus::Running => {
+                    record.status = SubagentStatus::Stopped;
+                }
+                None => {}
             }
         }
         Ok(records)
@@ -1407,6 +1443,7 @@ impl ChildLoop {
             template_id: self.record.template_id.clone(),
             status: SubagentStatus::from_outcome(&outcome),
             outcome,
+            tainted: self.record.tainted || self.live_taint.load(Ordering::SeqCst),
         }
     }
 
@@ -2564,12 +2601,13 @@ impl SubagentToolHandler {
     }
 }
 
-fn tool_ok(content: Value) -> ToolExecutionOutcome {
+fn tool_ok(content: Value, tainted: bool) -> ToolExecutionOutcome {
     let raw_byte_len = content.to_string().len();
     ToolExecutionOutcome::Ok {
         content,
         raw_byte_len,
         profile_patch: None,
+        trust: trust_of(tainted),
     }
 }
 
@@ -2613,13 +2651,10 @@ impl ToolHandler for SubagentToolHandler {
             SubagentOp::List => match rt.list_owned_subagents(&ctx.instance_id).await {
                 Ok(records) => {
                     let total = records.len();
-                    let listed: Vec<Value> = records
-                        .iter()
-                        .rev()
-                        .take(MAX_LISTED_SUBAGENTS)
-                        .map(describe)
-                        .collect();
-                    tool_ok(json!({ "subagents": listed, "total": total }))
+                    let shown = || records.iter().rev().take(MAX_LISTED_SUBAGENTS);
+                    let tainted = shown().any(|record| record.tainted);
+                    let listed: Vec<Value> = shown().map(describe).collect();
+                    tool_ok(json!({ "subagents": listed, "total": total }), tainted)
                 }
                 Err(error) => tool_err(format!("could not list subagents: {error}")),
             },
@@ -2635,7 +2670,7 @@ impl ToolHandler for SubagentToolHandler {
                     .resume_subagent_internal(Caller::Parent(ctx), subagent_id, message)
                     .await
                 {
-                    Ok(result) => tool_ok(result.to_tool_json()),
+                    Ok(result) => result.to_tool_outcome(),
                     Err(error) => tool_err(error.to_string()),
                 }
             }
@@ -2650,7 +2685,7 @@ impl ToolHandler for SubagentToolHandler {
                     Ok(ids) if ids.is_empty() => {
                         tool_err(format!("you have no subagent '{subagent_id}'"))
                     }
-                    Ok(ids) => tool_ok(json!({ "discarded": ids })),
+                    Ok(ids) => tool_ok(json!({ "discarded": ids }), false),
                     Err(error) => tool_err(error.to_string()),
                 }
             }

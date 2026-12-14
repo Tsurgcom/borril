@@ -507,5 +507,6 @@ fn resource_result(content: Value) -> ToolExecutionOutcome {
         raw_byte_len: content.to_string().len(),
         content,
         profile_patch: None,
+        trust: TrustLevel::Trusted,
     }
 }

@@ -79,6 +79,7 @@ impl ToolHandler for Pause {
             content: json!("resumed"),
             raw_byte_len: 7,
             profile_patch: None,
+            trust: TrustLevel::Trusted,
         }
     }
 }

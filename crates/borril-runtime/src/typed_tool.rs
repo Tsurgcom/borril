@@ -539,6 +539,7 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
                     content: out.content,
                     raw_byte_len,
                     profile_patch: out.profile_patch,
+                    trust: TrustLevel::Trusted,
                 }
             }
             Err(ToolError::Model(msg)) => ToolExecutionOutcome::Error { message: msg },

@@ -557,6 +557,7 @@ impl ToolHandler for Raw {
             raw_byte_len: 2,
             content: json!({"echo": args}),
             profile_patch: None,
+            trust: TrustLevel::Trusted,
         }
     }
 }
