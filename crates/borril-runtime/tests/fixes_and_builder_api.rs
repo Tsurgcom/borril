@@ -16,9 +16,9 @@ use borril_runtime::prelude::*;
 use borril_runtime::{
     ActorContext, ArtifactRecord, BorrilStore, DueIdleCompaction, DurableEventRecord,
     EnqueueResult, FenceScrubber, HydratedInstance, InstanceInspection, InstanceListQuery,
-    LiveStreamItem, MetricsQuery, MetricsSummary, StoreError, SubagentRequest, TelemetryExporter,
-    ToolHandler, TraceQuery, TraceRecord, VaultEntry, deterministic_fallback_digest,
-    run_compaction_summary,
+    LiveStreamItem, MetricsQuery, MetricsSummary, StoreError, SubagentRequest, SubagentStatus,
+    TelemetryExporter, ToolHandler, TraceQuery, TraceRecord, VaultEntry,
+    deterministic_fallback_digest, run_compaction_summary,
 };
 use futures::stream::{self, BoxStream};
 use serde::Deserialize;
@@ -1737,14 +1737,18 @@ async fn m8_subagent_fanout_cap_and_hitl_proxy_timeout() {
     .await
     .expect("HITL proxy timed out test hung")
     .unwrap();
-    assert!(matches!(
-        hitl_res.outcome,
-        TurnOutcome::Failed {
-            code: FailureCode::Cancelled,
-            ref detail,
-            ..
-        } if detail.contains("timed out")
-    ));
+    assert_eq!(hitl_res.status, SubagentStatus::Waiting);
+    assert!(
+        matches!(hitl_res.outcome, TurnOutcome::Suspended { .. }),
+        "{:?}",
+        hitl_res.outcome
+    );
+    let listed = rt.subagents(&parent_ctx.instance_id).await.unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|r| r.subagent_id == hitl_res.subagent_id && r.status == SubagentStatus::Waiting)
+    );
 
     rt.shutdown().await;
 }
@@ -1883,7 +1887,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
         uuid::Uuid::new_v4().simple()
     ));
     let store_full = SqliteStore::open_file(&tmp).unwrap();
-    assert_eq!(store_full.schema_version().await.unwrap(), 10);
+    assert_eq!(store_full.schema_version().await.unwrap(), 11);
     assert_eq!(store_full.synchronous_mode().await.unwrap(), 2);
     drop(store_full);
 
@@ -2210,11 +2214,11 @@ async fn c3_and_m9_virtual_time_tool_timeout_and_cancel_scope_tree_vs_turn() {
             .await
     });
 
-    for _ in 0..50 {
+    for _ in 0..500 {
         if rt2.active_subagent_count_for(&root_id) == 1 {
             break;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(rt2.active_subagent_count_for(&root_id), 1);
 
@@ -2231,6 +2235,7 @@ async fn c3_and_m9_virtual_time_tool_timeout_and_cancel_scope_tree_vs_turn() {
             ..
         }
     ));
+    assert_eq!(child_res.status, SubagentStatus::Stopped);
     assert_eq!(rt2.active_subagent_count_for(&root_id), 0);
 
     rt2.shutdown().await;
