@@ -821,6 +821,28 @@ fn edit_rewinds_and_sends_the_new_message_atomically() {
 }
 
 #[test]
+fn an_edit_keeps_the_recall_made_for_the_edited_message() {
+    let (_, mut s, _) = three_turns();
+    s.recalled_context = vec![ContextFragment {
+        kind: FragmentKind::VaultRecall,
+        role: FragmentRole::User,
+        text: "prefers trails".into(),
+    }];
+    let e = edit(
+        &mut s,
+        "t3",
+        envelope("e3", "edited t3", 5_000, json!({})),
+        0,
+    );
+    let (_, entries) = report(&e);
+    assert!(
+        entries
+            .iter()
+            .any(|x| matches!(&x.kind, FrameEntryKind::RecalledContext { fragments } if fragments[0].text == "prefers trails"))
+    );
+}
+
+#[test]
 fn an_edit_replayed_after_a_crash_does_not_rewind_twice() {
     let (mut log, mut s, _) = three_turns();
     let env = envelope("e2", "edited t2", 5_000, json!({}));

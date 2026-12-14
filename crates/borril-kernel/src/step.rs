@@ -243,8 +243,10 @@ fn handle_edit(
         }
     };
     state.idle_since_ms = None;
+    let recalled = std::mem::take(&mut state.recalled_context);
     let (marker, report, mut effects) =
         rewind::rewind_to(state, env.turn_id.clone(), from_seq, now_ms);
+    state.recalled_context = recalled;
     effects.extend(start_turn(
         state,
         env,
