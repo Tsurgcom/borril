@@ -128,7 +128,8 @@ class TestProactive(unittest.IsolatedAsyncioTestCase):
 
                     check = mock_llm.seen_bodies[1]
                     last_user = json.dumps(check["messages"][-1])
-                    self.assertIn("Europe/Berlin]", last_user)
+                    self.assertIn("Proactive check", last_user)
+                    self.assertRegex(last_user, r"\+0[12]:00 Europe/Berlin[ \]]")
                     self.assertIn(
                         "Remind the user about deadlines due today.", last_user
                     )
