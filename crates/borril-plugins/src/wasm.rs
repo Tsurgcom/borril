@@ -6,31 +6,48 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use wasmi::errors::LimiterError;
 use wasmi::{
-    CompilationMode, Config, Engine, ExternType, Instance, Linker, Memory, Module, ResourceLimiter,
-    Store, StoreLimits, StoreLimitsBuilder, TrapCode, TypedFunc, TypedResumableCall, WasmParams,
-    WasmResults,
+    Caller, CompilationMode, Config, Engine, Extern, ExternType, Instance, Linker, Memory, Module,
+    ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, TrapCode, TypedFunc,
+    TypedResumableCall, ValType, WasmParams, WasmResults,
 };
 
-/// The plugin ABI version this loader implements.
+/// The newest plugin ABI version this loader implements.
 ///
-/// A module reports its version from the `borril_abi_version` export, and modules built for
-/// another version are rejected when they load.
-pub const WASM_ABI_VERSION: i32 = 1;
+/// A module reports its version from the `borril_abi_version` export. Versions 1 and 2 are
+/// accepted; version 2 adds the `borril_log` and `borril_now_ms` imports and the optional
+/// `borril_panic_message` export. Other versions are rejected when the module loads.
+pub const WASM_ABI_VERSION: i32 = 2;
 
+const OLDEST_ABI_VERSION: i32 = 1;
 const MAX_MODULE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const FUEL_SLICE: u64 = 2_000_000;
 const MAX_TABLE_ELEMENTS: usize = 100_000;
+const IMPORT_MODULE: &str = "borril";
+const START_EXPORT: &str = "borril:start";
+const PANIC_EXPORT: &str = "borril_panic_message";
+const MAX_PANIC_BYTES: usize = 4096;
+const PANIC_FUEL: u64 = 1_000_000;
+const MAX_LOG_LINE_BYTES: usize = 1024;
+const MAX_LOG_LINES_PER_CALL: u32 = 100;
+const MAX_LOG_LINES_PER_SECOND: u32 = 100;
+const MAX_FUEL: u64 = 1_000_000_000_000;
+const MIN_MEMORY_BYTES: usize = 64 * 1024;
+const MAX_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CONCURRENT_CALLS: usize = 256;
 
 /// Limits applied to every call into a WebAssembly plugin.
 ///
-/// Each call runs in a fresh instance, so the limits are per call. At most
+/// Each call runs in a fresh instance, so the limits are per call, and they cover the
+/// module's start function, which runs at the beginning of every call. At most
 /// `max_concurrent_calls` calls of one plugin run at once, which bounds the plugin's memory
 /// to `max_concurrent_calls * memory_bytes` no matter how many agents use it. Between calls
 /// it holds only its compiled code.
@@ -61,6 +78,62 @@ pub struct WasmLimits {
     pub max_concurrent_calls: usize,
 }
 
+impl WasmLimits {
+    /// Checks that every limit is within the bounds a loader accepts from outside the process.
+    ///
+    /// The bounds are: fuel from 1 to 10^12, memory from 64 KiB to 4 GiB, a timeout from 1 ms
+    /// to 10 minutes, results from 1 byte to 8 MiB, and 1 to 256 concurrent calls. `borrild`
+    /// checks limits it receives with this. Limits set in Rust with [`WasmPlugin::limits`]
+    /// are not checked, so tests and trusted hosts can lift them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmPluginError::Limits`] naming the first limit out of bounds.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_plugins::WasmLimits;
+    ///
+    /// assert!(WasmLimits::default().validate().is_ok());
+    /// let zero = WasmLimits { fuel: 0, ..WasmLimits::default() };
+    /// assert!(zero.validate().unwrap_err().to_string().contains("fuel"));
+    /// ```
+    pub fn validate(&self) -> Result<(), WasmPluginError> {
+        let out_of_bounds = |what: &str, bounds: &str| {
+            Err(WasmPluginError::Limits(format!("{what} must be {bounds}")))
+        };
+        if !(1..=MAX_FUEL).contains(&self.fuel) {
+            return out_of_bounds("fuel", &format!("between 1 and {MAX_FUEL}"));
+        }
+        if self.memory_bytes < MIN_MEMORY_BYTES || self.memory_bytes as u64 > MAX_MEMORY_BYTES {
+            return out_of_bounds(
+                "memory",
+                &format!("between {MIN_MEMORY_BYTES} and {MAX_MEMORY_BYTES} bytes"),
+            );
+        }
+        if self.timeout < Duration::from_millis(1) || self.timeout > MAX_TIMEOUT {
+            return out_of_bounds(
+                "the timeout",
+                &format!("between 1 ms and {} s", MAX_TIMEOUT.as_secs()),
+            );
+        }
+        if !(1..=MAX_OUTPUT_BYTES).contains(&self.max_output_bytes) {
+            return out_of_bounds(
+                "the output limit",
+                &format!("between 1 and {MAX_OUTPUT_BYTES} bytes"),
+            );
+        }
+        if !(1..=MAX_CONCURRENT_CALLS).contains(&self.max_concurrent_calls) {
+            return out_of_bounds(
+                "the concurrency limit",
+                &format!("between 1 and {MAX_CONCURRENT_CALLS} calls"),
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Default for WasmLimits {
     fn default() -> Self {
         Self {
@@ -87,16 +160,19 @@ pub enum WasmPluginError {
     /// The bytes are not a valid WebAssembly module, or it imports or exports the wrong things.
     #[error("invalid WASM plugin: {0}")]
     Invalid(String),
-    /// The module was built for another plugin ABI version.
+    /// The module was built for a plugin ABI version this loader doesn't implement.
     #[error(
-        "WASM plugin uses plugin ABI version {found}, but this Borril supports version {supported}; rebuild it against a matching borril-plugin-guest"
+        "WASM plugin uses plugin ABI version {found}, but this Borril supports versions 1 to {supported}; rebuild it against a matching borril-plugin-guest"
     )]
     AbiMismatch {
         /// The version the module reports.
         found: i32,
-        /// The version this loader implements, [`WASM_ABI_VERSION`].
+        /// The newest version this loader implements, [`WASM_ABI_VERSION`].
         supported: i32,
     },
+    /// A limit is out of the bounds [`WasmLimits::validate`] accepts.
+    #[error("invalid WASM plugin limits: {0}")]
+    Limits(String),
     /// The module's manifest is not valid.
     #[error("invalid WASM plugin manifest: {0}")]
     Manifest(String),
@@ -166,7 +242,8 @@ struct RawTool {
 /// agent that enables the plugin shares that compiled module. A tool call instantiates the
 /// module afresh, runs it on a blocking thread under [`WasmLimits`], and discards the
 /// instance, so no guest state survives a call or leaks between agents, and an idle plugin
-/// holds no instance memory. Modules get no imports: no WASI, files, network or clock.
+/// holds no instance memory. Modules may import only two host functions, one that writes a
+/// log line through `tracing` and one that reads the clock: no WASI, files or network.
 /// Cloning a `WasmPlugin` shares the compiled module.
 ///
 /// The module ABI is described in the crate documentation, and the `borril-plugin-guest`
@@ -201,10 +278,19 @@ pub struct WasmPlugin {
 }
 
 struct Compiled {
-    engine: Engine,
-    module: Module,
+    code: Code,
     manifest: WasmManifest,
     digest: String,
+    abi_version: i32,
+}
+
+struct Code {
+    engine: Engine,
+    module: Module,
+    linker: Linker<CallState>,
+    has_start: bool,
+    has_panic_message: bool,
+    log_window: Arc<Mutex<LogWindow>>,
 }
 
 impl std::fmt::Debug for WasmPlugin {
@@ -243,16 +329,33 @@ impl WasmPlugin {
         Self::from_bytes(&std::fs::read(path).map_err(io_err)?)
     }
 
-    /// Loads a plugin from the bytes of a WebAssembly module.
+    /// Loads a plugin from the bytes of a WebAssembly module, under the default limits.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`from_bytes_with_limits`](Self::from_bytes_with_limits).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WasmPluginError> {
+        Self::from_bytes_with_limits(bytes, WasmLimits::default())
+    }
+
+    /// Loads a plugin from the bytes of a WebAssembly module, with the limits its calls run
+    /// under.
+    ///
+    /// Reading the manifest runs the module once under `limits` too, so a module whose
+    /// start function or initial memory doesn't fit them fails here rather than on every
+    /// call. The limits are not [validated](WasmLimits::validate).
     ///
     /// # Errors
     ///
     /// Returns [`WasmPluginError::Invalid`] when the module doesn't validate, imports
-    /// anything, or lacks a required export; [`WasmPluginError::AbiMismatch`] when it was
-    /// built for another ABI version; [`WasmPluginError::Call`] when its exports trap or
-    /// exceed the default limits; and [`WasmPluginError::Manifest`] when its manifest is
-    /// malformed.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WasmPluginError> {
+    /// anything but the `borril` host functions, or lacks a required export;
+    /// [`WasmPluginError::AbiMismatch`] when it was built for another ABI version;
+    /// [`WasmPluginError::Call`] when its start function or exports trap or exceed the
+    /// limits; and [`WasmPluginError::Manifest`] when its manifest is malformed.
+    pub fn from_bytes_with_limits(
+        bytes: &[u8],
+        limits: WasmLimits,
+    ) -> Result<Self, WasmPluginError> {
         let digest = Sha256::digest(bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -262,38 +365,46 @@ impl WasmPlugin {
             .consume_fuel(true)
             .compilation_mode(CompilationMode::LazyTranslation);
         let engine = Engine::new(&config);
-        let module =
-            Module::new(&engine, bytes).map_err(|e| WasmPluginError::Invalid(e.to_string()))?;
-        if let Some(import) = module.imports().next() {
-            return Err(WasmPluginError::Invalid(format!(
-                "the module imports '{}.{}', but WASM plugins get no imports (no WASI); build it for wasm32-unknown-unknown",
-                import.module(),
-                import.name()
-            )));
+        let invalid = |e: wasmi::Error| WasmPluginError::Invalid(e.to_string());
+        let mut module = Module::new(&engine, bytes).map_err(invalid)?;
+        let rewritten = move_start_to_export(bytes);
+        let has_start = rewritten.is_some();
+        if let Some(rewritten) = rewritten {
+            module = Module::new(&engine, rewritten).map_err(invalid)?;
         }
-        check_exports(&module)?;
-        let limits = WasmLimits::default();
-        let mut call = Call::new(&engine, &module, &limits, CancellationToken::new())
-            .map_err(|e| WasmPluginError::Call(e.describe(&limits)))?;
-        let found = call
-            .abi_version()
-            .map_err(|e| WasmPluginError::Call(e.describe(&limits)))?;
-        if found != WASM_ABI_VERSION {
+        let imports = check_imports(&module)?;
+        let has_panic_message = check_exports(&module)?;
+        let code = Code {
+            linker: host_linker(&engine)?,
+            engine,
+            module,
+            has_start,
+            has_panic_message,
+            log_window: Arc::new(Mutex::new(LogWindow::default())),
+        };
+        let fail = |e: CallError| WasmPluginError::Call(e.describe(&limits));
+        let mut call = Call::new(&code, &limits, CancellationToken::new(), "", "").map_err(fail)?;
+        let found = call.abi_version().map_err(fail)?;
+        if !(OLDEST_ABI_VERSION..=WASM_ABI_VERSION).contains(&found) {
             return Err(WasmPluginError::AbiMismatch {
                 found,
                 supported: WASM_ABI_VERSION,
             });
         }
-        let raw = call
-            .manifest(MAX_MANIFEST_BYTES)
-            .map_err(|e| WasmPluginError::Call(e.describe(&limits)))?;
+        if found == 1 && imports {
+            return Err(WasmPluginError::Invalid(
+                "the module reports plugin ABI version 1, which has no imports, but imports borril host functions; report version 2".into(),
+            ));
+        }
+        let raw = call.manifest(MAX_MANIFEST_BYTES).map_err(fail)?;
+        drop(call);
         let manifest = parse_manifest(&raw)?;
         Ok(Self {
             compiled: Arc::new(Compiled {
-                engine,
-                module,
+                code,
                 manifest,
                 digest,
+                abi_version: found,
             }),
             limits,
         })
@@ -308,6 +419,11 @@ impl WasmPlugin {
     /// Returns the manifest the module declared.
     pub fn manifest(&self) -> &WasmManifest {
         &self.compiled.manifest
+    }
+
+    /// Returns the plugin ABI version the module reports, 1 or 2.
+    pub fn abi_version(&self) -> i32 {
+        self.compiled.abi_version
     }
 
     /// Returns the SHA-256 of the module bytes, as lowercase hex.
@@ -432,7 +548,7 @@ impl Compiled {
         let name = &self.manifest.name;
         let fail =
             |e: CallError| format!("WASM plugin '{name}' tool '{tool}' {}", e.describe(limits));
-        let mut call = Call::new(&self.engine, &self.module, limits, cancel).map_err(fail)?;
+        let mut call = Call::new(&self.code, limits, cancel, name, tool).map_err(fail)?;
         let raw = call
             .call(tool, args, limits.max_output_bytes)
             .map_err(fail)?;
@@ -464,6 +580,7 @@ enum CallError {
     MemoryLimit,
     OutputTooLarge(usize),
     Abi(String),
+    Panic(String),
     Trap(String),
 }
 
@@ -484,6 +601,7 @@ impl CallError {
                 limits.max_output_bytes
             ),
             Self::Abi(message) => format!("broke the plugin ABI: {message}"),
+            Self::Panic(message) => format!("panicked: {message}"),
             Self::Trap(message) => format!("trapped: {message}"),
         }
     }
@@ -492,6 +610,117 @@ impl CallError {
 struct CallState {
     limits: StoreLimits,
     memory_exceeded: bool,
+    log: LogSink,
+}
+
+#[derive(Default)]
+struct LogWindow {
+    started: Option<Instant>,
+    lines: u32,
+}
+
+struct LogSink {
+    plugin: String,
+    tool: String,
+    window: Arc<Mutex<LogWindow>>,
+    lines: u32,
+    dropped: u32,
+}
+
+impl LogSink {
+    fn write(&mut self, level: i32, text: Option<String>) {
+        let Some(text) = text else {
+            self.dropped += 1;
+            return;
+        };
+        if self.lines >= MAX_LOG_LINES_PER_CALL || !self.window_allows() {
+            self.dropped += 1;
+            return;
+        }
+        self.lines += 1;
+        let (plugin, tool) = (self.plugin.as_str(), self.tool.as_str());
+        match level {
+            ..=1 => tracing::error!(plugin, tool, "{text}"),
+            2 => tracing::warn!(plugin, tool, "{text}"),
+            3 => tracing::info!(plugin, tool, "{text}"),
+            4 => tracing::debug!(plugin, tool, "{text}"),
+            _ => tracing::trace!(plugin, tool, "{text}"),
+        }
+    }
+
+    fn window_allows(&self) -> bool {
+        let Ok(mut window) = self.window.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if window
+            .started
+            .is_none_or(|started| now.duration_since(started) >= Duration::from_secs(1))
+        {
+            window.started = Some(now);
+            window.lines = 0;
+        }
+        if window.lines >= MAX_LOG_LINES_PER_SECOND {
+            return false;
+        }
+        window.lines += 1;
+        true
+    }
+}
+
+impl Drop for LogSink {
+    fn drop(&mut self) {
+        if self.dropped > 0 {
+            tracing::warn!(
+                plugin = self.plugin.as_str(),
+                tool = self.tool.as_str(),
+                dropped = self.dropped,
+                "dropped WASM plugin log lines over the limit of {MAX_LOG_LINES_PER_CALL} per call and {MAX_LOG_LINES_PER_SECOND} per second, or outside the module's memory"
+            );
+        }
+    }
+}
+
+fn log_text(bytes: &[u8], truncated: bool) -> String {
+    let mut text: String = String::from_utf8_lossy(bytes)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if truncated {
+        text.push_str("...");
+    }
+    text
+}
+
+fn host_linker(engine: &Engine) -> Result<Linker<CallState>, WasmPluginError> {
+    let mut linker = Linker::new(engine);
+    let define = |e: wasmi::errors::LinkerError| WasmPluginError::Invalid(e.to_string());
+    linker
+        .func_wrap(
+            IMPORT_MODULE,
+            "borril_log",
+            |mut caller: Caller<'_, CallState>, level: i32, ptr: i32, len: i32| {
+                let (ptr, len) = (ptr as u32 as usize, len as u32 as usize);
+                let mut bytes = vec![0; len.min(MAX_LOG_LINE_BYTES)];
+                let text = caller
+                    .get_export("memory")
+                    .and_then(Extern::into_memory)
+                    .and_then(|memory| memory.read(&caller, ptr, &mut bytes).ok())
+                    .map(|()| log_text(&bytes, len > MAX_LOG_LINE_BYTES));
+                caller.data_mut().log.write(level, text);
+            },
+        )
+        .map_err(define)?;
+    linker
+        .func_wrap(IMPORT_MODULE, "borril_now_ms", || -> i64 {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| {
+                    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+                })
+        })
+        .map_err(define)?;
+    Ok(linker)
 }
 
 impl ResourceLimiter for CallState {
@@ -537,32 +766,40 @@ struct Call {
     fuel_left: u64,
     deadline: Instant,
     cancel: CancellationToken,
+    has_panic_message: bool,
 }
 
 impl Call {
     fn new(
-        engine: &Engine,
-        module: &Module,
+        code: &Code,
         limits: &WasmLimits,
         cancel: CancellationToken,
+        plugin: &str,
+        tool: &str,
     ) -> Result<Self, CallError> {
+        let deadline = Instant::now() + limits.timeout;
         let mut store = Store::new(
-            engine,
+            &code.engine,
             CallState {
                 limits: StoreLimitsBuilder::new()
                     .memory_size(limits.memory_bytes)
                     .table_elements(MAX_TABLE_ELEMENTS)
                     .build(),
                 memory_exceeded: false,
+                log: LogSink {
+                    plugin: plugin.to_owned(),
+                    tool: tool.to_owned(),
+                    window: code.log_window.clone(),
+                    lines: 0,
+                    dropped: 0,
+                },
             },
         );
         store.limiter(|state| state);
-        let fuel_left = limits.fuel;
-        let slice = fuel_left.min(FUEL_SLICE);
         store
-            .set_fuel(slice)
+            .set_fuel(limits.fuel)
             .map_err(|e| CallError::Trap(e.to_string()))?;
-        let instance = match Linker::new(engine).instantiate_and_start(&mut store, module) {
+        let instance = match code.linker.instantiate_and_start(&mut store, &code.module) {
             Ok(instance) => instance,
             Err(_) if store.data().memory_exceeded => return Err(CallError::MemoryLimit),
             Err(e) if e.as_trap_code() == Some(TrapCode::OutOfFuel) => {
@@ -570,18 +807,24 @@ impl Call {
             }
             Err(e) => return Err(CallError::Trap(e.to_string())),
         };
-        let used = slice - store.get_fuel().unwrap_or(0);
+        let used = limits.fuel - store.get_fuel().unwrap_or(0).min(limits.fuel);
         let memory = instance
             .get_memory(&store, "memory")
             .ok_or_else(|| CallError::Abi("the module exports no memory named 'memory'".into()))?;
-        Ok(Self {
+        let mut call = Self {
             store,
             instance,
             memory,
-            fuel_left: fuel_left.saturating_sub(used),
-            deadline: Instant::now() + limits.timeout,
+            fuel_left: limits.fuel - used,
+            deadline,
             cancel,
-        })
+            has_panic_message: code.has_panic_message,
+        };
+        if code.has_start {
+            let start = call.func::<(), ()>(START_EXPORT)?;
+            call.run(start, ())?;
+        }
+        Ok(call)
     }
 
     fn func<P: WasmParams, R: WasmResults>(
@@ -620,14 +863,37 @@ impl Call {
                     return Err(CallError::OutOfFuel);
                 }
                 Err(e) if e.as_trap_code() == Some(TrapCode::UnreachableCodeReached) => {
-                    return Err(CallError::Trap(
-                        "it reached an `unreachable` instruction, which is how a Rust plugin panics"
-                            .into(),
+                    return Err(self.panic_message().map_or_else(
+                        || {
+                            CallError::Trap(
+                                "it reached an `unreachable` instruction, which is how a Rust plugin panics"
+                                    .into(),
+                            )
+                        },
+                        CallError::Panic,
                     ));
                 }
                 Err(e) => return Err(CallError::Trap(e.to_string())),
             }
         }
+    }
+
+    fn panic_message(&mut self) -> Option<String> {
+        if !self.has_panic_message {
+            return None;
+        }
+        let func = self
+            .instance
+            .get_typed_func::<(), i64>(&self.store, PANIC_EXPORT)
+            .ok()?;
+        self.store.set_fuel(PANIC_FUEL).ok()?;
+        let packed = func.call(&mut self.store, ()).ok()?;
+        let ptr = ((packed as u64) >> 32) as usize;
+        let len = (packed as u64 & 0xffff_ffff) as usize;
+        let mut bytes = vec![0; len.min(MAX_PANIC_BYTES)];
+        self.memory.read(&self.store, ptr, &mut bytes).ok()?;
+        let text = log_text(&bytes, len > MAX_PANIC_BYTES).trim().to_owned();
+        (!text.is_empty()).then_some(text)
     }
 
     fn next_slice(&mut self, required: u64) -> Result<u64, CallError> {
@@ -707,7 +973,32 @@ impl Call {
     }
 }
 
-fn check_exports(module: &Module) -> Result<(), WasmPluginError> {
+fn check_imports(module: &Module) -> Result<bool, WasmPluginError> {
+    let mut any = false;
+    for import in module.imports() {
+        let allowed = import.module() == IMPORT_MODULE
+            && match (import.name(), import.ty()) {
+                ("borril_log", ExternType::Func(ty)) => {
+                    ty.params() == [ValType::I32; 3] && ty.results().is_empty()
+                }
+                ("borril_now_ms", ExternType::Func(ty)) => {
+                    ty.params().is_empty() && ty.results() == [ValType::I64]
+                }
+                _ => false,
+            };
+        if !allowed {
+            return Err(WasmPluginError::Invalid(format!(
+                "the module imports '{}.{}', but WASM plugins may import only borril.borril_log(i32, i32, i32) and borril.borril_now_ms() -> i64, and no WASI; build it for wasm32-unknown-unknown",
+                import.module(),
+                import.name()
+            )));
+        }
+        any = true;
+    }
+    Ok(any)
+}
+
+fn check_exports(module: &Module) -> Result<bool, WasmPluginError> {
     if !matches!(module.get_export("memory"), Some(ExternType::Memory(_))) {
         return Err(WasmPluginError::Invalid(
             "the module exports no memory named 'memory'".into(),
@@ -726,7 +1017,81 @@ fn check_exports(module: &Module) -> Result<(), WasmPluginError> {
             )));
         }
     }
-    Ok(())
+    match module.get_export(PANIC_EXPORT) {
+        None => Ok(false),
+        Some(ExternType::Func(ty)) if ty.params().is_empty() && ty.results() == [ValType::I64] => {
+            Ok(true)
+        }
+        Some(_) => Err(WasmPluginError::Invalid(format!(
+            "the export '{PANIC_EXPORT}' must be a function of type () -> i64"
+        ))),
+    }
+}
+
+fn read_leb_u32(bytes: &[u8]) -> Option<(u32, usize)> {
+    let mut value: u32 = 0;
+    for (i, byte) in bytes.iter().take(5).enumerate() {
+        value |= u32::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            return Some((value, i + 1));
+        }
+    }
+    None
+}
+
+fn write_leb_u32(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn move_start_to_export(bytes: &[u8]) -> Option<Vec<u8>> {
+    const EXPORT_SECTION: u8 = 7;
+    const START_SECTION: u8 = 8;
+    let mut sections = Vec::new();
+    let mut pos = 8;
+    while pos < bytes.len() {
+        let header = pos;
+        let id = bytes[pos];
+        let (size, read) = read_leb_u32(bytes.get(pos + 1..)?)?;
+        let body = pos + 1 + read;
+        let end = body
+            .checked_add(size as usize)
+            .filter(|&end| end <= bytes.len())?;
+        sections.push((id, header, body, end));
+        pos = end;
+    }
+    let &(_, _, body, end) = sections.iter().find(|s| s.0 == START_SECTION)?;
+    let (start, _) = read_leb_u32(&bytes[body..end])?;
+    let mut out = bytes.get(..8)?.to_vec();
+    let mut exported = false;
+    for &(id, header, body, end) in &sections {
+        match id {
+            START_SECTION => {}
+            EXPORT_SECTION => {
+                let (count, read) = read_leb_u32(&bytes[body..end])?;
+                let mut section = Vec::with_capacity(end - body + START_EXPORT.len() + 8);
+                write_leb_u32(&mut section, count.checked_add(1)?);
+                section.extend_from_slice(&bytes[body + read..end]);
+                write_leb_u32(&mut section, START_EXPORT.len() as u32);
+                section.extend_from_slice(START_EXPORT.as_bytes());
+                section.push(0x00);
+                write_leb_u32(&mut section, start);
+                out.push(EXPORT_SECTION);
+                write_leb_u32(&mut out, u32::try_from(section.len()).ok()?);
+                out.extend_from_slice(&section);
+                exported = true;
+            }
+            _ => out.extend_from_slice(&bytes[header..end]),
+        }
+    }
+    exported.then_some(out)
 }
 
 fn valid_plugin_name(name: &str) -> bool {

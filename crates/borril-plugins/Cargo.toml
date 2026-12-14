@@ -7,7 +7,7 @@ description = "Built-in plugins for Borril agents: a bubblewrap sandbox and a We
 
 [features]
 default = ["wasm"]
-wasm = ["dep:wasmi", "dep:async-trait", "dep:tokio-util"]
+wasm = ["dep:wasmi", "dep:async-trait", "dep:tokio-util", "dep:tracing"]
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
@@ -21,6 +21,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["process"] }
 tokio-util = { workspace = true, optional = true }
+tracing = { version = "0.1", optional = true }
 wasmi = { version = "2.0.6", optional = true, default-features = false, features = ["std", "validate", "auto-dispatch"] }
 
 [dev-dependencies]

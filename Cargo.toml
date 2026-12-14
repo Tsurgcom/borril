@@ -5,6 +5,7 @@ members = [
     "crates/borril-providers",
     "crates/borril-runtime",
     "crates/borril-plugins",
+    "crates/borril-plugins/tests/fixtures/probe",
     "crates/borril-plugin-guest",
     "crates/borrild",
     "crates/borril-eval",
@@ -31,6 +32,12 @@ tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 [profile.release.package.unit-convert]
+opt-level = "z"
+codegen-units = 1
+strip = true
+debug = false
+
+[profile.release.package.borril-plugin-probe]
 opt-level = "z"
 codegen-units = 1
 strip = true
