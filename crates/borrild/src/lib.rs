@@ -1,6 +1,7 @@
 pub mod bridge;
 pub mod server;
 pub mod sys;
+mod wasm;
 pub mod wire;
 
 pub use server::{DaemonConfig, DaemonState, EnvPolicy, serve_connection};
@@ -104,6 +105,7 @@ pub async fn run_daemon_with_config(
         reaped_orphans,
         config,
     ));
+    state.load_configured_wasm_plugins().await?;
     state.install_hook_router().await;
 
     let conn_shutdown = CancellationToken::new();
@@ -178,6 +180,7 @@ where
         reaped_orphans,
         config,
     ));
+    state.load_configured_wasm_plugins().await?;
     state.install_hook_router().await;
 
     let conn_shutdown = shutdown.child_token();

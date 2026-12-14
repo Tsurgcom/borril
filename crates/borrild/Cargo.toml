@@ -8,7 +8,7 @@ description = "Private bidirectional Unix Domain Socket (UDS) daemon for the Bor
 [dependencies]
 async-trait.workspace = true
 borril-kernel = { path = "../borril-kernel" }
-borril-plugins = { path = "../borril-plugins" }
+borril-plugins = { path = "../borril-plugins", features = ["wasm"] }
 borril-providers = { path = "../borril-providers" }
 borril-runtime = { path = "../borril-runtime", features = ["otel"] }
 serde.workspace = true
@@ -21,3 +21,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "process"] }
+wat = "1.264"

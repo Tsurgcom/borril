@@ -162,6 +162,8 @@ pub struct DaemonConfig {
     pub frame_body_timeout: Duration,
     pub allowed_uids: Vec<u32>,
     pub env_policy: EnvPolicy,
+    /// WebAssembly plugin files to load when the daemon starts.
+    pub wasm_plugins: Vec<std::path::PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -172,6 +174,7 @@ impl Default for DaemonConfig {
             frame_body_timeout: DEFAULT_FRAME_BODY_TIMEOUT,
             allowed_uids: Vec::new(),
             env_policy: EnvPolicy::from_env(),
+            wasm_plugins: Vec::new(),
         }
     }
 }
@@ -321,6 +324,7 @@ pub struct DaemonState {
     tool_specs: RwLock<HashMap<String, (ToolSpec, u64)>>,
     host_tool_handlers: RwLock<HashMap<String, Arc<dyn ToolHandler>>>,
     host_plugins: RwLock<HashMap<String, HostPluginRecord>>,
+    pub(crate) wasm_plugins: crate::wasm::WasmPluginRegistry,
     mounts: RwLock<HashMap<String, RegisteredMount>>,
     subscriptions: RwLock<HashMap<String, (u64, CancellationToken)>>,
 }
@@ -349,6 +353,7 @@ impl DaemonState {
             tool_specs: RwLock::new(HashMap::new()),
             host_tool_handlers: RwLock::new(HashMap::new()),
             host_plugins: RwLock::new(HashMap::new()),
+            wasm_plugins: Default::default(),
             mounts: RwLock::new(HashMap::new()),
             subscriptions: RwLock::new(HashMap::new()),
         }
@@ -839,6 +844,10 @@ async fn handle_request(
         "registry.register_tool" => (handle_register_tool(state, conn_id, params).await, None),
         "registry.register_mount" => (handle_register_mount(state, params).await, None),
         "registry.register_plugin" => (handle_register_plugin(state, params).await, None),
+        "registry.load_wasm_plugin" => (
+            crate::wasm::handle_load_wasm_plugin(state, params).await,
+            None,
+        ),
         "registry.register_template" => {
             (handle_register_template(state, conn_id, params).await, None)
         }
@@ -2016,6 +2025,7 @@ async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Valu
 
     if want("plugins") {
         let host_plugins = state.host_plugins.read().await;
+        let wasm_plugins = state.wasm_plugins.names().await;
         let list: Vec<Value> = state
             .runtime
             .list_plugins()
@@ -2024,6 +2034,8 @@ async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Valu
             .map(|info| {
                 let source = if host_plugins.contains_key(&info.name) {
                     "host"
+                } else if wasm_plugins.contains(&info.name) {
+                    "wasm"
                 } else {
                     "builtin"
                 };

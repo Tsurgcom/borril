@@ -147,6 +147,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(2);
                 }
             }
+            "--plugin" => {
+                if let Some(val) = args.next() {
+                    daemon_cfg.wasm_plugins.push(PathBuf::from(val));
+                } else {
+                    eprintln!("--plugin requires a path to a .wasm file");
+                    std::process::exit(2);
+                }
+            }
             "--sandbox-network" => {
                 sandbox_network = true;
             }
@@ -160,7 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "borrild {}\nUsage: borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|:memory:] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--sandbox-root DIR] [--sandbox-network] [--sandbox-bwrap PATH]",
+                    "borrild {}\nUsage: borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|:memory:] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--sandbox-root DIR] [--sandbox-network] [--sandbox-bwrap PATH] [--plugin FILE.wasm]...",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
