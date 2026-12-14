@@ -5,7 +5,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: &str = "0.2";
+pub const PROTOCOL_VERSION: &str = "0.3";
 
 pub const MIN_PROTOCOL_VERSION: &str = "0.1";
 
@@ -581,7 +581,7 @@ mod tests {
         );
         assert_eq!(
             negotiate_protocol_version("0.2", Some("0.1"), Some("0.5")).unwrap(),
-            "0.2"
+            "0.3"
         );
         assert!(negotiate_protocol_version("1.0", None, None).is_err());
         assert!(negotiate_protocol_version("0.9", None, None).is_err());

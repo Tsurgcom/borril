@@ -17,8 +17,8 @@ use borril_providers::{
     OpenAiCompatProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
 };
 use borril_runtime::{
-    BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, RuntimeError,
-    SequencedHostEvent, StoreError, TextDeltaEvent, TraceQuery, VaultEntry,
+    BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, NewSchedule, RuntimeError,
+    SequencedHostEvent, StoreError, TextDeltaEvent, TraceQuery, VaultEntry, scheduling_tool_specs,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -742,6 +742,7 @@ fn is_observer_allowed_method(method: &str) -> bool {
             | "artifact.get"
             | "artifact.list"
             | "vault.recall"
+            | "schedule.list"
     )
 }
 
@@ -812,6 +813,9 @@ async fn handle_request(
         "vault.insert" => (handle_vault_insert(state, params).await, None),
         "vault.recall" => (handle_vault_recall(state, params).await, None),
         "vault.record_citation" => (handle_vault_record_citation(state, params).await, None),
+        "schedule.create" => (handle_schedule_create(state, params).await, None),
+        "schedule.list" => (handle_schedule_list(state, params).await, None),
+        "schedule.cancel" => (handle_schedule_cancel(state, params).await, None),
         other => (Err(RpcError::method_not_found(other)), None),
     }
 }
@@ -913,6 +917,7 @@ async fn handle_hello(
             "fail_closed_hooks": true,
             "ownership_routing": true,
             "stdio": true,
+            "schedules": true,
         },
     }))
 }
@@ -1325,6 +1330,8 @@ struct RegisterTemplateParams {
     auto_recall_limit: usize,
     #[serde(default)]
     background_review: bool,
+    #[serde(default)]
+    scheduling: bool,
 }
 
 fn default_depth() -> u8 {
@@ -1451,6 +1458,9 @@ async fn handle_register_template(
         }
     }
     drop(tools_map);
+    if p.scheduling {
+        add_scheduling_tools(&mut tools);
+    }
 
     let mounts_map = state.mounts.read().await;
     for mid in &p.allowed_mounts {
@@ -1551,6 +1561,16 @@ struct UpsertTemplateParams {
     idle_evict_ms: Option<u64>,
     #[serde(default = "default_template_version")]
     version: String,
+    #[serde(default)]
+    scheduling: bool,
+}
+
+fn add_scheduling_tools(tools: &mut Vec<ToolSpec>) {
+    for spec in scheduling_tool_specs() {
+        if !tools.iter().any(|t| t.name == spec.name) {
+            tools.push(spec);
+        }
+    }
 }
 
 fn default_chat_port() -> String {
@@ -1616,6 +1636,9 @@ async fn handle_upsert_template(
         }
     }
     drop(tools_map);
+    if p.scheduling {
+        add_scheduling_tools(&mut resolved_specs);
+    }
 
     let mut budget = BudgetPolicy::default();
     if let Some(steps) = p.max_steps_per_turn {
@@ -1910,6 +1933,115 @@ async fn handle_dispatch(
         },
     };
     (Ok(reply), Some(fwd))
+}
+
+#[derive(Deserialize)]
+struct ScheduleCreateParams {
+    template_id: String,
+    key: String,
+    #[serde(default)]
+    at_ms: Option<u64>,
+    #[serde(default)]
+    delay_ms: Option<u64>,
+    #[serde(default)]
+    every_ms: Option<u64>,
+    #[serde(default)]
+    port_id: Option<String>,
+    message: Value,
+}
+
+#[derive(Deserialize)]
+struct ScheduleTargetParams {
+    template_id: String,
+    key: String,
+    #[serde(default)]
+    schedule_id: Option<String>,
+}
+
+fn schedule_instance(template_id: &str, key: &str) -> Result<InstanceId, RpcError> {
+    if template_id.contains(':') {
+        return Err(RpcError::invalid_params(format!(
+            "invalid template_id '{template_id}': must not contain ':'"
+        )));
+    }
+    parse_instance_id(&format!("{template_id}:{key}")).map_err(RpcError::invalid_params)
+}
+
+async fn handle_schedule_create(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: ScheduleCreateParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = schedule_instance(&p.template_id, &p.key)?;
+    let now = borril_runtime::actor::now_epoch_ms();
+    let first_fire_at_ms = match (p.at_ms, p.delay_ms, p.every_ms) {
+        (Some(_), Some(_), _) => {
+            return Err(RpcError::invalid_params(
+                "give at most one of 'at_ms' and 'delay_ms'",
+            ));
+        }
+        (Some(at), None, _) => at,
+        (None, Some(delay), _) => now.saturating_add(delay),
+        (None, None, Some(every)) => now.saturating_add(every),
+        (None, None, None) => {
+            return Err(RpcError::invalid_params(
+                "give 'at_ms', 'delay_ms' or 'every_ms'",
+            ));
+        }
+    };
+    let payload = match p.message {
+        Value::String(text) => json!({ "message": text }),
+        Value::Null => return Err(RpcError::invalid_params("'message' is required")),
+        other => other,
+    };
+    let schedule = state
+        .runtime
+        .create_schedule(
+            &id,
+            NewSchedule {
+                first_fire_at_ms,
+                interval: p.every_ms.map(Duration::from_millis),
+                port_id: p.port_id,
+                payload,
+            },
+        )
+        .await
+        .map_err(|e| match e {
+            RuntimeError::UnknownTemplate(_) | RuntimeError::Validation(_) => {
+                RpcError::validation(e.to_string())
+            }
+            other => RpcError::internal(other.to_string()),
+        })?;
+    Ok(json!({
+        "schedule_id": schedule.schedule_id,
+        "next_fire_at_ms": schedule.next_fire_at_ms,
+        "schedule": schedule,
+    }))
+}
+
+async fn handle_schedule_list(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: ScheduleTargetParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = schedule_instance(&p.template_id, &p.key)?;
+    let schedules = state
+        .runtime
+        .schedules(&id)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(json!({ "schedules": schedules }))
+}
+
+async fn handle_schedule_cancel(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: ScheduleTargetParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = schedule_instance(&p.template_id, &p.key)?;
+    let schedule_id = p
+        .schedule_id
+        .ok_or_else(|| RpcError::invalid_params("'schedule_id' is required"))?;
+    let cancelled = state
+        .runtime
+        .cancel_schedule(&id, &schedule_id)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(json!({ "schedule_id": schedule_id, "cancelled": cancelled }))
 }
 
 #[derive(Deserialize)]
