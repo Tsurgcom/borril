@@ -70,6 +70,8 @@ class TestSandboxSettings(unittest.TestCase):
             Sandbox(cpu_secs=-1)
         with self.assertRaises(ValueError):
             Sandbox(max_procs=2**32)
+        with self.assertRaises(ValueError):
+            Sandbox(cpu_secs=2**64)
         with self.assertRaises(TypeError):
             Sandbox(memory_mib=1.5)  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
@@ -102,6 +104,26 @@ class TestSandboxSettings(unittest.TestCase):
         )
 
 
+class TestNetworkGate(unittest.IsolatedAsyncioTestCase):
+    async def test_networked_sandbox_needs_the_operator_flag(self) -> None:
+        mock_llm = MockSseServer([])
+        await mock_llm.start()
+        try:
+            agent = Agent(
+                model=MODEL,
+                plugins=["sandbox-net"],
+                provider=mock_provider(mock_llm),
+                borrild_bin=BORRILD_BIN,
+            )
+            with self.assertRaises(BorrilRpcError) as raised:
+                await agent.start()
+            await agent.close()
+            self.assertIn("--sandbox-network", raised.exception.message)
+            self.assertIn("Sandbox(network=True)", raised.exception.message)
+        finally:
+            await mock_llm.stop()
+
+
 class TestSandboxOverStdio(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         if not bwrap_works():
@@ -124,24 +146,6 @@ class TestSandboxOverStdio(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 bash_output(mock_llm.seen_bodies[-1], "toolu_p"), ["3", "200", "1"]
             )
-        finally:
-            await mock_llm.stop()
-
-    async def test_networked_sandbox_needs_the_operator_flag(self) -> None:
-        mock_llm = MockSseServer([])
-        await mock_llm.start()
-        try:
-            agent = Agent(
-                model=MODEL,
-                plugins=["sandbox-net"],
-                provider=mock_provider(mock_llm),
-                borrild_bin=BORRILD_BIN,
-            )
-            with self.assertRaises(BorrilRpcError) as raised:
-                await agent.start()
-            await agent.close()
-            self.assertIn("--sandbox-network", raised.exception.message)
-            self.assertIn("Sandbox(network=True)", raised.exception.message)
         finally:
             await mock_llm.stop()
 

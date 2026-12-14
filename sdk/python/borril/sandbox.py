@@ -7,14 +7,15 @@ from typing import Optional, Union
 PathLike = Union[str, Path]
 
 _U32_MAX = 2**32 - 1
+_U64_MAX = 2**64 - 1
 _LIMITS = {
-    "cpu_secs": ("--sandbox-cpu-secs", None),
-    "memory_mib": ("--sandbox-memory-mib", None),
+    "cpu_secs": ("--sandbox-cpu-secs", _U64_MAX),
+    "memory_mib": ("--sandbox-memory-mib", _U64_MAX),
     "max_procs": ("--sandbox-max-procs", _U32_MAX),
-    "max_file_mib": ("--sandbox-max-file-mib", None),
+    "max_file_mib": ("--sandbox-max-file-mib", _U64_MAX),
     "max_open_files": ("--sandbox-max-open-files", _U32_MAX),
-    "quota_mib": ("--sandbox-quota-mib", None),
-    "expire_days": ("--sandbox-expire-days", None),
+    "quota_mib": ("--sandbox-quota-mib", _U64_MAX),
+    "expire_days": ("--sandbox-expire-days", _U64_MAX),
 }
 _PATHS = {
     "root": "--sandbox-root",
@@ -83,7 +84,7 @@ class Sandbox:
                 raise TypeError(f"{name} must be a whole number or None")
             if value < 0:
                 raise ValueError(f"{name} must not be negative (0 means no limit)")
-            if most is not None and value > most:
+            if value > most:
                 raise ValueError(f"{name} must be at most {most}")
         for name in _PATHS:
             value = getattr(self, name)
