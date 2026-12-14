@@ -1,0 +1,15 @@
+[package]
+name = "unit-convert"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Example Borril WebAssembly plugin that converts units"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+borril-plugin-guest = { path = "../../../crates/borril-plugin-guest" }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }

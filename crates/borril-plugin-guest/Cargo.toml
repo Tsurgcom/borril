@@ -1,0 +1,11 @@
+[package]
+name = "borril-plugin-guest"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+description = "Write Borril plugins in Rust and compile them to WebAssembly"
+
+[dependencies]
+schemars = "1"
+serde.workspace = true
+serde_json.workspace = true

@@ -5,8 +5,10 @@ members = [
     "crates/borril-providers",
     "crates/borril-runtime",
     "crates/borril-plugins",
+    "crates/borril-plugin-guest",
     "crates/borrild",
     "crates/borril-eval",
+    "examples/wasm-plugins/unit-convert",
 ]
 
 [workspace.package]
@@ -27,3 +29,9 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util", "signal"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
+
+[profile.release.package.unit-convert]
+opt-level = "z"
+codegen-units = 1
+strip = true
+debug = false
