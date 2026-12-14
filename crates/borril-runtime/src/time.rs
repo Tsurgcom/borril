@@ -1,4 +1,3 @@
-use crate::actor::now_epoch_ms;
 use crate::runtime::{BorrilRuntime, RuntimeError};
 use borril_kernel::{InstanceId, ZoneOffset};
 use jiff::Timestamp;
@@ -96,8 +95,7 @@ impl BorrilRuntime {
             ));
         }
         let canonical = timezone.map(canonical_timezone).transpose()?;
-        self.store()
-            .set_instance_timezone(instance_id, canonical.as_deref(), now_epoch_ms())
+        self.store_instance_timezone(instance_id, canonical.as_deref())
             .await?;
         Ok(canonical)
     }

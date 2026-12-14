@@ -1,11 +1,19 @@
 use borril_kernel::{
-    Envelope, FrameEntryKind, HostEvent, InstanceId, ProjectedBlock, ProjectedRequest,
-    ProjectedRole, SenderRef, StopReason, TokenUsage, TurnOutcome,
+    CoreProfile, Envelope, FrameEntry, FrameEntryKind, HostEvent, InstanceId, ProjectedBlock,
+    ProjectedRequest, ProjectedRole, SenderRef, StopReason, SuspendedSnapshot, TokenUsage,
+    TurnOutcome,
 };
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
-use borril_runtime::{BorrilStore, ProactiveSettings};
+use borril_runtime::store::QueuedMailboxItem;
+use borril_runtime::{
+    ArtifactRecord, ArtifactSummary, BorrilStore, DueIdleCompaction, DueSchedule,
+    DurableEventRecord, EnqueueResult, HydratedInstance, InstanceInspection, InstanceListQuery,
+    MetricsQuery, MetricsSummary, ProactiveSettings, Schedule, StoreError, TraceQuery, TraceRecord,
+    VaultEntry,
+};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn now_ms() -> u64 {
@@ -449,4 +457,445 @@ async fn raw_templates_get_validated_and_canonical_zones() {
         rt.session("raw", "u1").timezone().await.unwrap(),
         "Europe/Berlin"
     );
+}
+
+struct CountingStore {
+    inner: Arc<SqliteStore>,
+    timezone_reads: AtomicUsize,
+    claims: AtomicUsize,
+}
+
+#[async_trait]
+impl BorrilStore for CountingStore {
+    async fn claim_and_hydrate(
+        &self,
+        instance_id: &InstanceId,
+        owner_boot_id: &str,
+        lease_ms: u64,
+        now_ms: u64,
+    ) -> Result<HydratedInstance, StoreError> {
+        self.claims.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .claim_and_hydrate(instance_id, owner_boot_id, lease_ms, now_ms)
+            .await
+    }
+    async fn renew_lease_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        new_lease_expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .renew_lease_fenced(instance_id, expected_fence, new_lease_expires_at_ms, now_ms)
+            .await
+    }
+    async fn enqueue_mailbox(
+        &self,
+        instance_id: &InstanceId,
+        envelope: &Envelope,
+        idempotency_key: Option<&str>,
+    ) -> Result<EnqueueResult, StoreError> {
+        self.inner
+            .enqueue_mailbox(instance_id, envelope, idempotency_key)
+            .await
+    }
+    async fn pop_mailbox_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+    ) -> Result<Option<QueuedMailboxItem>, StoreError> {
+        self.inner
+            .pop_mailbox_fenced(instance_id, expected_fence)
+            .await
+    }
+    async fn set_mailbox_status_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        row_id: i64,
+        status: &str,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .set_mailbox_status_fenced(instance_id, expected_fence, row_id, status)
+            .await
+    }
+    async fn append_frame_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        entries: &[FrameEntry],
+        events: &[HostEvent],
+        host_truth_baseline: Option<&Value>,
+        lease_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .append_frame_fenced(
+                instance_id,
+                expected_fence,
+                entries,
+                events,
+                host_truth_baseline,
+                lease_ms,
+                now_ms,
+            )
+            .await
+    }
+    async fn persist_suspension_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        snapshot: &SuspendedSnapshot,
+        events: &[HostEvent],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .persist_suspension_fenced(instance_id, expected_fence, snapshot, events, now_ms)
+            .await
+    }
+    async fn clear_suspension_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .clear_suspension_fenced(instance_id, expected_fence, now_ms)
+            .await
+    }
+    async fn commit_turn_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        turn_id: &str,
+        outcome: &TurnOutcome,
+        core_profile: &CoreProfile,
+        core_profile_baseline: Option<&CoreProfile>,
+        lease_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .commit_turn_fenced(
+                instance_id,
+                expected_fence,
+                turn_id,
+                outcome,
+                core_profile,
+                core_profile_baseline,
+                lease_ms,
+                now_ms,
+            )
+            .await
+    }
+    async fn advance_checkpoint_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        new_checkpoint_seq: u64,
+        summary: &str,
+        core_profile_baseline: &CoreProfile,
+        host_truth_baseline: &Value,
+        thinking_floor_seq: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .advance_checkpoint_fenced(
+                instance_id,
+                expected_fence,
+                new_checkpoint_seq,
+                summary,
+                core_profile_baseline,
+                host_truth_baseline,
+                thinking_floor_seq,
+                now_ms,
+            )
+            .await
+    }
+    async fn release_lease_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        target_lifecycle: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .release_lease_fenced(instance_id, expected_fence, target_lifecycle, now_ms)
+            .await
+    }
+    async fn events_since(
+        &self,
+        instance_id: &InstanceId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<DurableEventRecord>, StoreError> {
+        self.inner.events_since(instance_id, after_seq, limit).await
+    }
+    async fn reap_orphaned_leases(
+        &self,
+        current_boot_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<String>, StoreError> {
+        self.inner
+            .reap_orphaned_leases(current_boot_id, now_ms)
+            .await
+    }
+    async fn checkpoint_wal(&self) -> Result<(), StoreError> {
+        self.inner.checkpoint_wal().await
+    }
+    async fn vault_insert(&self, entry: &VaultEntry) -> Result<(), StoreError> {
+        self.inner.vault_insert(entry).await
+    }
+    async fn vault_recall(
+        &self,
+        namespace: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<VaultEntry>, StoreError> {
+        self.inner.vault_recall(namespace, query, limit).await
+    }
+    async fn vault_record_citation(&self, entry_id: &str, now_ms: u64) -> Result<(), StoreError> {
+        self.inner.vault_record_citation(entry_id, now_ms).await
+    }
+    async fn store_artifact(&self, artifact: &ArtifactRecord) -> Result<(), StoreError> {
+        self.inner.store_artifact(artifact).await
+    }
+    async fn load_artifact(&self, artifact_id: &str) -> Result<Option<ArtifactRecord>, StoreError> {
+        self.inner.load_artifact(artifact_id).await
+    }
+    async fn list_artifacts(
+        &self,
+        instance_id: &InstanceId,
+        turn_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ArtifactSummary>, StoreError> {
+        self.inner.list_artifacts(instance_id, turn_id, limit).await
+    }
+    async fn append_trace(&self, trace: &TraceRecord) -> Result<(), StoreError> {
+        self.inner.append_trace(trace).await
+    }
+    async fn query_traces(&self, query: &TraceQuery) -> Result<Vec<TraceRecord>, StoreError> {
+        self.inner.query_traces(query).await
+    }
+    async fn metrics_summary(&self, query: &MetricsQuery) -> Result<MetricsSummary, StoreError> {
+        self.inner.metrics_summary(query).await
+    }
+    async fn inspect_instance(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Option<InstanceInspection>, StoreError> {
+        self.inner.inspect_instance(instance_id).await
+    }
+    async fn list_instances(
+        &self,
+        query: &InstanceListQuery,
+    ) -> Result<Vec<InstanceInspection>, StoreError> {
+        self.inner.list_instances(query).await
+    }
+    async fn list_frame_entries(
+        &self,
+        instance_id: &InstanceId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<FrameEntry>, StoreError> {
+        self.inner
+            .list_frame_entries(instance_id, after_seq, limit)
+            .await
+    }
+    async fn fork_instance(
+        &self,
+        source: &InstanceId,
+        target: &InstanceId,
+        allow_idle_active: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .fork_instance(source, target, allow_idle_active, now_ms)
+            .await
+    }
+    async fn release_lease_on_crash_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .release_lease_on_crash_fenced(instance_id, expected_fence, now_ms)
+            .await
+    }
+    async fn list_recovery_queue_page(
+        &self,
+        limit: usize,
+        after_instance: Option<&InstanceId>,
+    ) -> Result<Vec<InstanceId>, StoreError> {
+        self.inner
+            .list_recovery_queue_page(limit, after_instance)
+            .await
+    }
+    async fn cancel_suspended_instance(
+        &self,
+        instance_id: &InstanceId,
+        detail: &str,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .cancel_suspended_instance(instance_id, detail, now_ms)
+            .await
+    }
+    async fn set_instance_tainted_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        tainted: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .set_instance_tainted_fenced(instance_id, expected_fence, tainted, now_ms)
+            .await
+    }
+    async fn gc(&self, policy: &RetentionPolicy) -> Result<GcStats, StoreError> {
+        self.inner.gc(policy).await
+    }
+    async fn arm_idle_compaction_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        due_at_ms: u64,
+        cache_expires_at_ms: u64,
+        port_id: &str,
+        use_fallback: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .arm_idle_compaction_fenced(
+                instance_id,
+                expected_fence,
+                due_at_ms,
+                cache_expires_at_ms,
+                port_id,
+                use_fallback,
+                now_ms,
+            )
+            .await
+    }
+    async fn clear_idle_compaction(&self, instance_id: &InstanceId) -> Result<(), StoreError> {
+        self.inner.clear_idle_compaction(instance_id).await
+    }
+    async fn take_due_idle_compactions(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<DueIdleCompaction>, StoreError> {
+        self.inner.take_due_idle_compactions(now_ms, limit).await
+    }
+    async fn create_schedule(
+        &self,
+        schedule: &Schedule,
+        expected_fence: Option<u64>,
+        max_active: Option<usize>,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .create_schedule(schedule, expected_fence, max_active)
+            .await
+    }
+    async fn list_schedules(&self, instance_id: &InstanceId) -> Result<Vec<Schedule>, StoreError> {
+        self.inner.list_schedules(instance_id).await
+    }
+    async fn cancel_schedule(
+        &self,
+        instance_id: &InstanceId,
+        schedule_id: &str,
+        expected_fence: Option<u64>,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .cancel_schedule(instance_id, schedule_id, expected_fence, now_ms)
+            .await
+    }
+    async fn take_due_schedules(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<DueSchedule>, StoreError> {
+        self.inner.take_due_schedules(now_ms, limit).await
+    }
+    async fn ack_schedule_dispatch(
+        &self,
+        schedule_id: &str,
+        dispatch_id: &str,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .ack_schedule_dispatch(schedule_id, dispatch_id)
+            .await
+    }
+    async fn set_instance_timezone(
+        &self,
+        instance_id: &InstanceId,
+        timezone: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .set_instance_timezone(instance_id, timezone, now_ms)
+            .await
+    }
+    async fn instance_timezone(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Option<String>, StoreError> {
+        self.timezone_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.instance_timezone(instance_id).await
+    }
+}
+
+#[tokio::test]
+async fn turns_read_the_zone_from_memory_and_see_changes_while_resident() {
+    let store = Arc::new(CountingStore {
+        inner: Arc::new(SqliteStore::open_in_memory().unwrap()),
+        timezone_reads: AtomicUsize::new(0),
+        claims: AtomicUsize::new(0),
+    });
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![
+            answer("one"),
+            answer("two"),
+            answer("three"),
+            answer("four"),
+        ],
+    ));
+    let agent = AgentDef::new("assistant")
+        .model("scripted/model")
+        .idle_evict(Duration::from_secs(60))
+        .time(TimeSettings {
+            timezone: Some("Europe/Berlin".into()),
+            ..TimeSettings::default()
+        });
+    let rt = runtime(store.clone(), provider.clone(), agent).await;
+    let id = InstanceId::new("assistant", "u1");
+    let session = rt.session("assistant", "u1");
+
+    session.set_timezone("Asia/Tokyo").await.unwrap();
+    session.run("one").await.unwrap();
+    assert!(rt.is_resident(&id).await);
+    session.run("two").await.unwrap();
+    session.set_timezone("America/New_York").await.unwrap();
+    session.run("three").await.unwrap();
+    rt.set_timezone(&id, None).await.unwrap();
+    session.run("four").await.unwrap();
+    assert!(rt.is_resident(&id).await);
+
+    assert_eq!(store.claims.load(Ordering::SeqCst), 1);
+    assert_eq!(store.timezone_reads.load(Ordering::SeqCst), 0);
+    let requests = provider.seen_requests();
+    let texts = user_texts(&requests[3]);
+    assert_eq!(texts.len(), 4);
+    for (text, suffix) in texts.iter().zip([
+        " Asia/Tokyo]\none",
+        " Asia/Tokyo]\ntwo",
+        " America/New_York]\nthree",
+        " Europe/Berlin]\nfour",
+    ]) {
+        assert!(text.ends_with(suffix), "{text}");
+    }
+    rt.shutdown().await;
 }

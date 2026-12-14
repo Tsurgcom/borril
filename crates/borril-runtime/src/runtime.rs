@@ -399,6 +399,22 @@ impl RuntimeInner {
         self.tasks.spawn(fut);
     }
 
+    pub(crate) async fn store_instance_timezone(
+        &self,
+        instance_id: &InstanceId,
+        timezone: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        let _inst_lock = self.acquire_instance_lock(instance_id).await;
+        self.store
+            .set_instance_timezone(instance_id, timezone, now_epoch_ms())
+            .await?;
+        if let Some(entry) = self.residents.read().await.get(&instance_id.canonical()) {
+            *entry.timezone.lock().unwrap_or_else(|e| e.into_inner()) =
+                timezone.map(str::to_string);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn acquire_instance_lock(
         &self,
         instance_id: &InstanceId,
@@ -640,6 +656,7 @@ impl RuntimeInner {
 
         let initially_tainted = hydrated.tainted;
         let last_active_at_ms = hydrated.last_active_at_ms;
+        let timezone = Arc::new(StdMutex::new(hydrated.timezone.clone()));
         let tree_budget = fresh_turn_tree_budget(&template);
         let state = build_instance_state(hydrated, template, tree_budget, false);
 
@@ -679,6 +696,7 @@ impl RuntimeInner {
             boot_id: self.boot_id.clone(),
             config: self.config.clone(),
             runtime: Arc::downgrade(self),
+            timezone: timezone.clone(),
         };
 
         {
@@ -692,6 +710,7 @@ impl RuntimeInner {
                     events,
                     live_turn,
                     template: template_for_parent,
+                    timezone,
                 },
             );
         }
@@ -1720,6 +1739,16 @@ impl BorrilRuntime {
 
     pub async fn default_port_for_template(&self, template_id: &str) -> Option<String> {
         self.inner.default_port_for_template(template_id).await
+    }
+
+    pub(crate) async fn store_instance_timezone(
+        &self,
+        instance_id: &InstanceId,
+        timezone: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        self.inner
+            .store_instance_timezone(instance_id, timezone)
+            .await
     }
 
     pub(crate) async fn template_time_settings(

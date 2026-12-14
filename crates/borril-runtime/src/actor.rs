@@ -471,6 +471,7 @@ pub struct ResidentEntry {
     pub events: EventBus,
     pub live_turn: Arc<StdMutex<Option<LiveTurnStatus>>>,
     pub(crate) template: Arc<TemplateSpec>,
+    pub(crate) timezone: Arc<StdMutex<Option<String>>>,
 }
 
 pub struct ActorHandles {
@@ -490,6 +491,7 @@ pub struct ActorHandles {
     pub boot_id: String,
     pub config: Arc<StdMutex<RuntimeConfig>>,
     pub(crate) runtime: Weak<RuntimeInner>,
+    pub(crate) timezone: Arc<StdMutex<Option<String>>>,
 }
 
 impl ActorHandles {
@@ -1200,7 +1202,7 @@ async fn run_instance_actor_inner(
                 if !state.is_child_subagent {
                     state.tree_budget = fresh_turn_tree_budget(&state.template);
                 }
-                let zone = inbound_zone(&state, &handles, envelope.timestamp_ms).await;
+                let zone = inbound_zone(&state, &handles, envelope.timestamp_ms);
                 Some(KernelEvent::MailboxPop {
                     envelope,
                     now_ms: now_epoch_ms(),
@@ -1434,7 +1436,7 @@ fn prepare_cancel_event(
     KernelEvent::CancelRequested { reason }
 }
 
-async fn inbound_zone(
+fn inbound_zone(
     state: &InstanceState,
     handles: &ActorHandles,
     timestamp_ms: u64,
@@ -1442,17 +1444,11 @@ async fn inbound_zone(
     if !state.template.time.timestamps {
         return None;
     }
-    let stored = match handles.store.instance_timezone(&state.id).await {
-        Ok(zone) => zone,
-        Err(err) => {
-            tracing::warn!(
-                instance_id = %state.id.canonical(),
-                error = %err,
-                "could not read the instance time zone"
-            );
-            None
-        }
-    };
+    let stored = handles
+        .timezone
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let name = stored.or_else(|| state.template.time.timezone.clone());
     Some(crate::time::zone_offset_at(name.as_deref(), timestamp_ms))
 }
@@ -1514,7 +1510,7 @@ async fn start_mailbox_turn(
     if !state.is_child_subagent {
         state.tree_budget = fresh_turn_tree_budget(&state.template);
     }
-    let zone = inbound_zone(state, handles, item.envelope.timestamp_ms).await;
+    let zone = inbound_zone(state, handles, item.envelope.timestamp_ms);
     let effects = borril_kernel::step(
         state,
         KernelEvent::MailboxPop {
