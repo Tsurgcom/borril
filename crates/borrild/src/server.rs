@@ -166,6 +166,8 @@ pub struct DaemonConfig {
     pub env_policy: EnvPolicy,
     /// WebAssembly plugin files to load when the daemon starts.
     pub wasm_plugins: Vec<std::path::PathBuf>,
+    /// Limits for WebAssembly plugins that a load request doesn't override.
+    pub wasm_limits: borril_plugins::WasmLimits,
 }
 
 impl Default for DaemonConfig {
@@ -177,6 +179,7 @@ impl Default for DaemonConfig {
             allowed_uids: Vec::new(),
             env_policy: EnvPolicy::from_env(),
             wasm_plugins: Vec::new(),
+            wasm_limits: borril_plugins::WasmLimits::default(),
         }
     }
 }
