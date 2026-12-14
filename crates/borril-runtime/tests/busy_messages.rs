@@ -286,6 +286,35 @@ async fn busy_b_a_steer_during_tool_execution_reaches_the_next_call_once() {
 }
 
 #[tokio::test]
+async fn a_steer_that_looks_like_a_command_is_plain_text() {
+    let mut h = Harness::new(
+        vec![call_tool("pause"), text("done")],
+        quiet_budget(),
+        100_000,
+    )
+    .await;
+    let session = h.runtime.session("busy", "slash");
+    let stream = session.send("go").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), h.tool_entered.recv())
+        .await
+        .unwrap();
+    assert!(session.steer("/compact /delete now").await.unwrap());
+    h.tool_release.notify_one();
+    assert_eq!(stream.collect_result().await.unwrap().text, "done");
+    assert!(h.seen(1).contains("/compact /delete now"));
+    assert_eq!(h.seen_count(), 2);
+    let info = h
+        .runtime
+        .inspect(session.instance_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.checkpoint_seq, 0);
+    assert_eq!(h.steer_entries("slash", "/compact /delete now").await, 1);
+    h.runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn busy_b_a_steer_left_unread_by_a_cancelled_turn_stays_in_history() {
     let mut h = Harness::new(vec![call_tool("pause")], quiet_budget(), 100_000).await;
     let session = h.runtime.session("busy", "b2");
