@@ -499,5 +499,84 @@ class TestEditedSkillsAgainstOneSocketDaemon(unittest.IsolatedAsyncioTestCase):
             await mock_llm.stop()
 
 
+class TestReconnectRereadsSkillAndPluginPaths(unittest.IsolatedAsyncioTestCase):
+    async def test_a_reconnect_registers_files_edited_since_start(self) -> None:
+        mock_llm = MockSseServer([text_reply("One."), text_reply("Two.")])
+        await mock_llm.start()
+        sock = Path(tempfile.gettempdir()) / f"borril_reread_{uuid.uuid4().hex}.sock"
+        proc = await spawn_borrild(sock)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+
+                def write(version: str) -> None:
+                    for path, text in {
+                        "pinned/house-style/SKILL.md": "---\nname: house-style\n"
+                        f"description: Style.\n---\nPINNED-{version}",
+                        "notes/INSTRUCTIONS.md": f"NOTES-{version}",
+                    }.items():
+                        (root / path).parent.mkdir(parents=True, exist_ok=True)
+                        (root / path).write_text(text, encoding="utf-8")
+
+                write("v1")
+                inline = Skill(
+                    name="inline", description="Inline.", instructions="INLINE-v1"
+                )
+                agent = Agent(
+                    model="anthropic_mock/claude-sonnet-4-5",
+                    name="rereader",
+                    pinned_skills=[root / "pinned", inline],
+                    plugins=[root / "notes"],
+                    idle_evict_ms=600_000,
+                    socket=sock,
+                    provider=ProviderSpec(
+                        id="anthropic_mock",
+                        kind="anthropic",
+                        base_url=mock_llm.base_url,
+                        api_key="sk-mock",
+                    ),
+                )
+                async with agent:
+                    reply = await agent.session("u1").run("Hi")
+                    self.assertEqual(reply.text, "One.")
+                    for marker in ("PINNED-v1", "NOTES-v1", "INLINE-v1"):
+                        self.assertIn(marker, json.dumps(mock_llm.seen_bodies[0]))
+
+                    client = agent.client
+
+                    async def follow() -> None:
+                        async for _ in client.subscribe_stream("rereader:u1"):
+                            pass
+
+                    follower = asyncio.create_task(follow())
+                    try:
+                        while not client._subscribers.get("rereader:u1"):
+                            await asyncio.sleep(0.01)
+                        write("v2")
+                        old_conn = client.conn_id
+                        assert client._writer is not None
+                        client._writer.transport.abort()
+
+                        async def reconnected() -> None:
+                            while client.conn_id == old_conn:
+                                await asyncio.sleep(0.02)
+
+                        await asyncio.wait_for(reconnected(), timeout=10)
+
+                        reply = await agent.session("u2").run("Hi")
+                        self.assertEqual(reply.text, "Two.")
+                        new = json.dumps(mock_llm.seen_bodies[1])
+                        for marker in ("PINNED-v2", "NOTES-v2", "INLINE-v1"):
+                            self.assertIn(marker, new)
+                        self.assertNotIn("PINNED-v1", new)
+                        self.assertNotIn("NOTES-v1", new)
+                    finally:
+                        follower.cancel()
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+            await mock_llm.stop()
+
+
 if __name__ == "__main__":
     unittest.main()
