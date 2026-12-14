@@ -1446,11 +1446,11 @@ fn load_inspection_for_row(
     })
 }
 
-fn parse_permission_mode(raw: &str) -> Option<PermissionMode> {
+pub(super) fn parse_permission_mode(raw: &str) -> Option<PermissionMode> {
     serde_json::from_value(Value::String(raw.to_string())).ok()
 }
 
-fn permission_mode_text(mode: PermissionMode) -> String {
+pub(super) fn permission_mode_text(mode: PermissionMode) -> String {
     match serde_json::to_value(mode) {
         Ok(Value::String(text)) => text,
         _ => String::new(),

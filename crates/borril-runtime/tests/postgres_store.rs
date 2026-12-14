@@ -51,6 +51,7 @@ fn envelope(turn_id: &str, ts: u64) -> Envelope {
         host_truth: None,
         timestamp_ms: ts,
         preamble: Vec::new(),
+        provenance: Default::default(),
     }
 }
 
@@ -439,5 +440,5 @@ async fn a_second_owner_is_refused_and_errors_hide_the_password() {
         .unwrap()
         .to_string();
     assert!(!error.contains(secret), "{error}");
-    assert_eq!(schema.open().await.schema_version().await.unwrap(), 15);
+    assert_eq!(schema.open().await.schema_version().await.unwrap(), 16);
 }

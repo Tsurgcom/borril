@@ -211,6 +211,11 @@ CREATE TABLE pending_steers (
 CREATE INDEX idx_pending_steers_instance ON pending_steers (instance_id, seq);
 "#;
 
+const SCHEMA_V16: &str = r#"
+ALTER TABLE instances ADD COLUMN IF NOT EXISTS permission_mode TEXT COLLATE "C";
+ALTER TABLE instances ADD COLUMN IF NOT EXISTS taint_cleared_through_seq BIGINT NOT NULL DEFAULT 0;
+"#;
+
 pub(super) async fn migrate(client: &mut Client) -> Result<i32, StoreError> {
     let tx = client.transaction().await.map_err(map_pg_err)?;
     let schema: Option<String> = tx
@@ -248,6 +253,9 @@ pub(super) async fn migrate(client: &mut Client) -> Result<i32, StoreError> {
     }
     if current < 15 {
         tx.batch_execute(SCHEMA_V15).await.map_err(map_pg_err)?;
+    }
+    if current < 16 {
+        tx.batch_execute(SCHEMA_V16).await.map_err(map_pg_err)?;
     }
     if stored.is_none() {
         tx.execute(

@@ -9,7 +9,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges, HostEvent,
-    InstanceId, SteerMessage, SuspendedSnapshot, TokenUsage, TurnOutcome,
+    InstanceId, JUDGE_INTERACTION_KIND, PermissionMode, SteerMessage, SuspendedSnapshot,
+    TokenUsage, TurnOutcome,
 };
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -19,8 +20,9 @@ use tokio_postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
 use self::conn::{Pool, map_pg_err};
 use super::sqlite::{
     INSTANCE_DATA_TABLES, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, SUBAGENT_TAINT,
-    SubagentRow, event_turn_id, interrupted_tool_outcome, next_interval_fire, parse_schedule_row,
-    parse_subagent_row, resolve_mailbox_turn_id, split_canonical,
+    SubagentRow, event_turn_id, interrupted_tool_outcome, next_interval_fire,
+    parse_permission_mode, parse_schedule_row, parse_subagent_row, permission_mode_text,
+    resolve_mailbox_turn_id, split_canonical,
 };
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
@@ -31,7 +33,7 @@ use crate::store::{
     TraceQuery, TraceRecord, VaultEntry,
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 15;
+pub(super) const SCHEMA_VERSION: i32 = 16;
 
 const EVENT_LOG_LOCK: i32 = 0x426f_7201;
 const SCHEDULE_LIMIT_LOCK: i32 = 0x426f_7202;
@@ -970,7 +972,7 @@ async fn query_instance_metrics<C: GenericClient>(
 const INSPECTION_COLUMNS: &str = "instance_id, template_id, lifecycle, fence, history_version,
      checkpoint_seq, compaction_summary, core_profile_json, suspended_state_json,
      last_active_at_ms, next_event_seq, idle_compaction_due_at_ms,
-     idle_compaction_cache_expires_at_ms";
+     idle_compaction_cache_expires_at_ms, tainted, permission_mode";
 
 async fn load_inspection_for_row<C: GenericClient>(
     client: &C,
@@ -978,10 +980,14 @@ async fn load_inspection_for_row<C: GenericClient>(
 ) -> Result<InstanceInspection, StoreError> {
     let id_str: String = row.get(0);
     let core_profile: CoreProfile = serde_json::from_str(row.get(7))?;
-    let suspended_interaction = row
+    let (suspended_interaction, awaiting_judge) = match row
         .get::<_, Option<&str>>(8)
         .and_then(|raw| serde_json::from_str::<SuspendedSnapshot>(raw).ok())
-        .map(|s| s.interaction);
+        .map(|s| s.interaction)
+    {
+        Some(i) if i.kind == JUDGE_INTERACTION_KIND => (None, Some(i)),
+        other => (other, None),
+    };
     let counts = client
         .query_one(
             "SELECT COUNT(*) FILTER (WHERE status = 'queued'),
@@ -1024,6 +1030,11 @@ async fn load_inspection_for_row<C: GenericClient>(
         last_model_call_at_ms: last_call.map(|(_, at)| at),
         prompt_cache_expires_at_ms: None,
         context: None,
+        tainted: row.get::<_, i64>(13) != 0,
+        permission_mode: row
+            .get::<_, Option<&str>>(14)
+            .and_then(parse_permission_mode),
+        awaiting_judge,
         instance_id: id_str,
     })
 }
@@ -1154,7 +1165,8 @@ impl BorrilStore for PostgresStore {
                 "SELECT template_id, fence, history_version, checkpoint_seq, compaction_summary,
                         host_truth_baseline, core_profile_json, suspended_state_json,
                         tainted, core_profile_baseline_json, thinking_floor_seq,
-                        last_active_at_ms, timezone, last_message_at_ms
+                        last_active_at_ms, timezone, last_message_at_ms, permission_mode,
+                        taint_cleared_through_seq
                  FROM instances WHERE instance_id = $1",
                 &[&id_str],
             )
@@ -1196,6 +1208,10 @@ impl BorrilStore for PostgresStore {
             last_active_at_ms: Some(u64_of(row.get(11))),
             timezone: row.get(12),
             last_message_at_ms: row.get::<_, Option<i64>>(13).map(u64_of),
+            permission_mode: row
+                .get::<_, Option<&str>>(14)
+                .and_then(parse_permission_mode),
+            taint_cleared_through_seq: u64_of(row.get(15)),
             frame_entries,
         })
     }
@@ -1509,6 +1525,54 @@ impl BorrilStore for PostgresStore {
             "UPDATE subagents SET status = 'running', updated_at_ms = $2
              WHERE instance_id = $1 AND status = 'waiting'",
             &[&id_str, &(now_ms as i64)],
+        )
+        .await
+        .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)
+    }
+
+    async fn persist_judge_wait_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        snapshot: &SuspendedSnapshot,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let snap_json = serde_json::to_string(snapshot)?;
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        verify_active_fence(&tx, &id_str, expected_fence).await?;
+        tx.execute(
+            "UPDATE instances SET suspended_state_json = $2, updated_at_ms = $3
+             WHERE instance_id = $1 AND fence = $4 AND lifecycle = 'active'",
+            &[
+                &id_str,
+                &snap_json,
+                &(now_ms as i64),
+                &(expected_fence as i64),
+            ],
+        )
+        .await
+        .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)
+    }
+
+    async fn clear_instance_taint_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        verify_active_fence(&tx, &id_str, expected_fence).await?;
+        tx.execute(
+            "UPDATE instances
+             SET tainted = 0, taint_cleared_through_seq = next_frame_seq - 1, updated_at_ms = $2
+             WHERE instance_id = $1 AND fence = $3 AND lifecycle = 'active'",
+            &[&id_str, &(now_ms as i64), &(expected_fence as i64)],
         )
         .await
         .map_err(map_pg_err)?;
@@ -2727,6 +2791,33 @@ impl BorrilStore for PostgresStore {
                     &instance_id.template_id,
                     &(now_ms as i64),
                     &timezone,
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    async fn set_instance_permission_mode(
+        &self,
+        instance_id: &InstanceId,
+        mode: Option<PermissionMode>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let mode = mode.map(permission_mode_text);
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO instances
+                 (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms, permission_mode)
+                 VALUES ($1, $2, 'hibernated', 0, $3, $3, $4)
+                 ON CONFLICT (instance_id) DO UPDATE
+                 SET permission_mode = EXCLUDED.permission_mode, updated_at_ms = EXCLUDED.updated_at_ms",
+                &[
+                    &instance_id.canonical(),
+                    &instance_id.template_id,
+                    &(now_ms as i64),
+                    &mode,
                 ],
             )
             .await
