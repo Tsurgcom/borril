@@ -349,6 +349,57 @@ class TestPrintAndReplE2E(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(p.startswith("approve?") for p in prompts))
         self.assertEqual(len(mock_llm.seen_bodies), 2)
 
+    async def test_repl_undo_and_redo_report_turns_and_kept_effects(self) -> None:
+        mock_llm = MockSseServer(
+            [
+                _anthropic_tool_use("toolu_u1", "delete_note", {"title": "milk"}),
+                _anthropic_text("Deleted milk."),
+                _anthropic_text("Fresh start."),
+            ]
+        )
+        await mock_llm.start()
+
+        @tool(description="Delete a note by title.")
+        async def delete_note(title: str) -> dict:
+            return {"deleted": title}
+
+        inputs = iter(
+            [
+                "delete milk",
+                "/undo 5",
+                "/undo x",
+                "/undo",
+                "/redo",
+                "/redo",
+                "/undo",
+                "hello again",
+            ]
+        )
+
+        def fake_input(prompt: str) -> str:
+            try:
+                return next(inputs)
+            except StopIteration:
+                raise EOFError from None
+
+        out = io.StringIO()
+        try:
+            async with _mock_agent(mock_llm.base_url, [delete_note]) as agent:
+                repl = Repl(agent, session="u1", out=out, input_fn=fake_input)
+                await repl.run()
+        finally:
+            await mock_llm.stop()
+
+        text = out.getvalue()
+        self.assertIn("cannot undo: asked to undo 5 turns but 1 can be undone", text)
+        self.assertIn("usage: /undo [n]", text)
+        self.assertEqual(text.count("undid 1 turn"), 2)
+        self.assertEqual(text.count("delete_note ran and is not undone"), 2)
+        self.assertIn("redid 1 turn", text)
+        self.assertIn("cannot redo: nothing to redo", text)
+        self.assertIn("Fresh start.", text)
+        self.assertNotIn("delete milk", json.dumps(mock_llm.seen_bodies[-1]))
+
     async def test_repl_model_switch_keeps_history_and_shows_it(self) -> None:
         mock_llm = MockSseServer(
             [

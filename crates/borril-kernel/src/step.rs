@@ -47,6 +47,9 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             turn_started_at_ms,
         } => handle_mailbox_pop(state, envelope, now_ms, zone, turn_started_at_ms),
         KernelEvent::SteeringArrived(steer) => handle_steering(state, steer),
+        KernelEvent::SteersRecovered { turn_id, steers } => {
+            handle_steers_recovered(state, turn_id, steers)
+        }
         KernelEvent::HostResume {
             interaction_id,
             decision,
@@ -847,12 +850,45 @@ fn drain_steers_into_frame(state: &mut InstanceState, turn_id: &str) -> Vec<Fram
             EntryMetadata {
                 is_steer: true,
                 timestamp_ms: Some(steer.timestamp_ms),
+                steer_seq: (steer.seq > 0).then_some(steer.seq),
                 ..Default::default()
             },
         ));
         state.history_version += 1;
     }
     entries
+}
+
+fn handle_steers_recovered(
+    state: &mut InstanceState,
+    turn_id: String,
+    steers: Vec<crate::types::SteerMessage>,
+) -> Vec<Effect> {
+    if state.suspended.is_some() {
+        return Vec::new();
+    }
+    for steer in steers {
+        let known = state.pending_steers.iter().any(|s| s.seq == steer.seq)
+            || state
+                .frame
+                .entries()
+                .iter()
+                .any(|e| e.metadata.steer_seq == Some(steer.seq));
+        if steer.seq > 0 && !known {
+            state.pending_steers.push_back(steer);
+        }
+    }
+    if state.active_turn.is_some() {
+        return Vec::new();
+    }
+    let entries = drain_steers_into_frame(state, &turn_id);
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    vec![Effect::PersistFrameAppend {
+        fence: state.fence,
+        entries,
+    }]
 }
 
 pub(crate) fn estimate_current_tokens(state: &InstanceState, port_id: &str) -> u32 {

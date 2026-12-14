@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, FrameLog,
     HeadMoveReport, HostEvent, InstanceId, OnSteerPolicy, PendingInteraction, PendingToolCall,
-    ResumePoint, SenderRef, SuspendedSnapshot, TokenUsage, ToolCallSlot, TurnOutcome,
+    ResumePoint, SenderRef, SteerMessage, SuspendedSnapshot, TokenUsage, ToolCallSlot, TurnOutcome,
 };
 use futures::FutureExt;
 use serde_json::json;
@@ -86,6 +86,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         instance_time_zones_are_stored_and_cleared,
         artifacts_and_traces_are_listed_per_instance,
         head_moves_are_atomic_fenced_hidden_and_survive_a_restart,
+        pending_steers_are_fenced_survive_a_restart_and_clear_with_their_entry,
     );
     assert!(failed.is_empty(), "store conformance failed: {failed:?}");
 }
@@ -312,6 +313,10 @@ async fn assert_nothing_stored<S: BorrilStore + ?Sized>(store: &S, ids: &[Instan
         assert!(!store.instance_exists(id).await.unwrap(), "{name}");
         assert!(
             store.inspect_instance(id).await.unwrap().is_none(),
+            "{name}"
+        );
+        assert!(
+            store.load_pending_steers(id).await.unwrap().is_empty(),
             "{name}"
         );
         assert!(
@@ -1031,6 +1036,10 @@ async fn a_deleted_instance_leaves_nothing_behind<B: ConformanceBackend>(
             .await
             .unwrap();
         store
+            .insert_pending_steer_fenced(instance, lease.fence, "t1", &steer("unread"))
+            .await
+            .unwrap();
+        store
             .release_lease_fenced(instance, lease.fence, "hibernated", 4)
             .await
             .unwrap();
@@ -1483,6 +1492,102 @@ async fn subagents_are_recorded_once_and_carry_taint<B: ConformanceBackend>(
     );
     assert_nothing_stored(&store, &[created.instance_id(), nested.instance_id()]).await;
     assert!(store.list_subagents(&parent).await.unwrap().is_empty());
+}
+
+fn steer(content: &str) -> SteerMessage {
+    SteerMessage {
+        content: content.into(),
+        timestamp_ms: 5,
+        seq: 0,
+    }
+}
+
+fn steer_entry(seq: u64, turn_id: &str, steer_seq: u64) -> FrameEntry {
+    FrameEntry {
+        seq,
+        turn_id: turn_id.into(),
+        kind: FrameEntryKind::SystemNotice {
+            text: "steer".into(),
+        },
+        metadata: EntryMetadata {
+            is_steer: true,
+            steer_seq: Some(steer_seq),
+            ..EntryMetadata::default()
+        },
+    }
+}
+
+async fn pending_steers_are_fenced_survive_a_restart_and_clear_with_their_entry<
+    B: ConformanceBackend,
+>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "steered");
+    let other = InstanceId::new("assistant", "quiet");
+    let lease = store
+        .claim_and_hydrate(&id, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    store
+        .claim_and_hydrate(&other, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    let first = store
+        .insert_pending_steer_fenced(&id, lease.fence, "t1", &steer("use metres"))
+        .await
+        .unwrap();
+    let second = store
+        .insert_pending_steer_fenced(&id, lease.fence, "t1", &steer("and be brief"))
+        .await
+        .unwrap();
+    assert!(first > 0 && second > first, "{first} then {second}");
+    assert!(
+        store
+            .insert_pending_steer_fenced(&id, lease.fence + 1, "t1", &steer("stale"))
+            .await
+            .is_err()
+    );
+
+    let store = restart(backend, store, location).await;
+    let pending = store.load_pending_steers(&id).await.unwrap();
+    assert_eq!(
+        pending,
+        vec![
+            (
+                "t1".to_string(),
+                SteerMessage {
+                    seq: first,
+                    ..steer("use metres")
+                }
+            ),
+            (
+                "t1".to_string(),
+                SteerMessage {
+                    seq: second,
+                    ..steer("and be brief")
+                }
+            ),
+        ]
+    );
+    assert!(store.load_pending_steers(&other).await.unwrap().is_empty());
+
+    store
+        .append_frame_fenced(
+            &id,
+            lease.fence,
+            &[user_entry(1, "t1"), steer_entry(2, "t1", first)],
+            &[],
+            None,
+            60_000,
+            6,
+        )
+        .await
+        .unwrap();
+    let pending = store.load_pending_steers(&id).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].1.seq, second);
 }
 
 async fn instance_time_zones_are_stored_and_cleared<B: ConformanceBackend>(

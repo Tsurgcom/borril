@@ -299,6 +299,8 @@ pub(super) async fn delete_instance(
         deletion.history_entries +=
             delete("DELETE FROM frame_entries WHERE instance_id = $1", id).await?;
         deletion.messages += delete("DELETE FROM mailbox WHERE instance_id = $1", id).await?;
+        deletion.messages +=
+            delete("DELETE FROM pending_steers WHERE instance_id = $1", id).await?;
         deletion.events += delete("DELETE FROM durable_events WHERE instance_id = $1", id).await?;
         deletion.artifacts += delete("DELETE FROM artifacts WHERE instance_id = $1", id).await?;
         deletion.traces += delete("DELETE FROM traces WHERE instance_id = $1", id).await?;

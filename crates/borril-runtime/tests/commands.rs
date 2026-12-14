@@ -1,5 +1,6 @@
 use borril_kernel::{
-    BudgetPolicy, FrameEntry, InstanceId, ProactiveSettings, SkillSummary, TimeSettings,
+    BudgetPolicy, FrameEntry, HeadMoveRefusal, InstanceId, ProactiveSettings, SkillSummary,
+    TimeSettings,
 };
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
@@ -222,6 +223,73 @@ async fn session_and_handler_commands_run_without_a_turn() {
     assert!(deleted.switch_to.is_some());
     assert!(rt.inspect(session.instance_id()).await.unwrap().is_none());
     assert_eq!(provider.seen_requests().len(), 1);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn undo_and_redo_are_session_commands_that_report_what_stays_done() {
+    let (rt, provider) = runtime(
+        memory(),
+        vec![
+            ScriptedProvider::tool_calls([("shout", json!({ "text": "loud" }))]),
+            text("shouted"),
+            text("second"),
+            text("after undo"),
+        ],
+    )
+    .await;
+    let session = rt.session("assistant", "rewind");
+    assert_eq!(turn(&session, "shout please").await, "shouted");
+    assert_eq!(turn(&session, "again").await, "second");
+
+    let command = |line: &'static str| {
+        let session = session.clone();
+        async move {
+            match session.submit(line).await {
+                Ok(SessionInput::Command(outcome)) => Ok(outcome),
+                Ok(SessionInput::Turn(_)) => panic!("{line} is a session command"),
+                Err(e) => Err(e),
+            }
+        }
+    };
+    let undone = command("/undo 2").await.unwrap();
+    assert_eq!(undone.kind, CommandKind::Session);
+    assert_eq!(undone.result["turn_ids"].as_array().unwrap().len(), 2);
+    let effects = undone.result["side_effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0]["kind"], "tool_call");
+    assert_eq!(effects[0]["tool_name"], "shout");
+
+    let redone = command("/redo").await.unwrap();
+    assert_eq!(redone.result["turn_ids"].as_array().unwrap().len(), 2);
+    assert!(matches!(
+        command("/redo").await,
+        Err(RuntimeError::HeadMoveRefused(
+            HeadMoveRefusal::NothingToRedo
+        ))
+    ));
+    assert!(matches!(
+        command("/undo 9").await,
+        Err(RuntimeError::HeadMoveRefused(
+            HeadMoveRefusal::NotEnoughTurns { requested: 9, .. }
+        ))
+    ));
+    assert!(matches!(
+        command("/undo two").await,
+        Err(RuntimeError::Validation(_))
+    ));
+    assert!(matches!(
+        command("/undo 0").await,
+        Err(RuntimeError::Validation(_))
+    ));
+
+    command("/undo").await.unwrap();
+    assert_eq!(turn(&session, "fresh").await, "after undo");
+    let last = conversation(provider.seen_requests().last().unwrap());
+    assert!(
+        last.contains("shout please") && !last.contains("again"),
+        "{last}"
+    );
     rt.shutdown().await;
 }
 

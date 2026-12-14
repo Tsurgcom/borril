@@ -593,6 +593,7 @@ fn undo_is_refused_with_queued_messages_or_pending_steers() {
         KernelEvent::SteeringArrived(SteerMessage {
             content: "also add hills".into(),
             timestamp_ms: 4_000,
+            seq: 0,
         }),
     );
     assert!(
@@ -602,6 +603,7 @@ fn undo_is_refused_with_queued_messages_or_pending_steers() {
     s.pending_steers.push_back(SteerMessage {
         content: "also add hills".into(),
         timestamp_ms: 4_000,
+        seq: 0,
     });
     assert_eq!(refusal(&undo(&mut s, 1)), HeadMoveRefusal::PendingSteers);
     assert_eq!(refusal(&redo(&mut s)), HeadMoveRefusal::PendingSteers);

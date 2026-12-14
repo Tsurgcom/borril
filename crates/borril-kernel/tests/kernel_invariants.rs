@@ -251,6 +251,43 @@ fn invariant_2_truncated_call_quarantine_refuses_partial_tool_calls() {
 }
 
 #[test]
+fn recovered_steers_are_written_to_history_once() {
+    let steer = |seq: u64| SteerMessage {
+        content: format!("late steer {seq}"),
+        timestamp_ms: 900 + seq,
+        seq,
+    };
+    let mut state = new_instance(10, false);
+    let effects = step(
+        &mut state,
+        KernelEvent::SteersRecovered {
+            turn_id: "t0".into(),
+            steers: vec![steer(3), steer(4), steer(0)],
+        },
+    );
+    let [Effect::PersistFrameAppend { entries, .. }] = effects.as_slice() else {
+        panic!("expected one frame append, got {effects:?}");
+    };
+    let seqs: Vec<_> = entries.iter().map(|e| e.metadata.steer_seq).collect();
+    assert_eq!(seqs, vec![Some(3), Some(4)]);
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.metadata.is_steer && e.turn_id == "t0")
+    );
+    assert!(state.pending_steers.is_empty());
+
+    let again = step(
+        &mut state,
+        KernelEvent::SteersRecovered {
+            turn_id: "t0".into(),
+            steers: vec![steer(3), steer(4)],
+        },
+    );
+    assert!(again.is_empty(), "{again:?}");
+}
+
+#[test]
 fn invariant_3_pre_output_vs_post_output_steering_cutoff() {
     let mut state = new_instance(10, false);
     let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
@@ -261,6 +298,7 @@ fn invariant_3_pre_output_vs_post_output_steering_cutoff() {
         KernelEvent::SteeringArrived(SteerMessage {
             content: "Use radians please".into(),
             timestamp_ms: 1_100,
+            seq: 0,
         }),
     );
     assert!(
@@ -280,6 +318,7 @@ fn invariant_3_pre_output_vs_post_output_steering_cutoff() {
         KernelEvent::SteeringArrived(SteerMessage {
             content: "Also mention small angles".into(),
             timestamp_ms: 1_200,
+            seq: 0,
         }),
     );
     assert!(effects.is_empty());
@@ -2972,6 +3011,7 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
             KernelEvent::SteeringArrived(SteerMessage {
                 content: format!("steer {i}"),
                 timestamp_ms: i,
+                seq: 0,
             }),
         );
         assert!(e.iter().any(|x| matches!(x, Effect::CallModel { .. })));
@@ -3019,6 +3059,7 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
         KernelEvent::SteeringArrived(SteerMessage {
             content: "never mind".into(),
             timestamp_ms: 99,
+            seq: 0,
         }),
     );
     assert!(
@@ -4969,6 +5010,7 @@ fn steer(text: &str) -> KernelEvent {
     KernelEvent::SteeringArrived(SteerMessage {
         content: text.into(),
         timestamp_ms: 2_000,
+        seq: 0,
     })
 }
 

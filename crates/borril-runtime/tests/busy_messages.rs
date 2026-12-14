@@ -6,7 +6,7 @@ use borril_providers::{
     ScriptedProvider, SessionConfig,
 };
 use borril_runtime::prelude::*;
-use borril_runtime::{CompactionStatus, RuntimeError};
+use borril_runtime::{BorrilStore, CompactionStatus, RuntimeError, SqliteStore};
 use futures::StreamExt;
 use serde_json::json;
 use std::collections::VecDeque;
@@ -125,6 +125,15 @@ struct Harness {
 
 impl Harness {
     async fn new(scripts: Vec<Vec<Step>>, budget: BudgetPolicy, window: u32) -> Self {
+        Self::on_store(scripts, budget, window, None).await
+    }
+
+    async fn on_store(
+        scripts: Vec<Vec<Step>>,
+        budget: BudgetPolicy,
+        window: u32,
+        store: Option<&std::path::Path>,
+    ) -> Self {
         let (tx, entered) = mpsc::unbounded_channel();
         let calls = Arc::new(Calls {
             scripts: Mutex::new(scripts.into()),
@@ -150,7 +159,7 @@ impl Harness {
             Ok::<_, ToolError>("approved".to_string())
         })
         .approval(ApprovalPolicy::Always);
-        let runtime = BorrilRuntime::builder()
+        let mut builder = BorrilRuntime::builder()
             .provider(Arc::new(Held(calls.clone())))
             .agent(
                 AgentDef::new("busy")
@@ -158,10 +167,13 @@ impl Harness {
                     .budget_policy(budget)
                     .with_tool(pause)
                     .with_tool(approve),
-            )
-            .build()
-            .await
-            .unwrap();
+            );
+        if let Some(path) = store {
+            builder = builder
+                .store(Arc::new(SqliteStore::open_file(path).unwrap()))
+                .lease_duration(Duration::from_secs(1));
+        }
+        let runtime = builder.build().await.unwrap();
         Self {
             runtime,
             calls,
@@ -283,6 +295,75 @@ async fn busy_b_a_steer_during_tool_execution_reaches_the_next_call_once() {
     assert!(h.seen(2).contains("next question"));
     assert_eq!(h.steer_entries("b", "skip the rest").await, 1);
     h.runtime.shutdown().await;
+}
+
+#[test]
+fn busy_b_an_accepted_steer_survives_a_crash_and_is_read_once() {
+    let path = std::env::temp_dir().join(format!("borril-steer-{}.db", uuid::Uuid::new_v4()));
+    let id = InstanceId::new("busy", "crash");
+    let crashing = tokio::runtime::Runtime::new().unwrap();
+    crashing.block_on(async {
+        let mut crashed = Harness::on_store(
+            vec![call_tool("pause")],
+            quiet_budget(),
+            100_000,
+            Some(&path),
+        )
+        .await;
+        let session = crashed.runtime.session("busy", "crash");
+        std::mem::forget(session.send("go").await.unwrap());
+        tokio::time::timeout(Duration::from_secs(10), crashed.tool_entered.recv())
+            .await
+            .unwrap();
+        assert!(session.steer("keep it short").await.unwrap());
+        let pending = SqliteStore::open_file(&path)
+            .unwrap()
+            .load_pending_steers(&id)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].1.content, "keep it short");
+        std::mem::forget(crashed);
+    });
+    crashing.shutdown_background();
+    std::thread::sleep(Duration::from_millis(1_200));
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(recover_the_steer(&path, &id));
+}
+
+async fn recover_the_steer(path: &std::path::Path, id: &InstanceId) {
+    let path = path.to_path_buf();
+    let restarted = Harness::on_store(
+        vec![text("short"), text("again")],
+        quiet_budget(),
+        100_000,
+        Some(&path),
+    )
+    .await;
+    restarted
+        .runtime
+        .session("busy", "crash")
+        .run("and now?")
+        .await
+        .unwrap();
+    assert!(restarted.seen(0).contains("keep it short"));
+    assert_eq!(restarted.steer_entries("crash", "keep it short").await, 1);
+    let store = SqliteStore::open_file(&path).unwrap();
+    assert!(store.load_pending_steers(id).await.unwrap().is_empty());
+    restarted.runtime.shutdown().await;
+
+    let again = Harness::on_store(vec![text("third")], quiet_budget(), 100_000, Some(&path)).await;
+    again
+        .runtime
+        .session("busy", "crash")
+        .run("still there?")
+        .await
+        .unwrap();
+    assert_eq!(again.steer_entries("crash", "keep it short").await, 1);
+    assert_eq!(again.seen(0).matches("keep it short").count(), 1);
+    again.runtime.shutdown().await;
+    let _ = std::fs::remove_file(&path);
 }
 
 #[tokio::test]

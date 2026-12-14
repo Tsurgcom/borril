@@ -135,6 +135,8 @@ Undo restores, reverts or leaves alone each part of the instance's state:
   - **Timezone:** set by the host, not by a turn.
   - **Guardrail loop state, tree budget and turn clock:** they belong to a turn and reset when it commits, so they are already clear when the instance is idle.
 
+`/undo [n]` and `/redo` are built-in session commands, so every interface offers them from the registry. Their result is the undo report, and interfaces show which tool calls and profile writes stay done. There is no `/edit` command: editing a message needs the earlier text in front of the user, which a line command cannot give.
+
 Hidden entries stay stored. `history` leaves them out, `export` includes them marked as hidden, and deleting the instance erases them with everything else. Subscribers get `TurnsUndone` or `TurnsRedone` with the affected turns, and event cursors stay valid. After a crash, replaying the markers in the stored log rebuilds the head and the redo stack.
 
 ## The model never owns the truth
@@ -175,7 +177,9 @@ A conversation usually crosses the threshold at the start of a turn, after the u
 
 A user can type while the agent works, either as a steer for the running turn or as a new message. A message is a durable mailbox entry and always becomes its own turn after the current one, whatever the agent is doing: streaming, running tools, compacting, writing a background summary, or waiting on an approval. A steer is only accepted when the running turn will read it in another model call. Before any output, the model call restarts with the steer. Once output has started, or during tools or compaction, the steer joins the next call, and a turn that was about to end makes one more call to read it. While the answer is being committed, a forced final answer has started streaming, no turn runs, or the turn waits on an approval, the steer is refused and the client is told, so it can send the text as a message instead. An approval whose steer policy is cancel is cancelled by the steer, and the steer is still refused. An accepted steer that the turn never reads, because it was cancelled or failed first, is written to the history, so the next turn sees it.
 
-The rule is that the runtime never guesses. A steer that silently became the next turn would answer a question the user meant as a correction, and one held across an approval would land in a conversation that has moved on. Refusing and telling the client keeps every message exactly once and lets the person decide. Steers are not persisted until the turn reads them, so a crash or daemon handoff in that window loses them, the same as the turn they belong to.
+The rule is that the runtime never guesses. A steer that silently became the next turn would answer a question the user meant as a correction, and one held across an approval would land in a conversation that has moved on. Refusing and telling the client keeps every message exactly once and lets the person decide.
+
+An accepted steer is persisted, fenced by the lease, before the client hears that it was applied. It stays a pending row until a history entry records it, and the store removes the row in the same write as that entry, so a steer is never both pending and in the history. When an instance loads after a crash or handoff, pending steers are written to the history under the turn they joined, so the next model call reads them once. A steer that cannot be persisted is refused, like one the turn could not read.
 
 ## Slash commands are a per-template registry, recognised only where the host says so
 

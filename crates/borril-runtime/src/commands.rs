@@ -72,6 +72,8 @@ pub(crate) enum SessionAction {
     Model,
     Export,
     Delete,
+    Undo,
+    Redo,
 }
 
 #[derive(Clone)]
@@ -287,8 +289,28 @@ fn builtins() -> Vec<Command> {
         "properties": { "confirm": { "type": "boolean", "description": "Must be true." } },
         "required": ["confirm"],
     });
+    let mut undo = builtin(
+        "undo",
+        "Take back the last turns; tool side effects stay done",
+        Session,
+        CommandAction::Session(SessionAction::Undo),
+    );
+    undo.info.args_schema = json!({
+        "type": "object",
+        "properties": {
+            "turns": { "type": "integer", "minimum": 1, "description": "How many turns, 1 by default." }
+        },
+    });
+    undo.info.arg_hint = Some("[n]".into());
     vec![
         compact,
+        undo,
+        builtin(
+            "redo",
+            "Bring back what the last /undo took back",
+            Session,
+            CommandAction::Session(SessionAction::Redo),
+        ),
         builtin(
             "new",
             "Start a new conversation",
@@ -464,6 +486,28 @@ fn args_from_text(command: &Command, rest: &str) -> Result<Value, RuntimeError> 
                 .collect()
         })
         .unwrap_or_default();
+    let single_integer = properties.and_then(|p| {
+        let mut iter = p.iter();
+        match (iter.next(), iter.next()) {
+            (Some((name, schema)), None)
+                if schema.get("type").and_then(Value::as_str) == Some("integer") =>
+            {
+                Some(name)
+            }
+            _ => None,
+        }
+    });
+    if let Some(name) = single_integer {
+        return rest
+            .parse::<i64>()
+            .map(|n| json!({ name.clone(): n }))
+            .map_err(|_| {
+                RuntimeError::Validation(format!(
+                    "/{} takes a whole number, got {rest:?}",
+                    command.info.name
+                ))
+            });
+    }
     match (properties.map_or(0, |p| p.len()), string_props.as_slice()) {
         (1, [only]) => Ok(json!({ (*only).clone(): rest })),
         _ => Err(RuntimeError::Validation(format!(
@@ -762,6 +806,26 @@ impl BorrilRuntime {
                 let deletion = self.delete_instance(instance_id).await?;
                 outcome.result = serde_json::to_value(deletion).unwrap_or_default();
                 outcome.switch_to = Some(fresh_key(&instance_id.key));
+            }
+            SessionAction::Undo => {
+                let turns = match args.get("turns") {
+                    None | Some(Value::Null) => 1,
+                    Some(v) => v
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| {
+                            RuntimeError::Validation(
+                                "/undo takes a positive number of turns".into(),
+                            )
+                        })?,
+                };
+                let report = self.undo(instance_id, turns).await?;
+                outcome.result = serde_json::to_value(report).unwrap_or_default();
+            }
+            SessionAction::Redo => {
+                let report = self.redo(instance_id).await?;
+                outcome.result = serde_json::to_value(report).unwrap_or_default();
             }
         }
         Ok(())

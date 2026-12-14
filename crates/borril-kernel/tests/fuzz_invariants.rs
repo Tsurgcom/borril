@@ -260,6 +260,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                 3 => KernelEvent::SteeringArrived(SteerMessage {
                     content: format!("steer {step_num}"),
                     timestamp_ms: now_ms,
+                    seq: 0,
                 }),
                 4 if !known_req_ids.is_empty() => {
                     let rid = known_req_ids[rng.range(known_req_ids.len())];

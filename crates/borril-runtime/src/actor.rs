@@ -1112,6 +1112,42 @@ async fn run_instance_actor_inner(
         }
     });
 
+    let recovered = retry_store_op(|| handles.store.load_pending_steers(&state.id))
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(instance_id = %state.id.canonical(), error = %e, "loading pending steers failed");
+            Vec::new()
+        });
+    let mut by_turn: Vec<(String, Vec<SteerMessage>)> = Vec::new();
+    for (turn_id, steer) in recovered {
+        match by_turn.last_mut() {
+            Some((last, steers)) if *last == turn_id => steers.push(steer),
+            _ => by_turn.push((turn_id, vec![steer])),
+        }
+    }
+    for (turn_id, steers) in by_turn {
+        let effects =
+            borril_kernel::step(&mut state, KernelEvent::SteersRecovered { turn_id, steers });
+        if drive_effects(
+            &mut state,
+            effects,
+            &handles,
+            &residency_gate,
+            &kernel_bridge_tx,
+            &internal_tx,
+            &mut exec,
+            &provider_session,
+            &fallback_session,
+            cleanup,
+            &mut cmd_rx,
+            false,
+        )
+        .await
+        {
+            return;
+        }
+    }
+
     if state.lifecycle == LifecycleState::Active && state.active_turn.is_none() {
         match retry_store_op(|| handles.store.pop_mailbox_fenced(&state.id, state.fence)).await {
             Ok(Some(item)) => {
@@ -1833,8 +1869,32 @@ async fn handle_actor_command(
                     },
                 );
             }
-            let applied = state.accepts_steer();
-            let effects = borril_kernel::step(state, KernelEvent::SteeringArrived(steer));
+            let mut steer = steer;
+            let mut applied = state.accepts_steer();
+            if applied && let Some(turn_id) = state.active_turn.as_ref().map(|t| t.turn_id.clone())
+            {
+                match retry_store_op(|| {
+                    handles.store.insert_pending_steer_fenced(
+                        &state.id,
+                        state.fence,
+                        &turn_id,
+                        &steer,
+                    )
+                })
+                .await
+                {
+                    Ok(seq) => steer.seq = seq,
+                    Err(e) => {
+                        tracing::warn!(instance_id = %state.id.canonical(), "could not persist a steer: {e}");
+                        applied = false;
+                    }
+                }
+            }
+            let effects = if applied || !state.accepts_steer() {
+                borril_kernel::step(state, KernelEvent::SteeringArrived(steer))
+            } else {
+                Vec::new()
+            };
             if let Some(sender) = take_reply(&reply) {
                 let _ = sender.send(applied);
             }

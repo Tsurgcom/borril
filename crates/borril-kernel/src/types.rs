@@ -544,6 +544,9 @@ pub struct InputPreamble {
 pub struct SteerMessage {
     pub content: String,
     pub timestamp_ms: u64,
+    /// Store sequence of the persisted steer, or 0 when it was never persisted.
+    #[serde(default)]
+    pub seq: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -2414,6 +2414,7 @@ impl BorrilRuntime {
                 steer: SteerMessage {
                     content: content.clone(),
                     timestamp_ms: ts,
+                    seq: 0,
                 },
                 reply: reply.clone(),
                 _residency_guard: guard,

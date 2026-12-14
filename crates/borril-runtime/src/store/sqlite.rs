@@ -11,7 +11,7 @@ use crate::store::{
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges,
-    HostEvent, InstanceId, SuspendedSnapshot, TokenUsage, TurnOutcome,
+    HostEvent, InstanceId, SteerMessage, SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, TransactionBehavior, params, types::Value as SqlVal,
@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub(super) const SCHEMA_VERSION: i32 = 14;
+pub(super) const SCHEMA_VERSION: i32 = 15;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -646,6 +646,10 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         .map_err(map_sql_err)?;
     }
 
+    if current_version < 15 {
+        tx.execute_batch(PENDING_STEERS_SQL).map_err(map_sql_err)?;
+    }
+
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(map_sql_err)?;
 
@@ -815,7 +819,19 @@ fn record_subagent_outcome(
     Ok(())
 }
 
-pub(super) const INSTANCE_DATA_TABLES: [&str; 7] = [
+const PENDING_STEERS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS pending_steers (
+    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    instance_id   TEXT NOT NULL,
+    turn_id       TEXT NOT NULL,
+    content       TEXT NOT NULL,
+    timestamp_ms  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_steers_instance ON pending_steers (instance_id, seq);
+";
+
+pub(super) const INSTANCE_DATA_TABLES: [&str; 8] = [
+    "pending_steers",
     "frame_entries",
     "mailbox",
     "durable_events",
@@ -1156,6 +1172,13 @@ fn insert_frame_rows(
             ],
         )
         .map_err(map_sql_err)?;
+        if let Some(steer_seq) = entry.metadata.steer_seq {
+            tx.execute(
+                "DELETE FROM pending_steers WHERE instance_id = ?1 AND seq = ?2",
+                params![id_str, steer_seq as i64],
+            )
+            .map_err(map_sql_err)?;
+        }
         if matches!(&entry.kind, FrameEntryKind::AssistantToolCalls { .. }) {
             tx.execute(
                 "UPDATE mailbox SET tool_intent_recorded = 1
@@ -3198,6 +3221,63 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
+    async fn insert_pending_steer_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        turn_id: &str,
+        steer: &SteerMessage,
+    ) -> Result<u64, StoreError> {
+        let id_str = instance_id.canonical();
+        let turn_id = turn_id.to_string();
+        let steer = steer.clone();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
+            tx.execute(
+                "INSERT INTO pending_steers (instance_id, turn_id, content, timestamp_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id_str, turn_id, steer.content, steer.timestamp_ms as i64],
+            )
+            .map_err(map_sql_err)?;
+            let seq = tx.last_insert_rowid() as u64;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(seq)
+        })
+        .await
+    }
+
+    async fn load_pending_steers(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<(String, SteerMessage)>, StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT seq, turn_id, content, timestamp_ms FROM pending_steers
+                     WHERE instance_id = ?1 ORDER BY seq",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![id_str], |r| {
+                    Ok((
+                        r.get::<_, String>(1)?,
+                        SteerMessage {
+                            seq: r.get::<_, i64>(0)? as u64,
+                            content: r.get(2)?,
+                            timestamp_ms: r.get::<_, i64>(3)? as u64,
+                        },
+                    ))
+                })
+                .map_err(map_sql_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_err)
+        })
+        .await
+    }
+
     async fn set_instance_tainted_fenced(
         &self,
         instance_id: &InstanceId,
@@ -4999,7 +5079,8 @@ mod tests {
         );
     }
 
-    const ERASED_TABLES: [&str; 9] = [
+    const ERASED_TABLES: [&str; 10] = [
+        "pending_steers",
         "instances",
         "frame_entries",
         "mailbox",

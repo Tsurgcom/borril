@@ -252,6 +252,52 @@ fn fresh_key() -> String {
     format!("repl-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
 }
 
+/// Describes an undo or redo report: how many turns moved and what stays done.
+pub fn head_move_lines(verb: &str, report: &Value) -> Vec<(String, bool)> {
+    let turns = report
+        .get("turn_ids")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let mut lines = vec![(
+        format!(
+            "{} {verb} {turns} turn{}",
+            if verb == "undid" { "↶" } else { "↷" },
+            if turns == 1 { "" } else { "s" }
+        ),
+        false,
+    )];
+    if verb != "undid" {
+        return lines;
+    }
+    for effect in report
+        .get("side_effects")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let text = match effect.get("kind").and_then(Value::as_str) {
+            Some("tool_call") => format!(
+                "  ⚠ {} ran{} and is not undone",
+                clean_line(
+                    effect
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("a tool")
+                ),
+                if effect.get("is_error").and_then(Value::as_bool) == Some(true) {
+                    " (with an error)"
+                } else {
+                    ""
+                }
+            ),
+            Some("profile_patch") => "  ⚠ a profile change stays in the profile".to_string(),
+            _ => "  ⚠ a side effect stays done".to_string(),
+        };
+        lines.push((text, true));
+    }
+    lines
+}
+
 fn compact_json(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -863,6 +909,16 @@ impl<W: Write> Ui<W> {
                     Err(e) => self.say(format!("export: {e}"), Tone::Error),
                 }
             }
+            "undo" | "redo" if !outcome.is_error => {
+                let verb = if outcome.name == "undo" {
+                    "undid"
+                } else {
+                    "redid"
+                };
+                for (text, warning) in head_move_lines(verb, &outcome.result) {
+                    self.say(text, if warning { Tone::Notice } else { Tone::Dim });
+                }
+            }
             "compact" => {
                 let status = outcome
                     .result
@@ -996,4 +1052,31 @@ pub async fn run<W: Write>(
     let _ = ui.screen.finish();
     worker.abort();
     Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::head_move_lines;
+    use serde_json::json;
+
+    #[test]
+    fn an_undo_report_names_the_turns_and_what_stays_done() {
+        let report = json!({
+            "turn_ids": ["t1", "t2"],
+            "side_effects": [
+                { "kind": "tool_call", "turn_id": "t1", "call_id": "c1",
+                  "tool_name": "send\u{1b}[2Jmail", "is_error": false },
+                { "kind": "profile_patch", "turn_id": "t2", "patch": {} },
+            ],
+        });
+        let lines = head_move_lines("undid", &report);
+        assert_eq!(lines[0], ("↶ undid 2 turns".to_string(), false));
+        assert_eq!(lines[1].0, "  ⚠ sendmail ran and is not undone");
+        assert!(lines[2].0.contains("profile change"));
+        assert!(lines[1].1 && lines[2].1);
+        assert_eq!(
+            head_move_lines("redid", &json!({ "turn_ids": ["t1"] })),
+            vec![("↷ redid 1 turn".to_string(), false)]
+        );
+    }
 }

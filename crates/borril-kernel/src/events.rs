@@ -136,6 +136,11 @@ pub enum KernelEvent {
         turn_started_at_ms: Option<u64>,
     },
     SteeringArrived(SteerMessage),
+    /// Steers a previous owner accepted for `turn_id` and persisted but never wrote to history.
+    SteersRecovered {
+        turn_id: String,
+        steers: Vec<SteerMessage>,
+    },
     HostResume {
         interaction_id: String,
         decision: ResumeDecision,

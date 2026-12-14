@@ -359,6 +359,38 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("Piped reply.", proc.stdout)
 
+    async def test_undo_and_redo_show_turns_kept_effects_and_refusals(self) -> None:
+        self.mock._responses[:] = [
+            tool_use("c1", "lookup", {"city": "Oslo"}),
+            text_reply("Cold in Oslo."),
+            text_reply("Starting over."),
+        ]
+        path = self.write_agent()
+        term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
+        await term.expect("session repl-")
+        term.send("/u")
+        await term.expect("Take back the last turns")
+        term.send("\x1b")
+        term.send("\x15")
+        term.send("weather in Oslo?\r")
+        await term.idle("Cold in Oslo.")
+        term.send("/undo 4\r")
+        await term.expect("✗ asked to undo 4 turns but 1 can be undone")
+        term.send("/undo\r")
+        await term.expect("↶ undid 1 turn")
+        await term.expect("⚠ lookup ran and is not undone")
+        term.send("/redo\r")
+        await term.expect("↷ redid 1 turn")
+        term.send("/redo\r")
+        await term.expect("✗ nothing to redo")
+        term.send("/undo\r")
+        await term.expect("↶ undid 1 turn", after="nothing to redo")
+        term.send("new question\r")
+        await term.idle("Starting over.")
+        self.assertNotIn("Oslo", json.dumps(self.mock.seen_bodies[-1]["messages"]))
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
     async def test_a_broken_file_is_reported_and_exits(self) -> None:
         path = Path(self.dir.name) / "broken.py"
         path.write_text("raise ValueError('nope')\n")

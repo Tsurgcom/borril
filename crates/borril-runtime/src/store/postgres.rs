@@ -9,7 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges, HostEvent,
-    InstanceId, SuspendedSnapshot, TokenUsage, TurnOutcome,
+    InstanceId, SteerMessage, SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -31,7 +31,7 @@ use crate::store::{
     TraceQuery, TraceRecord, VaultEntry,
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 14;
+pub(super) const SCHEMA_VERSION: i32 = 15;
 
 const EVENT_LOG_LOCK: i32 = 0x426f_7201;
 const SCHEDULE_LIMIT_LOCK: i32 = 0x426f_7202;
@@ -705,6 +705,19 @@ async fn insert_frame_rows(
             "UPDATE mailbox SET tool_intent_recorded = 1
              WHERE instance_id = $1 AND turn_id = ANY($2) AND status = 'claimed'",
             &[&id_str, &tool_turns],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    }
+    let steer_seqs: Vec<i64> = entries
+        .iter()
+        .filter_map(|e| e.metadata.steer_seq)
+        .map(|s| s as i64)
+        .collect();
+    if !steer_seqs.is_empty() {
+        tx.execute(
+            "DELETE FROM pending_steers WHERE instance_id = $1 AND seq = ANY($2)",
+            &[&id_str, &steer_seqs],
         )
         .await
         .map_err(map_pg_err)?;
@@ -2268,6 +2281,63 @@ impl BorrilStore for PostgresStore {
         .map_err(map_pg_err)?;
         tx.commit().await.map_err(map_pg_err)?;
         Ok(true)
+    }
+
+    async fn insert_pending_steer_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        turn_id: &str,
+        steer: &SteerMessage,
+    ) -> Result<u64, StoreError> {
+        let id_str = instance_id.canonical();
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        verify_active_fence(&tx, &id_str, expected_fence).await?;
+        let seq: i64 = tx
+            .query_one(
+                "INSERT INTO pending_steers (instance_id, turn_id, content, timestamp_ms)
+                 VALUES ($1, $2, $3, $4) RETURNING seq",
+                &[
+                    &id_str,
+                    &turn_id,
+                    &steer.content,
+                    &(steer.timestamp_ms as i64),
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?
+            .get(0);
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(seq as u64)
+    }
+
+    async fn load_pending_steers(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<(String, SteerMessage)>, StoreError> {
+        let client = self.pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT seq, turn_id, content, timestamp_ms FROM pending_steers
+                 WHERE instance_id = $1 ORDER BY seq",
+                &[&instance_id.canonical()],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<_, String>(1),
+                    SteerMessage {
+                        seq: row.get::<_, i64>(0) as u64,
+                        content: row.get(2),
+                        timestamp_ms: row.get::<_, i64>(3) as u64,
+                    },
+                )
+            })
+            .collect())
     }
 
     async fn set_instance_tainted_fenced(

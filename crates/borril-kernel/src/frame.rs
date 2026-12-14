@@ -36,6 +36,9 @@ pub struct EntryMetadata {
     pub loaded_skill: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_message_at_ms: Option<u64>,
+    /// The persisted steer this entry records. Writing the entry removes that pending steer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steer_seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

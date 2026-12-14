@@ -1077,6 +1077,25 @@ impl BorrilStore for LaggingStore {
             .await
     }
 
+    async fn insert_pending_steer_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        turn_id: &str,
+        steer: &borril_kernel::SteerMessage,
+    ) -> Result<u64, borril_runtime::store::StoreError> {
+        self.inner
+            .insert_pending_steer_fenced(instance_id, expected_fence, turn_id, steer)
+            .await
+    }
+
+    async fn load_pending_steers(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<(String, borril_kernel::SteerMessage)>, borril_runtime::store::StoreError> {
+        self.inner.load_pending_steers(instance_id).await
+    }
+
     async fn gc(&self, policy: &RetentionPolicy) -> Result<GcStats, StoreError> {
         self.inner.gc(policy).await
     }

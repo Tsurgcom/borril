@@ -18,6 +18,7 @@ from .terminal import (
     TerminalPrinter,
     format_usage,
     print_history,
+    strip_controls,
 )
 from .types import (
     BorrilRpcError,
@@ -34,6 +35,8 @@ _HELP = """\
 /session [key]    show the current session, or switch to <key>
 /model [name]     show the model, or switch to provider/model keeping history
 /history [n]      show the conversation so far, or its last n entries
+/undo [n]         take back the last n turns (1 by default); tool effects stay
+/redo             bring back what the last /undo took back
 /reasoning        toggle reasoning output
 /tools            toggle tool call output
 /usage            show tokens and cost for this REPL
@@ -183,6 +186,8 @@ class Repl:
             await self._switch_model(arg)
         elif name == "/history":
             await self._history(arg)
+        elif name in ("/undo", "/redo"):
+            await self._head_move(name, arg)
         elif name == "/reasoning":
             self.printer.reasoning = not self.printer.reasoning
             self._say(f"reasoning {'on' if self.printer.reasoning else 'off'}", _DIM)
@@ -220,6 +225,33 @@ class Repl:
             self._say(f"cannot switch to {model}: {err.message}", _YELLOW)
             return
         self._say(f"model {model} · session {self.session.key}", _DIM)
+
+    async def _head_move(self, name: str, arg: str) -> None:
+        if (name == "/redo" and arg) or (arg and not (arg.isdigit() and int(arg) > 0)):
+            self._say(f"usage: {'/undo [n]' if name == '/undo' else '/redo'}", _YELLOW)
+            return
+        try:
+            if name == "/undo":
+                report = await self.session.undo(int(arg) if arg else 1)
+            else:
+                report = await self.session.redo()
+        except BorrilRpcError as err:
+            self._say(f"cannot {name[1:]}: {err.message}", _YELLOW)
+            return
+        turns = len(report.get("turn_ids") or [])
+        verb = "undid" if name == "/undo" else "redid"
+        self._say(f"{verb} {turns} turn{'' if turns == 1 else 's'}", _DIM)
+        if name != "/undo":
+            return
+        for effect in report.get("side_effects") or []:
+            if effect.get("kind") == "tool_call":
+                tool = strip_controls(str(effect.get("tool_name") or "a tool"))
+                failed = " (with an error)" if effect.get("is_error") else ""
+                self._say(f"  {tool} ran{failed} and is not undone", _YELLOW)
+            elif effect.get("kind") == "profile_patch":
+                self._say("  a profile change stays in the profile", _YELLOW)
+            else:
+                self._say("  a side effect stays done", _YELLOW)
 
     async def _history(self, arg: str) -> None:
         if arg and not arg.isdigit():

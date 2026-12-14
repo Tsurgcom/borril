@@ -7,7 +7,7 @@ pub mod sqlite;
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, HostEvent, InstanceId, PendingInteraction,
-    SuspendedSnapshot, TokenUsage, TurnOutcome,
+    SteerMessage, SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -873,6 +873,24 @@ pub trait BorrilStore: Send + Sync {
         detail: &str,
         now_ms: u64,
     ) -> Result<bool, StoreError>;
+
+    /// Persists a steer accepted for the running turn `turn_id` and returns its sequence
+    /// number, which is positive and grows within the instance. The steer stays pending until
+    /// a frame entry whose `metadata.steer_seq` names it is written: writing that entry, by any
+    /// frame write, removes the pending steer in the same transaction.
+    async fn insert_pending_steer_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        turn_id: &str,
+        steer: &SteerMessage,
+    ) -> Result<u64, StoreError>;
+
+    /// Lists the instance's pending steers by turn, oldest first, each with its `seq`.
+    async fn load_pending_steers(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<(String, SteerMessage)>, StoreError>;
 
     async fn set_instance_tainted_fenced(
         &self,
