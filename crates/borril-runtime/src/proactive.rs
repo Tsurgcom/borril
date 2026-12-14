@@ -447,7 +447,7 @@ impl RuntimeInner {
         let reply: FailureReply = Arc::new(StdMutex::new(Some(reply_tx)));
         let check_id = format!("{PROACTIVE_CHECK_PREFIX}{}", Uuid::new_v4().simple());
         let sent = self
-            .send_command_with_retry(instance_id, |guard| ActorCommand::RecordProactiveFailure {
+            .send_command_to_existing(instance_id, |guard| ActorCommand::RecordProactiveFailure {
                 check_id: check_id.clone(),
                 error: error.to_string(),
                 reply: reply.clone(),

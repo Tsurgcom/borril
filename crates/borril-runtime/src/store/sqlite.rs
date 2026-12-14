@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const SCHEMA_VERSION: i32 = 11;
+const SCHEMA_VERSION: i32 = 12;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -95,12 +95,13 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_fifo ON mailbox (instance_id, status, id)
 CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_idemp ON mailbox (instance_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS durable_events (
+    cursor        INTEGER PRIMARY KEY AUTOINCREMENT,
     instance_id   TEXT NOT NULL,
     event_seq     INTEGER NOT NULL,
     turn_id       TEXT NOT NULL,
     event_json    TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (instance_id, event_seq)
+    UNIQUE (instance_id, event_seq)
 );
 
 CREATE TABLE IF NOT EXISTS vault_entries (
@@ -608,6 +609,27 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         tx.execute_batch(SUBAGENTS_SQL).map_err(map_sql_err)?;
     }
 
+    if current_version < 12 && !table_has_column(&tx, "durable_events", "cursor")? {
+        tx.execute_batch(
+            "CREATE TABLE durable_events_v12 (
+                 cursor        INTEGER PRIMARY KEY AUTOINCREMENT,
+                 instance_id   TEXT NOT NULL,
+                 event_seq     INTEGER NOT NULL,
+                 turn_id       TEXT NOT NULL,
+                 event_json    TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 UNIQUE (instance_id, event_seq)
+             );
+             INSERT INTO durable_events_v12
+                 (cursor, instance_id, event_seq, turn_id, event_json, created_at_ms)
+             SELECT rowid, instance_id, event_seq, turn_id, event_json, created_at_ms
+             FROM durable_events ORDER BY rowid;
+             DROP TABLE durable_events;
+             ALTER TABLE durable_events_v12 RENAME TO durable_events;",
+        )
+        .map_err(map_sql_err)?;
+    }
+
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(map_sql_err)?;
 
@@ -769,8 +791,6 @@ fn record_subagent_outcome(
     .map_err(map_sql_err)?;
     Ok(())
 }
-
-const KEEP_NEWEST_DURABLE_EVENT: &str = "rowid < (SELECT MAX(rowid) FROM durable_events)";
 
 const INSTANCE_DATA_TABLES: [&str; 7] = [
     "frame_entries",
@@ -3318,7 +3338,10 @@ impl BorrilStore for SqliteStore {
     async fn durable_event_cursor(&self) -> Result<u64, StoreError> {
         self.run_blocking(|conn| {
             conn.query_row(
-                "SELECT COALESCE(MAX(rowid), 0) FROM durable_events",
+                "SELECT MAX(
+                     COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'durable_events'), 0),
+                     COALESCE((SELECT MAX(cursor) FROM durable_events), 0)
+                 )",
                 [],
                 |r| r.get::<_, i64>(0),
             )
@@ -3340,15 +3363,15 @@ impl BorrilStore for SqliteStore {
         self.run_blocking(move |conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT rowid, instance_id, event_seq, turn_id, event_json, created_at_ms
+                    "SELECT cursor, instance_id, event_seq, turn_id, event_json, created_at_ms
                      FROM durable_events
-                     WHERE rowid > ?1
+                     WHERE cursor > ?1
                        AND (?2 IS NULL OR substr(instance_id, 1, length(?2) + 1) = ?2 || ':')
                        AND ((turn_id LIKE 'turn\\_proactive\\_%' ESCAPE '\\'
                              AND (event_json LIKE '{\"TurnFinished\"%'
                                   OR event_json LIKE '{\"TurnSuspended\"%'))
                             OR event_json LIKE '{\"ProactiveCheckFailed\"%')
-                     ORDER BY rowid ASC
+                     ORDER BY cursor ASC
                      LIMIT ?3",
                 )
                 .map_err(map_sql_err)?;
@@ -3837,13 +3860,8 @@ impl BorrilStore for SqliteStore {
             }
             for (sub_id, id_str) in &doomed {
                 for table in INSTANCE_DATA_TABLES {
-                    let keep = if table == "durable_events" {
-                        format!(" AND {KEEP_NEWEST_DURABLE_EVENT}")
-                    } else {
-                        String::new()
-                    };
                     tx.execute(
-                        &format!("DELETE FROM {table} WHERE instance_id = ?1{keep}"),
+                        &format!("DELETE FROM {table} WHERE instance_id = ?1"),
                         params![id_str],
                     )
                     .map_err(map_sql_err)?;
@@ -3899,10 +3917,7 @@ impl BorrilStore for SqliteStore {
                     .map_err(map_sql_err)? as u64;
             }
             if p.prune_durable_events {
-                let (sql, vals) = build_delete(
-                    "durable_events",
-                    Some(KEEP_NEWEST_DURABLE_EVENT),
-                );
+                let (sql, vals) = build_delete("durable_events", None);
                 stats.durable_events_deleted = tx
                     .execute(&sql, rusqlite::params_from_iter(vals))
                     .map_err(map_sql_err)? as u64;
@@ -5529,5 +5544,54 @@ mod tests {
         let later = store.proactive_events_after(None, head, 10).await.unwrap();
         assert_eq!(later.len(), 1);
         assert_eq!(later[0].record.turn_id, "turn_proactive_c");
+    }
+
+    #[tokio::test]
+    async fn upgrading_the_event_log_keeps_event_positions() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let failed = serde_json::to_string(&HostEvent::ProactiveCheckFailed {
+            check_id: "proactive_check_1".into(),
+            error: "key revoked".into(),
+        })
+        .unwrap();
+        store
+            .run_blocking(move |conn| {
+                conn.execute_batch(
+                    "DROP TABLE durable_events;
+                     CREATE TABLE durable_events (
+                         instance_id   TEXT NOT NULL,
+                         event_seq     INTEGER NOT NULL,
+                         turn_id       TEXT NOT NULL,
+                         event_json    TEXT NOT NULL,
+                         created_at_ms INTEGER NOT NULL,
+                         PRIMARY KEY (instance_id, event_seq)
+                     );
+                     PRAGMA user_version = 11;",
+                )
+                .map_err(map_sql_err)?;
+                conn.execute(
+                    "INSERT INTO durable_events
+                     (rowid, instance_id, event_seq, turn_id, event_json, created_at_ms)
+                     VALUES (7, 'buddy:u1', 1, 'proactive_check_1', ?1, 1)",
+                    params![failed],
+                )
+                .map_err(map_sql_err)?;
+                run_migrations(conn)
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.schema_version().await.unwrap(), SCHEMA_VERSION);
+        let listed = store.proactive_events_after(None, 0, 10).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].cursor, 7);
+        assert_eq!(store.durable_event_cursor().await.unwrap(), 7);
+        store
+            .gc(&RetentionPolicy {
+                prune_durable_events: true,
+                ..RetentionPolicy::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.durable_event_cursor().await.unwrap(), 7);
     }
 }

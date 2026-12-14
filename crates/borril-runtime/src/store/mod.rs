@@ -75,8 +75,6 @@ pub struct RetentionPolicy {
     pub instance_id: Option<String>,
     pub prune_artifacts: bool,
     pub prune_traces: bool,
-    /// Deletes durable events, except the newest in the store, which keeps event cursors
-    /// increasing.
     pub prune_durable_events: bool,
     pub prune_done_mailbox: bool,
     pub prune_compacted_frames: bool,
