@@ -2188,6 +2188,7 @@ impl BorrilRuntime {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn dispatch_agent_events(
         &self,
         instance_id: &InstanceId,

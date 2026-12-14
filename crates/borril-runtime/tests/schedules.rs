@@ -320,6 +320,7 @@ async fn firing_recorded_before_a_restart_is_delivered_exactly_once() {
                     attachments: Vec::new(),
                     host_truth: None,
                     timestamp_ms: now_ms(),
+                    preamble: Vec::new(),
                 },
                 Some(&enqueued.dispatch_id),
             )

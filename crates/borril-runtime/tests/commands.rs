@@ -58,7 +58,11 @@ fn agent() -> AgentDef {
         .plugin("shortcuts")
         .with_tool(tool_fn("shout", echo))
         .command(Command::handler(tool_fn("echo", echo)))
-        .command(Command::prompt("review", "Review code", "Review this for bugs."))
+        .command(Command::prompt(
+            "review",
+            "Review code",
+            "Review this for bugs.",
+        ))
         .disable_command("fork")
         .time(TimeSettings {
             proactive: Some(ProactiveSettings::on_demand("Watch for events.")),
@@ -131,7 +135,10 @@ async fn the_registry_merges_sources_by_precedence_and_honours_disabled_names() 
     assert_eq!(find("guide").unwrap().kind, CommandKind::Skill);
     assert_eq!(find("guide").unwrap().source, CommandSource::Skill);
     assert_eq!(find("compact").unwrap().source, CommandSource::Builtin);
-    assert_eq!(find("compact").unwrap().arg_hint.as_deref(), Some("[instructions]"));
+    assert_eq!(
+        find("compact").unwrap().arg_hint.as_deref(),
+        Some("[instructions]")
+    );
     assert_eq!(find("exit").unwrap().kind, CommandKind::Ui);
     assert_eq!(find("tldr").unwrap().source, CommandSource::Plugin);
     assert_eq!(find("tldr").unwrap().plugin.as_deref(), Some("shortcuts"));
@@ -151,7 +158,10 @@ async fn the_registry_merges_sources_by_precedence_and_honours_disabled_names() 
 async fn prompt_and_skill_commands_chain_and_session_commands_stand_alone() {
     let (rt, provider) = runtime(memory(), vec![text("one"), text("two"), text("path")]).await;
     let session = rt.session("assistant", "chain");
-    assert_eq!(turn(&session, "/review /guide /style check this").await, "one");
+    assert_eq!(
+        turn(&session, "/review /guide /style check this").await,
+        "one"
+    );
     let first = request(&provider, 0);
     assert!(first.contains("Review this for bugs."));
     assert!(first.contains(GUIDE) && first.contains(STYLE));
@@ -215,14 +225,22 @@ async fn session_and_handler_commands_run_without_a_turn() {
 }
 
 fn large_turns() -> Vec<Vec<ProviderEvent>> {
-    vec![text("first"), text("second"), text("SUMMARY"), text("third")]
+    vec![
+        text("first"),
+        text("second"),
+        text("SUMMARY"),
+        text("third"),
+    ]
 }
 
 async fn reopen_and_check(path: &std::path::Path, key: &str, needle: &str) {
     let store: Arc<dyn BorrilStore> = Arc::new(SqliteStore::open_file(path).unwrap());
     let (rt, provider) = runtime(store, vec![text("after restart")]).await;
     let session = rt.session("assistant", key);
-    assert_eq!(session.run("still there?").await.unwrap().text, "after restart");
+    assert_eq!(
+        session.run("still there?").await.unwrap().text,
+        "after restart"
+    );
     let last = request(&provider, 0);
     assert_eq!(last.matches(needle).count(), 1, "{last}");
     assert!(last.contains("SUMMARY"));
@@ -325,7 +343,10 @@ async fn commands_are_plain_text_outside_an_explicit_submit() {
     )
     .await;
     let session = rt.session("assistant", "plain");
-    assert_eq!(session.run("/guide /compact").await.unwrap().text, "/compact");
+    assert_eq!(
+        session.run("/guide /compact").await.unwrap().text,
+        "/compact"
+    );
     assert!(request(&provider, 0).contains("/guide /compact"));
 
     let due = 4_000_000_000_000;

@@ -706,7 +706,7 @@ fn apply_compaction(
 }
 
 fn persist_carried(state: &InstanceState, carried: Vec<FrameEntry>) -> Option<Effect> {
-    (!carried.is_empty()).then(|| Effect::PersistFrameAppend {
+    (!carried.is_empty()).then_some(Effect::PersistFrameAppend {
         fence: state.fence,
         entries: carried,
     })

@@ -2416,6 +2416,7 @@ async fn run_case_27_neg_poison_pill_crash_loop_dead_letter() -> CaseReport {
         attachments: vec![],
         host_truth: None,
         timestamp_ms: 1_000,
+        preamble: Vec::new(),
     };
     store.enqueue_mailbox(&id, &env, None).await.unwrap();
 

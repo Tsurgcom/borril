@@ -166,6 +166,7 @@ async fn stamps_persist_unchanged_across_timezone_changes_hibernation_and_restar
                     attachments: Vec::new(),
                     host_truth: None,
                     timestamp_ms: now_ms() - (3 * 60 + 12) * 60_000 - 5_000,
+                    preamble: Vec::new(),
                 },
                 None,
             )
@@ -1104,6 +1105,7 @@ async fn a_redelivered_turn_continues_its_time_budget() {
                 attachments: Vec::new(),
                 host_truth: None,
                 timestamp_ms: now_ms(),
+                preamble: Vec::new(),
             },
             None,
         )

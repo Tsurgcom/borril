@@ -505,6 +505,7 @@ async fn e2e_boot_crash_reaper_and_isolated_fts5_vault_with_citation_boost() {
                 attachments: vec![],
                 host_truth: None,
                 timestamp_ms: 1_100,
+                preamble: Vec::new(),
             },
             None,
         )

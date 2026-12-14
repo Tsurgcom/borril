@@ -569,7 +569,7 @@ pub struct CommandOutcome {
 /// What [`BorrilRuntime::submit`] did with a line the user typed.
 pub enum Submitted {
     /// The line became a message; the turn's events follow.
-    Turn(DispatchHandle),
+    Turn(Box<DispatchHandle>),
     /// The line invoked a command and no turn started.
     Command(CommandOutcome),
 }
@@ -788,7 +788,7 @@ impl BorrilRuntime {
             ParsedInput::Command { name, args } => Ok(Submitted::Command(
                 self.invoke_command(instance_id, &name, args).await?,
             )),
-            ParsedInput::Message { text, preamble } => Ok(Submitted::Turn(
+            ParsedInput::Message { text, preamble } => Ok(Submitted::Turn(Box::new(
                 self.dispatch_with_preamble(
                     instance_id,
                     port_id.into(),
@@ -799,7 +799,7 @@ impl BorrilRuntime {
                     preamble,
                 )
                 .await?,
-            )),
+            ))),
         }
     }
 }

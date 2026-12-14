@@ -960,6 +960,7 @@ async fn c3_claim_and_hydrate_requeues_expired_claimed_rows_and_dead_letters_poi
                 attachments: vec![],
                 host_truth: None,
                 timestamp_ms: 1_000,
+                preamble: Vec::new(),
             },
             None,
         )
@@ -1455,6 +1456,7 @@ async fn h8_and_h9_reaper_only_reaps_expired_leases_and_builder_wakes_queued_mai
                 attachments: vec![],
                 host_truth: None,
                 timestamp_ms: 1_100,
+                preamble: Vec::new(),
             },
             None,
         )
@@ -2204,6 +2206,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
                 attachments: vec![],
                 host_truth: None,
                 timestamp_ms: 1_000,
+                preamble: Vec::new(),
             },
             None,
         )

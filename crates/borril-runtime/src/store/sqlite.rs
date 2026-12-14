@@ -4192,6 +4192,7 @@ mod tests {
             attachments: Vec::new(),
             host_truth: None,
             timestamp_ms: ts,
+            preamble: Vec::new(),
         }
     }
 
@@ -4488,6 +4489,7 @@ mod tests {
             attachments: Vec::new(),
             host_truth: None,
             timestamp_ms: 1,
+            preamble: Vec::new(),
         };
         store.enqueue_mailbox(&id, &envelope, None).await.unwrap();
         store
@@ -4539,6 +4541,7 @@ mod tests {
             attachments: Vec::new(),
             host_truth: None,
             timestamp_ms: 1,
+            preamble: Vec::new(),
         };
         store
             .enqueue_mailbox(&id, &envelope, Some("k1"))

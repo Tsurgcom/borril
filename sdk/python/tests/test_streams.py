@@ -249,7 +249,9 @@ class TestSlashCommands(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(compacted["kind"], "session")
 
                 await session.run("/terse taken literally")
-                self.assertIn("/terse taken literally", json.dumps(mock.seen_bodies[-1]))
+                self.assertIn(
+                    "/terse taken literally", json.dumps(mock.seen_bodies[-1])
+                )
                 self.assertEqual(len(mock.seen_bodies), 2)
                 tools = json.dumps(mock.seen_bodies[-1].get("tools", []))
                 self.assertNotIn("command__shout", tools)

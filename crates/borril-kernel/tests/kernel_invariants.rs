@@ -124,6 +124,7 @@ fn sample_envelope(turn_id: &str, port_id: &str) -> Envelope {
         attachments: vec![],
         host_truth: Some(json!({"mastery": {"pendulum": 0.4}})),
         timestamp_ms: 1_000,
+        preamble: Vec::new(),
     }
 }
 
@@ -4269,6 +4270,7 @@ fn timed_envelope(turn_id: &str, text: &str, timestamp_ms: u64) -> Envelope {
         attachments: vec![],
         host_truth: None,
         timestamp_ms,
+        preamble: Vec::new(),
     }
 }
 
