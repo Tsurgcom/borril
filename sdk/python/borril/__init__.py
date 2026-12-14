@@ -18,6 +18,7 @@ from .events import (
     parse_wire_event,
 )
 from .plugins import Plugin, WasmPlugin
+from .proactive import ProactiveEvent
 from .repl import Repl
 from .schedules import Schedule
 from .terminal import TerminalPrinter
@@ -75,6 +76,7 @@ __all__ = [
     "Plugin",
     "Port",
     "Proactive",
+    "ProactiveEvent",
     "ProviderSpec",
     "RawEvent",
     "ReasoningDelta",

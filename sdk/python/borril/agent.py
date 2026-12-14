@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Sequence, TextIO
 
-from .client import BorrilClient, _StreamClosed, _SubscriberSlot
+from .client import BorrilClient, ProactiveCallback, _StreamClosed, _SubscriberSlot
 from .events import (
     AgentEvent,
     Suspended,
@@ -490,6 +490,24 @@ class Session:
             self.template_id, self.key, schedule_id
         )
 
+    async def check_proactive(self) -> dict[str, Any]:
+        """Runs a proactive check for this session now, outside its schedule.
+
+        The check follows the agent's `Proactive` settings: it respects active hours
+        and the daily cap, and is skipped while a turn runs or the session waits for
+        an approval. A decision to act starts a turn that reaches `on_proactive`
+        callbacks.
+
+        Returns:
+            The daemon's reply. `outcome` is `"acted"` (with `turn_id` and
+            `message`), `"declined"` (with `well_formed`), `"skipped"` (with
+            `reason`) or `"failed"` (with `error`).
+
+        Raises:
+            BorrilRpcError: If the agent is not registered with the daemon.
+        """
+        return await self._agent.client.proactive_check(self.template_id, self.key)
+
     async def fork(self, new_key: str) -> "Session":
         target = Session(
             self._agent, new_key, template_id=self.template_id, model=self.model
@@ -565,6 +583,10 @@ class Agent:
         time: How the agent keeps time: scheduling tools, message stamps,
             the default time zone, a turn budget and proactive wakes. `None`
             keeps the defaults: stamps on, UTC, no scheduling tools.
+            With `TimeSettings(proactive=Proactive(...))` each session checks
+            its standing instructions on an interval and starts a turn only
+            when the model decides to act. Receive those turns with
+            `on_proactive`.
 
     Raises:
         ValueError: A skill or plugin path holds no valid skill or plugin, two
@@ -634,6 +656,7 @@ class Agent:
 
         self._started = False
         self._model_templates: set[str] = set()
+        self._proactive_callbacks: list[ProactiveCallback] = []
         self._sync_loop: Optional[asyncio.AbstractEventLoop] = None
         self._owns_client = client is None
         if client is not None:
@@ -733,6 +756,8 @@ class Agent:
         if template_id not in self._model_templates:
             await self._upsert_template(template_id, model)
             self._model_templates.add(template_id)
+            for callback in self._proactive_callbacks:
+                self.client.on_proactive(template_id, callback)
         return template_id
 
     async def close(self) -> None:
@@ -746,6 +771,48 @@ class Agent:
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         await self.close()
+
+    def on_proactive(self, callback: ProactiveCallback) -> ProactiveCallback:
+        """Calls `callback` for each proactive turn of this agent's sessions.
+
+        The callback receives a `ProactiveEvent` when a proactive turn starts,
+        stops to wait for an approval, or finishes, and when a check fails.
+        Checks that decide not to act send nothing. The callback may be a plain
+        function or a coroutine function; it runs as its own task on the event
+        loop, so keep plain functions quick. Borril never contacts users itself:
+        the callback decides whether a proactive reply becomes a notification.
+        Usable as a decorator.
+
+        Args:
+            callback: Function or coroutine function taking a `ProactiveEvent`.
+
+        Returns:
+            The callback, unchanged.
+
+        Examples:
+            ```python
+            agent = Agent(
+                model="anthropic/claude-sonnet-5-5",
+                time=TimeSettings(
+                    timezone="Europe/Berlin",
+                    proactive=Proactive(
+                        every=timedelta(hours=2),
+                        instructions="Remind the user of deadlines due today.",
+                        active_hours=("08:00", "21:00"),
+                    ),
+                ),
+            )
+
+            @agent.on_proactive
+            async def notify(event: ProactiveEvent) -> None:
+                if event.kind == "turn_finished" and event.text:
+                    await push_to_user(event.key, event.text)
+            ```
+        """
+        self._proactive_callbacks.append(callback)
+        for template_id in [self.template_id, *self._model_templates]:
+            self.client.on_proactive(template_id, callback)
+        return callback
 
     def session(
         self, key: str = "default", *, timezone: Optional[str] = None

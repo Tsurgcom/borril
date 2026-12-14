@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import os
 import shutil
 import signal
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Optional
 
 from .plugins import Plugin, WasmPlugin
+from .proactive import ProactiveEvent
 from .schedules import Interval, Schedule, schedule_timing
 from .skills import Skill
 from .terminal import format_call
@@ -46,6 +48,10 @@ VALID_HOOK_NAMES: frozenset[str] = frozenset(
         "after_compact",
     }
 )
+
+_logger = logging.getLogger("borril")
+
+ProactiveCallback = Callable[[ProactiveEvent], Any]
 
 _EPHEMERAL_EVENT_TYPES: frozenset[str] = frozenset(
     {"stream.delta", "stream.reasoning_delta"}
@@ -218,6 +224,8 @@ class BorrilClient:
         self._active_gates: set[asyncio.Task[None]] = set()
         self._active_hooks: set[asyncio.Task[None]] = set()
         self._subscribers: dict[str, list[_SubscriberSlot]] = {}
+        self._proactive_handlers: dict[str, list[ProactiveCallback]] = {}
+        self._active_proactive: set[asyncio.Task[None]] = set()
 
         self._last_event_seq: dict[str, int] = {}
         self._tool_args_cache: dict[str, dict[str, Any]] = {}
@@ -706,6 +714,7 @@ class BorrilClient:
                 | set(self._active_callbacks.values())
                 | self._active_gates
                 | self._active_hooks
+                | self._active_proactive
             )
             for task in inflight:
                 task.cancel()
@@ -721,6 +730,7 @@ class BorrilClient:
             self._active_callbacks.clear()
             self._active_gates.clear()
             self._active_hooks.clear()
+            self._active_proactive.clear()
 
             if (
                 self._reader_task is not None
@@ -1593,6 +1603,58 @@ class BorrilClient:
         )
         return res.get("timezone")
 
+    async def proactive_check(self, template_id: str, key: str) -> dict[str, Any]:
+        """Runs a proactive check for a session now, outside its schedule.
+
+        The check follows the same rules as a scheduled one: active hours, the daily
+        cap, and no check while a turn runs or the session waits for an approval.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+
+        Returns:
+            The daemon's reply. `outcome` is `"acted"` (with `turn_id` and
+            `message`), `"declined"` (with `well_formed`), `"skipped"` (with
+            `reason`) or `"failed"` (with `error`).
+
+        Raises:
+            BorrilRpcError: If the template is not registered.
+        """
+        return await self._rpc(
+            "proactive.check", {"template_id": template_id, "key": key}
+        )
+
+    def on_proactive(self, template_id: str, callback: ProactiveCallback) -> None:
+        """Calls `callback` for each proactive event of a template's sessions.
+
+        Args:
+            template_id: Template whose proactive turns to receive.
+            callback: Function or coroutine function taking a `ProactiveEvent`.
+                It runs as its own task on the client's event loop, so a slow
+                callback does not hold up other messages.
+        """
+        self._proactive_handlers.setdefault(template_id, []).append(callback)
+
+    def _dispatch_proactive(self, method: str, params: dict[str, Any]) -> None:
+        event = ProactiveEvent.from_wire(method, params)
+        for callback in list(self._proactive_handlers.get(event.template_id, [])):
+            task = asyncio.create_task(self._run_proactive_callback(callback, event))
+            self._active_proactive.add(task)
+            task.add_done_callback(self._active_proactive.discard)
+
+    async def _run_proactive_callback(
+        self, callback: ProactiveCallback, event: ProactiveEvent
+    ) -> None:
+        try:
+            result = callback(event)
+            if inspect.isawaitable(result):
+                await result
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _logger.exception("proactive callback failed for %s", event.instance_id)
+
     async def bus_send(
         self,
         from_instance_id: str,
@@ -1933,6 +1995,8 @@ class BorrilClient:
                             cb_task = self._active_callbacks.pop(rid, None)
                             if cb_task is not None:
                                 cb_task.cancel()
+                    elif method.startswith("proactive."):
+                        self._dispatch_proactive(method, params)
                     else:
                         inst = str(params.get("instance_id", ""))
                         turn_id = str(params.get("turn_id", ""))
