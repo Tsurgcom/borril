@@ -50,5 +50,3 @@ In a second terminal:
 ```sh
 uv run --project sdk/python sdk/python/examples/03_custom_models_and_uds.py "$HOME/.cache/borril/demo.sock"
 ```
-
-[Tool and parameter descriptions](tool-descriptions.md) are loaded into the example schemas.

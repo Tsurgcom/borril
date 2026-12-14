@@ -11,12 +11,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Optional
 
+from .skills import Skill
 from .terminal import format_call
-from .tools import Tool, ToolArgumentError, infer_tool_params_schema
+from .tools import Tool, ToolArgumentError, tool
 from .types import (
     BorrilEvent,
     BorrilRpcError,
-    Concurrency,
     ContentPart,
     GateContext,
     GateResult,
@@ -24,13 +24,11 @@ from .types import (
     ProviderSpec,
     ReasoningEffort,
     ResumeDecision,
-    Skill,
     StreamMode,
     SuspendResult,
     Template,
     ToolContext,
     ToolResult,
-    Trust,
 )
 from .wire import MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, read_frame, write_frame
 
@@ -126,33 +124,30 @@ class ToolGroup:
 
     def tool(
         self,
+        fn: Optional[Callable[..., Any]] = None,
         *,
-        concurrency: Concurrency | dict[str, str] = Concurrency.READ_ONLY_PARALLEL,
-        trust: Trust = Trust.TRUSTED,
         name: Optional[str] = None,
-        description: Optional[str] = None,
-        params_schema: Optional[dict[str, Any]] = None,
-        deferred: bool = False,
-        timeout_ms: int = 60_000,
-        approval: bool = False,
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
-            full_name = f"{self.prefix}_{name or fn.__name__}"
-            wrapped = self._client.tool(
-                concurrency=concurrency,
-                trust=trust,
-                name=full_name,
-                description=description,
-                params_schema=params_schema,
-                deferred=deferred,
-                timeout_ms=timeout_ms,
-                approval=approval,
-            )(fn)
+        **options: Any,
+    ) -> Any:
+        """Registers a tool whose name is prefixed with the group's prefix.
+
+        Args:
+            fn: The function, when used as a bare `@group.tool`.
+            name: Name after the prefix. Defaults to the function name.
+            **options: Other keyword options of `Tool`.
+
+        Returns:
+            The `Tool`, or a decorator that makes one.
+        """
+
+        def decorator(target: Callable[..., Any]) -> Tool:
+            full_name = f"{self.prefix}_{name or target.__name__}"
+            registered = self._client.tool(target, name=full_name, **options)
             if full_name not in self.tool_names:
                 self.tool_names.append(full_name)
-            return wrapped
+            return registered
 
-        return decorator
+        return decorator(fn) if fn is not None else decorator
 
 
 class BorrilClient:
@@ -335,7 +330,12 @@ class BorrilClient:
         self._pricing[model_pattern] = pricing
 
     def add_skill(self, skill: Skill) -> None:
-        self._skills[skill.id] = skill
+        """Adds a skill to register with the daemon on connect.
+
+        Args:
+            skill: The skill. Templates refer to it by `skill.name`.
+        """
+        self._skills[skill.name] = skill
 
     def add_template(self, template: Template) -> None:
         self._templates[template.id] = template
@@ -346,44 +346,24 @@ class BorrilClient:
         self._tools[t.name] = t
         return t
 
-    def tool(
-        self,
-        *,
-        concurrency: Concurrency | dict[str, str] = Concurrency.READ_ONLY_PARALLEL,
-        trust: Trust = Trust.TRUSTED,
-        name: Optional[str] = None,
-        description: Optional[str] = None,
-        params_schema: Optional[dict[str, Any]] = None,
-        deferred: bool = False,
-        timeout_ms: int = 60_000,
-        approval: bool = False,
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def tool(self, fn: Optional[Callable[..., Any]] = None, **options: Any) -> Any:
+        """Registers a function as a tool on this client.
 
-        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
-            schema = (
-                params_schema
-                if params_schema is not None
-                else infer_tool_params_schema(fn)
-            )
-            t = Tool(
-                fn,
-                name=name,
-                description=description,
-                params_schema=schema,
-                concurrency=concurrency,
-                trust=trust,
-                deferred=deferred,
-                timeout_ms=timeout_ms,
-                approval=approval,
-            )
-            self._tools[t.name] = t
-            try:
-                setattr(fn, "_borril_tool_name", t.name)
-            except Exception:
-                pass
-            return fn
+        Works like `borril.tool`, bare or with options, and also adds the tool
+        to the client so it is registered with the daemon on connect.
 
-        return decorator
+        Args:
+            fn: The function, when used as a bare `@client.tool`.
+            **options: Keyword options of `Tool`.
+
+        Returns:
+            The `Tool`, or a decorator that makes one.
+        """
+
+        def decorator(target: Callable[..., Any]) -> Tool:
+            return self.add_tool(tool(target, **options))
+
+        return decorator(fn) if fn is not None else decorator
 
     def _resolve_template_tools(self, template: Template) -> list[str]:
         if template.allowed_tools is None:
@@ -403,9 +383,8 @@ class BorrilClient:
                 if item not in resolved:
                     resolved.append(item)
             elif callable(item):
-                tname = getattr(item, "_borril_tool_name", item.__name__)
-                if tname not in resolved:
-                    resolved.append(tname)
+                if item.__name__ not in resolved:
+                    resolved.append(item.__name__)
             else:
                 raise TypeError(f"Unsupported allowed_tools entry: {item!r}")
         return resolved
@@ -769,7 +748,21 @@ class BorrilClient:
         )
 
     async def register_skill(self, skill: Skill) -> dict[str, Any]:
-        self._skills[skill.id] = skill
+        """Registers a skill with the connected daemon.
+
+        Registering the same skill again is a no-op.
+
+        Args:
+            skill: The skill. Templates refer to it by `skill.name`.
+
+        Returns:
+            The daemon's reply, with the skill's `id` and `sha256`.
+
+        Raises:
+            BorrilRpcError: A different skill is already registered under
+                the same name.
+        """
+        self._skills[skill.name] = skill
         return await self._rpc("registry.register_skill", skill.to_wire())
 
     async def register_tool(
@@ -791,6 +784,8 @@ class BorrilClient:
         model: str,
         instructions: str = "",
         tools: Optional[list[str | Tool | Callable[..., Any]]] = None,
+        skills: Optional[list[str | Skill]] = None,
+        pinned_skills: Optional[list[str | Skill]] = None,
         fallback_model: Optional[str] = None,
         reasoning_effort: Optional[ReasoningEffort] = None,
         port_id: str = "chat",
@@ -801,7 +796,34 @@ class BorrilClient:
         idle_evict_ms: Optional[int] = None,
         version: str = "0.1.0",
     ) -> dict[str, Any]:
+        """Creates or replaces a template from a model and a list of tools.
 
+        Tools and skills given as objects are registered first if needed.
+
+        Args:
+            id: Template id that sessions are created from.
+            model: Model as `provider/model`.
+            instructions: System instructions.
+            tools: Tools by name or object.
+            skills: Skills the model loads on demand, by name or object.
+            pinned_skills: Skills always included in the prompt.
+            fallback_model: Model used when the primary model fails.
+            reasoning_effort: Reasoning effort for models that support it.
+            port_id: Name of the template's input port.
+            stream_mode: How the reply is streamed.
+            output_schema: JSON Schema the final reply must match.
+            max_steps_per_turn: Most model calls in one turn.
+            max_context_tokens: Context window budget.
+            idle_evict_ms: Idle time before an instance hibernates.
+            version: Template version.
+
+        Returns:
+            The daemon's reply.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the template, for example
+                because it names an unregistered tool or skill.
+        """
         tool_names: list[str] = []
         for item in tools or []:
             if isinstance(item, str):
@@ -817,6 +839,10 @@ class BorrilClient:
                 tool_names.append(t.name)
             else:
                 raise TypeError(f"Unsupported tool entry: {item!r}")
+        skill_names = {
+            "available_skills": [await self._skill_name(sk) for sk in skills or []],
+            "pinned_skills": [await self._skill_name(sk) for sk in pinned_skills or []],
+        }
 
         params: dict[str, Any] = {
             "id": id,
@@ -827,6 +853,7 @@ class BorrilClient:
             "stream_mode": stream_mode.value,
             "version": version,
         }
+        params.update({k: v for k, v in skill_names.items() if v})
         if fallback_model is not None:
             params["fallback_model"] = fallback_model
         if reasoning_effort is not None:
@@ -842,6 +869,13 @@ class BorrilClient:
 
         self._simple_templates[id] = params
         return await self._rpc("template.upsert", params)
+
+    async def _skill_name(self, skill: str | Skill) -> str:
+        if isinstance(skill, str):
+            return skill
+        if self._skills.get(skill.name) != skill:
+            await self.register_skill(skill)
+        return skill.name
 
     async def register_hooks(
         self,
@@ -1698,19 +1732,7 @@ class BorrilClient:
                 await self._reply_ok(rpc_id, pending.to_wire())
                 return
 
-            if inspect.iscoroutinefunction(registered.fn):
-                if registered._takes_ctx:
-                    raw = await registered.fn(ctx, **validated_args)
-                else:
-                    raw = await registered.fn(**validated_args)
-            else:
-                if registered._takes_ctx:
-                    call_res = await asyncio.to_thread(
-                        registered.fn, ctx, **validated_args
-                    )
-                else:
-                    call_res = await asyncio.to_thread(registered.fn, **validated_args)
-                raw = await call_res if inspect.isawaitable(call_res) else call_res
+            raw = await registered.invoke(ctx, validated_args)
 
             if isinstance(raw, SuspendResult):
                 await self._reply_ok(rpc_id, raw.to_wire())

@@ -16,6 +16,7 @@ from .events import (
     TurnReply,
     parse_wire_event,
 )
+from .skills import SkillSource, resolve_skills
 from .terminal import TerminalPrinter
 from .tools import Tool
 from .types import (
@@ -417,12 +418,68 @@ class Session:
 
 
 class Agent:
+    """A persistent agent with its own model, instructions, tools and skills.
+
+    By default the agent starts a private `borrild` over stdio. Start it with
+    `async with Agent(...)` or `with Agent(...)`, then talk to it through
+    `session(key)`, `run`, `stream` or `ask`. Each session key is one durable
+    conversation.
+
+    Args:
+        model: Model as `provider/model`, such as `anthropic/claude-sonnet-5-5`.
+        instructions: System instructions.
+        tools: Functions or `Tool` objects the model can call. Plain functions
+            are wrapped with `tool`.
+        skills: Skills the model loads on demand with the built-in
+            `load_skill` tool. Each entry is a `Skill`, a path to a skill
+            directory containing `SKILL.md`, or a path to a directory of
+            skill directories.
+        pinned_skills: Skills whose instructions are always in the prompt.
+            Takes the same entries as `skills`. A skill listed in both is
+            pinned.
+        name: Template id. Defaults to a random id.
+        provider: Extra model provider to register.
+        providers: Extra model providers to register.
+        fallback_model: Model used when the primary model fails.
+        reasoning_effort: Reasoning effort for models that support it.
+        port_id: Name of the input port.
+        stream_mode: How replies are streamed.
+        output_schema: JSON Schema the final reply must match.
+        max_steps_per_turn: Most model calls in one turn.
+        max_context_tokens: Context window budget.
+        idle_evict_ms: Idle time before an instance hibernates.
+        db: SQLite path for the private daemon, or `:memory:`.
+        socket: Connect to a running daemon's Unix socket instead.
+        borrild_bin: Path to the `borrild` binary.
+        otel_file: File the private daemon writes OpenTelemetry spans to.
+        client: An existing client to use instead of starting a daemon.
+        rpc_timeout: Seconds to wait for a daemon reply.
+        stream_idle_timeout: Seconds a turn stream may stay silent.
+        host_id: Host name reported to the daemon.
+
+    Raises:
+        ValueError: A skill path holds no valid skill, or two different
+            skills share a name.
+
+    Examples:
+        ```python
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            tools=[get_weather],
+            skills=["./skills"],
+        ) as agent:
+            reply = await agent.run("Weather in Paris?")
+        ```
+    """
+
     def __init__(
         self,
         *,
         model: str,
         instructions: str = "",
         tools: Sequence[Tool | Callable[..., Any]] = (),
+        skills: Sequence[SkillSource] = (),
+        pinned_skills: Sequence[SkillSource] = (),
         name: Optional[str] = None,
         provider: Optional[ProviderSpec] = None,
         providers: Sequence[ProviderSpec] = (),
@@ -446,6 +503,7 @@ class Agent:
         self.model = model
         self.instructions = instructions
         self.tools: list[Tool] = [t if isinstance(t, Tool) else Tool(t) for t in tools]
+        self.skills, self.pinned_skills = resolve_skills(skills, pinned_skills)
         self.template_id = _slugify(name) if name else f"agent_{uuid.uuid4().hex[:8]}"
         self.port_id = port_id
         self.stream_mode = stream_mode
@@ -489,6 +547,8 @@ class Agent:
             self.client.add_provider(prov)
         for t in self.tools:
             self.client.add_tool(t)
+        for sk in [*self.skills, *self.pinned_skills]:
+            self.client.add_skill(sk)
 
         try:
             if self._owns_client:
@@ -498,6 +558,8 @@ class Agent:
                     await self.client.register_provider(prov)
                 for t in self.tools:
                     await self.client.register_tool(t)
+                for sk in [*self.skills, *self.pinned_skills]:
+                    await self.client.register_skill(sk)
 
             await self._upsert_template(self.template_id, self.model)
         except BaseException:
@@ -516,6 +578,8 @@ class Agent:
             model=model,
             instructions=self.instructions,
             tools=[t.name for t in self.tools],
+            skills=[sk.name for sk in self.skills],
+            pinned_skills=[sk.name for sk in self.pinned_skills],
             fallback_model=self.fallback_model,
             reasoning_effort=self.reasoning_effort,
             port_id=self.port_id,

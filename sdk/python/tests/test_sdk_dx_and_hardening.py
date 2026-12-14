@@ -15,7 +15,6 @@ from test_borril_uds_e2e import (
     BORRILD_BIN,
     MockSseServer,
     spawn_borrild,
-    with_fixture_docs,
 )
 
 from borril import (
@@ -82,7 +81,6 @@ class FakePydanticV2Model:
 class TestToolSchemaAndTypedEvents(unittest.TestCase):
     def test_tool_schema_derivation_types_and_docstrings(self) -> None:
         @tool
-        @with_fixture_docs("test_sdk_dx_and_hardening.get_weather")
         async def get_weather(
             city: str,
             units: Literal["c", "f"] = "c",
@@ -92,7 +90,13 @@ class TestToolSchemaAndTypedEvents(unittest.TestCase):
             loc: Optional[LocationFilter] = None,
             search: Optional[FakePydanticV2Model] = None,
         ) -> dict:
+            """Get current weather for a city.
 
+            Args:
+                city: Name of the city to look up.
+                units: Temperature scale.
+                days: Optional forecast horizon.
+            """
             return {"city": city, "units": units, "days": days}
 
         self.assertEqual(get_weather.name, "get_weather")
@@ -365,9 +369,8 @@ class TestSdkHardeningAndAgentDxE2E(unittest.IsolatedAsyncioTestCase):
         await mock_llm.start()
 
         @tool
-        @with_fixture_docs("test_sdk_dx_and_hardening.get_weather.2")
         async def get_weather(city: str) -> dict:
-
+            """Get current weather for a city."""
             if city == "Boom":
                 raise RuntimeError("weather API unavailable")
             return {"city": city, "temp_c": 21}
@@ -439,9 +442,8 @@ class TestSdkHardeningAndAgentDxE2E(unittest.IsolatedAsyncioTestCase):
         tool_cancelled = asyncio.Event()
 
         @tool(timeout_ms=10_000)
-        @with_fixture_docs("test_sdk_dx_and_hardening.slow_tool")
         async def slow_tool(ctx: ToolContext) -> dict:
-
+            """Blocks until cancelled."""
             try:
                 await asyncio.sleep(10.0)
                 return {"done": True}

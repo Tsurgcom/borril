@@ -3,8 +3,6 @@ from __future__ import annotations
 import asyncio
 from typing import Literal
 
-from _tool_docs import with_tool_docs
-
 from borril import (
     Agent,
     TextDelta,
@@ -17,11 +15,15 @@ from borril import (
 
 
 @tool
-@with_tool_docs
 async def get_weather(
     city: str, unit: Literal["celsius", "fahrenheit"] = "celsius"
 ) -> dict:
+    """Get current weather conditions for a city.
 
+    Args:
+        city: City name to look up.
+        unit: Preferred temperature scale.
+    """
     table = {
         "paris": (18, "partly cloudy"),
         "berlin": (15, "breezy"),

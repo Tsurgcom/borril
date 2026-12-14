@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import mimetypes
 import uuid
 from dataclasses import dataclass, field
@@ -10,6 +9,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 from .events import Suspended, ToolResult, TurnFailed
+from .skills import Skill
 
 
 class Concurrency(str, Enum):
@@ -220,27 +220,6 @@ class ProviderSpec:
         if self.pricing:
             out["pricing"] = {k: v.to_wire() for k, v in self.pricing.items()}
         return out
-
-
-@dataclass(frozen=True)
-class Skill:
-    id: str
-    summary: str
-    body_md: str
-    version: str = "1.0.0"
-
-    @property
-    def sha256(self) -> str:
-        return hashlib.sha256(self.body_md.encode("utf-8")).hexdigest()
-
-    def to_wire(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "version": self.version,
-            "summary": self.summary,
-            "body_md": self.body_md,
-            "sha256": self.sha256,
-        }
 
 
 def _extract_json_schema(schema: Any) -> Optional[dict[str, Any]]:

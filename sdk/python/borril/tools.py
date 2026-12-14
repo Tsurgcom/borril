@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import inspect
 import re
 import types
 from enum import Enum
 from typing import (
+    Annotated,
     Any,
     Callable,
     Literal,
@@ -21,7 +23,8 @@ from .types import Concurrency, Trust
 
 
 class ToolArgumentError(ValueError):
-    pass
+    """Raised when the model calls a tool with arguments that do not match its
+    signature. The message is sent back to the model as the tool's error."""
 
 
 def _is_pydantic_model(ann: Any) -> bool:
@@ -49,108 +52,73 @@ def _pydantic_validate(ann: Any, value: Any) -> Any:
     return ann.parse_obj(value)
 
 
-def _parse_docstring(doc: Optional[str]) -> tuple[str, dict[str, str]]:
+_ARG_SECTIONS = {"args", "arguments", "parameters", "params"}
+_SECTION_RE = re.compile(
+    r"^(Args|Arguments|Parameters|Params|Returns|Return|Yields|Raises|"
+    r"Examples?|Notes?|Attributes|Warnings?|See Also|Todo):\s*$"
+)
+_ARG_RE = re.compile(r"^\*{0,2}([A-Za-z_]\w*)\s*(?:\([^)]*\))?\s*:\s*(.*)$")
 
+
+def _parse_docstring(doc: Optional[str]) -> tuple[str, dict[str, str]]:
     if not doc:
         return "", {}
-    cleaned = inspect.cleandoc(doc)
-    lines = cleaned.splitlines()
-    param_docs: dict[str, str] = {}
-    summary_lines: list[str] = []
-
-    sphinx_re = re.compile(r"^\s*:param\s+(?:[^:]+\s+)?([A-Za-z_]\w*)\s*:\s*(.*)$")
-
-    in_args_section = False
-    in_numpy_params = False
-    current_param: Optional[str] = None
-    section_headers = {
-        "args:",
-        "arguments:",
-        "parameters:",
-        "params:",
-        "returns:",
-        "return:",
-        "raises:",
-        "yields:",
-        "examples:",
-        "example:",
-        "notes:",
-    }
-
-    i = 0
-    while i < len(lines):
-        line = lines[i]
+    description: list[str] = []
+    params: dict[str, str] = {}
+    section: Optional[str] = None
+    current: Optional[str] = None
+    arg_indent: Optional[int] = None
+    for line in inspect.cleandoc(doc).splitlines():
         stripped = line.strip()
-        lower = stripped.lower()
-
-        m_sphinx = sphinx_re.match(line)
-        if m_sphinx:
-            pname, pdesc = m_sphinx.group(1), m_sphinx.group(2).strip()
-            param_docs[pname] = pdesc
-            current_param = pname
-            i += 1
+        header = _SECTION_RE.match(line)
+        if header:
+            section = header.group(1).lower()
+            current = None
+            arg_indent = None
             continue
-
-        if (
-            lower in ("parameters", "args", "arguments")
-            and i + 1 < len(lines)
-            and re.match(r"^\s*-{3,}\s*$", lines[i + 1])
-        ):
-            in_numpy_params = True
-            in_args_section = False
-            current_param = None
-            i += 2
+        if section is None:
+            description.append(line)
             continue
-
-        if in_numpy_params:
-            if (
-                stripped
-                and i + 1 < len(lines)
-                and re.match(r"^\s*-{3,}\s*$", lines[i + 1])
-            ):
-                in_numpy_params = False
-                current_param = None
-                i += 2
-                continue
-            if not line.startswith((" ", "\t")) and stripped:
-                pname = stripped.split(":", 1)[0].strip()
-                if re.match(r"^[A-Za-z_]\w*$", pname):
-                    current_param = pname
-                    param_docs.setdefault(pname, "")
-            elif current_param and stripped:
-                prev = param_docs.get(current_param, "")
-                param_docs[current_param] = f"{prev} {stripped}".strip()
-            i += 1
+        if section not in _ARG_SECTIONS:
             continue
-
-        if lower in section_headers:
-            in_args_section = lower in ("args:", "arguments:", "parameters:", "params:")
-            current_param = None
-            i += 1
+        if not stripped:
+            current = None
             continue
+        indent = len(line) - len(line.lstrip())
+        match = _ARG_RE.match(stripped)
+        if match and (arg_indent is None or indent <= arg_indent):
+            arg_indent = indent
+            current = match.group(1)
+            params[current] = match.group(2).strip()
+        elif current is not None:
+            params[current] = f"{params[current]} {stripped}".strip()
+    return "\n".join(description).strip(), params
 
-        if in_args_section:
-            m_google = re.match(
-                r"^\s+([A-Za-z_]\w*)(?:\s*\([^)]*\))?\s*:\s*(.*)$", line
-            )
-            if m_google:
-                pname, pdesc = m_google.group(1), m_google.group(2).strip()
-                param_docs[pname] = pdesc
-                current_param = pname
-            elif current_param and stripped and line.startswith(("    ", "\t")):
-                prev = param_docs.get(current_param, "")
-                param_docs[current_param] = f"{prev} {stripped}".strip()
-            elif not stripped:
-                current_param = None
-            i += 1
-            continue
 
-        if not stripped.startswith((":return", ":rtype", ":raises")):
-            summary_lines.append(line)
-        i += 1
+def _strip_annotated(ann: Any) -> tuple[Any, Optional[str]]:
+    description: Optional[str] = None
+    while get_origin(ann) is Annotated:
+        inner, *metadata = get_args(ann)
+        if description is None:
+            description = next((m for m in metadata if isinstance(m, str)), None)
+        ann = inner
+    return ann, description
 
-    summary = "\n".join(summary_lines).strip()
-    return summary, param_docs
+
+def _annotation_description(ann: Any) -> Optional[str]:
+    ann, description = _strip_annotated(ann)
+    if description is None:
+        inner, is_optional = _unwrap_optional(ann)
+        if is_optional:
+            _, description = _strip_annotated(inner)
+    return description
+
+
+def _type_hints(obj: Any) -> dict[str, Any]:
+    try:
+        return get_type_hints(obj, include_extras=True)
+    except Exception:
+        return {}
 
 
 def _unwrap_optional(ann: Any) -> tuple[Any, bool]:
@@ -165,12 +133,30 @@ def _unwrap_optional(ann: Any) -> tuple[Any, bool]:
 
 
 def python_type_to_json_schema(ann: Any) -> dict[str, Any]:
+    """Converts a Python type annotation into a JSON Schema fragment.
 
+    Supports `str`, `int`, `float`, `bool`, `Literal`, `Enum`, `Optional`,
+    unions, lists, tuples, sets, `dict[str, T]`, dataclasses, Pydantic models
+    and `Annotated[T, "description"]`. Unknown types map to an empty schema,
+    which accepts any value.
+
+    Args:
+        ann: The annotation to convert.
+
+    Returns:
+        A JSON Schema dictionary.
+    """
     if ann is inspect.Parameter.empty or ann is Any:
         return {}
 
+    if get_origin(ann) is Annotated:
+        inner, description = _strip_annotated(ann)
+        schema = python_type_to_json_schema(inner)
+        return {**schema, "description": description} if description else schema
+
     inner, _is_opt = _unwrap_optional(ann)
-    ann = inner
+    if inner is not ann:
+        return python_type_to_json_schema(inner)
 
     if ann is type(None):
         return {"type": "null"}
@@ -242,10 +228,7 @@ def python_type_to_json_schema(ann: Any) -> dict[str, Any]:
         return _pydantic_schema(ann)
 
     if dataclasses.is_dataclass(ann) and isinstance(ann, type):
-        try:
-            hints = get_type_hints(ann)
-        except Exception:
-            hints = {}
+        hints = _type_hints(ann)
         props: dict[str, Any] = {}
         req: list[str] = []
         for f in dataclasses.fields(ann):
@@ -266,33 +249,34 @@ def python_type_to_json_schema(ann: Any) -> dict[str, Any]:
 
 
 def infer_tool_params_schema(fn: Callable[..., Any]) -> dict[str, Any]:
+    """Builds the JSON Schema of a function's parameters.
 
-    sig = inspect.signature(fn)
-    try:
-        hints = get_type_hints(fn)
-    except Exception:
-        hints = {}
+    Each parameter becomes a property typed from its annotation. Its
+    description comes from `Annotated[T, "description"]` if present, otherwise
+    from the docstring's Google-style `Args:` section. Parameters without a
+    default are required. A first parameter named `ctx` or `context` receives
+    the `ToolContext` and is left out, as are `*args` and `**kwargs`.
 
+    Args:
+        fn: The function to describe.
+
+    Returns:
+        A JSON Schema object describing the function's keyword arguments.
+    """
+    hints = _type_hints(fn)
     _, param_docs = _parse_docstring(inspect.getdoc(fn))
-
-    params = list(sig.parameters.values())
-    if params and params[0].name in ("ctx", "context"):
-        params = params[1:]
-
     properties: dict[str, Any] = {}
     required: list[str] = []
-    for p in params:
+    for p in _user_params(fn):
         if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
         ann = hints.get(p.name, p.annotation)
-        prop_schema = python_type_to_json_schema(ann)
-        if p.name in param_docs and param_docs[p.name]:
-            prop_schema = dict(prop_schema)
-            prop_schema["description"] = param_docs[p.name]
-        if p.default is not inspect.Parameter.empty and p.default is not None:
-            if isinstance(p.default, (str, int, float, bool)):
-                prop_schema = dict(prop_schema)
-                prop_schema.setdefault("default", p.default)
+        prop_schema = dict(python_type_to_json_schema(ann))
+        description = _annotation_description(ann) or param_docs.get(p.name)
+        if description:
+            prop_schema["description"] = description
+        if isinstance(p.default, (str, int, float, bool)):
+            prop_schema.setdefault("default", p.default)
         properties[p.name] = prop_schema
         if p.default is inspect.Parameter.empty:
             required.append(p.name)
@@ -303,16 +287,30 @@ def infer_tool_params_schema(fn: Callable[..., Any]) -> dict[str, Any]:
     return schema
 
 
+def _takes_ctx(fn: Callable[..., Any]) -> bool:
+    params = list(inspect.signature(fn).parameters.values())
+    return bool(params and params[0].name in ("ctx", "context"))
+
+
+def _user_params(fn: Callable[..., Any]) -> list[inspect.Parameter]:
+    params = list(inspect.signature(fn).parameters.values())
+    return params[1:] if _takes_ctx(fn) else params
+
+
 def _validate_value(name: str, value: Any, ann: Any) -> Any:
     if ann is inspect.Parameter.empty or ann is Any:
         return value
+
+    if get_origin(ann) is Annotated:
+        return _validate_value(name, value, _strip_annotated(ann)[0])
 
     inner, is_opt = _unwrap_optional(ann)
     if value is None:
         if is_opt or ann is type(None):
             return None
         raise ToolArgumentError(f"argument '{name}' cannot be null")
-    ann = inner
+    if inner is not ann:
+        return _validate_value(name, value, inner)
 
     origin = get_origin(ann)
     if origin is Literal:
@@ -417,10 +415,7 @@ def _validate_value(name: str, value: Any, ann: Any) -> Any:
             raise ToolArgumentError(
                 f"argument '{name}' must be an object for {ann.__name__}"
             )
-        try:
-            hints = get_type_hints(ann)
-        except Exception:
-            hints = {}
+        hints = _type_hints(ann)
         kwargs: dict[str, Any] = {}
         valid_fields = {f.name: f for f in dataclasses.fields(ann)}
         for k in value:
@@ -444,6 +439,37 @@ def _validate_value(name: str, value: Any, ann: Any) -> Any:
 
 
 class Tool:
+    """A Python function the model can call.
+
+    Usually created with the `@tool` decorator. The tool's description is the
+    function's docstring up to its first section, and each parameter is
+    described by `Annotated[T, "description"]` or by the docstring's
+    Google-style `Args:` section. Sync functions run in a worker thread and
+    async functions run on the event loop. A first parameter named `ctx` or
+    `context` receives a `ToolContext` and is hidden from the model.
+
+    Args:
+        fn: The function to expose.
+        name: Tool name shown to the model. Defaults to the function name.
+        description: Overrides the description taken from the docstring.
+        params_schema: Overrides the JSON Schema inferred from the signature.
+        concurrency: `Concurrency.READ_ONLY_PARALLEL` (the default) lets the
+            call run alongside other read-only calls. `Concurrency.EXCLUSIVE`
+            runs it alone, and `Concurrency.resource_keyed(key)` serialises it
+            with calls that share the key.
+        trust: `Trust.UNTRUSTED_EXTERNAL` marks results that carry outside
+            content, such as web pages, so the model treats them as data.
+        deferred: Hides the tool until the model finds it through tool search.
+        timeout_ms: How long a call may run before it fails.
+        approval: Suspends the turn for user approval before each call.
+
+    Attributes:
+        name: Tool name shown to the model.
+        description: Tool description shown to the model.
+        params_schema: JSON Schema of the tool's arguments.
+        fn: The wrapped function.
+    """
+
     def __init__(
         self,
         fn: Callable[..., Any],
@@ -475,25 +501,52 @@ class Tool:
         self.__name__ = self.name
         self.__doc__ = fn.__doc__
         self.__wrapped__ = fn
-        self._borril_tool_name = self.name
 
-        self._sig = inspect.signature(fn)
-        try:
-            self._hints = get_type_hints(fn)
-        except Exception:
-            self._hints = {}
-        params = list(self._sig.parameters.values())
-        self._takes_ctx = bool(params and params[0].name in ("ctx", "context"))
-        self._user_params = params[1:] if self._takes_ctx else params
+        self._hints = _type_hints(fn)
+        self._takes_ctx = _takes_ctx(fn)
+        self._params = {
+            p.name: p
+            for p in _user_params(fn)
+            if p.kind
+            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        }
         self._accepts_var_kwargs = any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in self._user_params
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in _user_params(fn)
         )
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.fn(*args, **kwargs)
 
-    def validate_and_coerce(self, args: Any) -> dict[str, Any]:
+    async def invoke(self, ctx: Any, args: dict[str, Any]) -> Any:
+        """Calls the function with validated arguments.
 
+        Args:
+            ctx: The `ToolContext` passed when the function takes one.
+            args: Arguments already checked by `validate_and_coerce`.
+
+        Returns:
+            The function's return value.
+        """
+        call_args = (ctx,) if self._takes_ctx else ()
+        if inspect.iscoroutinefunction(self.fn):
+            return await self.fn(*call_args, **args)
+        result = await asyncio.to_thread(self.fn, *call_args, **args)
+        return await result if inspect.isawaitable(result) else result
+
+    def validate_and_coerce(self, args: Any) -> dict[str, Any]:
+        """Checks the model's arguments against the signature and converts them.
+
+        Args:
+            args: The decoded JSON arguments from the model.
+
+        Returns:
+            Keyword arguments ready to pass to the function, with enums,
+            dataclasses, Pydantic models, tuples and sets constructed.
+
+        Raises:
+            ToolArgumentError: An argument is missing, unexpected or has the
+                wrong type.
+        """
         if args is None:
             args = {}
         if not isinstance(args, dict):
@@ -501,22 +554,15 @@ class Tool:
                 f"tool '{self.name}' expects a JSON object of arguments, got {type(args).__name__}"
             )
 
-        named_params = {
-            p.name: p
-            for p in self._user_params
-            if p.kind
-            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-        }
-
         if not self._accepts_var_kwargs:
-            unknown = [k for k in args if k not in named_params]
+            unknown = [k for k in args if k not in self._params]
             if unknown:
                 raise ToolArgumentError(
                     f"tool '{self.name}' received unexpected argument(s): {', '.join(sorted(unknown))}"
                 )
 
         validated: dict[str, Any] = {}
-        for pname, p in named_params.items():
+        for pname, p in self._params.items():
             if pname in args:
                 ann = self._hints.get(pname, p.annotation)
                 validated[pname] = _validate_value(pname, args[pname], ann)
@@ -551,32 +597,42 @@ def tool(
 ) -> Callable[[Callable[..., Any]], Tool]: ...
 
 
-def tool(
-    fn: Optional[Callable[..., Any]] = None,
-    *,
-    name: Optional[str] = None,
-    description: Optional[str] = None,
-    params_schema: Optional[dict[str, Any]] = None,
-    concurrency: Concurrency | dict[str, str] = Concurrency.READ_ONLY_PARALLEL,
-    trust: Trust = Trust.TRUSTED,
-    deferred: bool = False,
-    timeout_ms: int = 60_000,
-    approval: bool = False,
-) -> Any:
+def tool(fn: Optional[Callable[..., Any]] = None, **options: Any) -> Any:
+    """Turns a function into a `Tool` the model can call.
+
+    Use it bare or with options. The docstring is the model-facing
+    description, and its `Args:` section, or `Annotated[T, "description"]`,
+    describes each parameter. Both sync and async functions work.
+
+    Args:
+        fn: The function, when used as a bare `@tool`.
+        **options: Keyword options of `Tool`: `name`, `description`,
+            `params_schema`, `concurrency`, `trust`, `deferred`, `timeout_ms`
+            and `approval`.
+
+    Returns:
+        The `Tool`, or a decorator that makes one when called with options.
+
+    Examples:
+        ```python
+        @tool
+        def get_weather(city: str, unit: Literal["c", "f"] = "c") -> dict:
+            '''Gets the current weather for a city.
+
+            Args:
+                city: City name, such as "Paris".
+                unit: Temperature scale.
+            '''
+
+        @tool(approval=True, concurrency=Concurrency.EXCLUSIVE)
+        async def delete_note(title: Annotated[str, "Exact note title."]) -> str:
+            '''Deletes a note.'''
+        ```
+    """
 
     def wrap(target: Callable[..., Any]) -> Tool:
-        return Tool(
-            target,
-            name=name,
-            description=description,
-            params_schema=params_schema,
-            concurrency=concurrency,
-            trust=trust,
-            deferred=deferred,
-            timeout_ms=timeout_ms,
-            approval=approval,
-        )
+        if isinstance(target, Tool):
+            target = target.fn
+        return Tool(target, **options)
 
-    if fn is not None:
-        return wrap(fn)
-    return wrap
+    return wrap(fn) if fn is not None else wrap

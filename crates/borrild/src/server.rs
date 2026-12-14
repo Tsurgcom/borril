@@ -1400,6 +1400,29 @@ async fn handle_register_hooks(
     }))
 }
 
+async fn resolve_skills(
+    state: &DaemonState,
+    template_id: &str,
+    ids: &[String],
+    kind: &str,
+) -> Result<Vec<SkillSummary>, RpcError> {
+    let skills_map = state.skills.read().await;
+    ids.iter()
+        .map(|sid| {
+            let sk = skills_map.get(sid).ok_or_else(|| {
+                RpcError::validation(format!(
+                    "template '{template_id}' references unregistered {kind} skill '{sid}'"
+                ))
+            })?;
+            Ok(SkillSummary {
+                id: sk.id.clone(),
+                summary: sk.summary.clone(),
+                body_md: Some(sk.body_md.clone()),
+            })
+        })
+        .collect()
+}
+
 async fn handle_register_template(
     state: &DaemonState,
     conn_id: u64,
@@ -1408,36 +1431,8 @@ async fn handle_register_template(
     let p: RegisterTemplateParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
 
-    let skills_map = state.skills.read().await;
-    let mut pinned = Vec::with_capacity(p.pinned_skills.len());
-    for sid in &p.pinned_skills {
-        let sk = skills_map.get(sid).ok_or_else(|| {
-            RpcError::validation(format!(
-                "template '{}' references unregistered pinned skill '{sid}'",
-                p.id
-            ))
-        })?;
-        pinned.push(SkillSummary {
-            id: sk.id.clone(),
-            summary: sk.summary.clone(),
-            body_md: Some(sk.body_md.clone()),
-        });
-    }
-    let mut available = Vec::with_capacity(p.available_skills.len());
-    for sid in &p.available_skills {
-        let sk = skills_map.get(sid).ok_or_else(|| {
-            RpcError::validation(format!(
-                "template '{}' references unregistered available skill '{sid}'",
-                p.id
-            ))
-        })?;
-        available.push(SkillSummary {
-            id: sk.id.clone(),
-            summary: sk.summary.clone(),
-            body_md: Some(sk.body_md.clone()),
-        });
-    }
-    drop(skills_map);
+    let pinned = resolve_skills(state, &p.id, &p.pinned_skills, "pinned").await?;
+    let available = resolve_skills(state, &p.id, &p.available_skills, "available").await?;
 
     let tools_map = state.tool_specs.read().await;
     let mut tools = Vec::with_capacity(p.allowed_tools.len());
@@ -1535,6 +1530,10 @@ struct UpsertTemplateParams {
     #[serde(default)]
     tools: Vec<String>,
     #[serde(default)]
+    pinned_skills: Vec<String>,
+    #[serde(default)]
+    available_skills: Vec<String>,
+    #[serde(default)]
     fallback_model: Option<String>,
     #[serde(default)]
     reasoning_effort: Option<ReasoningEffort>,
@@ -1593,6 +1592,8 @@ async fn handle_upsert_template(
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
 
     let primary = parse_provider_model(&p.model, p.reasoning_effort)?;
+    let pinned_skills = resolve_skills(state, &p.id, &p.pinned_skills, "pinned").await?;
+    let available_skills = resolve_skills(state, &p.id, &p.available_skills, "available").await?;
     let fallback = match p.fallback_model.as_deref() {
         Some(fb) => Some(parse_provider_model(fb, p.reasoning_effort)?),
         None => None,
@@ -1639,8 +1640,8 @@ async fn handle_upsert_template(
             utility: None,
             fallback,
         },
-        pinned_skills: Vec::new(),
-        available_skills: Vec::new(),
+        pinned_skills,
+        available_skills,
         tools: resolved_specs,
         allowed_subagents: Vec::new(),
         max_subagent_depth: 3,

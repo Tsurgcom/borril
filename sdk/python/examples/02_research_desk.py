@@ -3,8 +3,6 @@ from __future__ import annotations
 import asyncio
 from typing import Literal, Optional
 
-from _tool_docs import with_tool_docs
-
 from borril import Agent, TextDelta, ToolCall, TurnCompleted, tool
 
 FAKE_ADVISORIES = {
@@ -14,12 +12,16 @@ FAKE_ADVISORIES = {
 
 
 @tool
-@with_tool_docs
 async def lookup_advisories(
     package: str,
     min_severity: Literal["low", "medium", "high", "critical"] = "medium",
 ) -> dict:
+    """Look up known security advisories for a package.
 
+    Args:
+        package: Package name in lowercase.
+        min_severity: Minimum severity threshold to return.
+    """
     rank = {"low": 1, "medium": 2, "high": 3, "critical": 4}
     hits = [
         a
@@ -30,9 +32,13 @@ async def lookup_advisories(
 
 
 @tool
-@with_tool_docs
 async def file_ticket(title: str, owner: Optional[str] = None) -> dict:
+    """Open an engineering triage ticket.
 
+    Args:
+        title: Concise summary of the issue.
+        owner: Optional team handle (e.g. "sec-eng").
+    """
     if not title.strip():
         raise ValueError("Ticket title must not be empty")
     return {"ticket_id": "SEC-4042", "title": title, "owner": owner or "unassigned"}

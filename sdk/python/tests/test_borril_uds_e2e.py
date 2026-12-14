@@ -32,16 +32,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 BORRILD_BIN = REPO_ROOT / "target" / "debug" / "borrild"
 
 
-def with_fixture_docs(key):
-    docs = Path(__file__).with_name("tool-fixtures.md").read_text(encoding="utf-8")
-
-    def decorate(fn):
-        fn.__doc__ = docs.split(f"\n## {key}\n", 1)[1].split("\n## ", 1)[0].strip()
-        return fn
-
-    return decorate
-
-
 class MockSseServer:
     def __init__(self, responses: list[str | tuple[int, str, str]]) -> None:
         self._responses = list(responses)
@@ -194,9 +184,9 @@ class TestBorrilPythonSdkE2E(unittest.IsolatedAsyncioTestCase):
             )
             borril.add_skill(
                 Skill(
-                    id="socratic_ladder",
-                    summary="3-rung Socratic hint ladder",
-                    body_md="Guide the learner step by step without dumping the answer.",
+                    name="socratic_ladder",
+                    description="3-rung Socratic hint ladder",
+                    instructions="Guide the learner step by step without dumping the answer.",
                 )
             )
 
@@ -207,11 +197,10 @@ class TestBorrilPythonSdkE2E(unittest.IsolatedAsyncioTestCase):
                 trust=Trust.TRUSTED,
                 timeout_ms=160,
             )
-            @with_fixture_docs("test_borril_uds_e2e.check_working_sympy")
             async def check_working_sympy(
                 ctx: ToolContext, expression: str, expected: str
             ) -> dict:
-
+                """Checks algebraic equivalence."""
                 tool_calls_seen.append((expression, expected))
                 await asyncio.sleep(0.08)
                 await ctx.heartbeat("sympy simplifying")
@@ -390,11 +379,10 @@ class TestBorrilPythonSdkE2E(unittest.IsolatedAsyncioTestCase):
             applied_shifts: list[int] = []
 
             @borril.tool(concurrency=Concurrency.EXCLUSIVE, trust=Trust.TRUSTED)
-            @with_fixture_docs("test_borril_uds_e2e.propose_plan_change")
             async def propose_plan_change(
                 ctx: ToolContext, shift_weeks: int, reason: str
             ):
-
+                """Proposes shifting a learner's study schedule."""
                 if not ctx.approved:
                     return ctx.suspend(
                         interaction_id="int_plan_99",
@@ -589,9 +577,8 @@ class TestBorrilPythonSdkE2E(unittest.IsolatedAsyncioTestCase):
             cal = borril.tool_group("calendar")
 
             @cal.tool()
-            @with_fixture_docs("test_borril_uds_e2e.add")
             def add(title: str) -> dict:
-
+                """Add calendar event."""
                 added.append(title)
                 return {"saved": title}
 
