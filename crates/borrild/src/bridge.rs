@@ -525,25 +525,22 @@ impl PeerRpcHub {
             return None;
         }
 
-        if let Some(cb_id) = *self.callback_peer_id.read().await
-            && let Some(reg) = self.conn_hooks.read().await.get(&cb_id).cloned()
-        {
-            let host_id = self
-                .host_peers
-                .read()
-                .await
-                .get(&cb_id)
-                .cloned()
-                .unwrap_or_default();
-            return Some((
-                OwnerRef {
-                    conn_id: cb_id,
-                    host_id,
-                },
-                reg,
-            ));
-        }
-        None
+        let cb_id = (*self.callback_peer_id.read().await)?;
+        let reg = self.conn_hooks.read().await.get(&cb_id).cloned()?;
+        let host_id = self
+            .host_peers
+            .read()
+            .await
+            .get(&cb_id)
+            .cloned()
+            .unwrap_or_default();
+        Some((
+            OwnerRef {
+                conn_id: cb_id,
+                host_id,
+            },
+            reg,
+        ))
     }
 
     async fn resolve_default_host_peer(&self) -> Result<PeerConnection, RpcError> {
