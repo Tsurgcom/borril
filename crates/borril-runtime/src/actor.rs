@@ -421,7 +421,7 @@ pub struct ResidentEntry {
     pub residency_gate: Arc<RwLock<()>>,
     pub events: EventBus,
     pub live_turn: Arc<StdMutex<Option<LiveTurnStatus>>>,
-    pub(crate) template: Arc<TemplateEntry>,
+    pub(crate) template: Arc<TemplateSpec>,
 }
 
 pub struct ActorHandles {

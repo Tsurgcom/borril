@@ -539,3 +539,79 @@ async fn a_subagent_spawned_mid_turn_uses_the_parent_snapshot() {
     assert_eq!(requests[3].layer1_persona, "BOSS-v1");
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_suspended_turn_resumes_under_the_template_current_when_it_reloads() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![call("c_act", "act"), text("resumed")],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .raw_tool(
+            "pause",
+            Arc::new(Pause {
+                entered: mpsc::unbounded_channel().0,
+                release: Arc::new(Notify::new()),
+            }),
+        )
+        .plugin(Versioned("tools_v1"))
+        .build()
+        .await
+        .unwrap();
+    upsert(&rt, "v1").await;
+
+    let session = rt.session("pinned", "carol");
+    let result = session.run("go").await.unwrap();
+    let TurnOutcome::Suspended { interaction, .. } = result.outcome else {
+        panic!("'act' requires approval under v1, got {:?}", result.outcome);
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rt.is_resident(session.instance_id()).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a suspended instance hibernates");
+
+    rt.register_template(versioned_template("v3"))
+        .await
+        .unwrap();
+    let resumed = tokio::time::timeout(
+        Duration::from_secs(5),
+        session
+            .approve(interaction.interaction_id)
+            .await
+            .unwrap()
+            .collect_result(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(resumed.outcome, TurnOutcome::Completed { .. }),
+        "{:?}",
+        resumed.outcome
+    );
+
+    let requests = provider.seen_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].layer1_persona, "PERSONA-v1");
+    assert_eq!(requests[1].layer1_persona, "PERSONA-v3");
+    let (_, is_error) = requests[1]
+        .layer3_messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .find_map(|b| match b {
+            ProjectedBlock::ToolResult {
+                call_id,
+                content,
+                is_error,
+                ..
+            } if call_id == "c_act" => Some((content.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("the approved call gets a result");
+    assert!(is_error, "the v3 template no longer has 'act'");
+    rt.shutdown().await;
+}

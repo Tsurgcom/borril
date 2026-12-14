@@ -270,7 +270,7 @@ impl RuntimeInner {
             .read()
             .await
             .get(&parent_ctx.instance_id.canonical())
-            .map(|e| e.template.spec.clone());
+            .map(|e| e.template.clone());
         match resident {
             Some(template) => Ok(template),
             None => Ok(self.template_entry(template_id).await?.spec.clone()),
@@ -609,6 +609,7 @@ impl RuntimeInner {
 
         let entry = self.template_entry(&instance_id.template_id).await?;
         let template = entry.spec.clone();
+        let template_for_parent = entry.spec.clone();
 
         let provider_id = &template.model_policy.primary.provider;
         let provider = self
@@ -669,7 +670,7 @@ impl RuntimeInner {
                     residency_gate: residency_gate.clone(),
                     events,
                     live_turn,
-                    template: entry,
+                    template: template_for_parent,
                 },
             );
         }
@@ -1545,8 +1546,7 @@ impl BorrilRuntime {
         &self,
         plugin: Arc<dyn Plugin>,
     ) -> Result<PluginInfo, RuntimeError> {
-        let mut registry = self.inner.plugins.write().await;
-        if registry.contains_key(plugin.name()) {
+        if self.inner.plugins.read().await.contains_key(plugin.name()) {
             return Err(RuntimeError::Validation(format!(
                 "plugin '{}' is already registered",
                 plugin.name()
@@ -1554,6 +1554,13 @@ impl BorrilRuntime {
         }
         let loaded = Arc::new(load_plugin(self, plugin)?);
         let info = loaded.info.clone();
+        let mut registry = self.inner.plugins.write().await;
+        if registry.contains_key(&info.name) {
+            return Err(RuntimeError::Validation(format!(
+                "plugin '{}' is already registered",
+                info.name
+            )));
+        }
         registry.insert(info.name.clone(), loaded);
         Ok(info)
     }
