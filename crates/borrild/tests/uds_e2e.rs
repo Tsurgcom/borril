@@ -1142,6 +1142,27 @@ async fn uds_e2e_register_hooks_and_host_invoke_hook() {
         reg_list["hooks"],
         json!(["before_provider_request", "before_tool"])
     );
+    assert!(reg_list.get("catalog").is_none());
+
+    let catalog = send_rpc(
+        &mut writer,
+        &mut reader,
+        55,
+        "registry.list",
+        json!({ "include": ["catalog"] }),
+        &mut notes,
+    )
+    .await
+    .expect("registry.list catalog");
+    let anthropic = catalog["catalog"]
+        .as_array()
+        .expect("catalog array")
+        .iter()
+        .find(|p| p["id"] == "anthropic")
+        .expect("anthropic in catalog");
+    assert_eq!(anthropic["api_key_env"], json!(["ANTHROPIC_API_KEY"]));
+    assert_eq!(anthropic["api"], "anthropic_messages");
+    assert!(anthropic["registered"].is_boolean());
 
     send_rpc(
         &mut writer,

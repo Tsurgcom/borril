@@ -1812,6 +1812,37 @@ async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Valu
         out.insert("hooks".into(), json!(hooks));
     }
 
+    if p.include
+        .as_ref()
+        .is_some_and(|list| list.iter().any(|s| s == "catalog"))
+    {
+        let registered: HashSet<String> = state
+            .runtime
+            .list_providers()
+            .await
+            .into_iter()
+            .map(|ps| ps.id)
+            .collect();
+        let list: Vec<Value> = state
+            .runtime
+            .catalog()
+            .providers()
+            .into_iter()
+            .map(|info| {
+                json!({
+                    "id": info.id,
+                    "name": info.name,
+                    "api": info.api,
+                    "api_key_env": info.api_key_env,
+                    "base_url_env": info.base_url_env,
+                    "models": info.models.len(),
+                    "registered": registered.contains(&info.id),
+                })
+            })
+            .collect();
+        out.insert("catalog".into(), Value::Array(list));
+    }
+
     Ok(Value::Object(out))
 }
 
