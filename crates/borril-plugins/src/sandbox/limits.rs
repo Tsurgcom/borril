@@ -42,7 +42,8 @@ pub struct SandboxLimits {
     /// `SIGKILL` one second later if it is still running.
     pub cpu_time: Option<Duration>,
     /// Bytes of memory. Each process's private writable memory (`RLIMIT_DATA`) is limited to
-    /// it, and so is each of the in-memory `/tmp` and `/dev/shm` file systems. With a cgroup
+    /// it, and so is each of the in-memory `/tmp` and `/dev/shm` file systems when bubblewrap
+    /// supports `--size`. With a cgroup
     /// it is also the command's total, and a command that exceeds it is killed.
     pub memory: Option<u64>,
     /// Processes and threads that may exist at once.

@@ -24,10 +24,105 @@ name, for example `Agent(plugins=["sandbox"])` in Python.
 
 - `sandbox` ([`SandboxPlugin`]): a private workspace per agent instance, with `read_file`,
   `write_file`, `edit_file`, `list_files`, and `bash` running inside
-  [bubblewrap](https://github.com/containers/bubblewrap). Needs `bwrap` installed and
-  unprivileged user namespaces.
+  [bubblewrap](https://github.com/containers/bubblewrap) under resource limits. Needs `bwrap`
+  installed and unprivileged user namespaces. See [The sandbox](#the-sandbox).
 - WebAssembly plugins ([`WasmPlugin`], cargo feature `wasm`, on by default): tools written in
   any language that compiles to WebAssembly, loaded from a `.wasm` file. See below.
+
+## The sandbox
+
+### Resource limits
+
+Every `bash` command runs under [`SandboxLimits`]. The sandbox sets them with `ulimit` inside
+bubblewrap before the command starts, lowered to the daemon's own hard limits where those are
+stricter. If they can't be applied, the command doesn't run.
+
+| Limit | Default | Enforced as | When it's hit |
+| --- | --- | --- | --- |
+| `cpu_time` | 60 s | `RLIMIT_CPU`, per process | `SIGXCPU` (exit code 152), `SIGKILL` a second later |
+| `memory` | 1 GiB | `RLIMIT_DATA`, per process; size of `/tmp` and `/dev/shm` | allocations fail (`MemoryError`, `Cannot allocate memory`) |
+| `processes` | 256 | `RLIMIT_NPROC`, per sandbox user namespace | `fork` fails |
+| `file_size` | 100 MiB | `RLIMIT_FSIZE` | `SIGXFSZ` (exit code 153) or "File too large" |
+| `open_files` | 1024 | `RLIMIT_NOFILE`, per process | "Too many open files" |
+
+The wall-clock timeout, 25 s by default, applies on top of these. When a result looks like
+a limit was hit, it carries a `limits` list such as
+`[{"limit": "cpu_time", "message": "..."}]`, and the same message is appended to the output
+the model reads. A diagnosis from an exit code or the output says "likely", since a script
+can print the same text or exit with the same code.
+
+Resource limits apply to each process separately: a command that starts many processes can
+use the CPU and memory limit once per process. A daemon running as real root may not be
+held to the process limit at all. For limits on the command as a whole, give the
+sandbox a delegated cgroup v2 directory with `SandboxPlugin::cgroup` (`--sandbox-cgroup` in
+`borrild`). Each command then runs in its own child cgroup with `memory.max`,
+`memory.swap.max = 0` and `pids.max`. A command over its memory is killed as a whole and
+reported for certain, and everything in the cgroup is killed when the command times out. The
+directory must be writable by the daemon's user, hold no processes itself, and list
+`memory` and `pids` in its `cgroup.subtree_control`; a systemd service with `Delegate=yes`
+can create one. If it can't be used, `bash` fails with an error saying what to fix.
+
+`/dev` is read-only inside the sandbox, apart from `/dev/shm`. Capping `/tmp` and `/dev/shm`
+needs a bubblewrap with the `--size` option; with an older one they run without the cap.
+
+### Workspace quota
+
+A workspace holds at most 1 GiB by default (`SandboxPlugin::workspace_quota`,
+`--sandbox-quota-mib`). Files count by the larger of their size and the disk space they take
+up. `write_file` and `edit_file` refuse a write that would go over, with an error the model
+sees. `bash` can't be stopped partway through a write, so the workspace is measured after
+each command, and a result over the quota carries `"workspace": {"over_quota": true, ...}`
+and a message asking the model to delete files. Until it does, the file tools refuse writes.
+Within one command, the file size limit bounds each file but not their total. For a hard
+limit, put the sandbox root on a file system with project quotas or a fixed size.
+
+### Expiry and cleanup
+
+Workspaces are kept between turns and across restarts. A workspace left unused for 7 days
+(`SandboxPlugin::expire_after`, `--sandbox-expire-days`) is removed by
+`SandboxPlugin::sweep_expired_workspaces`. `borrild` runs it hourly and stops when the
+runtime shuts down; a Rust host calls it on its own schedule.
+
+A sweep never removes a workspace in use. Each workspace `<root>/<hash>` has a lease file
+`<root>/<hash>.lock` beside it, out of reach of the sandbox. Every tool call takes a shared
+`flock` on it for its whole duration and records the time as the last use when it takes and
+releases the lease. The sweep takes the lock exclusively without waiting, skips the
+workspace if that fails, checks the last use again while holding the lock, and then removes
+the directory and the lease file. A call that opened the lease file just before the sweep
+removed it notices after locking that the file is no longer the one at that path, and starts
+again with a new one. Hosts that touch workspace files themselves can hold a
+[`WorkspaceLease`] from `SandboxPlugin::lease_workspace`.
+
+`SandboxPlugin::remove_workspace` deletes one instance's workspace, waiting for calls that
+are using it. The runtime has no instance deletion yet, so nothing calls it automatically;
+hosts that delete a user's data call it themselves.
+
+### Network per template
+
+The network is off unless enabled. To let only some agents use it, register a networked
+variant under another name with `SandboxPlugin::named`, and enable one or the other per
+agent. Variants that share a root share workspaces and leases. `borrild` registers `sandbox`,
+with the network off unless started with `--sandbox-network`, and `sandbox-net`, with it on,
+so a Python host chooses with `Agent(plugins=["sandbox-net"])`. With the network on, `bash`
+results are marked untrusted.
+
+### `borrild` flags
+
+| Flag | Sets |
+| --- | --- |
+| `--sandbox-root DIR` | where workspaces live, `<db>.sandbox` by default |
+| `--sandbox-network` | network for `sandbox` as well as `sandbox-net` |
+| `--sandbox-bwrap PATH` | the `bwrap` executable |
+| `--sandbox-cgroup DIR` | a delegated cgroup v2 directory for per-command cgroups |
+| `--sandbox-cpu-secs N` | CPU time per process |
+| `--sandbox-memory-mib N` | memory |
+| `--sandbox-max-procs N` | processes and threads |
+| `--sandbox-max-file-mib N` | largest file |
+| `--sandbox-max-open-files N` | open files per process |
+| `--sandbox-quota-mib N` | workspace quota |
+| `--sandbox-expire-days N` | days unused before a workspace is removed |
+
+`0` turns a numeric limit off.
 
 ## Writing a plugin in Rust
 

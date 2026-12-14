@@ -554,7 +554,8 @@ class Agent:
             Takes the same entries as `skills`. A skill listed in both is
             pinned.
         plugins: Plugins to enable. A bare name such as `"sandbox"` enables a
-            plugin built into the daemon. A `Plugin`, or a path to a plugin
+            plugin built into the daemon; `"sandbox-net"` is the same sandbox
+            with network access. A `Plugin`, or a path to a plugin
             directory (starting with `.`, `~` or containing `/`), is loaded
             and registered once per connection however many agents use it.
             A path ending in `.wasm`, or a `WasmPlugin`, is a WebAssembly
