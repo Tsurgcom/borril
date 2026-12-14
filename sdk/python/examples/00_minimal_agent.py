@@ -1,3 +1,16 @@
+"""The smallest agent: one typed tool and a two-turn conversation.
+
+`@tool` turns a function into a tool; its docstring is the description the
+model reads. `agent.ask(..., stream=True)` runs a turn and streams its
+reasoning, tool calls and answer to the terminal. Both questions go to the
+same session, so the second is answered with the first in context.
+
+    ANTHROPIC_API_KEY=... uv run --project sdk/python \
+        sdk/python/examples/00_minimal_agent.py
+
+Pass --repl to chat with the agent yourself.
+"""
+
 from __future__ import annotations
 
 import sys

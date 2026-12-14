@@ -1,3 +1,16 @@
+//! A WebAssembly plugin that converts units, so the model calls a tool instead of doing the
+//! arithmetic itself.
+//!
+//! Tools are plain functions over `serde` argument types; the doc comments on those types and
+//! their fields are what the model reads. Build it and load the module into any agent:
+//!
+//! ```sh
+//! cargo build --release --target wasm32-unknown-unknown -p unit-convert
+//! ```
+//!
+//! In Python, `Agent(plugins=["target/wasm32-unknown-unknown/release/unit_convert.wasm"])`;
+//! in Rust, `WasmPlugin::from_file(...)` from `borril-plugins`.
+
 use borril_plugin_guest::PluginDef;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

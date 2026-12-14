@@ -38,34 +38,54 @@ ANTHROPIC_API_KEY=... uv run --project sdk/python borril run sdk/python/examples
 
 `borril run` exits with 0 when the turn completed, 1 when it failed, 2 on a usage or configuration error, 3 when it is suspended awaiting approval or input, and 130 when interrupted. Resolve a suspended turn with `--approve` or `--reject REASON` in place of the message.
 
-## Streaming with a typed tool
+## Release notes: tools and a skill
 
-The weather demo starts a managed `borrild --stdio` process, streams a response and tool events, then sends a second turn in the same session.
+`01_release_notes.py` gives the agent two read-only git tools and a `release-notes` skill in `skills/release-notes/`. The model reads the skill's description up front and loads its instructions only when it starts writing. Run it inside any git repository, with the ref to start after.
 
 ```sh
-ANTHROPIC_API_KEY=... uv run --project sdk/python sdk/python/examples/01_hello_agent.py
+ANTHROPIC_API_KEY=... uv run --project sdk/python sdk/python/examples/01_release_notes.py v0.1.0
 ```
 
-## Concurrent sessions and cancellation
+## A personal assistant that keeps time
 
-The audit desk uses simulated advisories and tickets to show two sessions sharing a daemon. The final turn demonstrates cancellation when the stream context exits before completion.
+`02_personal_assistant.py` runs one durable agent per user, keeps each user's to-do list, and stores everything in `assistant.db` and `todos.db` in the current directory. Every message carries the user's local time, the agent schedules its own reminders with `schedule_wakeup`, and a proactive wake checks the to-do list every two hours during the day. Stop it and start it again with the same `--user` to carry on. Type `/check` to run a proactive check now.
 
 ```sh
-OPENAI_API_KEY=... uv run --project sdk/python sdk/python/examples/02_research_desk.py
+ANTHROPIC_API_KEY=... uv run --project sdk/python sdk/python/examples/02_personal_assistant.py \
+    --user alice --timezone Europe/Berlin
 ```
 
-## Connecting to a shared daemon
+## A coding agent in a sandbox
 
-The custom catalog defaults to a vLLM server at `http://127.0.0.1:8000/v1`. Set `VLLM_URL` or `VLLM_API_KEY` in the daemon's environment when needed.
+`03_coding_agent.py` enables the built-in `sandbox` plugin: `bash` and file tools in a bubblewrap sandbox with no network, resource limits and a disk quota. Each project name gets its own workspace under `coder.db.sandbox/`, kept between runs. A ten-minute turn budget makes the agent answer with what it has. It needs `bwrap`; `borril doctor` checks for it.
 
 ```sh
-mkdir -p "$HOME/.cache/borril"
-target/debug/borrild --socket "$HOME/.cache/borril/demo.sock" --db :memory: \
+ANTHROPIC_API_KEY=... uv run --project sdk/python sdk/python/examples/03_coding_agent.py todo-cli
+```
+
+## A custom plugin
+
+`04_custom_plugin.py` defines a `web` plugin, a page reader plus the instructions that go with it, that any agent can enable by listing it in `plugins`. Its tool is marked untrusted, so the page text it returns can't act through the agent's tools.
+
+```sh
+ANTHROPIC_API_KEY=... uv run --project sdk/python sdk/python/examples/04_custom_plugin.py \
+    https://peps.python.org/pep-0008/
+```
+
+## A shared daemon with your own models
+
+`05_shared_daemon.py` connects to a `borrild` you start yourself over a Unix socket. `borril.models.example.json` adds a vLLM server on localhost to the daemon's model catalog; set `VLLM_URL` in the daemon's environment to point elsewhere.
+
+```sh
+mkdir -p ~/.cache/borril
+target/debug/borrild --socket ~/.cache/borril/borril.sock --db borril.db \
     --models sdk/python/examples/borril.models.example.json
 ```
 
 In a second terminal:
 
 ```sh
-uv run --project sdk/python sdk/python/examples/03_custom_models_and_uds.py "$HOME/.cache/borril/demo.sock"
+uv run --project sdk/python sdk/python/examples/05_shared_daemon.py
 ```
+
+`sdk/python/tests/test_examples.py` runs the examples against a scripted model, so they keep working as the SDK changes.
