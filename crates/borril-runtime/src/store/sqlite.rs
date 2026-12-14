@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS mailbox (
     attempts        INTEGER NOT NULL DEFAULT 0,
     max_attempts    INTEGER NOT NULL DEFAULT 5,
     tool_intent_recorded INTEGER NOT NULL DEFAULT 0,
+    turn_started_at_ms INTEGER,
     created_at_ms   INTEGER NOT NULL
 );
 
@@ -566,6 +567,10 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
             [],
         )
         .map_err(map_sql_err)?;
+    }
+
+    if current_version < 10 {
+        add_column_if_missing(&tx, "mailbox", "turn_started_at_ms", "INTEGER")?;
     }
 
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -1242,11 +1247,17 @@ impl BorrilStore for SqliteStore {
                 tx.commit().map_err(map_sql_err)?;
                 return Ok(None);
             };
-            tx.execute(
-                "UPDATE mailbox SET status = 'claimed' WHERE id = ?1",
-                params![row_id],
-            )
-            .map_err(map_sql_err)?;
+            let turn_started_at_ms: i64 = tx
+                .query_row(
+                    "UPDATE mailbox
+                     SET status = 'claimed',
+                         turn_started_at_ms = COALESCE(turn_started_at_ms, ?2)
+                     WHERE id = ?1
+                     RETURNING turn_started_at_ms",
+                    params![row_id, crate::actor::now_epoch_ms() as i64],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
             tx.commit().map_err(map_sql_err)?;
             let envelope: Envelope = serde_json::from_str(&env_json)?;
             Ok(Some(QueuedMailboxItem {
@@ -1254,6 +1265,7 @@ impl BorrilStore for SqliteStore {
                 envelope,
                 attempts: attempts.max(0) as u32,
                 max_attempts: max_attempts.max(0) as u32,
+                turn_started_at_ms: Some(turn_started_at_ms.max(0) as u64),
             }))
         })
         .await
@@ -3709,7 +3721,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(store.schema_version().await.unwrap(), 9);
+        assert_eq!(store.schema_version().await.unwrap(), SCHEMA_VERSION);
 
         let rehydrated = store
             .claim_and_hydrate(&id, "boot2", 1_000, 1_000_000)
@@ -3771,6 +3783,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schema_9_gains_the_turn_start_and_keeps_it_across_redelivery() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("assistant", "u1");
+        let envelope = Envelope {
+            turn_id: "turn_crashed".into(),
+            port_id: "ask".into(),
+            sender: borril_kernel::SenderRef::Host,
+            payload: serde_json::json!({ "message": "hello" }),
+            attachments: Vec::new(),
+            host_truth: None,
+            timestamp_ms: 1,
+        };
+        store.enqueue_mailbox(&id, &envelope, None).await.unwrap();
+        store
+            .run_blocking(|conn| {
+                conn.execute_batch(
+                    "ALTER TABLE mailbox DROP COLUMN turn_started_at_ms;
+                     PRAGMA user_version = 9;",
+                )
+                .map_err(map_sql_err)?;
+                run_migrations(conn)
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.schema_version().await.unwrap(), 10);
+
+        let before = crate::actor::now_epoch_ms();
+        let first = store.claim_and_hydrate(&id, "boot1", 1, 10).await.unwrap();
+        let claimed = store
+            .pop_mailbox_fenced(&id, first.fence)
+            .await
+            .unwrap()
+            .unwrap();
+        let started = claimed.turn_started_at_ms.unwrap();
+        assert!(started >= before, "{started} < {before}");
+
+        let second = store
+            .claim_and_hydrate(&id, "boot2", 1_000, 1_000)
+            .await
+            .unwrap();
+        let redelivered = store
+            .pop_mailbox_fenced(&id, second.fence)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(redelivered.row_id, claimed.row_id);
+        assert_eq!(redelivered.attempts, 1);
+        assert_eq!(redelivered.turn_started_at_ms, Some(started));
+    }
+
+    #[tokio::test]
     async fn schema_7_gains_the_schedules_table_and_keeps_its_data() {
         let store = SqliteStore::open_in_memory().unwrap();
         let id = InstanceId::new("assistant", "u1");
@@ -3802,7 +3865,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.schema_version().await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 9);
+        assert_eq!(SCHEMA_VERSION, 10);
 
         let deduped = store
             .enqueue_mailbox(&id, &envelope, Some("k1"))

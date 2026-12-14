@@ -899,3 +899,87 @@ async fn turns_read_the_zone_from_memory_and_see_changes_while_resident() {
     }
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_redelivered_turn_continues_its_time_budget() {
+    let dir = std::env::temp_dir().join(format!("borril-redeliver-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("borril.db");
+    let id = InstanceId::new("worker", "u1");
+    let store = Arc::new(SqliteStore::open_file(&db).unwrap());
+    store
+        .enqueue_mailbox(
+            &id,
+            &Envelope {
+                turn_id: "turn_crashed".into(),
+                port_id: DEFAULT_PORT_ID.into(),
+                sender: SenderRef::Host,
+                payload: json!({ "message": "go" }),
+                attachments: Vec::new(),
+                host_truth: None,
+                timestamp_ms: now_ms(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let crashed = store
+        .claim_and_hydrate(&id, "crashed-boot", 1, now_ms())
+        .await
+        .unwrap();
+    let claimed = store
+        .pop_mailbox_fenced(&id, crashed.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE mailbox SET turn_started_at_ms = turn_started_at_ms - 120000 WHERE id = ?1",
+            [claimed.row_id],
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![answer("Out of time.")],
+    ));
+    let rt = runtime(
+        store,
+        provider.clone(),
+        budget_agent(Duration::from_secs(60)),
+    )
+    .await;
+    rt.reap_orphans_on_boot().await.unwrap();
+    rt.wake_queued_instances().await.unwrap();
+    wait_for_finished(&rt, &id, 1).await;
+
+    let requests = provider.seen_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        notices(&requests[0])
+            .iter()
+            .any(|n| n.contains("used up its time budget")),
+        "{:?}",
+        notices(&requests[0])
+    );
+    let outcome = rt
+        .events_since(&id, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|r| match r.event {
+            HostEvent::TurnFinished { turn_id, outcome } if turn_id == "turn_crashed" => {
+                Some(outcome)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

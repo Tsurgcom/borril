@@ -686,6 +686,7 @@ enum ActorInternalEvent {
     AutoRecallReady {
         row_id: i64,
         envelope: Envelope,
+        turn_started_at_ms: Option<u64>,
         recalled: Vec<ContextFragment>,
     },
     OnYieldResolved {
@@ -1187,6 +1188,7 @@ async fn run_instance_actor_inner(
             ActorInternalEvent::AutoRecallReady {
                 row_id,
                 envelope,
+                turn_started_at_ms,
                 recalled,
             } => {
                 exec.auto_recall_in_flight = false;
@@ -1207,6 +1209,7 @@ async fn run_instance_actor_inner(
                     envelope,
                     now_ms: now_epoch_ms(),
                     zone,
+                    turn_started_at_ms,
                 })
             }
             ActorInternalEvent::OnYieldResolved {
@@ -1494,6 +1497,7 @@ async fn start_mailbox_turn(
             state.template.auto_recall_limit.max(1),
             item.row_id,
             item.envelope,
+            item.turn_started_at_ms,
             handles.store.clone(),
             handles.telemetry.clone(),
             handles.config_snapshot().hook_timeout,
@@ -1517,6 +1521,7 @@ async fn start_mailbox_turn(
             envelope: item.envelope,
             now_ms: now_epoch_ms(),
             zone,
+            turn_started_at_ms: item.turn_started_at_ms,
         },
     );
     if exec.instance_tainted
@@ -4005,6 +4010,7 @@ fn spawn_auto_recall_task(
     limit: usize,
     row_id: i64,
     envelope: Envelope,
+    turn_started_at_ms: Option<u64>,
     store: Arc<dyn BorrilStore>,
     telemetry: TelemetryExporter,
     timeout: Duration,
@@ -4082,6 +4088,7 @@ fn spawn_auto_recall_task(
                 .send(ActorInternalEvent::AutoRecallReady {
                     row_id,
                     envelope,
+                    turn_started_at_ms,
                     recalled,
                 })
                 .await;

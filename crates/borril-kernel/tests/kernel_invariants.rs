@@ -7,6 +7,7 @@ fn pop(envelope: Envelope) -> KernelEvent {
         now_ms: envelope.timestamp_ms,
         envelope,
         zone: Some(ZoneOffset::utc()),
+        turn_started_at_ms: None,
     }
 }
 
@@ -4165,6 +4166,7 @@ fn pop_in(envelope: Envelope, zone: Option<ZoneOffset>) -> KernelEvent {
         now_ms: envelope.timestamp_ms,
         envelope,
         zone,
+        turn_started_at_ms: None,
     }
 }
 
@@ -4622,4 +4624,74 @@ fn invariant_18c_suspension_pauses_the_turn_budget() {
         vec![json!("approved\n\n[time: 2m 30s used, 7m 30s left]")]
     );
     assert!(notices(&state).is_empty());
+}
+
+fn redeliver(
+    crashed: &InstanceState,
+    envelope: Envelope,
+    now_ms: u64,
+    turn_started_at_ms: u64,
+) -> (InstanceState, Vec<Effect>) {
+    let mut state = instance_with_time(crashed.template.time.clone());
+    state.frame = FrameLog::from_persisted(crashed.frame.entries().to_vec());
+    let effects = step(
+        &mut state,
+        KernelEvent::MailboxPop {
+            envelope,
+            now_ms,
+            zone: None,
+            turn_started_at_ms: Some(turn_started_at_ms),
+        },
+    );
+    (state, effects)
+}
+
+#[test]
+fn invariant_18d_a_redelivered_turn_keeps_the_time_it_already_used() {
+    let start = 1_000_000;
+    let envelope = timed_envelope("t1", "Work", start);
+    let mut crashed = budget_state(std::time::Duration::from_secs(600));
+    step(
+        &mut crashed,
+        KernelEvent::MailboxPop {
+            envelope: envelope.clone(),
+            now_ms: start,
+            zone: None,
+            turn_started_at_ms: Some(start),
+        },
+    );
+
+    let (mut state, effects) = redeliver(&crashed, envelope.clone(), start + 200_000, start);
+    let user_inputs = state
+        .frame
+        .entries()
+        .iter()
+        .filter(|e| matches!(e.kind, FrameEntryKind::UserInput { .. }))
+        .count();
+    assert_eq!(user_inputs, 1);
+    assert_eq!(state.active_turn.as_ref().unwrap().time_used_ms(), 200_000);
+    let (req, _) = model_request_of(&effects);
+    let effects = run_tool(&mut state, req, "c1", start + 210_000, start + 250_000);
+    let (_, request) = model_request_of(&effects);
+    assert_eq!(
+        tool_result_texts(&request),
+        vec![json!(
+            "{\"valid\":true}\n\n[time: 4m 10s used, 5m 50s left]"
+        )]
+    );
+
+    let (state, effects) = redeliver(&crashed, envelope.clone(), start + 700_000, start);
+    assert!(matches!(
+        state.active_turn.as_ref().unwrap().phase,
+        TurnPhase::CallingModel {
+            is_final_completion: true,
+            ..
+        }
+    ));
+    assert!(notices(&state).iter().any(|n| n.contains("time budget")));
+    let (_, request) = model_request_of(&effects);
+    assert_eq!(user_texts(&request), vec!["Work".to_string()]);
+
+    let (state, _) = redeliver(&crashed, envelope, start + 5_000, start + 9_000);
+    assert_eq!(state.active_turn.as_ref().unwrap().time_used_ms(), 0);
 }

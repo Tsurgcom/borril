@@ -28,6 +28,7 @@ fn pop(envelope: Envelope) -> KernelEvent {
         now_ms: envelope.timestamp_ms,
         envelope,
         zone: Some(ZoneOffset::utc()),
+        turn_started_at_ms: None,
     }
 }
 

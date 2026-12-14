@@ -42,7 +42,8 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             envelope,
             now_ms,
             zone,
-        } => handle_mailbox_pop(state, envelope, now_ms, zone),
+            turn_started_at_ms,
+        } => handle_mailbox_pop(state, envelope, now_ms, zone, turn_started_at_ms),
         KernelEvent::SteeringArrived(steer) => handle_steering(state, steer),
         KernelEvent::HostResume {
             interaction_id,
@@ -146,6 +147,7 @@ fn handle_mailbox_pop(
     env: Envelope,
     now_ms: u64,
     zone: Option<ZoneOffset>,
+    turn_started_at_ms: Option<u64>,
 ) -> Vec<Effect> {
     if state.active_turn.is_some() || state.lifecycle == LifecycleState::Suspended {
         return Vec::new();
@@ -278,7 +280,8 @@ fn handle_mailbox_pop(
     }
 
     let mut turn = TurnState::new(env.turn_id, env.port_id, env.sender, state.tainted);
-    turn.start_clock(now_ms);
+    turn.start_clock(turn_started_at_ms.map_or(now_ms, |started| started.min(now_ms)));
+    turn.observe_clock(now_ms);
     state.active_turn = Some(turn);
 
     effects.extend(advance_from_preparing(state));

@@ -120,6 +120,7 @@ pub enum KernelEvent {
         envelope: Envelope,
         now_ms: u64,
         zone: Option<ZoneOffset>,
+        turn_started_at_ms: Option<u64>,
     },
     SteeringArrived(SteerMessage),
     HostResume {

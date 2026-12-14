@@ -367,6 +367,7 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
             now_ms: env.timestamp_ms,
             envelope: env,
             zone: None,
+            turn_started_at_ms: None,
         },
     );
     let mut final_outcome: Option<TurnOutcome> = None;

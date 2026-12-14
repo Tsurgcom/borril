@@ -407,6 +407,7 @@ pub struct QueuedMailboxItem {
     pub envelope: Envelope,
     pub attempts: u32,
     pub max_attempts: u32,
+    pub turn_started_at_ms: Option<u64>,
 }
 
 #[async_trait]
