@@ -23,8 +23,8 @@ use borril_runtime::skills::{
 use borril_runtime::{
     ApprovalPolicy, BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, NewSchedule,
     Plugin, PluginRegistrar, ProactiveEvent, ProactiveEventRecord, RuntimeError,
-    SequencedHostEvent, StoreError, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry,
-    canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
+    SequencedHostEvent, StoreError, SubagentResult, TextDeltaEvent, ToolHandler, TraceQuery,
+    VaultEntry, canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
     subagent_tool_specs,
 };
 use serde::Deserialize;
@@ -2805,6 +2805,12 @@ async fn handle_subagent_list(state: &DaemonState, params: Value) -> Result<Valu
     Ok(json!({ "subagents": subagents }))
 }
 
+fn subagent_result_to_wire(result: &SubagentResult) -> Value {
+    let mut out = result.to_tool_json();
+    out["tainted"] = json!(result.tainted);
+    out
+}
+
 async fn handle_subagent_resume(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
     let (p, id) = SubagentParams::parse(params)?;
     let result = state
@@ -2812,7 +2818,7 @@ async fn handle_subagent_resume(state: &DaemonState, params: Value) -> Result<Va
         .resume_subagent(&id, p.subagent_id()?, p.message.clone())
         .await
         .map_err(subagent_rpc_error)?;
-    Ok(result.to_tool_json())
+    Ok(subagent_result_to_wire(&result))
 }
 
 #[derive(Deserialize)]
@@ -2841,7 +2847,7 @@ async fn handle_subagent_answer(state: &DaemonState, params: Value) -> Result<Va
             RuntimeError::InvalidResume { .. } => RpcError::validation(e.to_string()),
             other => subagent_rpc_error(other),
         })?;
-    Ok(result.to_tool_json())
+    Ok(subagent_result_to_wire(&result))
 }
 
 async fn handle_subagent_stop(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
