@@ -219,7 +219,8 @@ pub fn validate_prefix_stability(requests: &[ProjectedRequest]) -> Vec<String> {
 /// Checks the first request after a head move against the requests sent before it.
 ///
 /// An undo, redo or edit is the only boundary where a request may stop extending the one just
-/// before it. The request must then extend one of the `earlier` requests of the same session,
+/// before it. The messages it keeps must be an unchanged leading part of the last request, every
+/// other message must be newer, and the request must extend one of the `earlier` requests,
 /// both as projected and as every adapter renders it, so the provider can serve it from the cache
 /// written at that boundary. A head move back to before the first message keeps only the system
 /// prompt and tools, so a request that shares no message with any earlier one must instead repeat
@@ -237,6 +238,29 @@ pub fn validate_prefix_after_rewind(
             .all(|p| next.layer3_messages.iter().all(|n| n.seq != p.seq))
     });
     let mut errors = Vec::new();
+    if let Some(latest) = earlier.last() {
+        let max_seq = latest
+            .layer3_messages
+            .iter()
+            .map(|m| m.seq)
+            .max()
+            .unwrap_or(0);
+        let kept = next
+            .layer3_messages
+            .iter()
+            .take_while(|m| m.seq <= max_seq)
+            .count();
+        if next.layer3_messages[kept..]
+            .iter()
+            .any(|m| m.seq <= max_seq)
+        {
+            errors.push("request after a head move interleaves old and new messages".into());
+        } else if latest.layer3_messages.get(..kept) != Some(&next.layer3_messages[..kept]) {
+            errors.push(format!(
+                "request after a head move changed the {kept} messages it kept from the last request"
+            ));
+        }
+    }
     let projected_ok = earlier.iter().any(|prev| {
         same_outer_layers(prev, next)
             && (restarted || next.layer3_messages.starts_with(&prev.layer3_messages))

@@ -3850,6 +3850,14 @@ async fn eval_undo_and_edit_are_explicit_prefix_boundaries() {
         !validate_prefix_after_rewind(&seen[..2], &mutated).is_empty(),
         "a request after a head move that extends no earlier request is a violation"
     );
+    let mut reply_rewritten = seen[2].clone();
+    reply_rewritten.layer3_messages[1].blocks = vec![ProjectedBlock::Text {
+        text: "rewritten reply".into(),
+    }];
+    assert!(
+        !validate_prefix_after_rewind(&seen[..2], &reply_rewritten).is_empty(),
+        "a kept message after the first one must not change"
+    );
     let mut persona_changed = seen[3].clone();
     persona_changed.layer1_persona.push_str(" Changed.");
     assert!(
