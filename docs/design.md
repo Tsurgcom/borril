@@ -32,6 +32,18 @@ An instance can hold durable schedules: a one-off time, or a fixed interval. Whe
 
 An agent that can only answer when spoken to can't follow up, check back on a long job or work through a task over hours. Hosts that build this themselves need a second store, a second recovery path and a timer per agent, which defeats hibernation. The store already keeps a durable deadline per instance for idle compaction, so a schedule is the same mechanism with a message attached. Firing through the mailbox keeps the kernel unchanged and gives scheduled turns the same persistence, fencing and recovery as every other turn.
 
+## Agents know the time from their history
+
+Each message that starts a turn, whether from the user, the host or a schedule, carries a stamp with the date, weekday, local time, UTC offset and time zone, plus the time elapsed since the previous message when there was one. The stamp is rendered once, when the message is committed, and stored as text. The time zone belongs to the instance and is supplied by the host. An optional wall-clock budget per turn appends the time used and remaining after each tool result, and a turn that runs out ends with an answer like one that reaches its step limit.
+
+Models can't tell what day it is or how long ago the last message was, and they get date arithmetic wrong, so the harness states both and does the subtraction. Absolute timestamps alone help only a little ([Cheng et al.](https://arxiv.org/abs/2510.23853)), while explicit elapsed and remaining time measurably changes behaviour ([Sehgal et al.](https://arxiv.org/abs/2601.13206), [Liu et al.](https://arxiv.org/abs/2511.17006)). The current time never goes into the system prompt, because that would rewrite the cached prefix every turn. Rendering stamps at projection time instead of at commit would rewrite every earlier message whenever the time zone or format changed.
+
+## Proactive wakes end silently unless the agent acts
+
+A template can opt into proactive wakes: a standing instruction checked on an interval, only inside the user's active hours and under a daily cap. Each wake first asks the model, in a side request that is not committed, whether anything needs doing now. Only a structured decision to act starts a real turn, whose output reaches the host like any other turn. A decision not to act leaves no trace in the history. Failures are always reported to the host.
+
+Proactive assistants interrupt too often: even fine-tuned models raise false alarms on about half of the events where help isn't needed ([Lu et al.](https://arxiv.org/abs/2410.12361)), and unwanted interruptions disrupt users' work ([Pu et al.](https://arxiv.org/abs/2502.18658)). The defaults therefore favour precision: off unless enabled, at most hourly, and quiet outside active hours. Committing a turn for every check would grow the history and the next request with every heartbeat, while the side request reuses the conversation's cached prefix and leaves it unchanged. Borril still never contacts users itself: the host decides whether a proactive message becomes a notification.
+
 ## Plugins are loaded once and enabled per template
 
 A plugin bundles tools, skills, hooks and an instruction fragment under one name. It is loaded once per process and shared by every instance that uses it. Templates enable plugins by name, and the set is fixed for each template version, never changed during a conversation. A plugin can be written in Rust or in the host's language through the SDK.
