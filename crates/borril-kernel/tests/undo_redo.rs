@@ -639,6 +639,56 @@ fn undo_stops_at_the_summary_horizon_and_compaction_ends_redo() {
 }
 
 #[test]
+fn a_host_compaction_blocks_head_moves_while_it_runs_and_then_becomes_the_floor() {
+    let (_, mut s, _) = three_turns();
+    let mut tpl = (*s.template).clone();
+    tpl.budget_policy.compact_keep_recent_tokens = 1;
+    s.template = Arc::new(tpl);
+    report(&undo(&mut s, 1));
+    let e = step(
+        &mut s,
+        KernelEvent::CompactRequested {
+            port_id: "ask".into(),
+            use_fallback: false,
+            instructions: None,
+        },
+    );
+    let cut = e
+        .iter()
+        .find_map(|x| match x {
+            Effect::CompactContext {
+                new_checkpoint_seq, ..
+            } => Some(*new_checkpoint_seq),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("manual compaction: {e:?}"));
+    assert_eq!(refusal(&undo(&mut s, 1)), HeadMoveRefusal::Compacting);
+    assert_eq!(refusal(&redo(&mut s)), HeadMoveRefusal::Compacting);
+    let env = envelope("t9", "edited", 9_000, json!({}));
+    assert_eq!(
+        refusal(&edit(&mut s, "t2", env, 0)),
+        HeadMoveRefusal::Compacting
+    );
+    assert!(s.background_compaction.is_some());
+
+    step(
+        &mut s,
+        KernelEvent::BackgroundCompactionFinished {
+            new_checkpoint_seq: cut,
+            result: Ok("summary".into()),
+        },
+    );
+    assert_eq!(s.checkpoint_seq, cut);
+    assert_eq!(
+        refusal(&undo(&mut s, 1)),
+        HeadMoveRefusal::Compacted {
+            turn_id: "t2".into()
+        }
+    );
+    assert_eq!(refusal(&redo(&mut s)), HeadMoveRefusal::NothingToRedo);
+}
+
+#[test]
 fn undo_discards_an_unapplied_summary_that_saw_the_undone_turns() {
     let (_, mut s, _) = three_turns();
     let t3_first = s

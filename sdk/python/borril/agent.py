@@ -599,8 +599,8 @@ class Session:
 
         Raises:
             BorrilRpcError: A turn is running or waiting for an approval,
-                messages are queued, fewer turns can be undone, or a turn is
-                part of a compaction summary. `data["refusal"]` names the reason.
+                messages are queued, a compaction is running, fewer turns can be
+                undone, or a turn is part of a compaction summary. `data["refusal"]` names the reason.
         """
         return await self._agent.client.undo(self.instance_id, turns=turns)
 
@@ -679,7 +679,8 @@ class Session:
             timeout: Seconds without an event before giving up.
 
         Returns:
-            The reply of the new turn.
+            The reply of the new turn. `edit_stream` also gives the report of the
+            replaced turns.
 
         Raises:
             BorrilRpcError: The turn cannot be edited now, for the reasons

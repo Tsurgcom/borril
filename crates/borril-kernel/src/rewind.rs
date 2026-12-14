@@ -1,16 +1,18 @@
 use crate::events::{Effect, HostEvent};
 use crate::frame::{EntryMetadata, FrameEntry, FrameEntryKind};
 use crate::state::{InstanceState, LifecycleState};
-use crate::types::{CoreProfile, Envelope, ProfilePatch};
+use crate::types::{CompactionReason, CoreProfile, Envelope, ProfilePatch};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Why an undo, redo or edit was refused. Nothing was changed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HeadMoveRefusal {
     Busy,
     Suspended,
     PendingSteers,
+    Compacting,
     QueuedMessages { count: u32 },
     ChildInstance,
     NotEnoughTurns { requested: u32, available: u32 },
@@ -27,6 +29,7 @@ impl fmt::Display for HeadMoveRefusal {
             Self::Busy => f.write_str("a turn is running"),
             Self::Suspended => f.write_str("a turn is waiting for the host"),
             Self::PendingSteers => f.write_str("steering messages are waiting for the next turn"),
+            Self::Compacting => f.write_str("a compaction the host asked for is running"),
             Self::QueuedMessages { count } => write!(f, "{count} queued messages are waiting"),
             Self::ChildInstance => f.write_str("subagent conversations are driven by their parent"),
             Self::NotEnoughTurns {
@@ -50,28 +53,38 @@ impl fmt::Display for HeadMoveRefusal {
     }
 }
 
+/// Something an undone turn did that undo does not take back.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UndoneSideEffect {
+    /// A tool call that ran.
     ToolCall {
         turn_id: String,
         call_id: String,
         tool_name: String,
         is_error: bool,
     },
+    /// A core-profile write, which stays in the profile.
     ProfilePatch {
         turn_id: String,
         patch: ProfilePatch,
     },
 }
 
+/// What an undo, redo or edit hid or showed again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeadMoveReport {
+    /// Identifies the operation in events. For an edit, the id of the new turn.
     pub op_id: String,
+    /// Sequence number of the marker entry that records the move.
     pub marker_seq: u64,
+    /// First sequence number of the affected range.
     pub from_seq: u64,
+    /// Last sequence number of the affected range.
     pub to_seq: u64,
+    /// The affected turns, oldest first.
     pub turn_ids: Vec<String>,
+    /// Tool calls and profile writes of the affected turns, which stay done.
     pub side_effects: Vec<UndoneSideEffect>,
 }
 
@@ -128,6 +141,13 @@ pub(crate) fn check_idle(
     }
     if !state.pending_steers.is_empty() {
         return Err(HeadMoveRefusal::PendingSteers);
+    }
+    if state
+        .background_compaction
+        .as_ref()
+        .is_some_and(|bg| bg.reason == CompactionReason::Manual)
+    {
+        return Err(HeadMoveRefusal::Compacting);
     }
     if queued_messages > 0 {
         return Err(HeadMoveRefusal::QueuedMessages {

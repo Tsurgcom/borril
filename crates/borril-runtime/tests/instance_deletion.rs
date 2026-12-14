@@ -992,6 +992,34 @@ impl BorrilStore for LaggingStore {
             .list_frame_entries(instance_id, after_seq, limit)
             .await
     }
+    async fn pending_mailbox_count(&self, instance_id: &InstanceId) -> Result<u64, StoreError> {
+        self.inner.pending_mailbox_count(instance_id).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_head_move_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        entries: &[FrameEntry],
+        event: &borril_kernel::HostEvent,
+        last_message_at_ms: Option<u64>,
+        dispatch: Option<&borril_kernel::Envelope>,
+        lease_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .apply_head_move_fenced(
+                instance_id,
+                expected_fence,
+                entries,
+                event,
+                last_message_at_ms,
+                dispatch,
+                lease_ms,
+                now_ms,
+            )
+            .await
+    }
 
     async fn fork_instance(
         &self,

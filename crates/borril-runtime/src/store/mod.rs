@@ -821,11 +821,7 @@ pub trait BorrilStore: Send + Sync {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the store cannot be read.
-    async fn pending_mailbox_count(&self, _instance_id: &InstanceId) -> Result<u64, StoreError> {
-        Err(StoreError::Db(
-            "this store does not support undo, redo or edit".into(),
-        ))
-    }
+    async fn pending_mailbox_count(&self, instance_id: &InstanceId) -> Result<u64, StoreError>;
 
     /// Records an undo, redo or edit in one transaction: the marker entries, the host event,
     /// the restored last-message time and, for an edit, the queued replacement message.
@@ -838,19 +834,15 @@ pub trait BorrilStore: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     async fn apply_head_move_fenced(
         &self,
-        _instance_id: &InstanceId,
-        _expected_fence: u64,
-        _entries: &[FrameEntry],
-        _event: &HostEvent,
-        _last_message_at_ms: Option<u64>,
-        _dispatch: Option<&Envelope>,
-        _lease_ms: u64,
-        _now_ms: u64,
-    ) -> Result<(), StoreError> {
-        Err(StoreError::Db(
-            "this store does not support undo, redo or edit".into(),
-        ))
-    }
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        entries: &[FrameEntry],
+        event: &HostEvent,
+        last_message_at_ms: Option<u64>,
+        dispatch: Option<&Envelope>,
+        lease_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError>;
 
     async fn fork_instance(
         &self,

@@ -8,9 +8,9 @@ use std::panic::AssertUnwindSafe;
 
 use async_trait::async_trait;
 use borril_kernel::{
-    CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, HostEvent,
-    InstanceId, OnSteerPolicy, PendingInteraction, PendingToolCall, ResumePoint, SenderRef,
-    SuspendedSnapshot, TokenUsage, ToolCallSlot, TurnOutcome,
+    CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, FrameLog,
+    HeadMoveReport, HostEvent, InstanceId, OnSteerPolicy, PendingInteraction, PendingToolCall,
+    ResumePoint, SenderRef, SuspendedSnapshot, TokenUsage, ToolCallSlot, TurnOutcome,
 };
 use futures::FutureExt;
 use serde_json::json;
@@ -85,6 +85,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         subagents_are_recorded_once_and_carry_taint,
         instance_time_zones_are_stored_and_cleared,
         artifacts_and_traces_are_listed_per_instance,
+        head_moves_are_atomic_fenced_hidden_and_survive_a_restart,
     );
     assert!(failed.is_empty(), "store conformance failed: {failed:?}");
 }
@@ -2552,4 +2553,207 @@ async fn the_event_log_keeps_its_identity_until_replaced_or_renewed<B: Conforman
     assert_eq!(store.event_log_id().await.unwrap(), renewed);
     let (other, _other_location) = backend.create().await;
     assert_ne!(other.event_log_id().await.unwrap(), renewed);
+}
+
+fn text_entry(seq: u64, turn_id: &str, text: &str, tainted: bool) -> FrameEntry {
+    FrameEntry {
+        seq,
+        turn_id: turn_id.into(),
+        kind: FrameEntryKind::UserInput {
+            port_id: "chat".into(),
+            payload: json!({ "text": text }),
+            attachments: Vec::new(),
+        },
+        metadata: EntryMetadata {
+            tainted,
+            ..EntryMetadata::default()
+        },
+    }
+}
+
+fn head_move(seq: u64, op_id: &str, kind: FrameEntryKind) -> (FrameEntry, HostEvent) {
+    let (from_seq, to_seq, undone) = match &kind {
+        FrameEntryKind::Rewind { from_seq, to_seq } => (*from_seq, *to_seq, true),
+        _ => (0, 0, false),
+    };
+    let report = HeadMoveReport {
+        op_id: op_id.into(),
+        marker_seq: seq,
+        from_seq,
+        to_seq,
+        turn_ids: Vec::new(),
+        side_effects: Vec::new(),
+    };
+    let entry = FrameEntry {
+        seq,
+        turn_id: op_id.into(),
+        kind,
+        metadata: EntryMetadata::default(),
+    };
+    let event = if undone {
+        HostEvent::TurnsUndone(report)
+    } else {
+        HostEvent::TurnsRedone(report)
+    };
+    (entry, event)
+}
+
+async fn head_moves_are_atomic_fenced_hidden_and_survive_a_restart<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "head-move");
+    let namespace = format!("vault:{}", id.canonical());
+    let claim = store
+        .claim_and_hydrate(&id, "boot-a", 30_000, 1_000)
+        .await
+        .unwrap();
+    let fence = claim.fence;
+    store
+        .append_frame_fenced(
+            &id,
+            fence,
+            &[
+                text_entry(1, "t1", "kept", false),
+                text_entry(2, "t2", "undone", true),
+            ],
+            &[],
+            None,
+            30_000,
+            1_001,
+        )
+        .await
+        .unwrap();
+    for (memory, turn) in [("kept-memory", "t1"), ("undone-memory", "t2")] {
+        store
+            .vault_insert(&turn_memory(&id, memory, turn))
+            .await
+            .unwrap();
+    }
+    store
+        .enqueue_mailbox(&id, &sample_envelope("queued", 1_002), None)
+        .await
+        .unwrap();
+    assert_eq!(store.pending_mailbox_count(&id).await.unwrap(), 1);
+
+    let rewind = FrameEntryKind::Rewind {
+        from_seq: 2,
+        to_seq: 2,
+    };
+    let (marker, event) = head_move(3, "edit-turn", rewind);
+    let edit = sample_envelope("edit-turn", 1_003);
+    let apply = |fence: u64, now_ms: u64| {
+        let (store, id, marker, event, edit) = (&store, &id, &marker, &event, &edit);
+        async move {
+            store
+                .apply_head_move_fenced(
+                    id,
+                    fence,
+                    std::slice::from_ref(marker),
+                    event,
+                    Some(900),
+                    Some(edit),
+                    30_000,
+                    now_ms,
+                )
+                .await
+        }
+    };
+    assert!(matches!(
+        apply(fence, 1_003).await,
+        Err(StoreError::MailboxBusy { pending: 1, .. })
+    ));
+    assert_eq!(store.list_frame_entries(&id, 0, 10).await.unwrap().len(), 2);
+    assert_eq!(store.pending_mailbox_count(&id).await.unwrap(), 1);
+    assert!(store.events_since(&id, 0, 10).await.unwrap().is_empty());
+    let queued = store.pop_mailbox_fenced(&id, fence).await.unwrap().unwrap();
+    store
+        .set_mailbox_status_fenced(&id, fence, queued.row_id, "done")
+        .await
+        .unwrap();
+    assert!(matches!(
+        apply(fence + 1, 1_004).await,
+        Err(StoreError::FenceLost { .. })
+    ));
+    assert_eq!(store.list_frame_entries(&id, 0, 10).await.unwrap().len(), 2);
+    assert_eq!(store.pending_mailbox_count(&id).await.unwrap(), 0);
+
+    apply(fence, 1_005).await.unwrap();
+    assert_eq!(
+        store.list_frame_entries(&id, 0, 10).await.unwrap(),
+        vec![text_entry(1, "t1", "kept", false)]
+    );
+    assert_eq!(store.pending_mailbox_count(&id).await.unwrap(), 1);
+    let events = store.events_since(&id, 0, 10).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event, event);
+    assert_eq!(events[0].turn_id, "edit-turn");
+    let recalled = store.vault_recall(&namespace, "tea", 5).await.unwrap();
+    assert_eq!(
+        recalled.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+        vec!["kept-memory"]
+    );
+    assert!(
+        !store
+            .vault_insert_for_turn(&id, &turn_memory(&id, "late-memory", "t2"))
+            .await
+            .unwrap()
+    );
+    let export = store.export_instance(&id, 1_006).await.unwrap().unwrap();
+    assert_eq!(export.hidden_history_seqs, vec![2, 3]);
+    assert_eq!(export.history.len(), 3);
+
+    let store = restart(backend, store, location).await;
+    let rehydrated = store
+        .claim_and_hydrate(&id, "boot-b", 30_000, 40_000)
+        .await
+        .unwrap();
+    assert!(rehydrated.tainted, "undo never lowers taint");
+    assert_eq!(rehydrated.last_message_at_ms, Some(900));
+    assert_eq!(rehydrated.frame_entries.len(), 3);
+    let log = FrameLog::from_persisted(rehydrated.frame_entries.clone());
+    assert_eq!(log.entries(), &[text_entry(1, "t1", "kept", false)][..]);
+    assert_eq!(log.redo_top().map(|r| r.rewind_seq), Some(3));
+    assert_eq!(
+        store
+            .pop_mailbox_fenced(&id, rehydrated.fence)
+            .await
+            .unwrap()
+            .unwrap()
+            .envelope,
+        edit
+    );
+
+    let (redo, redo_event) = head_move(4, "redo-op", FrameEntryKind::Redo { rewind_seq: 3 });
+    assert!(matches!(
+        store
+            .apply_head_move_fenced(
+                &id,
+                rehydrated.fence,
+                std::slice::from_ref(&redo),
+                &redo_event,
+                None,
+                None,
+                30_000,
+                40_001,
+            )
+            .await,
+        Err(StoreError::MailboxBusy { .. })
+    ));
+    assert!(matches!(
+        store
+            .apply_head_move_fenced(
+                &id,
+                fence,
+                std::slice::from_ref(&redo),
+                &redo_event,
+                None,
+                None,
+                30_000,
+                40_001,
+            )
+            .await,
+        Err(StoreError::FenceLost { .. })
+    ));
 }

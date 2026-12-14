@@ -2501,8 +2501,8 @@ impl BorrilRuntime {
     /// # Errors
     ///
     /// Returns [`RuntimeError::HeadMoveRefused`] when a turn is running or waiting for an
-    /// approval, messages are queued, fewer turns can be undone, or a turn is part of a
-    /// compaction summary.
+    /// approval, messages are queued, a compaction the host asked for is running, fewer turns
+    /// can be undone, or a turn is part of a compaction summary.
     pub async fn undo(
         &self,
         instance_id: &InstanceId,
