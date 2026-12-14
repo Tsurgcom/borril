@@ -198,7 +198,11 @@ async fn a_new_plugin_version_reaches_new_snapshots_and_never_rewrites_history()
         .await
         .unwrap();
     register_writer(&rt).await;
-    assert!(rt.register_plugin(Notes("v2", Arc::default())).await.is_err());
+    assert!(
+        rt.register_plugin(Notes("v2", Arc::default()))
+            .await
+            .is_err()
+    );
 
     let alice = rt.session("writer", "alice");
     assert_eq!(alice.run("go").await.unwrap().text, "one");
@@ -286,10 +290,7 @@ async fn a_new_plugin_version_reaches_new_snapshots_and_never_rewrites_history()
     );
     assert_eq!(loaded(reloaded, "c1"), "GUIDE-v1");
     assert_eq!(loaded(reloaded, "c2"), "GUIDE-v1");
-    assert_eq!(
-        loaded(&requests[requests.len() - 1], "c4"),
-        "GUIDE-v2"
-    );
+    assert_eq!(loaded(&requests[requests.len() - 1], "c4"), "GUIDE-v2");
     let third_history = history(&rt, alice.instance_id()).await;
     assert_eq!(third_history[..second_history.len()], second_history[..]);
 

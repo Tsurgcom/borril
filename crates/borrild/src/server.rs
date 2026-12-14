@@ -1286,7 +1286,9 @@ async fn handle_register_skill(state: &DaemonState, params: Value) -> Result<Val
     let digest = skill_digest(&p.version, &p.summary, &p.body_md, &computed, &resources);
 
     let mut skills = state.skills.write().await;
-    let changed = skills.get(&p.id).is_none_or(|existing| existing.digest != digest);
+    let changed = skills
+        .get(&p.id)
+        .is_none_or(|existing| existing.digest != digest);
     if changed {
         skills.insert(
             p.id.clone(),

@@ -148,12 +148,20 @@ impl PluginRegistrar {
     }
 
     /// Adds a skill the model loads on demand with `load_skill`.
+    ///
+    /// A loaded skill's instructions are stored in the conversation as a tool result, so a
+    /// later version of the plugin never changes what a conversation already loaded.
     pub fn skill(&mut self, skill: SkillSummary) -> &mut Self {
         self.skills.push(skill);
         self
     }
 
     /// Adds a skill whose instructions are always in the prompt.
+    ///
+    /// Pinned instructions are part of the static prefix of every request. A later version of
+    /// the plugin reaches an existing conversation only when its instance loads again after
+    /// hibernating under a template registered after that version, and then replaces the
+    /// prefix once without rewriting any earlier entry.
     pub fn pinned_skill(&mut self, skill: SkillSummary) -> &mut Self {
         self.pinned_skills.push(skill);
         self

@@ -235,7 +235,7 @@ async fn start(scripted: Arc<ScriptedProvider>, gate: Arc<Gate>) -> (BorrilRunti
     };
     conn.rpc(
         "host.hello",
-        json!({"protocol_version": "0.2", "host_id": "skill-host", "role": "host"}),
+        json!({"protocol_version": "0.3", "host_id": "skill-host", "role": "host"}),
     )
     .await
     .unwrap();
@@ -400,15 +400,12 @@ async fn a_changed_skill_is_a_new_version_for_new_snapshots_only() {
 async fn a_changed_host_plugin_is_a_new_version_for_templates_registered_after_it() {
     let scripted = Arc::new(ScriptedProvider::new("scripted", vec![]));
     let (_rt, mut conn) = start(scripted.clone(), Arc::default()).await;
-    let tips = |body: &str| {
-        json!({"id": "tips", "version": "1", "summary": "Tips.", "body_md": body})
-    };
+    let tips =
+        |body: &str| json!({"id": "tips", "version": "1", "summary": "Tips.", "body_md": body});
     conn.rpc("registry.register_skill", tips("TIPS-v1"))
         .await
         .unwrap();
-    let plugin = |instructions: &str| {
-        json!({"name": "notes", "pinned_skills": ["tips"], "instructions": instructions})
-    };
+    let plugin = |instructions: &str| json!({"name": "notes", "pinned_skills": ["tips"], "instructions": instructions});
     let first = conn
         .rpc("registry.register_plugin", plugin("NOTES-v1"))
         .await

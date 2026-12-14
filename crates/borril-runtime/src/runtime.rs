@@ -1607,8 +1607,10 @@ impl BorrilRuntime {
     /// registered before keep the version they were registered with, and so do the instances
     /// loaded from them, until the template is registered again and the instance hibernates.
     /// A version stays loaded while any template or loaded instance still uses it, and is
-    /// dropped with the last of them. With no plugin of that name this is
-    /// [`register_plugin`](Self::register_plugin).
+    /// dropped with the last of them. A conversation's history never changes: skill
+    /// instructions it already loaded stay as they were, and new pinned skill instructions
+    /// reach it only in the static prefix of the snapshot it takes when it loads again. With
+    /// no plugin of that name this is [`register_plugin`](Self::register_plugin).
     ///
     /// # Errors
     ///
