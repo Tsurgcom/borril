@@ -681,10 +681,13 @@ async fn provider_failures_reach_the_host() {
     session.run("Hi").await.unwrap();
     let due = proactive_due(&store, &id).await;
     rt.sweep_schedules_at(due).await;
-    match next_check(&mut feed).await {
-        ProactiveOutcome::Failed { error } => assert!(error.contains("key revoked"), "{error}"),
+    let reported_id = match next_check(&mut feed).await {
+        ProactiveOutcome::Failed { error, check_id } => {
+            assert!(error.contains("key revoked"), "{error}");
+            check_id.expect("a stored failure carries its ID")
+        }
         other => panic!("expected the check to fail, got {other:?}"),
-    }
+    };
     assert_eq!(user_inputs(&rt, &id).await.len(), 1);
 
     let stored = rt
@@ -699,6 +702,7 @@ async fn provider_failures_reach_the_host() {
     };
     assert!(error.contains("key revoked"), "{error}");
     assert_eq!(&stored.turn_id, check_id);
+    assert_eq!(&reported_id, check_id);
     let boot = rt.proactive_boot_cursor().await.unwrap();
     let listed = rt
         .proactive_events_after(Some("assistant"), boot, 10)
@@ -1399,7 +1403,7 @@ async fn checks_skip_cache_writes_when_cold_and_cap_their_output() {
         ProactiveOutcome::Declined { .. }
     ));
     match session.check_proactive().await.unwrap() {
-        ProactiveOutcome::Failed { error } => assert!(error.contains("cut off"), "{error}"),
+        ProactiveOutcome::Failed { error, .. } => assert!(error.contains("cut off"), "{error}"),
         other => panic!("expected a truncated decision to fail, got {other:?}"),
     }
 

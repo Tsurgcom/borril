@@ -936,6 +936,28 @@ pub trait BorrilStore: Send + Sync {
         Ok(0)
     }
 
+    /// Returns the identity of the durable event log. Positions from
+    /// [`durable_event_cursor`](Self::durable_event_cursor) and
+    /// [`proactive_events_after`](Self::proactive_events_after) only compare within one
+    /// identity: a new store has a new one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn event_log_id(&self) -> Result<String, StoreError> {
+        Ok(String::new())
+    }
+
+    /// Gives the durable event log a new identity and returns it, for when positions handed
+    /// out earlier no longer belong to it, such as after the store was restored from a backup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be written.
+    async fn renew_event_log_id(&self) -> Result<String, StoreError> {
+        Ok(String::new())
+    }
+
     /// Lists durable events of wakes after `after_cursor`, oldest first: the end or suspension
     /// of proactive and scheduled turns, and failed proactive checks, for one template or all
     /// of them.

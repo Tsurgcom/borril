@@ -22,7 +22,7 @@ use borril_runtime::skills::{
 };
 use borril_runtime::{
     ApprovalPolicy, BorrilRuntime, EventSubscription, InstanceListQuery, MetricsQuery, NewSchedule,
-    Plugin, PluginRegistrar, ProactiveEvent, ProactiveEventRecord, RuntimeError,
+    Plugin, PluginRegistrar, ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, RuntimeError,
     SequencedHostEvent, StoreError, SubagentResult, TextDeltaEvent, ToolHandler, TraceQuery,
     VaultEntry, canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
     subagent_tool_specs,
@@ -31,8 +31,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, broadcast, mpsc};
@@ -385,7 +385,7 @@ pub struct DaemonState {
     mounts: RwLock<HashMap<String, RegisteredMount>>,
     subscriptions: RwLock<HashMap<String, (u64, CancellationToken)>>,
     registry_writes: Mutex<()>,
-    proactive_cursors: Mutex<HashMap<String, u64>>,
+    proactive_deliveries: StdMutex<HashMap<String, Arc<TemplateDelivery>>>,
     proactive_wake: Notify,
     #[doc(hidden)]
     pub registry_write_pause: crate::bridge::TestPause,
@@ -419,7 +419,7 @@ impl DaemonState {
             mounts: RwLock::new(HashMap::new()),
             subscriptions: RwLock::new(HashMap::new()),
             registry_writes: Mutex::new(()),
-            proactive_cursors: Mutex::new(HashMap::new()),
+            proactive_deliveries: StdMutex::new(HashMap::new()),
             proactive_wake: Notify::new(),
             registry_write_pause: Default::default(),
         }
@@ -1006,6 +1006,8 @@ struct HelloParams {
     capabilities: ClientCapabilities,
     #[serde(default)]
     proactive_cursors: HashMap<String, u64>,
+    #[serde(default)]
+    event_log: Option<String>,
 }
 
 async fn handle_hello(
@@ -1030,23 +1032,30 @@ async fn handle_hello(
 
     let role = match effective_role {
         "host" => {
-            let head = if p.proactive_cursors.is_empty() {
-                None
-            } else {
-                state.runtime.event_log_head().await.ok()
-            };
-            let mut cursors = state.proactive_cursors.lock().await;
-            state
+            let rewinds =
+                accepted_proactive_cursors(state, p.proactive_cursors, p.event_log.as_deref())
+                    .await?;
+            let deliveries: Vec<_> = rewinds
+                .into_iter()
+                .map(|(template_id, cursor)| {
+                    let delivery = template_delivery(state, &template_id);
+                    delivery.request_rewind(session.conn_id, cursor);
+                    (delivery, cursor)
+                })
+                .collect();
+            if let Err(error) = state
                 .hub
                 .promote_host_peer(session.conn_id, p.host_id.clone(), p.takeover)
-                .await?;
-            if let Some(head) = head {
-                for (template_id, cursor) in p.proactive_cursors {
-                    cursors.insert(template_id, cursor.min(head));
+                .await
+            {
+                for (delivery, cursor) in &deliveries {
+                    delivery.cancel_rewind(session.conn_id, *cursor);
                 }
+                return Err(error);
+            }
+            if !deliveries.is_empty() {
                 state.proactive_wake.notify_one();
             }
-            drop(cursors);
             session.is_observer.store(false, Ordering::Release);
             "host"
         }
@@ -1081,6 +1090,7 @@ async fn handle_hello(
         "role": role,
         "conn_id": session.conn_id,
         "daemon_boot_id": state.runtime.boot_id(),
+        "event_log": state.runtime.event_log_id().await.ok(),
         "reaped_orphans": state.reaped_orphans,
         "capabilities": {
             "subscribe": true,
@@ -4628,6 +4638,7 @@ fn format_host_event_fields(
 
 const PROACTIVE_PUMP_PAGE: usize = 256;
 const PROACTIVE_PUMP_TICK: Duration = Duration::from_secs(1);
+const PROACTIVE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn spawn_proactive_forwarder(state: &Arc<DaemonState>) {
     let mut feed = state.runtime.subscribe_proactive();
@@ -4646,12 +4657,37 @@ pub(crate) fn spawn_proactive_forwarder(state: &Arc<DaemonState>) {
             let Some(state) = weak.upgrade() else {
                 break;
             };
-            match event {
+            let live = match event {
                 ProactiveEvent::TurnStarted {
                     instance_id,
                     turn_id,
-                } => forward_proactive_turn_started(&state, &instance_id, turn_id).await,
-                _ => state.proactive_wake.notify_one(),
+                } => Some((
+                    instance_id,
+                    "proactive.turn_started",
+                    json!({ "turn_id": turn_id }),
+                )),
+                ProactiveEvent::Checked {
+                    instance_id,
+                    outcome:
+                        ProactiveOutcome::Failed {
+                            error,
+                            check_id: None,
+                        },
+                } => Some((
+                    instance_id,
+                    "proactive.check_failed",
+                    json!({ "error": error }),
+                )),
+                _ => None,
+            };
+            match live {
+                Some((instance_id, method, payload)) => {
+                    let state = state.clone();
+                    state.tasks.clone().spawn(async move {
+                        forward_live_proactive_event(&state, &instance_id, method, payload).await;
+                    });
+                }
+                None => state.proactive_wake.notify_one(),
             }
         }
     });
@@ -4677,67 +4713,203 @@ pub(crate) fn spawn_proactive_forwarder(state: &Arc<DaemonState>) {
                 }
             };
             if woken || last_head != Some(head) {
-                pump_proactive_events(&state, head).await;
+                for template_id in state.hub.owned_templates().await {
+                    wake_template_delivery(&state, &template_id);
+                }
                 last_head = Some(head);
             }
         }
     });
 }
 
-async fn pump_proactive_events(state: &DaemonState, head: u64) {
-    let boot = match state.runtime.proactive_boot_cursor().await {
-        Ok(boot) => boot,
-        Err(error) => {
-            eprintln!("borrild warning: proactive events not read: {error}");
-            return;
+pub(crate) struct TemplateDelivery {
+    rewind: StdMutex<Option<(u64, u64)>>,
+    wake: Notify,
+    started: AtomicBool,
+}
+
+impl TemplateDelivery {
+    fn request_rewind(&self, conn_id: u64, cursor: u64) {
+        *self.rewind.lock().unwrap_or_else(|e| e.into_inner()) = Some((conn_id, cursor));
+    }
+
+    fn cancel_rewind(&self, conn_id: u64, cursor: u64) {
+        let mut rewind = self.rewind.lock().unwrap_or_else(|e| e.into_inner());
+        if *rewind == Some((conn_id, cursor)) {
+            *rewind = None;
         }
+    }
+
+    fn rewind_pending_for(&self, conn_id: u64) -> bool {
+        matches!(
+            *self.rewind.lock().unwrap_or_else(|e| e.into_inner()),
+            Some((pending, _)) if pending == conn_id
+        )
+    }
+
+    fn take_rewind_for(&self, conn_id: u64) -> Option<u64> {
+        let mut rewind = self.rewind.lock().unwrap_or_else(|e| e.into_inner());
+        match *rewind {
+            Some((pending, cursor)) if pending == conn_id => {
+                *rewind = None;
+                Some(cursor)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn template_delivery(state: &DaemonState, template_id: &str) -> Arc<TemplateDelivery> {
+    state
+        .proactive_deliveries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(template_id.to_string())
+        .or_insert_with(|| {
+            Arc::new(TemplateDelivery {
+                rewind: StdMutex::new(None),
+                wake: Notify::new(),
+                started: AtomicBool::new(false),
+            })
+        })
+        .clone()
+}
+
+fn wake_template_delivery(state: &Arc<DaemonState>, template_id: &str) {
+    let delivery = template_delivery(state, template_id);
+    if delivery.started.swap(true, Ordering::AcqRel) {
+        delivery.wake.notify_one();
+        return;
+    }
+    delivery.wake.notify_one();
+    let shutdown = state.daemon_shutdown.clone();
+    let weak = Arc::downgrade(state);
+    let template_id = template_id.to_string();
+    let task_delivery = delivery.clone();
+    state.tasks.spawn(async move {
+        let mut cursor = None;
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                () = task_delivery.wake.notified() => {}
+            }
+            let Some(state) = weak.upgrade() else {
+                break;
+            };
+            deliver_template_events(&state, &template_id, &task_delivery, &mut cursor).await;
+        }
+    });
+}
+
+async fn accepted_proactive_cursors(
+    state: &DaemonState,
+    cursors: HashMap<String, u64>,
+    event_log: Option<&str>,
+) -> Result<HashMap<String, u64>, RpcError> {
+    if cursors.is_empty() {
+        return Ok(cursors);
+    }
+    let current = state
+        .runtime
+        .event_log_id()
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    if event_log != Some(current.as_str()) {
+        return Ok(HashMap::new());
+    }
+    let head = state
+        .runtime
+        .event_log_head()
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    if cursors.values().any(|&cursor| cursor > head) {
+        state
+            .runtime
+            .renew_event_log_id()
+            .await
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        return Ok(HashMap::new());
+    }
+    Ok(cursors)
+}
+
+async fn deliver_template_events(
+    state: &Arc<DaemonState>,
+    template_id: &str,
+    delivery: &TemplateDelivery,
+    cursor: &mut Option<u64>,
+) {
+    let mut position = match *cursor {
+        Some(position) => position,
+        None => match state.runtime.proactive_boot_cursor().await {
+            Ok(boot) => boot,
+            Err(error) => {
+                eprintln!("borrild warning: proactive events not read: {error}");
+                return;
+            }
+        },
     };
-    let mut cursors = state.proactive_cursors.lock().await;
-    for template_id in state.hub.owned_templates().await {
-        let mut cursor = cursors.get(&template_id).copied().unwrap_or(boot);
-        if cursor >= head {
-            continue;
-        }
-        let Some(peer) = state.hub.resolve_template_owner_peer(&template_id).await else {
-            continue;
+    'pass: loop {
+        let Some(peer) = state.hub.resolve_template_owner_peer(template_id).await else {
+            break;
         };
+        if let Some(rewind) = delivery.take_rewind_for(peer.conn_id) {
+            position = rewind;
+        }
+        let (head, event_log) = match (
+            state.runtime.event_log_head().await,
+            state.runtime.event_log_id().await,
+        ) {
+            (Ok(head), Ok(event_log)) => (head, event_log),
+            (Err(error), _) | (_, Err(error)) => {
+                eprintln!("borrild warning: proactive events not read: {error}");
+                break;
+            }
+        };
+        if position >= head {
+            break;
+        }
         loop {
             let page = match state
                 .runtime
-                .proactive_events_after(Some(&template_id), cursor, PROACTIVE_PUMP_PAGE)
+                .proactive_events_after(Some(template_id), position, PROACTIVE_PUMP_PAGE)
                 .await
             {
                 Ok(page) => page,
                 Err(error) => {
                     eprintln!("borrild warning: proactive events not read: {error}");
-                    break;
+                    break 'pass;
                 }
             };
             let full = page.len() == PROACTIVE_PUMP_PAGE;
-            let mut delivered = true;
             for entry in page {
-                let next = entry.cursor;
-                if let Some((method, payload)) = proactive_notification(state, entry).await
-                    && !state
-                        .hub
-                        .notify_peer_reliable(peer.conn_id, method, payload)
-                        .await
-                {
-                    delivered = false;
-                    break;
+                if delivery.rewind_pending_for(peer.conn_id) {
+                    continue 'pass;
                 }
-                cursor = next;
-            }
-            if !delivered {
-                break;
+                let next = entry.cursor;
+                if let Some((method, mut payload)) = proactive_notification(state, entry).await {
+                    payload["event_log"] = json!(event_log);
+                    let sent = tokio::time::timeout(
+                        PROACTIVE_SEND_TIMEOUT,
+                        state
+                            .hub
+                            .notify_peer_reliable(peer.conn_id, method, payload),
+                    )
+                    .await;
+                    if !matches!(sent, Ok(true)) {
+                        break 'pass;
+                    }
+                }
+                position = next;
             }
             if !full {
-                cursor = cursor.max(head);
-                break;
+                position = position.max(head);
+                break 'pass;
             }
         }
-        cursors.insert(template_id, cursor);
     }
+    *cursor = Some(position);
 }
 
 async fn proactive_notification(
@@ -4796,33 +4968,32 @@ async fn proactive_notification(
     Some((method, payload))
 }
 
-async fn forward_proactive_turn_started(
+async fn forward_live_proactive_event(
     state: &DaemonState,
     instance_id: &InstanceId,
-    turn_id: String,
+    method: &'static str,
+    mut payload: Value,
 ) {
     let canonical = instance_id.canonical();
-    let payload = json!({
-        "turn_id": turn_id,
-        "instance_id": canonical,
-        "template_id": instance_id.template_id,
-        "key": instance_id.key,
-        "proactive": true,
-    });
+    payload["instance_id"] = json!(canonical);
+    payload["template_id"] = json!(instance_id.template_id);
+    payload["key"] = json!(instance_id.key);
+    payload["proactive"] = json!(true);
     let Ok(peer) = state
         .hub
         .resolve_template_peer(&instance_id.template_id)
         .await
     else {
-        eprintln!(
-            "borrild warning: no host is connected to receive proactive.turn_started for {canonical}"
-        );
+        eprintln!("borrild warning: no host is connected to receive {method} for {canonical}");
         return;
     };
-    state
-        .hub
-        .notify_peer_reliable(peer.conn_id, "proactive.turn_started", payload)
-        .await;
+    let _ = tokio::time::timeout(
+        PROACTIVE_SEND_TIMEOUT,
+        state
+            .hub
+            .notify_peer_reliable(peer.conn_id, method, payload),
+    )
+    .await;
 }
 
 #[cfg(test)]

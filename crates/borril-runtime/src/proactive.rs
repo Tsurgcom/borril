@@ -104,6 +104,10 @@ pub enum ProactiveOutcome {
     Failed {
         /// What went wrong.
         error: String,
+        /// The failure's ID in the instance's stored events, or `None` when it could not be
+        /// stored, for example because the instance no longer exists.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_id: Option<String>,
     },
 }
 
@@ -442,7 +446,11 @@ impl RuntimeInner {
         }
     }
 
-    async fn record_check_failure(self: &Arc<Self>, instance_id: &InstanceId, error: &str) {
+    async fn record_check_failure(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+        error: &str,
+    ) -> Option<String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let reply: FailureReply = Arc::new(StdMutex::new(Some(reply_tx)));
         let check_id = format!("{PROACTIVE_CHECK_PREFIX}{}", Uuid::new_v4().simple());
@@ -459,6 +467,7 @@ impl RuntimeInner {
         if !recorded {
             tracing::warn!(instance_id = %instance_id.canonical(), %error, "proactive check failure not recorded");
         }
+        recorded.then_some(check_id)
     }
 
     pub(crate) async fn arm_proactive(&self, instance_id: &InstanceId, template: &TemplateSpec) {
@@ -541,16 +550,17 @@ impl RuntimeInner {
         let outcome = self
             .proactive_check_inner(instance_id, now_ms, dispatch_id, host_check)
             .await;
-        match &outcome {
-            ProactiveOutcome::Failed { error } => {
+        match outcome {
+            ProactiveOutcome::Failed { error, .. } => {
                 tracing::warn!(instance_id = %instance_id.canonical(), %error, "proactive check failed");
-                self.record_check_failure(instance_id, error).await;
+                let check_id = self.record_check_failure(instance_id, &error).await;
+                ProactiveOutcome::Failed { error, check_id }
             }
             other => {
                 tracing::debug!(instance_id = %instance_id.canonical(), outcome = ?other, "proactive check finished");
+                other
             }
         }
-        outcome
     }
 
     async fn proactive_check_inner(
@@ -585,6 +595,7 @@ impl RuntimeInner {
             Err(error) => {
                 return ProactiveOutcome::Failed {
                     error: format!("could not read the instance time zone: {error}"),
+                    check_id: None,
                 };
             }
         };
@@ -606,11 +617,13 @@ impl RuntimeInner {
                     Ok(None) => {
                         return ProactiveOutcome::Failed {
                             error: "the store does not keep proactive schedules".into(),
+                            check_id: None,
                         };
                     }
                     Err(error) => {
                         return ProactiveOutcome::Failed {
                             error: error.to_string(),
+                            check_id: None,
                         };
                     }
                 }
@@ -618,6 +631,7 @@ impl RuntimeInner {
             Err(error) => {
                 return ProactiveOutcome::Failed {
                     error: error.to_string(),
+                    check_id: None,
                 };
             }
         };
@@ -646,6 +660,7 @@ impl RuntimeInner {
         if let Err(error) = sent {
             return ProactiveOutcome::Failed {
                 error: error.to_string(),
+                check_id: None,
             };
         }
         let prep = match reply_rx.await {
@@ -653,6 +668,7 @@ impl RuntimeInner {
             Err(_) => {
                 return ProactiveOutcome::Failed {
                     error: "the instance stopped before the check started".into(),
+                    check_id: None,
                 };
             }
         };
@@ -670,7 +686,12 @@ impl RuntimeInner {
         let (text, usage, called_tools) = match stream_decision(*request).await {
             Ok(Some(result)) => result,
             Ok(None) => return skipped(ProactiveSkip::Busy),
-            Err(error) => return ProactiveOutcome::Failed { error },
+            Err(error) => {
+                return ProactiveOutcome::Failed {
+                    error,
+                    check_id: None,
+                };
+            }
         };
         let cost = pricing.calculate(&provider_id, &model, &usage);
         let check_turn_id = format!("proactive_check_{now_ms}");
@@ -754,6 +775,7 @@ impl RuntimeInner {
             Err(error) => {
                 return ProactiveOutcome::Failed {
                     error: error.to_string(),
+                    check_id: None,
                 };
             }
         };
@@ -932,6 +954,32 @@ impl BorrilRuntime {
     /// Returns [`RuntimeError::Store`] when the store cannot be read.
     pub async fn event_log_head(&self) -> Result<u64, RuntimeError> {
         Ok(self.inner().store.durable_event_cursor().await?)
+    }
+
+    /// Returns the identity of the event log that cursors point into.
+    ///
+    /// A cursor kept from a log with another identity, for example from before the store was
+    /// replaced, says nothing about this log: start again from
+    /// [`proactive_boot_cursor`](Self::proactive_boot_cursor).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] when the store cannot be read.
+    pub async fn event_log_id(&self) -> Result<String, RuntimeError> {
+        Ok(self.inner().store.event_log_id().await?)
+    }
+
+    /// Gives the event log a new identity and returns it, so that cursors handed out earlier
+    /// are recognised as stale.
+    ///
+    /// Use it when a cursor is ahead of [`event_log_head`](Self::event_log_head), which means
+    /// the store was rolled back, for example restored from a backup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] when the store cannot be written.
+    pub async fn renew_event_log_id(&self) -> Result<String, RuntimeError> {
+        Ok(self.inner().store.renew_event_log_id().await?)
     }
 
     /// Runs a proactive check for one instance now, outside its schedule.

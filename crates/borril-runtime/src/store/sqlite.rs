@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const SCHEMA_VERSION: i32 = 13;
+const SCHEMA_VERSION: i32 = 14;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -632,6 +632,18 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
 
     if current_version < 13 {
         erasure::remove_unrecorded_subagent_rows(&tx)?;
+    }
+
+    if current_version < 14 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS store_meta (
+                 key   TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
+             INSERT OR IGNORE INTO store_meta (key, value)
+             VALUES ('event_log_id', lower(hex(randomblob(16))));",
+        )
+        .map_err(map_sql_err)?;
     }
 
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -3441,6 +3453,33 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
+    async fn event_log_id(&self) -> Result<String, StoreError> {
+        self.run_blocking(|conn| {
+            conn.query_row(
+                "SELECT value FROM store_meta WHERE key = 'event_log_id'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(map_sql_err)
+        })
+        .await
+    }
+
+    async fn renew_event_log_id(&self) -> Result<String, StoreError> {
+        self.run_blocking(|conn| {
+            conn.query_row(
+                "INSERT INTO store_meta (key, value)
+                 VALUES ('event_log_id', lower(hex(randomblob(16))))
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value
+                 RETURNING value",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(map_sql_err)
+        })
+        .await
+    }
+
     async fn proactive_events_after(
         &self,
         template_id: Option<&str>,
@@ -6052,5 +6091,29 @@ mod tests {
                 .unwrap();
             assert_eq!(found.len(), traces, "{}", owner.canonical());
         }
+    }
+
+    #[tokio::test]
+    async fn the_event_log_keeps_its_identity_until_replaced_or_renewed() {
+        let path =
+            std::env::temp_dir().join(format!("borril-log-{}.db", uuid::Uuid::new_v4().simple()));
+        let first = SqliteStore::open_file(&path).unwrap();
+        let id = first.event_log_id().await.unwrap();
+        assert_eq!(id.len(), 32);
+        drop(first);
+        let reopened = SqliteStore::open_file(&path).unwrap();
+        assert_eq!(reopened.event_log_id().await.unwrap(), id);
+        let renewed = reopened.renew_event_log_id().await.unwrap();
+        assert_ne!(renewed, id);
+        assert_eq!(reopened.event_log_id().await.unwrap(), renewed);
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
+
+        let a = SqliteStore::open_in_memory().unwrap();
+        let b = SqliteStore::open_in_memory().unwrap();
+        assert_ne!(
+            a.event_log_id().await.unwrap(),
+            b.event_log_id().await.unwrap()
+        );
     }
 }

@@ -332,6 +332,70 @@ class TestProactiveReconnect(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(proc.wait(), timeout=5.0)
             await mock_llm.stop()
 
+    async def test_a_daemon_with_a_new_store_resets_the_cursors(self) -> None:
+        revoked = (401, "Unauthorized", '{"error":{"message":"key revoked"}}')
+        mock_llm = MockSseServer([revoked, revoked, revoked])
+        await mock_llm.start()
+        sock = Path(tempfile.gettempdir()) / f"borril_pro_{uuid.uuid4().hex}.sock"
+        proc = await spawn_borrild(sock)
+        try:
+            agent = Agent(
+                model="anthropic_mock/claude-sonnet-5-5",
+                name="restarted",
+                socket=sock,
+                provider=ProviderSpec(
+                    id="anthropic_mock",
+                    kind="anthropic",
+                    base_url=mock_llm.base_url,
+                    api_key="sk-mock",
+                ),
+                time=TimeSettings(proactive=Proactive(instructions="Check in.")),
+            )
+            events: list[ProactiveEvent] = []
+            agent.on_proactive(events.append)
+            async with agent:
+                client = agent.client
+                session = agent.session("ana")
+                for _ in range(2):
+                    self.assertEqual(
+                        (await session.check_proactive())["outcome"], "failed"
+                    )
+                for _ in range(200):
+                    if len(events) >= 2:
+                        break
+                    await asyncio.sleep(0.025)
+                self.assertEqual([e.kind for e in events], ["check_failed"] * 2)
+                old_log = events[1].data["event_log"]
+
+                old_boot = client.daemon_boot_id
+                client.max_reconnect_attempts = 30
+                proc.send_signal(signal.SIGTERM)
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+                proc = await spawn_borrild(sock)
+
+                async def reconnected() -> None:
+                    while client.daemon_boot_id == old_boot:
+                        await asyncio.sleep(0.02)
+
+                await asyncio.wait_for(reconnected(), timeout=10)
+                again = await session.check_proactive()
+                self.assertEqual(again["outcome"], "failed")
+                fresh = None
+                for _ in range(200):
+                    if len(events) >= 3:
+                        fresh = events[2]
+                        break
+                    await asyncio.sleep(0.025)
+                assert fresh is not None, "the new store's event was dropped"
+                assert fresh.cursor is not None and events[1].cursor is not None
+                self.assertLessEqual(fresh.cursor, events[1].cursor)
+                self.assertNotEqual(fresh.data["event_log"], old_log)
+                self.assertEqual(fresh.data["check_id"], again["check_id"])
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+            await mock_llm.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

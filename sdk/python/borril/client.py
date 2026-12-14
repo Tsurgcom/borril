@@ -280,6 +280,7 @@ class BorrilClient:
         self._proactive_handlers: dict[str, list[ProactiveCallback]] = {}
         self._active_proactive: set[asyncio.Task[None]] = set()
         self._proactive_cursors: dict[str, int] = {}
+        self._event_log: Optional[str] = None
         self._unclaimed_proactive: dict[str, deque[ProactiveEvent]] = {}
         self._reply_handlers: dict[str, list[ReplyCallback]] = {}
         self._unclaimed_replies: dict[str, deque[Reply]] = {}
@@ -690,7 +691,9 @@ class BorrilClient:
         }
         if self.role == "host" and self._proactive_cursors:
             hello_params["proactive_cursors"] = dict(self._proactive_cursors)
+            hello_params["event_log"] = self._event_log
         hello = await self._rpc("host.hello", hello_params)
+        self._adopt_event_log(hello.get("event_log"))
         self.daemon_boot_id = hello.get("daemon_boot_id")
         self.conn_id = hello.get("conn_id")
         self.reaped_orphans = list(hello.get("reaped_orphans", []))
@@ -2052,7 +2055,10 @@ class BorrilClient:
         arrive once it registers the template. Events that arrive before the
         template's first callback is registered are passed to that callback.
         After a reconnect the client asks for the events it missed, and each
-        event reaches the callbacks once.
+        event reaches the callbacks once. If the daemon came back with another
+        store, such as a new in-memory one or one restored from a backup, the
+        client starts over with that store's events. A failed check that the
+        daemon could not store arrives without a `cursor`.
 
         Args:
             template_id: Template whose proactive turns to receive.
@@ -2085,6 +2091,7 @@ class BorrilClient:
 
     def _dispatch_proactive(self, method: str, params: dict[str, Any]) -> None:
         template_id = str(params.get("template_id", ""))
+        self._adopt_event_log(params.get("event_log"))
         cursor = params.get("cursor")
         if isinstance(cursor, int):
             if cursor <= self._proactive_cursors.get(template_id, 0):
@@ -2094,6 +2101,11 @@ class BorrilClient:
             self._dispatch_reply(Reply.from_wire(method, params))
         if method.startswith("proactive."):
             self._dispatch_proactive_event(ProactiveEvent.from_wire(method, params))
+
+    def _adopt_event_log(self, event_log: Any) -> None:
+        if isinstance(event_log, str) and event_log != self._event_log:
+            self._proactive_cursors.clear()
+            self._event_log = event_log
 
     def _dispatch_reply(self, reply: Reply) -> None:
         callbacks = list(self._reply_handlers.get(reply.template_id, []))

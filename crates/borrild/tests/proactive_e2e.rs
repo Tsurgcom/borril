@@ -263,7 +263,17 @@ async fn proactive_turns_and_failures_reach_the_host_that_registered_the_templat
     let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;
 }
 
-async fn connect(sock: &std::path::Path, cursors: Value) -> Host {
+async fn connect(sock: &std::path::Path, cursors: Value, event_log: Value) -> (Host, String) {
+    connect_as(sock, "late-host", "buddy", cursors, event_log).await
+}
+
+async fn connect_as(
+    sock: &std::path::Path,
+    host_id: &str,
+    template_id: &str,
+    cursors: Value,
+    event_log: Value,
+) -> (Host, String) {
     let (reader, writer) = UnixStream::connect(sock).await.unwrap().into_split();
     let mut host = Host {
         reader,
@@ -271,28 +281,54 @@ async fn connect(sock: &std::path::Path, cursors: Value) -> Host {
         next_id: 0,
         notifications: VecDeque::new(),
     };
-    host.call(
-        "host.hello",
-        json!({
-            "protocol_version": "0.3",
-            "host_id": "late-host",
-            "role": "host",
-            "proactive_cursors": cursors,
-        }),
-    )
-    .await
-    .unwrap();
+    let hello = host
+        .call(
+            "host.hello",
+            json!({
+                "protocol_version": "0.3",
+                "host_id": host_id,
+                "takeover": true,
+                "role": "host",
+                "proactive_cursors": cursors,
+                "event_log": event_log,
+            }),
+        )
+        .await
+        .unwrap();
     host.call(
         "template.upsert",
         json!({
-            "id": "buddy",
+            "id": template_id,
             "model": "scripted/m1",
-            "time": { "proactive": { "instructions": "Check in." } },
+            "time": { "proactive": { "every_ms": 3_600_000, "instructions": "Check in." } },
         }),
     )
     .await
     .unwrap();
-    host
+    (host, hello["event_log"].as_str().unwrap().to_string())
+}
+
+async fn start_daemon(rt: BorrilRuntime) -> (std::path::PathBuf, CancellationToken) {
+    let sock = std::env::temp_dir().join(format!("borrild_pro_{}.sock", Uuid::new_v4().simple()));
+    let shutdown = CancellationToken::new();
+    tokio::spawn({
+        let sock = sock.clone();
+        let shutdown = shutdown.clone();
+        async move { borrild::run_daemon(rt, &sock, shutdown).await.unwrap() }
+    });
+    for _ in 0..80 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    (sock, shutdown)
+}
+
+fn revoked() -> Vec<ProviderEvent> {
+    vec![ProviderEvent::Error(ProviderError::AuthFatal {
+        detail: "key revoked".into(),
+    })]
 }
 
 async fn leave_a_proactive_turn_interrupted(store: &SqliteStore, id: &InstanceId) {
@@ -350,34 +386,20 @@ async fn stored_proactive_events_wait_for_a_host_and_replay_after_a_reconnect() 
     leave_a_proactive_turn_interrupted(&store, &InstanceId::new("buddy", "u0")).await;
     let provider = Arc::new(ScriptedProvider::new(
         "scripted",
-        vec![vec![ProviderEvent::Error(ProviderError::AuthFatal {
-            detail: "key revoked".into(),
-        })]],
+        vec![revoked(), revoked()],
     ));
     let rt = BorrilRuntime::new(store, OutputHygiene::default());
     rt.register_provider(provider).await;
     let checker = rt.clone();
+    let (sock, shutdown) = start_daemon(rt).await;
 
-    let sock = std::env::temp_dir().join(format!("borrild_pro_{}.sock", Uuid::new_v4().simple()));
-    let shutdown = CancellationToken::new();
-    let daemon = tokio::spawn({
-        let sock = sock.clone();
-        let shutdown = shutdown.clone();
-        async move { borrild::run_daemon(rt, &sock, shutdown).await.unwrap() }
-    });
-    for _ in 0..80 {
-        if sock.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    let mut first = connect(&sock, json!({})).await;
+    let (mut first, event_log) = connect(&sock, json!({}), Value::Null).await;
     let recovered = first.notification("proactive.turn_finished").await;
     assert_eq!(recovered["key"], "u0");
     assert_eq!(recovered["turn_id"], "turn_proactive_interrupted");
     assert_eq!(recovered["outcome"], "failed");
     assert_eq!(recovered["proactive"], true);
+    assert_eq!(recovered["event_log"], event_log.as_str());
     let recovered_cursor = recovered["cursor"].as_u64().unwrap();
     drop(first);
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -392,7 +414,7 @@ async fn stored_proactive_events_wait_for_a_host_and_replay_after_a_reconnect() 
         borril_runtime::ProactiveOutcome::Failed { .. }
     ));
 
-    let mut late = connect(&sock, json!({})).await;
+    let (mut late, _) = connect(&sock, json!({}), Value::Null).await;
     let note = late.notification("proactive.check_failed").await;
     assert_eq!(note["key"], "u1");
     assert!(note["error"].as_str().unwrap().contains("key revoked"));
@@ -406,7 +428,13 @@ async fn stored_proactive_events_wait_for_a_host_and_replay_after_a_reconnect() 
     drop(late);
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    let mut back = connect(&sock, json!({ "buddy": recovered_cursor })).await;
+    let (mut back, same_log) = connect(
+        &sock,
+        json!({ "buddy": recovered_cursor }),
+        json!(event_log),
+    )
+    .await;
+    assert_eq!(same_log, event_log);
     let replayed = back.notification("proactive.check_failed").await;
     assert_eq!(replayed["cursor"], failed_cursor);
     assert_eq!(replayed["check_id"], note["check_id"]);
@@ -415,7 +443,175 @@ async fn stored_proactive_events_wait_for_a_host_and_replay_after_a_reconnect() 
             .iter()
             .all(|(method, _)| method != "proactive.turn_finished")
     );
+    drop(back);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (mut other_log, _) = connect(
+        &sock,
+        json!({ "buddy": recovered_cursor }),
+        json!("another-store"),
+    )
+    .await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            other_log.notification("proactive.check_failed"),
+        )
+        .await
+        .is_err(),
+        "cursors from another event log must not rewind delivery"
+    );
+    drop(other_log);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (mut rolled_back, renewed) = connect(
+        &sock,
+        json!({ "buddy": failed_cursor + 1_000 }),
+        json!(event_log),
+    )
+    .await;
+    assert_ne!(renewed, event_log);
+    let failed = checker
+        .session("buddy", "u2")
+        .check_proactive()
+        .await
+        .unwrap();
+    assert!(matches!(
+        failed,
+        borril_runtime::ProactiveOutcome::Failed {
+            check_id: Some(_),
+            ..
+        }
+    ));
+    let fresh = rolled_back.notification("proactive.check_failed").await;
+    assert_eq!(fresh["key"], "u2");
+    assert!(fresh["cursor"].as_u64().unwrap() > failed_cursor);
+    assert_eq!(fresh["event_log"], renewed.as_str());
+    assert!(
+        rolled_back
+            .notifications
+            .iter()
+            .all(|(_, params)| params["key"] != "u1")
+    );
 
     shutdown.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;
+}
+
+#[tokio::test]
+async fn a_stalled_host_does_not_hold_up_other_hosts() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let flooded = InstanceId::new("alpha", "u0");
+    let now = now_ms();
+    store
+        .enqueue_mailbox(
+            &flooded,
+            &Envelope {
+                turn_id: "seed".into(),
+                port_id: "main".into(),
+                sender: SenderRef::Host,
+                payload: json!({"text": "hi"}),
+                attachments: Vec::new(),
+                host_truth: None,
+                timestamp_ms: now,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let lease = store
+        .claim_and_hydrate(&flooded, "previous-boot", 60_000, now)
+        .await
+        .unwrap();
+    let failures: Vec<_> = (0..3_000)
+        .map(|n| borril_kernel::HostEvent::ProactiveCheckFailed {
+            check_id: format!("proactive_check_{n}"),
+            error: "x".repeat(4_096),
+        })
+        .collect();
+    store
+        .append_frame_fenced(&flooded, lease.fence, &[], &failures, None, 60_000, now)
+        .await
+        .unwrap();
+    store
+        .renew_lease_fenced(&flooded, lease.fence, now - 1, now)
+        .await
+        .unwrap();
+    let provider = Arc::new(ScriptedProvider::new("scripted", vec![revoked()]));
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(provider).await;
+    let checker = rt.clone();
+    let (sock, shutdown) = start_daemon(rt).await;
+
+    let (_stalled, event_log) = connect_as(&sock, "stalled", "alpha", json!({}), Value::Null).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (mut healthy, _) = tokio::time::timeout(
+        Duration::from_secs(3),
+        connect_as(
+            &sock,
+            "healthy",
+            "buddy",
+            json!({ "buddy": 0, "alpha": 0 }),
+            json!(event_log),
+        ),
+    )
+    .await
+    .expect("a host connects while another host is stalled");
+    let failed = checker
+        .session("buddy", "u1")
+        .check_proactive()
+        .await
+        .unwrap();
+    assert!(matches!(
+        failed,
+        borril_runtime::ProactiveOutcome::Failed { .. }
+    ));
+    let note = tokio::time::timeout(
+        Duration::from_secs(3),
+        healthy.notification("proactive.check_failed"),
+    )
+    .await
+    .expect("the healthy host's event is not held up by the stalled host");
+    assert_eq!(note["key"], "u1");
+
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_failure_that_cannot_be_stored_reaches_the_host_live() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let ghost = InstanceId::new("buddy", "ghost");
+    let now = now_ms();
+    store
+        .arm_schedule(&borril_runtime::Schedule {
+            schedule_id: format!("proactive:{}", ghost.canonical()),
+            instance_id: ghost.canonical(),
+            kind: borril_runtime::ScheduleKind::Every,
+            next_fire_at_ms: Some(now),
+            interval_ms: Some(3_600_000),
+            port_id: "main".into(),
+            message: json!({ "proactive": true }),
+            created_by: borril_runtime::ScheduleCreator::Host,
+            fire_count: 0,
+            last_dispatch_id: None,
+            cancelled_at_ms: None,
+            created_at_ms: now,
+        })
+        .await
+        .unwrap();
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(Arc::new(ScriptedProvider::new("scripted", Vec::new())))
+        .await;
+    let sweeper = rt.clone();
+    let (sock, shutdown) = start_daemon(rt).await;
+    let (mut host, _) = connect(&sock, json!({}), Value::Null).await;
+
+    sweeper.sweep_schedules_at(now + 1).await;
+    let note = host.notification("proactive.check_failed").await;
+    assert_eq!(note["key"], "ghost");
+    assert_eq!(note["proactive"], true);
+    assert!(note.get("cursor").is_none());
+    assert!(note.get("check_id").is_none());
+    assert!(sweeper.inspect(&ghost).await.unwrap().is_none());
+
+    shutdown.cancel();
 }
