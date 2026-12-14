@@ -35,7 +35,7 @@ pub use state::{
     PendingToolCall, ResumePoint, StreamState, SuspendedSnapshot, ToolCallResult, ToolCallSlot,
     TurnPhase, TurnState, apply_host_truth_diff,
 };
-pub use step::step;
+pub use step::{JUDGE_INTERACTION_KIND, step};
 pub use time::{
     ActiveHours, ClockTime, DEFAULT_PROACTIVE_MAX_PER_DAY, MIN_PROACTIVE_INTERVAL,
     ProactiveSettings, TimeSettings, ZoneOffset, render_budget_note, render_message_stamp,

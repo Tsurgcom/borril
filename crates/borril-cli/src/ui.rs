@@ -805,6 +805,22 @@ impl<W: Write> Ui<W> {
                     );
                 }
             }
+            AgentEvent::ToolJudged {
+                tool_name,
+                decision,
+                ..
+            } => {
+                self.flush_partial();
+                self.say(
+                    format!(
+                        "⚖ {} {:?}: {}",
+                        clean_line(&tool_name),
+                        decision.verdict,
+                        clean_line(&decision.reason)
+                    ),
+                    Tone::Dim,
+                );
+            }
             AgentEvent::Retrying {
                 attempt, reason, ..
             } => {

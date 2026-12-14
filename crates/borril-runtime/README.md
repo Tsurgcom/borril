@@ -83,7 +83,7 @@ A tool is a name and an async function of its arguments, built with `tool_fn`.
   `ToolError::fatal` ends the turn.
 - `ToolCx` carries the call id, a cancellation token and a progress sink.
 - Tools are read-only, trusted and run without approval by default. Change that with
-  `.mutating()`, `.keyed(key)`, `.approval(ApprovalPolicy::Always)`, `.untrusted()`,
+  `.mutating()`, `.keyed(key)`, `.permission(Permission::Ask)`, `.untrusted()`,
   `.deferred()` or `.speculative_safe()`.
 
 ```rust
@@ -108,7 +108,7 @@ let agent = AgentDef::new("on_call")
     .with_tool(
         tool_fn("rollback", rollback)
             .mutating()
-            .approval(ApprovalPolicy::Always),
+            .permission(Permission::Ask),
     );
 ```
 

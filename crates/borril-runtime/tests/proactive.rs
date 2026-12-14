@@ -744,6 +744,7 @@ async fn recovery_reports_the_proactive_turns_it_ends() {
         host_truth: None,
         timestamp_ms: now,
         preamble: Vec::new(),
+        provenance: Default::default(),
     };
     store.enqueue_mailbox(&id, &envelope, None).await.unwrap();
     let lease = store
@@ -1162,6 +1163,7 @@ async fn gc_keeps_a_fired_one_off_schedule_until_its_turn_leaves_the_mailbox() {
                 host_truth: None,
                 timestamp_ms: now,
                 preamble: Vec::new(),
+                provenance: Default::default(),
             },
             Some(&firing.dispatch_id),
         )

@@ -158,7 +158,7 @@ impl Harness {
         let approve = tool_fn("approve_me", |_: NoArgs, _: ToolCx| async {
             Ok::<_, ToolError>("approved".to_string())
         })
-        .approval(ApprovalPolicy::Always);
+        .permission(Permission::Ask);
         let mut builder = BorrilRuntime::builder()
             .provider(Arc::new(Held(calls.clone())))
             .agent(

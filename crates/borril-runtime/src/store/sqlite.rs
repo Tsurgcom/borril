@@ -11,7 +11,8 @@ use crate::store::{
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges,
-    HostEvent, InstanceId, SteerMessage, SuspendedSnapshot, TokenUsage, TurnOutcome,
+    HostEvent, InstanceId, JUDGE_INTERACTION_KIND, PermissionMode, SteerMessage, SuspendedSnapshot,
+    TokenUsage, TurnOutcome,
 };
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, TransactionBehavior, params, types::Value as SqlVal,
@@ -20,7 +21,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub(super) const SCHEMA_VERSION: i32 = 15;
+pub(super) const SCHEMA_VERSION: i32 = 16;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -59,6 +60,8 @@ CREATE TABLE IF NOT EXISTS instances (
     idle_compaction_use_fallback  INTEGER NOT NULL DEFAULT 0,
     timezone                TEXT,
     last_message_at_ms      INTEGER,
+    permission_mode         TEXT,
+    taint_cleared_through_seq INTEGER NOT NULL DEFAULT 0,
     updated_at_ms           INTEGER NOT NULL
 );
 
@@ -650,6 +653,16 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         tx.execute_batch(PENDING_STEERS_SQL).map_err(map_sql_err)?;
     }
 
+    if current_version < 16 {
+        add_column_if_missing(&tx, "instances", "permission_mode", "TEXT")?;
+        add_column_if_missing(
+            &tx,
+            "instances",
+            "taint_cleared_through_seq",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(map_sql_err)?;
 
@@ -1200,10 +1213,12 @@ pub(super) fn event_turn_id(ev: &HostEvent) -> &str {
         | HostEvent::StreamReset { turn_id, .. }
         | HostEvent::ToolStarted { turn_id, .. }
         | HostEvent::ToolFinished { turn_id, .. }
+        | HostEvent::ToolSettled { turn_id, .. }
         | HostEvent::SubagentProgress { turn_id, .. }
         | HostEvent::GateRetrying { turn_id, .. }
         | HostEvent::TurnSuspended { turn_id, .. }
         | HostEvent::TurnFinished { turn_id, .. }
+        | HostEvent::ToolJudged { turn_id, .. }
         | HostEvent::ProactiveCheckFailed {
             check_id: turn_id, ..
         } => turn_id.as_str(),
@@ -1233,7 +1248,7 @@ fn insert_outbox_events(
 }
 
 pub(super) const MODEL_CALL_EVENTS: &str =
-    "('model_call', 'subagent_model_call', 'proactive_check')";
+    "('model_call', 'subagent_model_call', 'proactive_check', 'judge_call')";
 
 fn query_last_model_call(
     conn: &Connection,
@@ -1340,11 +1355,15 @@ fn load_inspection_for_row(
         next_event_seq,
     } = row;
     let core_profile: CoreProfile = serde_json::from_str(&profile_json)?;
-    let suspended_interaction = match suspended_json {
+    let interaction = match suspended_json {
         Some(raw) => serde_json::from_str::<SuspendedSnapshot>(&raw)
             .ok()
             .map(|s| s.interaction),
         None => None,
+    };
+    let (suspended_interaction, awaiting_judge) = match interaction {
+        Some(i) if i.kind == JUDGE_INTERACTION_KIND => (None, Some(i)),
+        other => (other, None),
     };
     let mailbox_queued: u64 = conn
         .query_row(
@@ -1380,15 +1399,18 @@ fn load_inspection_for_row(
         Some((root, _)) => Some(query_instance_metrics(conn, &id_str, Some(root))?),
         None => None,
     };
-    let (idle_compaction_due_at_ms, idle_compaction_cache_expires_at_ms): (
+    let (idle_compaction_due_at_ms, idle_compaction_cache_expires_at_ms, tainted, permission_mode): (
         Option<i64>,
         Option<i64>,
+        bool,
+        Option<String>,
     ) = conn
         .query_row(
-            "SELECT idle_compaction_due_at_ms, idle_compaction_cache_expires_at_ms
+            "SELECT idle_compaction_due_at_ms, idle_compaction_cache_expires_at_ms, tainted,
+                    permission_mode
              FROM instances WHERE instance_id = ?1",
             params![id_str],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .map_err(map_sql_err)?;
 
@@ -1418,7 +1440,21 @@ fn load_inspection_for_row(
         last_model_call_at_ms: last_call.map(|(_, at)| at),
         prompt_cache_expires_at_ms: None,
         context: None,
+        tainted,
+        permission_mode: permission_mode.as_deref().and_then(parse_permission_mode),
+        awaiting_judge,
     })
+}
+
+fn parse_permission_mode(raw: &str) -> Option<PermissionMode> {
+    serde_json::from_value(Value::String(raw.to_string())).ok()
+}
+
+fn permission_mode_text(mode: PermissionMode) -> String {
+    match serde_json::to_value(mode) {
+        Ok(Value::String(text)) => text,
+        _ => String::new(),
+    }
 }
 
 #[async_trait]
@@ -1498,7 +1534,8 @@ impl BorrilStore for SqliteStore {
                     "SELECT template_id, fence, history_version, checkpoint_seq, compaction_summary,
                             host_truth_baseline, core_profile_json, suspended_state_json,
                             tainted, core_profile_baseline_json, thinking_floor_seq,
-                            last_active_at_ms, timezone, last_message_at_ms
+                            last_active_at_ms, timezone, last_message_at_ms,
+                            permission_mode, taint_cleared_through_seq
                      FROM instances WHERE instance_id = ?1",
                     params![id_str],
                     |r| {
@@ -1519,6 +1556,8 @@ impl BorrilStore for SqliteStore {
                             r.get::<_, i64>(11)? as u64,
                             r.get::<_, Option<String>>(12)?,
                             r.get::<_, Option<i64>>(13)?.map(|v| v as u64),
+                            r.get::<_, Option<String>>(14)?,
+                            r.get::<_, i64>(15)? as u64,
                         ))
                     },
                 )
@@ -1541,6 +1580,8 @@ impl BorrilStore for SqliteStore {
                 last_active_at_ms,
                 timezone,
                 last_message_at_ms,
+                permission_mode,
+                taint_cleared_through_seq,
             ) = row;
 
             let mut stmt = tx
@@ -1605,6 +1646,8 @@ impl BorrilStore for SqliteStore {
                 tainted,
                 timezone,
                 last_message_at_ms,
+                permission_mode: permission_mode.as_deref().and_then(parse_permission_mode),
+                taint_cleared_through_seq,
             })
         })
         .await
@@ -1965,6 +2008,34 @@ impl BorrilStore for SqliteStore {
                 },
                 now_ms,
             )?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn persist_judge_wait_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        snapshot: &SuspendedSnapshot,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let snap_json = serde_json::to_string(snapshot)?;
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
+            tx.execute(
+                "UPDATE instances
+                 SET suspended_state_json = ?2,
+                     updated_at_ms = ?3
+                 WHERE instance_id = ?1 AND fence = ?4 AND lifecycle = 'active'",
+                params![id_str, snap_json, now_ms as i64, expected_fence as i64],
+            )
+            .map_err(map_sql_err)?;
             tx.commit().map_err(map_sql_err)?;
             Ok(())
         })
@@ -3310,6 +3381,65 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
+    async fn clear_instance_taint_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
+            tx.execute(
+                "UPDATE instances
+                 SET tainted = 0,
+                     taint_cleared_through_seq = next_frame_seq - 1,
+                     updated_at_ms = ?2
+                 WHERE instance_id = ?1 AND fence = ?3 AND lifecycle = 'active'",
+                params![id_str, now_ms as i64, expected_fence as i64],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn set_instance_permission_mode(
+        &self,
+        instance_id: &InstanceId,
+        mode: Option<PermissionMode>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let template_id = instance_id.template_id.clone();
+        let mode = mode.map(permission_mode_text);
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO instances
+                 (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'hibernated', 0, ?3, ?3)",
+                params![id_str, template_id, now_ms as i64],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE instances SET permission_mode = ?2, updated_at_ms = ?3
+                 WHERE instance_id = ?1",
+                params![id_str, mode, now_ms as i64],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn arm_idle_compaction_fenced(
         &self,
         instance_id: &InstanceId,
@@ -4468,6 +4598,7 @@ mod tests {
             host_truth: None,
             timestamp_ms: ts,
             preamble: Vec::new(),
+            provenance: Default::default(),
         }
     }
 
@@ -4765,6 +4896,7 @@ mod tests {
             host_truth: None,
             timestamp_ms: 1,
             preamble: Vec::new(),
+            provenance: Default::default(),
         };
         store.enqueue_mailbox(&id, &envelope, None).await.unwrap();
         store
@@ -4817,6 +4949,7 @@ mod tests {
             host_truth: None,
             timestamp_ms: 1,
             preamble: Vec::new(),
+            provenance: Default::default(),
         };
         store
             .enqueue_mailbox(&id, &envelope, Some("k1"))

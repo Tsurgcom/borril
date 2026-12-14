@@ -8,6 +8,8 @@ use crate::hooks::{
     AfterCompactInput, BeforeCompactDecision, BeforeCompactInput, BeforeProviderRequestInput,
     HookHandler, OnYieldDecision, OnYieldInput,
 };
+use crate::judge::launch_judge;
+use crate::permissions::TemplatePermissions;
 use crate::policy::{PinnedTools, ToolPolicies, stricter_concurrency, tool_policies};
 use crate::proactive::{
     FailureReply, ProactivePrep, ProactiveReply, ProactiveRequest, check_instruction,
@@ -22,15 +24,16 @@ use crate::telemetry::{
 };
 use crate::tools::{
     OutputHygiene, ScopedToolRegistry, ToolBatchOptions, VerifierGateHandler,
-    execute_tool_batch_with_options, run_cancellable_tool_with_timeout,
+    execute_tool_batch_with_options, review_tool_calls, run_cancellable_tool_with_timeout,
 };
-use crate::typed_tool::{ApprovalPolicy, extract_fatal_tool_error};
+use crate::typed_tool::{Permission, extract_fatal_tool_error};
 use borril_kernel::{
     BackgroundCompaction, CancelReason, CancelScope, CompactionReason, ConcurrencyClass,
     ContextFragment, Effect, EntryMetadata, Envelope, ExecutionTreeBudget, FailureCode,
     FragmentKind, FragmentRole, FrameEntryKind, FrameLog, HeadMoveRefusal, HeadMoveReport,
-    HostEvent, InstanceId, InstanceState, KernelEvent, LifecycleState, ModelError, ModelResponse,
-    PendingToolCall, ProjectedRequest, ReasoningBlock, ReasoningEffort, ResumeDecision,
+    HostEvent, InstanceId, InstanceState, JUDGE_INTERACTION_KIND, JudgeRequest, KernelEvent,
+    LifecycleState, ModelError, ModelRef, ModelResponse, PendingToolCall, PermissionMode,
+    PermissionSettings, ProjectedRequest, ReasoningBlock, ReasoningEffort, ResumeDecision,
     SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage, ToolExecutionOutcome,
     TurnOutcome, TurnPhase, ZoneOffset, project_request,
 };
@@ -449,6 +452,8 @@ impl HeadMoveSnapshot {
         state.background_compaction = self.background_compaction;
     }
 }
+
+pub(crate) type ClearTaintReply = Arc<StdMutex<Option<oneshot::Sender<Result<(), StoreError>>>>>;
 pub(crate) type CompactReply =
     Arc<StdMutex<Option<oneshot::Sender<Result<CompactionReport, String>>>>>;
 
@@ -506,6 +511,10 @@ pub enum ActorCommand {
         reply: oneshot::Sender<WarmForkSnapshot>,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
+    ClearTaint {
+        reply: ClearTaintReply,
+        _residency_guard: OwnedRwLockReadGuard<()>,
+    },
     RecordProactiveFailure {
         check_id: String,
         error: String,
@@ -555,6 +564,7 @@ pub struct ResidentEntry {
     pub(crate) context_usage: ContextUsageSlot,
     pub(crate) template: Arc<TemplateSpec>,
     pub(crate) timezone: Arc<StdMutex<Option<String>>>,
+    pub(crate) permission_mode: Arc<StdMutex<Option<PermissionMode>>>,
     pub(crate) template_generation: u64,
     pub(crate) pinned_tools: PinnedTools,
     pub(crate) stopped: CancellationToken,
@@ -595,6 +605,7 @@ pub struct ActorHandles {
     pub config: Arc<StdMutex<RuntimeConfig>>,
     pub(crate) runtime: Weak<RuntimeInner>,
     pub(crate) timezone: Arc<StdMutex<Option<String>>>,
+    pub(crate) permission_mode: Arc<StdMutex<Option<PermissionMode>>>,
 }
 
 impl ActorHandles {
@@ -619,6 +630,127 @@ async fn refresh_tool_policies(
     {
         step_tools(state, handles, exec).await;
     }
+}
+
+async fn refresh_permissions(
+    state: &mut InstanceState,
+    handles: &ActorHandles,
+    policies: &ToolPolicies,
+) {
+    let rt = handles.runtime.upgrade();
+    let template = rt
+        .as_ref()
+        .map(|rt| rt.template_permissions(&state.template.id))
+        .unwrap_or_default();
+    let own = *handles
+        .permission_mode
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let judge = judge_model(state, &template);
+    let judge_available = match &judge {
+        Some(model) => registered_provider_for_id(&model.provider, handles)
+            .await
+            .is_some(),
+        None => false,
+    };
+    state.permissions = PermissionSettings {
+        mode: own.unwrap_or(template.mode),
+        tools: policies
+            .permissions
+            .iter()
+            .map(|(name, permission)| (name.clone(), *permission))
+            .collect(),
+        session_grants: rt
+            .map(|rt| policies.granted(&rt.session_grants_for(&state.id)))
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        judge_available,
+        review_calls: handles.hooks.snapshot().await.is_some(),
+    };
+}
+
+pub(crate) const PERMISSION_CHANGED: &str =
+    "Not run: this tool's permission changed while the call waited to run. Call it again.";
+
+pub(crate) fn recheck_permissions(
+    settings: &PermissionSettings,
+    calls: Vec<borril_kernel::ExecutableToolCall>,
+    tainted: bool,
+) -> (Vec<borril_kernel::ExecutableToolCall>, Vec<String>) {
+    let mut run = Vec::with_capacity(calls.len());
+    let mut refused = Vec::new();
+    for call in calls {
+        let decision = borril_kernel::decide(
+            settings,
+            &call.tool_name,
+            call.concurrency.is_mutating(),
+            tainted,
+            call.approved,
+        );
+        match decision {
+            borril_kernel::Decision::Run | borril_kernel::Decision::RunApproved => run.push(call),
+            _ => refused.push(call.call_id),
+        }
+    }
+    (run, refused)
+}
+
+pub(crate) fn refuse_calls(batch_id: u64, refused: Vec<String>, tx: mpsc::Sender<KernelEvent>) {
+    if refused.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        for call_id in refused {
+            let _ = tx
+                .send(KernelEvent::ToolCallFinished {
+                    batch_id,
+                    call_id,
+                    outcome: ToolExecutionOutcome::Error {
+                        message: PERMISSION_CHANGED.into(),
+                    },
+                    now_ms: now_epoch_ms(),
+                })
+                .await;
+        }
+    });
+}
+
+pub(crate) fn judge_model(
+    state: &InstanceState,
+    template: &TemplatePermissions,
+) -> Option<ModelRef> {
+    template
+        .judge
+        .clone()
+        .or_else(|| state.template.model_policy.utility.clone())
+}
+
+async fn spawn_judge(
+    state: &InstanceState,
+    handles: &ActorHandles,
+    request: JudgeRequest,
+    tx: mpsc::Sender<KernelEvent>,
+) {
+    let template = handles
+        .runtime
+        .upgrade()
+        .map(|rt| rt.template_permissions(&state.template.id))
+        .unwrap_or_default();
+    let judge = match judge_model(state, &template) {
+        Some(model) => registered_provider_for_id(&model.provider, handles)
+            .await
+            .map(|provider| (provider, model)),
+        None => None,
+    };
+    launch_judge(
+        judge,
+        handles.store.clone(),
+        handles.pricing.clone(),
+        state.id.canonical(),
+        request,
+        tx,
+    );
 }
 
 async fn step_tools(
@@ -647,6 +779,7 @@ async fn step_tools(
     };
     let policies = Arc::new(policies);
     state.template = policies.template.clone();
+    refresh_permissions(state, handles, &policies).await;
     exec.tool_policies = Some((generation, policies.clone()));
     (registry, policies)
 }
@@ -712,6 +845,7 @@ pub fn build_instance_state(
     }
     state.frame = FrameLog::from_persisted(hydrated.frame_entries);
     state.last_message_at_ms = hydrated.last_message_at_ms;
+    state.taint_cleared_through_seq = hydrated.taint_cleared_through_seq;
     state
 }
 
@@ -1078,11 +1212,18 @@ async fn run_instance_actor_inner(
     let (internal_tx, mut internal_rx) = mpsc::channel::<ActorInternalEvent>(64);
     let (kernel_bridge_tx, mut kernel_bridge_rx) = mpsc::channel::<KernelEvent>(64);
     let mut exec = ActorExecutionState::new(
-        initially_tainted
-            || state.tainted
-            || state.frame.entries().iter().any(|e| e.metadata.tainted),
+        initially_tainted || state.tainted || state.frame_holds_uncleared_taint(),
     );
     state.tainted = exec.instance_tainted;
+    if state
+        .suspended
+        .as_ref()
+        .is_some_and(|s| s.interaction.kind == JUDGE_INTERACTION_KIND)
+    {
+        let _ = kernel_bridge_tx.try_send(KernelEvent::JudgeRecovery {
+            now_ms: now_epoch_ms(),
+        });
+    }
     exec.last_model_call_ms = last_active_at_ms;
     let primary_ctx_window = handles
         .provider
@@ -2352,6 +2493,21 @@ async fn handle_actor_command(
             }
             false
         }
+        ActorCommand::ClearTaint { reply, .. } => {
+            let result = handles
+                .store
+                .clear_instance_taint_fenced(&state.id, state.fence, now_epoch_ms())
+                .await;
+            if result.is_ok() {
+                state.clear_taint();
+                exec.instance_tainted = false;
+                sync_live_turn(state, &handles.live_turn, exec.turn_started_ms);
+            }
+            if let Some(sender) = reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = sender.send(result);
+            }
+            false
+        }
         ActorCommand::SnapshotForWarmFork { reply, .. } => {
             let _ = reply.send(WarmForkSnapshot {
                 frame: state.frame.clone(),
@@ -2497,6 +2653,7 @@ fn sync_live_turn(
             TurnPhase::CallingModel { .. } => "calling_model".into(),
             TurnPhase::BackoffWait { .. } => "backoff_wait".into(),
             TurnPhase::PersistingToolCalls { .. } => "persisting_tool_calls".into(),
+            TurnPhase::ReviewingToolCalls { .. } => "reviewing_tool_calls".into(),
             TurnPhase::ExecutingTools { .. } => "executing_tools".into(),
             TurnPhase::PersistingSuspension { .. } => "persisting_suspension".into(),
             TurnPhase::CheckingPortGate { .. } => "checking_port_gate".into(),
@@ -2584,6 +2741,30 @@ async fn drive_effects(
                 .await;
                 let ack_ev = match res {
                     Ok(()) => KernelEvent::ToolCallsPersisted { batch_id },
+                    Err(StoreError::FenceLost {
+                        expected, observed, ..
+                    }) => KernelEvent::FenceLost { expected, observed },
+                    Err(err) => {
+                        return fail_turn_on_store_error(state, handles, exec, cleanup, &err).await;
+                    }
+                };
+                effects.extend(borril_kernel::step(state, ack_ev));
+            }
+            Effect::PersistSuspension { fence, snapshot }
+                if snapshot.interaction.kind == JUDGE_INTERACTION_KIND =>
+            {
+                let interaction_id = snapshot.interaction.interaction_id.clone();
+                let res = retry_store_op(|| {
+                    handles.store.persist_judge_wait_fenced(
+                        &state.id,
+                        fence,
+                        &snapshot,
+                        now_epoch_ms(),
+                    )
+                })
+                .await;
+                let ack_ev = match res {
+                    Ok(()) => KernelEvent::SuspensionPersisted { interaction_id },
                     Err(StoreError::FenceLost {
                         expected, observed, ..
                     }) => KernelEvent::FenceLost { expected, observed },
@@ -2774,7 +2955,7 @@ async fn drive_effects(
                         .as_ref()
                         .map(|t| t.tainted)
                         .unwrap_or(false)
-                    || state.frame.entries().iter().any(|e| e.metadata.tainted);
+                    || state.frame_holds_uncleared_taint();
                 let turn_port_id = state
                     .active_turn
                     .as_ref()
@@ -3291,7 +3472,7 @@ async fn drive_effects(
                     speculative_dedup: exec.speculative_dedup.clone(),
                     speculative_enabled: cfg.speculative_execution && !turn_tainted,
                     speculative_safe_tools: policies.speculative_safe.clone(),
-                    approval_policies: policies.approvals.clone(),
+                    approval_policies: policies.permissions.clone(),
                     scrub_tags: cfg.scrub_tags,
                     tool_timeout: cfg.tool_timeout,
                     hook_timeout: cfg.hook_timeout,
@@ -3363,6 +3544,27 @@ async fn drive_effects(
                     tokio::spawn(fut);
                 }
             }
+            Effect::ReviewToolCalls { batch_id, calls } => {
+                let hooks = handles.hooks.snapshot().await;
+                let timeout = handles.config_snapshot().hook_timeout;
+                let instance_id = state.id.canonical();
+                let turn_id = state
+                    .active_turn
+                    .as_ref()
+                    .map(|t| t.turn_id.clone())
+                    .unwrap_or_default();
+                let tx = kernel_bridge_tx.clone();
+                tokio::spawn(async move {
+                    let reviews =
+                        review_tool_calls(hooks, instance_id, turn_id, calls, timeout).await;
+                    let _ = tx
+                        .send(KernelEvent::ToolCallsReviewed { batch_id, reviews })
+                        .await;
+                });
+            }
+            Effect::JudgeToolCall { request } => {
+                spawn_judge(state, handles, request, kernel_bridge_tx.clone()).await;
+            }
             Effect::ExecuteToolBatch { batch_id, calls } => {
                 let tool_cancel = CancellationToken::new();
                 exec.active_tool_cancel = Some(tool_cancel.clone());
@@ -3393,19 +3595,14 @@ async fn drive_effects(
                     cancel: tool_cancel,
                 };
                 let (registry, policies) = step_tools(state, handles, exec).await;
-                let session_approved_tools = handles
-                    .runtime
-                    .upgrade()
-                    .map(|rt| policies.granted(&rt.session_grants_for(&state.id)))
-                    .unwrap_or_default();
                 let calls = tighten_calls(calls, &policies);
-                let turn_tainted =
+                let tainted =
                     exec.instance_tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
+                let (calls, refused) = recheck_permissions(&state.permissions, calls, tainted);
+                refuse_calls(batch_id, refused, kernel_bridge_tx.clone());
                 let batch_opts = tool_batch_options(
                     &handles.config_snapshot(),
                     &policies,
-                    session_approved_tools,
-                    turn_tainted,
                     Some(handles.events.clone()),
                     step_index,
                 );
@@ -3517,9 +3714,12 @@ async fn drive_effects(
                 port_id,
                 payload,
             } => {
+                let tainted = exec.instance_tainted
+                    || state.tainted
+                    || state.active_turn.as_ref().is_some_and(|t| t.tainted);
                 if let Some(rt) = handles.runtime.upgrade() {
                     let from = state.id.clone();
-                    rt.spawn_tracked_bus_send(from, target, port_id, payload);
+                    rt.spawn_tracked_bus_send(from, target, port_id, payload, tainted);
                 } else {
                     let env = borril_kernel::Envelope {
                         turn_id: format!("bus_{}", uuid::Uuid::new_v4().simple()),
@@ -3530,6 +3730,10 @@ async fn drive_effects(
                         host_truth: None,
                         timestamp_ms: now_epoch_ms(),
                         preamble: Vec::new(),
+                        provenance: borril_kernel::Provenance {
+                            wake: false,
+                            tainted,
+                        },
                     };
                     let _ = handles.store.enqueue_mailbox(&target, &env, None).await;
                 }
@@ -3697,8 +3901,6 @@ pub(crate) fn tighten_calls(
 pub(crate) fn tool_batch_options(
     cfg: &RuntimeConfig,
     policies: &ToolPolicies,
-    session_approved_tools: HashSet<String>,
-    tainted: bool,
     event_bus: Option<EventBus>,
     step_index: u32,
 ) -> ToolBatchOptions {
@@ -3712,10 +3914,7 @@ pub(crate) fn tool_batch_options(
             .iter()
             .map(|s| (s.name.clone(), s.clone()))
             .collect(),
-        approval_policies: policies.approvals.clone(),
-        session_approved_tools,
         schema_conflicts: policies.schema_conflicts.clone(),
-        tainted,
         event_bus,
         step_index,
     }
@@ -3741,7 +3940,7 @@ impl SpeculativeBatch {
     fn still_safe(&self, call: &borril_kernel::ExecutableToolCall) -> bool {
         call.concurrency.is_speculatively_pipelineable()
             && self.policies.speculative_safe.contains(&call.tool_name)
-            && self.policies.approval(&call.tool_name) == ApprovalPolicy::Never
+            && self.policies.permission(&call.tool_name) == Permission::Allow
     }
 }
 
@@ -3974,7 +4173,7 @@ pub(crate) struct ModelStreamParams {
     pub speculative_dedup: Arc<StdMutex<HashSet<String>>>,
     pub speculative_enabled: bool,
     pub speculative_safe_tools: HashSet<String>,
-    pub approval_policies: HashMap<String, ApprovalPolicy>,
+    pub approval_policies: HashMap<String, Permission>,
     pub scrub_tags: Vec<String>,
     pub tool_timeout: Duration,
     pub hook_timeout: Duration,
@@ -4314,10 +4513,10 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     let policy = approval_policies
                         .get(&name)
                         .copied()
-                        .unwrap_or(ApprovalPolicy::Never);
+                        .unwrap_or(Permission::Allow);
                     if speculative_enabled
                         && !has_hooks
-                        && policy == ApprovalPolicy::Never
+                        && policy == Permission::Allow
                         && name != "spawn_subagent"
                         && speculative_safe_tools.contains(&name)
                         && let Some(spec) = template.tool(&name)
@@ -4430,13 +4629,14 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                         }
                     }
 
-                    tool_calls.push(PendingToolCall {
-                        call_id,
-                        tool_name: name,
-                        args,
-                        approved: false,
-                        args_error: None,
+                    let args_error = template.tool(&name).and_then(|spec| {
+                        crate::schema::validate_json_schema(&spec.params_schema, &args)
+                            .err()
+                            .map(|errs| crate::schema::format_validation_error(&name, &errs, &args))
                     });
+                    let mut call = PendingToolCall::new(call_id, name, args);
+                    call.args_error = args_error;
+                    tool_calls.push(call);
                 }
                 ProviderEvent::Usage(u) => usage = u,
                 ProviderEvent::Completed {

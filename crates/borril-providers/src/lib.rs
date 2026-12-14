@@ -153,6 +153,26 @@ pub struct ProviderRequestOverrides {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
+    /// What the runtime sends the request for. Adapters send every purpose the same way.
+    #[serde(default, skip_serializing_if = "RequestPurpose::is_conversation")]
+    pub purpose: RequestPurpose,
+}
+
+/// What a model request is for, so test providers can answer each kind from its own script.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestPurpose {
+    /// A turn of the agent's own conversation, or work done for it.
+    #[default]
+    Conversation,
+    /// A permission judge deciding whether one tool call may run.
+    Judge,
+}
+
+impl RequestPurpose {
+    fn is_conversation(&self) -> bool {
+        *self == Self::Conversation
+    }
 }
 
 #[async_trait]
@@ -185,7 +205,9 @@ pub const HEAD_MOVED_RESET: &str = "head_moved";
 pub struct ScriptedProvider {
     id: String,
     scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
+    judge_scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
     seen_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
+    seen_judge_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
     seen_session_configs: Arc<Mutex<Vec<SessionConfig>>>,
     seen_overrides: Arc<Mutex<Vec<ProviderRequestOverrides>>>,
     open_session_count: Arc<AtomicUsize>,
@@ -197,12 +219,36 @@ impl ScriptedProvider {
         Self {
             id: id.into(),
             scripts: Arc::new(Mutex::new(VecDeque::from(scripts))),
+            judge_scripts: Arc::new(Mutex::new(VecDeque::new())),
             seen_requests: Arc::new(Mutex::new(Vec::new())),
+            seen_judge_requests: Arc::new(Mutex::new(Vec::new())),
             seen_session_configs: Arc::new(Mutex::new(Vec::new())),
             seen_overrides: Arc::new(Mutex::new(Vec::new())),
             open_session_count: Arc::new(AtomicUsize::new(0)),
             reset_reasons: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Answers permission-judge requests from `scripts`, in order, apart from the conversation.
+    ///
+    /// Without a judge script, a judge request fails, so the runtime escalates the call.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_providers::ScriptedProvider;
+    ///
+    /// let provider = ScriptedProvider::new("scripted", vec![ScriptedProvider::text("Done.")])
+    ///     .with_judge_scripts(vec![ScriptedProvider::text("APPROVE the user asked for it")]);
+    /// ```
+    pub fn with_judge_scripts(self, scripts: Vec<Vec<ProviderEvent>>) -> Self {
+        self.judge_scripts.lock().unwrap().extend(scripts);
+        self
+    }
+
+    /// Returns the permission-judge requests seen so far, kept apart from [`Self::seen_requests`].
+    pub fn seen_judge_requests(&self) -> Vec<ProjectedRequest> {
+        self.seen_judge_requests.lock().unwrap().clone()
     }
 
     /// Returns one scripted model reply that answers with `text` and ends the turn.
@@ -288,7 +334,9 @@ impl ScriptedProvider {
 
 struct ScriptedSession {
     scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
+    judge_scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
     seen_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
+    seen_judge_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
     seen_overrides: Arc<Mutex<Vec<ProviderRequestOverrides>>>,
     reset_reasons: Arc<Mutex<Vec<String>>>,
 }
@@ -321,7 +369,9 @@ impl ModelProvider for ScriptedProvider {
         self.seen_session_configs.lock().unwrap().push(cfg);
         Ok(Box::new(ScriptedSession {
             scripts: self.scripts.clone(),
+            judge_scripts: self.judge_scripts.clone(),
             seen_requests: self.seen_requests.clone(),
+            seen_judge_requests: self.seen_judge_requests.clone(),
             seen_overrides: self.seen_overrides.clone(),
             reset_reasons: self.reset_reasons.clone(),
         }))
@@ -345,6 +395,18 @@ impl ProviderSession for ScriptedSession {
         overrides: ProviderRequestOverrides,
         _cancel: CancellationToken,
     ) -> Result<ProviderEventStream, ProviderError> {
+        if overrides.purpose == RequestPurpose::Judge {
+            self.seen_judge_requests.lock().unwrap().push(request);
+            let events = self
+                .judge_scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| ProviderError::InvalidRequest {
+                    detail: "no judge script".into(),
+                })?;
+            return Ok(Box::pin(futures::stream::iter(events)));
+        }
         self.seen_overrides.lock().unwrap().push(overrides);
         self.seen_requests.lock().unwrap().push(request);
         let events = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| {

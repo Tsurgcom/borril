@@ -1152,8 +1152,8 @@ impl Tool for GuardedWrite {
     fn effect(&self) -> ToolEffect {
         ToolEffect::Mutating
     }
-    fn approval(&self) -> ApprovalPolicy {
-        ApprovalPolicy::Always
+    fn permission(&self) -> Permission {
+        Permission::Ask
     }
     async fn call(&self, _: EmptyArgs, _: ToolCx) -> Result<ToolOutput, ToolError> {
         self.runs.fetch_add(1, Ordering::SeqCst);

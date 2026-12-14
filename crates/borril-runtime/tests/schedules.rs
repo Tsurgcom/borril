@@ -321,6 +321,7 @@ async fn firing_recorded_before_a_restart_is_delivered_exactly_once() {
                     host_truth: None,
                     timestamp_ms: now_ms(),
                     preamble: Vec::new(),
+                    provenance: Default::default(),
                 },
                 Some(&enqueued.dispatch_id),
             )

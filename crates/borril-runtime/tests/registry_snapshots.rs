@@ -44,7 +44,7 @@ impl Plugin for Versioned {
         if self.0.ends_with("v1") {
             plugin
                 .tool(tool_fn("probe", probe_v1))
-                .tool(tool_fn("act", act_v1).approval(ApprovalPolicy::Always));
+                .tool(tool_fn("act", act_v1).permission(Permission::Ask));
         } else {
             plugin
                 .tool(tool_fn("probe", probe_v2))
@@ -237,7 +237,7 @@ fn guarded_flip(unapproved_runs: Arc<AtomicUsize>) -> FnTool<NoArgs> {
             Ok::<_, ToolError>("guarded-version".to_string())
         }
     })
-    .approval(ApprovalPolicy::Always)
+    .permission(Permission::Ask)
 }
 
 async fn flip_open(_: NoArgs, _: ToolCx) -> Result<String, ToolError> {

@@ -54,8 +54,8 @@ impl Tool for CrmUpdate {
     fn effect(&self) -> ToolEffect {
         ToolEffect::Mutating
     }
-    fn approval(&self) -> ApprovalPolicy {
-        ApprovalPolicy::Always
+    fn permission(&self) -> Permission {
+        Permission::Ask
     }
     fn deferred(&self) -> bool {
         true

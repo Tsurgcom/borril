@@ -343,6 +343,7 @@ async fn leave_a_proactive_turn_interrupted(store: &SqliteStore, id: &InstanceId
         host_truth: None,
         timestamp_ms: now,
         preamble: Vec::new(),
+        provenance: Default::default(),
     };
     store.enqueue_mailbox(id, &envelope, None).await.unwrap();
     let lease = store
@@ -515,6 +516,7 @@ async fn a_stalled_host_does_not_hold_up_other_hosts() {
                 host_truth: None,
                 timestamp_ms: now,
                 preamble: Vec::new(),
+                provenance: Default::default(),
             },
             None,
         )

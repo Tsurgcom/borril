@@ -2,7 +2,7 @@ use crate::hooks::{ComposedHooks, HookHandler};
 use crate::runtime::{BorrilRuntime, RuntimeError};
 use crate::skills::{FileSkillCatalog, SkillResources, skill_resources_from_text};
 use crate::tools::ToolHandler;
-use crate::typed_tool::{ApprovalPolicy, Tool, tool_spec_of};
+use crate::typed_tool::{Permission, Tool, tool_spec_of};
 use borril_kernel::{InstanceId, SkillSummary, ToolSpec};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -109,7 +109,7 @@ enum PendingHandler {
 
 struct PendingTool {
     spec: ToolSpec,
-    approval: ApprovalPolicy,
+    permission: Permission,
     speculative_safe: bool,
     handler: PendingHandler,
 }
@@ -131,11 +131,11 @@ impl PluginRegistrar {
     /// Adds a typed tool, such as one built with [`tool_fn`](crate::tool_fn).
     pub fn tool<T: Tool>(&mut self, tool: T) -> &mut Self {
         let spec = tool_spec_of(&tool);
-        let approval = tool.approval();
+        let permission = tool.permission();
         let speculative_safe = tool.speculative_safe();
         self.tools.push(PendingTool {
             spec,
-            approval,
+            permission,
             speculative_safe,
             handler: PendingHandler::Typed(Box::new(move |rt: &BorrilRuntime| {
                 rt.typed_tool_handler(tool)
@@ -150,7 +150,7 @@ impl PluginRegistrar {
     /// WebAssembly module. The runtime validates arguments against `spec.params_schema`
     /// before the handler runs.
     pub fn raw_tool(&mut self, spec: ToolSpec, handler: Arc<dyn ToolHandler>) -> &mut Self {
-        self.raw_tool_with_approval(spec, handler, ApprovalPolicy::Never)
+        self.raw_tool_with_approval(spec, handler, Permission::Allow)
     }
 
     /// Adds an untyped tool whose calls need approval according to `approval`.
@@ -158,11 +158,11 @@ impl PluginRegistrar {
         &mut self,
         spec: ToolSpec,
         handler: Arc<dyn ToolHandler>,
-        approval: ApprovalPolicy,
+        permission: Permission,
     ) -> &mut Self {
         self.tools.push(PendingTool {
             spec,
-            approval,
+            permission,
             speculative_safe: false,
             handler: PendingHandler::Ready(handler),
         });
@@ -269,7 +269,7 @@ pub struct PluginInfo {
 
 pub(crate) struct LoadedTool {
     pub(crate) spec: ToolSpec,
-    pub(crate) approval: ApprovalPolicy,
+    pub(crate) permission: Permission,
     pub(crate) speculative_safe: bool,
     pub(crate) handler: Arc<dyn ToolHandler>,
 }
@@ -357,7 +357,7 @@ pub(crate) fn load_plugin(
                 PendingHandler::Typed(factory) => factory(rt),
             },
             spec: tool.spec,
-            approval: tool.approval,
+            permission: tool.permission,
             speculative_safe: tool.speculative_safe,
         })
         .collect();
@@ -407,7 +407,7 @@ pub(crate) fn load_plugin(
 
 pub(crate) struct PluginExpansion {
     pub(crate) handlers: BTreeMap<String, Arc<dyn ToolHandler>>,
-    pub(crate) meta: BTreeMap<String, (ApprovalPolicy, bool)>,
+    pub(crate) meta: BTreeMap<String, (Permission, bool)>,
     pub(crate) hooks: Option<Arc<dyn HookHandler>>,
 }
 
@@ -458,7 +458,7 @@ pub(crate) fn expand_plugins(
                 .insert(tname.clone(), tool.handler.clone());
             expansion
                 .meta
-                .insert(tname.clone(), (tool.approval, tool.speculative_safe));
+                .insert(tname.clone(), (tool.permission, tool.speculative_safe));
         }
         for (skill, pinned) in plugin
             .skills

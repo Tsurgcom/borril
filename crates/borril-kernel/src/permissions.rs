@@ -128,6 +128,8 @@ pub struct JudgeRequest {
     pub tainted: bool,
     pub taint_sources: Vec<String>,
     pub user_requests: Vec<String>,
+    #[serde(default)]
+    pub attended: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

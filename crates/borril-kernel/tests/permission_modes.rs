@@ -880,6 +880,16 @@ fn a_hook_denial_or_suspension_wins_before_the_judge_is_paid() {
             .any(|e| matches!(e, Effect::JudgeToolCall { .. }))
     );
     assert!(executed(&effects).is_empty());
+    let settled: Vec<_> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::EmitHostEvent(HostEvent::ToolSettled {
+                call_id, result, ..
+            }) => Some((call_id.as_str(), result.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(settled, vec![("e1", json!({"error": "blocked by host"}))]);
     let snapshot = persisted_snapshot(&effects);
     assert!(
         serde_json::to_string(&snapshot)

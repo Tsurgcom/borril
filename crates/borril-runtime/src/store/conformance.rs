@@ -9,8 +9,9 @@ use std::panic::AssertUnwindSafe;
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, FrameLog,
-    HeadMoveReport, HostEvent, InstanceId, OnSteerPolicy, PendingInteraction, PendingToolCall,
-    ResumePoint, SenderRef, SteerMessage, SuspendedSnapshot, TokenUsage, ToolCallSlot, TurnOutcome,
+    HeadMoveReport, HostEvent, InstanceId, JUDGE_INTERACTION_KIND, OnSteerPolicy,
+    PendingInteraction, PendingToolCall, PermissionMode, ResumePoint, SenderRef, SteerMessage,
+    SuspendedSnapshot, TokenUsage, ToolCallSlot, TurnOutcome,
 };
 use futures::FutureExt;
 use serde_json::json;
@@ -84,6 +85,9 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         vault_recall_stays_in_its_namespace,
         subagents_are_recorded_once_and_carry_taint,
         instance_time_zones_are_stored_and_cleared,
+        permission_modes_are_stored_and_cleared,
+        a_cleared_taint_survives_a_restart,
+        a_judge_wait_keeps_the_lease_and_survives_a_crash,
         artifacts_and_traces_are_listed_per_instance,
         head_moves_are_atomic_fenced_hidden_and_survive_a_restart,
         pending_steers_are_fenced_survive_a_restart_and_clear_with_their_entry,
@@ -109,6 +113,7 @@ fn sample_envelope(turn_id: &str, ts: u64) -> Envelope {
         host_truth: None,
         timestamp_ms: ts,
         preamble: Vec::new(),
+        provenance: Default::default(),
     }
 }
 
@@ -230,6 +235,8 @@ fn approval(turn_id: &str, call_id: &str) -> (SuspendedSnapshot, PendingInteract
         stream_gen: 0,
         pending_steers: Vec::new(),
         time_used_ms: 0,
+        approved_profile_patches: Vec::new(),
+        judge: None,
     };
     (snapshot, interaction)
 }
@@ -300,6 +307,7 @@ async fn dispatch<S: BorrilStore + ?Sized>(store: &S, due: &DueSchedule) -> Enqu
         host_truth: None,
         timestamp_ms: 0,
         preamble: Vec::new(),
+        provenance: Default::default(),
     };
     store
         .enqueue_mailbox(&due.instance_id, &envelope, Some(&due.dispatch_id))
@@ -1630,6 +1638,179 @@ async fn instance_time_zones_are_stored_and_cleared<B: ConformanceBackend>(
             .instance_timezone(&InstanceId::new("assistant", "nobody"))
             .await
             .unwrap()
+            .is_none()
+    );
+}
+
+async fn permission_modes_are_stored_and_cleared<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "moded");
+    store
+        .set_instance_permission_mode(&id, Some(PermissionMode::Ask), 1)
+        .await
+        .unwrap();
+    let lease = store
+        .claim_and_hydrate(&id, "boot", 60_000, 2)
+        .await
+        .unwrap();
+    assert_eq!(lease.permission_mode, Some(PermissionMode::Ask));
+    store
+        .set_instance_permission_mode(&id, Some(PermissionMode::AllowAll), 3)
+        .await
+        .unwrap();
+    store
+        .release_lease_fenced(&id, lease.fence, "hibernated", 4)
+        .await
+        .unwrap();
+    let store = restart(backend, store, location).await;
+    let inspected = store.inspect_instance(&id).await.unwrap().unwrap();
+    assert_eq!(inspected.permission_mode, Some(PermissionMode::AllowAll));
+    store
+        .set_instance_permission_mode(&id, None, 5)
+        .await
+        .unwrap();
+    let lease = store
+        .claim_and_hydrate(&id, "boot", 60_000, 6)
+        .await
+        .unwrap();
+    assert_eq!(lease.permission_mode, None);
+}
+
+async fn a_cleared_taint_survives_a_restart<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "cleared");
+    let lease = store
+        .claim_and_hydrate(&id, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    let mut page = user_entry(1, "t1");
+    page.metadata.tainted = true;
+    store
+        .append_frame_fenced(&id, lease.fence, &[page], &[], None, 60_000, 2)
+        .await
+        .unwrap();
+    store
+        .set_instance_tainted_fenced(&id, lease.fence, true, 3)
+        .await
+        .unwrap();
+    assert!(store.inspect_instance(&id).await.unwrap().unwrap().tainted);
+    assert!(matches!(
+        store
+            .clear_instance_taint_fenced(&id, lease.fence + 1, 4)
+            .await,
+        Err(StoreError::FenceLost { .. })
+    ));
+    store
+        .clear_instance_taint_fenced(&id, lease.fence, 4)
+        .await
+        .unwrap();
+    store
+        .release_lease_fenced(&id, lease.fence, "hibernated", 5)
+        .await
+        .unwrap();
+    let store = restart(backend, store, location).await;
+    assert!(!store.inspect_instance(&id).await.unwrap().unwrap().tainted);
+    let hydrated = store
+        .claim_and_hydrate(&id, "boot", 60_000, 6)
+        .await
+        .unwrap();
+    assert!(!hydrated.tainted);
+    assert_eq!(hydrated.taint_cleared_through_seq, 1);
+    let mut later = user_entry(2, "t2");
+    later.metadata.tainted = true;
+    store
+        .append_frame_fenced(&id, hydrated.fence, &[later], &[], None, 60_000, 7)
+        .await
+        .unwrap();
+    let rehydrated = store
+        .claim_and_hydrate(&id, "boot-2", 60_000, 70_000)
+        .await
+        .unwrap();
+    assert_eq!(rehydrated.taint_cleared_through_seq, 1);
+    assert!(
+        rehydrated
+            .frame_entries
+            .iter()
+            .any(|e| e.seq > rehydrated.taint_cleared_through_seq && e.metadata.tainted)
+    );
+}
+
+async fn a_judge_wait_keeps_the_lease_and_survives_a_crash<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "judged");
+    let lease = store
+        .claim_and_hydrate(&id, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    store
+        .append_frame_fenced(
+            &id,
+            lease.fence,
+            &[tool_call_entry(1, "t1", "request-1")],
+            &[],
+            None,
+            60_000,
+            2,
+        )
+        .await
+        .unwrap();
+    let (mut snapshot, mut interaction) = approval("t1", "request-1");
+    interaction.kind = JUDGE_INTERACTION_KIND.into();
+    snapshot.interaction = interaction.clone();
+    assert!(matches!(
+        store
+            .persist_judge_wait_fenced(&id, lease.fence + 1, &snapshot, 3)
+            .await,
+        Err(StoreError::FenceLost { .. })
+    ));
+    store
+        .persist_judge_wait_fenced(&id, lease.fence, &snapshot, 3)
+        .await
+        .unwrap();
+    let inspected = store.inspect_instance(&id).await.unwrap().unwrap();
+    assert_eq!(inspected.awaiting_judge, Some(interaction.clone()));
+    assert_eq!(inspected.suspended_interaction, None);
+    assert_eq!(inspected.lifecycle, "active");
+    assert!(
+        store
+            .claim_and_hydrate(&id, "other", 60_000, 4)
+            .await
+            .is_err(),
+        "a judge wait keeps the lease"
+    );
+    store
+        .set_instance_tainted_fenced(&id, lease.fence, false, 5)
+        .await
+        .unwrap();
+    let store = restart(backend, store, location).await;
+    let recovered = store
+        .claim_and_hydrate(&id, "boot-2", 60_000, 120_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.suspended.map(|s| s.interaction),
+        Some(interaction)
+    );
+    store
+        .clear_suspension_fenced(&id, recovered.fence, 120_001)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .inspect_instance(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .awaiting_judge
             .is_none()
     );
 }

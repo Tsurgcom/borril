@@ -566,6 +566,37 @@ impl BorrilStore for FaultyStore {
     ) -> Result<Vec<(String, borril_kernel::SteerMessage)>, borril_runtime::store::StoreError> {
         self.inner.load_pending_steers(instance_id).await
     }
+    async fn clear_instance_taint_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        now_ms: u64,
+    ) -> Result<(), borril_runtime::store::StoreError> {
+        self.inner
+            .clear_instance_taint_fenced(instance_id, expected_fence, now_ms)
+            .await
+    }
+    async fn set_instance_permission_mode(
+        &self,
+        instance_id: &InstanceId,
+        mode: Option<borril_kernel::PermissionMode>,
+        now_ms: u64,
+    ) -> Result<(), borril_runtime::store::StoreError> {
+        self.inner
+            .set_instance_permission_mode(instance_id, mode, now_ms)
+            .await
+    }
+    async fn persist_judge_wait_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        snapshot: &borril_kernel::SuspendedSnapshot,
+        now_ms: u64,
+    ) -> Result<(), borril_runtime::store::StoreError> {
+        self.inner
+            .persist_judge_wait_fenced(instance_id, expected_fence, snapshot, now_ms)
+            .await
+    }
     async fn gc(
         &self,
         policy: &borril_runtime::store::RetentionPolicy,
@@ -1006,6 +1037,7 @@ async fn c3_claim_and_hydrate_requeues_expired_claimed_rows_and_dead_letters_poi
                 host_truth: None,
                 timestamp_ms: 1_000,
                 preamble: Vec::new(),
+                provenance: Default::default(),
             },
             None,
         )
@@ -1502,6 +1534,7 @@ async fn h8_and_h9_reaper_only_reaps_expired_leases_and_builder_wakes_queued_mai
                 host_truth: None,
                 timestamp_ms: 1_100,
                 preamble: Vec::new(),
+                provenance: Default::default(),
             },
             None,
         )
@@ -1823,7 +1856,7 @@ impl Tool for RecordingNamedTool {
 }
 
 #[tokio::test]
-async fn m7_before_tool_hook_ordering_respects_exclusive_batch_boundary() {
+async fn m7_before_tool_hooks_review_the_whole_batch_before_any_call_runs() {
     let log = Arc::new(StdMutex::new(Vec::new()));
     let provider = Arc::new(ScriptedProvider::new(
         "mock",
@@ -1878,8 +1911,8 @@ async fn m7_before_tool_hook_ordering_respects_exclusive_batch_boundary() {
         *log.lock().unwrap(),
         vec![
             "before:slow_read",
-            "exec:slow_read",
             "before:fast_write",
+            "exec:slow_read",
             "exec:fast_write"
         ]
     );
@@ -2080,8 +2113,8 @@ async fn m9_cancel_non_resident_suspended_instance_and_late_registered_tool() {
         fn description(&self) -> &str {
             "Requires approval."
         }
-        fn approval(&self) -> ApprovalPolicy {
-            ApprovalPolicy::Always
+        fn permission(&self) -> Permission {
+            Permission::Ask
         }
         async fn call(&self, _args: EmptyArgs, _cx: ToolCx) -> Result<ToolOutput, ToolError> {
             Ok(ToolOutput::text("approved!"))
@@ -2203,7 +2236,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
         uuid::Uuid::new_v4().simple()
     ));
     let store_full = SqliteStore::open_file(&tmp).unwrap();
-    assert_eq!(store_full.schema_version().await.unwrap(), 15);
+    assert_eq!(store_full.schema_version().await.unwrap(), 16);
     assert_eq!(store_full.synchronous_mode().await.unwrap(), 2);
     drop(store_full);
 
@@ -2252,6 +2285,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
                 host_truth: None,
                 timestamp_ms: 1_000,
                 preamble: Vec::new(),
+                provenance: Default::default(),
             },
             None,
         )
@@ -2315,8 +2349,8 @@ impl Tool for CalcTool {
     fn description(&self) -> &str {
         "Adds x and y with progress."
     }
-    fn approval(&self) -> ApprovalPolicy {
-        ApprovalPolicy::Always
+    fn permission(&self) -> Permission {
+        Permission::Ask
     }
     async fn call(&self, args: CalcArgs, cx: ToolCx) -> Result<ToolOutput, ToolError> {
         self.calls.fetch_add(1, Ordering::SeqCst);

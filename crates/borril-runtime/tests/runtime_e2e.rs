@@ -518,6 +518,7 @@ async fn boot_crash_reaper_and_isolated_vault_with_citation_boost(store: Arc<dyn
                 host_truth: None,
                 timestamp_ms: 1_100,
                 preamble: Vec::new(),
+                provenance: Default::default(),
             },
             None,
         )

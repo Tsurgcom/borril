@@ -1,8 +1,8 @@
 use borril_kernel::{ProjectedBlock, StopReason, TurnOutcome};
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::{
-    AgentDef, ApprovalPolicy, BorrilRuntime, McpError, McpStdioClient, McpStdioConfig,
-    McpToolPolicy, ToolEffect,
+    AgentDef, BorrilRuntime, McpError, McpStdioClient, McpStdioConfig, McpToolPolicy, Permission,
+    ToolEffect,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -218,7 +218,7 @@ async fn rejects_invalid_catalogs_and_unsafe_configuration() {
             "save",
             McpToolPolicy {
                 effect: ToolEffect::Mutating,
-                approval: ApprovalPolicy::Never,
+                permission: Permission::Allow,
             }
         ))
         .await,

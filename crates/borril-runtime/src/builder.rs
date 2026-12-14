@@ -439,5 +439,5 @@ async fn register_plugins(
 }
 
 fn same_registration(a: &ToolRegistrationMeta, b: &ToolRegistrationMeta) -> bool {
-    a.spec == b.spec && a.approval == b.approval && a.speculative_safe == b.speculative_safe
+    a.spec == b.spec && a.permission == b.permission && a.speculative_safe == b.speculative_safe
 }

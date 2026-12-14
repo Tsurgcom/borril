@@ -19,6 +19,7 @@ fn envelope(turn_id: &str, now_ms: u64) -> Envelope {
         host_truth: None,
         timestamp_ms: now_ms,
         preamble: Vec::new(),
+        provenance: Default::default(),
     }
 }
 

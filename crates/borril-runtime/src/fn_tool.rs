@@ -1,5 +1,5 @@
 use crate::typed_tool::{
-    ApprovalPolicy, IntoToolOutput, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
+    IntoToolOutput, Permission, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
 };
 use async_trait::async_trait;
 use borril_kernel::TrustLevel;
@@ -22,7 +22,7 @@ pub struct FnTool<A> {
     description: String,
     effect: ToolEffect,
     trust: TrustLevel,
-    approval: ApprovalPolicy,
+    permission: Permission,
     deferred: bool,
     speculative_safe: bool,
     handler: Handler<A>,
@@ -35,7 +35,7 @@ impl<A> Clone for FnTool<A> {
             description: self.description.clone(),
             effect: self.effect.clone(),
             trust: self.trust,
-            approval: self.approval,
+            permission: self.permission,
             deferred: self.deferred,
             speculative_safe: self.speculative_safe,
             handler: self.handler.clone(),
@@ -49,7 +49,7 @@ impl<A> std::fmt::Debug for FnTool<A> {
             .field("name", &self.name)
             .field("effect", &self.effect)
             .field("trust", &self.trust)
-            .field("approval", &self.approval)
+            .field("permission", &self.permission)
             .field("deferred", &self.deferred)
             .finish_non_exhaustive()
     }
@@ -149,7 +149,7 @@ impl<A> std::fmt::Debug for FnTool<A> {
 /// })
 /// .description("Cancel an order that has not shipped.")
 /// .mutating()
-/// .approval(ApprovalPolicy::Always);
+/// .permission(Permission::Ask);
 /// # let _ = (lookup, cancel);
 /// ```
 pub fn tool_fn<A, F, Fut, R>(name: impl Into<String>, handler: F) -> FnTool<A>
@@ -168,7 +168,7 @@ where
         description: String::new(),
         effect: ToolEffect::ReadOnly,
         trust: TrustLevel::Trusted,
-        approval: ApprovalPolicy::Never,
+        permission: Permission::Allow,
         deferred: false,
         speculative_safe: false,
         handler,
@@ -205,8 +205,8 @@ impl<A> FnTool<A> {
     }
 
     /// Sets when a call must wait for host approval before it runs.
-    pub fn approval(mut self, approval: ApprovalPolicy) -> Self {
-        self.approval = approval;
+    pub fn permission(mut self, permission: Permission) -> Self {
+        self.permission = permission;
         self
     }
 
@@ -259,8 +259,8 @@ where
         self.trust
     }
 
-    fn approval(&self) -> ApprovalPolicy {
-        self.approval
+    fn permission(&self) -> Permission {
+        self.permission
     }
 
     fn deferred(&self) -> bool {

@@ -7,7 +7,7 @@ pub mod sqlite;
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, HostEvent, InstanceId, PendingInteraction,
-    SteerMessage, SuspendedSnapshot, TokenUsage, TurnOutcome,
+    PermissionMode, SteerMessage, SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -141,6 +141,10 @@ pub struct HydratedInstance {
     pub timezone: Option<String>,
     #[serde(default)]
     pub last_message_at_ms: Option<u64>,
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub taint_cleared_through_seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,6 +336,16 @@ pub struct InstanceInspection {
     /// not loaded; it is measured again when the instance next loads.
     #[serde(default)]
     pub context: Option<borril_kernel::state::ContextUsage>,
+    /// Whether the session holds untrusted input the host has not cleared.
+    #[serde(default)]
+    pub tainted: bool,
+    /// The permission mode the host set for this session, overriding the template default.
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
+    /// The call the permission judge is deciding, while the turn waits on it. A judge wait is
+    /// not a suspension: no one needs to answer it.
+    #[serde(default)]
+    pub awaiting_judge: Option<PendingInteraction>,
 }
 
 /// An idle compaction whose deadline has passed, taken from the store by the runtime's sweeper.
@@ -717,6 +731,24 @@ pub trait BorrilStore: Send + Sync {
         now_ms: u64,
     ) -> Result<(), StoreError>;
 
+    /// Stores the snapshot of a turn waiting on the permission judge, keeping the lease.
+    ///
+    /// Unlike [`persist_suspension_fenced`](Self::persist_suspension_fenced) the instance stays
+    /// active under the same fence, so the runtime that asked the judge applies its verdict. If
+    /// that runtime stops first, the next one to load the instance finds the snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FenceLost`] when the lease moved on, or another [`StoreError`] when
+    /// the store cannot persist the snapshot.
+    async fn persist_judge_wait_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        snapshot: &SuspendedSnapshot,
+        now_ms: u64,
+    ) -> Result<(), StoreError>;
+
     async fn clear_suspension_fenced(
         &self,
         instance_id: &InstanceId,
@@ -897,6 +929,34 @@ pub trait BorrilStore: Send + Sync {
         instance_id: &InstanceId,
         expected_fence: u64,
         tainted: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError>;
+
+    /// Clears an instance's taint through its newest frame entry, fenced by its lease.
+    ///
+    /// Entries up to that point stop tainting the instance when it next loads; later untrusted
+    /// input taints it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FenceLost`] when the lease moved on, or another [`StoreError`] when
+    /// the store cannot persist the change.
+    async fn clear_instance_taint_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError>;
+
+    /// Stores or clears the permission mode a session runs in, overriding its template default.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot persist the mode.
+    async fn set_instance_permission_mode(
+        &self,
+        instance_id: &InstanceId,
+        mode: Option<PermissionMode>,
         now_ms: u64,
     ) -> Result<(), StoreError>;
 

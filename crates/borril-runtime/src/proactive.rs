@@ -754,6 +754,10 @@ impl RuntimeInner {
             host_truth: None,
             timestamp_ms: now_epoch_ms(),
             preamble: Vec::new(),
+            provenance: borril_kernel::Provenance {
+                wake: true,
+                tainted: false,
+            },
         };
         let turn_id = match self
             .enqueue_admitted(instance_id, &envelope, Some(&dispatch_id))

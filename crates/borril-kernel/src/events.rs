@@ -118,6 +118,12 @@ pub enum HostEvent {
         tool_name: String,
         is_error: bool,
     },
+    ToolSettled {
+        turn_id: String,
+        call_id: String,
+        tool_name: String,
+        result: Value,
+    },
     SubagentProgress {
         turn_id: String,
         subagent_id: String,

@@ -1,6 +1,6 @@
 use crate::typed_tool::tool_spec_of;
 use crate::{
-    ApprovalPolicy, BorrilRuntime, RuntimeBuilder, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
+    BorrilRuntime, Permission, RuntimeBuilder, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
 };
 use async_trait::async_trait;
 use borril_kernel::{ToolSpec, TrustLevel};
@@ -28,14 +28,14 @@ const MAX_QUEUED_CALLS: usize = 16;
 #[derive(Clone, Debug)]
 pub struct McpToolPolicy {
     pub effect: ToolEffect,
-    pub approval: ApprovalPolicy,
+    pub permission: Permission,
 }
 
 impl McpToolPolicy {
     pub fn read_only() -> Self {
         Self {
             effect: ToolEffect::ReadOnly,
-            approval: ApprovalPolicy::Never,
+            permission: Permission::Allow,
         }
     }
 }
@@ -44,7 +44,7 @@ impl Default for McpToolPolicy {
     fn default() -> Self {
         Self {
             effect: ToolEffect::Mutating,
-            approval: ApprovalPolicy::Always,
+            permission: Permission::Ask,
         }
     }
 }
@@ -127,11 +127,10 @@ impl McpStdioClient {
             ));
         }
         if config.tools.values().any(|policy| {
-            !matches!(policy.effect, ToolEffect::ReadOnly)
-                && policy.approval != ApprovalPolicy::Always
+            !matches!(policy.effect, ToolEffect::ReadOnly) && policy.permission != Permission::Ask
         }) {
             return Err(McpError::Configuration(
-                "mutable MCP tools require ApprovalPolicy::Always".into(),
+                "mutable MCP tools require Permission::Ask".into(),
             ));
         }
 
@@ -341,8 +340,8 @@ impl Tool for McpTool {
         self.policy.effect.clone()
     }
 
-    fn approval(&self) -> ApprovalPolicy {
-        self.policy.approval
+    fn permission(&self) -> Permission {
+        self.policy.permission
     }
 
     fn trust(&self) -> TrustLevel {

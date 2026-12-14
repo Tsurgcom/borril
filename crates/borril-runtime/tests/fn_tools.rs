@@ -320,7 +320,7 @@ async fn agents_can_share_an_attached_tool_but_not_a_name() {
 
     let conflicts = [
         tool_fn("get_weather", get_weather).mutating(),
-        tool_fn("get_weather", get_weather).approval(ApprovalPolicy::Always),
+        tool_fn("get_weather", get_weather).permission(Permission::Ask),
         tool_fn("get_weather", get_weather).speculative_safe(),
         tool_fn("get_weather", get_weather).description("Other weather."),
     ];

@@ -231,7 +231,7 @@ async fn a_looser_approval_waits_for_reload_and_a_stricter_one_applies_at_once()
     let provider = Arc::new(ScriptedProvider::new("mock", vec![]));
     let rt = BorrilRuntime::builder()
         .provider(provider.clone())
-        .tool(tool_fn("act", page).approval(ApprovalPolicy::Always))
+        .tool(tool_fn("act", page).permission(Permission::Ask))
         .tool(tool_fn("peek", page))
         .agent(
             AgentDef::new("worker")
@@ -246,10 +246,8 @@ async fn a_looser_approval_waits_for_reload_and_a_stricter_one_applies_at_once()
     let peek = turn(&provider, &session, "c1", "peek", json!({})).await;
     assert!(matches!(peek, TurnOutcome::Completed { .. }));
 
-    rt.set_tool_approval_policy("act", ApprovalPolicy::Never)
-        .await;
-    rt.set_tool_approval_policy("peek", ApprovalPolicy::Always)
-        .await;
+    rt.set_tool_approval_policy("act", Permission::Allow).await;
+    rt.set_tool_approval_policy("peek", Permission::Ask).await;
 
     let act = turn(&provider, &session, "c2", "act", json!({})).await;
     let (kind, id) = suspended_kind(&act).expect("act keeps its pinned approval");
@@ -271,7 +269,7 @@ async fn a_looser_approval_waits_for_reload_and_a_stricter_one_applies_at_once()
     rt.shutdown().await;
 }
 
-struct Gate(&'static str, ApprovalPolicy);
+struct Gate(&'static str, Permission);
 
 impl Plugin for Gate {
     fn name(&self) -> &str {
@@ -279,7 +277,7 @@ impl Plugin for Gate {
     }
 
     fn register(&self, plugin: &mut PluginRegistrar) {
-        plugin.tool(tool_fn("act", page).approval(self.1));
+        plugin.tool(tool_fn("act", page).permission(self.1));
     }
 }
 
@@ -297,11 +295,11 @@ async fn a_stricter_template_applies_to_a_loaded_instance_without_changing_its_p
     let provider = Arc::new(ScriptedProvider::new("mock", vec![]));
     let rt = BorrilRuntime::builder()
         .provider(provider.clone())
-        .plugin(Gate("open", ApprovalPolicy::Never))
+        .plugin(Gate("open", Permission::Allow))
         .build()
         .await
         .unwrap();
-    rt.register_plugin(Gate("guarded", ApprovalPolicy::Always))
+    rt.register_plugin(Gate("guarded", Permission::Ask))
         .await
         .unwrap();
     rt.register_template_with_plugins(
@@ -338,7 +336,7 @@ async fn a_session_grant_ends_when_the_tool_definition_changes() {
     let provider = Arc::new(ScriptedProvider::new("mock", vec![]));
     let rt = BorrilRuntime::builder()
         .provider(provider.clone())
-        .tool(tool_fn("act", page).approval(ApprovalPolicy::Always))
+        .tool(tool_fn("act", page).permission(Permission::Ask))
         .agent(
             AgentDef::new("worker")
                 .model("mock/m1")
@@ -365,7 +363,7 @@ async fn a_session_grant_ends_when_the_tool_definition_changes() {
     rt.register_typed_tool(
         tool_fn("act", page)
             .description("Acts differently now.")
-            .approval(ApprovalPolicy::Always)
+            .permission(Permission::Ask)
             .untrusted(),
     )
     .await;
@@ -454,7 +452,7 @@ async fn a_speculative_result_is_dropped_when_its_tool_now_needs_approval() {
                     runtime
                         .get()
                         .unwrap()
-                        .set_tool_approval_policy("peek", ApprovalPolicy::Always)
+                        .set_tool_approval_policy("peek", Permission::Ask)
                         .await;
                     release.notify_one();
                 }

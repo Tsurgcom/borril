@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use borril_eval::JudgeVerdict;
 use borril_eval::*;
 use borril_kernel::*;
 use borril_providers::{ProviderError, ProviderEvent, ProviderRequestOverrides};
@@ -2417,6 +2418,7 @@ async fn run_case_27_neg_poison_pill_crash_loop_dead_letter() -> CaseReport {
         host_truth: None,
         timestamp_ms: 1_000,
         preamble: Vec::new(),
+        provenance: Default::default(),
     };
     store.enqueue_mailbox(&id, &env, None).await.unwrap();
 

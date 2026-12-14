@@ -21,12 +21,11 @@ use borril_runtime::skills::{
     Resources, SkillResources, add_resource_hint, skill_resources_from_text,
 };
 use borril_runtime::{
-    ApprovalPolicy, BorrilRuntime, Command, CommandKind, CommandSet, EventSubscription,
-    InstanceListQuery, MetricsQuery, NewSchedule, ParsedInput, Plugin, PluginRegistrar,
-    ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, RuntimeError, SequencedHostEvent,
-    StoreError, SubagentResult, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry,
-    canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
-    subagent_tool_specs,
+    BorrilRuntime, Command, CommandKind, CommandSet, EventSubscription, InstanceListQuery,
+    MetricsQuery, NewSchedule, ParsedInput, Permission, Plugin, PluginRegistrar, ProactiveEvent,
+    ProactiveEventRecord, ProactiveOutcome, RuntimeError, SequencedHostEvent, StoreError,
+    SubagentResult, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry, canonical_timezone,
+    is_proactive_turn, is_scheduled_turn, scheduling_tool_specs, subagent_tool_specs,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -244,7 +243,7 @@ struct ResolvedSkills {
 struct HostToolSettings {
     timeout_ms: u64,
     max_wall_ms: u64,
-    approval: ApprovalPolicy,
+    approval: Permission,
 }
 
 #[derive(Clone)]
@@ -256,7 +255,7 @@ struct HostPluginRecord {
 struct HostPlugin {
     name: String,
     description: String,
-    tools: Vec<(ToolSpec, Arc<dyn ToolHandler>, ApprovalPolicy)>,
+    tools: Vec<(ToolSpec, Arc<dyn ToolHandler>, Permission)>,
     skills: Vec<SkillSummary>,
     pinned_skills: Vec<SkillSummary>,
     resources: SkillResources,
@@ -1560,9 +1559,9 @@ async fn handle_register_tool(
         tool.max_wall_ms = mw;
     }
     let approval = if p.approval {
-        ApprovalPolicy::Always
+        Permission::Ask
     } else {
-        ApprovalPolicy::Never
+        Permission::Allow
     };
     let settings = HostToolSettings {
         timeout_ms: tool.timeout_ms,
@@ -2486,7 +2485,7 @@ async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Valu
                     "concurrency": spec.concurrency,
                     "trust": spec.trust,
                     "deferred": spec.deferred,
-                    "approval": settings.approval != ApprovalPolicy::Never,
+                    "approval": settings.approval != Permission::Allow,
                     "timeout_ms": settings.timeout_ms,
                 })
             })
@@ -4795,10 +4794,12 @@ fn host_event_turn_id(ev: &HostEvent) -> &str {
         | HostEvent::StreamReset { turn_id, .. }
         | HostEvent::ToolStarted { turn_id, .. }
         | HostEvent::ToolFinished { turn_id, .. }
+        | HostEvent::ToolSettled { turn_id, .. }
         | HostEvent::SubagentProgress { turn_id, .. }
         | HostEvent::GateRetrying { turn_id, .. }
         | HostEvent::TurnSuspended { turn_id, .. }
         | HostEvent::TurnFinished { turn_id, .. }
+        | HostEvent::ToolJudged { turn_id, .. }
         | HostEvent::ProactiveCheckFailed {
             check_id: turn_id, ..
         } => turn_id.as_str(),
@@ -4868,6 +4869,42 @@ fn format_host_event_fields(
         HostEvent::TurnsRedone(report) => (
             "turns.redone",
             head_move_payload(instance_id, &report, event_seq, stream_seq),
+        ),
+        HostEvent::ToolSettled {
+            turn_id,
+            call_id,
+            tool_name,
+            result: _,
+        } => (
+            "tool.finished",
+            json!({
+                "instance_id": instance_id,
+                "turn_id": turn_id,
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "status": "error",
+                "is_error": true,
+                "event_seq": event_seq,
+                "stream_seq": stream_seq,
+            }),
+        ),
+        HostEvent::ToolJudged {
+            turn_id,
+            call_id,
+            tool_name,
+            decision,
+        } => (
+            "tool.judged",
+            json!({
+                "instance_id": instance_id,
+                "turn_id": turn_id,
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "verdict": decision.verdict,
+                "reason": decision.reason,
+                "event_seq": event_seq,
+                "stream_seq": stream_seq,
+            }),
         ),
         HostEvent::ProactiveCheckFailed { check_id, error } => (
             "proactive_check.failed",

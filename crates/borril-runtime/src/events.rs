@@ -1,5 +1,6 @@
 use borril_kernel::{
-    CompactionReason, HeadMoveReport, HostEvent, PendingInteraction, TokenUsage, TurnOutcome,
+    CompactionReason, HeadMoveReport, HostEvent, JudgeDecision, PendingInteraction, TokenUsage,
+    TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -129,6 +130,12 @@ pub enum AgentEvent {
         turn_id: String,
         interaction: PendingInteraction,
     },
+    ToolJudged {
+        turn_id: String,
+        call_id: String,
+        tool_name: String,
+        decision: JudgeDecision,
+    },
     TurnFinished {
         turn_id: String,
         outcome: TurnOutcome,
@@ -162,6 +169,7 @@ impl AgentEvent {
             | Self::SubagentProgress { turn_id, .. }
             | Self::StreamReset { turn_id, .. }
             | Self::Suspended { turn_id, .. }
+            | Self::ToolJudged { turn_id, .. }
             | Self::TurnFinished { turn_id, .. } => Some(turn_id.as_str()),
             Self::Gap { .. } | Self::TurnsUndone { .. } | Self::TurnsRedone { .. } => None,
         }
@@ -222,6 +230,31 @@ impl AgentEvent {
             HostEvent::TurnsRedone(report) => Some(Self::TurnsRedone {
                 report: report.clone(),
             }),
+            HostEvent::ToolJudged {
+                turn_id,
+                call_id,
+                tool_name,
+                decision,
+            } => Some(Self::ToolJudged {
+                turn_id: turn_id.clone(),
+                call_id: call_id.clone(),
+                tool_name: tool_name.clone(),
+                decision: decision.clone(),
+            }),
+            HostEvent::ToolSettled {
+                turn_id,
+                call_id,
+                tool_name,
+                result,
+            } => Some(Self::ToolCallFinished {
+                turn_id: turn_id.clone(),
+                item_id: format!("tool_{call_id}"),
+                call_id: call_id.clone(),
+                tool_name: tool_name.clone(),
+                result: result.clone(),
+                is_error: true,
+                duration_ms: 0,
+            }),
             HostEvent::StreamFlushBarrier { .. }
             | HostEvent::ToolStarted { .. }
             | HostEvent::ToolFinished { .. }
@@ -243,10 +276,12 @@ pub fn host_event_turn_id(ev: &HostEvent) -> &str {
         | HostEvent::StreamReset { turn_id, .. }
         | HostEvent::ToolStarted { turn_id, .. }
         | HostEvent::ToolFinished { turn_id, .. }
+        | HostEvent::ToolSettled { turn_id, .. }
         | HostEvent::SubagentProgress { turn_id, .. }
         | HostEvent::GateRetrying { turn_id, .. }
         | HostEvent::TurnSuspended { turn_id, .. }
         | HostEvent::TurnFinished { turn_id, .. }
+        | HostEvent::ToolJudged { turn_id, .. }
         | HostEvent::ProactiveCheckFailed {
             check_id: turn_id, ..
         } => turn_id.as_str(),

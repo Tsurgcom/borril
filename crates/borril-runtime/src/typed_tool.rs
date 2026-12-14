@@ -32,14 +32,7 @@ impl From<ToolEffect> for ConcurrencyClass {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalPolicy {
-    #[default]
-    Never,
-    OnRequest,
-    Always,
-}
+pub use borril_kernel::Permission;
 
 #[derive(Clone, Default)]
 pub struct ProgressSink {
@@ -336,8 +329,8 @@ pub trait Tool: Send + Sync + 'static {
         TrustLevel::Trusted
     }
 
-    fn approval(&self) -> ApprovalPolicy {
-        ApprovalPolicy::Never
+    fn permission(&self) -> Permission {
+        Permission::Allow
     }
 
     fn deferred(&self) -> bool {
@@ -376,8 +369,8 @@ impl<T: Tool> Tool for Arc<T> {
         self.as_ref().trust()
     }
 
-    fn approval(&self) -> ApprovalPolicy {
-        self.as_ref().approval()
+    fn permission(&self) -> Permission {
+        self.as_ref().permission()
     }
 
     fn deferred(&self) -> bool {
@@ -427,7 +420,7 @@ pub(crate) fn extract_fatal_tool_error(outcome: &ToolExecutionOutcome) -> Option
 #[derive(Clone, Debug)]
 pub struct ToolRegistrationMeta {
     pub spec: Option<ToolSpec>,
-    pub approval: ApprovalPolicy,
+    pub permission: Permission,
     pub speculative_safe: bool,
 }
 
@@ -435,7 +428,7 @@ impl Default for ToolRegistrationMeta {
     fn default() -> Self {
         Self {
             spec: None,
-            approval: ApprovalPolicy::Never,
+            permission: Permission::Allow,
             speculative_safe: false,
         }
     }
@@ -471,7 +464,7 @@ impl<T: Tool> TypedToolAdapter<T> {
     pub fn meta(&self) -> ToolRegistrationMeta {
         ToolRegistrationMeta {
             spec: Some(self.spec()),
-            approval: self.tool.approval(),
+            permission: self.tool.permission(),
             speculative_safe: self.tool.speculative_safe(),
         }
     }

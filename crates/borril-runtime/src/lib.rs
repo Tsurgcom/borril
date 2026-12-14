@@ -10,7 +10,9 @@ mod erasure;
 pub mod events;
 pub mod fn_tool;
 pub mod hooks;
+mod judge;
 pub mod mcp;
+pub mod permissions;
 pub mod plugin;
 mod policy;
 pub mod prelude;
@@ -34,8 +36,8 @@ pub use actor::{
 };
 pub use agent_def::{AgentDef, DEFAULT_PORT_ID};
 pub use borril_kernel::{
-    ActiveHours, ClockTime, HeadMoveRefusal, HeadMoveReport, ProactiveSettings, TimeSettings,
-    UndoneSideEffect,
+    ActiveHours, ClockTime, HeadMoveRefusal, HeadMoveReport, JudgeDecision, JudgeVerdict,
+    PermissionMode, ProactiveSettings, TimeSettings, UndoneSideEffect,
 };
 pub use builder::RuntimeBuilder;
 pub use commands::{
@@ -55,6 +57,7 @@ pub use hooks::{
     OnYieldDecision, OnYieldInput,
 };
 pub use mcp::{McpError, McpStdioClient, McpStdioConfig, McpToolPolicy};
+pub use permissions::TemplatePermissions;
 pub use plugin::{Plugin, PluginInfo, PluginRegistrar};
 pub use proactive::{
     MAX_PROACTIVE_CONTEXT_CHARS, PROACTIVE_CHECK_MAX_OUTPUT_TOKENS, ProactiveEvent,
@@ -99,6 +102,6 @@ pub use tools::{
     run_cancellable_tool, run_cancellable_tool_with_timeout,
 };
 pub use typed_tool::{
-    ApprovalPolicy, IntoToolOutput, ProgressSink, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
+    IntoToolOutput, Permission, ProgressSink, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
     ToolRegistrationMeta, TypedToolAdapter, args_schema, tool_spec_of,
 };

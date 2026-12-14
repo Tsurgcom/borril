@@ -1096,6 +1096,40 @@ impl BorrilStore for LaggingStore {
         self.inner.load_pending_steers(instance_id).await
     }
 
+    async fn clear_instance_taint_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .clear_instance_taint_fenced(instance_id, expected_fence, now_ms)
+            .await
+    }
+
+    async fn set_instance_permission_mode(
+        &self,
+        instance_id: &InstanceId,
+        mode: Option<borril_kernel::PermissionMode>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .set_instance_permission_mode(instance_id, mode, now_ms)
+            .await
+    }
+
+    async fn persist_judge_wait_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        snapshot: &borril_kernel::SuspendedSnapshot,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .persist_judge_wait_fenced(instance_id, expected_fence, snapshot, now_ms)
+            .await
+    }
+
     async fn gc(&self, policy: &RetentionPolicy) -> Result<GcStats, StoreError> {
         self.inner.gc(policy).await
     }

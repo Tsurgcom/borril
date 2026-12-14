@@ -229,7 +229,7 @@ impl AgentDef {
         let spec = tool_spec_of(&tool);
         let meta = ToolRegistrationMeta {
             spec: Some(spec.clone()),
-            approval: tool.approval(),
+            permission: tool.permission(),
             speculative_safe: tool.speculative_safe(),
         };
         let tool = Arc::new(tool);

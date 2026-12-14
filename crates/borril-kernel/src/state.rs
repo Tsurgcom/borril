@@ -522,9 +522,13 @@ impl InstanceState {
     }
 
     pub(crate) fn absorb_frame_taint(&mut self) {
-        if self.frame.last_tainted_seq() > self.taint_cleared_through_seq {
+        if self.frame_holds_uncleared_taint() {
             self.tainted = true;
         }
+    }
+
+    pub fn frame_holds_uncleared_taint(&self) -> bool {
+        self.frame.last_tainted_seq() > self.taint_cleared_through_seq
     }
 
     pub fn epoch_core_profile(&self) -> &CoreProfile {

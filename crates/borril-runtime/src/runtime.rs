@@ -8,6 +8,7 @@ use crate::compaction::CompactionReport;
 use crate::context::ActorContext;
 use crate::events::AgentEvent;
 use crate::hooks::{HookHandler, HookSlot};
+use crate::permissions::TemplatePermissions;
 use crate::plugin::{LoadedPlugin, Plugin, PluginInfo, expand_plugins, load_plugin};
 use crate::policy::{PinnedTools, ToolPolicies, pin_tools, tool_policies};
 use crate::proactive::ProactiveEvent;
@@ -25,11 +26,11 @@ use crate::tools::{
     DEFAULT_HOOK_TIMEOUT, DEFAULT_MAX_TOOL_ERROR_BYTES, DEFAULT_TOOL_TIMEOUT, OutputHygiene,
     ScopedToolRegistry, ToolHandler, VerifierGateHandler,
 };
-use crate::typed_tool::{ApprovalPolicy, Tool, ToolRegistrationMeta, TypedToolAdapter};
+use crate::typed_tool::{Permission, Tool, ToolRegistrationMeta, TypedToolAdapter};
 use borril_kernel::{
     CALL_TOOL_NAME, CancelReason, CancelScope, ContentPart, Envelope, FrameEntry, InstanceId,
-    ModelRef, ResumeDecision, SEARCH_TOOLS_NAME, SenderRef, SteerMessage, TemplateSpec, ToolSpec,
-    TurnOutcome,
+    ModelRef, PermissionMode, ResumeDecision, SEARCH_TOOLS_NAME, SenderRef, SteerMessage,
+    TemplateSpec, ToolSpec, TurnOutcome,
 };
 use borril_providers::{
     ModelCatalog, ModelPricing, ModelProvider, PricingEntry, PricingRegistry, ProviderCapabilities,
@@ -106,7 +107,7 @@ pub(crate) const RESERVED_TOOL_NAMES: &[&str] = &[
 pub(crate) struct TemplateEntry {
     pub(crate) spec: Arc<TemplateSpec>,
     builtins: HashMap<String, Arc<dyn ToolHandler>>,
-    pub(crate) plugin_tool_meta: std::collections::BTreeMap<String, (ApprovalPolicy, bool)>,
+    pub(crate) plugin_tool_meta: std::collections::BTreeMap<String, (Permission, bool)>,
     pub(crate) plugin_hooks: Option<Arc<dyn HookHandler>>,
     plugins: Vec<Arc<LoadedPlugin>>,
     pub(crate) commands: crate::commands::CommandRegistry,
@@ -247,6 +248,7 @@ pub(crate) struct RuntimeInner {
     pub(crate) active_subagents: Arc<StdMutex<HashMap<String, ActiveSubagentEntry>>>,
     pub(crate) proxied_interactions: ProxiedInteractionMap,
     pub(crate) session_approved_tools: Arc<StdMutex<HashMap<String, HashMap<String, String>>>>,
+    pub(crate) template_permissions: StdMutex<HashMap<String, TemplatePermissions>>,
     pub(crate) subagent_semaphores: Arc<StdMutex<HashMap<String, Arc<Semaphore>>>>,
     pub(crate) proactive_events: broadcast::Sender<ProactiveEvent>,
     pub(crate) proactive_in_flight: StdMutex<HashSet<String>>,
@@ -523,6 +525,34 @@ impl RuntimeInner {
         Ok(())
     }
 
+    pub(crate) async fn store_instance_permission_mode(
+        &self,
+        instance_id: &InstanceId,
+        mode: Option<PermissionMode>,
+    ) -> Result<(), RuntimeError> {
+        let _inst_lock = self.acquire_instance_lock(instance_id).await;
+        self.reject_if_deleting(instance_id)?;
+        self.store
+            .set_instance_permission_mode(instance_id, mode, now_epoch_ms())
+            .await?;
+        if let Some(entry) = self.residents.read().await.get(&instance_id.canonical()) {
+            *entry
+                .permission_mode
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = mode;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn template_permissions(&self, template_id: &str) -> TemplatePermissions {
+        self.template_permissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(template_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub(crate) async fn acquire_instance_lock(
         &self,
         instance_id: &InstanceId,
@@ -564,14 +594,48 @@ impl RuntimeInner {
         target: InstanceId,
         port_id: String,
         payload: Value,
+        tainted: bool,
     ) {
         if self.is_shutting_down() {
             return;
         }
         let rt = self.clone();
         self.tasks.spawn(async move {
-            let _ = rt.send_bus_message(&from, &target, port_id, payload).await;
+            let _ = rt
+                .send_bus_message(&from, &target, port_id, payload, tainted)
+                .await;
         });
+    }
+
+    pub(crate) async fn is_instance_tainted(&self, id: &InstanceId) -> Result<bool, RuntimeError> {
+        let key = id.canonical();
+        {
+            let map = self.residents.read().await;
+            if let Some(entry) = map.get(&key)
+                && entry
+                    .live_turn
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|t| t.tainted)
+            {
+                return Ok(true);
+            }
+        }
+        if self
+            .active_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .is_some_and(|e| e.tainted.load(Ordering::SeqCst))
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .store
+            .inspect_instance(id)
+            .await?
+            .is_some_and(|inspection| inspection.tainted))
     }
 
     pub(crate) fn send_bus_message<'a>(
@@ -580,6 +644,7 @@ impl RuntimeInner {
         target: &'a InstanceId,
         port_id: impl Into<String>,
         payload: Value,
+        tainted: bool,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<String, RuntimeError>> + Send + 'a>,
     > {
@@ -598,6 +663,10 @@ impl RuntimeInner {
                 host_truth: None,
                 timestamp_ms: now_epoch_ms(),
                 preamble: Vec::new(),
+                provenance: borril_kernel::Provenance {
+                    wake: false,
+                    tainted,
+                },
             };
             let enq = self.enqueue_admitted(target, &env, None).await?;
             let is_res = self
@@ -825,6 +894,7 @@ impl RuntimeInner {
         let initially_tainted = hydrated.tainted;
         let last_active_at_ms = hydrated.last_active_at_ms;
         let timezone = Arc::new(StdMutex::new(hydrated.timezone.clone()));
+        let permission_mode = Arc::new(StdMutex::new(hydrated.permission_mode));
         let tree_budget = fresh_turn_tree_budget(&template);
         let state = build_instance_state(hydrated, template, tree_budget, false);
 
@@ -870,6 +940,7 @@ impl RuntimeInner {
             config: self.config.clone(),
             runtime: Arc::downgrade(self),
             timezone: timezone.clone(),
+            permission_mode: permission_mode.clone(),
         };
 
         {
@@ -885,6 +956,7 @@ impl RuntimeInner {
                     context_usage,
                     template: template_for_parent,
                     timezone,
+                    permission_mode,
                     template_generation: entry.generation,
                     pinned_tools,
                     stopped: stopped.clone(),
@@ -1046,6 +1118,7 @@ impl BorrilRuntime {
                     active_subagents: Arc::new(StdMutex::new(HashMap::new())),
                     proxied_interactions: Arc::new(StdMutex::new(HashMap::new())),
                     session_approved_tools: Arc::new(StdMutex::new(HashMap::new())),
+                    template_permissions: StdMutex::new(HashMap::new()),
                     subagent_semaphores: Arc::new(StdMutex::new(HashMap::new())),
                     proactive_events: crate::proactive::proactive_channel(),
                     proactive_in_flight: StdMutex::new(HashSet::new()),
@@ -1261,13 +1334,9 @@ impl BorrilRuntime {
             .await;
     }
 
-    pub async fn set_tool_approval_policy(
-        &self,
-        tool_name: impl Into<String>,
-        policy: ApprovalPolicy,
-    ) {
+    pub async fn set_tool_approval_policy(&self, tool_name: impl Into<String>, policy: Permission) {
         let mut tools = self.inner.tools.write().await;
-        tools.meta.entry(tool_name.into()).or_default().approval = policy;
+        tools.meta.entry(tool_name.into()).or_default().permission = policy;
         drop(tools);
         self.inner.bump_registry_generation();
     }
@@ -1505,13 +1574,13 @@ impl BorrilRuntime {
         &self,
         spec: ToolSpec,
         handler: Arc<dyn ToolHandler>,
-        approval: ApprovalPolicy,
+        permission: Permission,
     ) {
         let mut tools = self.inner.tools.write().await;
         let name = spec.name.clone();
         let meta = tools.meta.entry(name.clone()).or_default();
         meta.spec = Some(spec);
-        meta.approval = approval;
+        meta.permission = permission;
         tools.handlers.insert(name, handler);
         drop(tools);
         self.inner.bump_registry_generation();
@@ -2139,6 +2208,7 @@ impl BorrilRuntime {
             host_truth,
             timestamp_ms: now_epoch_ms(),
             preamble,
+            provenance: Default::default(),
         };
         let enq = self
             .inner
@@ -2195,8 +2265,9 @@ impl BorrilRuntime {
         port_id: impl Into<String>,
         payload: Value,
     ) -> Result<String, RuntimeError> {
+        let tainted = self.inner.is_instance_tainted(from).await?;
         self.inner
-            .send_bus_message(from, target, port_id, payload)
+            .send_bus_message(from, target, port_id, payload, tainted)
             .await
     }
 
@@ -2257,6 +2328,7 @@ impl BorrilRuntime {
             host_truth,
             timestamp_ms: now_epoch_ms(),
             preamble,
+            provenance: Default::default(),
         };
         let enq = self
             .inner
@@ -2560,6 +2632,7 @@ impl BorrilRuntime {
             host_truth,
             timestamp_ms: now_epoch_ms(),
             preamble: Vec::new(),
+            provenance: Default::default(),
         };
         let turn_id = envelope.turn_id.clone();
         let (undone, events) = self
@@ -3050,7 +3123,7 @@ mod snapshot_tests {
         }
     }
 
-    struct Gate(&'static str, ApprovalPolicy);
+    struct Gate(&'static str, Permission);
 
     impl Plugin for Gate {
         fn name(&self) -> &str {
@@ -3083,10 +3156,10 @@ mod snapshot_tests {
         let rt = BorrilRuntime::new(store, OutputHygiene::default());
         rt.register_provider(Arc::new(ScriptedProvider::new("mock", vec![])))
             .await;
-        rt.register_plugin(Gate("guarded", ApprovalPolicy::Always))
+        rt.register_plugin(Gate("guarded", Permission::Ask))
             .await
             .unwrap();
-        rt.register_plugin(Gate("open", ApprovalPolicy::Never))
+        rt.register_plugin(Gate("open", Permission::Allow))
             .await
             .unwrap();
         rt.register_template_with_plugins(template("t"), &["guarded".into()], Default::default())
@@ -3101,7 +3174,7 @@ mod snapshot_tests {
         let pinned = rt.inner.pin_tools(&loaded).await;
         let policies = rt.inner.tool_policies_for(&loaded.spec, &pinned).await;
 
-        assert_eq!(policies.approval("act"), ApprovalPolicy::Always);
+        assert_eq!(policies.permission("act"), Permission::Ask);
         let ctx = ActorContext {
             template_generation: 0,
             instance_id: InstanceId::new("t", "k"),
@@ -3127,6 +3200,6 @@ mod snapshot_tests {
         assert!(!Arc::ptr_eq(&loaded, &current));
         let pinned = rt.inner.pin_tools(&current).await;
         let policies = rt.inner.tool_policies_for(&current.spec, &pinned).await;
-        assert_eq!(policies.approval("act"), ApprovalPolicy::Never);
+        assert_eq!(policies.permission("act"), Permission::Allow);
     }
 }

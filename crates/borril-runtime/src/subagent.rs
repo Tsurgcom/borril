@@ -1,24 +1,26 @@
 use crate::actor::{
     ActiveStreamTask, EventBus, ModelStreamParams, SharedProviderSession, SpeculativeBatch,
     SpeculativeMap, build_instance_state, clear_speculative_reads, fresh_turn_tree_budget,
-    now_epoch_ms, retry_store_op, run_child_tool_batch, run_tool_batch_within_budget,
-    spawn_model_stream_task, tighten_calls, tool_batch_options,
+    judge_model, now_epoch_ms, recheck_permissions, refuse_calls, retry_store_op,
+    run_child_tool_batch, run_tool_batch_within_budget, spawn_model_stream_task, tighten_calls,
+    tool_batch_options,
 };
 use crate::compaction::{CachedCompactionError, run_cached_compaction, run_compaction_summary};
 use crate::context::ActorContext;
 use crate::hooks::HookSlot;
+use crate::judge::launch_judge;
 use crate::policy::{PinnedTools, ToolPolicies};
 use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
 use crate::store::{StoreError, SubagentRecord, SubagentSeed, SubagentStatus};
 use crate::telemetry::{GenAiSpan, new_span_id, now_unix_nano, trace_id_from_seed};
-use crate::tools::{ScopedToolRegistry, ToolHandler, VerifierGateHandler};
+use crate::tools::{ScopedToolRegistry, ToolHandler, VerifierGateHandler, review_tool_calls};
 use async_trait::async_trait;
 use borril_kernel::{
     CancelReason, CancelScope, CompactionReason, ConcurrencyClass, CoreProfile, Effect,
     EntryMetadata, Envelope, ExecutionTreeBudget, FailureCode, FrameEntryKind, FrameLog, HostEvent,
-    InstanceId, InstanceState, KernelEvent, LifecycleState, PendingInteraction, ResumeDecision,
-    SenderRef, SpawnMode, TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolSpec, TrustLevel,
-    TurnOutcome,
+    InstanceId, InstanceState, JUDGE_INTERACTION_KIND, KernelEvent, LifecycleState, ModelRef,
+    PendingInteraction, PermissionMode, PermissionSettings, ResumeDecision, SenderRef, SpawnMode,
+    TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolSpec, TrustLevel, TurnOutcome,
 };
 use borril_providers::{CacheRetention, ModelProvider, SessionConfig};
 use futures::stream::{FuturesOrdered, StreamExt};
@@ -166,6 +168,7 @@ pub(crate) struct ActiveSubagentEntry {
     pub tainted: Arc<AtomicBool>,
     pub template: Arc<TemplateSpec>,
     pub template_generation: u64,
+    pub mode: PermissionMode,
     registration: u64,
     permit: PermitSlot,
     semaphore: Arc<Semaphore>,
@@ -496,6 +499,7 @@ struct ChildDriver {
     cancel: CancellationToken,
     root_events: Option<EventBus>,
     caller_tainted: bool,
+    caller_mode: PermissionMode,
 }
 
 struct ChildRun {
@@ -510,6 +514,14 @@ struct ChildRun {
     gates: Arc<HashMap<String, Arc<dyn VerifierGateHandler>>>,
     driver: ChildDriver,
     prefix_gate: Option<PrefixGateRole>,
+}
+
+impl ChildRun {
+    fn mode(&self, rt: &RuntimeInner) -> PermissionMode {
+        rt.template_permissions(&self.template.id)
+            .mode
+            .stricter(self.driver.caller_mode)
+    }
 }
 
 enum Prepared {
@@ -559,6 +571,32 @@ impl RuntimeInner {
         }
     }
 
+    pub(crate) async fn session_mode(&self, instance_id: &InstanceId) -> PermissionMode {
+        let key = instance_id.canonical();
+        let template_mode = self.template_permissions(&instance_id.template_id).mode;
+        if let Some(entry) = self.residents.read().await.get(&key) {
+            let own = *entry
+                .permission_mode
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            return own.unwrap_or(template_mode);
+        }
+        if let Some(mode) = self
+            .active_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(|entry| entry.mode)
+        {
+            return mode;
+        }
+        match self.store.inspect_instance(instance_id).await {
+            Ok(Some(inspection)) => inspection.permission_mode.unwrap_or(template_mode),
+            Ok(None) => template_mode,
+            Err(_) => PermissionMode::Ask,
+        }
+    }
+
     async fn resident_events(&self, instance_id: &InstanceId) -> Option<EventBus> {
         self.residents
             .read()
@@ -581,6 +619,7 @@ impl RuntimeInner {
                 cancel: ctx.cancel.child_token(),
                 root_events: self.resident_events(&ctx.root_instance_id).await,
                 caller_tainted: self.is_parent_tainted(ctx).await,
+                caller_mode: self.session_mode(&ctx.instance_id).await,
             },
             Caller::Host(parent) => ChildDriver {
                 sender: SenderRef::Host,
@@ -590,6 +629,7 @@ impl RuntimeInner {
                 cancel: CancellationToken::new(),
                 root_events: self.resident_events(parent).await,
                 caller_tainted: false,
+                caller_mode: self.session_mode(parent).await,
             },
         }
     }
@@ -830,6 +870,7 @@ impl RuntimeInner {
                 tainted: tainted.clone(),
                 template: run.template.clone(),
                 template_generation: run.template_generation,
+                mode: run.mode(self),
                 registration,
                 permit: permit.clone(),
                 semaphore: semaphore.clone(),
@@ -1359,6 +1400,7 @@ enum Decision {
 struct ChildLoop {
     rt: Arc<RuntimeInner>,
     config: RuntimeConfig,
+    mode: PermissionMode,
     instance_id: InstanceId,
     record: SubagentRecord,
     input: Option<ChildInput>,
@@ -1401,8 +1443,10 @@ impl ChildLoop {
         let (internal_tx, internal_rx) = mpsc::channel::<KernelEvent>(64);
         let config = rt.config_snapshot();
         let speculative_cancel = run.driver.cancel.child_token();
+        let mode = run.mode(&rt);
         Self {
             config,
+            mode,
             instance_id: run.record.instance_id(),
             turn_id: String::new(),
             record: run.record,
@@ -1662,6 +1706,7 @@ impl ChildLoop {
             host_truth: None,
             timestamp_ms: now_ms,
             preamble: Vec::new(),
+            provenance: Default::default(),
         };
         let effects = self
             .step(
@@ -1890,7 +1935,9 @@ impl ChildLoop {
             && *seen == generation
         {
             state.template = policies.template.clone();
-            return policies.clone();
+            let policies = policies.clone();
+            self.refresh_permissions(state, &policies).await;
+            return policies;
         }
         let policies = Arc::new(
             self.rt
@@ -1899,7 +1946,30 @@ impl ChildLoop {
         );
         state.template = policies.template.clone();
         self.policy_cache = Some((generation, policies.clone()));
+        self.refresh_permissions(state, &policies).await;
         policies
+    }
+
+    async fn judge(&self, state: &InstanceState) -> Option<(Arc<dyn ModelProvider>, ModelRef)> {
+        let template = self.rt.template_permissions(&state.template.id);
+        let model = judge_model(state, &template)?;
+        let provider = self.rt.get_provider(&model.provider).await?;
+        Some((provider, model))
+    }
+
+    async fn refresh_permissions(&self, state: &mut InstanceState, policies: &ToolPolicies) {
+        let judge_available = self.judge(state).await.is_some();
+        state.permissions = PermissionSettings {
+            mode: self.mode,
+            tools: policies
+                .permissions
+                .iter()
+                .map(|(name, permission)| (name.clone(), *permission))
+                .collect(),
+            session_grants: Default::default(),
+            judge_available,
+            review_calls: self.hooks.snapshot().await.is_some(),
+        };
     }
 
     async fn step(&mut self, state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
@@ -1966,6 +2036,57 @@ impl ChildLoop {
                         Err(error) => return Flow::Done(self.store_failure(error)),
                     };
                     effects.extend(borril_kernel::step(state, ack));
+                }
+                Effect::PersistSuspension { fence, snapshot }
+                    if snapshot.interaction.kind == JUDGE_INTERACTION_KIND =>
+                {
+                    let interaction_id = snapshot.interaction.interaction_id.clone();
+                    let res = retry_store_op(|| {
+                        self.rt.store.persist_judge_wait_fenced(
+                            &self.instance_id,
+                            fence,
+                            &snapshot,
+                            now_epoch_ms(),
+                        )
+                    })
+                    .await;
+                    let event = match res {
+                        Ok(()) => KernelEvent::SuspensionPersisted { interaction_id },
+                        Err(StoreError::FenceLost {
+                            expected, observed, ..
+                        }) => KernelEvent::FenceLost { expected, observed },
+                        Err(error) => return Flow::Done(self.store_failure(error)),
+                    };
+                    effects.extend(borril_kernel::step(state, event));
+                }
+                Effect::ReviewToolCalls { batch_id, calls } => {
+                    let hooks = self.hooks.snapshot().await;
+                    let timeout = self.config.hook_timeout;
+                    let instance_id = self.instance_id.canonical();
+                    let turn_id = state
+                        .active_turn
+                        .as_ref()
+                        .map(|t| t.turn_id.clone())
+                        .unwrap_or_else(|| self.turn_id.clone());
+                    let tx = self.internal_tx.clone();
+                    tokio::spawn(async move {
+                        let reviews =
+                            review_tool_calls(hooks, instance_id, turn_id, calls, timeout).await;
+                        let _ = tx
+                            .send(KernelEvent::ToolCallsReviewed { batch_id, reviews })
+                            .await;
+                    });
+                }
+                Effect::JudgeToolCall { request } => {
+                    let judge = self.judge(state).await;
+                    launch_judge(
+                        judge,
+                        self.rt.store.clone(),
+                        self.rt.pricing.clone(),
+                        self.instance_id.canonical(),
+                        request,
+                        self.internal_tx.clone(),
+                    );
                 }
                 Effect::PersistSuspension { fence, snapshot } => {
                     let interaction = snapshot.interaction.clone();
@@ -2218,7 +2339,7 @@ impl ChildLoop {
                         speculative_dedup: self.speculative_dedup.clone(),
                         speculative_enabled: self.config.speculative_execution && !tainted,
                         speculative_safe_tools: policies.speculative_safe.clone(),
-                        approval_policies: policies.approvals.clone(),
+                        approval_policies: policies.permissions.clone(),
                         scrub_tags: self.config.scrub_tags.clone(),
                         tool_timeout: self.config.tool_timeout,
                         hook_timeout: self.config.hook_timeout,
@@ -2290,11 +2411,13 @@ impl ChildLoop {
                     let telemetry = self.rt.telemetry.clone();
                     let tx = self.internal_tx.clone();
                     let calls = tighten_calls(calls, &policies);
+                    let tainted =
+                        state.tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
+                    let (calls, refused) = recheck_permissions(&state.permissions, calls, tainted);
+                    refuse_calls(batch_id, refused, self.internal_tx.clone());
                     let options = tool_batch_options(
                         &self.rt.config_snapshot(),
                         &policies,
-                        HashSet::new(),
-                        state.tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted),
                         None,
                         state.active_turn.as_ref().map_or(0, |t| t.step_index),
                     );
@@ -2375,9 +2498,11 @@ impl ChildLoop {
                     port_id,
                     payload,
                 } => {
+                    let tainted =
+                        state.tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
                     let _ = self
                         .rt
-                        .send_bus_message(&self.instance_id, &target, port_id, payload)
+                        .send_bus_message(&self.instance_id, &target, port_id, payload, tainted)
                         .await;
                 }
                 Effect::AbortOnFenceLost => {

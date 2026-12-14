@@ -1770,7 +1770,7 @@ fn decide_tool_calls(
                     slots.push(ToolCallSlot::Settled(ToolCallResult {
                         call_id: call.call_id,
                         tool_name: call.tool_name,
-                        content: json!({ "denied": reason }),
+                        content: json!({ "error": reason }),
                         is_error: true,
                         trust: TrustLevel::Trusted,
                         denial_source: Some(DenialSource::Policy),
@@ -1834,6 +1834,17 @@ fn decide_tool_calls(
         }));
         to_execute.push(resolved.into_executable(&call));
         slots.push(ToolCallSlot::Running(call));
+    }
+
+    for slot in &slots {
+        if let ToolCallSlot::Settled(result) = slot {
+            effects.push(Effect::EmitHostEvent(HostEvent::ToolSettled {
+                turn_id: turn_id.clone(),
+                call_id: result.call_id.clone(),
+                tool_name: result.tool_name.clone(),
+                result: result.content.clone(),
+            }));
+        }
     }
 
     if let Some(turn) = state.active_turn.as_mut() {
@@ -2442,7 +2453,17 @@ fn judge_request(
             Vec::new()
         },
         user_requests: host_requests(state),
+        attended: turn_started_by_host(state, turn_id),
     }
+}
+
+fn turn_started_by_host(state: &InstanceState, turn_id: &str) -> bool {
+    state
+        .frame
+        .entries()
+        .iter()
+        .find(|e| e.turn_id == turn_id && matches!(e.kind, FrameEntryKind::UserInput { .. }))
+        .is_some_and(|e| e.metadata.origin.is_host())
 }
 
 fn payload_text(payload: &Value) -> String {

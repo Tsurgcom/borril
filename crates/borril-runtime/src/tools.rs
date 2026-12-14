@@ -9,17 +9,17 @@ use crate::subagent::SubagentRequest;
 use crate::telemetry::{
     GenAiSpan, TelemetryExporter, new_span_id, now_unix_nano, trace_id_from_seed,
 };
-use crate::typed_tool::{ApprovalPolicy, FATAL_TOOL_ERROR_PREFIX};
+use crate::typed_tool::FATAL_TOOL_ERROR_PREFIX;
 use async_trait::async_trait;
 use borril_kernel::{
-    CALL_TOOL_NAME, ConcurrencyClass, ExecutableToolCall, GateVerdict, OnSteerPolicy,
-    PendingInteraction, SEARCH_TOOLS_NAME, SpawnMode, TemplateSpec, ToolExecutionOutcome, ToolSpec,
+    CALL_TOOL_NAME, ConcurrencyClass, ExecutableToolCall, GateVerdict, HookVerdict,
+    SEARCH_TOOLS_NAME, SpawnMode, TemplateSpec, ToolCallReview, ToolExecutionOutcome, ToolSpec,
     TrustLevel, closest_name,
 };
 use futures::stream::{FuturesOrdered, StreamExt};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -992,13 +992,9 @@ pub struct ToolBatchOptions {
     pub hook_timeout: Duration,
     pub max_error_bytes: usize,
     pub tool_specs: HashMap<String, ToolSpec>,
-    pub approval_policies: HashMap<String, ApprovalPolicy>,
-    pub session_approved_tools: HashSet<String>,
     /// Tools whose registered parameters no longer match the spec the model was shown, with
     /// the error each call returns instead of running.
     pub schema_conflicts: HashMap<String, String>,
-    /// Whether the turn holds untrusted input, so a mutating call without approval suspends.
-    pub tainted: bool,
     pub event_bus: Option<EventBus>,
     pub step_index: u32,
 }
@@ -1010,14 +1006,63 @@ impl Default for ToolBatchOptions {
             hook_timeout: DEFAULT_HOOK_TIMEOUT,
             max_error_bytes: DEFAULT_MAX_TOOL_ERROR_BYTES,
             tool_specs: HashMap::new(),
-            approval_policies: HashMap::new(),
-            session_approved_tools: HashSet::new(),
             schema_conflicts: HashMap::new(),
-            tainted: false,
             event_bus: None,
             step_index: 0,
         }
     }
+}
+
+pub(crate) async fn review_call(
+    hook: &dyn HookHandler,
+    input: BeforeToolInput,
+    timeout: Duration,
+) -> HookVerdict {
+    let tool_name = input.tool_name.clone();
+    let call_id = input.call_id.clone();
+    match tokio::time::timeout(timeout, hook.before_tool(input)).await {
+        Ok(BeforeToolDecision::Allow) => HookVerdict::Allow,
+        Ok(BeforeToolDecision::EditArgs { args }) => HookVerdict::EditArgs { args },
+        Ok(BeforeToolDecision::Deny { reason }) => HookVerdict::Deny { reason },
+        Ok(BeforeToolDecision::Suspend { interaction }) => HookVerdict::Suspend { interaction },
+        Err(_) => {
+            tracing::warn!(tool = %tool_name, call_id = %call_id, "before_tool hook timed out");
+            HookVerdict::Deny {
+                reason: format!("before_tool hook timed out after {}ms", timeout.as_millis()),
+            }
+        }
+    }
+}
+
+pub(crate) async fn review_tool_calls(
+    hook: Option<Arc<dyn HookHandler>>,
+    instance_id: String,
+    turn_id: String,
+    calls: Vec<ExecutableToolCall>,
+    timeout: Duration,
+) -> Vec<ToolCallReview> {
+    let mut reviews = Vec::with_capacity(calls.len());
+    for call in calls {
+        let verdict = match hook.as_ref() {
+            Some(hook) => {
+                let input = BeforeToolInput {
+                    instance_id: instance_id.clone(),
+                    turn_id: turn_id.clone(),
+                    call_id: call.call_id.clone(),
+                    tool_name: call.tool_name.clone(),
+                    args: call.args.clone(),
+                    approved: call.approved,
+                };
+                review_call(hook.as_ref(), input, timeout).await
+            }
+            None => HookVerdict::Allow,
+        };
+        reviews.push(ToolCallReview {
+            call_id: call.call_id,
+            verdict,
+        });
+    }
+    reviews
 }
 
 type ResourceKeyLockMap = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
@@ -1295,90 +1340,32 @@ async fn run_single_tool_call(
         None
     };
 
-    let policy = opts
-        .approval_policies
-        .get(&call.tool_name)
-        .copied()
-        .unwrap_or(ApprovalPolicy::Never);
-    let session_approved = opts.session_approved_tools.contains(&call.tool_name);
-    if opts.tainted && call.concurrency.is_mutating() && !call.approved {
-        let interaction = PendingInteraction {
-            interaction_id: format!("taint_gate_{}", call.call_id),
-            kind: "tainted_tool_approval".into(),
-            prompt: format!(
-                "Approve side-effecting tool '{}' while session contains untrusted external input?",
-                call.tool_name
-            ),
-            payload: json!({
-                "call_id": call.call_id,
-                "tool_name": call.tool_name,
-                "args": redacted_initial_args,
-            }),
-            on_steer: OnSteerPolicy::Cancel,
-        };
-        return (call.call_id, ToolExecutionOutcome::Suspend { interaction });
-    }
-    let needs_approval = !call.approved
-        && !session_approved
-        && match policy {
-            ApprovalPolicy::Never => false,
-            ApprovalPolicy::OnRequest => call.concurrency.is_mutating(),
-            ApprovalPolicy::Always => true,
-        };
-    if needs_approval {
-        let interaction = PendingInteraction {
-            interaction_id: format!("approve_{}", call.call_id),
-            kind: "tool_approval".into(),
-            prompt: format!("Approve tool '{}'?", call.tool_name),
-            payload: json!({
-                "tool_name": call.tool_name,
-                "call_id": call.call_id,
-                "args": redacted_initial_args,
-            }),
-            on_steer: OnSteerPolicy::Keep,
-        };
-        let outcome = ToolExecutionOutcome::Suspend { interaction };
-        return (call.call_id, outcome);
-    }
-
     let mut effective_args = call.args.clone();
-    let pre_outcome = if let Some(ref hook) = hooks {
-        let input = BeforeToolInput {
-            instance_id: call_ctx.instance_id.canonical(),
-            turn_id: call_ctx.turn_id.clone(),
-            call_id: call.call_id.clone(),
-            tool_name: call.tool_name.clone(),
-            args: effective_args.clone(),
-            approved: call.approved || session_approved,
-        };
-        match tokio::time::timeout(opts.hook_timeout, hook.before_tool(input)).await {
-            Ok(BeforeToolDecision::Allow) => None,
-            Ok(BeforeToolDecision::EditArgs { args }) => {
-                effective_args = args;
-                None
-            }
-            Ok(BeforeToolDecision::Deny { reason }) => {
-                Some(ToolExecutionOutcome::Error { message: reason })
-            }
-            Ok(BeforeToolDecision::Suspend { interaction }) => {
-                Some(ToolExecutionOutcome::Suspend { interaction })
-            }
-            Err(_) => {
-                tracing::warn!(
-                    tool = %call.tool_name,
-                    call_id = %call.call_id,
-                    "before_tool hook timed out"
-                );
-                Some(ToolExecutionOutcome::Error {
-                    message: format!(
-                        "before_tool hook timed out after {}ms",
-                        opts.hook_timeout.as_millis()
-                    ),
-                })
+    let pre_outcome = match hooks.as_ref() {
+        Some(hook) if !call.reviewed => {
+            let input = BeforeToolInput {
+                instance_id: call_ctx.instance_id.canonical(),
+                turn_id: call_ctx.turn_id.clone(),
+                call_id: call.call_id.clone(),
+                tool_name: call.tool_name.clone(),
+                args: effective_args.clone(),
+                approved: call.approved,
+            };
+            match review_call(hook.as_ref(), input, opts.hook_timeout).await {
+                HookVerdict::Allow => None,
+                HookVerdict::EditArgs { args } => {
+                    effective_args = args;
+                    None
+                }
+                HookVerdict::Deny { reason } => {
+                    Some(ToolExecutionOutcome::Error { message: reason })
+                }
+                HookVerdict::Suspend { interaction } => {
+                    Some(ToolExecutionOutcome::Suspend { interaction })
+                }
             }
         }
-    } else {
-        None
+        _ => None,
     };
 
     let outcome = match pre_outcome {
@@ -1388,7 +1375,7 @@ async fn run_single_tool_call(
                 handler,
                 &call_ctx,
                 effective_args.clone(),
-                call.approved || session_approved,
+                call.approved,
                 &call.tool_name,
                 opts.tool_timeout,
             )

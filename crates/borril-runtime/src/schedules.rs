@@ -319,6 +319,10 @@ async fn deliver_firing(inner: &std::sync::Arc<RuntimeInner>, firing: DueSchedul
         host_truth: None,
         timestamp_ms: now_epoch_ms(),
         preamble: Vec::new(),
+        provenance: borril_kernel::Provenance {
+            wake: true,
+            tainted: false,
+        },
     };
     let enqueued = inner
         .admitted(&firing.instance_id, || async {
