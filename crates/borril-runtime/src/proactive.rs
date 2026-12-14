@@ -682,6 +682,49 @@ impl BorrilRuntime {
     ///
     /// Returns [`RuntimeError::UnknownTemplate`] if the instance's template isn't registered.
     /// A failed model request is reported as [`ProactiveOutcome::Failed`], not as an error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use borril_kernel::{ProactiveSettings, StopReason, TimeSettings, TokenUsage};
+    /// # use borril_providers::{ProviderEvent, ScriptedProvider};
+    /// # use borril_runtime::{AgentDef, BorrilRuntime, ProactiveEvent, ProactiveOutcome};
+    /// # use std::sync::Arc;
+    /// # use std::time::Duration;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let decision = r#"{"act": true, "message": "Remind them about the report."}"#;
+    /// let reply = |text: &str| {
+    ///     vec![
+    ///         ProviderEvent::TextDelta(text.into()),
+    ///         ProviderEvent::Completed { stop_reason: StopReason::EndTurn, usage: TokenUsage::default() },
+    ///     ]
+    /// };
+    /// let provider = ScriptedProvider::new("scripted", vec![reply(decision), reply("Your report is due.")]);
+    /// let runtime = BorrilRuntime::builder()
+    ///     .provider(Arc::new(provider))
+    ///     .agent(AgentDef::new("assistant").model("scripted/model").time(TimeSettings {
+    ///         proactive: Some(ProactiveSettings::new(
+    ///             Duration::from_secs(2 * 3600),
+    ///             "Remind the user about unfinished reports.",
+    ///         )),
+    ///         ..TimeSettings::default()
+    ///     }))
+    ///     .build()
+    ///     .await?;
+    /// let mut proactive = runtime.subscribe_proactive();
+    /// let session = runtime.session("assistant", "user-42");
+    /// let outcome = session.check_proactive().await?;
+    /// assert!(matches!(outcome, ProactiveOutcome::Acted { .. }));
+    /// loop {
+    ///     if let Some(ProactiveEvent::TurnFinished { outcome, .. }) = proactive.recv().await {
+    ///         println!("send to the user: {outcome:?}");
+    ///         break;
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn check_proactive(
         &self,
         instance_id: &InstanceId,
