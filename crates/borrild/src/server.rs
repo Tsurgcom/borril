@@ -1442,6 +1442,7 @@ async fn handle_register_mount(state: &DaemonState, params: Value) -> Result<Val
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RegisterTemplateParams {
     id: String,
     version: String,
@@ -1476,6 +1477,28 @@ struct RegisterTemplateParams {
     time: Option<TimeParams>,
     #[serde(default)]
     plugins: Vec<String>,
+    #[serde(default, rename = "seal_policy")]
+    _seal_policy: Option<serde::de::IgnoredAny>,
+}
+
+const TIME_FIELDS: [&str; 5] = [
+    "scheduling",
+    "timestamps",
+    "timezone",
+    "turn_budget_ms",
+    "proactive",
+];
+
+fn reject_top_level_time_fields(params: &Value) -> Result<(), RpcError> {
+    match TIME_FIELDS
+        .iter()
+        .find(|field| params.get(**field).is_some())
+    {
+        Some(field) => Err(RpcError::validation(format!(
+            "template field '{field}' belongs to the time settings since protocol 0.3: send it as 'time.{field}', for example {{\"time\": {{\"{field}\": ...}}}}"
+        ))),
+        None => Ok(()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1781,6 +1804,7 @@ async fn handle_register_template(
     conn_id: u64,
     params: Value,
 ) -> Result<Value, RpcError> {
+    reject_top_level_time_fields(&params)?;
     let p: RegisterTemplateParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
 
@@ -1884,6 +1908,7 @@ async fn handle_register_template(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpsertTemplateParams {
     id: String,
     model: String,
@@ -1962,6 +1987,7 @@ async fn handle_upsert_template(
     conn_id: u64,
     params: Value,
 ) -> Result<Value, RpcError> {
+    reject_top_level_time_fields(&params)?;
     let p: UpsertTemplateParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
 

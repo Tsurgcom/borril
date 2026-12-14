@@ -84,12 +84,12 @@ fn first_user_text(request: &ProjectedRequest) -> String {
         .expect("a user message")
 }
 
-#[tokio::test]
-async fn template_time_settings_and_instance_timezones_over_the_wire() {
+async fn start_daemon(
+    provider: Arc<ScriptedProvider>,
+) -> (Client, CancellationToken, tokio::task::JoinHandle<()>) {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
-    let provider = Arc::new(ScriptedProvider::new("scripted", vec![answer(), answer()]));
     let rt = BorrilRuntime::new(store, OutputHygiene::default());
-    rt.register_provider(provider.clone()).await;
+    rt.register_provider(provider).await;
 
     let sock = std::env::temp_dir().join(format!("borrild_time_{}.sock", Uuid::new_v4().simple()));
     let shutdown = CancellationToken::new();
@@ -117,6 +117,13 @@ async fn template_time_settings_and_instance_timezones_over_the_wire() {
         )
         .await
         .unwrap();
+    (client, shutdown, daemon)
+}
+
+#[tokio::test]
+async fn template_time_settings_and_instance_timezones_over_the_wire() {
+    let provider = Arc::new(ScriptedProvider::new("scripted", vec![answer(), answer()]));
+    let (mut client, shutdown, daemon) = start_daemon(provider.clone()).await;
 
     for (time, expected) in [
         (json!({ "timezone": "Mars/Olympus" }), "unknown time zone"),
@@ -207,6 +214,99 @@ async fn template_time_settings_and_instance_timezones_over_the_wire() {
     assert!(berlin.ends_with(" Europe/Berlin]\nhello"), "{berlin}");
     let tokyo = first_user_text(&requests[1]);
     assert!(tokyo.ends_with(" +09:00 Asia/Tokyo]\nhello"), "{tokyo}");
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;
+}
+
+fn full_template(id: &str, extra: Value) -> Value {
+    let mut template = json!({
+        "id": id,
+        "version": "1",
+        "persona": "Keeps time.",
+        "model_policy": { "primary": { "provider": "scripted", "model": "m1" } },
+        "ports": [{ "id": "chat", "output_schema": null, "stream_mode": "LiveText",
+                    "has_verifier_gate": false, "max_gate_retries": 0 }]
+    });
+    for (field, value) in extra.as_object().unwrap() {
+        template[field] = value.clone();
+    }
+    template
+}
+
+#[tokio::test]
+async fn templates_reject_time_fields_outside_the_time_settings() {
+    let provider = Arc::new(ScriptedProvider::new("scripted", vec![]));
+    let (mut client, shutdown, daemon) = start_daemon(provider).await;
+
+    for (method, params) in [
+        (
+            "template.upsert",
+            json!({ "id": "old", "model": "scripted/m1", "scheduling": true }),
+        ),
+        (
+            "registry.register_template",
+            full_template("old", json!({ "scheduling": true })),
+        ),
+    ] {
+        let err = client.call(method, params).await.unwrap_err();
+        assert_eq!(err.code, -32002, "{method}: {}", err.message);
+        assert!(
+            err.message.contains("'scheduling'") && err.message.contains("'time.scheduling'"),
+            "{method}: {}",
+            err.message
+        );
+    }
+
+    let err = client
+        .call(
+            "template.upsert",
+            json!({ "id": "old", "model": "scripted/m1", "timezone": "Europe/Berlin" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("'time.timezone'"), "{}", err.message);
+
+    for (method, params) in [
+        (
+            "template.upsert",
+            json!({ "id": "typo", "model": "scripted/m1", "turn_budget": 60_000 }),
+        ),
+        (
+            "registry.register_template",
+            full_template("typo", json!({ "allowed_tool": ["x"] })),
+        ),
+    ] {
+        let err = client.call(method, params).await.unwrap_err();
+        assert!(
+            err.message.contains("unknown field"),
+            "{method}: {}",
+            err.message
+        );
+    }
+
+    client
+        .call(
+            "registry.register_template",
+            full_template(
+                "legacy",
+                json!({ "seal_policy": "PruneOnly", "time": { "scheduling": true } }),
+            ),
+        )
+        .await
+        .unwrap();
+    let listed = client
+        .call("registry.list", json!({ "include": ["templates"] }))
+        .await
+        .unwrap();
+    let legacy = listed["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "legacy")
+        .unwrap()
+        .clone();
+    assert!(legacy.to_string().contains("schedule_wakeup"), "{legacy}");
 
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;
