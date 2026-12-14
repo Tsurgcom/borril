@@ -197,7 +197,9 @@ class WasmPlugin:
     the daemon's default, set with its `--wasm-*` flags. Each load sends
     the module again, so an edited module, or the same one with other
     limits, becomes a new version of the plugin for agents started
-    afterwards; agents already started keep theirs.
+    afterwards; agents already started keep theirs. Limits belong to the
+    plugin version, not to an agent: two agents that enable the plugin
+    share the limits of the version current when each started.
 
     Args:
         path: The `.wasm` file. It is resolved to an absolute path here,

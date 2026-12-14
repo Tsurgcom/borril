@@ -48,9 +48,9 @@ const MAX_CONCURRENT_CALLS: usize = 256;
 ///
 /// Each call runs in a fresh instance, so the limits are per call, and they cover the
 /// module's start function, which runs at the beginning of every call. At most
-/// `max_concurrent_calls` calls of one plugin run at once, which bounds the plugin's memory
-/// to `max_concurrent_calls * memory_bytes` no matter how many agents use it. Between calls
-/// it holds only its compiled code.
+/// `max_concurrent_calls` calls of one loaded plugin run at once, which bounds its memory to
+/// `max_concurrent_calls * memory_bytes` no matter how many agents use it. Between calls it
+/// holds only its compiled code.
 ///
 /// # Examples
 ///

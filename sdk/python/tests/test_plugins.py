@@ -410,7 +410,7 @@ class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
                 await client.close()
                 await mock_llm.stop()
 
-    async def test_wasm_plugin_from_a_path_is_loaded_once_and_called(self) -> None:
+    async def test_wasm_plugin_from_a_path_is_shared_and_called(self) -> None:
         mock_llm = MockSseServer(
             [
                 tool_use("toolu_c", "convert", {"value": 10, "from": "kg", "to": "lb"}),

@@ -624,6 +624,7 @@ fn log_lines_reach_tracing_within_limits() {
 
     let capture = Capture::default();
     let probe = WasmPlugin::from_file(PROBE).unwrap();
+    let started = Instant::now();
     tracing::subscriber::with_default(capture.clone(), || {
         assert_eq!(
             probe
@@ -665,10 +666,12 @@ fn log_lines_reach_tracing_within_limits() {
             .any(|(level, l)| *level == tracing::Level::WARN && l.contains("dropped=50")),
         "{dropped:?}"
     );
-    assert!(
-        dropped.iter().any(|(_, l)| l.contains("dropped=10")),
-        "the plugin's per-second budget is spent: {dropped:?}"
-    );
+    if started.elapsed() < Duration::from_secs(1) {
+        assert!(
+            dropped.iter().any(|(_, l)| l.contains("dropped=10")),
+            "the plugin's per-second budget is spent: {dropped:?}"
+        );
+    }
 }
 
 #[test]

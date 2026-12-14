@@ -901,6 +901,7 @@ class BorrilClient:
         """
         wasm = plugin if isinstance(plugin, WasmPlugin) else WasmPlugin(plugin)
         await self._send_load_wasm_plugin(wasm)
+        self._wasm_plugins.pop(wasm.path, None)
         self._wasm_plugins[wasm.path] = wasm
         return wasm
 

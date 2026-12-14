@@ -41,7 +41,7 @@ mod host {
     }
 }
 
-/// Writes a line to the host's log, through `tracing`, tagged with the plugin and tool.
+/// Emits a line as a `tracing` event in the host, tagged with the plugin and tool.
 ///
 /// The host keeps at most 1 KiB of a line, 100 lines per call and 100 lines per second for
 /// the plugin, and drops the rest. The model never sees log lines. Outside WebAssembly, for

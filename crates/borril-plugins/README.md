@@ -237,8 +237,10 @@ borril_plugin_guest::export!(plugin);
 
 with `crate-type = ["cdylib"]` and dependencies on `borril-plugin-guest`, `serde` (with
 `derive`) and `schemars`. As with Rust tools, the doc comment on the argument type is the
-tool description and field doc comments describe the parameters. `log!` writes to the
-host's log and `now_ms()` reads the host's clock. A tool that panics fails with the panic
+tool description and field doc comments describe the parameters. `log!` emits a `tracing`
+event in the host and `now_ms()` reads the host's clock. A Rust host sees the events
+through its own `tracing` subscriber; `borrild` installs none, so there they are
+discarded. A tool that panics fails with the panic
 message and its source location, which the model sees as the tool error. Build it with:
 
 ```sh
@@ -353,7 +355,7 @@ A module may import these functions from the module `borril`, and nothing else:
 
 | Import | Signature | Does |
 | --- | --- | --- |
-| `borril_log` | `(level: i32, ptr: i32, len: i32)` | Writes the UTF-8 text at `ptr` to the host's `tracing` log, with the plugin and tool as fields. Levels are 1 error, 2 warn, 3 info, 4 debug and 5 trace; lower values log as errors and higher ones as trace. The host keeps at most 1 KiB of a line, 100 lines per call and 100 lines per second for the plugin, replaces control characters with spaces, and drops the rest, and text outside the memory, with one warning per call. |
+| `borril_log` | `(level: i32, ptr: i32, len: i32)` | Emits the UTF-8 text at `ptr` as a `tracing` event, with the plugin and tool as fields. Levels are 1 error, 2 warn, 3 info, 4 debug and 5 trace; lower values log as errors and higher ones as trace. The host keeps at most 1 KiB of a line, 100 lines per call and 100 lines per second for the plugin, replaces control characters with spaces, and drops the rest, and text outside the memory, with one warning per call. |
 | `borril_now_ms` | `() -> i64` | Returns the wall-clock time in milliseconds since the Unix epoch. |
 
 A start function runs at the beginning of every call, under that call's limits. The host
