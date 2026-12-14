@@ -1109,6 +1109,14 @@ impl BorrilRuntime {
         spec
     }
 
+    pub(crate) async fn registered_tool_meta(&self) -> HashMap<String, ToolRegistrationMeta> {
+        let map = self.inner.tool_meta.read().await;
+        map.iter()
+            .filter(|(_, v)| v.spec.is_some())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     pub(crate) async fn registered_tool_specs(&self) -> HashMap<String, ToolSpec> {
         let map = self.inner.tool_meta.read().await;
         map.iter()

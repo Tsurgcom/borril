@@ -1,6 +1,6 @@
 use crate::runtime::{BorrilRuntime, RuntimeError};
 use crate::skills::{FileSkillCatalog, FileSkillError, SkillResources};
-use crate::typed_tool::{Tool, tool_spec_of};
+use crate::typed_tool::{Tool, ToolRegistrationMeta, tool_spec_of};
 use borril_kernel::{
     BudgetPolicy, CoreProfileSchema, ModelPolicy, ModelRef, PortSpec, ReasoningEffort,
     SkillSummary, StreamMode, TemplateSpec, ToolSpec,
@@ -16,14 +16,23 @@ type ToolRegistration = Arc<dyn Fn(BorrilRuntime) -> BoxFuture<'static, ()> + Se
 
 #[derive(Clone)]
 pub(crate) struct AttachedTool {
-    pub(crate) spec: ToolSpec,
+    pub(crate) meta: ToolRegistrationMeta,
     pub(crate) register: ToolRegistration,
+}
+
+impl AttachedTool {
+    pub(crate) fn name(&self) -> &str {
+        self.meta
+            .spec
+            .as_ref()
+            .map_or("", |spec| spec.name.as_str())
+    }
 }
 
 impl std::fmt::Debug for AttachedTool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AttachedTool")
-            .field("name", &self.spec.name)
+            .field("name", &self.name())
             .finish_non_exhaustive()
     }
 }
@@ -167,8 +176,10 @@ impl AgentDef {
     ///
     /// [`RuntimeBuilder::build`](crate::RuntimeBuilder::build) registers the tool with the
     /// runtime, so it needs no separate [`RuntimeBuilder::tool`](crate::RuntimeBuilder::tool)
-    /// call. Several agents may attach the same tool; attaching two different tools under one
-    /// name fails the build.
+    /// call. Several agents may attach clones of one tool. The build fails when a tool of the
+    /// same name is already registered or attached with a different schema, description,
+    /// effect, trust, approval or speculative setting; otherwise the first registration runs
+    /// every call to that name.
     ///
     /// # Examples
     ///
@@ -192,6 +203,11 @@ impl AgentDef {
     /// ```
     pub fn with_tool<T: Tool>(mut self, tool: T) -> Self {
         let spec = tool_spec_of(&tool);
+        let meta = ToolRegistrationMeta {
+            spec: Some(spec.clone()),
+            approval: tool.approval(),
+            speculative_safe: tool.speculative_safe(),
+        };
         let tool = Arc::new(tool);
         let register: ToolRegistration = Arc::new(move |rt: BorrilRuntime| {
             let tool = tool.clone();
@@ -200,9 +216,9 @@ impl AgentDef {
             })
         });
         self.explicit_tool_specs.retain(|t| t.name != spec.name);
-        self.attached_tools.retain(|t| t.spec.name != spec.name);
-        self.explicit_tool_specs.push(spec.clone());
-        self.attached_tools.push(AttachedTool { spec, register });
+        self.attached_tools.retain(|t| t.name() != spec.name);
+        self.explicit_tool_specs.push(spec);
+        self.attached_tools.push(AttachedTool { meta, register });
         self
     }
 

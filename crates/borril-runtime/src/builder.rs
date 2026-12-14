@@ -5,8 +5,8 @@ use crate::store::sqlite::SqliteStore;
 use crate::store::{BorrilStore, SqliteOptions, SqliteSynchronous};
 use crate::telemetry::TelemetryExporter;
 use crate::tools::{OutputHygiene, ToolHandler, VerifierGateHandler};
-use crate::typed_tool::Tool;
-use borril_kernel::{TemplateSpec, ToolSpec};
+use crate::typed_tool::{Tool, ToolRegistrationMeta};
+use borril_kernel::TemplateSpec;
 use borril_providers::{
     ModelCatalog, ModelProvider, PricingRegistry, ProviderApi, build_provider_from_env,
 };
@@ -315,22 +315,26 @@ async fn register_attached_tools(
     rt: &BorrilRuntime,
     agents: &mut [AgentDef],
 ) -> Result<(), RuntimeError> {
-    let mut known: HashMap<String, ToolSpec> = rt.registered_tool_specs().await;
+    let mut known: HashMap<String, ToolRegistrationMeta> = rt.registered_tool_meta().await;
     for agent in agents.iter_mut() {
         for tool in agent.take_attached_tools() {
-            if let Some(existing) = known.get(&tool.spec.name) {
-                if *existing != tool.spec {
+            let name = tool.name().to_string();
+            if let Some(existing) = known.get(&name) {
+                if !same_registration(existing, &tool.meta) {
                     return Err(RuntimeError::Validation(format!(
-                        "agent '{}' attaches a tool named '{}' that differs from one already registered",
+                        "agent '{}' attaches a tool named '{name}' that differs from one already registered",
                         agent.id(),
-                        tool.spec.name
                     )));
                 }
                 continue;
             }
             (tool.register)(rt.clone()).await;
-            known.insert(tool.spec.name.clone(), tool.spec);
+            known.insert(name, tool.meta);
         }
     }
     Ok(())
+}
+
+fn same_registration(a: &ToolRegistrationMeta, b: &ToolRegistrationMeta) -> bool {
+    a.spec == b.spec && a.approval == b.approval && a.speculative_safe == b.speculative_safe
 }

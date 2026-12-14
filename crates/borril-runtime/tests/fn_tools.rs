@@ -293,11 +293,20 @@ async fn fn_tools_run_end_to_end_through_the_runtime() {
     rt.shutdown().await;
 }
 
+async fn build_error(builder: RuntimeBuilder) -> String {
+    match builder.build().await {
+        Err(RuntimeError::Validation(message)) => message,
+        Err(other) => panic!("unexpected error: {other}"),
+        Ok(_) => panic!("conflicting tools named get_weather must not build"),
+    }
+}
+
 #[tokio::test]
 async fn agents_can_share_an_attached_tool_but_not_a_name() {
     let weather = tool_fn("get_weather", get_weather);
     let shared = BorrilRuntime::builder()
         .provider(Arc::new(ScriptedProvider::new("mock", vec![])))
+        .tool(weather.clone())
         .agent(
             AgentDef::new("a")
                 .model("mock/demo-1")
@@ -306,28 +315,34 @@ async fn agents_can_share_an_attached_tool_but_not_a_name() {
         .agent(AgentDef::new("b").model("mock/demo-1").with_tool(weather))
         .build()
         .await
-        .expect("the same tool may be attached twice");
+        .expect("the same tool may be registered and attached more than once");
     shared.shutdown().await;
 
-    let clash = BorrilRuntime::builder()
-        .provider(Arc::new(ScriptedProvider::new("mock", vec![])))
-        .agent(
-            AgentDef::new("a")
-                .model("mock/demo-1")
-                .with_tool(tool_fn("get_weather", get_weather)),
-        )
-        .agent(
-            AgentDef::new("b")
-                .model("mock/demo-1")
-                .with_tool(tool_fn("get_weather", get_weather).mutating()),
-        )
-        .build()
-        .await;
-    match clash {
-        Err(RuntimeError::Validation(message)) => {
-            assert!(message.contains("get_weather"), "{message}")
-        }
-        Err(other) => panic!("unexpected error: {other}"),
-        Ok(_) => panic!("two different tools named get_weather must not build"),
+    let conflicts = [
+        tool_fn("get_weather", get_weather).mutating(),
+        tool_fn("get_weather", get_weather).approval(ApprovalPolicy::Always),
+        tool_fn("get_weather", get_weather).speculative_safe(),
+        tool_fn("get_weather", get_weather).description("Other weather."),
+    ];
+    for conflict in conflicts {
+        let between_agents = BorrilRuntime::builder()
+            .provider(Arc::new(ScriptedProvider::new("mock", vec![])))
+            .agent(
+                AgentDef::new("a")
+                    .model("mock/demo-1")
+                    .with_tool(tool_fn("get_weather", get_weather)),
+            )
+            .agent(
+                AgentDef::new("b")
+                    .model("mock/demo-1")
+                    .with_tool(conflict.clone()),
+            );
+        assert!(build_error(between_agents).await.contains("get_weather"));
+
+        let with_builder_tool = BorrilRuntime::builder()
+            .provider(Arc::new(ScriptedProvider::new("mock", vec![])))
+            .tool(tool_fn("get_weather", get_weather))
+            .agent(AgentDef::new("a").model("mock/demo-1").with_tool(conflict));
+        assert!(build_error(with_builder_tool).await.contains("get_weather"));
     }
 }
