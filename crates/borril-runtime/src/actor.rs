@@ -2091,7 +2091,16 @@ async fn drive_effects(
                 })
                 .await;
                 let ack_ev = match res {
-                    Ok(()) => KernelEvent::SuspensionPersisted { interaction_id },
+                    Ok(()) => {
+                        match handles.runtime.upgrade() {
+                            Some(rt) => {
+                                let _inst_lock = rt.acquire_instance_lock(&state.id).await;
+                                cleanup.remove_now().await;
+                            }
+                            None => cleanup.remove_now().await,
+                        }
+                        KernelEvent::SuspensionPersisted { interaction_id }
+                    }
                     Err(StoreError::FenceLost {
                         expected, observed, ..
                     }) => KernelEvent::FenceLost { expected, observed },
