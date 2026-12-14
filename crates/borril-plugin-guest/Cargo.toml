@@ -1,7 +1,7 @@
 [package]
 name = "borril-plugin-guest"
 version.workspace = true
-edition = "2021"
+edition = "2024"
 license.workspace = true
 description = "Write Borril plugins in Rust and compile them to WebAssembly"
 

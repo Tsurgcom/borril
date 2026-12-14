@@ -1,9 +1,9 @@
 #![doc = include_str!("../README.md")]
 
 use schemars::JsonSchema;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
-use serde_json::{json, Map, Value};
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
 use std::fmt::Display;
 
 pub use schemars;
@@ -316,27 +316,28 @@ pub mod abi {
 #[macro_export]
 macro_rules! export {
     ($plugin:path) => {
-        #[no_mangle]
+        // The ABI needs fixed export names; the owner approved #[unsafe(no_mangle)] here as the one exception to keeping unsafe in borrild/src/sys.rs.
+        #[unsafe(no_mangle)]
         pub extern "C" fn borril_abi_version() -> i32 {
             $crate::ABI_VERSION
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub extern "C" fn borril_alloc(len: i32) -> i32 {
             $crate::abi::alloc(len)
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub extern "C" fn borril_free(ptr: i32, len: i32) {
             $crate::abi::free(ptr, len)
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub extern "C" fn borril_manifest() -> i64 {
             $crate::abi::manifest($plugin())
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub extern "C" fn borril_call(
             name_ptr: i32,
             name_len: i32,
