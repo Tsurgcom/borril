@@ -550,9 +550,9 @@ impl Session {
 
     /// Answers the approval a waiting subagent of this session asks for and waits for its run.
     ///
-    /// The subagent continues the turn it suspended, with `decision` applied to the call it
-    /// asked about. While a turn of this session still waits on the subagent, answer with
-    /// [`Session::resume`] instead.
+    /// The subagent may sit anywhere below this session. It continues the turn it suspended,
+    /// with `decision` applied to the call it asked about. While a turn of this session still
+    /// waits on the subagent, answer with [`Session::resume`] instead.
     ///
     /// # Errors
     ///

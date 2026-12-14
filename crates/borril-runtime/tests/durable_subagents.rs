@@ -1,5 +1,5 @@
 use borril_kernel::{
-    DenialSource, ExecutionTreeBudget, FailureCode, ProjectedBlock, ProjectedRequest,
+    DenialSource, ExecutionTreeBudget, FailureCode, HostEvent, ProjectedBlock, ProjectedRequest,
     ProjectedRole, SpawnMode, StopReason,
 };
 use borril_providers::{
@@ -8,7 +8,7 @@ use borril_providers::{
 };
 use borril_runtime::prelude::*;
 use borril_runtime::{
-    ActorContext, BorrilStore, MAX_SUBAGENT_MESSAGE_CHARS, SubagentRecord, SubagentRequest,
+    ActorContext, BorrilStore, MAX_SUBAGENT_MESSAGE_CHARS, SubagentRequest, SubagentResult,
     SubagentStatus,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1314,34 +1314,46 @@ async fn a_subagent_that_reads_untrusted_input_passes_its_taint_to_its_own_subag
     let write = suspended(&next.outcome);
     assert_eq!(write.kind, "tainted_tool_approval");
     assert_eq!(write.payload["tool_name"], json!("write"));
-    let done = session
-        .approve(write.interaction_id)
-        .await
-        .unwrap()
-        .collect_result()
-        .await
-        .unwrap();
-    assert_eq!(done.text, "boss done");
+
+    session.cancel().await;
+    let helper = session.subagents().await.unwrap().remove(0);
+    let leaf = rt.subagents(&helper.instance_id()).await.unwrap().remove(0);
+    let answered = answer_when_idle(
+        &session,
+        &leaf.subagent_id,
+        &write.interaction_id,
+        ResumeDecision::Approve,
+    )
+    .await;
+    assert_eq!(
+        answered.status,
+        SubagentStatus::Completed,
+        "{:?}",
+        answered.outcome
+    );
     assert_eq!(writes.load(Ordering::SeqCst), 1);
     rt.shutdown().await;
 }
 
-async fn wait_until_waiting(rt: &BorrilRuntime, parent: &InstanceId) -> Vec<SubagentRecord> {
+async fn answer_when_idle(
+    session: &Session,
+    subagent_id: &str,
+    interaction_id: &str,
+    decision: ResumeDecision,
+) -> SubagentResult {
     for _ in 0..500 {
-        let listed = rt.subagents(parent).await.unwrap();
-        if listed.len() == 2
-            && listed.iter().all(|r| {
-                matches!(
-                    r.status,
-                    SubagentStatus::Waiting | SubagentStatus::Completed
-                )
-            })
+        match session
+            .answer_subagent(subagent_id, interaction_id, decision.clone())
+            .await
         {
-            return listed;
+            Ok(result) => return result,
+            Err(RuntimeError::Validation(message)) if message.contains("running") => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("the answer was refused: {error}"),
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("the subagents never settled");
+    panic!("a turn kept waiting on the subagent");
 }
 
 #[tokio::test]
@@ -1349,79 +1361,75 @@ async fn a_subagent_waiting_for_approval_survives_a_restart_and_resumes_once_ans
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let writes = Arc::new(AtomicUsize::new(0));
     let router = Router::new(approval_script);
-    let parent = InstanceId::new("boss", "alice");
-    let write_it = || SubagentRequest {
-        template_id: "helper".into(),
-        port_id: String::new(),
-        mode: SpawnMode::CleanRoom {
-            brief: json!("write it"),
-        },
-        allowed_tools_override: None,
-        max_steps_override: None,
-    };
 
     let first = approval_runtime(store.clone(), router.clone(), writes.clone()).await;
-    let mut spawns = Vec::new();
-    for call_id in ["c_approve", "c_deny"] {
-        let spawner = first.clone();
-        let ctx = parent_ctx(&parent, call_id);
-        let req = write_it();
-        spawns.push(tokio::spawn(async move {
-            spawner.spawn_subagent(&ctx, req).await
-        }));
+    let mut asked = Vec::new();
+    for key in ["alice", "bob"] {
+        let interaction = suspended(&first.session("boss", key).run("go").await.unwrap().outcome);
+        assert_eq!(interaction.kind, "tool_approval");
+        asked.push(interaction);
     }
-    let listed = wait_until_waiting(&first, &parent).await;
     assert_eq!(writes.load(Ordering::SeqCst), 0, "a subagent wrote unasked");
-    for record in &listed {
-        assert_eq!(record.status, SubagentStatus::Waiting);
-    }
     first.shutdown().await;
-    for spawn in spawns {
-        assert_eq!(
-            spawn.await.unwrap().unwrap().status,
-            SubagentStatus::Waiting
-        );
-    }
 
     let second = approval_runtime(store.clone(), router.clone(), writes.clone()).await;
-    let listed = second.subagents(&parent).await.unwrap();
-    assert_eq!(listed.len(), 2);
-    let mut answers = Vec::new();
-    for (record, decision) in listed.iter().zip([
+    let decisions = [
         ResumeDecision::Approve,
         ResumeDecision::Reject {
             source: DenialSource::User,
             reason: "not today".into(),
         },
-    ]) {
+    ];
+    for ((key, interaction), decision) in ["alice", "bob"].into_iter().zip(&asked).zip(decisions) {
+        let session = second.session("boss", key);
+        let record = session.subagents().await.unwrap().remove(0);
         assert_eq!(record.status, SubagentStatus::Waiting);
-        let asked = suspended(record.outcome.as_ref().unwrap());
-        assert_eq!(asked.kind, "tool_approval");
+        assert_eq!(suspended(record.outcome.as_ref().unwrap()), *interaction);
         assert!(
-            second
-                .answer_subagent(
-                    &parent,
-                    &record.subagent_id,
-                    "approve_wrong",
-                    decision.clone()
-                )
+            session
+                .answer_subagent(&record.subagent_id, "approve_wrong", decision.clone())
                 .await
                 .is_err()
         );
-        answers.push(
-            second
+        let answered = session
+            .answer_subagent(&record.subagent_id, &interaction.interaction_id, decision)
+            .await
+            .unwrap();
+        assert_eq!(
+            answered.status,
+            SubagentStatus::Completed,
+            "{:?}",
+            answered.outcome
+        );
+        assert!(
+            session
                 .answer_subagent(
-                    &parent,
                     &record.subagent_id,
-                    &asked.interaction_id,
-                    decision,
+                    &interaction.interaction_id,
+                    ResumeDecision::Approve
                 )
                 .await
-                .unwrap(),
+                .is_err(),
+            "a completed subagent took an answer"
+        );
+        let events = second
+            .events_since(session.instance_id(), 0, 20)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                events.last().map(|e| &e.event),
+                Some(HostEvent::TurnFinished {
+                    outcome: TurnOutcome::Failed {
+                        code: FailureCode::RecoveryRequired,
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "{events:?}"
         );
     }
-    assert_eq!(answers[0].status, SubagentStatus::Completed);
-    assert_eq!(answers[1].status, SubagentStatus::Completed);
     assert_eq!(writes.load(Ordering::SeqCst), 1);
     let helper = router.requests_for("HELPER").last().cloned().unwrap();
     assert!(
@@ -1430,18 +1438,5 @@ async fn a_subagent_waiting_for_approval_survives_a_restart_and_resumes_once_ans
             .to_string()
             .contains("not today")
     );
-    assert!(
-        second
-            .answer_subagent(
-                &parent,
-                &listed[0].subagent_id,
-                "approve_c_guarded",
-                ResumeDecision::Approve
-            )
-            .await
-            .is_err(),
-        "a completed subagent took an answer"
-    );
-    assert_eq!(writes.load(Ordering::SeqCst), 1);
     second.shutdown().await;
 }

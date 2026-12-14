@@ -574,11 +574,11 @@ class Session:
     ) -> SubagentResult:
         """Answers the approval a waiting subagent asks for and waits for its run.
 
-        The subagent continues the turn it suspended, with the decision applied to
-        the call it asked about. Use this once no turn of this session waits on the
-        subagent, for example after the turn moved on or the daemon restarted. While
-        a turn still waits, its question arrives as that turn's suspension, answered
-        with `resume`.
+        The subagent may sit anywhere below this session. It continues the turn it
+        suspended, with the decision applied to the call it asked about. Use this once
+        no turn of this session waits on the subagent, for example after the turn
+        moved on or the daemon restarted. While a turn still waits, its question
+        arrives as that turn's suspension, answered with `resume`.
 
         Args:
             subagent_id: ID of the subagent, as in `Subagent.id`.

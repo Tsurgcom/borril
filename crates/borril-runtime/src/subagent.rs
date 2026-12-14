@@ -981,7 +981,15 @@ impl RuntimeInner {
         interaction_id: &str,
         decision: ResumeDecision,
     ) -> Result<SubagentResult, RuntimeError> {
-        let record = self.owned_subagent(parent, subagent_id).await?;
+        let owner = parent.canonical();
+        let record = match self.store.subagent(subagent_id).await? {
+            Some(record) if record.parent_id == owner || record.root_id == owner => record,
+            _ => {
+                return Err(RuntimeError::Validation(format!(
+                    "'{owner}' has no subagent '{subagent_id}'"
+                )));
+            }
+        };
         let asked = record.status == SubagentStatus::Waiting
             && matches!(
                 &record.outcome,
@@ -1185,8 +1193,9 @@ impl BorrilRuntime {
 
     /// Answers the approval a waiting subagent of `parent` asks for and waits for its run to end.
     ///
-    /// The subagent continues the turn it suspended, with `decision` applied to the call it
-    /// asked about. Use this once no turn of `parent` waits on the subagent, for example after
+    /// `parent` is the instance that spawned the subagent or the session at the root of its
+    /// tree. The subagent continues the turn it suspended, with `decision` applied to the call
+    /// it asked about. Use this once no turn of `parent` waits on the subagent, for example after
     /// the parent's turn moved on or after a restart. While a parent turn still waits, the
     /// question reaches the host as that turn's suspension, answered with
     /// [`BorrilRuntime::resume`] on `parent`.
@@ -2245,8 +2254,7 @@ impl ChildLoop {
                     let options = tool_batch_options(
                         &self.rt.config_snapshot(),
                         &policies,
-                        policies
-                            .granted(&self.rt.session_grants_for(&self.driver.root_instance_id)),
+                        HashSet::new(),
                         state.tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted),
                         None,
                         state.active_turn.as_ref().map_or(0, |t| t.step_index),
