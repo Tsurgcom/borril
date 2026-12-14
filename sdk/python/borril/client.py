@@ -1104,6 +1104,8 @@ class BorrilClient:
             The daemon's reply.
 
         Raises:
+            ValueError: Two handler commands' names differ only in `-`, `_`
+                or `.`.
             BorrilRpcError: The daemon rejected the template, for example
                 because it names an unregistered tool or skill.
         """
@@ -1170,6 +1172,12 @@ class BorrilClient:
         if manage_subagents:
             params["manage_subagents"] = True
         if commands:
+            handler_names = [c.handler.name for c in commands if c.handler]
+            if len(set(handler_names)) != len(handler_names):
+                raise ValueError(
+                    "two handler commands differ only in '-', '_' or '.'; "
+                    "rename one of them"
+                )
             for cmd in commands:
                 if cmd.handler is not None and (
                     self._tools.get(cmd.handler.name) is not cmd.handler
@@ -1451,8 +1459,8 @@ class BorrilClient:
             Every command, sorted by name, built-ins and skills included.
 
         Raises:
-            BorrilRpcError: Neither or both arguments were given, or the
-                template is not registered.
+            BorrilRpcError: Neither argument was given, or the template is
+                not registered. With both, `template_id` is used.
         """
         params: dict[str, Any] = {}
         if template_id is not None:

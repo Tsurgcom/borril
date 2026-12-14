@@ -399,3 +399,38 @@ async fn commands_are_plain_text_outside_an_explicit_submit() {
     assert_not_a_command(&rt, &provider, "plain").await;
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_subagent_reply_is_plain_text() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            ScriptedProvider::tool_calls([(
+                "spawn_subagent",
+                json!({ "template_id": "helper", "brief": "look around" }),
+            )]),
+            text("/guide /compact"),
+            text("done"),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .store(memory())
+        .provider(provider.clone())
+        .plugin(Shortcuts)
+        .schedule_sweep_interval(Duration::from_secs(3600))
+        .agent(agent().subagents(["helper"]))
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m")
+                .instructions("HELPER"),
+        )
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("assistant", "parent");
+    assert_eq!(session.run("delegate").await.unwrap().text, "done");
+    assert_eq!(provider.seen_requests().len(), 3);
+    assert!(request(&provider, 2).contains("/guide /compact"));
+    assert_not_a_command(&rt, &provider, "parent").await;
+    rt.shutdown().await;
+}

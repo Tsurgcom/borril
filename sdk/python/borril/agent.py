@@ -471,8 +471,7 @@ class Session:
     ) -> TurnReply | CommandResult:
         """Sends a line the user typed, running slash commands in it.
 
-        `/compact`, `/model name` and other session commands run on their
-        own. Prompt and skill commands chain: `/review /tests fix this`
+        `/compact`, `/fork` and other session commands run on their own. Prompt and skill commands chain: `/review /tests fix this`
         loads both, then sends `fix this` as the message. A loaded skill
         stays loaded for the rest of the session. A line with no command is
         sent as it is. Only text sent through `submit` is read as a command.

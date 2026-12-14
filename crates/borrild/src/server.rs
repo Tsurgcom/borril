@@ -779,7 +779,8 @@ pub async fn serve_connection<R, W>(
                     let _ = reliable_tx.send(SequencedFrame { seq: 0, frame }).await;
                     drop(permit);
                 } else if session.ordered_requests.load(Ordering::Acquire)
-                    && !is_unordered_wait_method(&method, &params)
+                    && !is_unordered_wait_method(&method)
+                    && !dispatch_runs_command(&state, &method, &params).await
                 {
                     if ordered_tx.send((id, method, params, permit)).await.is_err() {
                         break;
@@ -861,11 +862,40 @@ fn is_registry_write(method: &str) -> bool {
     )
 }
 
-fn is_unordered_wait_method(method: &str, params: &Value) -> bool {
-    match method {
-        "instance.compact" | "command.invoke" => true,
-        "instance.dispatch" => params.get("parse_commands").and_then(Value::as_bool) == Some(true),
-        _ => false,
+fn is_unordered_wait_method(method: &str) -> bool {
+    matches!(method, "instance.compact" | "command.invoke")
+}
+
+async fn dispatch_runs_command(state: &DaemonState, method: &str, params: &Value) -> bool {
+    if method != "instance.dispatch"
+        || params.get("parse_commands").and_then(Value::as_bool) != Some(true)
+    {
+        return false;
+    }
+    let Some(text) = dispatch_line_text(params.get("payload").unwrap_or(&Value::Null)) else {
+        return false;
+    };
+    let Some(template_id) = params
+        .get("instance_id")
+        .and_then(Value::as_str)
+        .and_then(|i| parse_instance_id(i).ok())
+        .map(|id| id.template_id)
+    else {
+        return false;
+    };
+    matches!(
+        state.runtime.parse_input(&template_id, &text).await,
+        Ok(ParsedInput::Command { .. })
+    )
+}
+
+fn dispatch_line_text(payload: &Value) -> Option<String> {
+    match payload {
+        Value::String(s) => Some(s.clone()),
+        other => other
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     }
 }
 
@@ -2689,19 +2719,13 @@ async fn handle_dispatch(
     let mut payload = p.payload;
     let mut preamble = Vec::new();
     if p.parse_commands {
-        let text = match &payload {
-            Value::String(s) => s.clone(),
-            other => match other.get("message").and_then(Value::as_str) {
-                Some(s) => s.to_string(),
-                None => {
-                    return (
-                        Err(RpcError::invalid_params(
-                            "parse_commands needs a text payload or one with a 'message'",
-                        )),
-                        None,
-                    );
-                }
-            },
+        let Some(text) = dispatch_line_text(&payload) else {
+            return (
+                Err(RpcError::invalid_params(
+                    "parse_commands needs a text payload or one with a 'message'",
+                )),
+                None,
+            );
         };
         match state.runtime.parse_input(&id.template_id, &text).await {
             Ok(ParsedInput::Command { name, args }) => {
