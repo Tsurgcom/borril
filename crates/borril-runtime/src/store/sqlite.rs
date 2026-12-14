@@ -3047,16 +3047,16 @@ impl BorrilStore for SqliteStore {
                 if next_fire_at.is_some()
                     && let Some(previous) = last_dispatch_id.as_deref()
                 {
-                    let previous_still_queued: bool = tx
+                    let previous_pending: bool = tx
                         .query_row(
                             "SELECT EXISTS (SELECT 1 FROM mailbox
                              WHERE instance_id = ?1 AND idempotency_key = ?2
-                               AND status = 'queued')",
+                               AND status IN ('queued', 'claimed'))",
                             params![canonical, previous],
                             |r| r.get(0),
                         )
                         .map_err(map_sql_err)?;
-                    if previous_still_queued {
+                    if previous_pending {
                         tx.execute(
                             "UPDATE schedules SET next_fire_at_ms = ?2 WHERE schedule_id = ?1",
                             params![schedule_id, next_fire_at],
