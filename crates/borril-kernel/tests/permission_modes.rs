@@ -109,6 +109,7 @@ fn envelope(turn_id: &str, text: &str, sender: SenderRef, provenance: Provenance
         attachments: vec![],
         host_truth: None,
         timestamp_ms: 1_000,
+        preamble: Vec::new(),
         provenance,
     }
 }
