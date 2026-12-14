@@ -55,11 +55,32 @@ def shout(text: str) -> str:
     \"\"\"
     return text.upper()
 
+@tool
+def slow(seconds: float) -> str:
+    \"\"\"Wait a while.
+
+    Args:
+        seconds: How long.
+    \"\"\"
+    import time
+
+    time.sleep(seconds)
+    return "waited"
+
+@tool(approval=True)
+def wipe(target: str) -> str:
+    \"\"\"Delete something.
+
+    Args:
+        target: What to delete.
+    \"\"\"
+    return f"wiped {{target}}"
+
 print("printed while loading")
 
 agent = Agent(
     model="anthropic_mock/claude-sonnet-5-5",
-    tools=[lookup],
+    tools=[lookup, slow, wipe],
     commands=[Command.prompt("terse", "Answer in one word."), shout],
     provider=ProviderSpec(
         id="anthropic_mock", kind="anthropic", base_url={base_url!r}, api_key="sk-mock"
@@ -186,6 +207,40 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         path = self.write_agent("agent.repl()\n")
         term = Pty([sys.executable, str(path)], _env(), self.dir.name)
         await self.chat(term)
+
+    async def test_typing_while_busy_steers_or_queues_and_approvals_ask(
+        self,
+    ) -> None:
+        self.mock._responses[:] = [
+            tool_use("c1", "slow", {"seconds": 2}),
+            text_reply("Done waiting."),
+            text_reply("Queued answer."),
+            tool_use("c2", "wipe", {"target": "cache"}),
+            text_reply("Wiped."),
+        ]
+        path = self.write_agent()
+        term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
+        await term.expect("session repl-")
+        term.send("wait for it\r")
+        await term.expect("slow")
+        term.send("also check Rome\r")
+        await term.expect("↳ also check Rome")
+        term.send(">> what next?\r")
+        await term.expect("Done waiting.")
+        await term.expect("Queued answer.")
+        bodies = [json.dumps(b) for b in self.mock.seen_bodies]
+        self.assertIn("also check Rome", bodies[1])
+        self.assertNotIn("what next?", bodies[1])
+        self.assertIn("what next?", bodies[2])
+        term.send("clean up\r")
+        await term.expect("approve?")
+        await term.expect("wipe")
+        term.send("y\r")
+        await term.expect("Wiped.")
+        term.send("/new\r")
+        await term.expect("→ session repl-")
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
 
     async def test_a_broken_file_is_reported_and_exits(self) -> None:
         path = Path(self.dir.name) / "broken.py"
