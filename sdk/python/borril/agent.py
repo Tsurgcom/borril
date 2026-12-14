@@ -17,7 +17,7 @@ from .events import (
     TurnReply,
     parse_wire_event,
 )
-from .plugins import Plugin, PluginSource, resolve_plugins
+from .plugins import Plugin, PluginSource, WasmPlugin, resolve_plugins
 from .schedules import Interval, Schedule
 from .skills import SkillSource, resolve_skills
 from .terminal import TerminalPrinter
@@ -505,6 +505,8 @@ class Agent:
             plugin built into the daemon. A `Plugin`, or a path to a plugin
             directory (starting with `.`, `~` or containing `/`), is loaded
             and registered once per connection however many agents use it.
+            A path ending in `.wasm`, or a `WasmPlugin`, is a WebAssembly
+            plugin, which the daemon loads once and shares.
         name: Template id. Defaults to a random id.
         provider: Extra model provider to register.
         providers: Extra model providers to register.
@@ -580,7 +582,7 @@ class Agent:
         self.instructions = instructions
         self.tools: list[Tool] = [t if isinstance(t, Tool) else Tool(t) for t in tools]
         self.skills, self.pinned_skills = resolve_skills(skills, pinned_skills)
-        self.plugins: list[str | Plugin] = resolve_plugins(plugins)
+        self.plugins: list[str | Plugin | WasmPlugin] = resolve_plugins(plugins)
         self.template_id = _slugify(name) if name else f"agent_{uuid.uuid4().hex[:8]}"
         self.port_id = port_id
         self.stream_mode = stream_mode
@@ -655,6 +657,9 @@ class Agent:
                     await self.client.register_skill(sk)
                 for plugin in host_plugins:
                     await self.client.register_plugin(plugin)
+            for entry in self.plugins:
+                if isinstance(entry, WasmPlugin):
+                    await self.client.load_wasm_plugin(entry)
 
             await self._upsert_template(self.template_id, self.model)
         except BaseException:

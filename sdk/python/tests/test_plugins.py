@@ -12,8 +12,26 @@ from typing import Any
 from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 from test_tools_and_skills import text_reply, tool_use, write_skill
 
-from borril import Agent, BorrilClient, Plugin, ProviderSpec, Skill, tool
+from borril import (
+    Agent,
+    BorrilClient,
+    BorrilRpcError,
+    Plugin,
+    ProviderSpec,
+    Skill,
+    WasmPlugin,
+    tool,
+)
 from borril.plugins import resolve_plugins
+
+WASM_FIXTURE = (
+    Path(__file__).resolve().parents[3]
+    / "crates"
+    / "borril-plugins"
+    / "tests"
+    / "fixtures"
+    / "unit_convert.wasm"
+)
 
 
 def tool_results(body: dict) -> dict[str, Any]:
@@ -82,6 +100,15 @@ def add_note(text: str) -> str:
 
 
 class TestPluginDefinitions(unittest.TestCase):
+    def test_wasm_paths_become_wasm_plugins(self) -> None:
+        resolved = resolve_plugins(["sandbox", "plugins/convert.wasm", "x.wasm"])
+        self.assertEqual(resolved[0], "sandbox")
+        self.assertIsInstance(resolved[1], WasmPlugin)
+        self.assertTrue(Path(resolved[1].path).is_absolute())
+        self.assertTrue(resolved[2].path.endswith("/x.wasm"))
+        with self.assertRaises(ValueError):
+            resolve_plugins(["a.wasm", "./a.wasm"])
+
     def test_plugin_validates_its_name_and_wraps_tools(self) -> None:
         with self.assertRaises(ValueError):
             Plugin("Not Valid")
@@ -337,6 +364,68 @@ class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
             finally:
                 await client.close()
                 await mock_llm.stop()
+
+    async def test_wasm_plugin_from_a_path_is_loaded_once_and_called(self) -> None:
+        mock_llm = MockSseServer(
+            [
+                tool_use("toolu_c", "convert", {"value": 10, "from": "kg", "to": "lb"}),
+                text_reply("About 22 lb."),
+                text_reply("Second agent."),
+            ]
+        )
+        await mock_llm.start()
+        client = BorrilClient.local(borrild_bin=BORRILD_BIN)
+        await client.connect()
+        sent: list[str] = []
+        original_rpc = client._rpc
+
+        async def counting_rpc(method: str, params: Any, *args: Any, **kw: Any) -> Any:
+            sent.append(method)
+            return await original_rpc(method, params, *args, **kw)
+
+        client._rpc = counting_rpc  # type: ignore[method-assign]
+        try:
+            first = Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                plugins=[str(WASM_FIXTURE)],
+                provider=mock_provider(mock_llm),
+                client=client,
+            )
+            second = Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                plugins=[WasmPlugin(WASM_FIXTURE)],
+                client=client,
+            )
+            await first.start()
+            await second.start()
+            self.assertEqual(sent.count("registry.load_wasm_plugin"), 1)
+            self.assertEqual(first.plugins[0].name, "unit-convert")
+            self.assertEqual(second.plugins[0].name, "unit-convert")
+
+            reply = await first.run("How many pounds is 10 kg?")
+            self.assertEqual(reply.text, "About 22 lb.")
+            body = mock_llm.seen_bodies[0]
+            self.assertIn("convert", [t["name"] for t in body["tools"]])
+            self.assertIn("Use the convert tool", json.dumps(body["system"]))
+            converted = json.dumps(tool_results(mock_llm.seen_bodies[1])["toolu_c"])
+            self.assertIn("22.046226218", converted)
+
+            reply = await second.run("Hi.")
+            self.assertEqual(reply.text, "Second agent.")
+
+            listed = await client.registry_list(include=["plugins"])
+            plugin = next(p for p in listed["plugins"] if p["name"] == "unit-convert")
+            self.assertEqual(plugin["source"], "wasm")
+            self.assertEqual(plugin["tools"], ["convert", "list_units"])
+
+            with tempfile.TemporaryDirectory() as tmp:
+                bogus = Path(tmp) / "bogus.wasm"
+                bogus.write_bytes(b"not wasm")
+                with self.assertRaises(BorrilRpcError):
+                    await client.load_wasm_plugin(bogus)
+        finally:
+            await client.close()
+            await mock_llm.stop()
 
 
 if __name__ == "__main__":

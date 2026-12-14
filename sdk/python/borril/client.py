@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Optional
 
-from .plugins import Plugin
+from .plugins import Plugin, WasmPlugin
 from .schedules import Interval, Schedule, schedule_timing
 from .skills import Skill
 from .terminal import format_call
@@ -229,6 +229,7 @@ class BorrilClient:
         self._tools: dict[str, Tool] = {}
         self._plugins: dict[str, Plugin] = {}
         self._plugins_sent: set[str] = set()
+        self._wasm_plugins: dict[str, WasmPlugin] = {}
         self._gates: dict[str, Callable[..., Any]] = {}
         self._hooks: dict[str, Callable[..., Any]] = {}
         self._hook_timeout_ms: int = 15_000
@@ -324,6 +325,7 @@ class BorrilClient:
             or self._providers
             or self._skills
             or self._plugins
+            or self._wasm_plugins
             or self._pricing
         ):
             return "host"
@@ -604,6 +606,8 @@ class BorrilClient:
             for plugin in self._plugins.values():
                 await self._rpc("registry.register_plugin", plugin.to_wire())
                 self._plugins_sent.add(plugin.name)
+            for wasm in self._wasm_plugins.values():
+                await self._send_load_wasm_plugin(wasm)
             for tpl in self._templates.values():
                 resolved = self._resolve_template_tools(tpl)
                 await self._rpc("registry.register_template", tpl.to_wire(resolved))
@@ -848,6 +852,38 @@ class BorrilClient:
         self._plugins_sent.add(plugin.name)
         return reply
 
+    async def load_wasm_plugin(
+        self, plugin: WasmPlugin | str | os.PathLike[str]
+    ) -> WasmPlugin:
+        """Loads a WebAssembly plugin into the connected daemon.
+
+        Loading the same module again, from any path, does nothing. The
+        plugin is loaded again after a reconnect.
+
+        Args:
+            plugin: A `WasmPlugin` or the path to a `.wasm` file.
+
+        Returns:
+            The plugin, with `name` set from its manifest. Templates enable
+            it by that name.
+
+        Raises:
+            BorrilRpcError: The file cannot be read, is not a valid plugin,
+                or a different plugin already has its name.
+        """
+        wasm = plugin if isinstance(plugin, WasmPlugin) else WasmPlugin(plugin)
+        known = self._wasm_plugins.get(wasm.path)
+        if known is not None and known.name is not None:
+            wasm.name = known.name
+            return wasm
+        await self._send_load_wasm_plugin(wasm)
+        self._wasm_plugins[wasm.path] = wasm
+        return wasm
+
+    async def _send_load_wasm_plugin(self, wasm: WasmPlugin) -> None:
+        reply = await self._rpc("registry.load_wasm_plugin", {"path": wasm.path})
+        wasm.name = reply["name"]
+
     async def register_template(self, template: Template) -> dict[str, Any]:
         self._validate_template_gates(template)
         self._templates[template.id] = template
@@ -873,7 +909,7 @@ class BorrilClient:
         idle_evict_ms: Optional[int] = None,
         version: str = "0.1.0",
         scheduling: bool = False,
-        plugins: Optional[list[str | Plugin]] = None,
+        plugins: Optional[list[str | Plugin | WasmPlugin]] = None,
     ) -> dict[str, Any]:
         """Creates or replaces a template from a model and a list of tools.
 
@@ -898,8 +934,8 @@ class BorrilClient:
             scheduling: Give the model the `schedule_wakeup`, `list_schedules`
                 and `cancel_schedule` tools so it can follow up later.
             plugins: Plugins to enable, by name for plugins built into the
-                daemon or as `Plugin` objects, which are registered first if
-                needed.
+                daemon or already loaded, or as `Plugin` or `WasmPlugin`
+                objects, which are registered or loaded first if needed.
 
         Returns:
             The daemon's reply.
@@ -943,6 +979,9 @@ class BorrilClient:
             if isinstance(entry, Plugin):
                 await self.register_plugin(entry)
                 plugin_names.append(entry.name)
+            elif isinstance(entry, WasmPlugin):
+                loaded = await self.load_wasm_plugin(entry)
+                plugin_names.append(str(loaded.name))
             elif isinstance(entry, str):
                 plugin_names.append(entry)
             else:

@@ -9,7 +9,7 @@ from typing import Any, Callable, Sequence, Union
 from .skills import Skill, SkillSource, resolve_skills
 from .tools import Tool
 
-PluginSource = Union["Plugin", str, "os.PathLike[str]"]
+PluginSource = Union["Plugin", "WasmPlugin", str, "os.PathLike[str]"]
 
 _NAME_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 
@@ -175,6 +175,36 @@ class Plugin:
         return f"Plugin({self.name!r}, tools={[t.name for t in self.tools]!r})"
 
 
+class WasmPlugin:
+    """A plugin compiled to WebAssembly, loaded and run by the daemon.
+
+    The daemon compiles the module once and shares it between every agent
+    that enables it. Each tool call runs in a fresh, sandboxed instance with
+    no file, network or clock access. The plugin's name, tools and
+    instructions come from the module's manifest, so `name` is known only
+    once the module is loaded.
+
+    `Agent(plugins=["./plugins/convert.wasm"])` creates one for you: any
+    path ending in `.wasm` is a WebAssembly plugin.
+
+    Args:
+        path: The `.wasm` file. It is resolved to an absolute path here,
+            because the daemon may run in another directory.
+
+    Examples:
+        ```python
+        agent = Agent(model=..., plugins=[WasmPlugin("./plugins/convert.wasm")])
+        ```
+    """
+
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        self.path = os.path.abspath(os.path.expanduser(os.fspath(path)))
+        self.name: str | None = None
+
+    def __repr__(self) -> str:
+        return f"WasmPlugin({self.path!r}, name={self.name!r})"
+
+
 def _tool_definition(t: Tool) -> tuple[Any, ...]:
     return (
         t.name,
@@ -187,13 +217,19 @@ def _tool_definition(t: Tool) -> tuple[Any, ...]:
     )
 
 
-def resolve_plugins(entries: Sequence[PluginSource]) -> list[str | Plugin]:
-    if isinstance(entries, (str, os.PathLike, Plugin)):
+def resolve_plugins(
+    entries: Sequence[PluginSource],
+) -> list[str | Plugin | WasmPlugin]:
+    if isinstance(entries, (str, os.PathLike, Plugin, WasmPlugin)):
         entries = [entries]
-    out: list[str | Plugin] = []
+    out: list[str | Plugin | WasmPlugin] = []
     for entry in entries:
-        if isinstance(entry, Plugin):
+        if isinstance(entry, (Plugin, WasmPlugin)):
             out.append(entry)
+        elif isinstance(entry, (str, os.PathLike)) and os.fspath(entry).endswith(
+            ".wasm"
+        ):
+            out.append(WasmPlugin(entry))
         elif isinstance(entry, os.PathLike) or (
             isinstance(entry, str)
             and (entry.startswith((".", "~")) or "/" in entry or os.sep in entry)
@@ -203,7 +239,10 @@ def resolve_plugins(entries: Sequence[PluginSource]) -> list[str | Plugin]:
             out.append(entry)
         else:
             raise TypeError(f"expected a plugin name, path or Plugin, got {entry!r}")
-    names = [p if isinstance(p, str) else p.name for p in out]
+    names = [
+        p if isinstance(p, str) else p.path if isinstance(p, WasmPlugin) else p.name
+        for p in out
+    ]
     if len(set(names)) != len(names):
         raise ValueError(f"a plugin is listed more than once: {names}")
     return out

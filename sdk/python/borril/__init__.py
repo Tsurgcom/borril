@@ -17,7 +17,7 @@ from .events import (
     Usage,
     parse_wire_event,
 )
-from .plugins import Plugin
+from .plugins import Plugin, WasmPlugin
 from .repl import Repl
 from .schedules import Schedule
 from .terminal import TerminalPrinter
@@ -102,6 +102,7 @@ __all__ = [
     "TurnStream",
     "Usage",
     "VALID_HOOK_NAMES",
+    "WasmPlugin",
     "infer_tool_params_schema",
     "parse_wire_event",
     "tool",
