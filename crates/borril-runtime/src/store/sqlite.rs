@@ -4199,7 +4199,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(store.schema_version().await.unwrap(), 10);
+        assert_eq!(store.schema_version().await.unwrap(), SCHEMA_VERSION);
 
         let before = crate::actor::now_epoch_ms();
         let first = store.claim_and_hydrate(&id, "boot1", 1, 10).await.unwrap();
@@ -4257,7 +4257,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.schema_version().await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 10);
 
         let deduped = store
             .enqueue_mailbox(&id, &envelope, Some("k1"))
@@ -4845,5 +4844,135 @@ mod tests {
         assert_eq!(forked_hydrated.frame_entries[0].seq, 3);
         assert_eq!(forked_hydrated.core_profile_baseline, Some(baseline));
         assert_eq!(forked_hydrated.thinking_floor_seq, 4);
+    }
+
+    fn subagent_record(subagent_id: &str, parent: &InstanceId) -> SubagentRecord {
+        SubagentRecord {
+            subagent_id: subagent_id.into(),
+            template_id: "helper".into(),
+            parent_id: parent.canonical(),
+            root_id: parent.canonical(),
+            parent_turn_id: "t1".into(),
+            parent_call_id: Some("c1".into()),
+            depth: 1,
+            port_id: "ask".into(),
+            task: json!("dig"),
+            warm_fork: false,
+            allowed_tools: None,
+            max_steps: 4,
+            max_depth: 3,
+            prompt_cache_key: format!("helper:{subagent_id}"),
+            seed_seq: 2,
+            status: SubagentStatus::Stopped,
+            outcome: None,
+            runs: 0,
+            created_at_ms: 10,
+            updated_at_ms: 10,
+        }
+    }
+
+    #[tokio::test]
+    async fn subagents_are_recorded_once_keep_their_seed_and_their_outcome() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .run_blocking(|conn| {
+                conn.execute_batch("DROP TABLE subagents; PRAGMA user_version = 10;")
+                    .map_err(map_sql_err)?;
+                run_migrations(conn)
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.schema_version().await.unwrap(), SCHEMA_VERSION);
+
+        let parent = InstanceId::new("boss", "alice");
+        let record = subagent_record("sub_a", &parent);
+        let seed = SubagentSeed {
+            frame_entries: vec![timed_entry(1, 5, true), timed_entry(2, 6, false)],
+            host_truth_baseline: json!({}),
+            tainted: true,
+            ..Default::default()
+        };
+        let (stored, created) = store.create_subagent(&record, &seed).await.unwrap();
+        assert!(created);
+        assert_eq!(stored.status, SubagentStatus::Stopped);
+        let (again, created) = store
+            .create_subagent(&subagent_record("sub_a", &parent), &SubagentSeed::default())
+            .await
+            .unwrap();
+        assert!(!created);
+        assert_eq!(again.task, json!("dig"));
+        let mut stranger = subagent_record("sub_a", &InstanceId::new("boss", "bob"));
+        stranger.task = json!("steal");
+        assert!(store.create_subagent(&stranger, &seed).await.is_err());
+
+        assert_eq!(store.begin_subagent_run("sub_a", 20).await.unwrap(), 1);
+        let child = record.instance_id();
+        let claimed = store
+            .claim_and_hydrate(&child, "boot", 1_000, 20)
+            .await
+            .unwrap();
+        assert_eq!(claimed.frame_entries.len(), 2);
+        assert!(claimed.tainted);
+        let outcome = TurnOutcome::Completed {
+            output: json!("found it"),
+            usage: TokenUsage::default(),
+        };
+        store
+            .commit_turn_fenced(
+                &child,
+                claimed.fence,
+                "sub_a.1",
+                &outcome,
+                &CoreProfile::default(),
+                None,
+                1_000,
+                30,
+            )
+            .await
+            .unwrap();
+        store
+            .release_lease_fenced(&child, claimed.fence, "hibernated", 35)
+            .await
+            .unwrap();
+        let done = store.subagent("sub_a").await.unwrap().unwrap();
+        assert_eq!(done.status, SubagentStatus::Completed);
+        assert_eq!(done.runs, 1);
+        assert_eq!(done.outcome, Some(outcome));
+
+        let mut grandchild = subagent_record("sub_b", &child);
+        grandchild.root_id = parent.canonical();
+        store
+            .create_subagent(&grandchild, &SubagentSeed::default())
+            .await
+            .unwrap();
+        assert_eq!(store.list_subagents(&parent).await.unwrap().len(), 1);
+        assert_eq!(store.list_subagents(&child).await.unwrap().len(), 1);
+
+        let leased = grandchild.instance_id();
+        let held = store
+            .claim_and_hydrate(&leased, "boot", 1_000, 40)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.discard_subagent("sub_a", 50).await,
+            Err(StoreError::AlreadyLeased { .. })
+        ));
+        store
+            .release_lease_fenced(&leased, held.fence, "hibernated", 60)
+            .await
+            .unwrap();
+        let removed = store.discard_subagent("sub_a", 70).await.unwrap();
+        assert_eq!(removed.len(), 2);
+        assert!(store.subagent("sub_a").await.unwrap().is_none());
+        assert!(store.subagent("sub_b").await.unwrap().is_none());
+        assert!(store.inspect_instance(&child).await.unwrap().is_none());
+        assert!(store.inspect_instance(&leased).await.unwrap().is_none());
+        assert!(
+            store
+                .discard_subagent("sub_a", 80)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
