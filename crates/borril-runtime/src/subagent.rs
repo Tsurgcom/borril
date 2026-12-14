@@ -5,7 +5,6 @@ use crate::actor::{
 };
 use crate::compaction::{CachedCompactionError, run_cached_compaction, run_compaction_summary};
 use crate::context::ActorContext;
-use crate::hooks::HookHandler;
 use crate::runtime::{RuntimeConfig, RuntimeInner};
 use crate::store::BorrilStore;
 use crate::telemetry::{
@@ -24,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug)]
@@ -209,7 +208,7 @@ pub(crate) struct EphemeralSubagentParams {
     pub gates: Arc<HashMap<String, Arc<dyn VerifierGateHandler>>>,
     pub store: Arc<dyn BorrilStore>,
     pub hygiene: Arc<OutputHygiene>,
-    pub hooks: Arc<RwLock<Option<Arc<dyn HookHandler>>>>,
+    pub hooks: crate::hooks::HookSlot,
     pub telemetry: TelemetryExporter,
     pub runtime: Arc<RuntimeInner>,
     pub config: RuntimeConfig,
@@ -744,7 +743,7 @@ pub(crate) async fn run_ephemeral_subagent(params: EphemeralSubagentParams) -> S
                     let registry = child_tools.clone();
                     let store_c = store.clone();
                     let hygiene_c = hygiene.clone();
-                    let hooks_c = hooks.read().await.clone();
+                    let hooks_c = hooks.snapshot().await;
                     let telemetry_c = telemetry.clone();
                     let tx = internal_tx.clone();
                     let spec_map = speculative_reads.clone();

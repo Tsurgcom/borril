@@ -430,7 +430,7 @@ pub struct ActorHandles {
     pub tools: ScopedToolRegistry,
     pub gates: Arc<HashMap<String, Arc<dyn VerifierGateHandler>>>,
     pub hygiene: Arc<OutputHygiene>,
-    pub hooks: Arc<RwLock<Option<Arc<dyn HookHandler>>>>,
+    pub hooks: crate::hooks::HookSlot,
     pub telemetry: TelemetryExporter,
     pub residents: Arc<RwLock<HashMap<String, ResidentEntry>>>,
     pub events: EventBus,
@@ -1246,7 +1246,7 @@ async fn run_instance_actor_inner(
                 } = ev
                 {
                     if is_on_yield_candidate(&state, request_id, &response, &exec)
-                        && let Some(hook) = handles.hooks.read().await.clone()
+                        && let Some(hook) = handles.hooks.snapshot().await
                     {
                         spawn_on_yield_task(
                             &state,
@@ -2190,7 +2190,7 @@ async fn drive_effects(
                     prompt_cache_key: Some(state.id.canonical()),
                     cache_retention: CacheRetention::Standard,
                 };
-                let hook = handles.hooks.read().await.clone();
+                let hook = handles.hooks.snapshot().await;
                 let store = handles.store.clone();
                 let pricing = handles.pricing.clone();
                 let telemetry = handles.telemetry.clone();
@@ -2695,7 +2695,7 @@ async fn drive_effects(
                 };
                 let store = handles.store.clone();
                 let hygiene = handles.hygiene.clone();
-                let hooks = handles.hooks.read().await.clone();
+                let hooks = handles.hooks.snapshot().await;
                 let telemetry = handles.telemetry.clone();
                 let tx = kernel_bridge_tx.clone();
                 let fatal_tx = internal_tx.clone();
@@ -3132,7 +3132,7 @@ pub(crate) struct ModelStreamParams {
     pub tools: ScopedToolRegistry,
     pub store: Arc<dyn BorrilStore>,
     pub hygiene: Arc<OutputHygiene>,
-    pub hooks: Arc<RwLock<Option<Arc<dyn HookHandler>>>>,
+    pub hooks: crate::hooks::HookSlot,
     pub telemetry: TelemetryExporter,
     pub events: Option<EventBus>,
     pub internal_tx: mpsc::Sender<KernelEvent>,
@@ -3259,7 +3259,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             },
         };
 
-        let hook_snapshot = hooks.read().await.clone();
+        let hook_snapshot = hooks.snapshot().await;
         let overrides = if let Some(ref h) = hook_snapshot {
             let input = BeforeProviderRequestInput {
                 instance_id: instance_id.canonical(),
@@ -3475,7 +3475,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                             .send(KernelEvent::ModelOutputStarted { request_id })
                             .await;
                     }
-                    let has_hooks = hooks.read().await.is_some();
+                    let has_hooks = hooks.snapshot().await.is_some();
                     let policy = approval_policies
                         .get(&name)
                         .copied()

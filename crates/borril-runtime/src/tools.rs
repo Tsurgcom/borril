@@ -644,13 +644,23 @@ impl ToolHandler for BorrilReadArtifactHandler {
 
 pub struct BorrilLoadSkillHandler {
     skills: Arc<HashMap<String, (String, Option<String>)>>,
+    resources: Arc<HashMap<String, Vec<String>>>,
 }
 
 impl BorrilLoadSkillHandler {
     pub fn new(skills: HashMap<String, (String, Option<String>)>) -> Self {
         Self {
             skills: Arc::new(skills),
+            resources: Arc::default(),
         }
+    }
+
+    /// Lists each skill's resource paths in the `resources` field of its `load_skill` result.
+    ///
+    /// Only the paths are listed. The model reads a file's content with `read_skill_resource`.
+    pub fn with_resource_paths(mut self, resources: HashMap<String, Vec<String>>) -> Self {
+        self.resources = Arc::new(resources);
+        self
     }
 
     pub fn tool_spec() -> ToolSpec {
@@ -691,11 +701,14 @@ impl ToolHandler for BorrilLoadSkillHandler {
                 message: format!("skill '{skill_id}' is not available on this template"),
             };
         };
-        let out = json!({
+        let mut out = json!({
             "skill_id": skill_id,
             "summary": summary,
             "body_md": body.as_deref().unwrap_or(summary.as_str()),
         });
+        if let Some(paths) = self.resources.get(skill_id).filter(|p| !p.is_empty()) {
+            out["resources"] = json!(paths);
+        }
         let raw_byte_len = out.to_string().len();
         ToolExecutionOutcome::Ok {
             content: out,

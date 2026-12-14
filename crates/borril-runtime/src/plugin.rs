@@ -1,0 +1,453 @@
+use crate::hooks::{ComposedHooks, HookHandler};
+use crate::runtime::{BorrilRuntime, RuntimeError};
+use crate::skills::{FileSkillCatalog, SkillResources, skill_resources_from_text};
+use crate::tools::ToolHandler;
+use crate::typed_tool::{ApprovalPolicy, Tool, tool_spec_of};
+use borril_kernel::{SkillSummary, ToolSpec};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+/// A named bundle of tools, skills, hooks and instructions that agents enable by name.
+///
+/// Register a plugin once with [`RuntimeBuilder::plugin`](crate::RuntimeBuilder::plugin) or
+/// [`BorrilRuntime::register_plugin`], then enable it per agent with
+/// [`AgentDef::plugin`](crate::AgentDef::plugin). The runtime calls [`Plugin::register`] once
+/// and shares what it collects with every instance whose template enables the plugin, so a
+/// plugin costs the same memory for one agent as for a million.
+///
+/// A plugin holds no per-instance state. A tool that needs some derives it on each call from
+/// [`ToolCx::instance_id`](crate::ToolCx), for example a directory named after the instance.
+///
+/// # Examples
+///
+/// ```
+/// use borril_runtime::prelude::*;
+///
+/// /// Roll a die.
+/// #[derive(serde::Deserialize, JsonSchema)]
+/// struct RollArgs {
+///     /// Number of sides.
+///     sides: u32,
+/// }
+///
+/// async fn roll(args: RollArgs, _cx: ToolCx) -> Result<u32, ToolError> {
+///     Ok(args.sides.max(1))
+/// }
+///
+/// struct Dice;
+///
+/// impl Plugin for Dice {
+///     fn name(&self) -> &str {
+///         "dice"
+///     }
+///
+///     fn register(&self, plugin: &mut PluginRegistrar) {
+///         plugin
+///             .tool(tool_fn("roll", roll))
+///             .instructions("Roll a die whenever the user asks for a random number.");
+///     }
+/// }
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let provider = std::sync::Arc::new(borril_providers::ScriptedProvider::new("mock", vec![]));
+/// let rt = BorrilRuntime::builder()
+/// #   .provider(provider)
+///     .plugin(Dice)
+///     .agent(AgentDef::new("game").model("mock/demo-1").plugin("dice"))
+///     .build()
+///     .await?;
+/// assert_eq!(rt.list_plugins().await[0].tools, ["roll"]);
+/// # Ok(())
+/// # }
+/// ```
+pub trait Plugin: Send + Sync + 'static {
+    /// Returns the name agents enable the plugin by.
+    ///
+    /// Names are lowercase ASCII letters, digits, `-` and `_`, at most 64 characters.
+    fn name(&self) -> &str;
+
+    /// Returns a one-line description for listings.
+    fn description(&self) -> &str {
+        ""
+    }
+
+    /// Adds the plugin's tools, skills, hooks and instructions.
+    ///
+    /// Called once, when the plugin is registered. Errors from registrar methods that
+    /// validate their input are reported when the runtime loads the plugin.
+    fn register(&self, plugin: &mut PluginRegistrar);
+}
+
+type TypedFactory = Box<dyn FnOnce(&BorrilRuntime) -> Arc<dyn ToolHandler> + Send>;
+
+enum PendingHandler {
+    Ready(Arc<dyn ToolHandler>),
+    Typed(TypedFactory),
+}
+
+struct PendingTool {
+    spec: ToolSpec,
+    approval: ApprovalPolicy,
+    speculative_safe: bool,
+    handler: PendingHandler,
+}
+
+/// Collects what a [`Plugin`] contributes when it is registered.
+#[derive(Default)]
+pub struct PluginRegistrar {
+    tools: Vec<PendingTool>,
+    skills: Vec<SkillSummary>,
+    pinned_skills: Vec<SkillSummary>,
+    skill_resources: SkillResources,
+    instructions: Vec<String>,
+    hooks: Vec<Arc<dyn HookHandler>>,
+    errors: Vec<String>,
+}
+
+impl PluginRegistrar {
+    /// Adds a typed tool, such as one built with [`tool_fn`](crate::tool_fn).
+    pub fn tool<T: Tool>(&mut self, tool: T) -> &mut Self {
+        let spec = tool_spec_of(&tool);
+        let approval = tool.approval();
+        let speculative_safe = tool.speculative_safe();
+        self.tools.push(PendingTool {
+            spec,
+            approval,
+            speculative_safe,
+            handler: PendingHandler::Typed(Box::new(move |rt: &BorrilRuntime| {
+                rt.typed_tool_handler(tool)
+            })),
+        });
+        self
+    }
+
+    /// Adds a tool from its spec and an untyped handler that receives the JSON arguments.
+    ///
+    /// Use this when the schema is only known at run time, for example a tool exported by a
+    /// WebAssembly module. The runtime validates arguments against `spec.params_schema`
+    /// before the handler runs.
+    pub fn raw_tool(&mut self, spec: ToolSpec, handler: Arc<dyn ToolHandler>) -> &mut Self {
+        self.raw_tool_with_approval(spec, handler, ApprovalPolicy::Never)
+    }
+
+    /// Adds an untyped tool whose calls need approval according to `approval`.
+    pub fn raw_tool_with_approval(
+        &mut self,
+        spec: ToolSpec,
+        handler: Arc<dyn ToolHandler>,
+        approval: ApprovalPolicy,
+    ) -> &mut Self {
+        self.tools.push(PendingTool {
+            spec,
+            approval,
+            speculative_safe: false,
+            handler: PendingHandler::Ready(handler),
+        });
+        self
+    }
+
+    /// Adds a skill the model loads on demand with `load_skill`.
+    pub fn skill(&mut self, skill: SkillSummary) -> &mut Self {
+        self.skills.push(skill);
+        self
+    }
+
+    /// Adds a skill whose instructions are always in the prompt.
+    pub fn pinned_skill(&mut self, skill: SkillSummary) -> &mut Self {
+        self.pinned_skills.push(skill);
+        self
+    }
+
+    /// Attaches text files to a skill, readable with `read_skill_resource`.
+    ///
+    /// Keys are skill-relative paths such as `references/api.md`. The limits match file
+    /// skills: at most 64 files of 64 KiB each.
+    pub fn skill_resources<I, P, C>(&mut self, skill_id: &str, files: I) -> &mut Self
+    where
+        I: IntoIterator<Item = (P, C)>,
+        P: Into<String>,
+        C: Into<String>,
+    {
+        match skill_resources_from_text(
+            skill_id,
+            files.into_iter().map(|(p, c)| (p.into(), c.into())),
+        ) {
+            Ok(resources) if resources.is_empty() => {}
+            Ok(resources) => {
+                self.skill_resources.insert(skill_id.to_owned(), resources);
+            }
+            Err(err) => self.errors.push(err.to_string()),
+        }
+        self
+    }
+
+    /// Adds every skill in a catalog of `SKILL.md` directories, with its resources.
+    pub fn file_skills(&mut self, catalog: &FileSkillCatalog) -> &mut Self {
+        for name in catalog.names() {
+            if let Some(summary) = catalog.summary(name) {
+                self.skills.push(summary.clone());
+            }
+            if let Some(resources) = catalog.resources(name).filter(|r| !r.is_empty()) {
+                self.skill_resources
+                    .insert(name.to_owned(), resources.clone());
+            }
+        }
+        self
+    }
+
+    /// Appends text to the instructions of every agent that enables the plugin.
+    pub fn instructions(&mut self, text: impl Into<String>) -> &mut Self {
+        let text = text.into();
+        if !text.trim().is_empty() {
+            self.instructions.push(text.trim().to_owned());
+        }
+        self
+    }
+
+    /// Adds hooks that run only for instances whose template enables the plugin.
+    pub fn hooks(&mut self, hooks: Arc<dyn HookHandler>) -> &mut Self {
+        self.hooks.push(hooks);
+        self
+    }
+}
+
+/// What a registered plugin provides, as reported by [`BorrilRuntime::list_plugins`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PluginInfo {
+    /// Name agents enable the plugin by.
+    pub name: String,
+    /// One-line description.
+    pub description: String,
+    /// Names of the plugin's tools.
+    pub tools: Vec<String>,
+    /// IDs of the plugin's skills, pinned ones included.
+    pub skills: Vec<String>,
+    /// Instruction fragment appended to each enabling agent's instructions.
+    pub instructions: String,
+    /// Whether the plugin installs hooks.
+    pub hooks: bool,
+}
+
+pub(crate) struct LoadedTool {
+    pub(crate) spec: ToolSpec,
+    pub(crate) approval: ApprovalPolicy,
+    pub(crate) speculative_safe: bool,
+    pub(crate) handler: Arc<dyn ToolHandler>,
+}
+
+pub(crate) struct LoadedPlugin {
+    pub(crate) info: PluginInfo,
+    pub(crate) tools: Vec<LoadedTool>,
+    pub(crate) skills: Vec<SkillSummary>,
+    pub(crate) pinned_skills: Vec<SkillSummary>,
+    pub(crate) skill_resources: SkillResources,
+    pub(crate) hooks: Option<Arc<dyn HookHandler>>,
+    _plugin: Arc<dyn Plugin>,
+}
+
+pub(crate) fn valid_plugin_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+pub(crate) fn load_plugin(
+    rt: &BorrilRuntime,
+    plugin: Arc<dyn Plugin>,
+) -> Result<LoadedPlugin, RuntimeError> {
+    let name = plugin.name().to_owned();
+    if !valid_plugin_name(&name) {
+        return Err(RuntimeError::Validation(format!(
+            "plugin name '{name}' must be 1-64 lowercase letters, digits, '-' or '_'"
+        )));
+    }
+    let mut registrar = PluginRegistrar::default();
+    plugin.register(&mut registrar);
+    if let Some(err) = registrar.errors.first() {
+        return Err(RuntimeError::Validation(format!("plugin '{name}': {err}")));
+    }
+    let mut tool_names = HashSet::new();
+    for tool in &registrar.tools {
+        if tool.spec.name.is_empty() || !tool_names.insert(tool.spec.name.clone()) {
+            return Err(RuntimeError::Validation(format!(
+                "plugin '{name}' declares tool '{}' more than once or without a name",
+                tool.spec.name
+            )));
+        }
+        if crate::runtime::RESERVED_TOOL_NAMES.contains(&tool.spec.name.as_str()) {
+            return Err(RuntimeError::Validation(format!(
+                "plugin '{name}' tool '{}' conflicts with a built-in tool",
+                tool.spec.name
+            )));
+        }
+    }
+    let mut skill_ids = HashSet::new();
+    for skill in registrar.skills.iter().chain(&registrar.pinned_skills) {
+        if !skill_ids.insert(skill.id.as_str()) {
+            return Err(RuntimeError::Validation(format!(
+                "plugin '{name}' declares skill '{}' more than once",
+                skill.id
+            )));
+        }
+    }
+    if let Some(id) = registrar
+        .skill_resources
+        .keys()
+        .find(|id| !skill_ids.contains(id.as_str()))
+    {
+        return Err(RuntimeError::Validation(format!(
+            "plugin '{name}' has resources for skill '{id}', which it does not declare"
+        )));
+    }
+    let mut skills = registrar.skills;
+    let mut pinned_skills = registrar.pinned_skills;
+    for skill in skills.iter_mut().chain(pinned_skills.iter_mut()) {
+        if registrar.skill_resources.contains_key(&skill.id) {
+            crate::skills::add_resource_hint(skill);
+        }
+    }
+    let tools: Vec<LoadedTool> = registrar
+        .tools
+        .into_iter()
+        .map(|tool| LoadedTool {
+            handler: match tool.handler {
+                PendingHandler::Ready(handler) => handler,
+                PendingHandler::Typed(factory) => factory(rt),
+            },
+            spec: tool.spec,
+            approval: tool.approval,
+            speculative_safe: tool.speculative_safe,
+        })
+        .collect();
+    let hooks: Option<Arc<dyn HookHandler>> = match registrar.hooks.len() {
+        0 => None,
+        1 => registrar.hooks.pop(),
+        _ => Some(Arc::new(ComposedHooks::new(registrar.hooks))),
+    };
+    let info = PluginInfo {
+        name,
+        description: plugin.description().to_owned(),
+        tools: tools.iter().map(|t| t.spec.name.clone()).collect(),
+        skills: skills
+            .iter()
+            .chain(&pinned_skills)
+            .map(|s| s.id.clone())
+            .collect(),
+        instructions: registrar.instructions.join("\n\n"),
+        hooks: hooks.is_some(),
+    };
+    Ok(LoadedPlugin {
+        info,
+        tools,
+        skills,
+        pinned_skills,
+        skill_resources: registrar.skill_resources,
+        hooks,
+        _plugin: plugin,
+    })
+}
+
+pub(crate) struct PluginExpansion {
+    pub(crate) handlers: BTreeMap<String, Arc<dyn ToolHandler>>,
+    pub(crate) meta: BTreeMap<String, (ApprovalPolicy, bool)>,
+    pub(crate) hooks: Option<Arc<dyn HookHandler>>,
+}
+
+pub(crate) fn plugin_instruction_block(name: &str, instructions: &str) -> String {
+    format!("<plugin name=\"{name}\">\n{instructions}\n</plugin>")
+}
+
+pub(crate) fn expand_plugins(
+    template: &mut borril_kernel::TemplateSpec,
+    skill_resources: &mut SkillResources,
+    plugins: &[Arc<LoadedPlugin>],
+) -> Result<PluginExpansion, RuntimeError> {
+    let mut expansion = PluginExpansion {
+        handlers: BTreeMap::new(),
+        meta: BTreeMap::new(),
+        hooks: None,
+    };
+    let mut hooks = Vec::new();
+    let mut owners: BTreeMap<String, String> = BTreeMap::new();
+    for plugin in plugins {
+        let pname = &plugin.info.name;
+        for tool in &plugin.tools {
+            let tname = &tool.spec.name;
+            if let Some(other) = owners.get(tname) {
+                return Err(RuntimeError::Validation(format!(
+                    "template '{}' enables plugins '{other}' and '{pname}', which both provide tool '{tname}'",
+                    template.id
+                )));
+            }
+            if crate::runtime::RESERVED_TOOL_NAMES.contains(&tname.as_str()) {
+                return Err(RuntimeError::Validation(format!(
+                    "plugin '{pname}' tool '{tname}' conflicts with a built-in tool"
+                )));
+            }
+            match template.tools.iter().find(|t| &t.name == tname) {
+                Some(existing) if *existing == tool.spec => {}
+                Some(_) => {
+                    return Err(RuntimeError::Validation(format!(
+                        "template '{}' has its own tool '{tname}', which clashes with plugin '{pname}'",
+                        template.id
+                    )));
+                }
+                None => template.tools.push(tool.spec.clone()),
+            }
+            owners.insert(tname.clone(), pname.clone());
+            expansion
+                .handlers
+                .insert(tname.clone(), tool.handler.clone());
+            expansion
+                .meta
+                .insert(tname.clone(), (tool.approval, tool.speculative_safe));
+        }
+        for (skill, pinned) in plugin
+            .skills
+            .iter()
+            .map(|s| (s, false))
+            .chain(plugin.pinned_skills.iter().map(|s| (s, true)))
+        {
+            let existing = template
+                .pinned_skills
+                .iter()
+                .chain(&template.available_skills)
+                .find(|s| s.id == skill.id);
+            match existing {
+                Some(existing) if existing == skill => continue,
+                Some(_) => {
+                    return Err(RuntimeError::Validation(format!(
+                        "template '{}' has a skill '{}' that clashes with plugin '{pname}'",
+                        template.id, skill.id
+                    )));
+                }
+                None if pinned => template.pinned_skills.push(skill.clone()),
+                None => template.available_skills.push(skill.clone()),
+            }
+        }
+        for (skill_id, resources) in &plugin.skill_resources {
+            skill_resources.insert(skill_id.clone(), resources.clone());
+        }
+        if !plugin.info.instructions.is_empty() {
+            let block = plugin_instruction_block(pname, &plugin.info.instructions);
+            if !template.persona.contains(&block) {
+                if !template.persona.is_empty() {
+                    template.persona.push_str("\n\n");
+                }
+                template.persona.push_str(&block);
+            }
+        }
+        if let Some(h) = &plugin.hooks {
+            hooks.push(h.clone());
+        }
+    }
+    expansion.hooks = match hooks.len() {
+        0 => None,
+        1 => hooks.pop(),
+        _ => Some(Arc::new(ComposedHooks::new(hooks))),
+    };
+    Ok(expansion)
+}

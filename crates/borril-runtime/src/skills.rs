@@ -20,8 +20,12 @@ const MAX_RESOURCE_DEPTH: usize = 4;
 const RESOURCE_PAGE_BYTES: usize = 4 * 1024;
 pub(crate) const RESOURCE_TOOL_NAME: &str = "read_skill_resource";
 
-type Resources = BTreeMap<String, Arc<str>>;
-pub(crate) type SkillResources = BTreeMap<String, Resources>;
+/// Text resources of one skill, keyed by skill-relative path.
+pub type Resources = BTreeMap<String, Arc<str>>;
+/// Text resources per skill ID, served to the model by `read_skill_resource`.
+pub type SkillResources = BTreeMap<String, Resources>;
+
+const RESOURCE_HINT: &str = "\n\nFor listed paths, use `read_skill_resource` with this skill ID. Omit the path to list available text resources.";
 
 #[derive(Default)]
 struct DiscoveryBudget {
@@ -113,12 +117,8 @@ impl FileSkillCatalog {
                     Err(err) => return Err(io_error(&path, err)),
                 }
             }
-            if let Some(body) = summary.body_md.as_mut()
-                && !resources.is_empty()
-            {
-                body.push_str(
-                    "\n\nFor listed paths, use `read_skill_resource` with this skill ID. Omit the path to list available text resources.",
-                );
+            if !resources.is_empty() {
+                add_resource_hint(&mut summary);
             }
             catalog
                 .skills
@@ -135,7 +135,8 @@ impl FileSkillCatalog {
         self.skills.get(name).map(|skill| &skill.summary)
     }
 
-    pub(crate) fn resources(&self, name: &str) -> Option<&Resources> {
+    /// Returns the text resources of a skill in the catalog.
+    pub fn resources(&self, name: &str) -> Option<&Resources> {
         self.skills.get(name).map(|skill| &skill.resources)
     }
 }
@@ -305,6 +306,75 @@ fn read_resources(
         }
     }
     Ok(())
+}
+
+/// Tells the model how to read a skill's resources, by appending a note to its instructions.
+///
+/// Call it once for a skill that has resources. File skills get the note when they are
+/// discovered.
+pub fn add_resource_hint(skill: &mut SkillSummary) {
+    if let Some(body) = skill.body_md.as_mut()
+        && !body.ends_with(RESOURCE_HINT)
+    {
+        body.push_str(RESOURCE_HINT);
+    }
+}
+
+/// Checks text resources sent for a skill and converts them for the runtime.
+///
+/// Paths are relative, use `/` between parts, have at most five parts, none of them empty,
+/// `.`, `..` or starting with `.`, and are at most 220 bytes without double quotes,
+/// backslashes, backticks or control characters. The size limits match file skills.
+///
+/// # Errors
+///
+/// Returns [`FileSkillError::Invalid`] when a path or the total size breaks these rules.
+pub fn skill_resources_from_text(
+    skill_id: &str,
+    files: impl IntoIterator<Item = (String, String)>,
+) -> Result<Resources, FileSkillError> {
+    let origin = Path::new(skill_id);
+    let mut resources = Resources::new();
+    let mut total = 0usize;
+    for (path, content) in files {
+        if resources.len() >= MAX_RESOURCE_FILES {
+            return Err(invalid(
+                origin,
+                format!("skill has more than {MAX_RESOURCE_FILES} resources"),
+            ));
+        }
+        let parts: Vec<&str> = path.split('/').collect();
+        let bad_part = |part: &&str| {
+            part.is_empty()
+                || part.starts_with('.')
+                || part.contains(['\\', '`', '"'])
+                || part.chars().any(char::is_control)
+        };
+        if path.len() > 220 || parts.len() > MAX_RESOURCE_DEPTH + 1 || parts.iter().any(bad_part) {
+            return Err(invalid(
+                origin,
+                format!(
+                    "resource path '{}' is not a valid relative path",
+                    path.escape_debug()
+                ),
+            ));
+        }
+        if content.len() > MAX_RESOURCE_BYTES {
+            return Err(invalid(
+                origin,
+                format!("resource '{path}' exceeds {MAX_RESOURCE_BYTES} bytes"),
+            ));
+        }
+        total += content.len();
+        if total > MAX_CATALOG_BYTES {
+            return Err(invalid(
+                origin,
+                format!("resources exceed {MAX_CATALOG_BYTES} bytes"),
+            ));
+        }
+        resources.insert(path, Arc::from(content));
+    }
+    Ok(resources)
 }
 
 fn account_bytes(

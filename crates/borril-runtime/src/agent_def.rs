@@ -63,6 +63,7 @@ pub struct AgentDef {
     auto_recall_limit: usize,
     background_review: bool,
     scheduling: bool,
+    plugins: Vec<String>,
 }
 
 impl AgentDef {
@@ -91,6 +92,7 @@ impl AgentDef {
             auto_recall_limit: 5,
             background_review: false,
             scheduling: false,
+            plugins: Vec::new(),
         }
     }
 
@@ -231,6 +233,33 @@ impl AgentDef {
     pub fn tool_spec(mut self, spec: ToolSpec) -> Self {
         self.explicit_tool_specs.push(spec);
         self
+    }
+
+    /// Enables a plugin registered with [`RuntimeBuilder::plugin`](crate::RuntimeBuilder::plugin).
+    ///
+    /// The plugin's tools and skills join the agent's own, and its instructions are appended
+    /// to the agent's instructions, in the order plugins are enabled. The build fails when no
+    /// plugin has this name, or when a plugin tool or skill clashes with one of the agent's.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::prelude::*;
+    ///
+    /// let agent = AgentDef::new("coder")
+    ///     .model("anthropic/claude-sonnet-5-5")
+    ///     .plugin("sandbox");
+    /// ```
+    pub fn plugin(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        if !self.plugins.contains(&name) {
+            self.plugins.push(name);
+        }
+        self
+    }
+
+    pub(crate) fn take_plugins(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.plugins)
     }
 
     pub fn pinned_skill(mut self, skill: SkillSummary) -> Self {

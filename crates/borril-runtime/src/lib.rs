@@ -9,6 +9,7 @@ pub mod events;
 pub mod fn_tool;
 pub mod hooks;
 pub mod mcp;
+pub mod plugin;
 pub mod prelude;
 pub mod runtime;
 pub mod schedules;
@@ -36,10 +37,11 @@ pub use events::{AgentEvent, GapChannel, SequencedAgentEvent, ToolProgress};
 pub use fn_tool::{FnTool, tool_fn};
 pub use hooks::{
     AfterCompactInput, AfterToolInput, BeforeCompactDecision, BeforeCompactInput,
-    BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, HookHandler, OnYieldDecision,
-    OnYieldInput,
+    BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, ComposedHooks, HookHandler,
+    OnYieldDecision, OnYieldInput,
 };
 pub use mcp::{McpError, McpStdioClient, McpStdioConfig, McpToolPolicy};
+pub use plugin::{Plugin, PluginInfo, PluginRegistrar};
 pub use runtime::{
     BorrilRuntime, DispatchHandle, ProviderSummary, ResumeHandle, RuntimeConfig, RuntimeError,
 };

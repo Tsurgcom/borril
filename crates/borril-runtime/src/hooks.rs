@@ -3,6 +3,8 @@ use borril_kernel::{CompactionReason, PendingInteraction, ToolExecutionOutcome};
 use borril_providers::ProviderRequestOverrides;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
+use tokio::sync::RwLock;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeforeProviderRequestInput {
@@ -116,6 +118,133 @@ pub trait HookHandler: Send + Sync {
     }
 
     async fn after_compact(&self, _input: AfterCompactInput) {}
+}
+
+/// The hooks that apply to one instance: the host's hooks and those of its template's plugins.
+///
+/// The host slot is shared by the whole runtime and read on every use, so hooks the host
+/// registers later still apply. Plugin hooks are fixed when the instance is loaded.
+#[derive(Clone, Default)]
+pub struct HookSlot {
+    host: Arc<RwLock<Option<Arc<dyn HookHandler>>>>,
+    plugins: Option<Arc<dyn HookHandler>>,
+}
+
+impl HookSlot {
+    pub(crate) fn new(
+        host: Arc<RwLock<Option<Arc<dyn HookHandler>>>>,
+        plugins: Option<Arc<dyn HookHandler>>,
+    ) -> Self {
+        Self { host, plugins }
+    }
+
+    /// Returns the hooks to run now, or `None` when neither the host nor a plugin has any.
+    pub async fn snapshot(&self) -> Option<Arc<dyn HookHandler>> {
+        let host = self.host.read().await.clone();
+        match (host, &self.plugins) {
+            (None, None) => None,
+            (Some(host), None) => Some(host),
+            (None, Some(plugins)) => Some(plugins.clone()),
+            (Some(host), Some(plugins)) => {
+                Some(Arc::new(ComposedHooks::new(vec![host, plugins.clone()])))
+            }
+        }
+    }
+}
+
+/// Runs several hook handlers as one, in order.
+///
+/// `before_tool` stops at the first handler that denies or suspends, and passes edited
+/// arguments on to the next. `after_tool` passes each handler's outcome to the next.
+/// `on_yield` and `before_compact` take the first decision other than the default.
+/// `before_provider_request` merges overrides, later handlers winning on conflicts.
+pub struct ComposedHooks {
+    handlers: Vec<Arc<dyn HookHandler>>,
+}
+
+impl ComposedHooks {
+    /// Combines handlers that run in the given order.
+    pub fn new(handlers: Vec<Arc<dyn HookHandler>>) -> Self {
+        Self { handlers }
+    }
+}
+
+#[async_trait]
+impl HookHandler for ComposedHooks {
+    async fn before_provider_request(
+        &self,
+        input: BeforeProviderRequestInput,
+    ) -> Option<ProviderRequestOverrides> {
+        let mut merged: Option<ProviderRequestOverrides> = None;
+        for handler in &self.handlers {
+            if let Some(next) = handler.before_provider_request(input.clone()).await {
+                let acc = merged.get_or_insert_with(ProviderRequestOverrides::default);
+                acc.extra_body.extend(next.extra_body);
+                acc.extra_headers.extend(next.extra_headers);
+                if next.reasoning_effort.is_some() {
+                    acc.reasoning_effort = next.reasoning_effort;
+                }
+            }
+        }
+        merged
+    }
+
+    async fn before_tool(&self, mut input: BeforeToolInput) -> BeforeToolDecision {
+        let mut edited = false;
+        for handler in &self.handlers {
+            match handler.before_tool(input.clone()).await {
+                BeforeToolDecision::Allow => {}
+                BeforeToolDecision::EditArgs { args } => {
+                    input.args = args;
+                    edited = true;
+                }
+                decision => return decision,
+            }
+        }
+        if edited {
+            BeforeToolDecision::EditArgs { args: input.args }
+        } else {
+            BeforeToolDecision::Allow
+        }
+    }
+
+    async fn after_tool(
+        &self,
+        input: AfterToolInput,
+        mut outcome: ToolExecutionOutcome,
+    ) -> ToolExecutionOutcome {
+        for handler in &self.handlers {
+            outcome = handler.after_tool(input.clone(), outcome).await;
+        }
+        outcome
+    }
+
+    async fn on_yield(&self, input: OnYieldInput) -> OnYieldDecision {
+        for handler in &self.handlers {
+            if let decision @ OnYieldDecision::Continue { .. } =
+                handler.on_yield(input.clone()).await
+            {
+                return decision;
+            }
+        }
+        OnYieldDecision::Finish
+    }
+
+    async fn before_compact(&self, input: BeforeCompactInput) -> BeforeCompactDecision {
+        for handler in &self.handlers {
+            match handler.before_compact(input.clone()).await {
+                BeforeCompactDecision::Proceed => {}
+                decision => return decision,
+            }
+        }
+        BeforeCompactDecision::Proceed
+    }
+
+    async fn after_compact(&self, input: AfterCompactInput) {
+        for handler in &self.handlers {
+            handler.after_compact(input.clone()).await;
+        }
+    }
 }
 
 #[cfg(test)]

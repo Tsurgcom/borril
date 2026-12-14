@@ -3,6 +3,7 @@ pub use crate::builder::RuntimeBuilder;
 pub use crate::events::{AgentEvent, GapChannel, ToolProgress};
 pub use crate::fn_tool::{FnTool, tool_fn};
 pub use crate::hooks::HookHandler;
+pub use crate::plugin::{Plugin, PluginRegistrar};
 pub use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError};
 pub use crate::session::{Session, TurnInput, TurnResult, TurnStream};
 pub use crate::store::sqlite::SqliteStore;

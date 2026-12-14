@@ -1,5 +1,6 @@
 use crate::agent_def::AgentDef;
 use crate::hooks::HookHandler;
+use crate::plugin::Plugin;
 use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError};
 use crate::store::sqlite::SqliteStore;
 use crate::store::{BorrilStore, SqliteOptions, SqliteSynchronous};
@@ -41,6 +42,7 @@ pub struct RuntimeBuilder {
     agents: Vec<AgentDef>,
     templates: Vec<TemplateSpec>,
     hooks: Option<Arc<dyn HookHandler>>,
+    plugins: Vec<Arc<dyn Plugin>>,
 }
 
 impl Default for RuntimeBuilder {
@@ -67,6 +69,7 @@ impl RuntimeBuilder {
             agents: Vec::new(),
             templates: Vec::new(),
             hooks: None,
+            plugins: Vec::new(),
         }
     }
 
@@ -126,6 +129,16 @@ impl RuntimeBuilder {
 
     pub fn raw_tool(mut self, name: impl Into<String>, handler: Arc<dyn ToolHandler>) -> Self {
         self.raw_tools.push((name.into(), handler));
+        self
+    }
+
+    /// Registers a plugin that agents enable with [`AgentDef::plugin`].
+    ///
+    /// The plugin is loaded once when the runtime is built and shared by every agent that
+    /// enables it. [`build`](Self::build) fails when one of its tools has the name of a tool
+    /// registered on the builder or attached to an agent, or of another plugin's tool.
+    pub fn plugin(mut self, plugin: impl Plugin) -> Self {
+        self.plugins.push(Arc::new(plugin));
         self
     }
 
@@ -302,6 +315,8 @@ impl RuntimeBuilder {
         let mut agents = self.agents;
         register_attached_tools(&rt, &mut agents).await?;
 
+        register_plugins(&rt, self.plugins).await?;
+
         for (key, gate) in self.gates {
             rt.register_gate(key, gate).await;
         }
@@ -309,8 +324,9 @@ impl RuntimeBuilder {
         let specs = rt.registered_tool_specs().await;
         for mut agent in agents {
             let skill_resources = agent.take_file_skill_resources();
+            let plugins = agent.take_plugins();
             let tpl = agent.into_template_spec(&specs, default_provider.as_deref())?;
-            rt.register_template_with_skill_resources(tpl, skill_resources)
+            rt.register_template_with_plugins(tpl, &plugins, skill_resources)
                 .await?;
         }
 
@@ -344,6 +360,32 @@ async fn register_attached_tools(
             }
             (tool.register)(rt.clone()).await;
             known.insert(name, tool.meta);
+        }
+    }
+    Ok(())
+}
+
+async fn register_plugins(
+    rt: &BorrilRuntime,
+    plugins: Vec<Arc<dyn Plugin>>,
+) -> Result<(), RuntimeError> {
+    let host_tools = rt.global_tool_names().await;
+    let mut owners: HashMap<String, String> = HashMap::new();
+    for plugin in plugins {
+        let info = rt.register_shared_plugin(plugin).await?;
+        for tool in &info.tools {
+            if host_tools.contains(tool) {
+                return Err(RuntimeError::Validation(format!(
+                    "plugin '{}' provides tool '{tool}', which is already registered as a host tool",
+                    info.name
+                )));
+            }
+            if let Some(other) = owners.insert(tool.clone(), info.name.clone()) {
+                return Err(RuntimeError::Validation(format!(
+                    "plugins '{other}' and '{}' both provide tool '{tool}'",
+                    info.name
+                )));
+            }
         }
     }
     Ok(())
