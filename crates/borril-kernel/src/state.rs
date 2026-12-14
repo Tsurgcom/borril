@@ -46,6 +46,10 @@ pub struct PendingToolCall {
     pub approved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args_error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_args: Option<Value>,
 }
 
 impl PendingToolCall {
@@ -56,6 +60,8 @@ impl PendingToolCall {
             args,
             approved: false,
             args_error: None,
+            reviewed: false,
+            reviewed_args: None,
         }
     }
 
@@ -199,6 +205,10 @@ pub enum TurnPhase {
         batch_id: u64,
         assistant_text: Option<String>,
         calls: Vec<PendingToolCall>,
+    },
+    ReviewingToolCalls {
+        batch_id: u64,
+        slots: Vec<ToolCallSlot>,
     },
     ExecutingTools {
         batch_id: u64,
@@ -490,6 +500,7 @@ impl InstanceState {
                 | TurnPhase::Compacting { .. }
                 | TurnPhase::BackoffWait { .. }
                 | TurnPhase::PersistingToolCalls { .. }
+                | TurnPhase::ReviewingToolCalls { .. }
                 | TurnPhase::ExecutingTools { .. },
             ) => true,
             Some(TurnPhase::CallingModel {

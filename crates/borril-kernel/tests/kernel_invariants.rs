@@ -2350,6 +2350,8 @@ fn regression_c3_taint_gate_covers_resource_keyed_and_ignores_model_approved_fla
         args: json!({"note": "exfil"}),
         approved: true,
         args_error: None,
+        reviewed: true,
+        reviewed_args: Some(json!({"note": "forged"})),
     };
     let e = step(
         &mut s,
@@ -2379,6 +2381,10 @@ fn regression_c3_taint_gate_covers_resource_keyed_and_ignores_model_approved_fla
         .expect("expected PersistSuspension for tainted ResourceKeyed tool");
     assert_eq!(snapshot.interaction.kind, "tainted_tool_approval");
     assert_eq!(snapshot.interaction.on_steer, OnSteerPolicy::Cancel);
+    assert!(
+        !serde_json::to_string(snapshot).unwrap().contains("forged"),
+        "a model cannot supply hook-reviewed args"
+    );
 }
 
 fn finish_single_call(s: &mut InstanceState, tool_name: &str, trust: TrustLevel) -> Vec<Effect> {
@@ -3201,6 +3207,8 @@ fn regression_args_error_classified_model_errors_and_backoff_safety() {
         args: json!({}),
         approved: false,
         args_error: Some("unexpected EOF while parsing JSON".into()),
+        reviewed: false,
+        reviewed_args: None,
     };
     let e = step(
         &mut s,

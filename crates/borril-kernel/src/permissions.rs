@@ -47,6 +47,7 @@ pub struct PermissionSettings {
     pub tools: BTreeMap<String, Permission>,
     pub session_grants: BTreeSet<String>,
     pub judge_available: bool,
+    pub review_calls: bool,
 }
 
 impl PermissionSettings {

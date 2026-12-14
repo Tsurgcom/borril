@@ -1,7 +1,7 @@
 use crate::budget::{BudgetReservation, TreeRole};
 use crate::events::{
-    Effect, ExecutableToolCall, GateVerdict, HostEvent, KernelEvent, ModelError, ModelResponse,
-    ToolExecutionOutcome,
+    Effect, ExecutableToolCall, GateVerdict, HookVerdict, HostEvent, KernelEvent, ModelError,
+    ModelResponse, ToolCallReview, ToolExecutionOutcome,
 };
 use crate::frame::{
     EntryMetadata, FrameEntry, FrameEntryKind, ProjectedBlock, ProjectedMessage, ProjectedRequest,
@@ -90,6 +90,9 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
 
         KernelEvent::ToolCallsPersisted { batch_id } => {
             handle_tool_calls_persisted(state, batch_id)
+        }
+        KernelEvent::ToolCallsReviewed { batch_id, reviews } => {
+            handle_tool_calls_reviewed(state, batch_id, reviews)
         }
         KernelEvent::ToolCallFinished {
             batch_id,
@@ -1387,6 +1390,8 @@ fn handle_model_completed(
     if !response.tool_calls.is_empty() {
         for call in &mut response.tool_calls {
             call.approved = false;
+            call.reviewed = false;
+            call.reviewed_args = None;
         }
         let batch_id = state.alloc_batch_id();
         let (turn_id, stream_gen) = {
@@ -1636,13 +1641,7 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
         _ => return Vec::new(),
     };
 
-    let (turn_id, turn_tainted) = {
-        let turn = state.active_turn.as_ref().unwrap();
-        (turn.turn_id.clone(), turn.tainted)
-    };
     let mut slots = Vec::with_capacity(calls.len());
-    let mut to_execute = Vec::new();
-    let mut effects = Vec::new();
 
     for call in calls {
         if let Some(reason) = call.invalid_args_reason() {
@@ -1697,67 +1696,144 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
                     raw_byte_len: len,
                 }));
             }
-            PreExecVerdict::Allow => {
-                let ResolvedCallPolicy {
-                    name: effective_name,
-                    args: effective_args,
-                    concurrency,
-                    trust,
-                } = resolved;
+            PreExecVerdict::Allow => slots.push(ToolCallSlot::Running(call)),
+        }
+    }
 
-                let mutating = concurrency.is_mutating();
-                let mut call = call;
-                match decide(
-                    &state.permissions,
-                    &effective_name,
-                    mutating,
-                    turn_tainted,
-                    call.approved,
-                ) {
-                    Decision::Run => {}
-                    Decision::RunApproved => call.approved = true,
-                    Decision::Ask => {
-                        let interaction = ask_interaction(
-                            &call.call_id,
-                            &effective_name,
-                            &effective_args,
-                            turn_tainted && mutating,
-                        );
-                        slots.push(ToolCallSlot::AwaitingResume { call, interaction });
-                        continue;
-                    }
-                    Decision::Judge => {
-                        let request = judge_request(
-                            state,
-                            &turn_id,
-                            &call.call_id,
-                            &effective_name,
-                            &effective_args,
-                            mutating,
-                            turn_tainted,
-                        );
-                        let interaction = judge_interaction(request);
-                        slots.push(ToolCallSlot::AwaitingResume { call, interaction });
-                        continue;
-                    }
+    let review: Vec<ExecutableToolCall> = if state.permissions.review_calls {
+        slots
+            .iter()
+            .filter_map(|slot| match slot {
+                ToolCallSlot::Running(call) => resolve_call_policy(&state.template, call)
+                    .ok()
+                    .map(|resolved| resolved.into_executable(call)),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !review.is_empty() {
+        if let Some(turn) = state.active_turn.as_mut() {
+            turn.activity_generation += 1;
+            turn.phase = TurnPhase::ReviewingToolCalls { batch_id, slots };
+        }
+        return vec![Effect::ReviewToolCalls {
+            batch_id,
+            calls: review,
+        }];
+    }
+    decide_tool_calls(state, batch_id, slots, Vec::new())
+}
+
+fn handle_tool_calls_reviewed(
+    state: &mut InstanceState,
+    batch_id: u64,
+    reviews: Vec<ToolCallReview>,
+) -> Vec<Effect> {
+    let slots = match state.active_turn.as_ref().map(|t| &t.phase) {
+        Some(TurnPhase::ReviewingToolCalls {
+            batch_id: active_batch,
+            slots,
+        }) if *active_batch == batch_id => slots.clone(),
+        _ => return Vec::new(),
+    };
+    decide_tool_calls(state, batch_id, slots, reviews)
+}
+
+fn decide_tool_calls(
+    state: &mut InstanceState,
+    batch_id: u64,
+    pending: Vec<ToolCallSlot>,
+    reviews: Vec<ToolCallReview>,
+) -> Vec<Effect> {
+    let (turn_id, turn_tainted) = {
+        let turn = state.active_turn.as_ref().unwrap();
+        (turn.turn_id.clone(), turn.tainted)
+    };
+    let mut slots = Vec::with_capacity(pending.len());
+    let mut to_execute = Vec::new();
+    let mut effects = Vec::new();
+
+    for slot in pending {
+        let ToolCallSlot::Running(mut call) = slot else {
+            slots.push(slot);
+            continue;
+        };
+        if let Some(review) = reviews.iter().find(|r| r.call_id == call.call_id) {
+            call.reviewed = true;
+            match review.verdict.clone() {
+                HookVerdict::Allow => {}
+                HookVerdict::EditArgs { args } => call.reviewed_args = Some(args),
+                HookVerdict::Deny { reason } => {
+                    let len = reason.len();
+                    slots.push(ToolCallSlot::Settled(ToolCallResult {
+                        call_id: call.call_id,
+                        tool_name: call.tool_name,
+                        content: json!({ "denied": reason }),
+                        is_error: true,
+                        trust: TrustLevel::Trusted,
+                        denial_source: Some(DenialSource::Policy),
+                        raw_byte_len: len,
+                    }));
+                    continue;
                 }
-
-                effects.push(Effect::EmitHostEvent(HostEvent::ToolStarted {
-                    turn_id: turn_id.clone(),
-                    call_id: call.call_id.clone(),
-                    tool_name: effective_name.clone(),
-                }));
-                to_execute.push(ExecutableToolCall {
-                    call_id: call.call_id.clone(),
-                    tool_name: effective_name,
-                    args: effective_args,
-                    concurrency,
-                    trust,
-                    approved: call.approved,
-                });
-                slots.push(ToolCallSlot::Running(call));
+                HookVerdict::Suspend { interaction } => {
+                    slots.push(ToolCallSlot::AwaitingResume { call, interaction });
+                    continue;
+                }
             }
         }
+        let resolved = match resolve_call_policy(&state.template, &call) {
+            Ok(resolved) => resolved,
+            Err(msg) => {
+                slots.push(bridge_error_slot(call, msg));
+                continue;
+            }
+        };
+        let mutating = resolved.concurrency.is_mutating();
+        match decide(
+            &state.permissions,
+            &resolved.name,
+            mutating,
+            turn_tainted,
+            call.approved,
+        ) {
+            Decision::Run => {}
+            Decision::RunApproved => call.approved = true,
+            Decision::Ask => {
+                let interaction = ask_interaction(
+                    &call.call_id,
+                    &resolved.name,
+                    &resolved.args,
+                    turn_tainted && mutating,
+                );
+                slots.push(ToolCallSlot::AwaitingResume { call, interaction });
+                continue;
+            }
+            Decision::Judge => {
+                let request = judge_request(
+                    state,
+                    &turn_id,
+                    &call.call_id,
+                    &resolved.name,
+                    &resolved.args,
+                    mutating,
+                    turn_tainted,
+                );
+                let interaction = judge_interaction(request);
+                slots.push(ToolCallSlot::AwaitingResume { call, interaction });
+                continue;
+            }
+        }
+
+        effects.push(Effect::EmitHostEvent(HostEvent::ToolStarted {
+            turn_id: turn_id.clone(),
+            call_id: call.call_id.clone(),
+            tool_name: resolved.name.clone(),
+        }));
+        to_execute.push(resolved.into_executable(&call));
+        slots.push(ToolCallSlot::Running(call));
     }
 
     if let Some(turn) = state.active_turn.as_mut() {
@@ -1878,7 +1954,7 @@ fn handle_tool_call_finished(
             guardrail_advisory = report.advisory;
             guardrail_halt = report.halt_reason;
 
-            let final_content = match report.stub {
+            let mut final_content = match report.stub {
                 ResultStubDecision::KeepFull => content,
                 ResultStubDecision::StubWithReference { prior_call_id } => json!({
                     "deduplicated": true,
@@ -1894,6 +1970,11 @@ fn handle_tool_call_finished(
                     turn.pending_profile_patches.push(patch);
                 } else if !turn.tainted {
                     turn.pending_profile_patches.push(patch);
+                } else {
+                    final_content = json!({
+                        "result": final_content,
+                        "memory_write_refused": MEMORY_WRITE_REFUSED,
+                    });
                 }
             }
 
@@ -2280,6 +2361,10 @@ fn handle_suspension_persisted(state: &mut InstanceState, interaction_id: String
 
 pub const JUDGE_INTERACTION_KIND: &str = "judge_tool_call";
 
+const MEMORY_WRITE_REFUSED: &str = "Not saved: this read-only tool tried to write memory while the session holds untrusted input. Memory writes need a tool declared mutating, so they are approved first.";
+
+const MEMORY_WRITES_DROPPED: &str = "Memory writes from this turn were not saved, because the turn read untrusted input after they were made and they were not approved.";
+
 const UNATTENDED_DENIAL: &str =
     "Not run: this call needs a person's approval and no one is available to give it.";
 
@@ -2654,6 +2739,7 @@ fn resume_suspended(
                         };
                         edited_call.approved = true;
                         edited_call.args_error = None;
+                        edited_call.reviewed_args = None;
                         match resolve_call_policy(&state.template, &edited_call) {
                             Ok(resolved) => {
                                 resume_call = Some(resolved.into_executable(&edited_call));
@@ -2841,11 +2927,12 @@ fn commit_verified_output(
     );
     state.history_version += 1;
 
-    let (usage, patches) = {
+    let (usage, refused, patches) = {
         let turn = state.active_turn.as_mut().unwrap();
         let approved = std::mem::take(&mut turn.approved_profile_patches);
         let pending = std::mem::take(&mut turn.pending_profile_patches);
-        let patches = if turn.tainted {
+        let total = pending.len();
+        let patches: Vec<_> = if turn.tainted {
             pending
                 .into_iter()
                 .enumerate()
@@ -2855,11 +2942,21 @@ fn commit_verified_output(
         } else {
             pending
         };
-        (turn.usage, patches)
+        (turn.usage, total - patches.len(), patches)
     };
 
     let mut applied_patches = Vec::new();
     let mut extra_entries = vec![entry];
+    if refused > 0 {
+        extra_entries.push(state.frame.push(
+            turn_id.clone(),
+            FrameEntryKind::SystemNotice {
+                text: MEMORY_WRITES_DROPPED.into(),
+            },
+            EntryMetadata::default(),
+        ));
+        state.history_version += 1;
+    }
     for patch in patches {
         if state
             .core_profile
@@ -3377,6 +3474,15 @@ fn handle_cancel(state: &mut InstanceState, reason: CancelReason) -> Vec<Effect>
                 });
             }
         }
+        TurnPhase::ReviewingToolCalls { slots, .. } => {
+            let entries = persist_cancelled_slots(state, &turn_id, slots);
+            if !entries.is_empty() {
+                effects.push(Effect::PersistFrameAppend {
+                    fence: state.fence,
+                    entries,
+                });
+            }
+        }
         TurnPhase::ExecutingTools { batch_id, slots } => {
             effects.push(Effect::CancelToolBatch { batch_id });
             let entries = persist_cancelled_slots(state, &turn_id, slots);
@@ -3526,6 +3632,7 @@ impl ResolvedCallPolicy {
             concurrency: self.concurrency,
             trust: self.trust,
             approved: call.approved,
+            reviewed: call.reviewed,
         }
     }
 }
@@ -3540,6 +3647,7 @@ fn resolve_call_policy(
         .map(|t| (t.concurrency.clone(), t.trust))
         .unwrap_or((ConcurrencyClass::Exclusive, TrustLevel::Trusted));
     let (name, args) = resolved.into_owned();
+    let args = call.reviewed_args.clone().unwrap_or(args);
     Ok(ResolvedCallPolicy {
         name,
         args,

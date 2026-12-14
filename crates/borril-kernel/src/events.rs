@@ -74,6 +74,22 @@ pub struct ExecutableToolCall {
     pub concurrency: ConcurrencyClass,
     pub trust: TrustLevel,
     pub approved: bool,
+    #[serde(default)]
+    pub reviewed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HookVerdict {
+    Allow,
+    EditArgs { args: Value },
+    Deny { reason: String },
+    Suspend { interaction: PendingInteraction },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallReview {
+    pub call_id: String,
+    pub verdict: HookVerdict,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +175,10 @@ pub enum KernelEvent {
 
     ToolCallsPersisted {
         batch_id: u64,
+    },
+    ToolCallsReviewed {
+        batch_id: u64,
+        reviews: Vec<ToolCallReview>,
     },
     SuspensionPersisted {
         interaction_id: String,
@@ -329,6 +349,10 @@ pub enum Effect {
         turn_id: String,
         generation: u64,
         retry_at_ms: u64,
+    },
+    ReviewToolCalls {
+        batch_id: u64,
+        calls: Vec<ExecutableToolCall>,
     },
     ExecuteToolBatch {
         batch_id: u64,

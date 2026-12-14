@@ -12,8 +12,8 @@ pub mod types;
 
 pub use budget::{BudgetReservation, ExecutionTreeBudget, TreeRole};
 pub use events::{
-    Effect, ExecutableToolCall, GateVerdict, HostEvent, KernelEvent, ModelError, ModelResponse,
-    ToolExecutionOutcome,
+    Effect, ExecutableToolCall, GateVerdict, HookVerdict, HostEvent, KernelEvent, ModelError,
+    ModelResponse, ToolCallReview, ToolExecutionOutcome,
 };
 pub use frame::{
     EntryMetadata, FrameEntry, FrameEntryKind, FrameLog, HiddenRanges, ProjectedBlock,

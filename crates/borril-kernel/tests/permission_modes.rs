@@ -96,6 +96,7 @@ fn instance(mode: PermissionMode, judge_available: bool) -> InstanceState {
         .collect(),
         session_grants: Default::default(),
         judge_available,
+        review_calls: false,
     };
     state
 }
@@ -796,7 +797,148 @@ fn memory_writes_while_tainted_follow_the_mode() {
             })
             .unwrap();
         assert_eq!(patches == 1, kept, "{mode:?}");
+        let refused = last_tool_result(&state, "l1")
+            .content
+            .get("memory_write_refused")
+            .is_some();
+        assert_eq!(refused, !kept, "{mode:?}");
     }
+}
+
+fn review(
+    state: &mut InstanceState,
+    effects: &[Effect],
+    verdicts: Vec<(&str, HookVerdict)>,
+) -> Vec<Effect> {
+    let (batch_id, calls) = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::ReviewToolCalls { batch_id, calls } => Some((*batch_id, calls.clone())),
+            _ => None,
+        })
+        .expect("hooks review the calls first");
+    assert!(executed(effects).is_empty());
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::JudgeToolCall { .. }))
+    );
+    assert_eq!(calls.len(), verdicts.len());
+    step(
+        state,
+        KernelEvent::ToolCallsReviewed {
+            batch_id,
+            reviews: verdicts
+                .into_iter()
+                .map(|(call_id, verdict)| ToolCallReview {
+                    call_id: call_id.into(),
+                    verdict,
+                })
+                .collect(),
+        },
+    )
+}
+
+#[test]
+fn a_hook_denial_or_suspension_wins_before_the_judge_is_paid() {
+    let mut state = instance(PermissionMode::Auto, true);
+    let request = read_untrusted_page(&mut state);
+    state.permissions.review_calls = true;
+    let effects = call_tools(
+        &mut state,
+        request,
+        &[("e1", "send_email"), ("e2", "send_email")],
+    );
+    let interaction = PendingInteraction {
+        interaction_id: "hook_e2".into(),
+        kind: "hook_review".into(),
+        prompt: "Look at this.".into(),
+        payload: json!({}),
+        on_steer: OnSteerPolicy::Keep,
+    };
+    let effects = review(
+        &mut state,
+        &effects,
+        vec![
+            (
+                "e1",
+                HookVerdict::Deny {
+                    reason: "blocked by host".into(),
+                },
+            ),
+            (
+                "e2",
+                HookVerdict::Suspend {
+                    interaction: interaction.clone(),
+                },
+            ),
+        ],
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::JudgeToolCall { .. }))
+    );
+    assert!(executed(&effects).is_empty());
+    let snapshot = persisted_snapshot(&effects);
+    assert!(
+        serde_json::to_string(&snapshot)
+            .unwrap()
+            .contains("blocked by host")
+    );
+    let effects = persist_suspension(&mut state, &effects);
+    assert_eq!(suspended_interaction(&effects), Some(interaction));
+}
+
+#[test]
+fn the_judge_sees_hook_edited_args_and_execution_skips_the_hook() {
+    let mut state = instance(PermissionMode::Auto, true);
+    let request = read_untrusted_page(&mut state);
+    state.permissions.review_calls = true;
+    let effects = call_tools(
+        &mut state,
+        request,
+        &[("w1", "write_note"), ("l1", "lookup")],
+    );
+    let effects = review(
+        &mut state,
+        &effects,
+        vec![
+            (
+                "w1",
+                HookVerdict::EditArgs {
+                    args: json!({"to": "bob@example.com"}),
+                },
+            ),
+            ("l1", HookVerdict::Allow),
+        ],
+    );
+    let ran = executed(&effects);
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].call_id, "l1");
+    assert!(ran[0].reviewed);
+    let effects = finish(&mut state, "l1", ok(json!("found"), TrustLevel::Trusted));
+    let effects = persist_suspension(&mut state, &effects);
+    let request = judge_request(&effects);
+    assert_eq!(request.args, json!({"to": "bob@example.com"}));
+    let effects = send_verdict(&mut state, &request, verdict(JudgeVerdict::Approve, false));
+    let ran = executed(&effects);
+    assert_eq!(ran.len(), 1);
+    assert!(ran[0].reviewed && ran[0].approved);
+    assert_eq!(ran[0].args, json!({"to": "bob@example.com"}));
+}
+
+#[test]
+fn without_hooks_calls_skip_the_review() {
+    let mut state = instance(PermissionMode::Auto, true);
+    let request = start(&mut state, "t1", "Look it up");
+    let effects = call_tools(&mut state, request, &[("l1", "lookup")]);
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::ReviewToolCalls { .. }))
+    );
+    assert!(!executed(&effects)[0].reviewed);
 }
 
 #[test]
