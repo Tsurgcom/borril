@@ -227,11 +227,13 @@ def _scalar(parts: list[str]) -> str:
     if parts and re.fullmatch(r"[|>][+-]?", parts[0]):
         return " ".join(parts[1:])
     text = " ".join(parts)
-    if len(text) >= 2 and text[0] == text[-1] == '"':
+    double = re.fullmatch(r'("(?:[^"\\]|\\.)*")\s*(?:#.*)?', text)
+    if double:
         try:
-            return str(json.loads(text))
+            return str(json.loads(double.group(1)))
         except ValueError:
-            return text[1:-1]
-    if len(text) >= 2 and text[0] == text[-1] == "'":
-        return text[1:-1].replace("''", "'")
+            return double.group(1)[1:-1]
+    single = re.fullmatch(r"'((?:[^']|'')*)'\s*(?:#.*)?", text)
+    if single:
+        return single.group(1).replace("''", "'")
     return re.split(r"\s+#", text, maxsplit=1)[0]

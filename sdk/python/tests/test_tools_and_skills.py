@@ -1,0 +1,388 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import Annotated, Optional
+
+from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
+
+from borril import (
+    Agent,
+    BorrilClient,
+    Concurrency,
+    ProviderSpec,
+    Skill,
+    Tool,
+    ToolArgumentError,
+    Trust,
+    tool,
+)
+
+
+def text_reply(text: str) -> str:
+    return (
+        "event: message_start\n"
+        'data: {"type":"message_start","message":{"usage":{"input_tokens":20}}}\n\n'
+        "event: content_block_start\n"
+        'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+        "event: content_block_delta\n"
+        f'data: {{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":{json.dumps(text)}}}}}\n\n'
+        "event: message_delta\n"
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}\n\n'
+        "event: message_stop\n"
+        'data: {"type":"message_stop"}\n\n'
+    )
+
+
+def tool_use(call_id: str, name: str, args: dict) -> str:
+    partial = json.dumps(json.dumps(args))
+    return (
+        "event: message_start\n"
+        'data: {"type":"message_start","message":{"usage":{"input_tokens":20}}}\n\n'
+        "event: content_block_start\n"
+        f'data: {{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"{call_id}","name":"{name}","input":{{}}}}}}\n\n'
+        "event: content_block_delta\n"
+        f'data: {{"type":"content_block_delta","index":0,"delta":{{"type":"input_json_delta","partial_json":{partial}}}}}\n\n'
+        "event: content_block_stop\n"
+        'data: {"type":"content_block_stop","index":0}\n\n'
+        "event: message_delta\n"
+        'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}\n\n'
+        "event: message_stop\n"
+        'data: {"type":"message_stop"}\n\n'
+    )
+
+
+def write_skill(root: Path, dirname: str, frontmatter: str, body: str) -> Path:
+    skill_dir = root / dirname
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        f"---\n{frontmatter}\n---\n{body}", encoding="utf-8"
+    )
+    return skill_dir
+
+
+class TestToolDescriptions(unittest.TestCase):
+    def test_docstring_gives_description_and_google_args(self) -> None:
+        @tool
+        def search(query: str, limit: int = 5) -> list:
+            """Search the knowledge base.
+
+            Returns the best matching notes first.
+
+            Args:
+                query (str): Words to look for. Quoted phrases
+                    match exactly.
+                limit: Most results to return.
+
+            Returns:
+                Matching notes.
+            """
+            return []
+
+        self.assertEqual(
+            search.description,
+            "Search the knowledge base.\n\nReturns the best matching notes first.",
+        )
+        props = search.params_schema["properties"]
+        self.assertEqual(
+            props["query"]["description"],
+            "Words to look for. Quoted phrases match exactly.",
+        )
+        self.assertEqual(
+            props["limit"],
+            {"type": "integer", "description": "Most results to return.", "default": 5},
+        )
+        self.assertEqual(search.params_schema["required"], ["query"])
+
+    def test_annotated_parameter_descriptions(self) -> None:
+        @tool
+        def book(
+            room: Annotated[str, "Room name."],
+            seats: Optional[Annotated[int, "Seats needed."]] = None,
+            minutes: Annotated[Optional[int], "Meeting length."] = None,
+            floor: Annotated[int, "From the annotation."] = 1,
+        ) -> str:
+            """Book a meeting room.
+
+            Args:
+                floor: From the docstring.
+            """
+            return room
+
+        props = book.params_schema["properties"]
+        self.assertEqual(props["room"], {"type": "string", "description": "Room name."})
+        self.assertEqual(props["seats"]["type"], "integer")
+        self.assertEqual(props["seats"]["description"], "Seats needed.")
+        self.assertEqual(props["minutes"]["type"], "integer")
+        self.assertEqual(props["minutes"]["description"], "Meeting length.")
+        self.assertEqual(props["floor"]["description"], "From the annotation.")
+        self.assertEqual(book.params_schema["required"], ["room"])
+
+        self.assertEqual(
+            book.validate_and_coerce({"room": "Oak", "seats": 4, "minutes": None}),
+            {"room": "Oak", "seats": 4, "minutes": None},
+        )
+        with self.assertRaises(ToolArgumentError):
+            book.validate_and_coerce({"room": "Oak", "seats": "four"})
+        with self.assertRaises(ToolArgumentError):
+            book.validate_and_coerce({"room": 7})
+
+    def test_tool_options_bare_and_called(self) -> None:
+        def fetch_page(url: str) -> str:
+            """Fetch a web page."""
+            return url
+
+        bare = tool(fetch_page)
+        self.assertIsInstance(bare, Tool)
+        self.assertEqual(bare.name, "fetch_page")
+        self.assertEqual(bare.concurrency, "read_only_parallel")
+        self.assertFalse(bare.approval)
+
+        configured = tool(
+            name="fetch",
+            description="Fetch a URL.",
+            concurrency=Concurrency.EXCLUSIVE,
+            trust=Trust.UNTRUSTED_EXTERNAL,
+            approval=True,
+            timeout_ms=5_000,
+        )(bare)
+        self.assertEqual(configured.name, "fetch")
+        self.assertEqual(configured.description, "Fetch a URL.")
+        self.assertEqual(configured.concurrency, "exclusive")
+        self.assertIs(configured.trust, Trust.UNTRUSTED_EXTERNAL)
+        self.assertTrue(configured.approval)
+        self.assertEqual(configured.timeout_ms, 5_000)
+        self.assertEqual(configured("https://x"), "https://x")
+
+    def test_client_and_group_decorators_register_tools(self) -> None:
+        client = BorrilClient("/nonexistent.sock")
+
+        @client.tool
+        def ping() -> str:
+            """Reply with pong."""
+            return "pong"
+
+        @client.tool(approval=True)
+        def wipe() -> str:
+            """Erase everything."""
+            return "gone"
+
+        notes = client.tool_group("notes")
+
+        @notes.tool
+        def add(title: str) -> str:
+            """Add a note."""
+            return title
+
+        @notes.tool(name="drop")
+        def remove(title: str) -> str:
+            """Remove a note."""
+            return title
+
+        self.assertIsInstance(ping, Tool)
+        self.assertEqual(ping(), "pong")
+        self.assertTrue(wipe.approval)
+        self.assertEqual(add.name, "notes_add")
+        self.assertEqual(remove.name, "notes_drop")
+        self.assertEqual(notes.tool_names, ["notes_add", "notes_drop"])
+        self.assertEqual(
+            sorted(client._tools), ["notes_add", "notes_drop", "ping", "wipe"]
+        )
+
+
+class TestToolInvocation(unittest.IsolatedAsyncioTestCase):
+    async def test_sync_and_async_tools_with_and_without_context(self) -> None:
+        loop_thread = threading.get_ident()
+        seen: dict[str, object] = {}
+
+        @tool
+        def sync_tool(ctx, word: str) -> str:
+            """Echo a word from a worker thread."""
+            seen["sync_thread"] = threading.get_ident()
+            seen["ctx"] = ctx
+            return word.upper()
+
+        @tool
+        async def async_tool(word: str) -> str:
+            """Echo a word on the event loop."""
+            seen["async_thread"] = threading.get_ident()
+            return word * 2
+
+        self.assertNotIn("ctx", sync_tool.params_schema["properties"])
+        self.assertEqual(await sync_tool.invoke("CTX", {"word": "hi"}), "HI")
+        self.assertEqual(await async_tool.invoke("CTX", {"word": "hi"}), "hihi")
+        self.assertEqual(seen["ctx"], "CTX")
+        self.assertNotEqual(seen["sync_thread"], loop_thread)
+        self.assertEqual(seen["async_thread"], loop_thread)
+
+
+class TestSkillFiles(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_from_path_parses_frontmatter(self) -> None:
+        skill_dir = write_skill(
+            self.root,
+            "pdf-forms",
+            "# comment\n"
+            'name: "pdf-forms"\n'
+            "description: >\n"
+            "  Fill in PDF forms: text fields and\n"
+            "  checkboxes. Use when given a form.\n"
+            "license: Apache-2.0\n"
+            "metadata:\n"
+            "  name: not-the-name\n"
+            "  description: nested",
+            "\n# PDF forms\n\nRead every field before writing.\n",
+        )
+        skill = Skill.from_path(skill_dir)
+        self.assertEqual(skill.name, "pdf-forms")
+        self.assertEqual(
+            skill.description,
+            "Fill in PDF forms: text fields and checkboxes. Use when given a form.",
+        )
+        self.assertEqual(
+            skill.instructions, "# PDF forms\n\nRead every field before writing."
+        )
+        self.assertEqual(Skill.from_path(skill_dir / "SKILL.md"), skill)
+
+        plain = write_skill(
+            self.root,
+            "notes",
+            "name: notes\ndescription: 'Keep tidy notes, it''s easy' # trailing",
+            "Write short notes.",
+        )
+        self.assertEqual(
+            Skill.from_path(plain).description, "Keep tidy notes, it's easy"
+        )
+
+    def test_discover_single_and_collection(self) -> None:
+        write_skill(self.root, "beta", "name: beta\ndescription: Second.", "B.")
+        write_skill(self.root, "alpha", "name: alpha\ndescription: First.", "A.")
+        (self.root / "not-a-skill").mkdir()
+
+        self.assertEqual([s.name for s in Skill.discover(self.root)], ["alpha", "beta"])
+        self.assertEqual([s.name for s in Skill.discover(self.root / "beta")], ["beta"])
+        with self.assertRaisesRegex(ValueError, "no SKILL.md"):
+            Skill.discover(self.root / "not-a-skill")
+
+    def test_invalid_skill_files_are_rejected(self) -> None:
+        cases = {
+            "wrong-dir": ("name: other\ndescription: D.", "Body."),
+            "Upper": ("name: Upper\ndescription: D.", "Body."),
+            "no-desc": ("name: no-desc", "Body."),
+            "empty-body": ("name: empty-body\ndescription: D.", "\n"),
+        }
+        for dirname, (frontmatter, body) in cases.items():
+            with self.subTest(dirname):
+                skill_dir = write_skill(self.root, dirname, frontmatter, body)
+                with self.assertRaises(ValueError):
+                    Skill.from_path(skill_dir)
+
+        bare = self.root / "bare"
+        bare.mkdir()
+        (bare / "SKILL.md").write_text("name: bare\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "frontmatter"):
+            Skill.from_path(bare)
+
+    def test_agent_resolves_skills_and_pins(self) -> None:
+        write_skill(self.root, "alpha", "name: alpha\ndescription: First.", "A.")
+        write_skill(self.root, "beta", "name: beta\ndescription: Second.", "B.")
+        inline = Skill(name="inline", description="Inline.", instructions="I.")
+
+        agent = Agent(
+            model="anthropic/claude-sonnet-5-5",
+            skills=[self.root, inline],
+            pinned_skills=[self.root / "beta"],
+            client=BorrilClient("/nonexistent.sock"),
+        )
+        self.assertEqual([s.name for s in agent.skills], ["alpha", "inline"])
+        self.assertEqual([s.name for s in agent.pinned_skills], ["beta"])
+
+        clash = Skill(name="alpha", description="Other.", instructions="X.")
+        with self.assertRaisesRegex(ValueError, "alpha"):
+            Agent(
+                model="anthropic/claude-sonnet-5-5",
+                skills=[self.root, clash],
+                client=BorrilClient("/nonexistent.sock"),
+            )
+        with self.assertRaises(ValueError):
+            Skill(name="x", description="", instructions="I.")
+
+
+class TestAgentSkillsOverStdio(unittest.IsolatedAsyncioTestCase):
+    async def test_available_and_pinned_skills_reach_the_model(self) -> None:
+        mock_llm = MockSseServer(
+            [
+                tool_use("toolu_s1", "load_skill", {"skill_id": "pdf-forms"}),
+                text_reply("Filled."),
+                text_reply("Switched."),
+            ]
+        )
+        await mock_llm.start()
+        with tempfile.TemporaryDirectory() as tmp:
+            write_skill(
+                Path(tmp),
+                "pdf-forms",
+                "name: pdf-forms\ndescription: Fill in PDF forms.",
+                "LAZY-BODY: read every field first.",
+            )
+            pinned = Skill(
+                name="house-style",
+                description="House writing style.",
+                instructions="PINNED-BODY: answer in one sentence.",
+            )
+            try:
+                async with Agent(
+                    model="anthropic_mock/claude-sonnet-4-5",
+                    instructions="Be concise.",
+                    skills=[tmp],
+                    pinned_skills=[pinned],
+                    provider=ProviderSpec(
+                        id="anthropic_mock",
+                        kind="anthropic",
+                        base_url=mock_llm.base_url,
+                        api_key="sk-mock",
+                    ),
+                    borrild_bin=BORRILD_BIN,
+                ) as agent:
+                    session = agent.session("user-1")
+                    reply = await session.run("Fill this form.")
+                    self.assertEqual(reply.text, "Filled.")
+
+                    first = json.dumps(mock_llm.seen_bodies[0])
+                    self.assertIn("pdf-forms", first)
+                    self.assertIn("Fill in PDF forms.", first)
+                    self.assertNotIn("LAZY-BODY", first)
+                    self.assertIn("PINNED-BODY", first)
+                    tool_names = [t["name"] for t in mock_llm.seen_bodies[0]["tools"]]
+                    self.assertIn("load_skill", tool_names)
+                    self.assertIn("LAZY-BODY", json.dumps(mock_llm.seen_bodies[1]))
+
+                    listed = await agent.client.registry_list(include=["skills"])
+                    self.assertEqual(
+                        sorted(s["id"] for s in listed["skills"]),
+                        ["house-style", "pdf-forms"],
+                    )
+
+                    switched = await session.switch_model(
+                        "anthropic_mock/claude-haiku-4-5"
+                    )
+                    reply = await switched.run("Again.")
+                    self.assertEqual(reply.text, "Switched.")
+                    last = json.dumps(mock_llm.seen_bodies[-1])
+                    self.assertIn("PINNED-BODY", last)
+                    self.assertIn("Fill in PDF forms.", last)
+            finally:
+                await mock_llm.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()
