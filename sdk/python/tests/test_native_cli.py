@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import pty
+import re
 import select
 import signal
 import subprocess
@@ -107,14 +108,22 @@ class Pty:
                 chunk = b""
             self.buffer += chunk
 
-    async def expect(self, needle: str, timeout: float = 20.0) -> None:
+    async def idle(self, after: str) -> None:
+        await self.expect("session $", after=after)
+
+    async def expect(self, needle: str, timeout: float = 20.0, after: str = "") -> None:
         deadline = time.monotonic() + timeout
         encoded = needle.encode()
-        while encoded not in self.buffer:
+        anchor = after.encode()
+
+        def seen() -> bool:
+            start = self.buffer.find(anchor) if anchor else 0
+            return start >= 0 and encoded in self.buffer[start:]
+
+        while not seen():
             if time.monotonic() > deadline:
-                raise AssertionError(
-                    f"{needle!r} not seen; tail: {self.buffer[-2000:]!r}"
-                )
+                plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", self.text())
+                raise AssertionError(f"{needle!r} not seen; tail:\n{plain[-3000:]}")
             await asyncio.to_thread(self._read, 0.05)
 
     def send(self, text: str) -> None:
@@ -227,7 +236,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await term.expect("↳ also check Rome")
         term.send(">> what next?\r")
         await term.expect("Done waiting.")
-        await term.expect("Queued answer.")
+        await term.idle("Queued answer.")
         bodies = [json.dumps(b) for b in self.mock.seen_bodies]
         self.assertIn("also check Rome", bodies[1])
         self.assertNotIn("what next?", bodies[1])
@@ -241,6 +250,104 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await term.expect("→ session repl-")
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
+
+    async def test_session_commands_fork_export_resume_and_delete(self) -> None:
+        self.mock._responses[:] = [
+            text_reply("One."),
+            text_reply("Two."),
+            text_reply("Three."),
+        ]
+        path = self.write_agent()
+        db = str(Path(self.dir.name) / "chat.db")
+        argv = [str(CLI_BIN), "repl", str(path), "--db", db, "--session", "keep"]
+        term = Pty(argv, _env(), self.dir.name)
+        await term.expect("session keep")
+        term.send("remember the pineapple\r")
+        await term.expect("One.")
+        term.send("/fork\r")
+        await term.expect("→ session keep-")
+        term.send("/export\r")
+        await term.expect("exported to")
+        exports = list(Path(self.dir.name).glob("borril-export-keep_*.json"))
+        self.assertEqual(len(exports), 1)
+        self.assertIn("pineapple", exports[0].read_text())
+        term.send("/resume keep\r")
+        await term.expect("resumed session keep")
+        term.send("/delete\r")
+        await term.expect("delete this session for good?")
+        term.send("n\r")
+        term.send("/sessions\r")
+        await term.expect("keep ")
+        term.send("\x04")
+        self.assertEqual(term.wait(), 0)
+
+        term = Pty(argv, _env(), self.dir.name)
+        await term.expect("session keep")
+        term.send("still there?\r")
+        await term.idle("Two.")
+        self.assertIn("pineapple", json.dumps(self.mock.seen_bodies[-1]))
+        term.send("/delete\r")
+        await term.expect("delete this session for good?")
+        term.send("y\r")
+        await term.expect("deleted the session")
+        await term.expect("→ session keep-")
+        term.send("fresh start\r")
+        await term.expect("Three.")
+        self.assertNotIn("pineapple", json.dumps(self.mock.seen_bodies[-1]))
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_the_host_returns_after_the_interface_exits(self) -> None:
+        self.mock._responses[:] = [text_reply("Bye."), text_reply("Again.")]
+        tail = (
+            "agent.repl()\n"
+            "import asyncio\n"
+            "async def again():\n"
+            "    async with agent:\n"
+            "        return await agent.run('again')\n"
+            "print('after:', asyncio.run(again()).text)\n"
+        )
+        path = self.write_agent(tail)
+        term = Pty([sys.executable, str(path)], _env(), self.dir.name)
+        await term.expect("session repl-")
+        term.send("hello\r")
+        await term.idle("Bye.")
+        term.send("/exit\r")
+        await term.expect("after: Again.")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_a_host_killed_mid_turn_ends_the_interface(self) -> None:
+        self.mock._responses[:] = [tool_use("c1", "slow", {"seconds": 30})]
+        path = self.write_agent()
+        term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
+        await term.expect("session repl-")
+        term.send("wait\r")
+        await term.expect("slow")
+        host = subprocess.run(
+            ["pgrep", "-f", f"borril._clihost {path}"],
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        self.assertTrue(host)
+        for pid in host:
+            os.kill(int(pid), signal.SIGKILL)
+        await term.expect("exited")
+        self.assertEqual(term.wait(), 1)
+
+    async def test_input_that_is_not_a_terminal_uses_the_line_repl(self) -> None:
+        self.mock._responses[:] = [text_reply("Piped reply.")]
+        path = self.write_agent()
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            [str(CLI_BIN), "repl", str(path)],
+            input="hello\n",
+            env=_env(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Piped reply.", proc.stdout)
 
     async def test_a_broken_file_is_reported_and_exits(self) -> None:
         path = Path(self.dir.name) / "broken.py"
@@ -276,6 +383,40 @@ class TestNativeRun(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["status"], "completed")
         self.assertEqual(report["text"], "Hello from the agent.")
         self.assertEqual(report["session"], "default")
+
+    async def test_a_json_agent_runs_without_python(self) -> None:
+        mock = MockSseServer([text_reply("No Python here.")])
+        await mock.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "agent.json"
+                path.write_text(
+                    json.dumps(
+                        {
+                            "name": "plain",
+                            "model": "anthropic/claude-sonnet-5-5",
+                            "instructions": "Be brief.",
+                        }
+                    )
+                )
+                env = _env()
+                env["BORRIL_PYTHON"] = "/nonexistent/python"
+                env["ANTHROPIC_API_KEY"] = "sk-mock"
+                env["ANTHROPIC_BASE_URL"] = mock.base_url
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [str(CLI_BIN), "run", str(path), "hi", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+        finally:
+            await mock.stop()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(report["text"], "No Python here.")
+        self.assertIn("Be brief.", json.dumps(mock.seen_bodies[0]))
 
 
 class TestHandover(unittest.TestCase):

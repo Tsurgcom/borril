@@ -40,6 +40,7 @@ options:
 
 In the chat, type / for commands. While the agent works, Enter steers it;
 start a line with >> or press Alt+Enter to send it after the turn instead.
+When input is not a terminal, `repl FILE.py` runs the Python SDK's line REPL.
 `borril run FILE.py` still starts Python, so it pays Python's start-up time.
 
 exit status of run: 0 completed, 1 failed, 2 usage error, 3 suspended awaiting
@@ -239,23 +240,23 @@ async fn interactive(link: HostLink, args: &Args, label: String) -> Result<i32, 
         label,
     };
     let guard = RawTerminal::enter().map_err(|e| format!("cannot use the terminal: {e}"))?;
-    let signals = tokio::spawn(async {
+    let signalled = async {
         use tokio::signal::unix::{SignalKind, signal};
         let (Ok(mut term), Ok(mut hup)) = (
             signal(SignalKind::terminate()),
             signal(SignalKind::hangup()),
         ) else {
-            return;
+            return std::future::pending().await;
         };
         tokio::select! {
             _ = term.recv() => {}
             _ = hup.recv() => {}
         }
-        borril_cli::terminal::restore();
-        std::process::exit(143);
-    });
-    let result = ui::run(link, stdout, cols, opts, Box::new(TerminalApprover)).await;
-    signals.abort();
+    };
+    let result = tokio::select! {
+        result = ui::run(link, stdout, cols, opts, Box::new(TerminalApprover)) => result,
+        () = signalled => Ok(143),
+    };
     drop(guard);
     result.map_err(|e| format!("terminal error: {e}"))
 }
@@ -273,6 +274,17 @@ async fn cmd_repl(args: Args) -> ExitCode {
         Err(e) => return usage_error(&e),
     };
     let label = label(&args);
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if !terminal && let Target::Python(t) = &target {
+        let extra: Vec<&str> = ["--no-reasoning", "--no-tools"]
+            .into_iter()
+            .filter(|f| args.on(f))
+            .collect();
+        return match borril_cli::host::python_line_repl(t, &extra).await {
+            Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(EXIT_FAILED)),
+            Err(e) => usage_error(&format!("cannot start {}: {e}", t.python.display())),
+        };
+    }
     let (started, link) = match start(target, &args, None).await {
         Ok(v) => v,
         Err(e) => return usage_error(&e),

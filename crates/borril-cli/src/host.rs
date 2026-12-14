@@ -223,6 +223,49 @@ pub fn find_python(flag: Option<&Path>) -> PathBuf {
     PathBuf::from("python3")
 }
 
+fn point_at_sibling_daemon(command: &mut Command) {
+    if std::env::var_os("BORRILD_BIN").is_some() {
+        return;
+    }
+    let Ok(me) = std::env::current_exe() else {
+        return;
+    };
+    let daemon = me.with_file_name("borrild");
+    if daemon.is_file() {
+        command.env("BORRILD_BIN", daemon);
+    }
+}
+
+/// Runs the Python SDK's line-by-line REPL with this process's terminal, for input
+/// that is not a terminal, and returns its exit code.
+///
+/// # Errors
+///
+/// Returns an error if the interpreter cannot be started.
+pub async fn python_line_repl(target: &PythonTarget, extra: &[&str]) -> std::io::Result<i32> {
+    let mut command = Command::new(&target.python);
+    command
+        .arg("-m")
+        .arg("borril")
+        .arg("repl")
+        .arg(&target.target)
+        .env("BORRIL_REPL", "python");
+    for (flag, value) in [
+        ("--agent", &target.agent),
+        ("--model", &target.model),
+        ("--db", &target.db),
+        ("--session", &target.session),
+    ] {
+        if let Some(v) = value {
+            command.arg(flag).arg(v);
+        }
+    }
+    command.args(extra);
+    point_at_sibling_daemon(&mut command);
+    let status = command.status().await?;
+    Ok(status.code().unwrap_or(1))
+}
+
 impl PythonHost {
     /// Starts the Python host and returns it with the link the interface listens to.
     ///
@@ -251,11 +294,7 @@ impl PythonHost {
                 command.arg(flag).arg(v);
             }
         }
-        if std::env::var_os("BORRILD_BIN").is_none()
-            && let Ok(me) = std::env::current_exe()
-        {
-            command.env("BORRILD_BIN", me);
-        }
+        point_at_sibling_daemon(&mut command);
         let mut child = command.spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
@@ -312,6 +351,12 @@ impl PythonHost {
 ///
 /// Returns an error if either descriptor cannot be adopted.
 pub fn attach(read_fd: i32, write_fd: i32) -> std::io::Result<(HostLink, CancellationToken)> {
+    if read_fd == write_fd {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--wire-in and --wire-out must be different descriptors",
+        ));
+    }
     let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(
         borrild::sys::adopt_inherited_fd(read_fd)?,
     )?;

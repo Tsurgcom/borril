@@ -109,17 +109,20 @@ async def serve(agent: Any, read_fd: int, write_fd: int) -> None:
     """
     from .client import BorrilClient
 
-    agent.client = BorrilClient._over_pipes(read_fd, write_fd, like=agent.client)
-    agent._owns_client = True
+    own_client = agent.client
+    own_templates = agent._callback_templates
+    agent.client = BorrilClient._over_pipes(read_fd, write_fd, like=own_client)
     agent._callback_templates = set()
-    await agent.start()
     try:
+        await agent.start()
         await agent.client._wait_disconnected()
     finally:
         try:
             await agent.close()
         except Exception:
             pass
+        agent.client = own_client
+        agent._callback_templates = own_templates
 
 
 def _take_stdio() -> tuple[int, int]:

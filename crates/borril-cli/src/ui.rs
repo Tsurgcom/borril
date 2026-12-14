@@ -152,6 +152,7 @@ impl Approver for TerminalApprover {
 
 enum Job {
     Submit(Session, String),
+    AfterTurn(BorrilRuntime, Session, String),
     Invoke(Session, String, Value),
     Resume(Session, String, Decision),
 }
@@ -162,12 +163,33 @@ enum Done {
     Failed(String),
 }
 
+async fn wait_until_settled(runtime: &BorrilRuntime, session: &Session) {
+    loop {
+        match runtime.inspect(session.instance_id()).await {
+            Ok(Some(info))
+                if info.suspended_interaction.is_none()
+                    && (info.active_turn.is_some()
+                        || info.mailbox_queued > 0
+                        || info.mailbox_claimed > 0) => {}
+            _ => return,
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn run_job(job: Job) -> Done {
     let result: Result<Done, RuntimeError> = match job {
         Job::Submit(session, text) => session.submit(&text).await.map(|input| match input {
             SessionInput::Turn(stream) => Done::Turn(stream),
             SessionInput::Command(outcome) => Done::Command(outcome),
         }),
+        Job::AfterTurn(runtime, session, text) => {
+            wait_until_settled(&runtime, &session).await;
+            session.submit(&text).await.map(|input| match input {
+                SessionInput::Turn(stream) => Done::Turn(stream),
+                SessionInput::Command(outcome) => Done::Command(outcome),
+            })
+        }
         Job::Invoke(session, name, args) => {
             session.invoke_command(&name, args).await.map(Done::Command)
         }
@@ -243,7 +265,7 @@ impl<W: Write> Ui<W> {
     }
 
     fn say(&mut self, text: impl Into<String>, tone: Tone) {
-        self.print(vec![Line::new(text, tone)]);
+        self.print(vec![Line::new(clean_line(&text.into()), tone)]);
     }
 
     fn busy(&self) -> bool {
@@ -544,10 +566,21 @@ impl<W: Write> Ui<W> {
             if local && self.local_command(name, rest).await {
                 return;
             }
-            if self.command_kind(name).is_some() {
-                self.activity = format!("running /{name}");
-                self.queue_job(Job::Submit(session, line));
-                return;
+            match (self.command_kind(name), self.runtime.clone()) {
+                (Some(CommandKind::Session), Some(runtime)) => {
+                    if self.busy() {
+                        self.say(format!("/{name} runs when the turn ends"), Tone::Dim);
+                    }
+                    self.activity = format!("running /{name}");
+                    self.queue_job(Job::AfterTurn(runtime, session, line));
+                    return;
+                }
+                (Some(_), _) => {
+                    self.activity = format!("running /{name}");
+                    self.queue_job(Job::Submit(session, line));
+                    return;
+                }
+                (None, _) => {}
             }
         }
         if self.busy() && !queue {
@@ -805,7 +838,7 @@ impl<W: Write> Ui<W> {
             Tone::Dim
         };
         match outcome.name.as_str() {
-            "export" => {
+            "export" if !outcome.is_error => {
                 let key = self
                     .session
                     .as_ref()
