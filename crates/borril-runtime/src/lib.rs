@@ -48,7 +48,8 @@ pub use hooks::{
 pub use mcp::{McpError, McpStdioClient, McpStdioConfig, McpToolPolicy};
 pub use plugin::{Plugin, PluginInfo, PluginRegistrar};
 pub use proactive::{
-    ProactiveEvent, ProactiveOutcome, ProactiveSkip, ProactiveSubscription, is_proactive_turn,
+    MAX_PROACTIVE_CONTEXT_CHARS, ProactiveEvent, ProactiveOutcome, ProactiveSkip,
+    ProactiveSubscription, is_proactive_turn,
 };
 pub use runtime::{
     BorrilRuntime, DispatchHandle, ProviderSummary, ResumeHandle, RuntimeConfig, RuntimeError,

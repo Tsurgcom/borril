@@ -661,4 +661,22 @@ impl Session {
     pub async fn export(&self) -> Result<Option<InstanceExport>, RuntimeError> {
         self.runtime.export_instance(&self.instance_id).await
     }
+
+    /// Runs a proactive check for this session now, with an event the host just observed.
+    ///
+    /// See [`BorrilRuntime::check_proactive_with`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] if `context` is too long, and
+    /// [`RuntimeError::UnknownTemplate`] if the agent is not registered.
+    pub async fn check_proactive_with(
+        &self,
+        context: impl Into<String>,
+        force: bool,
+    ) -> Result<crate::proactive::ProactiveOutcome, RuntimeError> {
+        self.runtime
+            .check_proactive_with(&self.instance_id, context, force)
+            .await
+    }
 }

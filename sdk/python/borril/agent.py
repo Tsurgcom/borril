@@ -493,23 +493,38 @@ class Session:
             self.template_id, self.key, schedule_id
         )
 
-    async def check_proactive(self) -> dict[str, Any]:
+    async def check_proactive(
+        self, context: Optional[str] = None, *, force: bool = False
+    ) -> dict[str, Any]:
         """Runs a proactive check for this session now, outside its schedule.
 
         The check follows the agent's `Proactive` settings: it respects active hours
         and the daily cap, and is skipped while a turn runs or the session waits for
         an approval. A decision to act starts a turn that reaches `on_proactive`
-        callbacks.
+        callbacks. Call it when something happens that the agent may need to act on,
+        and pass the event as `context`.
+
+        Args:
+            context: An event the host just observed, such as "Flight LH 454 is
+                delayed by 40 minutes.", at most 4000 characters. The model sees it
+                next to the standing instructions, and a turn the check starts gets
+                it too.
+            force: Ignore active hours and the daily cap. A busy or suspended
+                session is still skipped.
 
         Returns:
             The daemon's reply. `outcome` is `"acted"` (with `turn_id` and
             `message`), `"declined"` (with `well_formed`), `"skipped"` (with
-            `reason`) or `"failed"` (with `error`).
+            `reason`: `"outside_active_hours"`, `"daily_limit"`, `"busy"`,
+            `"suspended"` or `"disabled"`) or `"failed"` (with `error`).
 
         Raises:
-            BorrilRpcError: If the agent is not registered with the daemon.
+            BorrilRpcError: If the agent is not registered with the daemon or
+                `context` is too long.
         """
-        return await self._agent.client.proactive_check(self.template_id, self.key)
+        return await self._agent.client.proactive_check(
+            self.template_id, self.key, context=context, force=force
+        )
 
     async def subagents(self) -> list[Subagent]:
         """Lists the subagents this session's agent spawned, oldest first.
@@ -704,7 +719,8 @@ class Agent:
             the default time zone, a turn budget and proactive wakes. `None`
             keeps the defaults: stamps on, UTC, no scheduling tools.
             With `TimeSettings(proactive=Proactive(...))` each session checks
-            its standing instructions on an interval and starts a turn only
+            its standing instructions on an interval, or when
+            `Session.check_proactive` reports an event, and starts a turn only
             when the model decides to act. Receive those turns with
             `on_proactive`.
         sandbox: Limits, quota, expiry and network for the private daemon's

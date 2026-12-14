@@ -434,6 +434,7 @@ pub enum ActorCommand {
     },
     ProactiveCheck {
         instructions: String,
+        context: Option<String>,
         zone: ZoneOffset,
         port_id: String,
         now_ms: u64,
@@ -1823,6 +1824,7 @@ async fn handle_actor_command(
         }
         ActorCommand::ProactiveCheck {
             instructions,
+            context,
             zone,
             port_id,
             now_ms,
@@ -1844,6 +1846,7 @@ async fn handle_actor_command(
                 let instruction = check_instruction(
                     &instructions,
                     &borril_kernel::render_message_stamp(now_ms, &zone, state.last_message_at_ms),
+                    context.as_deref(),
                 );
                 ProactivePrep::Ready(Box::new(proactive_request(
                     state,
