@@ -27,6 +27,41 @@ class Trust(str, Enum):
     UNTRUSTED_EXTERNAL = "untrusted_external"
 
 
+class Permission(str, Enum):
+    """When a tool's calls need someone's approval before they run.
+
+    Calls that need approval are decided by the session's `PermissionMode`.
+    A tool that writes memory must use `ASK_IF_MUTATING` or `ASK` with an
+    exclusive or resource-keyed concurrency, so its writes are judged too.
+
+    Attributes:
+        ALLOW: Runs without approval, unless it mutates and the session has
+            read untrusted input.
+        ASK_IF_MUTATING: Needs approval when the tool is not read-only.
+        ASK: Needs approval for every call. In auto mode a person answers,
+            never the judge.
+    """
+
+    ALLOW = "allow"
+    ASK_IF_MUTATING = "ask_if_mutating"
+    ASK = "ask"
+
+
+class PermissionMode(str, Enum):
+    """Who approves a session's calls that need approval. Only the host sets it.
+
+    Attributes:
+        ASK: A person approves each call.
+        AUTO: A judge model approves or denies each call and asks a person
+            when unsure. Without a judge model it behaves as `ASK`.
+        ALLOW_ALL: Every call runs without approval.
+    """
+
+    ASK = "ask"
+    AUTO = "auto"
+    ALLOW_ALL = "allow_all"
+
+
 class StreamMode(str, Enum):
     LIVE_TEXT = "LiveText"
     BUFFERED_GATED = "BufferedGated"

@@ -656,6 +656,18 @@ fn an_attended_escalation_asks_the_host_and_its_approval_runs_the_call() {
     let calls = executed(&effects);
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].call_id, "w1");
+    let started: Vec<_> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::EmitHostEvent(HostEvent::ToolStarted { call_id, .. }) => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started,
+        vec!["w1"],
+        "an approved call reports that it started"
+    );
 }
 
 #[test]

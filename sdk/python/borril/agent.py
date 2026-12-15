@@ -40,6 +40,7 @@ from .types import (
     BorrilTurnError,
     CompactionReport,
     ContentPart,
+    PermissionMode,
     ProviderSpec,
     ReasoningEffort,
     ResumeDecision,
@@ -351,6 +352,42 @@ class Session:
         )
         self._pending_timezone = None
         return canonical
+
+    async def set_permission_mode(
+        self, mode: Optional[PermissionMode]
+    ) -> PermissionMode:
+        """Sets who approves this session's calls that need approval.
+
+        Only the host sets a mode. Undo, redo and edit keep it.
+
+        Args:
+            mode: The session's mode, or `None` to use the agent's again.
+
+        Returns:
+            The mode the session's next call is decided in.
+
+        Raises:
+            BorrilRpcError: The session is being deleted.
+        """
+        return await self._agent.client.set_permission_mode(
+            self.template_id, self.key, mode
+        )
+
+    async def permission_mode(self) -> PermissionMode:
+        """Returns the permission mode this session's next call is decided in."""
+        return await self._agent.client.permission_mode(self.template_id, self.key)
+
+    async def clear_taint(self) -> None:
+        """Clears this session's taint.
+
+        The untrusted input the session has read so far stops counting, so
+        mutating calls stop needing approval because of it, until it reads
+        untrusted input again. Undo never clears taint.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
+        await self._agent.client.clear_taint(self.template_id, self.key)
 
     def _normalize_payload(self, message: Any) -> Any:
         if isinstance(message, str):
@@ -1109,6 +1146,13 @@ class Agent:
             same name replaces one of them.
         disabled_commands: Names of commands to remove, built-in ones
             included.
+        permission_mode: Who approves calls that need approval in sessions
+            without a mode of their own. `None` leaves the daemon's default,
+            `PermissionMode.AUTO`, which asks a person when there is no judge
+            model.
+        judge_model: Model that judges calls in auto mode, as
+            `provider/model`. `None` uses the utility model the daemon picks
+            for the agent's model.
 
     Raises:
         ValueError: A skill or plugin path holds no valid skill or plugin, two
@@ -1163,6 +1207,8 @@ class Agent:
         manage_subagents: bool = False,
         commands: Sequence[Command] = (),
         disabled_commands: Sequence[str] = (),
+        permission_mode: Optional[PermissionMode] = None,
+        judge_model: Optional[str] = None,
     ) -> None:
         if (client is not None or socket is not None) and (
             sandbox is not None or daemon_args
@@ -1208,6 +1254,8 @@ class Agent:
         self.manage_subagents = manage_subagents
         self.commands: list[Command] = list(commands)
         self.disabled_commands: list[str] = list(disabled_commands)
+        self.permission_mode = permission_mode
+        self.judge_model = judge_model
 
         self._providers: list[ProviderSpec] = list(providers)
         if provider is not None:
@@ -1349,6 +1397,8 @@ class Agent:
             manage_subagents=self.manage_subagents,
             commands=self.commands,
             disabled_commands=self.disabled_commands,
+            permission_mode=self.permission_mode,
+            judge_model=self.judge_model,
         )
 
     async def _model_template(self, model: str) -> str:

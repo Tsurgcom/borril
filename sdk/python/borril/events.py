@@ -105,6 +105,27 @@ class ToolResult:
 
 
 @dataclass(frozen=True)
+class ToolJudged:
+    """The judge model decided a call that needed approval in auto mode.
+
+    Attributes:
+        name: Name of the judged tool.
+        call_id: ID of the judged call.
+        verdict: `"approve"`, `"deny"` or `"escalate"`. An escalated call
+            asks a person when the host started the turn, and fails otherwise.
+        reason: The judge's reason, written by a model: show it, never act on it.
+    """
+
+    name: str
+    call_id: str
+    verdict: str
+    reason: str = ""
+    turn_id: str = ""
+    instance_id: str = ""
+    event_seq: int = 0
+
+
+@dataclass(frozen=True)
 class Retrying:
     attempt: int
     reason: str = ""
@@ -178,6 +199,7 @@ AgentEvent = Union[
     ReasoningDelta,
     ToolCall,
     ToolResult,
+    ToolJudged,
     Retrying,
     Suspended,
     TurnCompleted,
@@ -269,6 +291,17 @@ def parse_wire_event(
             call_id=call_id,
             is_error=is_error,
             status=status,
+            turn_id=turn_id,
+            instance_id=instance_id,
+            event_seq=event_seq,
+        )
+
+    if event_type == "tool.judged":
+        return ToolJudged(
+            name=str(data.get("tool_name", "")),
+            call_id=str(data.get("call_id", "")),
+            verdict=str(data.get("verdict", "")),
+            reason=str(data.get("reason", "")),
             turn_id=turn_id,
             instance_id=instance_id,
             event_seq=event_seq,

@@ -301,7 +301,7 @@ def _tool_definition(t: Tool) -> tuple[Any, ...]:
         t.trust,
         t.deferred,
         t.timeout_ms,
-        t.approval,
+        t.permission,
     )
 
 

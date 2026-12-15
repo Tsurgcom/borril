@@ -2790,6 +2790,11 @@ fn resume_suspended(
 
     let mut effects = vec![Effect::ClearSuspension { fence: state.fence }];
     if let Some(exec_call) = resume_call {
+        effects.push(Effect::EmitHostEvent(HostEvent::ToolStarted {
+            turn_id: snapshot.turn_id.clone(),
+            call_id: exec_call.call_id.clone(),
+            tool_name: exec_call.tool_name.clone(),
+        }));
         effects.push(Effect::ExecuteToolBatch {
             batch_id,
             calls: vec![exec_call],

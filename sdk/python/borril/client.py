@@ -32,6 +32,7 @@ from .types import (
     GateContext,
     GateResult,
     ModelPricing,
+    PermissionMode,
     ProviderSpec,
     ReasoningEffort,
     ResumeDecision,
@@ -1108,6 +1109,8 @@ class BorrilClient:
         manage_subagents: bool = False,
         commands: Optional[list[Command]] = None,
         disabled_commands: Optional[list[str]] = None,
+        permission_mode: Optional[PermissionMode] = None,
+        judge_model: Optional[str] = None,
     ) -> dict[str, Any]:
         """Creates or replaces a template from a model and a list of tools.
 
@@ -1145,6 +1148,12 @@ class BorrilClient:
                 commands are registered first if needed.
             disabled_commands: Names of commands to remove, whatever their
                 source.
+            permission_mode: Mode the template's sessions run in unless one
+                has its own. `None` keeps the daemon's current default, which
+                starts as `PermissionMode.AUTO`.
+            judge_model: Model that judges calls in auto mode, as
+                `provider/model`. `None` keeps the current one, which starts
+                as the template's utility model.
 
         Returns:
             The daemon's reply.
@@ -1213,6 +1222,10 @@ class BorrilClient:
             params["idle_evict_ms"] = idle_evict_ms
         if time is not None:
             params["time"] = time.to_wire()
+        if permission_mode is not None:
+            params["permission_mode"] = PermissionMode(permission_mode).value
+        if judge_model is not None:
+            params["judge_model"] = judge_model
         if subagents:
             params["subagents"] = list(subagents)
         if manage_subagents:
@@ -1284,7 +1297,7 @@ class BorrilClient:
                 "trust": tool_obj.trust.value,
                 "deferred": tool_obj.deferred,
                 "timeout_ms": tool_obj.timeout_ms,
-                "approval": tool_obj.approval,
+                "permission": tool_obj.permission.value,
             },
         )
 
@@ -2171,6 +2184,102 @@ class BorrilClient:
             {"template_id": template_id, "key": key, "timezone": timezone},
         )
         return res.get("timezone")
+
+    async def set_permission_mode(
+        self, template_id: str, key: str, mode: Optional[PermissionMode]
+    ) -> PermissionMode:
+        """Sets the permission mode one session runs in.
+
+        Only the host sets a mode; nothing the model, a tool or another
+        session sends can change it. Undo, redo and edit keep it. The session
+        does not need to exist yet.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+            mode: The session's mode, or `None` to follow its template.
+
+        Returns:
+            The mode the session's next call is decided in.
+
+        Raises:
+            BorrilRpcError: The template is unknown or the session is being
+                deleted.
+        """
+        res = await self._rpc(
+            "instance.set_permission_mode",
+            {
+                "template_id": template_id,
+                "key": key,
+                "mode": None if mode is None else PermissionMode(mode).value,
+            },
+        )
+        return PermissionMode(res["mode"])
+
+    async def permission_mode(self, template_id: str, key: str) -> PermissionMode:
+        """Returns the permission mode a session's next call is decided in.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+
+        Returns:
+            The session's own mode if the host set one, else its template's.
+        """
+        res = await self._rpc(
+            "instance.permission_mode", {"template_id": template_id, "key": key}
+        )
+        return PermissionMode(res["mode"])
+
+    async def set_template_permission_mode(
+        self,
+        template_id: str,
+        mode: PermissionMode,
+        *,
+        judge_model: Optional[str] = None,
+    ) -> None:
+        """Sets the permission mode a template's sessions default to.
+
+        Loaded sessions pick it up at their next model call. The daemon keeps
+        it in memory: pass `permission_mode` to `upsert_template` to have it
+        set again whenever the template is registered.
+
+        Args:
+            template_id: The template.
+            mode: Mode for sessions that have none of their own.
+            judge_model: Model that judges calls in auto mode, as
+                `provider/model`, or `None` to use the template's utility
+                model.
+
+        Raises:
+            BorrilRpcError: `judge_model` is not `provider/model`.
+        """
+        await self._rpc(
+            "template.set_permission_mode",
+            {
+                "template_id": template_id,
+                "mode": PermissionMode(mode).value,
+                "judge_model": judge_model,
+            },
+        )
+
+    async def clear_taint(self, template_id: str, key: str) -> None:
+        """Clears a session's taint.
+
+        The untrusted input the session has read so far stops counting, so
+        its mutating calls stop needing approval because of it. Untrusted
+        input read afterwards taints it again. Undo never clears taint.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+
+        Raises:
+            BorrilRpcError: The template is unknown.
+        """
+        await self._rpc(
+            "instance.clear_taint", {"template_id": template_id, "key": key}
+        )
 
     async def instance_delete(self, template_id: str, key: str) -> dict[str, Any]:
         """Deletes everything stored for a session and its subagents.

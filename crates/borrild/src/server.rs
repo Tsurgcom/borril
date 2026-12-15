@@ -1668,6 +1668,8 @@ struct RegisterTemplateParams {
     #[serde(default, rename = "seal_policy")]
     _seal_policy: Option<serde::de::IgnoredAny>,
     #[serde(flatten)]
+    permissions: WireTemplatePermissions,
+    #[serde(flatten)]
     commands: WireCommands,
 }
 
@@ -2113,9 +2115,11 @@ async fn handle_register_template(
     };
 
     let (commands, command_tools) = p.commands.into_set()?;
+    let permissions = p.permissions;
     let plugin_tools =
         register_template_with_plugins(state, template, skills.resources, &p.plugins, commands)
             .await?;
+    permissions.apply(state, &p.id)?;
     let mut owned_tools = p.allowed_tools.clone();
     owned_tools.extend(plugin_tools);
     owned_tools.extend(command_tools);
@@ -2184,7 +2188,36 @@ struct UpsertTemplateParams {
     #[serde(default)]
     manage_subagents: bool,
     #[serde(flatten)]
+    permissions: WireTemplatePermissions,
+    #[serde(flatten)]
     commands: WireCommands,
+}
+
+#[derive(Deserialize, Default)]
+struct WireTemplatePermissions {
+    #[serde(default)]
+    permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    judge_model: Option<String>,
+}
+
+impl WireTemplatePermissions {
+    fn apply(self, state: &DaemonState, template_id: &str) -> Result<(), RpcError> {
+        let judge = self
+            .judge_model
+            .as_deref()
+            .map(|spec| parse_provider_model(spec, None))
+            .transpose()?;
+        if let Some(mode) = self.permission_mode {
+            state
+                .runtime
+                .set_template_permission_mode(template_id, mode);
+        }
+        if judge.is_some() {
+            state.runtime.set_template_judge_model(template_id, judge);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -2412,9 +2445,11 @@ async fn handle_upsert_template(
     };
 
     let (commands, command_tools) = p.commands.into_set()?;
+    let permissions = p.permissions;
     let plugin_tools =
         register_template_with_plugins(state, template, skills.resources, &p.plugins, commands)
             .await?;
+    permissions.apply(state, &p.id)?;
     let mut owned_tools = p.tools.clone();
     owned_tools.extend(plugin_tools);
     owned_tools.extend(command_tools);

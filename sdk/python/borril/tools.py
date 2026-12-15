@@ -19,7 +19,7 @@ from typing import (
     overload,
 )
 
-from .types import Concurrency, Trust
+from .types import Concurrency, Permission, Trust
 
 
 class ToolArgumentError(ValueError):
@@ -438,6 +438,31 @@ def _validate_value(name: str, value: Any, ann: Any) -> Any:
     return value
 
 
+_PERMISSION_ALIASES = {
+    "never": Permission.ALLOW,
+    "on_request": Permission.ASK_IF_MUTATING,
+    "always": Permission.ASK,
+}
+
+
+def _permission_of(
+    permission: Permission | str | None, approval: Optional[bool]
+) -> Permission:
+    if permission is None:
+        return Permission.ASK if approval else Permission.ALLOW
+    if isinstance(permission, Permission):
+        return permission
+    if permission in _PERMISSION_ALIASES:
+        return _PERMISSION_ALIASES[permission]
+    try:
+        return Permission(permission)
+    except ValueError:
+        choices = ", ".join(p.value for p in Permission)
+        raise ValueError(
+            f"unknown permission {permission!r}; use one of {choices}"
+        ) from None
+
+
 class Tool:
     """A Python function the model can call.
 
@@ -461,13 +486,21 @@ class Tool:
             content, such as web pages, so the model treats them as data.
         deferred: Hides the tool until the model finds it through tool search.
         timeout_ms: How long a call may run before it fails.
-        approval: Suspends the turn for user approval before each call.
+        permission: When a call needs approval, as a `Permission` or its
+            value. Defaults to `Permission.ALLOW`.
+        approval: Older spelling of `permission`: `True` means
+            `Permission.ASK` and `False` means `Permission.ALLOW`. Ignored
+            when `permission` is given.
 
     Attributes:
         name: Tool name shown to the model.
         description: Tool description shown to the model.
         params_schema: JSON Schema of the tool's arguments.
+        permission: When a call needs approval.
         fn: The wrapped function.
+
+    Raises:
+        ValueError: `permission` is not a known permission.
     """
 
     def __init__(
@@ -481,7 +514,8 @@ class Tool:
         trust: Trust = Trust.TRUSTED,
         deferred: bool = False,
         timeout_ms: int = 60_000,
-        approval: bool = False,
+        permission: Permission | str | None = None,
+        approval: Optional[bool] = None,
     ) -> None:
         self.fn = fn
         self.name = name or fn.__name__
@@ -496,7 +530,7 @@ class Tool:
         self.trust = trust
         self.deferred = deferred
         self.timeout_ms = timeout_ms
-        self.approval = approval
+        self.permission = _permission_of(permission, approval)
 
         self.__name__ = self.name
         self.__doc__ = fn.__doc__
@@ -513,6 +547,11 @@ class Tool:
         self._accepts_var_kwargs = any(
             p.kind is inspect.Parameter.VAR_KEYWORD for p in _user_params(fn)
         )
+
+    @property
+    def approval(self) -> bool:
+        """Whether calls can need approval, for code written before `permission`."""
+        return self.permission is not Permission.ALLOW
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.fn(*args, **kwargs)
@@ -593,7 +632,8 @@ def tool(
     trust: Trust = Trust.TRUSTED,
     deferred: bool = False,
     timeout_ms: int = 60_000,
-    approval: bool = False,
+    permission: Permission | str | None = None,
+    approval: Optional[bool] = None,
 ) -> Callable[[Callable[..., Any]], Tool]: ...
 
 
@@ -608,8 +648,8 @@ def tool(fn: Optional[Callable[..., Any]] = None, **options: Any) -> Any:
         fn: The function, when used as a bare `@tool`. Passing an existing
             `Tool` keeps its settings and applies only the given options.
         **options: Keyword options of `Tool`: `name`, `description`,
-            `params_schema`, `concurrency`, `trust`, `deferred`, `timeout_ms`
-            and `approval`.
+            `params_schema`, `concurrency`, `trust`, `deferred`, `timeout_ms`,
+            `permission` and `approval`.
 
     Returns:
         The `Tool`, or a decorator that makes one when called with options.
@@ -625,7 +665,7 @@ def tool(fn: Optional[Callable[..., Any]] = None, **options: Any) -> Any:
                 unit: Temperature scale.
             '''
 
-        @tool(approval=True, concurrency=Concurrency.EXCLUSIVE)
+        @tool(permission=Permission.ASK, concurrency=Concurrency.EXCLUSIVE)
         async def delete_note(title: Annotated[str, "Exact note title."]) -> str:
             '''Deletes a note.'''
         ```
@@ -644,8 +684,10 @@ def tool(fn: Optional[Callable[..., Any]] = None, **options: Any) -> Any:
             "trust": target.trust,
             "deferred": target.deferred,
             "timeout_ms": target.timeout_ms,
-            "approval": target.approval,
+            "permission": target.permission,
         }
+        if "approval" in options and "permission" not in options:
+            settings.pop("permission")
         return Tool(target.fn, **{**settings, **options})
 
     return wrap(fn) if fn is not None else wrap
