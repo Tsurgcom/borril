@@ -67,7 +67,7 @@ fn result(requests: &[ProjectedRequest], id: &str) -> (Value, bool) {
                 content,
                 is_error,
                 ..
-            } if call_id == id => Some((content.clone(), *is_error)),
+            } if call_id == id => Some((borril_kernel::unmark_untrusted(content), *is_error)),
             _ => None,
         })
         .unwrap_or_else(|| panic!("no tool result for {id}"))

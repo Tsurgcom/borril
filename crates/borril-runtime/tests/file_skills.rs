@@ -228,7 +228,10 @@ async fn a_file_skill_and_its_snapshot_are_accessible_only_on_the_selected_agent
                 ..
             } = block
             {
-                Some((call_id.as_str(), (content, *is_error)))
+                Some((
+                    call_id.as_str(),
+                    (borril_kernel::unmark_untrusted(content), *is_error),
+                ))
             } else {
                 None
             }

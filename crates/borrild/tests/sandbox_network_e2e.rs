@@ -126,7 +126,7 @@ fn interfaces(requests: &[ProjectedRequest], id: &str) -> u32 {
         .find_map(|b| match b {
             ProjectedBlock::ToolResult {
                 call_id, content, ..
-            } if call_id == id => Some(content.clone()),
+            } if call_id == id => Some(borril_kernel::unmark_untrusted(content)),
             _ => None,
         })
         .unwrap_or_else(|| panic!("no tool result for {id}"));

@@ -469,7 +469,8 @@ pub fn render_compaction_summary(summary: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "<compaction_summary>\n{trimmed}\n</compaction_summary>"
+        "<compaction_summary>\n{}\n</compaction_summary>",
+        borril_kernel::neutralise_wrapper_tags(trimmed)
     ))
 }
 

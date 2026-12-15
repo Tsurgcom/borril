@@ -132,7 +132,7 @@ fn result_for(request: &ProjectedRequest, id: &str) -> Option<Value> {
         m.blocks.iter().find_map(|b| match b {
             ProjectedBlock::ToolResult {
                 call_id, content, ..
-            } if call_id == id => Some(content.clone()),
+            } if call_id == id => Some(borril_kernel::unmark_untrusted(content)),
             _ => None,
         })
     })

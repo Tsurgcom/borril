@@ -17,9 +17,9 @@ pub use events::{
 };
 pub use frame::{
     EntryMetadata, FrameEntry, FrameEntryKind, FrameLog, HiddenRanges, ProjectedBlock,
-    ProjectedMessage, ProjectedRequest, ProjectedRole, RedoStash, compute_host_truth_diff,
-    deterministic_repair_id, estimate_static_overhead_tokens, project_request,
-    select_compaction_cut,
+    ProjectedMessage, ProjectedRequest, ProjectedRole, RedoStash, WRAPPER_TAGS,
+    compute_host_truth_diff, deterministic_repair_id, estimate_static_overhead_tokens,
+    neutralise_wrapper_tags, project_request, select_compaction_cut, unmark_untrusted,
 };
 pub use guardrails::{
     GuardrailConfig, GuardrailState, OutcomeObservation, OutcomeReport, PreExecVerdict,

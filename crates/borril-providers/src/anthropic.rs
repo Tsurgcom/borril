@@ -587,7 +587,10 @@ impl NoticeQueue {
                 .map(|text| {
                     json!({
                         "type": "text",
-                        "text": format!("<system_notice>\n{text}\n</system_notice>"),
+                        "text": format!(
+                            "<system_notice>\n{}\n</system_notice>",
+                            borril_kernel::neutralise_wrapper_tags(&text)
+                        ),
                     })
                 })
                 .collect();

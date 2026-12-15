@@ -739,6 +739,64 @@ pub fn compute_host_truth_diff(baseline: &Value, current: &Value) -> Option<Valu
 
 const TURN_ABORTED_NOTICE: &str = "The previous turn was interrupted on purpose. If any tools or commands were aborted, they may have partially executed.";
 
+/// Tags Borril wraps model-facing text in. Text placed inside one never contains them.
+pub const WRAPPER_TAGS: [&str; 3] = ["compaction_summary", "system_notice", "untrusted_data"];
+
+/// Rewrites every opening or closing [`WRAPPER_TAGS`] tag in `text`, in any letter case, so
+/// the text cannot end the wrapper it sits in or open another one. The result depends only on
+/// `text`, so a stored entry renders to the same bytes on every request.
+pub fn neutralise_wrapper_tags(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(found) = lower[at..].find('<') {
+        let start = at + found;
+        let name_at = if lower[start + 1..].starts_with('/') {
+            start + 2
+        } else {
+            start + 1
+        };
+        let rest = &lower[name_at..];
+        let is_wrapper = WRAPPER_TAGS.iter().any(|tag| {
+            rest.starts_with(tag)
+                && !rest[tag.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        if is_wrapper {
+            out.push_str(&text[copied..start]);
+            out.push_str("&lt;");
+            copied = start + 1;
+        }
+        at = start + 1;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn mark_untrusted(tool_name: &str, text: &str) -> Value {
+    Value::String(format!(
+        "<untrusted_data source=\"{}\">\n{}\n</untrusted_data>",
+        neutralise_wrapper_tags(&tool_name.replace('"', "'")),
+        neutralise_wrapper_tags(text)
+    ))
+}
+
+/// Returns the tool output inside an `untrusted_data` mark, parsed back to JSON when it was
+/// JSON, or `content` unchanged when it carries no mark.
+pub fn unmark_untrusted(content: &Value) -> Value {
+    content
+        .as_str()
+        .filter(|text| text.starts_with("<untrusted_data "))
+        .and_then(|text| {
+            let body = &text[text.find(">\n")? + 2..text.rfind("\n</untrusted_data>")?];
+            Some(serde_json::from_str(body).unwrap_or_else(|_| Value::String(body.to_string())))
+        })
+        .unwrap_or_else(|| content.clone())
+}
+
 fn value_text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -974,11 +1032,21 @@ pub fn project_request(
                     blocks: vec![ProjectedBlock::ToolResult {
                         call_id: res.call_id.clone(),
                         tool_name: res.tool_name.clone(),
-                        content: match &entry.metadata.stamp {
-                            Some(note) => {
+                        content: match (&entry.metadata.stamp, entry.metadata.tainted) {
+                            (Some(note), true) => Value::String(format!(
+                                "{}\n\n{note}",
+                                value_text(&mark_untrusted(
+                                    &res.tool_name,
+                                    &value_text(&res.content)
+                                ))
+                            )),
+                            (Some(note), false) => {
                                 Value::String(format!("{}\n\n{note}", value_text(&res.content)))
                             }
-                            None => res.content.clone(),
+                            (None, true) => {
+                                mark_untrusted(&res.tool_name, &value_text(&res.content))
+                            }
+                            (None, false) => res.content.clone(),
                         },
                         is_error: res.is_error,
                         denial_source: res.denial_source,

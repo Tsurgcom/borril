@@ -20,6 +20,10 @@ def bash_output(body: dict, call_id: str) -> list[str]:
     content: Any = tool_results(body)[call_id]
     if isinstance(content, list):
         content = "".join(block.get("text", "") for block in content)
+    if content.startswith("<untrusted_data "):
+        content = content[
+            content.index(">\n") + 2 : content.rindex("\n</untrusted_data>")
+        ]
     return json.loads(content)["output"].split()
 
 

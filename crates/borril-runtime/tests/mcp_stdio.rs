@@ -55,7 +55,9 @@ fn assert_seen_result(provider: &ScriptedProvider, expected: &str) {
     assert!(
         blocks
             .filter_map(|block| match block {
-                ProjectedBlock::ToolResult { content, .. } => Some(content.to_string()),
+                ProjectedBlock::ToolResult { content, .. } => {
+                    Some(borril_kernel::unmark_untrusted(content).to_string())
+                }
                 _ => None,
             })
             .any(|content| content.contains(expected)),
