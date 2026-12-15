@@ -321,7 +321,7 @@ impl BudgetPolicy {
 impl Default for BudgetPolicy {
     fn default() -> Self {
         Self {
-            max_steps_per_turn: 20,
+            max_steps_per_turn: u32::MAX,
             max_model_retries: 3,
             max_context_tokens: 128_000,
             compact_reserve_tokens: default_compact_reserve(),

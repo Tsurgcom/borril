@@ -392,6 +392,7 @@ impl AgentDef {
         self
     }
 
+    /// Caps the model calls in one turn; without a cap the turn ends when the model answers.
     pub fn max_steps(mut self, max_steps_per_turn: u32) -> Self {
         self.budget_policy.max_steps_per_turn = max_steps_per_turn.max(1);
         self

@@ -1109,7 +1109,8 @@ class Agent:
         port_id: Name of the input port.
         stream_mode: How replies are streamed.
         output_schema: JSON Schema the final reply must match.
-        max_steps_per_turn: Most model calls in one turn.
+        max_steps_per_turn: Most model calls in one turn, or `None` for no
+            limit, so the turn ends when the model answers.
         max_context_tokens: Context window budget.
         idle_evict_ms: Idle time before an instance hibernates.
         db: SQLite path for the private daemon, or `:memory:`.
@@ -1189,7 +1190,7 @@ class Agent:
         port_id: str = "chat",
         stream_mode: StreamMode = StreamMode.LIVE_TEXT,
         output_schema: Optional[dict[str, Any]] = None,
-        max_steps_per_turn: int = 20,
+        max_steps_per_turn: Optional[int] = None,
         max_context_tokens: int = 128_000,
         idle_evict_ms: int = 30_000,
         db: str | Path = ":memory:",

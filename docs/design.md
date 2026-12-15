@@ -217,6 +217,8 @@ The first turn after a pause pays for the whole prefix cold, and that is the lar
 
 When a turn reaches its last allowed model call, through its step limit or the shared tree budget, the model keeps its tools and is told to answer now. Any tool call it makes anyway gets an error result, and the turn ends with the text it wrote.
 
+A turn has no step limit unless the host sets one, so by default it ends when the model answers. Current models carry long tasks through hundreds of tool calls, and agents such as Codex and Hermes stop when the model stops calling tools, not at a count. A fixed cap of a few dozen calls cut real work short and made agents look as if they gave up. Context compaction, an optional wall-clock budget per turn and cancellation bound a long turn instead, and a host that wants a hard cap still sets one.
+
 A turn that fails silently at its step limit leaves the user with nothing for the work already done. Removing the tools to force an answer would rewrite the start of the request, which loses the prompt cache and, on models that preserve thinking, invalidates earlier thinking blocks.
 
 ## Deferred tools run through a fixed bridge

@@ -1128,7 +1128,8 @@ class BorrilClient:
             port_id: Name of the template's input port.
             stream_mode: How the reply is streamed.
             output_schema: JSON Schema the final reply must match.
-            max_steps_per_turn: Most model calls in one turn.
+            max_steps_per_turn: Most model calls in one turn, or `None` for
+                no limit, so the turn ends when the model answers.
             max_context_tokens: Context window budget.
             idle_evict_ms: Idle time before an instance hibernates.
             version: Template version.
