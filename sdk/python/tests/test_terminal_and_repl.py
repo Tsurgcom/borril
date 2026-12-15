@@ -31,7 +31,7 @@ from borril import (
     Usage,
     tool,
 )
-from borril.__main__ import _load_agent
+from borril._clihost import _find_agent, _UsageError
 
 
 def _anthropic_tool_use(call_id: str, name: str, args: dict) -> str:
@@ -261,14 +261,14 @@ class TestLoadAgentFromFile(unittest.TestCase):
             none = Path(tmp) / "none.py"
             none.write_text("x = 1\n")
 
-            self.assertEqual(_load_agent(str(one)).model, "m/x")
-            self.assertEqual(_load_agent(f"{two}:b").model, "m/b")
-            with self.assertRaisesRegex(SystemExit, "several agents"):
-                _load_agent(str(two))
-            with self.assertRaisesRegex(SystemExit, "no module-level Agent"):
-                _load_agent(str(none))
-            with self.assertRaisesRegex(SystemExit, "is not an Agent"):
-                _load_agent(f"{none}:x")
+            self.assertEqual(_find_agent(str(one)).agent.model, "m/x")
+            self.assertEqual(_find_agent(f"{two}:b").agent.model, "m/b")
+            with self.assertRaisesRegex(_UsageError, "several agents"):
+                _find_agent(str(two))
+            with self.assertRaisesRegex(_UsageError, "no module-level Agent"):
+                _find_agent(str(none))
+            with self.assertRaisesRegex(_UsageError, "is not an Agent"):
+                _find_agent(f"{none}:x")
 
 
 class TestPrintAndReplE2E(unittest.IsolatedAsyncioTestCase):

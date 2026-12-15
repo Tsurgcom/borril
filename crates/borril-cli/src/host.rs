@@ -1,3 +1,4 @@
+use crate::identity::{Who, login_name, resolve};
 use crate::ui::{HostLink, Ready};
 use borril_runtime::BorrilRuntime;
 use borrild::launch::{DaemonOptions, launch};
@@ -20,7 +21,7 @@ const MAX_HANDSHAKE_BYTES: u64 = 256 * 1024;
 pub struct Handshake {
     /// Template of the agent to chat with.
     pub template_id: String,
-    /// Session to open, or a fresh one.
+    /// The user to open the agent for, when the host names one.
     pub session: Option<String>,
     /// `borrild` flags for the in-process daemon, such as `--db` and sandbox limits.
     pub daemon_args: Vec<String>,
@@ -99,10 +100,12 @@ async fn wait_registered(
 /// process, then speaks the wire protocol with it until either side ends.
 ///
 /// `ready` resolves once the host's template is registered. `closed` is cancelled when
-/// the host disconnects; cancelling `shutdown` disconnects it.
+/// the host disconnects; cancelling `shutdown` disconnects it. The agent opens for `who`,
+/// else for the user the handshake names, else for the login name.
 pub async fn serve_host<R, W>(
     reader: R,
     writer: W,
+    who: Option<Who>,
     shutdown: CancellationToken,
     ready: oneshot::Sender<Result<Ready, String>>,
     closed: CancellationToken,
@@ -128,6 +131,26 @@ pub async fn serve_host<R, W>(
             return;
         }
     };
+    let who = match who {
+        Some(who) => Ok(who),
+        None => match handshake.session.clone() {
+            Some(user) => Ok(Who {
+                user,
+                source: "agent.repl(session=...)".into(),
+                writable: true,
+                foreign: false,
+            }),
+            None => resolve(None, false, false, login_name(|n| std::env::var(n).ok())),
+        },
+    };
+    let who = match who {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            closed.cancel();
+            return;
+        }
+    };
     let opts = match daemon_options(handshake.daemon_args.clone()) {
         Ok(o) => o,
         Err(e) => {
@@ -145,6 +168,7 @@ pub async fn serve_host<R, W>(
         }
     };
     let runtime = launched.runtime.clone();
+    let db = launched.db.to_string();
     let serving = tokio::spawn(borrild::run_stdio_streams(
         launched.runtime.clone(),
         reader,
@@ -167,7 +191,8 @@ pub async fn serve_host<R, W>(
         let _ = ready.send(Ok(Ready {
             runtime,
             template_id: handshake.template_id,
-            key: handshake.session,
+            who,
+            db,
         }));
     } else {
         let _ = ready.send(Err(
@@ -201,8 +226,10 @@ pub struct PythonTarget {
     pub model: Option<String>,
     /// Database override.
     pub db: Option<String>,
-    /// Session key to open.
-    pub session: Option<String>,
+    /// Database to use when neither the agent nor `db` names one.
+    pub default_db: Option<String>,
+    /// The user whose agent to open.
+    pub who: Option<Who>,
 }
 
 /// Finds the Python interpreter: `--python`, then `BORRIL_PYTHON`, then the active
@@ -246,15 +273,16 @@ pub async fn python_line_repl(target: &PythonTarget, extra: &[&str]) -> std::io:
     let mut command = Command::new(&target.python);
     command
         .arg("-m")
-        .arg("borril")
-        .arg("repl")
+        .arg("borril._clihost")
+        .arg("--line-repl")
         .arg(&target.target)
         .env("BORRIL_REPL", "python");
     for (flag, value) in [
         ("--agent", &target.agent),
         ("--model", &target.model),
         ("--db", &target.db),
-        ("--session", &target.session),
+        ("--default-db", &target.default_db),
+        ("--session", &target.who.as_ref().map(|w| w.user.clone())),
     ] {
         if let Some(v) = value {
             command.arg(flag).arg(v);
@@ -264,6 +292,49 @@ pub async fn python_line_repl(target: &PythonTarget, extra: &[&str]) -> std::io:
     point_at_sibling_daemon(&mut command);
     let status = command.status().await?;
     Ok(status.code().unwrap_or(1))
+}
+
+/// Asks Python which template and database the agent in `target` uses.
+///
+/// Returns the template and the database, `None` when the agent connects to a running
+/// daemon.
+///
+/// # Errors
+///
+/// Returns the reason the file cannot be loaded or Python cannot run.
+pub async fn describe(
+    python: &Path,
+    target: &str,
+    db: Option<&str>,
+    default_db: &str,
+) -> Result<(String, Option<String>), String> {
+    let mut command = Command::new(python);
+    command
+        .args(["-m", "borril._clihost", "--describe", target])
+        .args(["--default-db", default_db])
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit());
+    if let Some(db) = db {
+        command.args(["--db", db]);
+    }
+    point_at_sibling_daemon(&mut command);
+    let out = command
+        .output()
+        .await
+        .map_err(|e| format!("cannot start {}: {e}", python.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let value: Value = serde_json::from_str(text.trim())
+        .map_err(|_| format!("{} could not describe {target}", python.display()))?;
+    if let Some(error) = value.get("error").and_then(Value::as_str) {
+        return Err(error.to_string());
+    }
+    let template = value
+        .get("template_id")
+        .and_then(Value::as_str)
+        .ok_or("the Python SDK named no template")?
+        .to_string();
+    let db = value.get("db").and_then(Value::as_str).map(str::to_string);
+    Ok((template, db))
 }
 
 impl PythonHost {
@@ -288,7 +359,8 @@ impl PythonHost {
             ("--agent", &target.agent),
             ("--model", &target.model),
             ("--db", &target.db),
-            ("--session", &target.session),
+            ("--default-db", &target.default_db),
+            ("--session", &target.who.as_ref().map(|w| w.user.clone())),
         ] {
             if let Some(v) = value {
                 command.arg(flag).arg(v);
@@ -314,6 +386,7 @@ impl PythonHost {
         let task = tokio::spawn(serve_host(
             stdout,
             stdin,
+            target.who.clone(),
             shutdown.clone(),
             ready_tx,
             closed.clone(),
@@ -369,6 +442,7 @@ pub fn attach(read_fd: i32, write_fd: i32) -> std::io::Result<(HostLink, Cancell
     tokio::spawn(serve_host(
         reader,
         writer,
+        None,
         shutdown.clone(),
         ready_tx,
         closed.clone(),

@@ -15,7 +15,8 @@ use borril_kernel::{
     TokenUsage, TurnOutcome,
 };
 use rusqlite::{
-    Connection, ErrorCode, OptionalExtension, TransactionBehavior, params, types::Value as SqlVal,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params,
+    types::Value as SqlVal,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -255,6 +256,44 @@ impl SqliteStore {
     ) -> Result<Self, StoreError> {
         let conn = Connection::open(path).map_err(map_sql_err)?;
         Self::init_connection(conn, options)
+    }
+
+    /// Opens an existing database file for reading only, without locking or upgrading it.
+    ///
+    /// The connection cannot write, so it is safe to use while another process serves the
+    /// database. Writes through the returned store fail.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Db`] when the file does not exist or cannot be opened, or when its
+    /// schema version differs from the one this build uses.
+    pub fn open_file_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if !path.is_file() {
+            return Err(StoreError::Db(format!("no database at {}", path.display())));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_sql_err)?;
+        conn.busy_timeout(std::time::Duration::from_millis(u64::from(
+            SqliteOptions::default().busy_timeout_ms,
+        )))
+        .map_err(map_sql_err)?;
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(map_sql_err)?;
+        if version != SCHEMA_VERSION {
+            return Err(StoreError::Db(format!(
+                "{} has schema version {version}, and this build reads version {SCHEMA_VERSION}",
+                path.display()
+            )));
+        }
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            default_max_attempts: DEFAULT_MAILBOX_MAX_ATTEMPTS,
+        })
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
@@ -4591,6 +4630,53 @@ mod tests {
             preamble: Vec::new(),
             provenance: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_open_reads_while_a_writer_holds_the_file_and_cannot_write() {
+        let dir = std::env::temp_dir().join(format!("borril_ro_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agents.db");
+        let writer = SqliteStore::open_file(&path).unwrap();
+        let id = InstanceId::new("assistant", "ada");
+        writer
+            .claim_and_hydrate(&id, "boot", 30_000, 1_000)
+            .await
+            .unwrap();
+        let reader = SqliteStore::open_file_read_only(&path).unwrap();
+        let rows = reader
+            .list_instances(&InstanceListQuery {
+                template_id: None,
+                lifecycle: None,
+                limit: 10,
+                offset: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].instance_id, "assistant:ada");
+        assert!(
+            reader
+                .enqueue_mailbox(&id, &sample_envelope("t", 2_000), None)
+                .await
+                .is_err()
+        );
+        writer
+            .run_blocking(|conn| {
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+                    .map_err(map_sql_err)
+            })
+            .await
+            .unwrap();
+        let refused = SqliteStore::open_file_read_only(&path)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(refused.contains("schema version"), "{refused}");
+        assert!(SqliteStore::open_file_read_only(dir.join("missing.db")).is_err());
+        assert!(!dir.join("missing.db").exists());
+        drop((writer, reader));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

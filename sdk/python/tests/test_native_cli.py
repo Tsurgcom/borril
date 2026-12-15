@@ -191,7 +191,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         return path
 
     async def chat(self, term: Pty) -> None:
-        await term.expect("session repl-")
+        await term.expect(f"user {os.environ['USER']} (login name)")
         term.send("/")
         await term.expect("/compact")
         term.send("sh")
@@ -209,7 +209,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         term.send("/shout hello there\r")
         await term.expect("HELLO THERE")
         term.send("/sessions\r")
-        await term.expect("entries")
+        await term.expect("/clear empties it")
         term.send("\x04")
         self.assertEqual(term.wait(), 0)
 
@@ -239,7 +239,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         ]
         path = self.write_agent()
         term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
-        await term.expect("session repl-")
+        await term.expect("(login name)")
         term.send("wait for it\r")
         await term.expect("slow")
         term.send("also check Rome\r")
@@ -257,11 +257,11 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         term.send("y\r")
         await term.expect("Wiped.")
         term.send("/new\r")
-        await term.expect("→ session repl-")
+        await term.expect("/new is not available here")
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
 
-    async def test_session_commands_fork_export_resume_and_delete(self) -> None:
+    async def test_a_second_launch_shows_history_and_clear_asks_first(self) -> None:
         self.mock._responses[:] = [
             text_reply("One."),
             text_reply("Two."),
@@ -269,43 +269,61 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         ]
         path = self.write_agent()
         db = str(Path(self.dir.name) / "chat.db")
-        argv = [str(CLI_BIN), "repl", str(path), "--db", db, "--session", "keep"]
+        argv = [str(CLI_BIN), "repl", str(path), "--db", db]
         term = Pty(argv, _env(), self.dir.name)
-        await term.expect("session keep")
+        await term.expect("(login name)")
         term.send("remember the pineapple\r")
         await term.expect("One.")
-        term.send("/fork\r")
-        await term.expect("→ session keep-")
         term.send("/export\r")
         await term.expect("exported to")
-        exports = list(Path(self.dir.name).glob("borril-export-keep_*.json"))
-        self.assertEqual(len(exports), 1)
-        self.assertIn("pineapple", exports[0].read_text())
-        term.send("/resume keep\r")
-        await term.expect("resumed session keep")
-        term.send("/delete\r")
-        await term.expect("delete this session for good?")
+        self.assertEqual(len(list(Path(self.dir.name).glob("borril-export-*.json"))), 1)
+        term.send("/fork\r")
+        await term.expect("/fork is not available here")
+        term.send("/clear\r")
+        await term.expect("clear this agent's conversation and memory for")
         term.send("n\r")
-        term.send("/sessions\r")
-        await term.expect("keep ")
+        await term.expect("kept the conversation")
         term.send("\x04")
         self.assertEqual(term.wait(), 0)
 
         term = Pty(argv, _env(), self.dir.name)
-        await term.expect("session keep")
+        await term.expect("you: remember the pineapple")
+        await term.expect("agent: One.")
         term.send("still there?\r")
         await term.idle("Two.")
         self.assertIn("pineapple", json.dumps(self.mock.seen_bodies[-1]))
-        term.send("/delete\r")
-        await term.expect("delete this session for good?")
+        term.send("/clear\r")
+        await term.expect("clear this agent's conversation and memory for")
         term.send("y\r")
-        await term.expect("deleted the session")
-        await term.expect("→ session keep-")
+        await term.expect("the agent continues empty")
         term.send("fresh start\r")
         await term.expect("Three.")
         self.assertNotIn("pineapple", json.dumps(self.mock.seen_bodies[-1]))
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
+
+    async def test_another_users_agent_is_read_only_without_write(self) -> None:
+        self.mock._responses[:] = [text_reply("Hello Bob."), text_reply("Again.")]
+        path = self.write_agent()
+        db = str(Path(self.dir.name) / "chat.db")
+        base = [str(CLI_BIN), "repl", str(path), "--db", db, "--user", "bob"]
+        term = Pty([*base, "--write"], _env(), self.dir.name)
+        await term.expect("writing into bob's conversation")
+        term.send("hi\r")
+        await term.expect("Hello Bob.")
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+        term = Pty(base, _env(), self.dir.name)
+        await term.expect("read-only: bob is not your login name")
+        await term.expect("agent: Hello Bob.")
+        term.send("are you there?\r")
+        await term.expect("pass --write")
+        term.send("/clear\r")
+        await term.expect("pass --write", after="/clear")
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+        self.assertEqual(len(self.mock.seen_bodies), 1)
 
     async def test_the_host_returns_after_the_interface_exits(self) -> None:
         self.mock._responses[:] = [text_reply("Bye."), text_reply("Again.")]
@@ -319,7 +337,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         )
         path = self.write_agent(tail)
         term = Pty([sys.executable, str(path)], _env(), self.dir.name)
-        await term.expect("session repl-")
+        await term.expect("(login name)")
         term.send("hello\r")
         await term.idle("Bye.")
         term.send("/exit\r")
@@ -330,7 +348,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         self.mock._responses[:] = [tool_use("c1", "slow", {"seconds": 30})]
         path = self.write_agent()
         term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
-        await term.expect("session repl-")
+        await term.expect("(login name)")
         term.send("wait\r")
         await term.expect("slow")
         host = subprocess.run(
@@ -367,7 +385,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         ]
         path = self.write_agent()
         term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
-        await term.expect("session repl-")
+        await term.expect("(login name)")
         term.send("/u")
         await term.expect("Take back the last turns")
         term.send("\x1b")
@@ -412,7 +430,7 @@ class TestNativeRun(unittest.IsolatedAsyncioTestCase):
                 )
                 proc = await asyncio.to_thread(
                     subprocess.run,
-                    [str(CLI_BIN), "run", str(path), "hi", "--json"],
+                    [str(CLI_BIN), "run", str(path), "-m", "hi", "--json"],
                     env=_env(),
                     capture_output=True,
                     text=True,
@@ -424,7 +442,7 @@ class TestNativeRun(unittest.IsolatedAsyncioTestCase):
         report = json.loads(proc.stdout.strip().splitlines()[-1])
         self.assertEqual(report["status"], "completed")
         self.assertEqual(report["text"], "Hello from the agent.")
-        self.assertEqual(report["session"], "default")
+        self.assertEqual(report["user"], os.environ["USER"])
 
     async def test_a_json_agent_runs_without_python(self) -> None:
         mock = MockSseServer([text_reply("No Python here.")])
@@ -447,7 +465,7 @@ class TestNativeRun(unittest.IsolatedAsyncioTestCase):
                 env["ANTHROPIC_BASE_URL"] = mock.base_url
                 proc = await asyncio.to_thread(
                     subprocess.run,
-                    [str(CLI_BIN), "run", str(path), "hi", "--json"],
+                    [str(CLI_BIN), "run", str(path), "-m", "hi", "--json"],
                     env=env,
                     capture_output=True,
                     text=True,
@@ -503,20 +521,20 @@ class TestChat(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_chat_keeps_one_conversation_in_the_borril_home(self) -> None:
-        first = await self.chat("my favourite fruit is pineapple", "--json")
+        first = await self.chat("-m", "my favourite fruit is pineapple", "--json")
         self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertEqual(json.loads(first.stdout)["session"], "default")
+        self.assertEqual(json.loads(first.stdout)["user"], os.environ["USER"])
         self.assertTrue((Path(self.home.name) / "chat.db").is_file())
         system = json.dumps(self.mock.seen_bodies[0])
         self.assertIn("Treat memories as fallible", system)
         self.assertIn("claude-sonnet-5-5", system)
-        second = await self.chat("what fruit?")
+        second = await self.chat("-m", "what fruit?")
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertIn("Your pineapple.", second.stdout)
         self.assertIn("pineapple", json.dumps(self.mock.seen_bodies[1]["messages"]))
 
     async def test_chat_without_credentials_says_what_to_set(self) -> None:
-        result = await self.chat("hi", base_url=None)
+        result = await self.chat("-m", "hi", base_url=None)
         self.assertEqual(result.returncode, 2)
         self.assertIn("ANTHROPIC_API_KEY", result.stderr)
         self.assertEqual(self.mock.seen_bodies, [])
@@ -524,7 +542,7 @@ class TestChat(unittest.IsolatedAsyncioTestCase):
     async def test_chat_opens_the_terminal_interface(self) -> None:
         env = _chat_env(self.home.name, self.mock.base_url)
         term = Pty([str(CLI_BIN), "chat"], env, self.home.name)
-        await term.expect("session default")
+        await term.expect(f"user {os.environ['USER']} (login name)")
         term.send("hello\r")
         await term.idle("Noted.")
         term.send("/exit\r")

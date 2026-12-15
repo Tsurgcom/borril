@@ -1,14 +1,22 @@
 use borril_cli::agent_file;
+use borril_cli::agents;
+use borril_cli::cli::{
+    AgentArgs, AgentRef, AgentsCommand, AttachArgs, ChatArgs, Cli, Command, DisplayArgs,
+    DoctorArgs, HistoryArgs, ListArgs, ReplArgs, RunArgs, Source, TurnArgs, UserArgs,
+};
+use borril_cli::history;
 use borril_cli::host::{PythonHost, PythonTarget, attach, find_python};
+use borril_cli::identity::{self, Who, login_name};
 use borril_cli::sanitize::{clean, clean_line, truncate};
+use borril_cli::status::{dollars, tokens};
 use borril_cli::terminal::{RawTerminal, color_enabled};
 use borril_cli::ui::{self, HostLink, Ready, TerminalApprover, UiOptions};
 use borril_kernel::{DenialSource, ResumeDecision, TurnOutcome};
 use borril_runtime::{AgentDef, AgentEvent, BorrilRuntime};
 use borrild::launch::{DaemonOptions, Launched, launch};
+use clap::{CommandFactory, Parser};
 use futures::StreamExt;
-use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use serde_json::{Value, json};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,107 +28,68 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_SUSPENDED: u8 = 3;
 const EXIT_INTERRUPTED: u8 = 130;
 
-const USAGE: &str = "\
-usage:
-  borril repl FILE.py[:agent] | FILE.json   chat with an agent in the terminal
-  borril run FILE.py[:agent] | FILE.json [MESSAGE]
-                                            run one turn (MESSAGE or stdin)
-  borril chat [MESSAGE]                     talk to the built-in personal agent;
-                                            with MESSAGE or piped input, one turn
-  borril doctor                             check the setup
-
-options:
-  --agent NAME       the Agent variable in a Python file
-  --session KEY      session to open (repl: a fresh one; run and chat: default)
-  --model P/M        model as provider/model, overriding the agent's; chat uses
-                     $BORRIL_MODEL, else anthropic/claude-sonnet-5-5
-  --db PATH          database for sessions (default: the agent's, or in memory;
-                     chat: $BORRIL_HOME/chat.db, else $XDG_DATA_HOME/borril/chat.db,
-                     else ~/.local/share/borril/chat.db)
-  --python PATH      Python interpreter (default: $BORRIL_PYTHON, the active
-                     virtual environment, or python3)
-  --no-reasoning     hide the model's reasoning
-  --no-tools         hide tool calls
-  run and chat: --json, --approve, --reject REASON
-
-In the chat, type / for commands. While the agent works, Enter steers it;
-start a line with >> or press Alt+Enter to send it after the turn instead.
-When input is not a terminal, `repl FILE.py` runs the Python SDK's line REPL.
-`borril run FILE.py` still starts Python, so it pays Python's start-up time.
-
-exit status of run: 0 completed, 1 failed, 2 usage error, 3 suspended awaiting
-approval, 130 interrupted";
-
-const VALUE_FLAGS: &[&str] = &[
-    "--agent",
-    "--session",
-    "--model",
-    "--db",
-    "--python",
-    "--reject",
-    "--wire-in",
-    "--wire-out",
-    "--label",
-];
-const SWITCHES: &[&str] = &["--json", "--approve", "--no-reasoning", "--no-tools"];
-
-struct Args {
-    command: String,
-    positional: Vec<String>,
-    values: HashMap<String, String>,
-    switches: HashSet<String>,
-}
-
-impl Args {
-    fn parse(raw: Vec<String>) -> Result<Option<Self>, String> {
-        let mut iter = raw.into_iter();
-        let Some(command) = iter.next() else {
-            return Ok(None);
-        };
-        if matches!(command.as_str(), "-h" | "--help" | "help") {
-            return Ok(None);
-        }
-        let mut args = Self {
-            command,
-            positional: Vec::new(),
-            values: HashMap::new(),
-            switches: HashSet::new(),
-        };
-        while let Some(arg) = iter.next() {
-            if VALUE_FLAGS.contains(&arg.as_str()) {
-                let value = iter.next().ok_or(format!("{arg} needs a value"))?;
-                args.values.insert(arg, value);
-            } else if SWITCHES.contains(&arg.as_str()) {
-                args.switches.insert(arg);
-            } else if arg == "-h" || arg == "--help" {
-                return Ok(None);
-            } else if arg.starts_with("--") {
-                return Err(format!("unknown option {arg}"));
-            } else {
-                args.positional.push(arg);
-            }
-        }
-        Ok(Some(args))
-    }
-
-    fn value(&self, flag: &str) -> Option<String> {
-        self.values.get(flag).cloned()
-    }
-
-    fn on(&self, flag: &str) -> bool {
-        self.switches.contains(flag)
-    }
-}
-
 fn usage_error(message: &str) -> ExitCode {
     eprintln!("borril: {message}");
     ExitCode::from(EXIT_USAGE)
 }
 
+struct Display {
+    reasoning: bool,
+    tools: bool,
+}
+
+impl From<&DisplayArgs> for Display {
+    fn from(args: &DisplayArgs) -> Self {
+        Self {
+            reasoning: !args.no_reasoning,
+            tools: !args.no_tools,
+        }
+    }
+}
+
+struct OneTurn {
+    message: Option<String>,
+    json: bool,
+    usage: bool,
+    decision: Option<ResumeDecision>,
+    display: Display,
+}
+
+impl OneTurn {
+    fn new(message: Option<String>, turn: &TurnArgs, display: &DisplayArgs) -> Self {
+        let decision = if turn.approve {
+            Some(ResumeDecision::Approve)
+        } else {
+            turn.reject.clone().map(|reason| ResumeDecision::Reject {
+                source: DenialSource::User,
+                reason: if reason.is_empty() {
+                    "denied by user".into()
+                } else {
+                    reason
+                },
+            })
+        };
+        Self {
+            message,
+            json: turn.json,
+            usage: turn.usage,
+            decision,
+            display: display.into(),
+        }
+    }
+}
+
 enum Target {
     Python(PythonTarget),
-    Json(PathBuf),
-    Personal { model: String, db: PathBuf },
+    Json {
+        path: PathBuf,
+        model: Option<String>,
+        db: String,
+    },
+    Personal {
+        model: String,
+        db: String,
+    },
 }
 
 const CHAT_MODEL: &str = "anthropic/claude-sonnet-5-5";
@@ -143,60 +112,144 @@ fn chat_db(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
     Err("no place for the chat database; pass --db PATH or set BORRIL_HOME".into())
 }
 
-fn chat_target(args: &Args) -> Result<Target, String> {
+fn env_chat_db() -> Result<PathBuf, String> {
+    chat_db(|name| std::env::var(name).ok())
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+fn who_of(args: &UserArgs) -> Result<Who, String> {
+    identity::resolve(
+        args.user.clone(),
+        args.write,
+        args.temp,
+        login_name(env_var),
+    )
+}
+
+fn private_dir(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() || dir.is_dir() {
+        return Ok(());
+    }
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))
+}
+
+fn agent_path(raw: &str) -> PathBuf {
+    match raw.split_once(".py:") {
+        Some((stem, _)) => PathBuf::from(format!("{stem}.py")),
+        None => PathBuf::from(raw),
+    }
+}
+
+fn is_agent_file(raw: &str) -> bool {
+    raw.ends_with(".json") || agent_path(raw).extension().is_some_and(|e| e == "py")
+}
+
+fn file_default_db(file: &Path) -> Result<PathBuf, String> {
+    let db = identity::default_db(file, env_var("BORRIL_HOME"));
+    if let Some(dir) = db.parent() {
+        private_dir(dir)?;
+    }
+    Ok(db)
+}
+
+fn creation_hint(fresh: Option<PathBuf>, file: &str) {
+    if let Some(db) = fresh
+        && db.exists()
+    {
+        eprintln!(
+            "borril: created {} to keep the users of {}; keep it out of git with a \
+             `*.borril.db*` line in .gitignore",
+            db.display(),
+            clean_line(file)
+        );
+    }
+}
+
+fn chat_target(args: &ChatArgs) -> Result<Target, String> {
     let model = args
-        .value("--model")
-        .or_else(|| std::env::var("BORRIL_MODEL").ok().filter(|m| !m.is_empty()))
+        .model
+        .clone()
+        .or_else(|| env_var("BORRIL_MODEL").filter(|m| !m.is_empty()))
         .unwrap_or_else(|| CHAT_MODEL.to_string());
     if !model.contains('/') {
         return Err(format!("the model must be provider/model, got {model:?}"));
     }
-    let db = match args.value("--db") {
-        Some(db) => PathBuf::from(db),
-        None => chat_db(|name| std::env::var(name).ok())?,
-    };
-    if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    if args.who.temp {
+        return Ok(Target::Personal {
+            model,
+            db: ":memory:".into(),
+        });
     }
-    Ok(Target::Personal { model, db })
+    let db = match &args.db {
+        Some(db) => PathBuf::from(db),
+        None => env_chat_db()?,
+    };
+    if let Some(dir) = db.parent() {
+        private_dir(dir)?;
+    }
+    Ok(Target::Personal {
+        model,
+        db: db.to_string_lossy().into_owned(),
+    })
 }
 
-fn target(args: &Args) -> Result<Target, String> {
-    let Some(raw) = args.positional.first() else {
-        return Err("name an agent file: FILE.py, FILE.py:agent or FILE.json".into());
-    };
-    if let Some(model) = args.value("--model")
+fn target(
+    raw: &str,
+    agent: &AgentArgs,
+    who: &Who,
+    temp: bool,
+) -> Result<(Target, Option<PathBuf>), String> {
+    if let Some(model) = &agent.model
         && !model.contains('/')
     {
         return Err(format!("--model must be provider/model, got {model:?}"));
     }
-    if raw.ends_with(".json") {
-        let path = PathBuf::from(raw);
-        if !path.is_file() {
-            return Err(format!("no such file: {raw}"));
-        }
-        return Ok(Target::Json(path));
+    let file = agent_path(raw);
+    if !file.is_file() {
+        return Err(format!("no such file: {}", file.display()));
     }
-    let file = match raw.split_once(".py:") {
-        Some((stem, _)) => format!("{stem}.py"),
-        None => raw.clone(),
+    let named = if temp {
+        Some(":memory:".to_string())
+    } else {
+        agent.db.clone()
     };
-    if !Path::new(&file).is_file() {
-        return Err(format!("no such file: {file}"));
+    let default = match &named {
+        Some(_) => None,
+        None => Some(file_default_db(&file)?),
+    };
+    let fresh = default.clone().filter(|d| !d.exists());
+    if raw.ends_with(".json") {
+        let db =
+            named.unwrap_or_else(|| default.unwrap_or_default().to_string_lossy().into_owned());
+        return Ok((
+            Target::Json {
+                path: file,
+                model: agent.model.clone(),
+                db,
+            },
+            fresh,
+        ));
     }
-    Ok(Target::Python(PythonTarget {
-        python: find_python(args.value("--python").as_deref().map(Path::new)),
-        target: raw.clone(),
-        agent: args.value("--agent"),
-        model: args.value("--model"),
-        db: args.value("--db"),
-        session: args.value("--session"),
-    }))
+    Ok((
+        Target::Python(PythonTarget {
+            python: find_python(agent.python.as_deref()),
+            target: raw.to_string(),
+            agent: agent.agent.clone(),
+            model: agent.model.clone(),
+            db: named,
+            default_db: default.map(|d| d.to_string_lossy().into_owned()),
+            who: Some(who.clone()),
+        }),
+        fresh,
+    ))
 }
 
 async fn local_runtime(db: Option<String>) -> Result<Launched, String> {
@@ -229,23 +282,19 @@ impl Started {
     }
 }
 
-async fn start(
-    target: Target,
-    args: &Args,
-    default_key: Option<&str>,
-) -> Result<(Started, HostLink), String> {
+async fn start(target: Target, who: Who) -> Result<(Started, HostLink), String> {
     match target {
         Target::Python(t) => {
             let (host, link) = PythonHost::spawn(&t)
                 .map_err(|e| format!("cannot start {}: {e}", t.python.display()))?;
             Ok((Started::Python(host), link))
         }
-        Target::Json(path) => {
+        Target::Json { path, model, db } => {
             let mut agent = agent_file::load(&path)?;
-            if let Some(model) = args.value("--model") {
+            if let Some(model) = model {
                 agent = agent.model(model);
             }
-            let launched = local_runtime(args.value("--db")).await?;
+            let launched = local_runtime(Some(db)).await?;
             let template_id = agent.id().to_string();
             launched
                 .runtime
@@ -255,12 +304,13 @@ async fn start(
             let link = HostLink::ready(Ready {
                 runtime: launched.runtime.clone(),
                 template_id,
-                key: args.value("--session").or(default_key.map(str::to_string)),
+                db: launched.db.to_string(),
+                who,
             });
             Ok((Started::Local(Box::new(launched)), link))
         }
         Target::Personal { model, db } => {
-            let launched = local_runtime(Some(db.to_string_lossy().into_owned())).await?;
+            let launched = local_runtime(Some(db)).await?;
             let provider = model.split_once('/').map_or("", |(p, _)| p);
             if !launched.env_providers.iter().any(|p| p == provider) {
                 Started::Local(Box::new(launched)).stop().await;
@@ -278,59 +328,62 @@ async fn start(
             let link = HostLink::ready(Ready {
                 runtime: launched.runtime.clone(),
                 template_id: "chat".into(),
-                key: args.value("--session").or(default_key.map(str::to_string)),
+                db: launched.db.to_string(),
+                who,
             });
             Ok((Started::Local(Box::new(launched)), link))
         }
     }
 }
 
-async fn cmd_chat(args: Args) -> ExitCode {
+async fn cmd_chat(args: ChatArgs) -> ExitCode {
+    let who = match who_of(&args.who) {
+        Ok(w) => w,
+        Err(e) => return usage_error(&e),
+    };
     let target = match chat_target(&args) {
         Ok(t) => t,
         Err(e) => return usage_error(&e),
     };
-    let one_turn = !args.positional.is_empty()
-        || args.on("--json")
-        || args.on("--approve")
-        || args.value("--reject").is_some()
+    let one_turn = args.message.is_some()
+        || args.turn.json
+        || args.turn.approve
+        || args.turn.reject.is_some()
         || !std::io::stdin().is_terminal()
         || !std::io::stdout().is_terminal();
     if one_turn {
-        return run_target(target, args).await;
+        let turn = OneTurn::new(args.message, &args.turn, &args.display);
+        return run_target(target, who, turn).await;
     }
-    let (started, link) = match start(target, &args, Some("default")).await {
+    let (started, link) = match start(target, who).await {
         Ok(v) => v,
         Err(e) => return usage_error(&e),
     };
-    let code = interactive(link, &args, "chat".into()).await;
+    let code = interactive(link, (&args.display).into(), "chat".into()).await;
     started.stop().await;
     exit_code(code)
 }
 
-fn label(args: &Args) -> String {
-    args.positional
-        .first()
-        .map(|p| {
-            let name = Path::new(p)
-                .file_name()
-                .map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned());
-            clean_line(&name)
-        })
-        .unwrap_or_else(|| "agent".into())
+fn label(file: &str) -> String {
+    let name = Path::new(file)
+        .file_name()
+        .map_or_else(|| file.to_string(), |n| n.to_string_lossy().into_owned());
+    clean_line(&name)
 }
 
-async fn interactive(link: HostLink, args: &Args, label: String) -> Result<i32, String> {
+async fn interactive(link: HostLink, display: Display, label: String) -> Result<i32, String> {
     let stdout = std::io::stdout();
     if !std::io::stdin().is_terminal() || !stdout.is_terminal() {
-        return Err("repl needs a terminal; use `borril run` to send one message".into());
+        return Err(
+            "repl needs a terminal; use `borril run -m MESSAGE` to send one message".into(),
+        );
     }
     let cols = crossterm::terminal::size()
         .map(|(c, _)| c as usize)
         .unwrap_or(80);
     let opts = UiOptions {
-        reasoning: !args.on("--no-reasoning"),
-        tools: !args.on("--no-tools"),
+        reasoning: display.reasoning,
+        tools: display.tools,
         color: color_enabled(),
         label,
     };
@@ -363,44 +416,51 @@ fn exit_code(code: Result<i32, String>) -> ExitCode {
     }
 }
 
-async fn cmd_repl(args: Args) -> ExitCode {
-    let target = match target(&args) {
+async fn cmd_repl(args: ReplArgs) -> ExitCode {
+    let who = match who_of(&args.who) {
+        Ok(w) => w,
+        Err(e) => return usage_error(&e),
+    };
+    let (target, fresh) = match target(&args.file, &args.agent, &who, args.who.temp) {
         Ok(t) => t,
         Err(e) => return usage_error(&e),
     };
-    let label = label(&args);
     let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if !terminal && let Target::Python(t) = &target {
-        let extra: Vec<&str> = ["--no-reasoning", "--no-tools"]
-            .into_iter()
-            .filter(|f| args.on(f))
-            .collect();
-        return match borril_cli::host::python_line_repl(t, &extra).await {
+        if !who.writable {
+            return usage_error(&who.refusal());
+        }
+        let extra: Vec<&str> = [
+            ("--no-reasoning", args.display.no_reasoning),
+            ("--no-tools", args.display.no_tools),
+        ]
+        .into_iter()
+        .filter_map(|(flag, on)| on.then_some(flag))
+        .collect();
+        let code = match borril_cli::host::python_line_repl(t, &extra).await {
             Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(EXIT_FAILED)),
             Err(e) => usage_error(&format!("cannot start {}: {e}", t.python.display())),
         };
+        creation_hint(fresh, &args.file);
+        return code;
     }
-    let (started, link) = match start(target, &args, None).await {
+    let (started, link) = match start(target, who).await {
         Ok(v) => v,
         Err(e) => return usage_error(&e),
     };
-    let code = interactive(link, &args, label).await;
+    let code = interactive(link, (&args.display).into(), label(&args.file)).await;
     started.stop().await;
+    creation_hint(fresh, &args.file);
     exit_code(code)
 }
 
-async fn cmd_attach(args: Args) -> ExitCode {
-    let fd = |flag: &str| args.value(flag).and_then(|v| v.parse::<i32>().ok());
-    let (Some(read_fd), Some(write_fd)) = (fd("--wire-in"), fd("--wire-out")) else {
-        return usage_error("attach needs --wire-in FD and --wire-out FD");
-    };
+async fn cmd_attach(args: AttachArgs) -> ExitCode {
     let _ = borrild::sys::install_parent_death_signal(None);
-    let (link, shutdown) = match attach(read_fd, write_fd) {
+    let (link, shutdown) = match attach(args.wire_in, args.wire_out) {
         Ok(v) => v,
         Err(e) => return usage_error(&format!("cannot use the host's pipes: {e}")),
     };
-    let label = args.value("--label").unwrap_or_else(|| "agent".into());
-    let code = interactive(link, &args, clean_line(&label)).await;
+    let code = interactive(link, (&args.display).into(), clean_line(&args.label)).await;
     shutdown.cancel();
     exit_code(code)
 }
@@ -420,16 +480,12 @@ async fn wait_ready(mut link: HostLink) -> Result<(Ready, HostLink), String> {
     }
 }
 
-fn message_index(args: &Args) -> usize {
-    usize::from(args.command != "chat")
-}
-
-fn read_message(args: &Args) -> Result<String, String> {
-    let message = match args.positional.get(message_index(args)) {
-        Some(m) => m.clone(),
+fn read_message(message: Option<String>) -> Result<String, String> {
+    let message = match message {
+        Some(m) => m,
         None => {
             if std::io::stdin().is_terminal() {
-                return Err("no message; pass MESSAGE or pipe it on stdin".into());
+                return Err("no message; pass -m MESSAGE or pipe it on stdin".into());
             }
             let mut text = String::new();
             std::io::stdin()
@@ -444,48 +500,75 @@ fn read_message(args: &Args) -> Result<String, String> {
     Ok(message)
 }
 
-fn decision(args: &Args) -> Option<ResumeDecision> {
-    if args.on("--approve") {
-        return Some(ResumeDecision::Approve);
+fn suspended_report(report: &mut Value, interaction: &borril_kernel::PendingInteraction) -> u8 {
+    report["status"] = json!("suspended");
+    report["interaction_id"] = json!(interaction.interaction_id);
+    report["kind"] = json!(interaction.kind);
+    report["prompt"] = json!(interaction.prompt);
+    report["payload"] = interaction.payload.clone();
+    if !interaction.prompt.is_empty() {
+        eprintln!("⏸ {}", clean_line(&interaction.prompt));
     }
-    args.value("--reject").map(|reason| ResumeDecision::Reject {
-        source: DenialSource::User,
-        reason: if reason.is_empty() {
-            "denied by user".into()
-        } else {
-            reason
-        },
-    })
+    eprintln!(
+        "borril: turn suspended awaiting {} (interaction {}); resume it with \
+         --approve or --reject REASON",
+        clean_line(&interaction.kind),
+        clean_line(&interaction.interaction_id)
+    );
+    EXIT_SUSPENDED
+}
+
+fn usage_line(usage: &borril_kernel::TokenUsage, cost: f64) -> String {
+    format!(
+        "in {} out {} · cache r {} w {} · {}",
+        tokens(u64::from(usage.input_tokens)),
+        tokens(u64::from(usage.output_tokens)),
+        tokens(u64::from(usage.cached_read_tokens)),
+        tokens(u64::from(usage.cache_write_tokens)),
+        dollars(cost)
+    )
 }
 
 async fn turn(
     runtime: &BorrilRuntime,
     ready: &Ready,
     key: &str,
-    args: &Args,
-) -> Result<(u8, serde_json::Value), String> {
+    opts: OneTurn,
+) -> Result<(u8, Value), String> {
     let session = runtime.session(&ready.template_id, key);
-    let mut stream = match decision(args) {
-        Some(decision) => {
-            let pending = runtime
-                .inspect(session.instance_id())
-                .await
-                .map_err(|e| e.to_string())?
-                .and_then(|i| i.suspended_interaction)
-                .ok_or("this session has no suspended turn to approve or reject")?;
-            session
-                .resume(pending.interaction_id, decision)
-                .await
-                .map_err(|e| e.to_string())?
+    let mut report = json!({
+        "user": key,
+        "instance_id": session.instance_id().canonical(),
+        "template_id": ready.template_id,
+    });
+    let pending = runtime
+        .inspect(session.instance_id())
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|i| i.suspended_interaction);
+    let mut stream = match (opts.decision, pending) {
+        (Some(decision), Some(pending)) => session
+            .resume(pending.interaction_id, decision)
+            .await
+            .map_err(|e| e.to_string())?,
+        (Some(_), None) => {
+            return Err(format!(
+                "{}'s agent has no suspended turn to approve or reject",
+                clean_line(key)
+            ));
         }
-        None => session
-            .send(read_message(args)?)
+        (None, Some(pending)) => {
+            let code = suspended_report(&mut report, &pending);
+            return Ok((code, report));
+        }
+        (None, None) => session
+            .send(read_message(opts.message)?)
             .await
             .map_err(|e| e.to_string())?,
     };
-    let show = !args.on("--json");
-    let reasoning = show && !args.on("--no-reasoning");
-    let tools = show && !args.on("--no-tools");
+    let show = !opts.json;
+    let reasoning = show && opts.display.reasoning;
+    let tools = show && opts.display.tools;
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
     let mut text = String::new();
@@ -510,7 +593,8 @@ async fn turn(
                     let _ = writeln!(out);
                 }
                 eprintln!("borril: interrupted");
-                return Ok((EXIT_INTERRUPTED, json!({ "status": "interrupted" })));
+                report["status"] = json!("interrupted");
+                return Ok((EXIT_INTERRUPTED, report));
             }
         };
         let Some(event) = event else { break };
@@ -556,39 +640,32 @@ async fn turn(
         }
     }
     watcher.abort();
-    let mut report = json!({
-        "session": key,
-        "instance_id": session.instance_id().canonical(),
-        "template_id": ready.template_id,
-        "turn_id": stream.turn_id(),
-        "cost_usd": cost,
-    });
+    report["turn_id"] = json!(stream.turn_id());
+    report["cost_usd"] = json!(cost);
     let code = match outcome {
         Some(Ok(TurnOutcome::Completed { output, usage })) => {
+            if opts.usage {
+                eprintln!("{}", usage_line(&usage, cost));
+            }
             report["status"] = json!("completed");
             report["text"] = json!(text);
             report["output"] = output;
             report["usage"] = serde_json::to_value(usage).unwrap_or_default();
             EXIT_COMPLETED
         }
-        Some(Err(interaction)) => {
-            report["status"] = json!("suspended");
-            report["interaction_id"] = json!(interaction.interaction_id);
-            report["kind"] = json!(interaction.kind);
-            report["prompt"] = json!(interaction.prompt);
-            report["payload"] = interaction.payload.clone();
-            eprintln!(
-                "borril: turn suspended awaiting {} (interaction {}); resume it with \
-                 --approve or --reject REASON",
-                clean_line(&interaction.kind),
-                clean_line(&interaction.interaction_id)
-            );
-            EXIT_SUSPENDED
-        }
-        Some(Ok(TurnOutcome::Failed { code, detail, .. })) => {
+        Some(Err(interaction)) => suspended_report(&mut report, &interaction),
+        Some(Ok(TurnOutcome::Failed {
+            code,
+            detail,
+            usage,
+        })) => {
+            if opts.usage {
+                eprintln!("{}", usage_line(&usage, cost));
+            }
             report["status"] = json!("failed");
             report["code"] = json!(format!("{code:?}"));
             report["detail"] = json!(detail);
+            report["usage"] = serde_json::to_value(usage).unwrap_or_default();
             eprintln!("borril: turn failed ({code:?}): {}", clean_line(&detail));
             EXIT_FAILED
         }
@@ -605,28 +682,34 @@ async fn turn(
     Ok((code, report))
 }
 
-async fn cmd_run(args: Args) -> ExitCode {
-    match target(&args) {
-        Ok(t) => run_target(t, args).await,
+async fn cmd_run(args: RunArgs) -> ExitCode {
+    let who = match who_of(&args.who) {
+        Ok(w) => w,
+        Err(e) => return usage_error(&e),
+    };
+    let turn = OneTurn::new(args.message, &args.turn, &args.display);
+    match target(&args.file, &args.agent, &who, args.who.temp) {
+        Ok((t, fresh)) => {
+            let code = run_target(t, who, turn).await;
+            creation_hint(fresh, &args.file);
+            code
+        }
         Err(e) => usage_error(&e),
     }
 }
 
-async fn run_target(target: Target, args: Args) -> ExitCode {
-    let deciding = args.on("--approve") || args.value("--reject").is_some();
-    if args.on("--approve") && args.value("--reject").is_some() {
-        return usage_error("pass either --approve or --reject");
+async fn run_target(target: Target, who: Who, opts: OneTurn) -> ExitCode {
+    if !who.writable {
+        return usage_error(&who.refusal());
     }
-    if deciding && args.positional.len() > message_index(&args) {
-        return usage_error("pass either MESSAGE or --approve/--reject");
-    }
-    let (started, link) = match start(target, &args, Some("default")).await {
+    let json_out = opts.json;
+    let (started, link) = match start(target, who).await {
         Ok(v) => v,
         Err(e) => return usage_error(&e),
     };
     let result = match wait_ready(link).await {
         Ok((ready, link)) => {
-            let key = ready.key.clone().unwrap_or_else(|| "default".into());
+            let key = ready.who.user.clone();
             let runtime = ready.runtime.clone();
             let forward = tokio::spawn(async move {
                 let mut output = link.output;
@@ -634,7 +717,7 @@ async fn run_target(target: Target, args: Args) -> ExitCode {
                     eprintln!("{}", clean_line(&line));
                 }
             });
-            let result = turn(&runtime, &ready, &key, &args).await;
+            let result = turn(&runtime, &ready, &key, opts).await;
             forward.abort();
             result
         }
@@ -643,7 +726,7 @@ async fn run_target(target: Target, args: Args) -> ExitCode {
     started.stop().await;
     match result {
         Ok((code, report)) => {
-            if args.on("--json") {
+            if json_out {
                 println!("{report}");
             }
             ExitCode::from(code)
@@ -652,103 +735,514 @@ async fn run_target(target: Target, args: Args) -> ExitCode {
     }
 }
 
-struct Report {
-    lines: Vec<String>,
-    failed: bool,
-}
-
-impl Report {
-    fn check(&mut self, state: &str, name: &str, detail: impl Into<String>) {
-        if state == "FAIL" {
-            self.failed = true;
+async fn locate(agent: Option<&str>, source: &Source) -> Result<(PathBuf, Option<String>), String> {
+    let chat = || -> Result<PathBuf, String> {
+        match &source.db {
+            Some(db) => Ok(PathBuf::from(db)),
+            None => env_chat_db(),
         }
-        self.lines
-            .push(format!("{state:<4} {name:<10} {}", detail.into()));
+    };
+    let Some(agent) = agent else {
+        return Ok((chat()?, None));
+    };
+    if !is_agent_file(agent) {
+        return Ok((chat()?, Some(agent.to_string())));
+    }
+    let file = agent_path(agent);
+    if !file.is_file() {
+        return Err(format!("no such file: {}", file.display()));
+    }
+    let default = identity::default_db(&file, env_var("BORRIL_HOME"));
+    if agent.ends_with(".json") {
+        let template = agent_file::load(&file)?.id().to_string();
+        let db = source.db.clone().map_or(default, PathBuf::from);
+        return Ok((db, Some(template)));
+    }
+    let python = find_python(source.python.as_deref());
+    let (template, db) = borril_cli::host::describe(
+        &python,
+        agent,
+        source.db.as_deref(),
+        &default.to_string_lossy(),
+    )
+    .await?;
+    match db {
+        Some(db) if db != ":memory:" && !db.contains("://") => {
+            Ok((PathBuf::from(db), Some(template)))
+        }
+        Some(db) if db.contains("://") => Err(format!(
+            "{} keeps its agents in {}; borril agents reads SQLite files only",
+            clean_line(agent),
+            clean_line(&db)
+        )),
+        _ => Err(format!(
+            "{} keeps its agents in memory, so nothing is stored to read",
+            clean_line(agent)
+        )),
     }
 }
 
-async fn cmd_doctor(args: Args) -> ExitCode {
-    let mut report = Report {
-        lines: vec![format!("borril {}", env!("CARGO_PKG_VERSION"))],
-        failed: false,
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+async fn agents_list(args: ListArgs) -> Result<(), String> {
+    let (db, template) = locate(args.file.as_deref(), &args.source).await?;
+    let store = agents::open(&db)?;
+    let rows = agents::list(&store, template.as_deref()).await?;
+    if args.source.json {
+        let rows: Vec<Value> = rows.iter().map(agents::row_json).collect();
+        println!("{}", Value::Array(rows));
+    } else if rows.is_empty() {
+        println!("no agents in {}", db.display());
+    } else {
+        for line in agents::table(&rows, now_ms()) {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+async fn agent_row(
+    agent: &AgentRef,
+) -> Result<
+    (
+        borril_runtime::SqliteStore,
+        borril_kernel::InstanceId,
+        borril_runtime::InstanceInspection,
+    ),
+    String,
+> {
+    let (db, template) = locate(Some(&agent.agent), &agent.source).await?;
+    let template = template.unwrap_or_default();
+    let user = match &agent.user {
+        Some(user) => user.clone(),
+        None => login_name(env_var)
+            .ok_or("cannot tell your login name from $USER or $LOGNAME; pass --user ID")?,
     };
-    let python = find_python(args.value("--python").as_deref().map(Path::new));
+    let store = agents::open(&db)?;
+    let id = borril_kernel::InstanceId::new(template, user);
+    let row = borril_runtime::BorrilStore::inspect_instance(&store, &id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "no agent {} for user {} in {}",
+                clean_line(&id.template_id),
+                clean_line(&id.key),
+                db.display()
+            )
+        })?;
+    Ok((store, id, row))
+}
+
+async fn agents_show(agent: AgentRef) -> Result<(), String> {
+    let (_, _, row) = agent_row(&agent).await?;
+    if agent.source.json {
+        println!("{}", serde_json::to_value(&row).unwrap_or_default());
+    } else {
+        for line in agents::details(&row, now_ms()) {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+async fn agents_history(args: HistoryArgs) -> Result<(), String> {
+    let (store, id, row) = agent_row(&args.agent).await?;
+    let messages = agents::messages(&store, &id).await?;
+    let recent = history::last_exchanges(&messages, args.last);
+    if args.agent.source.json {
+        let items: Vec<Value> = recent.iter().map(agents::message_json).collect();
+        println!(
+            "{}",
+            json!({
+                "agent": id.template_id,
+                "user": id.key,
+                "summarized": agents::compacted(&row),
+                "messages": items,
+            })
+        );
+        return Ok(());
+    }
+    if agents::compacted(&row) || recent.len() < messages.len() {
+        println!(
+            "{}",
+            if agents::compacted(&row) {
+                "┄ earlier conversation summarized ┄"
+            } else {
+                "┄ earlier messages not shown ┄"
+            }
+        );
+    }
+    for message in recent {
+        for line in history::render(message) {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_agents(command: AgentsCommand) -> ExitCode {
+    let result = match command {
+        AgentsCommand::List(args) => agents_list(args).await,
+        AgentsCommand::Show(args) => agents_show(args).await,
+        AgentsCommand::History(args) => agents_history(args).await,
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("borril: {}", clean_line(&e));
+            ExitCode::from(EXIT_FAILED)
+        }
+    }
+}
+
+struct Doctor {
+    checks: Vec<Value>,
+}
+
+impl Doctor {
+    fn check(&mut self, status: &str, name: &str, detail: impl Into<String>) {
+        self.checks
+            .push(json!({ "name": name, "status": status, "detail": detail.into() }));
+    }
+
+    fn failed(&self) -> bool {
+        self.checks.iter().any(|c| c["status"] == "fail")
+    }
+}
+
+fn env_set(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| !v.trim().is_empty())
+}
+
+fn secret_values() -> Vec<String> {
+    let mut secrets: Vec<String> = std::env::vars()
+        .filter(|(name, _)| is_secret_name(name))
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| value.chars().count() >= 8)
+        .collect();
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    secrets
+}
+
+fn is_secret_name(name: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "APIKEY",
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AUTH",
+    ];
+    let upper = name.to_ascii_uppercase();
+    let parts: Vec<&str> = upper.split('_').collect();
+    parts.iter().enumerate().any(|(i, part)| {
+        (*part == "API" && parts.get(i + 1) == Some(&"KEY"))
+            || (*part != "API" && WORDS.contains(part))
+    })
+}
+
+fn redact(value: Value, secrets: &[String]) -> Value {
+    match value {
+        Value::String(mut s) => {
+            for secret in secrets {
+                s = s.replace(secret.as_str(), "***");
+            }
+            Value::String(s)
+        }
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(|v| redact(v, secrets)).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, redact(v, secrets)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn db_problem(db: &str) -> Option<String> {
+    if db == ":memory:" || db.contains("://") {
+        return None;
+    }
+    let path = Path::new(db);
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    if !parent.is_dir() {
+        return Some(format!(
+            "the directory for database {db} does not exist; create {}",
+            parent.display()
+        ));
+    }
+    let probe = parent.join(format!(".borril-doctor-{}", std::process::id()));
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            None
+        }
+        Err(_) => Some(format!(
+            "the directory for database {db} is not writable: {}",
+            parent.display()
+        )),
+    }
+}
+
+async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
+    let mut doctor = Doctor { checks: Vec::new() };
+    let python = find_python(args.python.as_deref());
     let probe = tokio::process::Command::new(&python)
-        .args(["-c", "import borril, sys; print(sys.version.split()[0])"])
+        .args([
+            "-c",
+            "import sys; print(sys.version.split()[0]); import borril, borril.wire as w; \
+             print(w.PROTOCOL_VERSION)",
+        ])
         .output()
         .await;
+    let mut python_info = json!({ "path": python.display().to_string() });
     match probe {
-        Ok(out) if out.status.success() => report.check(
-            "ok",
-            "python",
-            format!(
-                "{} (Python {}, borril SDK importable)",
-                python.display(),
-                String::from_utf8_lossy(&out.stdout).trim()
-            ),
-        ),
-        Ok(_) => report.check(
-            "warn",
-            "python",
-            format!(
-                "{} cannot import the borril SDK, which agents in .py files need; \
-                 install it or set BORRIL_PYTHON",
-                python.display()
-            ),
-        ),
-        Err(e) => report.check(
-            "warn",
-            "python",
-            format!("{}: {e}; only .json agents will run", python.display()),
-        ),
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let mut lines = stdout.lines();
+            python_info["version"] = json!(lines.next());
+            let sdk_protocol = lines.next().map(str::to_string);
+            python_info["sdk"] = json!(sdk_protocol.is_some());
+            python_info["sdk_protocol_version"] = json!(sdk_protocol);
+            if !out.status.success() {
+                doctor.check(
+                    "warn",
+                    "python",
+                    format!(
+                        "{} cannot import the borril SDK, which agents in .py files need; \
+                         install it or set BORRIL_PYTHON",
+                        python.display()
+                    ),
+                );
+            } else if sdk_protocol.as_deref() != Some(borrild::wire::PROTOCOL_VERSION) {
+                doctor.check(
+                    "warn",
+                    "protocol",
+                    format!(
+                        "the Python SDK speaks protocol {} and borril {}; install matching \
+                         versions",
+                        sdk_protocol.unwrap_or_default(),
+                        borrild::wire::PROTOCOL_VERSION
+                    ),
+                );
+            }
+        }
+        Err(e) => {
+            python_info["sdk"] = json!(false);
+            doctor.check(
+                "warn",
+                "python",
+                format!("{}: {e}; only .json agents will run", python.display()),
+            );
+        }
     }
+    let mut providers = Vec::new();
     match local_runtime(Some(":memory:".into())).await {
         Ok(launched) => {
-            let providers = launched.env_providers.join(", ");
-            if providers.is_empty() {
-                report.check(
-                    "FAIL",
+            for info in launched.runtime.catalog().providers() {
+                let registered = launched.env_providers.contains(&info.id);
+                let vars = |names: &[String]| -> serde_json::Map<String, Value> {
+                    names
+                        .iter()
+                        .map(|n| (n.clone(), json!(env_set(n))))
+                        .collect()
+                };
+                providers.push(json!({
+                    "id": info.id,
+                    "name": info.name,
+                    "registered": registered,
+                    "api_key_env": vars(&info.api_key_env),
+                    "base_url_env": vars(&info.base_url_env),
+                    "models": info.models.keys().collect::<Vec<_>>(),
+                }));
+            }
+            if launched.env_providers.is_empty() {
+                doctor.check(
+                    "fail",
                     "providers",
                     "no provider credentials in the environment, such as ANTHROPIC_API_KEY",
                 );
-            } else {
-                report.check("ok", "providers", providers);
             }
             Started::Local(Box::new(launched)).stop().await;
         }
-        Err(e) => report.check("FAIL", "runtime", e),
+        Err(e) => doctor.check("fail", "runtime", e),
     }
-    let bwrap = std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("bwrap").is_file()));
-    if bwrap {
-        report.check("ok", "sandbox", "bwrap found");
-    } else {
-        report.check(
+    let (db, db_source) = match (&args.db, env_chat_db()) {
+        (Some(db), _) => (Some(db.clone()), "--db"),
+        (None, Ok(path)) => (Some(path.to_string_lossy().into_owned()), "chat"),
+        (None, Err(_)) => (None, "chat"),
+    };
+    match &db {
+        Some(db) => {
+            if let Some(problem) = db_problem(db) {
+                let status = if db_source == "--db" { "fail" } else { "warn" };
+                doctor.check(status, "db", problem);
+            }
+        }
+        None => doctor.check(
+            "warn",
+            "db",
+            "no place for the chat database; set BORRIL_HOME",
+        ),
+    }
+    let bwrap = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p)
+            .map(|d| d.join("bwrap"))
+            .find(|p| p.is_file())
+    });
+    if bwrap.is_none() {
+        doctor.check(
             "warn",
             "sandbox",
             "bwrap is not on PATH, so the sandbox plugin cannot run commands",
         );
     }
-    for line in &report.lines {
-        println!("{line}");
+    let report = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol_version": borrild::wire::PROTOCOL_VERSION,
+        "python": python_info,
+        "providers": providers,
+        "db": { "path": db, "source": db_source },
+        "sandbox": { "bwrap": bwrap.map(|p| p.display().to_string()) },
+    });
+    (report, doctor)
+}
+
+fn format_doctor(report: &Value) -> String {
+    let text = |v: &Value| match v {
+        Value::String(s) => clean_line(s),
+        Value::Null => "-".into(),
+        other => clean_line(&other.to_string()),
+    };
+    let mut lines = vec![format!(
+        "borril {} (protocol {})",
+        text(&report["version"]),
+        text(&report["protocol_version"])
+    )];
+    let py = &report["python"];
+    let sdk = if py["sdk"] == true {
+        format!("borril SDK protocol {}", text(&py["sdk_protocol_version"]))
+    } else {
+        "no borril SDK".into()
+    };
+    lines.push(format!(
+        "  python     {} (Python {}, {sdk})",
+        text(&py["path"]),
+        text(&py["version"])
+    ));
+    lines.push(format!(
+        "  db         {} (from {})",
+        text(&report["db"]["path"]),
+        text(&report["db"]["source"])
+    ));
+    lines.push(format!(
+        "  sandbox    {}",
+        match &report["sandbox"]["bwrap"] {
+            Value::String(p) => format!("bwrap at {}", clean_line(p)),
+            _ => "bwrap not found".into(),
+        }
+    ));
+    if let Some(providers) = report["providers"].as_array() {
+        lines.push(String::new());
+        lines.push("providers".into());
+        let width = providers
+            .iter()
+            .map(|p| text(&p["id"]).chars().count())
+            .max()
+            .unwrap_or(0);
+        for p in providers {
+            let state = if p["registered"] == true {
+                "ready"
+            } else {
+                "off"
+            };
+            let mut env = Vec::new();
+            for field in ["api_key_env", "base_url_env"] {
+                if let Some(vars) = p[field].as_object() {
+                    for (name, set) in vars {
+                        let state = if *set == true { "set" } else { "unset" };
+                        env.push(format!("{}={state}", clean_line(name)));
+                    }
+                }
+            }
+            lines.push(format!(
+                "  {:<width$}  {state:<5}  {}",
+                text(&p["id"]),
+                env.join(" ")
+            ));
+        }
     }
-    ExitCode::from(u8::from(report.failed))
+    if let Some(checks) = report["checks"].as_array()
+        && !checks.is_empty()
+    {
+        lines.push(String::new());
+        lines.push("problems".into());
+        for c in checks {
+            lines.push(format!(
+                "  {:<4}  {}: {}",
+                text(&c["status"]),
+                text(&c["name"]),
+                text(&c["detail"])
+            ));
+        }
+    }
+    lines.push(String::new());
+    lines.push(if report["ok"] == true {
+        "ok".into()
+    } else {
+        "some checks failed".into()
+    });
+    lines.join("\n")
+}
+
+async fn cmd_doctor(args: DoctorArgs) -> ExitCode {
+    let (mut report, doctor) = doctor_report(&args).await;
+    report["ok"] = json!(!doctor.failed());
+    report["checks"] = Value::Array(doctor.checks);
+    let report = redact(report, &secret_values());
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
+    } else {
+        println!("{}", format_doctor(&report));
+    }
+    ExitCode::from(u8::from(report["ok"] != true))
+}
+
+fn completions(shell: clap_complete::Shell) -> ExitCode {
+    let mut command = Cli::command();
+    clap_complete::generate(shell, &mut command, "borril", &mut std::io::stdout());
+    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
-    if raw.first().map(String::as_str) == Some("--version") {
-        println!("borril {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-    let args = match Args::parse(raw) {
-        Ok(Some(args)) => args,
-        Ok(None) => {
-            println!("{USAGE}");
-            return ExitCode::SUCCESS;
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return ExitCode::from(if e.use_stderr() { EXIT_USAGE } else { 0 });
         }
-        Err(e) => return usage_error(&e),
     };
+    if let Command::Completions { shell } = cli.command {
+        return completions(shell);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -757,13 +1251,14 @@ fn main() -> ExitCode {
         Err(e) => return usage_error(&format!("cannot start: {e}")),
     };
     let code = runtime.block_on(async move {
-        match args.command.as_str() {
-            "repl" => cmd_repl(args).await,
-            "run" => cmd_run(args).await,
-            "chat" => cmd_chat(args).await,
-            "attach" => cmd_attach(args).await,
-            "doctor" => cmd_doctor(args).await,
-            other => usage_error(&format!("unknown command {other:?}; see borril --help")),
+        match cli.command {
+            Command::Repl(args) => cmd_repl(args).await,
+            Command::Run(args) => cmd_run(args).await,
+            Command::Chat(args) => cmd_chat(args).await,
+            Command::Attach(args) => cmd_attach(args).await,
+            Command::Doctor(args) => cmd_doctor(args).await,
+            Command::Agents(command) => cmd_agents(command).await,
+            Command::Completions { shell } => completions(shell),
         }
     });
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
@@ -772,7 +1267,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::chat_db;
+    use super::{chat_db, is_secret_name, redact};
+    use serde_json::json;
     use std::path::PathBuf;
 
     fn from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -805,5 +1301,40 @@ mod tests {
             PathBuf::from("/h/.local/share/borril/chat.db")
         );
         assert!(chat_db(from(&[])).is_err());
+    }
+
+    #[test]
+    fn secret_variables_are_recognised_by_name() {
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_APIKEY",
+            "GITHUB_TOKEN",
+            "DB_PASSWORD",
+            "AUTH",
+        ] {
+            assert!(is_secret_name(name), "{name}");
+        }
+        for name in [
+            "KEYBOARD",
+            "MONKEY_ISLAND",
+            "PATH",
+            "TOKENIZERS_PARALLELISM",
+        ] {
+            assert!(!is_secret_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn redaction_hides_secret_values_everywhere() {
+        let secrets = vec!["sk-ant-very-secret".to_string()];
+        let report = json!({
+            "a": "key sk-ant-very-secret leaked",
+            "b": ["sk-ant-very-secret"],
+            "c": { "d": 3 },
+        });
+        assert_eq!(
+            redact(report, &secrets),
+            json!({ "a": "key *** leaked", "b": ["***"], "c": { "d": 3 } })
+        );
     }
 }

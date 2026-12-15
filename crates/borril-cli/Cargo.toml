@@ -17,6 +17,8 @@ postgres = ["borrild/postgres"]
 borril-kernel = { path = "../borril-kernel" }
 borril-runtime = { path = "../borril-runtime" }
 borrild = { path = "../borrild" }
+clap = { version = "4.6", features = ["derive"] }
+clap_complete = "4.6"
 crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events", "event-stream"] }
 futures.workspace = true
 serde_json.workspace = true
@@ -24,3 +26,6 @@ tokio = { workspace = true, features = ["process", "io-std"] }
 tokio-util.workspace = true
 unicode-width = "0.2"
 uuid.workspace = true
+
+[dev-dependencies]
+borril-providers = { path = "../borril-providers" }

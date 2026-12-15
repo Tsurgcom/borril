@@ -6,7 +6,6 @@ A developer installs Borril, picks the personal or work preset, attaches a typed
 
 - Package the daemon and the SDKs so they install cleanly.
 - Make the presets resolve to the same definition in Rust, Python and the daemon.
-- Ship a small CLI with `doctor` (show the effective configuration, without secrets) and `run` (explicit config, database path, model and durable ID, with a stable exit status).
 - Provide offline and live-provider quickstarts.
 
 ## Why

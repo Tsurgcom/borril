@@ -1,11 +1,13 @@
 use crate::editor::{Action, Editor, MenuItem, QUEUE_PREFIX};
+use crate::history;
+use crate::identity::Who;
 use crate::sanitize::{clean, clean_line, truncate};
 use crate::screen::{Line, Live, Screen, Tone};
 use crate::status::{Status, status_line};
 use borril_kernel::{PendingInteraction, ResumeDecision, TurnOutcome};
 use borril_runtime::{
-    AgentEvent, BorrilRuntime, CommandInfo, CommandKind, CommandOutcome, InstanceListQuery,
-    RuntimeError, Session, SessionInput, TurnStream,
+    AgentEvent, BorrilRuntime, CommandInfo, CommandKind, CommandOutcome, RuntimeError, Session,
+    SessionInput, TurnStream,
 };
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
@@ -19,16 +21,29 @@ use tokio_util::sync::CancellationToken;
 
 const PROMPT: &str = "› ";
 const LIVE_TAIL_CHARS: usize = 600;
+const EXCHANGES_ON_OPEN: usize = 3;
+const HIDDEN_COMMANDS: &[&str] = &["new", "fork", "sessions", "resume", "delete"];
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "help",
+    "exit",
+    "quit",
+    "status",
+    "reasoning",
+    "model",
+    "export",
+];
 
 /// The agent the interface talks to, once its host has registered it.
 #[derive(Clone)]
 pub struct Ready {
     /// The runtime that runs the agent.
     pub runtime: BorrilRuntime,
-    /// Template to open sessions of.
+    /// Template of the agent.
     pub template_id: String,
-    /// Session to open; a fresh one when `None`.
-    pub key: Option<String>,
+    /// The user whose agent to open, and whether it may be written to.
+    pub who: Who,
+    /// Where the agent is stored, as shown in the header.
+    pub db: String,
 }
 
 /// What the interface learns from the process that hosts the agent.
@@ -226,6 +241,7 @@ struct Ui<W: Write> {
     opts: UiOptions,
     approver: Box<dyn Approver>,
     template_id: Option<String>,
+    who: Option<Who>,
     session: Option<Session>,
     commands: Vec<CommandInfo>,
     pending: VecDeque<Action>,
@@ -246,10 +262,6 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn fresh_key() -> String {
-    format!("repl-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
 }
 
 /// Describes an undo or redo report: how many turns moved and what stays done.
@@ -361,7 +373,10 @@ impl<W: Write> Ui<W> {
         let prompt = match &self.mode {
             Mode::Normal => PROMPT.to_string(),
             Mode::Approve(_) => self.approver.prompt(),
-            Mode::ConfirmDelete => "delete this session for good? [y/N] › ".to_string(),
+            Mode::ConfirmDelete => format!(
+                "clear this agent's conversation and memory for {}? [y/N] › ",
+                clean_line(&self.user())
+            ),
         };
         let mut below = Vec::new();
         if let Some((items, selected)) = self.editor.menu() {
@@ -415,7 +430,34 @@ impl<W: Write> Ui<W> {
         }
     }
 
+    fn user(&self) -> String {
+        self.who
+            .as_ref()
+            .map(|w| w.user.clone())
+            .unwrap_or_default()
+    }
+
+    fn writable(&self) -> bool {
+        self.who.as_ref().is_some_and(|w| w.writable)
+    }
+
     fn set_commands(&mut self, commands: Vec<CommandInfo>) {
+        let clear = commands
+            .iter()
+            .find(|c| c.name == "delete")
+            .map(|c| CommandInfo {
+                name: "clear".into(),
+                description: "Clear this agent's conversation and memory".into(),
+                kind: CommandKind::Ui,
+                args_schema: json!({ "type": "object", "properties": {} }),
+                arg_hint: None,
+                ..c.clone()
+            });
+        let commands: Vec<CommandInfo> = commands
+            .into_iter()
+            .filter(|c| !HIDDEN_COMMANDS.contains(&c.name.as_str()))
+            .chain(clear)
+            .collect();
         self.editor.set_commands(
             commands
                 .iter()
@@ -437,20 +479,57 @@ impl<W: Write> Ui<W> {
         }
     }
 
-    async fn open(&mut self, key: String) {
+    async fn open(&mut self) {
         let (Some(template), Some(rt)) = (self.template_id.clone(), self.runtime.clone()) else {
             return;
         };
-        let session = rt.session(&template, &key);
+        let session = rt.session(&template, self.user());
         self.session = Some(session.clone());
         self.mode = Mode::Normal;
-        if let Ok(Some(info)) = rt.inspect(session.instance_id()).await
-            && let Some(interaction) = info.suspended_interaction
+        let Ok(Some(info)) = rt.inspect(session.instance_id()).await else {
+            return;
+        };
+        let id = session.instance_id().clone();
+        let entries = history::read_all(0, |after, limit| {
+            let rt = rt.clone();
+            let id = id.clone();
+            async move { rt.list_frame_entries(&id, after, limit).await }
+        })
+        .await
+        .unwrap_or_default();
+        let messages = history::messages(&entries);
+        let recent = history::last_exchanges(&messages, EXCHANGES_ON_OPEN);
+        if info.compaction_summary.is_some()
+            || info.checkpoint_seq > 0
+            || recent.len() < messages.len()
         {
-            self.say("this session is waiting for an answer:", Tone::Notice);
+            let text = if info.compaction_summary.is_some() || info.checkpoint_seq > 0 {
+                "┄ earlier conversation summarized ┄"
+            } else {
+                "┄ earlier messages not shown ┄"
+            };
+            self.say(text, Tone::Dim);
+        }
+        let lines: Vec<Line> = recent
+            .iter()
+            .flat_map(|m| {
+                let tone = match m.speaker {
+                    history::Speaker::User => Tone::Plain,
+                    history::Speaker::Agent => Tone::Dim,
+                };
+                history::render(m)
+                    .into_iter()
+                    .map(move |l| Line::new(l, tone))
+            })
+            .collect();
+        self.print(lines);
+        if let Some(interaction) = info.suspended_interaction {
+            self.say("this agent is waiting for an answer:", Tone::Notice);
             let lines = self.approver.describe(&interaction);
             self.print(lines);
-            self.mode = Mode::Approve(interaction);
+            if self.writable() {
+                self.mode = Mode::Approve(interaction);
+            }
         }
     }
 
@@ -458,15 +537,25 @@ impl<W: Write> Ui<W> {
         self.runtime = Some(ready.runtime.clone());
         self.template_id = Some(ready.template_id.clone());
         self.reload_commands().await;
-        let key = ready.key.unwrap_or_else(fresh_key);
+        let who = ready.who;
         self.say(
             format!(
-                "{} · session {key} · /help lists commands · Ctrl-D exits",
-                self.opts.label
+                "{} · agent {} · user {} ({}) · {}",
+                self.opts.label, ready.template_id, who.user, who.source, ready.db
             ),
             Tone::Dim,
         );
-        self.open(key).await;
+        self.say("/help lists commands · Ctrl-D exits", Tone::Dim);
+        if !who.writable {
+            self.say(format!("read-only: {}", who.refusal()), Tone::Notice);
+        } else if who.foreign {
+            self.say(
+                format!("✎ writing into {}'s conversation", who.user),
+                Tone::Notice,
+            );
+        }
+        self.who = Some(who);
+        self.open().await;
         while let Some(action) = self.pending.pop_front() {
             self.on_action(action).await;
         }
@@ -488,56 +577,11 @@ impl<W: Write> Ui<W> {
                 let line = status_line(&Status::from(&info), now_ms());
                 self.say(line, Tone::Dim);
             }
-            Ok(None) => self.say("nothing stored for this session yet", Tone::Dim),
+            Ok(None) => self.say(
+                format!("nothing stored for {} yet", clean_line(&self.user())),
+                Tone::Dim,
+            ),
             Err(e) => self.say(format!("status: {e}"), Tone::Error),
-        }
-    }
-
-    async fn list_sessions(&mut self) {
-        let (Some(template), Some(rt)) = (self.template_id.clone(), self.runtime.clone()) else {
-            return;
-        };
-        let query = InstanceListQuery {
-            template_id: Some(template),
-            lifecycle: None,
-            limit: 50,
-            offset: 0,
-        };
-        let current = self
-            .session
-            .as_ref()
-            .map(|s| s.instance_id().key.clone())
-            .unwrap_or_default();
-        match rt.list_instances(&query, false).await {
-            Ok(rows) if rows.is_empty() => self.say("no stored sessions", Tone::Dim),
-            Ok(rows) => {
-                let now = now_ms();
-                let lines = rows
-                    .iter()
-                    .map(|row| {
-                        let key = row
-                            .instance_id
-                            .split_once(':')
-                            .map(|(_, k)| k)
-                            .unwrap_or(&row.instance_id);
-                        let ago = crate::status::duration(
-                            now.saturating_sub(row.last_active_at_ms) / 1_000,
-                        );
-                        Line::new(
-                            format!(
-                                "{} {:<24} {} ago · {} entries",
-                                if key == current { "*" } else { " " },
-                                clean_line(key),
-                                ago,
-                                row.frame_entry_count
-                            ),
-                            Tone::Dim,
-                        )
-                    })
-                    .collect();
-                self.print(lines);
-            }
-            Err(e) => self.say(format!("sessions: {e}"), Tone::Error),
         }
     }
 
@@ -572,7 +616,7 @@ impl<W: Write> Ui<W> {
         self.print(lines);
     }
 
-    async fn local_command(&mut self, name: &str, rest: &str) -> bool {
+    async fn local_command(&mut self, name: &str) -> bool {
         match name {
             "exit" | "quit" => self.exit = true,
             "help" => self.help(),
@@ -586,20 +630,20 @@ impl<W: Write> Ui<W> {
                 };
                 self.say(format!("reasoning {state}"), Tone::Dim);
             }
-            "sessions" => self.list_sessions().await,
-            "resume" => {
-                let key = rest.trim();
-                if key.is_empty() {
-                    self.say("usage: /resume KEY (see /sessions)", Tone::Notice);
-                } else {
-                    self.open(key.to_string()).await;
-                    self.say(format!("resumed session {}", clean_line(key)), Tone::Dim);
-                }
+            "clear" if self.writable() => self.mode = Mode::ConfirmDelete,
+            "clear" => {
+                let refusal = self.refusal();
+                self.say(refusal, Tone::Notice);
             }
-            "delete" => self.mode = Mode::ConfirmDelete,
             _ => return false,
         }
         true
+    }
+
+    fn refusal(&self) -> String {
+        self.who
+            .as_ref()
+            .map_or_else(String::new, |w| format!("read-only: {}", w.refusal()))
     }
 
     fn queue_job(&self, job: Job) {
@@ -617,11 +661,25 @@ impl<W: Write> Ui<W> {
         };
         let trimmed = line.trim_start();
         if let Some(command) = trimmed.strip_prefix('/') {
-            let (name, rest) = command.split_once(' ').unwrap_or((command, ""));
-            let local = matches!(name, "delete")
-                || self.command_kind(name) == Some(CommandKind::Ui)
+            let (name, _) = command.split_once(' ').unwrap_or((command, ""));
+            if HIDDEN_COMMANDS.contains(&name) {
+                self.say(
+                    format!(
+                        "/{name} is not available here: each agent keeps one conversation \
+                         per user; /clear empties it"
+                    ),
+                    Tone::Notice,
+                );
+                return;
+            }
+            if !self.writable() && !READ_ONLY_COMMANDS.contains(&name) && name != "clear" {
+                let refusal = self.refusal();
+                self.say(refusal, Tone::Notice);
+                return;
+            }
+            let local = self.command_kind(name) == Some(CommandKind::Ui)
                 || (self.commands.is_empty() && matches!(name, "exit" | "quit" | "help"));
-            if local && self.local_command(name, rest).await {
+            if local && self.local_command(name).await {
                 return;
             }
             match (self.command_kind(name), self.runtime.clone()) {
@@ -640,6 +698,11 @@ impl<W: Write> Ui<W> {
                 }
                 (None, _) => {}
             }
+        }
+        if !self.writable() {
+            let refusal = self.refusal();
+            self.say(refusal, Tone::Notice);
+            return;
         }
         if self.busy() && !queue {
             match session.steer(line.clone()).await {
@@ -697,7 +760,7 @@ impl<W: Write> Ui<W> {
                         ));
                     }
                 } else {
-                    self.say("kept the session", Tone::Dim);
+                    self.say("kept the conversation", Tone::Dim);
                 }
             }
             Action::Submit(line) if matches!(self.mode, Mode::Approve(_)) => {
@@ -957,7 +1020,14 @@ impl<W: Write> Ui<W> {
                 self.say(format!("⟲ compact: {}", clean_line(status)), tone);
                 self.show_status().await;
             }
-            "delete" => self.say("deleted the session", tone),
+            "delete" if !outcome.is_error => self.say(
+                format!(
+                    "cleared {}'s conversation and memory; the agent continues empty",
+                    clean_line(&self.user())
+                ),
+                tone,
+            ),
+            "delete" => self.say(format!("clear: {}", compact_json(&outcome.result)), tone),
             _ => {
                 if !outcome.result.is_null() {
                     let text = match &outcome.result {
@@ -972,10 +1042,6 @@ impl<W: Write> Ui<W> {
                     );
                 }
             }
-        }
-        if let Some(key) = outcome.switch_to {
-            self.open(key.clone()).await;
-            self.say(format!("→ session {}", clean_line(&key)), Tone::Dim);
         }
         self.reload_commands().await;
     }
@@ -1013,6 +1079,7 @@ pub async fn run<W: Write>(
         opts,
         approver,
         template_id: None,
+        who: None,
         session: None,
         commands: Vec::new(),
         pending: VecDeque::new(),

@@ -1,0 +1,501 @@
+//! The command line the `borril` binary accepts.
+
+use clap::{Args, Parser, Subcommand, ValueHint};
+use clap_complete::Shell;
+use std::path::PathBuf;
+
+const LONG_ABOUT: &str = "\
+Run, chat with and inspect Borril agents.
+
+An agent is a definition (a Python or JSON file, or the built-in personal agent) plus a
+user, and it keeps one continuous conversation in a database. Nothing runs between
+invocations unless a borrild daemon or a host application keeps serving that database.";
+
+const EXIT_STATUS: &str = "\
+Exit status of run and of chat with a message:
+  0    the turn completed
+  1    the turn failed
+  2    usage or configuration error
+  3    the turn is suspended awaiting approval; resume it with --approve or --reject
+  130  interrupted";
+
+const FILE_DB: &str = "\
+Unless the agent names its own database or --db is given, a file agent keeps its users in
+STEM.borril.db beside the file, or in $BORRIL_HOME/STEM.borril.db when BORRIL_HOME is set.
+Keep it out of git with a `*.borril.db*` line in .gitignore.";
+
+/// The `borril` command line.
+#[derive(Debug, Parser)]
+#[command(
+    name = "borril",
+    version,
+    about = "Run, chat with and inspect Borril agents",
+    long_about = LONG_ABOUT,
+    after_help = EXIT_STATUS,
+    arg_required_else_help = true
+)]
+pub struct Cli {
+    /// The command to run.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// A `borril` command.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Chat with an agent defined in a file
+    #[command(
+        long_about = "Chat with an agent defined in a file.\n\n\
+            Opens your agent, shows the last exchanges and continues the conversation. When \
+            input is not a terminal, a Python agent runs in the Python SDK's line chat.",
+        after_long_help = FILE_DB
+    )]
+    Repl(ReplArgs),
+    /// Run one turn of an agent defined in a file
+    #[command(
+        long_about = "Run one turn of an agent defined in a file and stream it.\n\n\
+            The message comes from -m or from stdin, and continues the user's conversation.",
+        after_help = EXIT_STATUS,
+        after_long_help = format!("{FILE_DB}\n\n{EXIT_STATUS}")
+    )]
+    Run(RunArgs),
+    /// Talk to the built-in personal agent
+    #[command(
+        long_about = "Talk to the built-in personal agent, which needs no file.\n\n\
+            In a terminal this opens the chat. With -m, piped input or --approve/--reject it \
+            runs one turn and exits.\n\n\
+            It keeps its users in $BORRIL_HOME/chat.db, else $XDG_DATA_HOME/borril/chat.db, \
+            else ~/.local/share/borril/chat.db. A conversation from before --user existed is \
+            under the user `default`: open it with --user default --write.",
+        after_help = EXIT_STATUS
+    )]
+    Chat(ChatArgs),
+    /// Inspect the agents a database holds, without changing anything
+    #[command(
+        subcommand,
+        long_about = "Inspect the agents a database holds, without changing anything.\n\n\
+            The database is read without its lock, so this works while a host serves it."
+    )]
+    Agents(AgentsCommand),
+    /// Check the setup, without showing secrets
+    #[command(
+        long_about = "Check the setup: the Python SDK, the model providers that have \
+            credentials, the database and the sandbox. Credentials are named, never shown. \
+            Exits with 1 when a check fails."
+    )]
+    Doctor(DoctorArgs),
+    /// Print a shell completion script
+    #[command(long_about = "Print a completion script for SHELL to stdout.\n\n\
+            For example: borril completions bash > ~/.local/share/bash-completion/completions/borril")]
+    Completions {
+        /// The shell to complete for.
+        shell: Shell,
+    },
+    /// Serve the chat to a Python host over two pipes
+    #[command(hide = true)]
+    Attach(AttachArgs),
+}
+
+/// Whose agent to open and how.
+#[derive(Debug, Args)]
+pub struct UserArgs {
+    /// The user whose agent to open (default: your login name)
+    #[arg(long, value_name = "ID")]
+    pub user: Option<String>,
+    /// Allow sending to another user's agent
+    #[arg(long)]
+    pub write: bool,
+    /// Keep nothing: run in memory and leave no database
+    #[arg(long, conflicts_with = "db")]
+    pub temp: bool,
+}
+
+/// Flags of `borril chat`.
+#[derive(Debug, Args)]
+pub struct ChatArgs {
+    /// Send MESSAGE as one turn and exit
+    #[arg(short, long, value_name = "MESSAGE", allow_hyphen_values = true)]
+    pub message: Option<String>,
+    /// Whose agent to open.
+    #[command(flatten)]
+    pub who: UserArgs,
+    /// Model as provider/model (default: $BORRIL_MODEL, else anthropic/claude-sonnet-5-5)
+    #[arg(long, value_name = "PROVIDER/MODEL")]
+    pub model: Option<String>,
+    /// Database to keep the conversation in (default: the chat database)
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    pub db: Option<String>,
+    /// One-turn options.
+    #[command(flatten)]
+    pub turn: TurnArgs,
+    /// Display options.
+    #[command(flatten)]
+    pub display: DisplayArgs,
+}
+
+/// Flags of `borril run`.
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// The agent: FILE.py, FILE.py:VARIABLE or FILE.json
+    #[arg(value_name = "FILE", value_hint = ValueHint::FilePath)]
+    pub file: String,
+    /// The message (default: read stdin)
+    #[arg(short, long, value_name = "MESSAGE", allow_hyphen_values = true)]
+    pub message: Option<String>,
+    /// Whose agent to open.
+    #[command(flatten)]
+    pub who: UserArgs,
+    /// Agent options.
+    #[command(flatten)]
+    pub agent: AgentArgs,
+    /// One-turn options.
+    #[command(flatten)]
+    pub turn: TurnArgs,
+    /// Display options.
+    #[command(flatten)]
+    pub display: DisplayArgs,
+}
+
+/// Flags of `borril repl`.
+#[derive(Debug, Args)]
+pub struct ReplArgs {
+    /// The agent: FILE.py, FILE.py:VARIABLE or FILE.json
+    #[arg(value_name = "FILE", value_hint = ValueHint::FilePath)]
+    pub file: String,
+    /// Whose agent to open.
+    #[command(flatten)]
+    pub who: UserArgs,
+    /// Agent options.
+    #[command(flatten)]
+    pub agent: AgentArgs,
+    /// Display options.
+    #[command(flatten)]
+    pub display: DisplayArgs,
+}
+
+/// How to load an agent from a file.
+#[derive(Debug, Args)]
+pub struct AgentArgs {
+    /// The Agent variable in a Python file
+    #[arg(long, value_name = "NAME")]
+    pub agent: Option<String>,
+    /// Model as provider/model, overriding the agent's
+    #[arg(long, value_name = "PROVIDER/MODEL")]
+    pub model: Option<String>,
+    /// Database to keep users in (default: the agent's own, else STEM.borril.db beside the file)
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    pub db: Option<String>,
+    /// Python interpreter (default: $BORRIL_PYTHON, the active virtual environment, or python3)
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::ExecutablePath)]
+    pub python: Option<PathBuf>,
+}
+
+/// Options of a single turn.
+#[derive(Debug, Args)]
+pub struct TurnArgs {
+    /// Print the result as one JSON object
+    #[arg(long)]
+    pub json: bool,
+    /// Approve the agent's suspended tool call instead of sending a message
+    #[arg(long, conflicts_with_all = ["reject", "message"])]
+    pub approve: bool,
+    /// Reject the agent's suspended tool call, telling the model why
+    #[arg(
+        long,
+        value_name = "REASON",
+        allow_hyphen_values = true,
+        conflicts_with = "message"
+    )]
+    pub reject: Option<String>,
+    /// Print the turn's tokens and cost to stderr
+    #[arg(long)]
+    pub usage: bool,
+}
+
+/// What the output shows.
+#[derive(Debug, Args)]
+pub struct DisplayArgs {
+    /// Hide the model's reasoning
+    #[arg(long)]
+    pub no_reasoning: bool,
+    /// Hide tool calls
+    #[arg(long)]
+    pub no_tools: bool,
+}
+
+/// A `borril agents` command.
+#[derive(Debug, Subcommand)]
+pub enum AgentsCommand {
+    /// List the agents in a database, most recently active first
+    #[command(
+        long_about = "List the agents in a database, most recently active first: \
+            each agent and user with its status, last activity, log size, cost and any \
+            approval it waits for.\n\n\
+            With FILE, reads that file's database and lists its agent; otherwise reads \
+            --db, else the chat database."
+    )]
+    List(ListArgs),
+    /// Show one agent's status, usage and pending approval
+    Show(AgentRef),
+    /// Print an agent's recent conversation
+    History(HistoryArgs),
+}
+
+/// Where `borril agents` reads.
+#[derive(Debug, Args)]
+pub struct Source {
+    /// Database to read (default: FILE's, else the chat database)
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    pub db: Option<String>,
+    /// Python interpreter to load a Python FILE with
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::ExecutablePath)]
+    pub python: Option<PathBuf>,
+    /// Print JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Flags of `borril agents list`.
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// An agent file to list the agent of
+    #[arg(value_name = "FILE", value_hint = ValueHint::FilePath)]
+    pub file: Option<String>,
+    /// Where to read.
+    #[command(flatten)]
+    pub source: Source,
+}
+
+/// One agent: a file or an agent name, and a user.
+#[derive(Debug, Args)]
+pub struct AgentRef {
+    /// The agent: FILE.py, FILE.py:VARIABLE, FILE.json, or an agent name such as `chat`
+    #[arg(value_name = "FILE|NAME")]
+    pub agent: String,
+    /// The user (default: your login name)
+    #[arg(long, value_name = "ID")]
+    pub user: Option<String>,
+    /// Where to read.
+    #[command(flatten)]
+    pub source: Source,
+}
+
+/// Flags of `borril agents history`.
+#[derive(Debug, Args)]
+pub struct HistoryArgs {
+    /// Which agent.
+    #[command(flatten)]
+    pub agent: AgentRef,
+    /// How many recent exchanges to print
+    #[arg(short = 'n', long = "last", value_name = "N", default_value_t = 10)]
+    pub last: usize,
+}
+
+/// Flags of `borril doctor`.
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Print the report as JSON
+    #[arg(long)]
+    pub json: bool,
+    /// Python interpreter to check
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::ExecutablePath)]
+    pub python: Option<PathBuf>,
+    /// Database path to check (default: the chat database)
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    pub db: Option<String>,
+}
+
+/// Flags of the hidden `borril attach`.
+#[derive(Debug, Args)]
+pub struct AttachArgs {
+    /// Descriptor the host writes protocol frames to
+    #[arg(long, value_name = "FD")]
+    pub wire_in: i32,
+    /// Descriptor the host reads protocol frames from
+    #[arg(long, value_name = "FD")]
+    pub wire_out: i32,
+    /// What the banner calls the agent
+    #[arg(
+        long,
+        value_name = "LABEL",
+        default_value = "agent",
+        allow_hyphen_values = true
+    )]
+    pub label: String,
+    /// Display options.
+    #[command(flatten)]
+    pub display: DisplayArgs,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use clap::error::ErrorKind;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("borril").chain(args.iter().copied()))
+    }
+
+    fn kind(args: &[&str]) -> ErrorKind {
+        parse(args).unwrap_err().kind()
+    }
+
+    #[test]
+    fn the_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_stray_word_never_becomes_a_message() {
+        assert_eq!(kind(&["chat", "list"]), ErrorKind::UnknownArgument);
+        assert_eq!(
+            kind(&["chat", "hello", "there"]),
+            ErrorKind::UnknownArgument
+        );
+        assert_eq!(
+            kind(&["run", "agent.py", "hello"]),
+            ErrorKind::UnknownArgument
+        );
+        assert_eq!(kind(&["list"]), ErrorKind::InvalidSubcommand);
+    }
+
+    #[test]
+    fn messages_come_from_the_message_flag() {
+        let Command::Chat(chat) = parse(&["chat", "-m", "-5 degrees?"]).unwrap().command else {
+            panic!("not chat");
+        };
+        assert_eq!(chat.message.as_deref(), Some("-5 degrees?"));
+        assert_eq!(chat.who.user, None);
+        let Command::Run(run) = parse(&["run", "a.py:bot", "--message=hi", "--json"])
+            .unwrap()
+            .command
+        else {
+            panic!("not run");
+        };
+        assert_eq!(run.file, "a.py:bot");
+        assert_eq!(run.message.as_deref(), Some("hi"));
+        assert!(run.turn.json);
+    }
+
+    #[test]
+    fn user_write_and_temp_replace_session() {
+        let Command::Repl(repl) = parse(&["repl", "a.py", "--user", "bob", "--write"])
+            .unwrap()
+            .command
+        else {
+            panic!("not repl");
+        };
+        assert_eq!(repl.who.user.as_deref(), Some("bob"));
+        assert!(repl.who.write && !repl.who.temp);
+        let Command::Chat(chat) = parse(&["chat", "--temp"]).unwrap().command else {
+            panic!("not chat");
+        };
+        assert!(chat.who.temp);
+        assert_eq!(
+            kind(&["repl", "a.py", "--session", "s"]),
+            ErrorKind::UnknownArgument
+        );
+        assert_eq!(
+            kind(&["run", "a.py", "--temp", "--db", "x.db"]),
+            ErrorKind::ArgumentConflict
+        );
+        assert_eq!(
+            kind(&["chat", "--temp", "--db", "x.db"]),
+            ErrorKind::ArgumentConflict
+        );
+    }
+
+    #[test]
+    fn agents_commands_only_read() {
+        let Command::Agents(AgentsCommand::List(list)) =
+            parse(&["agents", "list", "coach.py", "--json"])
+                .unwrap()
+                .command
+        else {
+            panic!("not agents list");
+        };
+        assert_eq!(list.file.as_deref(), Some("coach.py"));
+        assert!(list.source.json);
+        let Command::Agents(AgentsCommand::History(history)) =
+            parse(&["agents", "history", "chat", "--user", "ada", "-n", "3"])
+                .unwrap()
+                .command
+        else {
+            panic!("not agents history");
+        };
+        assert_eq!(history.agent.agent, "chat");
+        assert_eq!(history.agent.user.as_deref(), Some("ada"));
+        assert_eq!(history.last, 3);
+        assert_eq!(
+            kind(&["agents", "delete", "chat"]),
+            ErrorKind::InvalidSubcommand
+        );
+        assert_eq!(
+            kind(&["agents", "show", "chat", "--write"]),
+            ErrorKind::UnknownArgument
+        );
+        assert_eq!(
+            kind(&["agents", "show"]),
+            ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn flags_belong_to_their_command() {
+        assert_eq!(kind(&["doctor", "--approve"]), ErrorKind::UnknownArgument);
+        assert_eq!(
+            kind(&["repl", "a.py", "-m", "hi"]),
+            ErrorKind::UnknownArgument
+        );
+        assert_eq!(kind(&["chat", "--agent", "x"]), ErrorKind::UnknownArgument);
+        assert_eq!(
+            kind(&["chat", "--wire-in", "3"]),
+            ErrorKind::UnknownArgument
+        );
+        assert_eq!(
+            kind(&["run", "a.py", "-m", "hi", "--approve"]),
+            ErrorKind::ArgumentConflict
+        );
+        assert_eq!(
+            kind(&["chat", "--approve", "--reject", "no"]),
+            ErrorKind::ArgumentConflict
+        );
+        assert_eq!(kind(&["run"]), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn the_top_level_help_leads_with_file_agents() {
+        let help = Cli::command().render_long_help().to_string();
+        let repl = help.find("  repl").unwrap();
+        let run = help.find("  run").unwrap();
+        let chat = help.find("  chat").unwrap();
+        assert!(repl < run && run < chat, "{help}");
+        assert!(!help.contains("chat.db"), "{help}");
+        assert!(help.contains("definition"), "{help}");
+    }
+
+    #[test]
+    fn attach_takes_what_the_python_host_sends() {
+        let Command::Attach(attach) = parse(&[
+            "attach",
+            "--wire-in",
+            "5",
+            "--wire-out",
+            "6",
+            "--label",
+            "-odd",
+            "--no-tools",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("not attach");
+        };
+        assert_eq!((attach.wire_in, attach.wire_out), (5, 6));
+        assert_eq!(attach.label, "-odd");
+        assert!(attach.display.no_tools);
+        let help = Cli::command().render_help().to_string();
+        assert!(!help.contains("attach"), "{help}");
+    }
+}

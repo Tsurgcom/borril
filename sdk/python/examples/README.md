@@ -14,33 +14,31 @@ uv run --project sdk/python sdk/python/examples/00_minimal_agent.py
 
 Without credentials for the selected provider it runs offline: `ProviderSpec.scripted` registers a model that plays back fixed replies, and the tools, session and streaming are real. The same provider runs your own agents in tests. Set the provider's key, or `BORRIL_MODEL` and its key, to talk to a real model.
 
-To chat with the same agent yourself, pass `--repl`, which calls `agent.repl()`. You can also open a REPL on any file that defines a module-level `Agent`, without changing the file:
+To chat with the same agent yourself, pass `--repl`, which calls `agent.repl()`. You can also open a REPL on any file that defines a module-level `Agent`, without changing the file, with the native `borril` binary (`cargo build --bin borril` in this repository):
 
 ```sh
 ANTHROPIC_API_KEY=... uv run --project sdk/python sdk/python/examples/00_minimal_agent.py --repl
-ANTHROPIC_API_KEY=... uv run --project sdk/python python -m borril repl sdk/python/examples/00_minimal_agent.py
+ANTHROPIC_API_KEY=... borril repl sdk/python/examples/00_minimal_agent.py
 ```
 
 Type `/help` in the REPL for its commands. `/model provider/model` switches models and keeps the conversation, and `/history` shows it. Ctrl-C interrupts a turn, and Ctrl-D exits.
 
 ## The `borril` command
 
-Installing the SDK also installs a `borril` command; `python -m borril` is the same. `borril doctor` shows the SDK and daemon versions, where `borrild` was found, which providers have credentials (variable names only, never values), whether bubblewrap is available for the sandbox plugin, and the database that `run` would use. It exits with 1 when a check fails. Add `--json` for machine output.
+`borril` is a native binary built from this repository (`cargo build --bin borril --bin borrild`); the Python SDK does not install a command. `borril --help` and `borril COMMAND --help` describe each command, and `borril completions SHELL` prints a completion script.
+
+`borril doctor` shows whether the Python SDK is importable, which providers have credentials (variable names only, never values), the database `chat` uses or the one given with `--db`, and whether bubblewrap is available for the sandbox plugin. It exits with 1 when a check fails. Add `--json` for machine output.
+
+`borril run` sends one message to the `Agent` defined in a file and streams the turn. The message comes from `-m` or from stdin; any other word is a usage error, so a typo never reaches the agent. Each run continues your agent's one conversation, stored in `00_minimal_agent.borril.db` beside the file unless the agent names a database or you pass `--db`; `--user ID` opens another user's agent (sending to it needs `--write`), and `--temp` keeps nothing. `borril agents list FILE` and `borril agents history FILE` show what is stored without changing it. `--model` overrides the agent's model, `--agent` picks one of several agents in the file, `--usage` prints the turn's tokens and cost, and `--json` prints the result as a JSON object.
 
 ```sh
-uv run --project sdk/python borril doctor
+ANTHROPIC_API_KEY=... borril run sdk/python/examples/00_minimal_agent.py \
+    -m "Where should I picnic this weekend?"
+echo "And what should I bring?" | ANTHROPIC_API_KEY=... borril run \
+    sdk/python/examples/00_minimal_agent.py --json
 ```
 
-`borril run` sends one message to the `Agent` defined in a file and streams the turn. The message comes from the argument or from stdin. The same `--session` and `--db` continue the conversation across runs. `--model` overrides the agent's model, `--agent` picks one of several agents in the file, and `--json` prints the final reply as a JSON object.
-
-```sh
-ANTHROPIC_API_KEY=... uv run --project sdk/python borril run sdk/python/examples/00_minimal_agent.py \
-    "Where should I picnic this weekend?" --session me --db borril.db
-ANTHROPIC_API_KEY=... uv run --project sdk/python borril run sdk/python/examples/00_minimal_agent.py \
-    "And what should I bring?" --session me --db borril.db --json
-```
-
-`borril run` exits with 0 when the turn completed, 1 when it failed, 2 on a usage or configuration error, 3 when it is suspended awaiting approval or input, and 130 when interrupted. Resolve a suspended turn with `--approve` or `--reject REASON` in place of the message.
+`borril run` exits with 0 when the turn completed, 1 when it failed, 2 on a usage or configuration error, 3 when it is suspended awaiting approval, and 130 when interrupted. Resolve a suspended turn with `--approve` or `--reject REASON` in place of the message.
 
 ## Release notes: tools and a skill
 

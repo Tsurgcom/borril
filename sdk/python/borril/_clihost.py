@@ -11,12 +11,16 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
+
+from .agent import Agent, _slugify
 
 HANDSHAKE_VERSION = 1
 
@@ -26,6 +30,125 @@ _NATIVE_MAGIC = (
     b"\xca\xfe\xba\xbe",
     b"\xfe\xed\xfa\xcf",
 )
+
+
+class _UsageError(Exception):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+@dataclasses.dataclass
+class _Loaded:
+    agent: Agent
+    name: str
+    path: Path
+
+
+def _find_agent(target: str, name: Optional[str] = None) -> _Loaded:
+    path_text, _, attr = target.partition(":")
+    if name and attr and name != attr:
+        raise _UsageError(f"{target} and --agent {name} name different agents")
+    attr = attr or name or ""
+    path = Path(path_text).resolve()
+    if not path.is_file():
+        raise _UsageError(f"no such file: {path_text}")
+    sys.path.insert(0, str(path.parent))
+    try:
+        namespace = runpy.run_path(str(path), run_name="__borril_repl__")
+    except FileNotFoundError as err:
+        raise _UsageError(f"{path_text} failed to load: {err}") from err
+    except Exception as err:
+        raise _UsageError(
+            f"{path_text} failed to load: {type(err).__name__}: {err}"
+        ) from err
+    if attr:
+        found = namespace.get(attr)
+        if not isinstance(found, Agent):
+            raise _UsageError(f"{attr!r} in {path_text} is not an Agent")
+        return _Loaded(found, attr, path)
+    agents = {k: v for k, v in namespace.items() if isinstance(v, Agent)}
+    if len(agents) == 1:
+        ((found_name, agent),) = agents.items()
+        return _Loaded(agent, found_name, path)
+    if not agents:
+        raise _UsageError(
+            f"{path_text} defines no module-level Agent; "
+            "create one at the top level, e.g. `agent = Agent(...)`"
+        )
+    names = ", ".join(sorted(agents))
+    raise _UsageError(
+        f"{path_text} defines several agents ({names}); "
+        f"pick one with --agent NAME or {path_text}:<name>"
+    )
+
+
+def _resolve_db(flag: Optional[str]) -> tuple[Optional[str], str]:
+    if flag:
+        return flag, "--db"
+    env = os.environ.get("BORRIL_DB", "").strip()
+    if env:
+        return env, "BORRIL_DB"
+    return None, "agent"
+
+
+def _check_db_path(db: str) -> Optional[str]:
+    if db == ":memory:":
+        return None
+    parent = Path(db).expanduser().resolve().parent
+    if not parent.is_dir():
+        return f"the directory for database {db} does not exist; create {parent}"
+    if not os.access(parent, os.W_OK):
+        return f"the directory for database {db} is not writable: {parent}"
+    return None
+
+
+def _default_user() -> Optional[str]:
+    for name in ("USER", "LOGNAME"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return None
+
+
+def _prepare(
+    loaded: _Loaded,
+    *,
+    db: Optional[str],
+    model: Optional[str],
+    default_db: Optional[str] = None,
+) -> Optional[str]:
+    agent = loaded.agent
+    if not agent._named:
+        agent.template_id = _slugify(f"{loaded.path.stem}_{loaded.name}")
+    if model:
+        if "/" not in model:
+            raise _UsageError(f"--model must be provider/model, got {model!r}")
+        agent.model = model
+    client = agent.client
+    managed = agent._owns_client and client._managed_bin is not None
+    resolved, source = _resolve_db(db)
+    if resolved is not None and not (managed and client._managed_stdio):
+        if source == "--db":
+            raise _UsageError(
+                "--db needs an Agent that starts its own daemon; "
+                "this one connects to a running daemon, which owns its database"
+            )
+        resolved = None
+    if (
+        resolved is None
+        and default_db
+        and managed
+        and client._managed_stdio
+        and client._managed_db in (None, ":memory:")
+    ):
+        resolved = default_db
+    if resolved is not None:
+        problem = _check_db_path(resolved)
+        if problem:
+            raise _UsageError(f"{problem}")
+        client._managed_db = resolved
+    return client._managed_db if managed else None
 
 
 def _write_line(fd: int, payload: dict[str, Any]) -> None:
@@ -44,7 +167,7 @@ def _is_native(path: Path) -> bool:
 
 
 def find_cli_bin() -> Optional[Path]:
-    """Finds the native `borril` binary, never the Python console script.
+    """Finds the native `borril` binary, never a script of that name.
 
     Looks at `BORRIL_CLI_BIN`, then next to the `borrild` binary the SDK would use,
     then at each `borril` on `PATH` that is a native executable.
@@ -135,8 +258,39 @@ def _take_stdio() -> tuple[int, int]:
     return read_fd, write_fd
 
 
+def _line_repl(args: argparse.Namespace) -> int:
+    session = args.session or _default_user()
+    if not session:
+        sys.stderr.write(
+            "borril: cannot tell your login name from $USER or $LOGNAME; "
+            "pass --user ID\n"
+        )
+        return 2
+    try:
+        loaded = _find_agent(args.target, args.agent)
+        _prepare(loaded, db=args.db, model=args.model, default_db=args.default_db)
+    except _UsageError as err:
+        sys.stderr.write(f"borril: {err.message}\n")
+        return 2
+    try:
+        loaded.agent.repl(
+            session=session,
+            reasoning=not args.no_reasoning,
+            tools=not args.no_tools,
+        )
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Loads the agent file named on the command line and serves it to the interface.
+
+    With `--line-repl` it runs the agent's plain `input()` chat in this process
+    instead, for the interface's `repl` when input is not a terminal. With
+    `--describe` it prints the agent's template and database as JSON and exits.
+    Without `--session`, the agent opens for the login name in `USER` or
+    `LOGNAME`.
 
     Args:
         argv: Arguments without the program name.
@@ -144,26 +298,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     Returns:
         The exit status: 0 after a clean disconnect, 2 when the agent cannot be loaded.
     """
-    read_fd, write_fd = _take_stdio()
     parser = argparse.ArgumentParser(prog="borril._clihost")
     parser.add_argument("target")
     parser.add_argument("--agent")
     parser.add_argument("--model")
     parser.add_argument("--db")
+    parser.add_argument("--default-db")
     parser.add_argument("--session")
+    parser.add_argument("--line-repl", action="store_true")
+    parser.add_argument("--describe", action="store_true")
+    parser.add_argument("--no-reasoning", action="store_true")
+    parser.add_argument("--no-tools", action="store_true")
+    if argv is None:
+        argv = sys.argv[1:]
+    if "--line-repl" in argv:
+        return _line_repl(parser.parse_args(argv))
+    read_fd, write_fd = _take_stdio()
     args = parser.parse_args(argv)
-    from .cli import UsageError, _find_agent, _prepare
-
     try:
         loaded = _find_agent(args.target, args.agent)
-        _prepare(loaded, db=args.db, model=args.model)
-    except UsageError as err:
-        _write_line(write_fd, {"error": err.message.removeprefix("borril: ")})
+        db = _prepare(loaded, db=args.db, model=args.model, default_db=args.default_db)
+    except _UsageError as err:
+        _write_line(write_fd, {"error": err.message})
         return 2
     except Exception as err:
         _write_line(write_fd, {"error": f"{type(err).__name__}: {err}"})
         return 2
-    hello = handshake(loaded.agent, args.session)
+    if args.describe:
+        _write_line(write_fd, {"template_id": loaded.agent.template_id, "db": db})
+        return 0
+    hello = handshake(loaded.agent, args.session or _default_user())
     _write_line(write_fd, hello)
     if "error" in hello:
         return 2

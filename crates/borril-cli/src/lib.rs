@@ -6,8 +6,12 @@
 //! Python at all.
 
 pub mod agent_file;
+pub mod agents;
+pub mod cli;
 pub mod editor;
+pub mod history;
 pub mod host;
+pub mod identity;
 pub mod sanitize;
 pub mod screen;
 pub mod status;

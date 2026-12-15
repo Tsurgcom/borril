@@ -14,10 +14,11 @@ from typing import Optional
 from unittest import mock
 
 from test_borril_uds_e2e import BORRILD_BIN
+from test_native_cli import CLI_BIN
 from test_terminal_and_repl import _anthropic_text, _anthropic_tool_use, _ThreadedMock
 
 from borril import Agent
-from borril.cli import UsageError, _Loaded, _prepare
+from borril._clihost import _Loaded, _prepare, _UsageError
 
 SDK_ROOT = Path(__file__).resolve().parents[1]
 FAKE_KEY = "sk-ant-doctor-test-6f1c2e9a7b"
@@ -51,9 +52,11 @@ def _env(**extra: str) -> dict[str, str]:
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.endswith("_API_KEY") and k not in ("BORRIL_DB", "BORRILD_BIN")
+        if not k.endswith("_API_KEY")
+        and k not in ("BORRIL_DB", "BORRILD_BIN", "BORRIL_MODEL")
     }
     env["BORRILD_BIN"] = str(BORRILD_BIN)
+    env["BORRIL_PYTHON"] = sys.executable
     env["NO_COLOR"] = "1"
     env.update(extra)
     return env
@@ -63,7 +66,7 @@ def _borril(
     *args: str, env: dict[str, str], stdin: Optional[str] = None
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "borril", *args],
+        [str(CLI_BIN), *args],
         input=stdin,
         stdin=None if stdin is not None else subprocess.DEVNULL,
         capture_output=True,
@@ -74,6 +77,50 @@ def _borril(
     )
 
 
+_NEEDS_CLI = unittest.skipIf(
+    CLI_BIN is None, "build the native CLI: cargo build --bin borril"
+)
+
+
+@_NEEDS_CLI
+class TestCommandLine(unittest.TestCase):
+    def test_stray_words_are_usage_errors_and_reach_no_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _env(BORRIL_HOME=tmp)
+            for args in (["chat", "list"], ["chat", "hello"], ["run", "a.py", "hi"]):
+                with self.subTest(args=args):
+                    result = _borril(*args, env=env)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("unexpected argument", result.stderr)
+            self.assertFalse((Path(tmp) / "chat.db").exists())
+
+    def test_flags_belong_to_their_command(self) -> None:
+        result = _borril("doctor", "--approve", env=_env())
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--approve", result.stderr)
+
+    def test_help_and_completions(self) -> None:
+        top = _borril("--help", env=_env())
+        self.assertEqual(top.returncode, 0)
+        for command in ("chat", "run", "repl", "doctor", "completions"):
+            self.assertIn(command, top.stdout)
+        self.assertNotIn("attach", top.stdout)
+        self.assertIn("3    the turn is suspended", top.stdout)
+        run_help = _borril("run", "--help", env=_env())
+        self.assertIn("--message", run_help.stdout)
+        bash = _borril("completions", "bash", env=_env())
+        self.assertEqual(bash.returncode, 0)
+        self.assertIn("_borril", bash.stdout)
+
+    def test_the_sdk_installs_no_borril_command(self) -> None:
+        self.assertFalse((Path(sys.executable).parent / "borril").exists())
+        module = subprocess.run(
+            [sys.executable, "-m", "borril"], capture_output=True, text=True
+        )
+        self.assertNotEqual(module.returncode, 0)
+
+
+@_NEEDS_CLI
 class TestDoctor(unittest.TestCase):
     def test_text_output_shows_configuration_without_secrets(self) -> None:
         result = _borril("doctor", env=_env(ANTHROPIC_API_KEY=FAKE_KEY))
@@ -81,14 +128,13 @@ class TestDoctor(unittest.TestCase):
         self.assertNotIn(FAKE_KEY, result.stdout + result.stderr)
         self.assertIn("ANTHROPIC_API_KEY=set", result.stdout)
         self.assertIn("OPENAI_API_KEY=unset", result.stdout)
-        self.assertIn(f"borrild   {BORRILD_BIN} (via BORRILD_BIN)", result.stdout)
-        self.assertRegex(result.stdout, r"daemon    \S+ \(protocol 0\.3\)")
+        self.assertIn("borril SDK protocol 0.3", result.stdout)
 
     def test_json_shape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = str(Path(tmp) / "agent.db")
             result = _borril(
-                "doctor", "--json", env=_env(ANTHROPIC_API_KEY=FAKE_KEY, BORRIL_DB=db)
+                "doctor", "--json", "--db", db, env=_env(ANTHROPIC_API_KEY=FAKE_KEY)
             )
             self.assertFalse(Path(db).exists())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -97,10 +143,9 @@ class TestDoctor(unittest.TestCase):
         self.assertEqual(
             set(report),
             {
-                "sdk",
+                "version",
+                "protocol_version",
                 "python",
-                "borrild",
-                "daemon",
                 "providers",
                 "db",
                 "sandbox",
@@ -109,12 +154,9 @@ class TestDoctor(unittest.TestCase):
             },
         )
         self.assertTrue(report["ok"])
-        self.assertEqual(report["sdk"]["protocol_version"], "0.3")
-        self.assertEqual(report["borrild"]["source"], "BORRILD_BIN")
-        self.assertEqual(report["borrild"]["path"], str(BORRILD_BIN))
-        self.assertEqual(report["borrild"]["protocol_version"], "0.3")
-        self.assertEqual(report["db"], {"path": db, "source": "BORRIL_DB"})
-        self.assertEqual(set(report["sandbox"]), {"path", "version", "usable"})
+        self.assertEqual(report["protocol_version"], "0.3")
+        self.assertEqual(report["python"]["sdk_protocol_version"], "0.3")
+        self.assertEqual(report["db"], {"path": db, "source": "--db"})
         providers = {p["id"]: p for p in report["providers"]}
         self.assertTrue(providers["anthropic"]["registered"])
         self.assertEqual(
@@ -133,31 +175,15 @@ class TestDoctor(unittest.TestCase):
             db = str(Path(tmp) / f"{FAKE_KEY}.db")
             env = _env(
                 ANTHROPIC_API_KEY=FAKE_KEY,
-                BORRIL_DB=db,
                 ANSIBLE_HOST_KEY_CHECKING="false",
                 GIT_AUTHOR_NAME="borrild",
             )
-            result = _borril("doctor", "--json", env=env)
+            result = _borril("doctor", "--json", "--db", db, env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn(FAKE_KEY, result.stdout + result.stderr)
         report = json.loads(result.stdout)
         self.assertIs(report["ok"], True)
-        self.assertEqual(report["borrild"]["path"], str(BORRILD_BIN))
         self.assertEqual(report["db"]["path"], str(Path(tmp) / "***.db"))
-
-    def test_missing_daemon_fails_with_a_fix(self) -> None:
-        env = _env(BORRILD_BIN="/nonexistent/borrild")
-        result = _borril("doctor", "--json", env=env)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        report = json.loads(result.stdout)
-        self.assertFalse(report["ok"])
-        failed = [c for c in report["checks"] if c["status"] == "fail"]
-        self.assertEqual([c["name"] for c in failed], ["borrild"])
-        self.assertIn("BORRILD_BIN points to /nonexistent/borrild", failed[0]["detail"])
-
-        text = _borril("doctor", env=env)
-        self.assertEqual(text.returncode, 1)
-        self.assertIn("fail  borrild: BORRILD_BIN points to", text.stdout)
 
     def test_unwritable_db_directory_fails(self) -> None:
         result = _borril("doctor", "--db", "/nonexistent/dir/agent.db", env=_env())
@@ -165,6 +191,7 @@ class TestDoctor(unittest.TestCase):
         self.assertIn("fail  db: the directory for database", result.stdout)
 
 
+@_NEEDS_CLI
 class TestRun(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -180,33 +207,121 @@ class TestRun(unittest.TestCase):
         return mock
 
     def _run(
-        self, mock: Optional[_ThreadedMock], *args: str, stdin: Optional[str] = None
+        self,
+        mock: Optional[_ThreadedMock],
+        *args: str,
+        stdin: Optional[str] = None,
+        **extra: str,
     ) -> subprocess.CompletedProcess[str]:
         url = mock.server.base_url if mock else "http://127.0.0.1:9"
         return _borril(
-            "run", str(self.agent_file), *args, env=_env(MOCK_URL=url), stdin=stdin
+            "run",
+            str(self.agent_file),
+            *args,
+            env=_env(MOCK_URL=url, **extra),
+            stdin=stdin,
         )
+
+    def test_another_users_agent_needs_write(self) -> None:
+        mock = self._mock([_anthropic_text("Hi Bob.")])
+        refused = self._run(mock, "-m", "hi", "--user", "bob", USER="ada")
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("pass --write", refused.stderr)
+        self.assertEqual(mock.server.seen_bodies, [])
+        own = self._run(mock, "-m", "hi", "--user", "bob", "--write", USER="ada")
+        self.assertEqual(own.returncode, 0, own.stderr)
+        self.assertEqual(own.stdout, "Hi Bob.\n")
+
+    def test_the_database_sits_beside_the_file_or_under_borril_home(self) -> None:
+        mock = self._mock([_anthropic_text(t) for t in ("A.", "B.", "C.", "D.")])
+        beside = self.dir / "notes_agent.borril.db"
+        first = self._run(mock, "-m", "hi")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue(beside.is_file())
+        self.assertIn(f"created {beside}", first.stderr)
+        self.assertIn("*.borril.db*", first.stderr)
+        again = self._run(mock, "-m", "hi again")
+        self.assertNotIn("created", again.stderr)
+        self.assertIn("hi", json.dumps(mock.server.seen_bodies[1]))
+
+        home = self.dir / "home"
+        moved = self._run(mock, "-m", "hi", BORRIL_HOME=str(home))
+        self.assertEqual(moved.returncode, 0, moved.stderr)
+        self.assertTrue((home / "notes_agent.borril.db").is_file())
+
+        beside.unlink()
+        for leftover in self.dir.glob("notes_agent.borril.db*"):
+            if leftover.is_file():
+                leftover.unlink()
+        temp = self._run(mock, "-m", "hi", "--temp", "--user", "x")
+        self.assertEqual(temp.returncode, 0, temp.stderr)
+        self.assertEqual(list(self.dir.glob("*.borril.db*")), [])
+
+    def test_agents_reads_what_run_stored(self) -> None:
+        mock = self._mock([_anthropic_text("Noted: Miso.")])
+        stored = self._run(mock, "-m", "My cat is Miso.", USER="ada")
+        self.assertEqual(stored.returncode, 0, stored.stderr)
+        env = _env(MOCK_URL=mock.server.base_url, USER="ada")
+        listed = _borril("agents", "list", str(self.agent_file), "--json", env=env)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        rows = json.loads(listed.stdout)
+        self.assertEqual(
+            [(r["agent"], r["user"]) for r in rows], [("notes_agent_agent", "ada")]
+        )
+        table = _borril("agents", "list", str(self.agent_file), env=env)
+        self.assertIn("notes_agent_agent", table.stdout)
+        history = _borril("agents", "history", str(self.agent_file), env=env)
+        self.assertEqual(history.returncode, 0, history.stderr)
+        self.assertIn("you: My cat is Miso.", history.stdout)
+        self.assertIn("agent: Noted: Miso.", history.stdout)
+        show = _borril(
+            "agents",
+            "show",
+            "notes_agent_agent",
+            "--db",
+            str(self.dir / "notes_agent.borril.db"),
+            env=env,
+        )
+        self.assertEqual(show.returncode, 0, show.stderr)
+        self.assertIn("user      ada", show.stdout)
+        missing = _borril(
+            "agents", "show", str(self.agent_file), "--user", "zed", env=env
+        )
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("no agent", missing.stderr)
 
     def test_completed_turn_streams_and_exits_zero(self) -> None:
         mock = self._mock([_anthropic_text("Paris.")])
-        result = self._run(mock, "Best picnic city?")
+        result = self._run(mock, "-m", "Best picnic city?")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "Paris.\n")
+
+    def test_usage_prints_tokens_and_cost_to_stderr(self) -> None:
+        mock = self._mock([_anthropic_text("Paris.")])
+        result = self._run(mock, "-m", "Best picnic city?", "--usage")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "Paris.\n")
+        self.assertRegex(result.stderr, r"in 70 out \d+ .* \$\d")
 
     def test_json_prints_the_final_reply(self) -> None:
         mock = self._mock([_anthropic_text("Paris.")])
         result = self._run(
-            mock, "--json", "--session", "s1", "--db", self.db, stdin="Best city?"
+            mock,
+            "--json",
+            "--write",
+            "--user",
+            "s1",
+            "--db",
+            self.db,
+            stdin="Best city?",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         reply = json.loads(result.stdout)
         self.assertEqual(reply["status"], "completed")
         self.assertEqual(reply["text"], "Paris.")
-        self.assertEqual(reply["session"], "s1")
+        self.assertEqual(reply["user"], "s1")
         self.assertEqual(reply["template_id"], "notes_agent_agent")
         self.assertEqual(reply["instance_id"], "notes_agent_agent:s1")
-        self.assertEqual(reply["model"], "anthropic_mock/claude-sonnet-4-5")
-        self.assertEqual(reply["db"], self.db)
         self.assertEqual(reply["usage"]["input_tokens"], 70)
         self.assertTrue(reply["turn_id"])
         self.assertIn("Best city?", json.dumps(mock.server.seen_bodies[0]))
@@ -221,7 +336,7 @@ class TestRun(unittest.TestCase):
                 )
             ]
         )
-        result = self._run(mock, "hi", "--json")
+        result = self._run(mock, "-m", "hi", "--json")
         self.assertEqual(result.returncode, 1, result.stderr)
         reply = json.loads(result.stdout)
         self.assertEqual(reply["status"], "failed")
@@ -235,13 +350,14 @@ class TestRun(unittest.TestCase):
                 _anthropic_text("Deleted taxes."),
             ]
         )
-        session = ["--session", "s", "--db", self.db]
-        result = self._run(mock, "delete taxes", *session)
+        session = ["--write", "--user", "s", "--db", self.db]
+        result = self._run(mock, "-m", "delete taxes", *session)
         self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn('⏸ Allow delete_note(title="taxes")?', result.stdout)
+        self.assertIn("⏸ ", result.stderr)
+        self.assertIn("delete_note", result.stderr)
         self.assertIn("resume it with --approve or --reject", result.stderr)
 
-        again = self._run(mock, "hello?", *session, "--json")
+        again = self._run(mock, "-m", "hello?", *session, "--json")
         self.assertEqual(again.returncode, 3, again.stderr)
         pending = json.loads(again.stdout)
         self.assertEqual(pending["status"], "suspended")
@@ -249,19 +365,18 @@ class TestRun(unittest.TestCase):
         self.assertEqual(pending["payload"]["tool_name"], "delete_note")
         self.assertEqual(len(mock.server.seen_bodies), 1)
 
-        both = self._run(mock, "hello?", *session, "--approve")
+        both = self._run(mock, "-m", "hello?", *session, "--approve")
         self.assertEqual(both.returncode, 2)
-        self.assertIn("either MESSAGE or --approve", both.stderr)
+        self.assertIn("cannot be used with", both.stderr)
 
         approved = self._run(mock, *session, "--approve")
         self.assertEqual(approved.returncode, 0, approved.stderr)
-        self.assertIn('  ← {"deleted": "taxes"}', approved.stdout)
         self.assertIn("Deleted taxes.", approved.stdout)
         self.assertNotIn("hello?", json.dumps(mock.server.seen_bodies))
 
         nothing = self._run(mock, *session, "--reject", "no")
         self.assertEqual(nothing.returncode, 2)
-        self.assertIn("nothing awaiting a decision", nothing.stderr)
+        self.assertIn("has no suspended turn", nothing.stderr)
 
     def test_interrupt_cancels_the_turn_and_exits_130(self) -> None:
         for whole_group in (False, True):
@@ -276,7 +391,7 @@ class TestRun(unittest.TestCase):
         self.addCleanup(listener.close)
         port = listener.getsockname()[1]
         proc = subprocess.Popen(
-            [sys.executable, "-m", "borril", "run", str(self.agent_file), "hi"]
+            [str(CLI_BIN), "run", str(self.agent_file), "-m", "hi"]
             + ["--json", "--db", self.db],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -300,12 +415,16 @@ class TestRun(unittest.TestCase):
         mock = self._mock(
             [_anthropic_text("Noted: Miso."), _anthropic_text("Miso, says Opus.")]
         )
-        first = self._run(mock, "My cat is Miso.", "--session", "m", "--db", self.db)
+        first = self._run(
+            mock, "-m", "My cat is Miso.", "--write", "--user", "m", "--db", self.db
+        )
         self.assertEqual(first.returncode, 0, first.stderr)
         second = self._run(
             mock,
+            "-m",
             "What is my cat called?",
-            "--session",
+            "--write",
+            "--user",
             "m",
             "--db",
             self.db,
@@ -314,20 +433,20 @@ class TestRun(unittest.TestCase):
             "--json",
         )
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertEqual(
-            json.loads(second.stdout)["model"], "anthropic_mock/claude-opus-4-5"
-        )
         self.assertEqual(mock.server.seen_bodies[0]["model"], "claude-sonnet-4-5")
         self.assertEqual(mock.server.seen_bodies[1]["model"], "claude-opus-4-5")
         self.assertIn("Noted: Miso.", json.dumps(mock.server.seen_bodies[1]))
 
     def test_usage_errors_exit_two(self) -> None:
         cases = [
-            (["hi", "--model", "no_such_provider/x"], "rejected the agent"),
-            (["hi", "--model", "plain"], "provider/model"),
-            (["hi", "--db", str(self.dir / "missing" / "a.db")], "does not exist"),
+            (["-m", "hi", "--model", "no_such_provider/x"], "is not registered"),
+            (["-m", "hi", "--model", "plain"], "provider/model"),
+            (
+                ["-m", "hi", "--db", str(self.dir / "missing" / "a.db")],
+                "does not exist",
+            ),
             ([], "message is empty"),
-            (["hi", "--agent", "nope"], "is not an Agent"),
+            (["-m", "hi", "--agent", "nope"], "is not an Agent"),
         ]
         for args, expected in cases:
             with self.subTest(args=args):
@@ -335,7 +454,7 @@ class TestRun(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(expected, result.stderr)
 
-        missing = _borril("run", str(self.dir / "nope.py"), "hi", env=_env())
+        missing = _borril("run", str(self.dir / "nope.py"), "-m", "hi", env=_env())
         self.assertEqual(missing.returncode, 2)
         self.assertIn("no such file", missing.stderr)
 
@@ -343,7 +462,7 @@ class TestRun(unittest.TestCase):
         two.write_text(
             'from borril import Agent\na = Agent(model="m/a")\nb = Agent(model="m/b")\n'
         )
-        several = _borril("run", str(two), "hi", env=_env())
+        several = _borril("run", str(two), "-m", "hi", env=_env())
         self.assertEqual(several.returncode, 2)
         self.assertIn("several agents (a, b)", several.stderr)
 
@@ -359,16 +478,38 @@ class TestRun(unittest.TestCase):
             ]
         )
         first = self._run(
-            mock, "My cat is Miso.", "--session", "u1", "--db", self.db, "--json"
+            mock,
+            "-m",
+            "My cat is Miso.",
+            "--write",
+            "--user",
+            "u1",
+            "--db",
+            self.db,
+            "--json",
         )
         self.assertEqual(first.returncode, 0, first.stderr)
         second = self._run(
-            mock, "What is my cat called?", "--session", "u1", "--db", self.db
+            mock,
+            "-m",
+            "What is my cat called?",
+            "--write",
+            "--user",
+            "u1",
+            "--db",
+            self.db,
         )
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(second.stdout, "Your cat is Miso.\n")
         other = self._run(
-            mock, "What is my cat called?", "--session", "u2", "--db", self.db
+            mock,
+            "-m",
+            "What is my cat called?",
+            "--write",
+            "--user",
+            "u2",
+            "--db",
+            self.db,
         )
         self.assertEqual(other.returncode, 0, other.stderr)
 
@@ -381,18 +522,17 @@ class TestRun(unittest.TestCase):
         mock = self._mock(
             [_anthropic_text("Noted: Miso."), _anthropic_text("Your cat is Miso.")]
         )
-        session = ["--session", "r", "--db", self.db]
+        session = ["--write", "--user", "r", "--db", self.db]
         repl = _borril(
             "repl",
             str(self.agent_file),
             *session,
-            "--no-usage",
             env=_env(MOCK_URL=mock.server.base_url),
             stdin="My cat is Miso.\n",
         )
         self.assertEqual(repl.returncode, 0, repl.stderr)
         self.assertIn("Noted: Miso.", repl.stdout)
-        then = self._run(mock, "What is my cat called?", *session)
+        then = self._run(mock, "-m", "What is my cat called?", *session)
         self.assertEqual(then.returncode, 0, then.stderr)
         self.assertEqual(then.stdout, "Your cat is Miso.\n")
         self.assertIn("Noted: Miso.", json.dumps(mock.server.seen_bodies[1]))
@@ -414,29 +554,10 @@ class TestDatabaseOption(unittest.TestCase):
                 self.assertEqual(
                     _prepare(_Loaded(local, "agent", path), db=None, model=None), db
                 )
-                with self.assertRaisesRegex(UsageError, "--db needs an Agent"):
+                with self.assertRaisesRegex(_UsageError, "--db needs an Agent"):
                     _prepare(_Loaded(remote, "agent", path), db=db, model=None)
             self.assertEqual(remote.template_id, "a406")
             self.assertEqual(local.template_id, "remote_agent")
-
-
-class TestEntryPoints(unittest.TestCase):
-    def test_console_script_and_module_share_the_cli(self) -> None:
-        module = _borril("--help", env=_env())
-        self.assertEqual(module.returncode, 0)
-        for command in ("doctor", "run", "repl"):
-            self.assertIn(command, module.stdout)
-        run_help = _borril("run", "--help", env=_env())
-        self.assertIn("3    the turn is suspended", run_help.stdout)
-
-        script = Path(sys.executable).parent / "borril"
-        if not script.exists():
-            self.skipTest("the borril console script is not installed")
-        result = subprocess.run(
-            [str(script), "--help"], capture_output=True, text=True, timeout=30
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, module.stdout)
 
 
 if __name__ == "__main__":
