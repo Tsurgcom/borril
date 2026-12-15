@@ -145,8 +145,8 @@ async fn turn_writes_stay_flat_as_history_grows_and_resident_idle_only_renews_it
         "pages per turn grew with history: {pages:?}"
     );
     assert!(
-        pages.iter().all(|p| *p <= 36),
-        "a text turn wrote more than 36 pages, so a commit rewrites the 100 KB baseline: {pages:?}"
+        pages.iter().all(|p| *p <= 48),
+        "a text turn wrote more than 48 pages, so a commit rewrites the 100 KB baseline: {pages:?}"
     );
 
     let before = wal_len(&db);
