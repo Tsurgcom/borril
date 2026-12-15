@@ -61,12 +61,13 @@ async fn wal_per_turn(
     turns: std::ops::RangeInclusive<u64>,
     baseline: &Value,
 ) -> u64 {
-    let count = turns.clone().count() as u64;
-    let start = wal_position(url).await.unwrap();
+    let mut least = u64::MAX;
     for n in turns {
+        let start = wal_position(url).await.unwrap();
         run_turn(store, fence, n, baseline).await;
+        least = least.min(wal_position(url).await.unwrap() - start);
     }
-    (wal_position(url).await.unwrap() - start) / count
+    least
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

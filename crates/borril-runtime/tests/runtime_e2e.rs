@@ -238,11 +238,7 @@ async fn streaming_fence_scrubber_and_zero_ram_hibernation(store: Arc<dyn Borril
     let durable = rt.events_since(&id, 0, 10).await.unwrap();
     assert_eq!(durable.len(), 1);
 
-    tokio::time::sleep(Duration::from_millis(220)).await;
-    assert!(
-        !rt.is_resident(&id).await,
-        "Instance should be hibernated (0 B RAM) after idle_evict_ms"
-    );
+    wait_until_hibernated(&rt, &id).await;
 
     let (_turn2, mut rx2) = rt
         .dispatch(&id, "ask", json!({"q": "follow up"}), None, None)
@@ -788,8 +784,7 @@ async fn e2e_bus_auto_wakes_hibernated_target_instance() {
         .await
         .unwrap();
     let _ = wait_for_turn_finished(&mut rx).await;
-    tokio::time::sleep(Duration::from_millis(220)).await;
-    assert!(!rt.is_resident(&id_b).await, "target_b must be hibernated");
+    wait_until_hibernated(&rt, &id_b).await;
 
     let bus_turn_id = rt
         .send_bus_message(&id_a, &id_b, "ask", json!({"notice": "sync mastery"}))
@@ -1767,8 +1762,7 @@ async fn e2e_compaction_threshold_and_rehydration_advances_checkpoint_seq() {
         "projected Layer 3 must only include entries strictly after checkpoint_seq"
     );
 
-    tokio::time::sleep(Duration::from_millis(220)).await;
-    assert!(!rt.is_resident(&id).await);
+    wait_until_hibernated(&rt, &id).await;
 
     let (_, mut rx3) = rt
         .dispatch(
