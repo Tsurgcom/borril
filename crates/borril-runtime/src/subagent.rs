@@ -804,12 +804,24 @@ impl RuntimeInner {
     async fn reattach(
         self: &Arc<Self>,
         caller: &Caller<'_>,
-        record: SubagentRecord,
+        mut record: SubagentRecord,
         message: Option<Value>,
         from_spawn: bool,
         prefix_gate: Option<PrefixGateRole>,
     ) -> Result<Prepared, RuntimeError> {
-        if self.is_subagent_live(&record.instance_id()) {
+        let instance_id = record.instance_id();
+        if self
+            .live_cancel(&instance_id)
+            .is_some_and(|token| token.is_cancelled())
+        {
+            self.wait_until_idle(&instance_id).await;
+            if !self.is_subagent_live(&instance_id)
+                && let Some(fresh) = self.store.subagent(&record.subagent_id).await?
+            {
+                record = fresh;
+            }
+        }
+        if self.is_subagent_live(&instance_id) {
             return Err(RuntimeError::Validation(format!(
                 "subagent '{}' is already running",
                 record.subagent_id
