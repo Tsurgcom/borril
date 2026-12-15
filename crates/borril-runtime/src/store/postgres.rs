@@ -3505,6 +3505,59 @@ pub async fn wal_position(url: &str) -> Result<u64, StoreError> {
     result
 }
 
+/// Returns a fingerprint of every row version in `schema`, which changes whenever a row is
+/// inserted, updated or deleted, for tests that check a store writes nothing.
+///
+/// # Errors
+///
+/// Returns an error when the server can't be reached or the schema name is invalid.
+#[cfg(feature = "conformance")]
+pub async fn row_versions(url: &str, schema: &str) -> Result<String, StoreError> {
+    if schema.is_empty()
+        || !schema
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(StoreError::Db(format!(
+            "invalid PostgreSQL schema name '{schema}'"
+        )));
+    }
+    let target = conn::parse_target(url, None)?;
+    let (client, driver) = conn::connect(&target).await?;
+    let result = async {
+        let tables = client
+            .query(
+                "SELECT table_name::text FROM information_schema.tables
+                 WHERE table_schema = $1 AND table_type = 'BASE TABLE'
+                 ORDER BY table_name",
+                &[&schema],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        let mut fingerprint = String::new();
+        for row in tables {
+            let table: String = row.get(0);
+            let versions = client
+                .query_one(
+                    &format!(
+                        "SELECT COALESCE(string_agg(xmin::text || ':' || ctid::text, ',' ORDER BY ctid), '')
+                         FROM \"{schema}\".\"{table}\""
+                    ),
+                    &[],
+                )
+                .await
+                .map_err(map_pg_err)?;
+            let versions: String = versions.get(0);
+            fingerprint.push_str(&format!("{table}={versions};"));
+        }
+        Ok(fingerprint)
+    }
+    .await;
+    drop(client);
+    let _ = driver.await;
+    result
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

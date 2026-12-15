@@ -5,12 +5,17 @@ mod pg_support;
 use borril_kernel::{
     CoreProfile, EntryMetadata, FrameEntry, FrameEntryKind, InstanceId, TokenUsage, TurnOutcome,
 };
-use borril_runtime::store::postgres::wal_position;
-use borril_runtime::{BorrilStore, PostgresStore};
+use borril_providers::ScriptedProvider;
+use borril_runtime::store::postgres::{row_versions, wal_position};
+use borril_runtime::{AgentDef, BorrilRuntime, BorrilStore, PostgresStore};
 use pg_support::PgSchema;
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const LEASE_MS: u64 = 3_600_000;
+
+static MEASURING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn run_turn(store: &PostgresStore, fence: u64, n: u64, baseline: &Value) {
     let id = InstanceId::new("assistant", "writes");
@@ -65,10 +70,60 @@ async fn wal_per_turn(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hibernated_instances_write_nothing_while_every_sweeper_runs() {
+    let Some(url) = pg_support::url() else {
+        return;
+    };
+    let _measuring = MEASURING.lock().await;
+    let schema = PgSchema::new(&url);
+    let store: Arc<dyn BorrilStore> = Arc::new(schema.open().await);
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![ScriptedProvider::text("one"), ScriptedProvider::text("two")],
+    ));
+    let rt = BorrilRuntime::builder()
+        .store(store)
+        .provider(provider)
+        .idle_compaction_sweep_interval(Duration::from_millis(50))
+        .schedule_sweep_interval(Duration::from_millis(50))
+        .agent(
+            AgentDef::new("assistant")
+                .model("scripted/model")
+                .idle_evict(Duration::from_millis(100)),
+        )
+        .build()
+        .await
+        .unwrap();
+    for key in ["a", "b"] {
+        rt.session("assistant", key).run("hello").await.unwrap();
+    }
+    rt.session("assistant", "a")
+        .schedule_every(Duration::from_secs(86_400), "daily")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    while rt.resident_count().await > 0 {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let before = row_versions(&url, &schema.schema).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(
+        row_versions(&url, &schema.schema).await.unwrap(),
+        before,
+        "an idle fleet wrote rows while nothing was due"
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn per_turn_writes_stay_flat_as_history_grows_and_skip_unchanged_baselines() {
     let Some(url) = pg_support::url() else {
         return;
     };
+    let _measuring = MEASURING.lock().await;
     let schema = PgSchema::new(&url);
     let store = schema.open().await;
     let id = InstanceId::new("assistant", "writes");
