@@ -314,6 +314,18 @@ impl<W: Write> Ui<W> {
         self.print(vec![Line::new(clean_line(&text.into()), tone)]);
     }
 
+    fn echo_user(&mut self, text: &str) {
+        let lines = text
+            .split('\n')
+            .enumerate()
+            .map(|(i, part)| {
+                let prefix = if i == 0 { PROMPT } else { "  " };
+                Line::new(format!("{prefix}{}", clean_line(part)), Tone::Plain)
+            })
+            .collect();
+        self.print(lines);
+    }
+
     fn busy(&self) -> bool {
         !self.order.is_empty()
     }
@@ -552,8 +564,8 @@ impl<W: Write> Ui<W> {
         }
         lines.push(Line::new(
             format!(
-                "while the agent works, Enter steers it; start a line with {QUEUE_PREFIX} or press \
-                 Alt+Enter to send it after the turn instead"
+                "Shift+Enter adds a line. While the agent works, Enter steers it; start a line with \
+                 {QUEUE_PREFIX} or press Alt+Enter to send it after the turn instead"
             ),
             Tone::Dim,
         ));
@@ -643,6 +655,7 @@ impl<W: Write> Ui<W> {
             }
             return;
         }
+        self.echo_user(&line);
         self.queue_job(Job::Submit(session, line));
     }
 

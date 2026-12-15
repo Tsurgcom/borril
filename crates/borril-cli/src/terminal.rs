@@ -1,4 +1,7 @@
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 
@@ -7,7 +10,11 @@ pub struct RawTerminal;
 
 /// Leaves raw mode and bracketed paste, for exit paths that skip destructors.
 pub fn restore() {
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    let _ = execute!(
+        std::io::stdout(),
+        DisableBracketedPaste,
+        PopKeyboardEnhancementFlags
+    );
     let _ = disable_raw_mode();
 }
 
@@ -26,6 +33,10 @@ impl RawTerminal {
         }));
         enable_raw_mode()?;
         execute!(std::io::stdout(), EnableBracketedPaste)?;
+        let _ = execute!(
+            std::io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
         Ok(Self)
     }
 }

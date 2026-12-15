@@ -297,6 +297,9 @@ impl Editor {
                     self.accept_menu(&name);
                 }
             }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.insert("\n");
+            }
             KeyCode::Enter => {
                 if alt {
                     let line = self.take_line();
@@ -421,6 +424,22 @@ mod tests {
         assert!(e.menu().is_none());
         e.set_text("/etc/hosts");
         assert!(e.menu().is_none());
+    }
+
+    #[test]
+    fn shift_enter_inserts_a_newline() {
+        let mut e = editor();
+        typed(&mut e, "first");
+        assert_eq!(
+            e.handle(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            Action::None
+        );
+        typed(&mut e, "second");
+        assert_eq!(e.text(), "first\nsecond");
+        assert_eq!(
+            e.handle(key(KeyCode::Enter)),
+            Action::Submit("first\nsecond".into())
+        );
     }
 
     #[test]
