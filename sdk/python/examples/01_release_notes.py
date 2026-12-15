@@ -13,6 +13,7 @@ Run it from inside any git repository, with the ref to start after:
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -49,7 +50,7 @@ def show_commit(commit: str) -> str:
 
 
 agent = Agent(
-    model="anthropic/claude-sonnet-5-5",
+    model=os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5"),
     instructions="You write release notes for the git repository your tools read.",
     tools=[list_commits, show_commit],
     skills=[Path(__file__).parent / "skills"],

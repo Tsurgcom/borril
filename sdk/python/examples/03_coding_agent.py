@@ -19,6 +19,7 @@ that stores tasks in a JSON file, with tests".
 
 from __future__ import annotations
 
+import os
 import sys
 from datetime import timedelta
 
@@ -26,7 +27,7 @@ from borril import Agent, Sandbox, TimeSettings
 
 agent = Agent(
     name="coder",
-    model="anthropic/claude-sonnet-5-5",
+    model=os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5"),
     instructions=(
         "You are a careful software engineer working in your own Linux workspace. "
         "Read what is already there before you change it. Run your code and its "

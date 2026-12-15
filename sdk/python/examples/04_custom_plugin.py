@@ -13,6 +13,7 @@ mutating tools run, so instructions hidden in a page can't act through them.
 
 from __future__ import annotations
 
+import os
 import sys
 import urllib.request
 from html.parser import HTMLParser
@@ -69,7 +70,7 @@ web = Plugin(
 )
 
 agent = Agent(
-    model="anthropic/claude-sonnet-5-5",
+    model=os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5"),
     instructions="You tell people what is worth their time to read, and why.",
     plugins=[web],
 )

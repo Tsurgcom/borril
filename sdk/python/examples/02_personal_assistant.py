@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sqlite3
 from contextlib import closing
 from datetime import timedelta
@@ -88,7 +89,7 @@ def complete_todo(ctx: ToolContext, todo_id: int) -> str:
 
 agent = Agent(
     name="assistant",
-    model="anthropic/claude-sonnet-5-5",
+    model=os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5"),
     instructions=(
         "You are the user's personal assistant. Keep their to-do list with your "
         "tools. When they ask to be reminded of something, schedule a wakeup for "

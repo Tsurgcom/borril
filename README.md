@@ -14,9 +14,13 @@ Both run the same agent, in Rust in-process and from Python through the `borrild
 
 ## Examples
 
+Both examples read `BORRIL_MODEL`, so set it to another provider/model such as `openai/gpt-6-luna` and export that provider's API key. Without it they use `anthropic/claude-sonnet-5-5`.
+
 A fitness coach with a skill, a plugin and no boilerplate:
 
 ```python
+import os
+
 from borril import Agent, Plugin, Skill, Trust, tool
 from ddgs import DDGS
 
@@ -35,7 +39,7 @@ web = Plugin(
 coaching = Skill.from_path("skills/fitness-coach")
 
 agent = Agent(
-    model="anthropic/claude-sonnet-5-5",
+    model=os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5"),
     instructions="You are a friendly fitness coach. Keep advice practical and safe.",
     skills=[coaching],
     plugins=[web],
@@ -49,6 +53,7 @@ agent.repl()
 That coach is about as small as an agent gets — almost too simple. For the fuller picture, check out this chess tutor.
 
 ```python
+import os
 from typing import Annotated, Literal
 
 import chess
@@ -102,7 +107,7 @@ async def record_progress(
 agent = Agent(
     # Stable template id: stored sessions stay attached across restarts.
     name="chess-tutor",
-    model="anthropic/claude-sonnet-5-5",
+    model=os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5"),
     # A file survives restarts: conversations, approvals and schedules too.
     db="tutor.db",
     time=TimeSettings(timezone="Europe/Berlin"),

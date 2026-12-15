@@ -7,9 +7,10 @@ same session, so the second is answered with the first in context.
 
     uv run --project sdk/python sdk/python/examples/00_minimal_agent.py
 
-Without `ANTHROPIC_API_KEY` it runs offline: a scripted model, registered with
-`ProviderSpec.scripted`, plays Claude's part, and everything else is real. Set
-the key to talk to Claude, and pass --repl to chat with the agent yourself.
+Without credentials for the model's provider it runs offline: a scripted
+model, registered with `ProviderSpec.scripted`, plays the model's part, and
+everything else is real. Set `BORRIL_MODEL` to choose a provider/model and its
+API key to talk to it, and pass --repl to chat with the agent yourself.
 """
 
 from __future__ import annotations
@@ -31,8 +32,14 @@ async def get_weather(city: str) -> dict:
     return {"city": city, **forecasts.get(city.lower(), default)}
 
 
+MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
+PROVIDER = MODEL.split("/", 1)[0]
+PROVIDER_KEY = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}.get(
+    PROVIDER, ""
+)
+
 OFFLINE_MODEL = ProviderSpec.scripted(
-    "anthropic",
+    PROVIDER,
     [
         [("get_weather", {"city": "Paris"}), ("get_weather", {"city": "Tokyo"})],
         "Tokyo: sunny, 22 °C and only a 10% chance of rain. Paris is cloudier.",
@@ -41,8 +48,8 @@ OFFLINE_MODEL = ProviderSpec.scripted(
 )
 
 agent = Agent(
-    model="anthropic/claude-sonnet-5-5",
-    provider=None if os.environ.get("ANTHROPIC_API_KEY") else OFFLINE_MODEL,
+    model=MODEL,
+    provider=None if PROVIDER_KEY and os.environ.get(PROVIDER_KEY) else OFFLINE_MODEL,
     reasoning_effort=ReasoningEffort.MEDIUM,
     instructions=(
         "Use get_weather to check the weather before answering. "
