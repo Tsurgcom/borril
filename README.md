@@ -85,7 +85,7 @@ def play_move(ctx: ToolContext, san: str) -> dict:
 # Explicit name/description and Annotated param docs: no docstring needed.
 # The model sees `remember_progress`, while Python still calls it record_progress.
 # Async works too (sync tools run off the event loop), and options such as
-# approval=True, deferred=True or timeout_ms=... compose with either style.
+# permission="ask", deferred=True or timeout_ms=... compose with either style.
 @tool(
     name="remember_progress",
     description="Remember where the student stands on a chess idea.",
