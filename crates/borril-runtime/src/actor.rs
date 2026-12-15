@@ -2011,8 +2011,15 @@ async fn handle_actor_command(
                 );
             }
             let mut steer = steer;
-            let mut applied = state.accepts_steer();
-            if applied && let Some(turn_id) = state.active_turn.as_ref().map(|t| t.turn_id.clone())
+            let judging = state
+                .suspended
+                .as_ref()
+                .filter(|s| s.interaction.kind == JUDGE_INTERACTION_KIND)
+                .map(|s| s.turn_id.clone());
+            let mut applied = state.accepts_steer() || judging.is_some();
+            if applied
+                && let Some(turn_id) =
+                    judging.or_else(|| state.active_turn.as_ref().map(|t| t.turn_id.clone()))
             {
                 match retry_store_op(|| {
                     handles.store.insert_pending_steer_fenced(

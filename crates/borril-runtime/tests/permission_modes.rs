@@ -387,6 +387,10 @@ async fn a_judge_wait_cut_off_by_a_restart_is_judged_again_and_runs_once() {
         insp.suspended_interaction.is_none(),
         "a judge wait is not a suspension"
     );
+    assert!(
+        session.steer("Title it Findings").await.unwrap(),
+        "a steer sent during a judge wait is accepted"
+    );
     rt.shutdown().await;
     assert!(writes.lock().unwrap().is_empty());
 
@@ -399,7 +403,7 @@ async fn a_judge_wait_cut_off_by_a_restart_is_judged_again_and_runs_once() {
     );
     let rt = runtime(
         Some(store.clone()),
-        primary,
+        primary.clone(),
         judge.clone(),
         browser(&writes),
     )
@@ -423,6 +427,9 @@ async fn a_judge_wait_cut_off_by_a_restart_is_judged_again_and_runs_once() {
     .expect("the recovered judge wait is judged and the call runs");
     assert_eq!(judge.seen_judge_requests().len(), 1);
     assert_eq!(writes.lock().unwrap().len(), 1);
+    let seen = last_tool_result(&primary);
+    assert_eq!(seen.matches("Title it Findings").count(), 1, "{seen}");
+    assert!(store.load_pending_steers(&id).await.unwrap().is_empty());
     rt.shutdown().await;
 }
 

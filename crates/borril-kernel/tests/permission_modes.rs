@@ -376,6 +376,24 @@ fn the_mode_table_decides_every_combination() {
 }
 
 #[test]
+fn old_approval_policy_names_read_as_permissions() {
+    for (old, new) in [
+        ("never", Permission::Allow),
+        ("on_request", Permission::AskIfMutating),
+        ("always", Permission::Ask),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<Permission>(json!(old)).unwrap(),
+            new
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(Permission::AskIfMutating).unwrap(),
+        json!("ask_if_mutating")
+    );
+}
+
+#[test]
 fn a_subagent_never_runs_looser_than_its_parent() {
     use PermissionMode::*;
     for parent in [AllowAll, Auto, Ask] {

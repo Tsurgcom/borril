@@ -884,7 +884,15 @@ fn handle_steers_recovered(
     turn_id: String,
     steers: Vec<crate::types::SteerMessage>,
 ) -> Vec<Effect> {
-    if state.suspended.is_some() {
+    if let Some(suspended) = state.suspended.as_mut() {
+        if suspended.interaction.kind == JUDGE_INTERACTION_KIND && suspended.turn_id == turn_id {
+            for steer in steers {
+                let known = suspended.pending_steers.iter().any(|s| s.seq == steer.seq);
+                if steer.seq > 0 && !known {
+                    suspended.pending_steers.push(steer);
+                }
+            }
+        }
         return Vec::new();
     }
     for steer in steers {
