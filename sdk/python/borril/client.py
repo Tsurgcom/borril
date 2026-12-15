@@ -2231,6 +2231,18 @@ class BorrilClient:
         )
         return PermissionMode(res["mode"])
 
+    async def template_permission_mode(self, template_id: str) -> PermissionMode:
+        """Returns the permission mode a template's sessions default to.
+
+        Args:
+            template_id: The template.
+
+        Returns:
+            The mode sessions without one of their own are decided in.
+        """
+        res = await self._rpc("template.permission_mode", {"template_id": template_id})
+        return PermissionMode(res["mode"])
+
     async def set_template_permission_mode(
         self,
         template_id: str,

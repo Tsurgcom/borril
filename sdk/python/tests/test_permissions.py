@@ -111,6 +111,10 @@ class TestPermissionModesAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(by_name["write_note"]["permission"], "ask_if_mutating")
                 self.assertTrue(by_name["write_note"]["approval"])
 
+                self.assertIs(
+                    await agent.client.template_permission_mode(agent.template_id),
+                    PermissionMode.ASK,
+                )
                 session = agent.session("user-1")
                 self.assertIs(await session.permission_mode(), PermissionMode.ASK)
                 self.assertIs(
