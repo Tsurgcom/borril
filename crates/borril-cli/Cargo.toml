@@ -9,6 +9,10 @@ description = "The borril command: a terminal chat interface for Borril agents"
 name = "borril"
 path = "src/main.rs"
 
+[features]
+default = []
+postgres = ["borrild/postgres"]
+
 [dependencies]
 borril-kernel = { path = "../borril-kernel" }
 borril-runtime = { path = "../borril-runtime" }

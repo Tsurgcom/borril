@@ -37,6 +37,7 @@ From the repository root:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets --features borril-runtime/postgres,borrild/postgres -- -D warnings
 cargo test --locked --workspace
 cargo build --locked --bin borrild --bin borril
 uv run --locked --project sdk/python ruff format --check sdk/python
@@ -47,6 +48,8 @@ uv run --locked --project sdk/python python -m unittest discover -s sdk/python/t
 Single test: `cargo test -p borril-runtime --test runtime_e2e -- <name> --exact`.
 
 - Python tests run `target/debug/borrild` and `target/debug/borril`. Rebuild both after Rust changes. Without `borril` the native CLI tests skip; set `BORRIL_REQUIRE_NATIVE_CLI=1` to make that a failure.
+- Default builds leave out the `postgres` feature, so the second clippy line is what compiles `PostgresStore`. A new `BorrilStore` method needs a Postgres implementation too.
+- Postgres tests skip unless `BORRIL_TEST_POSTGRES_URL` points at a database the tests may create schemas in: `BORRIL_TEST_POSTGRES_URL=postgres://… cargo test --locked -p borril-runtime -p borrild --features borril-runtime/postgres,borrild/postgres`. Each test uses its own schema and drops it.
 - `mcp_stdio.rs` needs `python3` on `PATH`.
 - Tests never call real model APIs. Use `ScriptedProvider` or `borril-eval`'s `RecordingProvider`.
 
