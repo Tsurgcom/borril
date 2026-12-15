@@ -73,19 +73,35 @@ Single test: `cargo test -p borril-runtime --test runtime_e2e -- <name> --exact`
 
 ## Git
 
-`master` is the trunk and holds all finished work. Keep it current by merging each branch as soon as its task is done, so the next task never starts from stale code.
+`master` is the trunk and holds finished work. For ordinary edits, work directly in
+the repository root on `master` and leave the changes uncommitted for the user to
+inspect. Do not create a worktree, commit, push or open a pull request for every message.
 
-- **Where to work.** `/home/tsurg/Work/borril` stays on `master` and is for reading only. Do every task in your own worktree:
-  `git worktree add /home/tsurg/Work/worktrees/borril/<topic> -b <prefix>/<topic> master`
-  Use the prefixes `feat/`, `fix/`, `docs/`, `refactor/`, `test/` and `chore/`. Never run `git switch` in a checkout another agent may be using: every agent in that checkout moves to the new branch.
-- **Where to start.** Start from `master`. If the task needs work that isn't merged yet, start from that branch instead and merge the two in order. For a follow-up on the same work, keep committing on the current branch.
-- **Committing.** Commit on your own at each working step. Stage explicit paths only. Before each commit, check that `git branch --show-current` is your branch.
-- **Finishing.** When the task is done, rebase onto `master`, run every command in the Commands section, then fast-forward `master`:
-  `git -C /home/tsurg/Work/borril merge --ff-only <prefix>/<topic>`
-  Then remove your worktree and delete the branch. Merge only branches you created.
-- **Off limits unless the user asks.** Pushing, force-pushing, tags, merging other agents' branches, `reset --hard`, `clean`, `stash` and `--no-verify`.
-- **Messages.** Commit subjects are imperative and in sentence case, with no prefix.
-- **Each worktree has its own `target`.** Build `borrild` there before running the Python tests.
+- **Default workflow.** Edit the repository root directly. Run the checks relevant to
+  what you touched while working; run the full Commands list only before a commit, push or
+  release, or when the user asks.
+- **When to use a worktree.** Isolate a task with a sibling worktree such as
+  `git worktree add ../worktrees/borril/<topic> -b <prefix>/<topic> master`
+  only when it is useful: the task is large or risky, the user asks for a branch or
+  worktree, the main checkout is busy with someone else's work, or the task depends on an
+  unmerged branch. Use the prefixes `feat/`, `fix/`, `docs/`, `refactor/`, `test/` and
+  `chore/`. Never run `git switch` in a checkout another agent may be using.
+- **On the main checkout.** Do not switch branches there. Do not overwrite or stash another
+  agent's uncommitted changes. If a pull conflicts with local work, ask before stashing;
+  then pull and pop.
+- **Committing.** Commit only when the user asks, or when finishing work they asked you to
+  commit. Stage explicit paths only. Before each commit, check
+  `git branch --show-current`. Commit subjects are imperative and in sentence case, with no
+  prefix.
+- **Finishing a worktree branch.** Rebase onto `master`, run the relevant checks, then
+  fast-forward `master` from the main checkout with
+  `git merge --ff-only <prefix>/<topic>`, and remove the worktree and branch. Merge only
+  branches you created. If the work was done directly on `master`, there is nothing to
+  merge.
+- **Off limits unless the user asks.** Pushing, force-pushing, tags, pull requests, merging
+  other agents' branches, `reset --hard`, `clean`, `stash` and `--no-verify`.
+- **Each worktree has its own `target`.** Build `borrild` there before running the Python
+  tests.
 
 ### Commits or branches you didn't make
 
