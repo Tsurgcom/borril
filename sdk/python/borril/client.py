@@ -7,7 +7,9 @@ import logging
 import os
 import shutil
 import signal
+import socket
 import stat
+import struct
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -226,6 +228,19 @@ def _verify_socket_owner(socket_path: str) -> None:
     if st.st_uid != euid:
         raise PermissionError(
             f"Refusing to connect to UDS socket '{socket_path}' owned by uid {st.st_uid} (expected {euid})"
+        )
+
+
+def _verify_peer_uid(sock: Any, socket_path: str) -> None:
+    peercred = getattr(socket, "SO_PEERCRED", None)
+    if sock is None or peercred is None or not hasattr(os, "geteuid"):
+        return
+    creds = sock.getsockopt(socket.SOL_SOCKET, peercred, struct.calcsize("3i"))
+    _pid, uid, _gid = struct.unpack("3i", creds)
+    euid = os.geteuid()
+    if uid != euid:
+        raise PermissionError(
+            f"Refusing the process on UDS socket '{socket_path}': it runs as uid {uid} (expected {euid})"
         )
 
 
@@ -808,6 +823,11 @@ class BorrilClient:
         self._reader, self._writer = await asyncio.open_unix_connection(
             self.socket_path
         )
+        try:
+            _verify_peer_uid(self._writer.get_extra_info("socket"), self.socket_path)
+        except PermissionError:
+            self._writer.close()
+            raise
 
     async def _handshake_and_sync(self) -> dict[str, Any]:
         self.role = self._effective_role()

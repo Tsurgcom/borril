@@ -84,3 +84,24 @@ class TestAttach(unittest.IsolatedAsyncioTestCase):
                     await viewer.dispatch(instance, "chat", {"message": "no"})
         self.assertFalse(Path(socket).exists())
         self.assertEqual(len(self.mock.seen_bodies), 2)
+
+
+class TestPeerCheck(unittest.TestCase):
+    def test_only_a_process_of_the_same_user_is_accepted(self) -> None:
+        import socket
+        import struct
+
+        from borril.client import _verify_peer_uid
+
+        if not hasattr(socket, "SO_PEERCRED"):
+            self.skipTest("SO_PEERCRED is Linux only")
+        left, right = socket.socketpair()
+        with left, right:
+            _verify_peer_uid(left, "/run/borril/attach.sock")
+
+        class Stranger:
+            def getsockopt(self, *_args: object) -> bytes:
+                return struct.pack("3i", 1, os.geteuid() + 1, 0)
+
+        with self.assertRaises(PermissionError):
+            _verify_peer_uid(Stranger(), "/run/borril/attach.sock")

@@ -81,10 +81,12 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether a peer with `peer_uid` may attach: the same user, or one the daemon allows with
-/// `--allow-uid`.
-pub fn peer_permitted(peer_uid: u32, own_uid: u32, allowed_uids: &[u32]) -> bool {
-    peer_uid == own_uid || allowed_uids.contains(&peer_uid)
+/// Whether a peer with `peer_uid` may attach: only the user the owner runs as.
+///
+/// The daemon's `--allow-uid` list does not apply here: attaching shares one user's agents
+/// between that user's own terminals.
+pub fn peer_permitted(peer_uid: u32, own_uid: u32) -> bool {
+    peer_uid == own_uid
 }
 
 /// Listens on the attach socket at `socket` and serves each permitted peer as a client of
@@ -111,7 +113,6 @@ pub fn serve(
     }
     let listener = sys::bind_private_unix_listener(socket)?;
     let socket = socket.to_path_buf();
-    let allowed = state.config.allowed_uids.clone();
     let own = sys::current_euid();
     let tasks = state.tasks.clone();
     Ok(tokio::spawn(async move {
@@ -127,7 +128,7 @@ pub fn serve(
             };
             let permitted = stream
                 .peer_cred()
-                .is_ok_and(|cred| peer_permitted(cred.uid(), own, &allowed));
+                .is_ok_and(|cred| peer_permitted(cred.uid(), own));
             if !permitted {
                 tracing::warn!("refused an attach connection from another user");
                 continue;
@@ -233,12 +234,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_same_user_or_an_allowed_one_may_attach() {
-        assert!(peer_permitted(1000, 1000, &[]));
-        assert!(!peer_permitted(1001, 1000, &[]));
-        assert!(peer_permitted(1001, 1000, &[1001]));
-        assert!(peer_permitted(1000, 1000, &[1001]));
-        assert!(!peer_permitted(1002, 1000, &[1001]));
+    fn only_the_same_user_may_attach() {
+        assert!(peer_permitted(1000, 1000));
+        assert!(!peer_permitted(1001, 1000));
+        assert!(!peer_permitted(0, 1000));
     }
 
     #[test]
