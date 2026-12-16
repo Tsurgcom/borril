@@ -721,6 +721,80 @@ impl Session {
         self.resume(interaction_id, ResumeDecision::Approve).await
     }
 
+    /// Answers the dialog this session's turn waits on, and lets the turn go on.
+    ///
+    /// Takes the answers to a question the model asked with `ask_user`, or to the dialog of a
+    /// tool or plan approval. See [`BorrilRuntime::answer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`BorrilRuntime::answer`] returns.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_kernel::{StopReason, TokenUsage, TurnOutcome};
+    /// use borril_providers::{ProviderEvent, ScriptedProvider};
+    /// use borril_runtime::{AgentDef, BorrilRuntime, DialogAnswer, ASK_USER_TOOL};
+    /// use serde_json::json;
+    /// use std::sync::Arc;
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let ask = vec![
+    ///     ProviderEvent::ToolCallReady {
+    ///         index: 0,
+    ///         call_id: "c1".into(),
+    ///         name: ASK_USER_TOOL.into(),
+    ///         args: json!({
+    ///             "title": "Pick a database",
+    ///             "questions": [{
+    ///                 "id": "db",
+    ///                 "text": "Which database should the service use?",
+    ///                 "options": [
+    ///                     {"id": "sqlite", "label": "SQLite"},
+    ///                     {"id": "pg", "label": "Postgres"},
+    ///                 ],
+    ///             }],
+    ///         }),
+    ///     },
+    ///     ProviderEvent::Completed { stop_reason: StopReason::ToolUse, usage: TokenUsage::default() },
+    /// ];
+    /// let rt = BorrilRuntime::builder()
+    ///     .provider(Arc::new(ScriptedProvider::new(
+    ///         "scripted",
+    ///         vec![ask, ScriptedProvider::text("Postgres it is.")],
+    ///     )))
+    ///     .agent(AgentDef::new("assistant").model("scripted/m").tool(ASK_USER_TOOL))
+    ///     .build()
+    ///     .await
+    ///     .unwrap();
+    /// let session = rt.session("assistant", "alice");
+    /// let asked = session.run("Set up storage").await.unwrap();
+    /// let TurnOutcome::Suspended { interaction, .. } = asked.outcome else { panic!() };
+    /// let answered = session
+    ///     .answer(interaction.interaction_id, vec![DialogAnswer::choose("db", ["pg"])])
+    ///     .await
+    ///     .unwrap()
+    ///     .collect_result()
+    ///     .await
+    ///     .unwrap();
+    /// assert_eq!(answered.text, "Postgres it is.");
+    /// # rt.shutdown().await;
+    /// # });
+    /// ```
+    pub async fn answer(
+        &self,
+        interaction_id: impl Into<String>,
+        answers: Vec<borril_kernel::DialogAnswer>,
+    ) -> Result<TurnStream, RuntimeError> {
+        let interaction_id = interaction_id.into();
+        let decision = self
+            .runtime
+            .dialog_decision(&self.instance_id, &interaction_id, answers)
+            .await?;
+        self.resume(interaction_id, decision).await
+    }
+
     /// Approves the plan the model presented with `propose_plan`, ends plan mode and lets
     /// the turn go on in `mode`, or with `None` in the template's mode (`ask` when that is
     /// plan).

@@ -1,7 +1,9 @@
 use crate::actor::ActorCommand;
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
 use borril_kernel::state::ContextUsage;
-use borril_kernel::{InstanceId, ModelRef, ReasoningEffort, TemplateSpec};
+use borril_kernel::{
+    Dialog, DialogOption, DialogQuestion, InstanceId, ModelRef, ReasoningEffort, TemplateSpec,
+};
 use borril_providers::{ModelProvider, PricingRegistry};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -63,6 +65,151 @@ pub struct ModelSwitch {
     /// model has a price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cold_prefix_cost_microdollars: Option<u64>,
+}
+
+/// A command that waits for a person to confirm it, with the dialog that asks them.
+///
+/// Nothing was done. Show the dialog, then repeat the same command with a [`Confirmation`]
+/// naming the dialog and the option the person chose. A confirmation is stateless: no
+/// question is stored, and a confirmation for a different dialog is asked again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationRequired {
+    /// What to ask. Its single question has the option that goes ahead and one that cancels.
+    pub dialog: Dialog,
+    /// The option of the dialog's question that lets the command go ahead.
+    pub confirm_option: String,
+}
+
+/// A person's answer to a [`ConfirmationRequired`] dialog, passed when the command is
+/// repeated.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Confirmation {
+    /// The id of the dialog that was shown.
+    pub dialog_id: String,
+    /// The option the person chose.
+    pub option: String,
+}
+
+impl Confirmation {
+    /// Confirms `required` with the option that goes ahead.
+    pub fn accept(required: &ConfirmationRequired) -> Self {
+        Self {
+            dialog_id: required.dialog.id.clone(),
+            option: required.confirm_option.clone(),
+        }
+    }
+}
+
+/// The option of a model switch confirmation that goes ahead.
+pub const SWITCH_OPTION: &str = "switch";
+/// The option of a model switch confirmation that keeps the current model.
+pub const KEEP_OPTION: &str = "keep";
+
+/// The context size at which a model switch asks first, and the confirmation it was given.
+#[derive(Clone, Debug)]
+pub struct SwitchGuard {
+    pub(crate) threshold: u64,
+    pub(crate) confirm: Option<Confirmation>,
+}
+
+fn fnv1a(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn group_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl SwitchGuard {
+    pub(crate) fn check(
+        &self,
+        previous: &ModelRef,
+        target: &ModelRef,
+        tokens: u32,
+        pricing: &PricingRegistry,
+    ) -> Result<(), RuntimeError> {
+        if tokens == 0 || u64::from(tokens) < self.threshold {
+            return Ok(());
+        }
+        let from = format!("{}/{}", previous.provider, previous.model);
+        let to = format!("{}/{}", target.provider, target.model);
+        let id = format!("model_switch_{:016x}", fnv1a(&format!("{from}\n{to}")));
+        if let Some(confirm) = &self.confirm
+            && confirm.dialog_id == id
+        {
+            return match confirm.option.as_str() {
+                SWITCH_OPTION => Ok(()),
+                KEEP_OPTION => Err(RuntimeError::Validation(format!(
+                    "the switch to {to} was cancelled; the conversation stays on {from}"
+                ))),
+                other => Err(RuntimeError::Validation(format!(
+                    "'{other}' is not an option of the switch confirmation; choose '{SWITCH_OPTION}' or '{KEEP_OPTION}'"
+                ))),
+            };
+        }
+        let cost = cold_prefix_cost(pricing, target, tokens)
+            .map(|c| format!(", which costs about {}", crate::profile::format_usd(c)))
+            .unwrap_or_default();
+        let body = format!(
+            "This conversation holds about {} tokens of context. {to} has no prompt cache for it \
+             yet, so the next turn sends all of them uncached{cost}. Switching back to {from} \
+             while its cache is warm costs nothing extra.\n\nYou are asked because the context \
+             is at or above `switch_confirm_context_tokens` ({}).",
+            group_thousands(u64::from(tokens)),
+            group_thousands(self.threshold),
+        );
+        Err(RuntimeError::ConfirmationRequired(Box::new(
+            ConfirmationRequired {
+                dialog: Dialog {
+                    id: id.clone(),
+                    title: truncate_title(&format!("Switch to {to}?")),
+                    body,
+                    questions: vec![DialogQuestion {
+                        id: "confirm".into(),
+                        text: truncate_title(&format!("Re-send the context to {to}?")),
+                        options: vec![
+                            DialogOption {
+                                id: SWITCH_OPTION.into(),
+                                label: "Switch".into(),
+                                description: Some(format!("Move to {to} from the next turn.")),
+                            },
+                            DialogOption {
+                                id: KEEP_OPTION.into(),
+                                label: "Keep the current model".into(),
+                                description: Some(format!("Stay on {from}.")),
+                            },
+                        ],
+                        multi_select: false,
+                        allow_free_text: false,
+                        recommended: None,
+                    }],
+                },
+                confirm_option: SWITCH_OPTION.into(),
+            },
+        )))
+    }
+}
+
+fn truncate_title(text: &str) -> String {
+    if text.chars().count() <= borril_kernel::dialog::MAX_DIALOG_TITLE_CHARS {
+        return text.to_string();
+    }
+    let mut out: String = text
+        .chars()
+        .take(borril_kernel::dialog::MAX_DIALOG_TITLE_CHARS - 1)
+        .collect();
+    out.push('…');
+    out
 }
 
 pub(crate) type SwitchModelReply =
@@ -306,7 +453,11 @@ impl BorrilRuntime {
     /// Returns [`RuntimeError::Validation`] when the agent does not allow the model, the model
     /// does not support the effort, a port of the agent sets its own effort and `effort` is
     /// given, the session is suspended on an interaction, or the history does not fit the new
-    /// model while the agent's compaction is off. Returns [`RuntimeError::UnknownTemplate`] and
+    /// model while the agent's compaction is off. Returns [`RuntimeError::ConfirmationRequired`]
+    /// when the switch moves to another model and the conversation's context is at or above the
+    /// `switch_confirm_context_tokens` limit, so the next turn would re-send it uncached; repeat
+    /// with [`switch_model_confirmed`](Self::switch_model_confirmed). Returns
+    /// [`RuntimeError::UnknownTemplate`] and
     /// [`RuntimeError::UnknownProvider`] for unregistered templates and providers, and
     /// [`RuntimeError::Store`] if the store rejects the write.
     ///
@@ -341,6 +492,76 @@ impl BorrilRuntime {
         instance_id: &InstanceId,
         model: &str,
         effort: Option<ReasoningEffort>,
+    ) -> Result<ModelSwitch, RuntimeError> {
+        self.switch_model_with(instance_id, model, effort, None)
+            .await
+    }
+
+    /// Switches models as [`switch_model`](Self::switch_model) does, after a person confirmed
+    /// the [`ConfirmationRequired`] dialog an earlier attempt returned.
+    ///
+    /// A confirmation for another dialog, such as one shown for a different model, is not
+    /// counted and the switch asks again.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`switch_model`](Self::switch_model), and [`RuntimeError::Validation`]
+    /// when the person chose to keep the current model.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_providers::ScriptedProvider;
+    /// use borril_kernel::{InstanceId, Limit};
+    /// use borril_runtime::{AgentDef, BorrilRuntime, Confirmation, LimitName, RuntimeError};
+    /// use std::sync::Arc;
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let rt = BorrilRuntime::builder()
+    ///     .provider(Arc::new(ScriptedProvider::new("scripted", vec![
+    ///         ScriptedProvider::text("Hello."),
+    ///     ])))
+    ///     .limit(LimitName::SwitchConfirmContextTokens, Limit::At(1))
+    ///     .unwrap()
+    ///     .agent(
+    ///         AgentDef::new("assistant")
+    ///             .model("scripted/small")
+    ///             .switchable_models(["scripted/large"]),
+    ///     )
+    ///     .build()
+    ///     .await
+    ///     .unwrap();
+    /// let id = InstanceId::new("assistant", "alice");
+    /// rt.session("assistant", "alice").run("Hi").await.unwrap();
+    /// let Err(RuntimeError::ConfirmationRequired(required)) =
+    ///     rt.switch_model(&id, "large", None).await
+    /// else {
+    ///     panic!("a switch above the threshold asks first");
+    /// };
+    /// assert!(required.dialog.body.contains("uncached"));
+    /// let confirm = Confirmation::accept(&required);
+    /// let switch = rt.switch_model_confirmed(&id, "large", None, &confirm).await.unwrap();
+    /// assert_eq!(switch.current.model, "large");
+    /// # rt.shutdown().await;
+    /// # });
+    /// ```
+    pub async fn switch_model_confirmed(
+        &self,
+        instance_id: &InstanceId,
+        model: &str,
+        effort: Option<ReasoningEffort>,
+        confirm: &Confirmation,
+    ) -> Result<ModelSwitch, RuntimeError> {
+        self.switch_model_with(instance_id, model, effort, Some(confirm.clone()))
+            .await
+    }
+
+    async fn switch_model_with(
+        &self,
+        instance_id: &InstanceId,
+        model: &str,
+        effort: Option<ReasoningEffort>,
+        confirm: Option<Confirmation>,
     ) -> Result<ModelSwitch, RuntimeError> {
         let spec = self.definition_spec(instance_id).await?;
         let allowed = allowed_models(&spec);
@@ -385,7 +606,9 @@ impl BorrilRuntime {
             reasoning_effort: effort.or(target.reasoning_effort),
             ..target
         };
-        self.apply_model_choice(instance_id, &spec, choice).await
+        let guard = self.switch_guard(confirm);
+        self.apply_model_choice(instance_id, &spec, choice, guard)
+            .await
     }
 
     /// Changes the reasoning effort of a session's current model, from its next turn.
@@ -411,7 +634,8 @@ impl BorrilRuntime {
             reasoning_effort: Some(effort),
             ..current
         };
-        self.apply_model_choice(instance_id, &spec, choice).await
+        self.apply_model_choice(instance_id, &spec, choice, None)
+            .await
     }
 
     /// Puts a session back on its agent definition's model and reasoning effort, from its next
@@ -421,9 +645,46 @@ impl BorrilRuntime {
     ///
     /// The errors of [`switch_model`](Self::switch_model).
     pub async fn reset_model(&self, instance_id: &InstanceId) -> Result<ModelSwitch, RuntimeError> {
+        self.reset_model_with(instance_id, None).await
+    }
+
+    /// Puts a session back on its definition's model as [`reset_model`](Self::reset_model)
+    /// does, after a person confirmed the [`ConfirmationRequired`] dialog an earlier attempt
+    /// returned.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`switch_model_confirmed`](Self::switch_model_confirmed).
+    pub async fn reset_model_confirmed(
+        &self,
+        instance_id: &InstanceId,
+        confirm: &Confirmation,
+    ) -> Result<ModelSwitch, RuntimeError> {
+        self.reset_model_with(instance_id, Some(confirm.clone()))
+            .await
+    }
+
+    async fn reset_model_with(
+        &self,
+        instance_id: &InstanceId,
+        confirm: Option<Confirmation>,
+    ) -> Result<ModelSwitch, RuntimeError> {
         let spec = self.definition_spec(instance_id).await?;
         let choice = spec.model_policy.primary.clone();
-        self.apply_model_choice(instance_id, &spec, choice).await
+        let guard = self.switch_guard(confirm);
+        self.apply_model_choice(instance_id, &spec, choice, guard)
+            .await
+    }
+
+    fn switch_guard(&self, confirm: Option<Confirmation>) -> Option<SwitchGuard> {
+        let limit = self
+            .inner()
+            .config_snapshot()
+            .limits
+            .get(crate::profile::LimitName::SwitchConfirmContextTokens);
+        limit
+            .value()
+            .map(|threshold| SwitchGuard { threshold, confirm })
     }
 
     fn refuse_port_effort(&self, spec: &TemplateSpec) -> Result<(), RuntimeError> {
@@ -441,6 +702,7 @@ impl BorrilRuntime {
         instance_id: &InstanceId,
         spec: &Arc<TemplateSpec>,
         choice: ModelRef,
+        guard: Option<SwitchGuard>,
     ) -> Result<ModelSwitch, RuntimeError> {
         if choice != spec.model_policy.primary {
             self.check_effort(&choice, choice.reasoning_effort)?;
@@ -476,11 +738,12 @@ impl BorrilRuntime {
         let (tx, rx) = oneshot::channel();
         let reply: SwitchModelReply = Arc::new(StdMutex::new(Some(tx)));
         self.inner()
-            .send_command_with_retry(instance_id, move |guard| ActorCommand::SwitchModel {
+            .send_command_with_retry(instance_id, move |residency| ActorCommand::SwitchModel {
                 choice: stored.clone(),
                 provider: provider.clone(),
+                guard: guard.clone(),
                 reply: reply.clone(),
-                _residency_guard: guard,
+                _residency_guard: residency,
             })
             .await?;
         match rx.await {

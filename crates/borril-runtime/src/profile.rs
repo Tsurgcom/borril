@@ -74,6 +74,10 @@ pub enum LimitName {
     /// Whether the limit notices tell the model the dollar amounts: the limit, the spend so
     /// far and what remains. Kept as 0 or 1.
     WrapUpNoticeAmounts,
+    /// Context size, in tokens, at or above which switching a conversation to another model
+    /// asks a person to confirm first, because the new model re-reads the whole context
+    /// uncached. `unlimited` never asks; 0 asks before every switch to another model.
+    SwitchConfirmContextTokens,
 }
 
 /// How a limit's value is written.
@@ -91,7 +95,7 @@ pub enum LimitKind {
 
 impl LimitName {
     /// Every limit, in the order the defaults table lists them.
-    pub const ALL: [LimitName; 10] = [
+    pub const ALL: [LimitName; 11] = [
         Self::StepsPerTurn,
         Self::TurnSpend,
         Self::DailySpend,
@@ -102,6 +106,7 @@ impl LimitName {
         Self::WrapUpAllowance,
         Self::WrapUpSteps,
         Self::WrapUpNoticeAmounts,
+        Self::SwitchConfirmContextTokens,
     ];
 
     /// Returns the key the config file, `borrild` flags (with dashes) and `borril doctor` use.
@@ -117,6 +122,7 @@ impl LimitName {
             Self::WrapUpAllowance => "wrap_up_allowance_usd",
             Self::WrapUpSteps => "wrap_up_steps",
             Self::WrapUpNoticeAmounts => "wrap_up_notice_amounts",
+            Self::SwitchConfirmContextTokens => "switch_confirm_context_tokens",
         }
     }
 
@@ -141,7 +147,8 @@ impl LimitName {
             | Self::SubagentDepth
             | Self::ConcurrentSubagents
             | Self::TurnModelCalls
-            | Self::WrapUpSteps => LimitKind::Count,
+            | Self::WrapUpSteps
+            | Self::SwitchConfirmContextTokens => LimitKind::Count,
         }
     }
 
@@ -165,6 +172,7 @@ impl LimitName {
             Self::WrapUpSteps => 1_000,
             Self::WrapUpWarningAt => 1_000,
             Self::WrapUpNoticeAmounts => 1,
+            Self::SwitchConfirmContextTokens => u64::from(u32::MAX),
             Self::TurnSpend | Self::DailySpend | Self::WrapUpAllowance => u64::MAX - 1,
         }
     }
@@ -177,7 +185,8 @@ impl LimitName {
             | Self::WrapUpWarningAt
             | Self::WrapUpAllowance
             | Self::WrapUpSteps
-            | Self::WrapUpNoticeAmounts => 0,
+            | Self::WrapUpNoticeAmounts
+            | Self::SwitchConfirmContextTokens => 0,
             Self::StepsPerTurn | Self::ConcurrentSubagents | Self::TurnModelCalls => 1,
         }
     }
@@ -233,7 +242,7 @@ const fn cents(cents: u64) -> Limit<u64> {
 ///
 /// A model-call row left unset derives its value from the steps per turn, two calls per step
 /// and at least four, across the turn's subagent tree.
-pub const DEFAULT_LIMITS: [(LimitName, Limit<u64>, Limit<u64>); 10] = [
+pub const DEFAULT_LIMITS: [(LimitName, Limit<u64>, Limit<u64>); 11] = [
     (LimitName::StepsPerTurn, Limit::Unlimited, Limit::At(50)),
     (LimitName::TurnSpend, usd(15), usd(3)),
     (LimitName::DailySpend, Limit::Unlimited, usd(5)),
@@ -244,6 +253,11 @@ pub const DEFAULT_LIMITS: [(LimitName, Limit<u64>, Limit<u64>); 10] = [
     (LimitName::WrapUpAllowance, usd(10), cents(250)),
     (LimitName::WrapUpSteps, Limit::At(3), Limit::At(3)),
     (LimitName::WrapUpNoticeAmounts, Limit::At(0), Limit::At(0)),
+    (
+        LimitName::SwitchConfirmContextTokens,
+        Limit::At(100_000),
+        Limit::At(100_000),
+    ),
 ];
 
 /// Where an effective limit came from, lowest precedence first.
@@ -517,7 +531,9 @@ impl EffectiveLimits {
             }
             LimitName::WrapUpSteps => !own.budget_policy.wrap_up_steps.is_unset(),
             LimitName::WrapUpNoticeAmounts => own.budget_policy.wrap_up_notice_amounts.is_some(),
-            LimitName::DailySpend | LimitName::ConcurrentSubagents => false,
+            LimitName::DailySpend
+            | LimitName::ConcurrentSubagents
+            | LimitName::SwitchConfirmContextTokens => false,
         };
         LimitName::ALL
             .into_iter()

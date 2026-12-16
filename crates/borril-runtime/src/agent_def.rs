@@ -758,6 +758,8 @@ impl AgentDef {
                 tools.push(crate::search::tool_spec());
             } else if name == crate::plan::PROPOSE_PLAN_TOOL {
                 tools.push(crate::plan::tool_spec());
+            } else if name == crate::ask::ASK_USER_TOOL {
+                tools.push(crate::ask::tool_spec());
             } else {
                 return Err(RuntimeError::Validation(format!(
                     "agent '{}' references unknown tool '{name}' (register it with .tool(...) or pass .tool_spec(...))",

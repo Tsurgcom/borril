@@ -1795,3 +1795,76 @@ async fn a_subagents_taint_reaches_its_parent_after_a_restart() {
     assert!(settled.tainted);
     second.shutdown().await;
 }
+
+fn question_script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
+    let result = last_result(request);
+    if request.layer1_persona == "HELPER" {
+        return match result {
+            Some((id, value)) if id == "c_ask" => text(&format!("helper heard {value}")),
+            _ => call(
+                "c_ask",
+                ASK_USER_TOOL,
+                json!({
+                    "title": "Which colour?",
+                    "questions": [{
+                        "id": "colour",
+                        "text": "Which colour should the logo be?",
+                        "options": [{"id": "red", "label": "Red"}, {"id": "blue", "label": "Blue"}],
+                    }],
+                }),
+            ),
+        };
+    }
+    match result {
+        None => call(
+            "c_spawn",
+            "spawn_subagent",
+            json!({"template_id": "helper", "brief": "ask about the logo"}),
+        ),
+        Some(_) => text("boss done"),
+    }
+}
+
+#[tokio::test]
+async fn a_subagents_question_reaches_the_root_and_its_answer_returns_to_the_subagent() {
+    let router = Router::new(question_script);
+    let rt = BorrilRuntime::builder()
+        .provider(router.clone())
+        .agent(
+            AgentDef::new("boss")
+                .model("mock/m1")
+                .instructions("BOSS")
+                .subagents(["helper"]),
+        )
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m1")
+                .instructions("HELPER")
+                .tool(ASK_USER_TOOL),
+        )
+        .build()
+        .await
+        .unwrap();
+    let alice = rt.session("boss", "alice");
+    let asked = suspended(&alice.run("go").await.unwrap().outcome);
+    assert_eq!(asked.kind, ASK_USER_KIND);
+    assert!(
+        alice.approve(asked.interaction_id.clone()).await.is_err(),
+        "a question can't be approved"
+    );
+    let done = alice
+        .answer(
+            asked.interaction_id,
+            vec![DialogAnswer::choose("colour", ["blue"])],
+        )
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    assert_eq!(done.text, "boss done");
+    let helper = router.requests_for("HELPER").last().cloned().unwrap();
+    let answer = result_for(&helper, "c_ask").unwrap().to_string();
+    assert!(answer.contains("Blue"), "{answer}");
+    rt.shutdown().await;
+}

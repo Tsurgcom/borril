@@ -313,6 +313,15 @@ fn builtins() -> Vec<Command> {
         "model",
         "A model the agent allows, as provider/model or its name, optionally followed by a reasoning effort; default goes back to the agent's own model.",
     );
+    model.info.args_schema["properties"]["confirm"] = json!({
+        "type": "object",
+        "description": "The answer to the confirmation a switch of a large conversation asks for: the dialog's id and the option chosen.",
+        "properties": {
+            "dialog_id": { "type": "string" },
+            "option": { "type": "string" },
+        },
+        "required": ["dialog_id", "option"],
+    });
     model.info.arg_hint = Some("[model [effort]]".into());
     let mut effort = builtin(
         "effort",
@@ -823,14 +832,30 @@ impl BorrilRuntime {
                         "/model takes a model and an optional reasoning effort".into(),
                     ));
                 }
-                outcome.result = match name {
-                    None => serde_json::to_value(self.model_status(instance_id).await?),
-                    Some("default") if effort.is_none() => {
+                let confirm: Option<crate::Confirmation> = match args.get("confirm") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
+                        RuntimeError::Validation(format!("/model's confirm is malformed: {e}"))
+                    })?),
+                };
+                outcome.result = match (name, confirm) {
+                    (None, _) => serde_json::to_value(self.model_status(instance_id).await?),
+                    (Some("default"), None) if effort.is_none() => {
                         serde_json::to_value(self.reset_model(instance_id).await?)
                     }
-                    Some(name) => {
+                    (Some("default"), Some(confirm)) if effort.is_none() => serde_json::to_value(
+                        self.reset_model_confirmed(instance_id, &confirm).await?,
+                    ),
+                    (Some(name), confirm) => {
                         let effort = effort.map(effort_arg).transpose()?;
-                        serde_json::to_value(self.switch_model(instance_id, name, effort).await?)
+                        let switch = match confirm {
+                            Some(confirm) => {
+                                self.switch_model_confirmed(instance_id, name, effort, &confirm)
+                                    .await?
+                            }
+                            None => self.switch_model(instance_id, name, effort).await?,
+                        };
+                        serde_json::to_value(switch)
                     }
                 }
                 .unwrap_or_default();

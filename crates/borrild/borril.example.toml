@@ -57,6 +57,9 @@ wrap_up_steps = 3                     # extra model calls to wrap up once max_st
                                       # is reached; the last one answers without tools
 wrap_up_notice_amounts = false        # true tells the model the limit, the spend so far and
                                       # what remains; false keeps dollar amounts out
+switch_confirm_context_tokens = 100000 # a switch to another model asks first when the context
+                                      # holds at least this many tokens; "unlimited" never
+                                      # asks, 0 asks before every switch to another model
 
 [production.limits]
 max_steps_per_turn = 50
@@ -69,6 +72,7 @@ wrap_up_warning_at = 0.8
 wrap_up_allowance_usd = 2.5           # 0 = strict stop at max_turn_spend_usd
 wrap_up_steps = 3
 wrap_up_notice_amounts = false
+switch_confirm_context_tokens = 100000
 
 # Permission rules for the profile, tried in order after a conversation's own rules.
 # A rule is TOOL or TOOL(PATTERN), optionally followed by =allow (the default), =ask or =deny.

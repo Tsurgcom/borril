@@ -603,3 +603,118 @@ async fn a_personal_agent_may_switch_to_every_priced_model_with_credentials() {
         .unwrap();
     rt.shutdown().await;
 }
+
+async fn guarded_runtime(
+    provider: Arc<ScriptedProvider>,
+    threshold: borril_kernel::Limit<u64>,
+) -> BorrilRuntime {
+    BorrilRuntime::builder()
+        .catalog(catalog())
+        .pricing("small", pricing())
+        .provider(provider)
+        .limit(
+            borril_runtime::LimitName::SwitchConfirmContextTokens,
+            threshold,
+        )
+        .unwrap()
+        .agent(agent())
+        .build()
+        .await
+        .unwrap()
+}
+
+fn required(result: Result<ModelSwitch, RuntimeError>) -> ConfirmationRequired {
+    match result {
+        Err(RuntimeError::ConfirmationRequired(required)) => *required,
+        other => panic!("expected a confirmation, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_switch_of_a_large_conversation_asks_first_and_a_confirmed_repeat_switches() {
+    use borril_kernel::Limit;
+    let provider = scripted(vec![say("one")]);
+    let rt = guarded_runtime(provider, Limit::At(1)).await;
+    let id = InstanceId::new("assistant", "alice");
+    rt.session("assistant", "alice").run("hello").await.unwrap();
+
+    let ask = required(rt.switch_model(&id, "small", None).await);
+    assert_eq!(ask.confirm_option, borril_runtime::SWITCH_OPTION);
+    ask.dialog.validate().unwrap();
+    assert!(ask.dialog.body.contains("uncached"), "{}", ask.dialog.body);
+    assert!(ask.dialog.body.contains("$"), "{}", ask.dialog.body);
+    assert!(ask.dialog.body.contains("switch_confirm_context_tokens"));
+    let status = rt.model_status(&id).await.unwrap();
+    assert_eq!(status.current.model, "large", "nothing switched yet");
+
+    let again = required(rt.switch_model(&id, "small", None).await);
+    assert_eq!(again.dialog.id, ask.dialog.id, "the dialog id is stable");
+
+    let stale = Confirmation {
+        dialog_id: "model_switch_0000000000000000".into(),
+        option: borril_runtime::SWITCH_OPTION.into(),
+    };
+    required(rt.switch_model_confirmed(&id, "small", None, &stale).await);
+
+    let keep = Confirmation {
+        dialog_id: ask.dialog.id.clone(),
+        option: borril_runtime::KEEP_OPTION.into(),
+    };
+    assert!(matches!(
+        rt.switch_model_confirmed(&id, "small", None, &keep).await,
+        Err(RuntimeError::Validation(_))
+    ));
+
+    let switch = rt
+        .switch_model_confirmed(&id, "small", None, &Confirmation::accept(&ask))
+        .await
+        .unwrap();
+    assert_eq!(switch.current.model, "small");
+
+    let effort = rt
+        .set_reasoning_effort(&id, ReasoningEffort::High)
+        .await
+        .unwrap();
+    assert_eq!(effort.current.model, "small", "an effort change never asks");
+    rt.switch_model(&id, "small", Some(ReasoningEffort::Low))
+        .await
+        .expect("re-selecting the same model never asks");
+
+    let back = required(rt.reset_model(&id).await);
+    assert_ne!(back.dialog.id, ask.dialog.id);
+    rt.reset_model_confirmed(&id, &Confirmation::accept(&back))
+        .await
+        .unwrap();
+    assert_eq!(rt.model_status(&id).await.unwrap().current.model, "large");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_switch_below_the_threshold_or_with_no_limit_does_not_ask_and_zero_always_asks() {
+    use borril_kernel::Limit;
+    for threshold in [Limit::At(100_000), Limit::Unlimited] {
+        let provider = scripted(vec![say("one")]);
+        let rt = guarded_runtime(provider, threshold).await;
+        let id = InstanceId::new("assistant", "alice");
+        rt.session("assistant", "alice").run("hello").await.unwrap();
+        rt.switch_model(&id, "small", None).await.unwrap();
+        rt.reset_model(&id).await.unwrap();
+        rt.shutdown().await;
+    }
+    let rt = guarded_runtime(scripted(vec![]), Limit::At(0)).await;
+    let id = InstanceId::new("assistant", "fresh");
+    required(rt.switch_model(&id, "small", None).await);
+    rt.shutdown().await;
+}
+
+#[test]
+fn the_switch_confirmation_defaults_to_100k_tokens_in_both_profiles() {
+    use borril_kernel::Limit;
+    use borril_runtime::{EffectiveLimits, LimitName};
+    for profile in [Profile::Development, Profile::Production] {
+        assert_eq!(
+            EffectiveLimits::for_profile(profile).get(LimitName::SwitchConfirmContextTokens),
+            Limit::At(100_000)
+        );
+    }
+}

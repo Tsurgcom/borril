@@ -191,6 +191,7 @@ pub(crate) struct ActiveSubagentEntry {
 pub(crate) struct ProxiedInteractionEntry {
     pub token: u64,
     pub parent_turn_id: String,
+    pub interaction: PendingInteraction,
     pub sender: oneshot::Sender<ResumeDecision>,
 }
 
@@ -1948,6 +1949,7 @@ impl ChildLoop {
                 ProxiedInteractionEntry {
                     token,
                     parent_turn_id: self.driver.root_turn_id.clone(),
+                    interaction: interaction.clone(),
                     sender: resume_tx,
                 },
             );

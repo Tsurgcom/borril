@@ -196,6 +196,10 @@ pub enum RuntimeError {
     /// gate. The result holds the outcome, usage and any text the model wrote.
     #[error("{}", turn_failure(.0))]
     TurnFailed(Box<crate::session::TurnResult>),
+    /// The command waits for a person to confirm it; nothing was done. Show the dialog and
+    /// repeat the command with the answer.
+    #[error("confirmation required: {}", .0.dialog.title)]
+    ConfirmationRequired(Box<crate::models::ConfirmationRequired>),
 }
 
 fn turn_failure(result: &crate::session::TurnResult) -> String {
@@ -325,6 +329,7 @@ impl RuntimeInner {
         turn_id: &str,
         interaction_id: &str,
         approved: bool,
+        answers: Option<Vec<borril_kernel::DialogAnswer>>,
         by: Option<String>,
     ) {
         self.buses.emit_agent_event(
@@ -333,6 +338,7 @@ impl RuntimeInner {
                 turn_id: turn_id.to_string(),
                 interaction_id: interaction_id.to_string(),
                 approved,
+                answers,
                 by,
             },
         );
@@ -2079,6 +2085,25 @@ impl BorrilRuntime {
             );
         }
 
+        if template
+            .tools
+            .iter()
+            .any(|t| t.name == crate::ask::ASK_USER_TOOL)
+            && !builtins.contains_key(crate::ask::ASK_USER_TOOL)
+            && !self
+                .inner
+                .tools
+                .read()
+                .await
+                .handlers
+                .contains_key(crate::ask::ASK_USER_TOOL)
+        {
+            builtins.insert(
+                crate::ask::ASK_USER_TOOL.into(),
+                Arc::new(crate::ask::AskUserHandler),
+            );
+        }
+
         let resource_paths: HashMap<String, Vec<String>> = skill_resources
             .iter()
             .map(|(id, files)| (id.clone(), files.keys().cloned().collect()))
@@ -2776,7 +2801,19 @@ impl BorrilRuntime {
         plan_exit: Option<Option<PermissionMode>>,
         by: Option<String>,
     ) -> Result<Answered, RuntimeError> {
-        let approved = !matches!(decision, ResumeDecision::Reject { .. });
+        let approved = matches!(
+            decision,
+            ResumeDecision::Approve | ResumeDecision::Edit { .. }
+        );
+        let answers = match decision {
+            ResumeDecision::Answer { answers } => Some(answers.clone()),
+            _ => None,
+        };
+        let refused = |message: String| {
+            RuntimeError::Validation(format!(
+                "interaction '{interaction_id}' was not answered: {message}"
+            ))
+        };
         let proxy_key = (instance_id.canonical(), interaction_id.to_string());
         let proxied_entry = {
             let mut map = self
@@ -2784,7 +2821,13 @@ impl BorrilRuntime {
                 .proxied_interactions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            map.remove(&proxy_key)
+            match map.get(&proxy_key) {
+                Some(entry) => {
+                    borril_kernel::check_resume(&entry.interaction, decision).map_err(refused)?;
+                    map.remove(&proxy_key)
+                }
+                None => None,
+            }
         };
         if let Some(entry) = proxied_entry {
             self.inner.announce_answer(
@@ -2792,6 +2835,7 @@ impl BorrilRuntime {
                 &entry.parent_turn_id,
                 interaction_id,
                 approved,
+                answers,
                 by,
             );
             let _ = entry.sender.send(decision.clone());
@@ -2810,11 +2854,15 @@ impl BorrilRuntime {
             .inspect_instance(instance_id)
             .await?
             .ok_or_else(invalid)?;
-        let valid_interaction = info
+        let Some(interaction) = info
             .suspended_interaction
             .as_ref()
-            .is_some_and(|i| i.interaction_id == interaction_id);
-        if !valid_interaction || !self.inner.claim_answer(instance_id, interaction_id) {
+            .filter(|i| i.interaction_id == interaction_id)
+        else {
+            return Err(invalid());
+        };
+        borril_kernel::check_resume(interaction, decision).map_err(refused)?;
+        if !self.inner.claim_answer(instance_id, interaction_id) {
             return Err(invalid());
         }
         if let Err(error) = self
@@ -2833,7 +2881,7 @@ impl BorrilRuntime {
             .and_then(|evs| evs.into_iter().last().map(|e| e.turn_id))
             .unwrap_or_default();
         self.inner
-            .announce_answer(instance_id, &turn_id, interaction_id, approved, by);
+            .announce_answer(instance_id, &turn_id, interaction_id, approved, answers, by);
         Ok(Answered::Suspended { turn_id })
     }
 
@@ -3241,6 +3289,113 @@ impl BorrilRuntime {
         .await
     }
 
+    /// Answers the dialog a suspended turn waits on, and lets the turn go on.
+    ///
+    /// A question the model asked with `ask_user` takes answers that fit its dialog, and they
+    /// become the call's result; they never approve a call or end plan mode. A tool or plan
+    /// approval takes the answer to its own dialog, from [`interaction_dialog`]: approve,
+    /// approve and add the suggested rule to the conversation (tool approvals only), or
+    /// reject, with free text as the reason. As with [`resume_as`](Self::resume_as), the
+    /// first valid answer wins.
+    ///
+    /// [`interaction_dialog`]: borril_kernel::interaction_dialog
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::InvalidResume`] when the turn is not waiting on that
+    /// interaction, and [`RuntimeError::Validation`] when the answers don't fit the dialog or
+    /// the interaction has none.
+    pub async fn answer(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: impl Into<String>,
+        answers: Vec<borril_kernel::DialogAnswer>,
+    ) -> Result<ResumeHandle, RuntimeError> {
+        let interaction_id = interaction_id.into();
+        let decision = self
+            .dialog_decision(instance_id, &interaction_id, answers)
+            .await?;
+        self.resume_inner(instance_id, interaction_id, decision, None, None)
+            .await
+    }
+
+    /// Answers a dialog as [`answer`](Self::answer) does, naming who answered as
+    /// [`resume_as`](Self::resume_as) does.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`answer`](Self::answer) returns.
+    pub async fn answer_as(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: impl Into<String>,
+        answers: Vec<borril_kernel::DialogAnswer>,
+        by: impl Into<String>,
+    ) -> Result<ResumeHandle, RuntimeError> {
+        let interaction_id = interaction_id.into();
+        let decision = self
+            .dialog_decision(instance_id, &interaction_id, answers)
+            .await?;
+        self.resume_inner(instance_id, interaction_id, decision, None, Some(by.into()))
+            .await
+    }
+
+    pub(crate) async fn dialog_decision(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: &str,
+        answers: Vec<borril_kernel::DialogAnswer>,
+    ) -> Result<ResumeDecision, RuntimeError> {
+        let proxied = {
+            let map = self
+                .inner
+                .proxied_interactions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(&(instance_id.canonical(), interaction_id.to_string()))
+                .map(|e| e.interaction.clone())
+        };
+        let interaction = match proxied {
+            Some(interaction) => interaction,
+            None => self
+                .inner
+                .store
+                .inspect_instance(instance_id)
+                .await?
+                .and_then(|info| info.suspended_interaction)
+                .filter(|i| i.interaction_id == interaction_id)
+                .ok_or_else(|| RuntimeError::InvalidResume {
+                    instance_id: instance_id.canonical(),
+                    interaction_id: interaction_id.to_string(),
+                })?,
+        };
+        if !borril_kernel::is_approval_kind(&interaction.kind) {
+            return Ok(ResumeDecision::Answer { answers });
+        }
+        let choice = borril_kernel::approval_choice(&interaction, &answers)
+            .map_err(RuntimeError::Validation)?;
+        Ok(match choice {
+            borril_kernel::ApprovalChoice::Approve => ResumeDecision::Approve,
+            borril_kernel::ApprovalChoice::ApproveAlways => {
+                if interaction.kind != borril_kernel::PLAN_APPROVAL_KIND
+                    && let Some(rule) = self.suggested_rule(instance_id, &interaction).await
+                {
+                    self.add_permission_rule(
+                        instance_id,
+                        borril_kernel::RuleScope::Conversation,
+                        rule,
+                    )
+                    .await?;
+                }
+                ResumeDecision::Approve
+            }
+            borril_kernel::ApprovalChoice::Reject(reason) => ResumeDecision::Reject {
+                source: borril_kernel::DenialSource::User,
+                reason,
+            },
+        })
+    }
+
     /// Approves a plan as [`approve_plan`](Self::approve_plan) does, naming who answered as
     /// [`resume_as`](Self::resume_as) does.
     ///
@@ -3322,7 +3477,12 @@ impl BorrilRuntime {
                 interaction_id: interaction.interaction_id.clone(),
             });
         }
-        if plan_approval && !matches!(decision, ResumeDecision::Reject { .. }) {
+        if plan_approval
+            && matches!(
+                decision,
+                ResumeDecision::Approve | ResumeDecision::Edit { .. }
+            )
+        {
             self.leave_plan_mode(instance_id, plan_exit.flatten())
                 .await?;
         }

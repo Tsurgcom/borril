@@ -4,7 +4,7 @@
 //! notifications showed the host, and text that came from another connection is cleaned
 //! before it reaches anyone's terminal.
 
-use borril_kernel::{JUDGE_INTERACTION_KIND, PendingInteraction, TurnOutcome};
+use borril_kernel::{DialogAnswer, JUDGE_INTERACTION_KIND, PendingInteraction, TurnOutcome};
 use borril_runtime::{AgentEvent, AttachmentSummary, MessageSource};
 
 /// The most characters of a client's label that other clients are shown.
@@ -31,11 +31,22 @@ pub(crate) fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
             turn_id,
             interaction_id,
             approved,
+            answers,
             by,
         } => Some(AgentEvent::InteractionAnswered {
             turn_id,
             interaction_id,
             approved,
+            answers: answers.map(|answers| {
+                answers
+                    .into_iter()
+                    .map(|a| DialogAnswer {
+                        question_id: clean_label(&a.question_id),
+                        selected: a.selected.iter().map(|s| clean_label(s)).collect(),
+                        text: a.text.map(|t| strip_controls(&t, true)),
+                    })
+                    .collect()
+            }),
             by: by.map(|by| clean_label(&by)),
         }),
         AgentEvent::UserMessage {
@@ -361,6 +372,19 @@ mod tests {
                     turn_id: t(),
                     interaction_id: "i1".into(),
                     approved: true,
+                    answers: None,
+                    by: Some("left terminal".into()),
+                },
+            ),
+            (
+                "interaction_answered_dialog",
+                AgentEvent::InteractionAnswered {
+                    turn_id: t(),
+                    interaction_id: "ask_c1".into(),
+                    approved: false,
+                    answers: Some(vec![
+                        DialogAnswer::choose("db", ["postgres"]).with_text("on port 5433"),
+                    ]),
                     by: Some("left terminal".into()),
                 },
             ),
@@ -541,6 +565,7 @@ mod tests {
                 turn_id: "t1".into(),
                 interaction_id: "i1".into(),
                 approved: true,
+                answers: None,
                 by: Some(label.clone()),
             })
         else {

@@ -1675,13 +1675,16 @@ impl<W: Write> Ui<W> {
                 turn_id,
                 interaction_id,
                 approved,
+                answers,
                 by,
             } => {
                 if matches!(&self.mode, Mode::Approve(i) if i.interaction_id == interaction_id) {
                     self.mode = Mode::Normal;
                 }
+                let answered = answers.is_some();
                 if let Some(call_id) = self.waiting.remove(&interaction_id)
                     && !approved
+                    && !answered
                 {
                     let lines = self.transcript.tool_refused(&call_id);
                     self.print(lines);
@@ -1690,7 +1693,11 @@ impl<W: Write> Ui<W> {
                 if let Some(by) = by
                     && Some(by.as_str()) != self.own_label()
                 {
-                    let verdict = if approved { "approved" } else { "refused" };
+                    let verdict = match (answered, approved) {
+                        (true, _) => "answered",
+                        (false, true) => "approved",
+                        (false, false) => "refused",
+                    };
                     self.say(format!("✓ {verdict} by {}", clean_line(&by)), Tone::Notice);
                 }
             }

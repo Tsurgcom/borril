@@ -251,8 +251,12 @@ pub enum AgentEvent {
     InteractionAnswered {
         turn_id: String,
         interaction_id: String,
-        /// Whether the answer let the call or plan go ahead.
+        /// Whether the answer let the call or plan go ahead. Always `false` for an answer to
+        /// a question, which never approves anything.
         approved: bool,
+        /// The answers, when a question the model asked with `ask_user` was answered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<Vec<borril_kernel::DialogAnswer>>,
         /// Who answered, when the answer named itself, such as an attached terminal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,

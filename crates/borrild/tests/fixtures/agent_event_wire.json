@@ -30,6 +30,22 @@
     "turn_id": "t1",
     "type": "interaction_answered"
   },
+  "interaction_answered_dialog": {
+    "answers": [
+      {
+        "question_id": "db",
+        "selected": [
+          "postgres"
+        ],
+        "text": "on port 5433"
+      }
+    ],
+    "approved": false,
+    "by": "left terminal",
+    "interaction_id": "ask_c1",
+    "turn_id": "t1",
+    "type": "interaction_answered"
+  },
   "message_delta": {
     "delta": "Hel",
     "item_id": "m1",

@@ -2,6 +2,7 @@
 
 pub mod actor;
 pub mod agent_def;
+pub mod ask;
 pub mod builder;
 mod checkpoints;
 pub mod commands;
@@ -46,6 +47,10 @@ pub use actor::{
     SequencedHostEvent, TextDeltaEvent, TurnEventSubscription,
 };
 pub use agent_def::{AgentDef, DEFAULT_PORT_ID};
+pub use ask::ASK_USER_TOOL;
+pub use borril_kernel::{
+    ASK_USER_KIND, Dialog, DialogAnswer, DialogOption, DialogQuestion, interaction_dialog,
+};
 pub use borril_kernel::{
     ActiveHours, ClockTime, HeadMoveRefusal, HeadMoveReport, HostNotice, JudgeDecision,
     JudgeVerdict, Limit, MAX_HOST_NOTICE_BYTES, MAX_TOOL_DETAILS_BYTES, PLAN_MODE_OFF_NOTICE,
@@ -79,7 +84,10 @@ pub use hooks::{
     HeadMoveKind, HookHandler, OnYieldDecision, OnYieldInput, SuspendInput,
 };
 pub use mcp::{McpClient, McpError, McpServerConfig, McpToolPolicy, McpTransport};
-pub use models::{AllowedModel, ModelStatus, ModelSwitch};
+pub use models::{
+    AllowedModel, Confirmation, ConfirmationRequired, KEEP_OPTION, ModelStatus, ModelSwitch,
+    SWITCH_OPTION,
+};
 pub use permissions::TemplatePermissions;
 pub use plan::{MAX_PLAN_BYTES, PLAN_APPROVAL_KIND, PROPOSE_PLAN_TOOL};
 pub use plugin::{Plugin, PluginInfo, PluginRegistrar};

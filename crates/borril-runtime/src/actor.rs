@@ -585,6 +585,7 @@ pub enum ActorCommand {
     SwitchModel {
         choice: Option<ModelRef>,
         provider: Arc<dyn ModelProvider>,
+        guard: Option<crate::models::SwitchGuard>,
         reply: crate::models::SwitchModelReply,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
@@ -2904,6 +2905,7 @@ async fn handle_actor_command(
         ActorCommand::SwitchModel {
             choice,
             provider,
+            guard,
             reply,
             _residency_guard,
         } => {
@@ -2921,6 +2923,7 @@ async fn handle_actor_command(
                     .push_back(ActorCommand::SwitchModel {
                         choice,
                         provider,
+                        guard,
                         reply,
                         _residency_guard,
                     });
@@ -2929,8 +2932,16 @@ async fn handle_actor_command(
             let Some(sender) = take_reply(&reply) else {
                 return false;
             };
-            let result =
-                switch_model_now(state, handles, exec, provider_session, choice, provider).await;
+            let result = switch_model_now(
+                state,
+                handles,
+                exec,
+                provider_session,
+                choice,
+                provider,
+                guard,
+            )
+            .await;
             let _ = sender.send(result);
             false
         }
@@ -2960,10 +2971,17 @@ async fn switch_model_now(
     provider_session: &SharedProviderSession,
     choice: Option<ModelRef>,
     provider: Arc<dyn ModelProvider>,
+    guard: Option<crate::models::SwitchGuard>,
 ) -> Result<crate::models::ModelSwitch, RuntimeError> {
     let template = crate::models::with_model(&handles.template.spec, choice.as_ref());
     let previous = state.template.model_policy.primary.clone();
     let current = template.model_policy.primary.clone();
+    if let Some(guard) = guard
+        && !crate::models::same_model(&previous, &current)
+        && let Some(usage) = state.context_usage()
+    {
+        guard.check(&previous, &current, usage.tokens, &handles.pricing)?;
+    }
     let window = provider.capabilities(&current.model).max_context_tokens;
     let budget = &template.budget_policy;
     let tokens = state.context_usage().map_or(0, |usage| usage.tokens);
