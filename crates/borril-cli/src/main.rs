@@ -5,7 +5,7 @@ use borril_cli::cli::{
     DisplayArgs, DoctorArgs, HistoryArgs, ListArgs, ReplArgs, RunArgs, Source, TurnArgs, UserArgs,
 };
 use borril_cli::history;
-use borril_cli::host::{PythonHost, PythonTarget, attach, find_python};
+use borril_cli::host::{PythonHost, PythonTarget, attach, check_python_sdk, find_python};
 use borril_cli::identity::{self, Who, login_name};
 use borril_cli::link::{Backend, Opened, check_attached, open_or_attach, terminal_label};
 use borril_cli::sanitize::{clean, clean_line, truncate};
@@ -412,6 +412,7 @@ fn owner(launched: Launched, template_id: String, who: Who) -> (Started, HostLin
 async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostLink), String> {
     match target {
         Target::Python(t) => {
+            check_python_sdk(&t.python).await?;
             let (host, link) = PythonHost::spawn(&t)
                 .map_err(|e| format!("cannot start {}: {e}", t.python.display()))?;
             Ok((Started::Python(host), link))
@@ -765,6 +766,9 @@ async fn cmd_repl(args: ReplArgs) -> ExitCode {
     if !terminal && let Target::Python(t) = &target {
         if !who.writable {
             return usage_error(&who.refusal());
+        }
+        if let Err(e) = check_python_sdk(&t.python).await {
+            return usage_error(&e);
         }
         let extra: Vec<&str> = [
             ("--no-reasoning", args.display.no_reasoning),

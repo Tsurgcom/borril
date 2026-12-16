@@ -320,6 +320,43 @@ fn point_at_sibling_daemon(command: &mut Command) {
     }
 }
 
+/// Checks that `python` can import the Python SDK that hosts `.py` agents.
+///
+/// # Errors
+///
+/// Returns a message naming the interpreter when it cannot be started or cannot import
+/// `borril`.
+pub async fn check_python_sdk(python: &Path) -> Result<(), String> {
+    let out = Command::new(python)
+        .args(["-c", "import borril._clihost"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("cannot start {}: {e}", python.display()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("No module named 'borril") || stderr.contains("No module named \"borril") {
+        return Err(format!(
+            "{} cannot import the borril Python SDK; install it for that interpreter, or pick \
+             one with --python or BORRIL_PYTHON (`borril doctor` checks the setup)",
+            python.display()
+        ));
+    }
+    let detail = stderr
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("the SDK import failed");
+    Err(format!(
+        "{} cannot import the borril Python SDK: {detail}",
+        python.display()
+    ))
+}
+
 /// Runs the Python SDK's line-by-line REPL with this process's terminal, for input
 /// that is not a terminal, and returns its exit code.
 ///
@@ -365,6 +402,7 @@ pub async fn describe(
     db: Option<&str>,
     default_db: &str,
 ) -> Result<(String, Option<String>), String> {
+    check_python_sdk(python).await?;
     let mut command = Command::new(python);
     command
         .args(["-m", "borril._clihost", "--describe", target])

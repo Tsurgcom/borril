@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import signal
 import socket
 import subprocess
@@ -118,6 +119,28 @@ class TestCommandLine(unittest.TestCase):
             [sys.executable, "-m", "borril"], capture_output=True, text=True
         )
         self.assertNotEqual(module.returncode, 0)
+
+    def test_python_agents_without_the_sdk_name_the_missing_sdk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "python"
+            fake.write_text(
+                f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -S "$@"\n'
+            )
+            fake.chmod(0o755)
+            agent = Path(tmp) / "agent.py"
+            agent.write_text("from borril import Agent\nagent = Agent(model='m/a')\n")
+            env = _env(BORRIL_PYTHON=str(fake))
+            for args, code, stdin in [
+                (["run", str(agent), "-m", "hi"], 2, None),
+                (["repl", str(agent)], 2, "/quit\n"),
+                (["agents", "list", str(agent)], 1, None),
+            ]:
+                with self.subTest(command=args[0]):
+                    result = _borril(*args, env=env, stdin=stdin)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    self.assertIn("cannot import the borril Python SDK", result.stderr)
+                    self.assertIn("--python", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
 
 
 @_NEEDS_CLI

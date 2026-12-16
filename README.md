@@ -38,6 +38,8 @@ gh release download --repo Tsurgcom/borril --pattern uninstall.sh --output - | s
 
 The `borrild` image is `ghcr.io/tsurgcom/borrild`, tagged `X.Y` and `latest` for releases, and `edge` and `sha-<commit>` for `master`.
 
+Agents in `.py` files also need the Python SDK from `sdk/python` importable by the interpreter Borril uses. Point `--python` or `BORRIL_PYTHON` at an environment where it is installed, or run inside the repository with `uv run --project sdk/python`; `borril doctor` shows which interpreter is used and whether it can import the SDK. Agents in `.json` files and `borril chat` need only the binaries.
+
 ## Try it
 
 ```sh
