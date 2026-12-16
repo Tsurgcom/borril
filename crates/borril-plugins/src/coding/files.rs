@@ -1,5 +1,5 @@
 use super::paths::Project;
-use borril_runtime::ToolError;
+use borril_runtime::{ToolDetail, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -11,6 +11,47 @@ const MAX_LINE_CHARS: usize = 2000;
 const SNIFF_BYTES: usize = 8192;
 const MAX_EDIT_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_ENTRIES: usize = 1000;
+pub(crate) const MAX_DIFF_BYTES: usize = 48 * 1024;
+const DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
+pub(crate) fn unified_diff(shown: &str, old: &str, new: &str) -> String {
+    let diff = similar::TextDiff::configure()
+        .timeout(DIFF_DEADLINE)
+        .diff_lines(old, new);
+    diff.unified_diff()
+        .context_radius(3)
+        .header(&format!("a/{shown}"), &format!("b/{shown}"))
+        .to_string()
+}
+
+pub(crate) fn with_diff(content: Value, shown: &str, old: &str, new: &str) -> ToolOutput {
+    let diff = unified_diff(shown, old, new);
+    let out = ToolOutput::json(content);
+    let escaped = |text: &str| serde_json::to_string(text).map_or(text.len(), |j| j.len() - 2);
+    if escaped(&diff) <= MAX_DIFF_BYTES {
+        return out.with_detail(ToolDetail::Diff {
+            path: shown.to_string(),
+            diff,
+        });
+    }
+    let mut cut = 0;
+    let mut used = 0;
+    for line in diff.split_inclusive('\n') {
+        used += escaped(line);
+        if used > MAX_DIFF_BYTES {
+            break;
+        }
+        cut += line.len();
+    }
+    out.with_detail(ToolDetail::Diff {
+        path: shown.to_string(),
+        diff: diff[..cut].to_string(),
+    })
+    .with_detail(ToolDetail::Truncated {
+        original_bytes: diff.len() as u64,
+        artifact_id: None,
+    })
+}
 
 fn io_error(project: &Project, path: &Path, err: std::io::Error) -> ToolError {
     ToolError::model(format!("{}: {err}", project.show(path)))
@@ -25,7 +66,7 @@ pub(crate) fn read(
     raw: &str,
     offset: Option<usize>,
     limit: Option<usize>,
-) -> Result<Value, ToolError> {
+) -> Result<ToolOutput, ToolError> {
     let resolved = project.resolve(raw)?;
     let path = &resolved.real;
     let meta = std::fs::metadata(path).map_err(|e| io_error(project, path, e))?;
@@ -107,7 +148,12 @@ pub(crate) fn read(
     if last < total {
         result["next_offset"] = json!(last + 1);
     }
-    Ok(result)
+    let detail = ToolDetail::File {
+        path: project.show(path),
+        start_line: (last >= start).then_some(start as u64),
+        end_line: (last >= start).then_some(last as u64),
+    };
+    Ok(ToolOutput::json(result).with_detail(detail))
 }
 
 fn read_text(project: &Project, path: &Path) -> Result<String, ToolError> {
@@ -163,7 +209,7 @@ fn write_atomically(project: &Project, path: &Path, content: &str) -> Result<boo
     Ok(!existed)
 }
 
-pub(crate) fn write(project: &Project, raw: &str, content: &str) -> Result<Value, ToolError> {
+pub(crate) fn write(project: &Project, raw: &str, content: &str) -> Result<ToolOutput, ToolError> {
     let resolved = project.resolve_for_write(raw)?;
     if resolved.real.is_dir() {
         return Err(ToolError::model(format!(
@@ -171,12 +217,15 @@ pub(crate) fn write(project: &Project, raw: &str, content: &str) -> Result<Value
             project.show(&resolved.real)
         )));
     }
+    let shown = project.show(&resolved.real);
+    let before = read_text(project, &resolved.real).unwrap_or_default();
     let created = write_atomically(project, &resolved.real, content)?;
-    Ok(json!({
-        "path": project.show(&resolved.real),
+    let result = json!({
+        "path": shown,
         "bytes_written": content.len(),
         "created": created,
-    }))
+    });
+    Ok(with_diff(result, &shown, &before, content))
 }
 
 /// One exact replacement in a file.
@@ -224,26 +273,32 @@ fn apply(
     }
 }
 
-pub(crate) fn edit(project: &Project, raw: &str, edit: &Replacement) -> Result<Value, ToolError> {
+pub(crate) fn edit(
+    project: &Project,
+    raw: &str,
+    edit: &Replacement,
+) -> Result<ToolOutput, ToolError> {
     let resolved = project.resolve_for_write(raw)?;
     let shown = project.show(&resolved.real);
     let text = read_text(project, &resolved.real)?;
     let (updated, replaced) = apply(&text, edit, &shown, None)?;
     write_atomically(project, &resolved.real, &updated)?;
-    Ok(json!({ "path": shown, "replacements": replaced }))
+    let result = json!({ "path": shown, "replacements": replaced });
+    Ok(with_diff(result, &shown, &text, &updated))
 }
 
 pub(crate) fn multi_edit(
     project: &Project,
     raw: &str,
     edits: &[Replacement],
-) -> Result<Value, ToolError> {
+) -> Result<ToolOutput, ToolError> {
     if edits.is_empty() {
         return Err(ToolError::model("edits is empty; give at least one edit"));
     }
     let resolved = project.resolve_for_write(raw)?;
     let shown = project.show(&resolved.real);
-    let mut text = read_text(project, &resolved.real)?;
+    let original = read_text(project, &resolved.real)?;
+    let mut text = original.clone();
     let mut replaced = 0;
     for (i, one) in edits.iter().enumerate() {
         let (updated, n) = apply(&text, one, &shown, Some(i)).map_err(|e| match e {
@@ -256,7 +311,8 @@ pub(crate) fn multi_edit(
         replaced += n;
     }
     write_atomically(project, &resolved.real, &text)?;
-    Ok(json!({ "path": shown, "edits": edits.len(), "replacements": replaced }))
+    let result = json!({ "path": shown, "edits": edits.len(), "replacements": replaced });
+    Ok(with_diff(result, &shown, &original, &text))
 }
 
 pub(crate) fn list(project: &Project, raw: &str, depth: usize) -> Result<Value, ToolError> {
@@ -326,6 +382,32 @@ mod tests {
         assert!(apply(text, &rep("z", "y", false), "f", None).is_err());
         assert!(apply(text, &rep("", "y", false), "f", None).is_err());
         assert!(apply(text, &rep("b", "b", false), "f", None).is_err());
+    }
+
+    #[test]
+    fn a_diff_names_the_path_and_shows_the_changed_lines() {
+        let diff = unified_diff("src/a.rs", "one\ntwo\nthree\n", "one\n2\nthree\n");
+        assert!(
+            diff.starts_with("--- a/src/a.rs\n+++ b/src/a.rs\n"),
+            "{diff}"
+        );
+        assert!(diff.contains("-two\n+2\n"), "{diff}");
+    }
+
+    #[test]
+    fn a_large_diff_is_cut_at_a_line_and_says_so() {
+        let old: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+        let new: String = (0..20_000).map(|i| format!("row {i}\n")).collect();
+        let out = with_diff(json!({}), "big.txt", &old, &new);
+        let details = out.details.as_array().expect("two details");
+        let diff = details[0]["diff"].as_str().unwrap();
+        assert!(diff.len() <= MAX_DIFF_BYTES && !diff.is_empty() && diff.ends_with('\n'));
+        assert_eq!(details[1]["type"], "truncated");
+        assert!(details[1]["original_bytes"].as_u64().unwrap() > MAX_DIFF_BYTES as u64);
+        assert!(
+            serde_json::to_string(&out.details).unwrap().len()
+                <= borril_runtime::MAX_TOOL_DETAILS_BYTES
+        );
     }
 
     #[test]

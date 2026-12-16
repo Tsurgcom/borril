@@ -132,6 +132,7 @@ async fn run_with_timeout(
     let rt = BorrilRuntime::builder()
         .provider(provider.clone())
         .tool_timeout(tool_timeout)
+        .max_tool_timeout(tool_timeout)
         .plugin(plugin)
         .agent(AgentDef::new("coder").model("mock/m1").plugin("coding"))
         .build()
@@ -493,7 +494,7 @@ async fn background_commands_report_output_finish_and_stop() {
 }
 
 #[tokio::test]
-async fn a_finished_background_command_is_reported_in_the_next_result() {
+async fn a_finished_background_command_reaches_the_model_as_a_system_notice() {
     let dir = TempDir::new();
     dir.put("a.txt", "a\n");
     let run = run(
@@ -511,14 +512,23 @@ async fn a_finished_background_command_is_reported_in_the_next_result() {
         ],
     )
     .await;
-    let mut seen = ok(&run.requests, "pause");
-    if seen.get("background_finished").is_none() {
-        seen = ok(&run.requests, "next");
+    let notice = "Background command bg_1 (exit 7) exited with code 7";
+    let first = run
+        .requests
+        .iter()
+        .position(|r| serde_json::to_string(r).unwrap().contains(notice))
+        .expect("the model read the notice");
+    assert!(first >= 2, "the notice came before the command ran");
+    let last = serde_json::to_string(run.requests.last().unwrap()).unwrap();
+    assert_eq!(last.matches(notice).count(), 1, "{last}");
+    assert!(!last.contains("background_finished"));
+    for request in &run.requests {
+        for message in &request.layer3_messages {
+            if serde_json::to_string(message).unwrap().contains(notice) {
+                assert_ne!(message.role, borril_kernel::ProjectedRole::User);
+            }
+        }
     }
-    assert_eq!(
-        seen["background_finished"],
-        json!([{ "id": "bg_1", "command": "exit 7", "status": "exited", "exit_code": 7 }])
-    );
 }
 
 #[tokio::test]
@@ -571,7 +581,7 @@ async fn the_os_sandbox_keeps_the_project_writable_and_the_rest_read_only() {
 }
 
 #[tokio::test]
-async fn the_runtime_tool_timeout_also_kills_the_process_group() {
+async fn the_runtime_tool_timeout_cap_also_kills_the_process_group() {
     let dir = TempDir::new();
     let run = run_with_timeout(
         CodingPlugin::new(dir.proj()),
@@ -717,4 +727,165 @@ async fn the_os_sandbox_mounts_protected_paths_read_only_for_bash() {
     assert_eq!(out["sandboxed"], true);
     assert_eq!(dir.get(".git/config"), "original\n");
     assert_eq!(dir.get("free.txt"), "ok\n");
+}
+
+struct Watched {
+    finished: Vec<(String, Option<Value>)>,
+    progress: Vec<(String, String)>,
+    requests: Vec<ProjectedRequest>,
+}
+
+async fn watch(
+    dir: &TempDir,
+    tool_timeout: Duration,
+    turns: Vec<Vec<(&str, &str, Value)>>,
+) -> Watched {
+    let mut script: Vec<Vec<ProviderEvent>> = turns.iter().map(|t| calls(t)).collect();
+    script.push(done());
+    let provider = Arc::new(ScriptedProvider::new("mock", script));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .tool_timeout(tool_timeout)
+        .plugin(CodingPlugin::new(dir.proj()))
+        .agent(AgentDef::new("coder").model("mock/m1").plugin("coding"))
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("coder", PermissionMode::AllowAll)
+        .unwrap();
+    let session = rt.session("coder", "ada");
+    let mut stream = session.send("work").await.unwrap();
+    let mut watched = Watched {
+        finished: Vec::new(),
+        progress: Vec::new(),
+        requests: Vec::new(),
+    };
+    while let Some(event) = stream.next().await {
+        match event {
+            AgentEvent::ToolCallFinished {
+                call_id, details, ..
+            } => watched.finished.push((call_id, details)),
+            AgentEvent::ToolCallProgress {
+                call_id, progress, ..
+            } => watched
+                .progress
+                .push((call_id, progress.message.unwrap_or_default())),
+            _ => {}
+        }
+    }
+    rt.shutdown().await;
+    watched.requests = provider.seen_requests();
+    watched
+}
+
+fn details_of(watched: &Watched, id: &str) -> Vec<ToolDetail> {
+    let (_, details) = watched
+        .finished
+        .iter()
+        .find(|(call_id, _)| call_id == id)
+        .unwrap_or_else(|| panic!("{id} did not finish"));
+    ToolDetail::parse_all(details.as_ref().expect("details"))
+}
+
+#[tokio::test]
+async fn file_and_shell_tools_attach_details_for_the_ui() {
+    let dir = TempDir::new();
+    dir.put("src/lib.rs", "one\ntwo\nthree\n");
+    let watched = watch(
+        &dir,
+        Duration::from_secs(30),
+        vec![vec![
+            ("r", "read", json!({ "path": "src/lib.rs", "offset": 2, "limit": 1 })),
+            (
+                "e",
+                "edit",
+                json!({ "path": "src/lib.rs", "old_string": "two", "new_string": "2" }),
+            ),
+            (
+                "m",
+                "multi_edit",
+                json!({ "path": "src/lib.rs", "edits": [{ "old_string": "three", "new_string": "3" }] }),
+            ),
+            ("w", "write", json!({ "path": "new.txt", "content": "fresh\n" })),
+            ("b", "bash", json!({ "command": "echo hi; exit 3" })),
+            ("big", "bash", json!({ "command": "seq 1 100000" })),
+        ]],
+    )
+    .await;
+    assert_eq!(
+        details_of(&watched, "r"),
+        vec![ToolDetail::File {
+            path: "src/lib.rs".into(),
+            start_line: Some(2),
+            end_line: Some(2),
+        }]
+    );
+    let (d_e, d_m, d_w, d_b) = (
+        details_of(&watched, "e"),
+        details_of(&watched, "m"),
+        details_of(&watched, "w"),
+        details_of(&watched, "b"),
+    );
+    let [ToolDetail::Diff { path, diff }] = d_e.as_slice() else {
+        panic!("edit attaches one diff");
+    };
+    assert_eq!(path, "src/lib.rs");
+    assert!(diff.contains("-two\n+2\n"), "{diff}");
+    let [ToolDetail::Diff { diff, .. }] = d_m.as_slice() else {
+        panic!("multi_edit attaches one diff");
+    };
+    assert!(diff.contains("-three\n+3\n"), "{diff}");
+    let [ToolDetail::Diff { diff, .. }] = d_w.as_slice() else {
+        panic!("write attaches one diff");
+    };
+    assert!(diff.contains("+fresh\n"), "{diff}");
+    let [
+        ToolDetail::Command {
+            command,
+            exit_code,
+            duration_ms,
+        },
+    ] = d_b.as_slice()
+    else {
+        panic!("bash attaches one command");
+    };
+    assert_eq!(command.as_deref(), Some("echo hi; exit 3"));
+    assert_eq!(*exit_code, Some(3));
+    assert!(duration_ms.is_some());
+    let big = details_of(&watched, "big");
+    assert!(
+        matches!(big.as_slice(), [ToolDetail::Command { .. }, ToolDetail::Truncated { original_bytes, artifact_id: None }] if *original_bytes > 16_000),
+        "{big:?}"
+    );
+    let rendered = serde_json::to_string(&watched.requests).unwrap();
+    assert!(
+        !rendered.contains("\"duration_ms\""),
+        "details reached the model"
+    );
+}
+
+#[tokio::test]
+async fn bash_streams_its_output_as_progress_and_outlasts_the_runtime_default_timeout() {
+    let dir = TempDir::new();
+    let watched = watch(
+        &dir,
+        Duration::from_millis(500),
+        vec![vec![(
+            "slow",
+            "bash",
+            json!({ "command": "echo first; sleep 1.2; echo second" }),
+        )]],
+    )
+    .await;
+    let out = ok(&watched.requests, "slow");
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert_eq!(out["output"], "first\nsecond\n");
+    let shown: Vec<&str> = watched
+        .progress
+        .iter()
+        .filter(|(id, _)| id == "slow")
+        .map(|(_, text)| text.as_str())
+        .collect();
+    assert!(shown.contains(&"first\n"), "{shown:?}");
+    assert!(shown.contains(&"second\n"), "{shown:?}");
 }

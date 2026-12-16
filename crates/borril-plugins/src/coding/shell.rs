@@ -1,4 +1,4 @@
-use borril_runtime::{ProgressSink, ToolCx, ToolError};
+use borril_runtime::{NoticeSink, ProgressSink, ToolCx, ToolDetail, ToolError, ToolOutput};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -17,6 +17,7 @@ const JOB_BUFFER_BYTES: usize = 1 << 20;
 const MAX_JOBS: usize = 16;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
+const NOTICE_COMMAND_CHARS: usize = 200;
 
 /// The optional OS sandbox for `bash`: bubblewrap with the project writable and everything
 /// else read-only.
@@ -303,7 +304,8 @@ impl Shell {
         command: &str,
         timeout_secs: Option<u64>,
         cx: &ToolCx,
-    ) -> Result<Value, ToolError> {
+    ) -> Result<ToolOutput, ToolError> {
+        let started = Instant::now();
         let timeout = timeout_secs
             .map(|secs| Duration::from_secs(secs.max(1)))
             .unwrap_or(self.default_timeout)
@@ -330,10 +332,13 @@ impl Shell {
         if !matches!(ending, Ending::Exited(_)) {
             let _ = child.wait().await;
         }
-        let mut output = match tokio::time::timeout(DRAIN_GRACE, collector).await {
-            Ok(Ok(output)) => output,
-            _ => "[output unavailable: a process outside the command's group kept it open]"
-                .to_string(),
+        let (mut output, total) = match tokio::time::timeout(DRAIN_GRACE, collector).await {
+            Ok(Ok(collected)) => collected,
+            _ => (
+                "[output unavailable: a process outside the command's group kept it open]"
+                    .to_string(),
+                0,
+            ),
         };
         let mut result = match ending {
             Ending::Exited(status) => {
@@ -362,8 +367,20 @@ impl Shell {
         } else if self.sandbox.is_some() {
             result["sandboxed"] = json!(true);
         }
+        let exit_code = result["exit_code"].as_i64();
         result["output"] = json!(output);
-        Ok(result)
+        let mut out = ToolOutput::json(result).with_detail(ToolDetail::Command {
+            command: Some(command.to_string()),
+            exit_code,
+            duration_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+        });
+        if total > self.max_output {
+            out = out.with_detail(ToolDetail::Truncated {
+                original_bytes: total as u64,
+                artifact_id: None,
+            });
+        }
+        Ok(out)
     }
 
     pub(crate) async fn start(&self, command: &str, cx: &ToolCx) -> Result<Value, ToolError> {
@@ -432,6 +449,7 @@ impl Shell {
             }
         });
         let waiting = job.clone();
+        let notices = cx.notices.clone();
         tokio::spawn(async move {
             let status = child.wait().await;
             let _ = tokio::time::timeout(DRAIN_GRACE, reader_task).await;
@@ -439,7 +457,7 @@ impl Shell {
                 Ok(status) => JobState::Exited(status.code(), status.signal()),
                 Err(_) => JobState::Exited(None, None),
             };
-            waiting.state.send_if_modified(|state| {
+            let finished = waiting.state.send_if_modified(|state| {
                 if *state == JobState::Running {
                     *state = next;
                     true
@@ -447,6 +465,9 @@ impl Shell {
                     false
                 }
             });
+            if finished {
+                announce(&waiting, &notices);
+            }
         });
         let mut result = json!({
             "background_id": id,
@@ -517,25 +538,6 @@ impl Shell {
         Ok(job.summary())
     }
 
-    pub(crate) fn take_finished(&self, owner: &str) -> Vec<Value> {
-        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(jobs) = jobs.get(owner) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for job in jobs {
-            if job.state() == JobState::Running {
-                continue;
-            }
-            let mut reported = job.reported.lock().unwrap_or_else(|e| e.into_inner());
-            if !*reported {
-                *reported = true;
-                out.push(job.summary());
-            }
-        }
-        out
-    }
-
     pub(crate) fn stop_all(&self, owner: &str) {
         let removed = self
             .jobs
@@ -551,6 +553,36 @@ impl Shell {
     }
 }
 
+fn announce(job: &Job, notices: &NoticeSink) {
+    let mut reported = job.reported.lock().unwrap_or_else(|e| e.into_inner());
+    if *reported {
+        return;
+    }
+    *reported = true;
+    drop(reported);
+    notices.send(finish_notice(job));
+}
+
+fn finish_notice(job: &Job) -> String {
+    let mut command: String = job.command.chars().take(NOTICE_COMMAND_CHARS).collect();
+    if command.len() < job.command.len() {
+        command.push('…');
+    }
+    let ending = match job.state() {
+        JobState::Exited(Some(code), _) => format!("exited with code {code}"),
+        JobState::Exited(None, Some(signal)) => format!("was killed by signal {signal}"),
+        JobState::Exited(None, None) => "ended".to_string(),
+        JobState::Stopped => "was stopped".to_string(),
+        JobState::Running => "is running".to_string(),
+    };
+    format!(
+        "Background command {id} ({command}) {ending} after {secs} s. Read its output with \
+         bash_output(background_id=\"{id}\").",
+        id = job.id,
+        secs = job.started.elapsed().as_secs(),
+    )
+}
+
 fn tail(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -562,14 +594,14 @@ fn tail(text: &str, max: usize) -> String {
     format!("[{} earlier bytes not shown]\n{}", start, &text[start..])
 }
 
-fn collect_output(mut reader: impl Read, max: usize, progress: &ProgressSink) -> String {
+fn collect_output(mut reader: impl Read, max: usize, progress: &ProgressSink) -> (String, usize) {
     let head_cap = max / 2;
     let tail_cap = max - head_cap;
     let mut head: Vec<u8> = Vec::new();
     let mut tail: VecDeque<u8> = VecDeque::new();
     let mut total = 0usize;
     let mut buf = [0u8; 8192];
-    let mut last_progress = Instant::now();
+    let mut last_progress: Option<Instant> = None;
     let mut pending: Vec<u8> = Vec::new();
     loop {
         let n = match reader.read(&mut buf) {
@@ -580,11 +612,11 @@ fn collect_output(mut reader: impl Read, max: usize, progress: &ProgressSink) ->
         };
         total += n;
         pending.extend_from_slice(&buf[..n]);
-        if last_progress.elapsed() >= PROGRESS_EVERY {
+        if last_progress.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
             let keep = pending.len().saturating_sub(4096);
             progress.send_text(String::from_utf8_lossy(&pending[keep..]).into_owned());
             pending.clear();
-            last_progress = Instant::now();
+            last_progress = Some(Instant::now());
         }
         let mut chunk = &buf[..n];
         if head.len() < head_cap {
@@ -601,12 +633,13 @@ fn collect_output(mut reader: impl Read, max: usize, progress: &ProgressSink) ->
     let tail: Vec<u8> = tail.into();
     if total <= max {
         head.extend_from_slice(&tail);
-        return String::from_utf8_lossy(&head).into_owned();
+        return (String::from_utf8_lossy(&head).into_owned(), total);
     }
-    format!(
+    let text = format!(
         "{}\n[output truncated: {} of {total} bytes omitted]\n{}",
         String::from_utf8_lossy(&head),
         total - head.len() - tail.len(),
         String::from_utf8_lossy(&tail)
-    )
+    );
+    (text, total)
 }
