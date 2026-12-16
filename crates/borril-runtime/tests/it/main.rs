@@ -7,6 +7,7 @@ mod file_skills;
 mod fixes_and_builder_api;
 mod fn_tools;
 mod instance_deletion;
+mod mcp_http;
 mod mcp_stdio;
 mod model_switch;
 mod permission_modes;

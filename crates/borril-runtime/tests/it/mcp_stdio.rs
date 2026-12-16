@@ -1,24 +1,20 @@
 use borril_kernel::{ProjectedBlock, StopReason, TurnOutcome};
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::{
-    AgentDef, BorrilRuntime, McpError, McpStdioClient, McpStdioConfig, McpToolPolicy, Permission,
+    AgentDef, BorrilRuntime, McpClient, McpError, McpServerConfig, McpToolPolicy, Permission,
     ToolEffect,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
-fn config(mode: &str) -> McpStdioConfig {
-    let mut config = McpStdioConfig::new("fixture", "python3");
-    config.args = vec![
-        concat!(
+fn config(mode: &str) -> McpServerConfig {
+    McpServerConfig::stdio("fixture", "python3")
+        .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/mcp_stdio_server.py"
-        )
-        .into(),
-        mode.into(),
-    ];
-    config
+        ))
+        .arg(mode)
 }
 
 fn tool_call(id: &str, name: &str, args: Value) -> Vec<ProviderEvent> {
@@ -67,10 +63,9 @@ fn assert_seen_result(provider: &ScriptedProvider, expected: &str) {
 
 #[tokio::test]
 async fn discovers_approved_tools_and_routes_calls_through_the_runtime() {
-    let mcp =
-        McpStdioClient::connect(config("normal").allow_tool("echo", McpToolPolicy::read_only()))
-            .await
-            .unwrap();
+    let mcp = McpClient::connect(config("normal").allow_tool("echo", McpToolPolicy::read_only()))
+        .await
+        .unwrap();
     let specs = mcp.tool_specs();
     assert_eq!(specs.len(), 1);
     assert_eq!(specs[0].name, "mcp__fixture__echo");
@@ -111,10 +106,9 @@ async fn discovers_approved_tools_and_routes_calls_through_the_runtime() {
 
 #[tokio::test]
 async fn mutable_tool_suspends_before_subprocess_call() {
-    let mcp =
-        McpStdioClient::connect(config("normal").allow_tool("save", McpToolPolicy::default()))
-            .await
-            .unwrap();
+    let mcp = McpClient::connect(config("normal").allow_tool("save", McpToolPolicy::default()))
+        .await
+        .unwrap();
     let provider = Arc::new(ScriptedProvider::new(
         "mock",
         vec![
@@ -165,7 +159,7 @@ async fn times_out_cancels_and_ignores_late_results() {
         .allow_tool("failure", McpToolPolicy::read_only())
         .allow_tool("echo", McpToolPolicy::read_only());
     config.request_timeout = Duration::from_secs(1);
-    let mcp = McpStdioClient::connect(config).await.unwrap();
+    let mcp = McpClient::connect(config).await.unwrap();
     let provider = Arc::new(ScriptedProvider::new(
         "mock",
         vec![
@@ -206,17 +200,16 @@ async fn times_out_cancels_and_ignores_late_results() {
 async fn rejects_invalid_catalogs_and_unsafe_configuration() {
     for mode in ["version", "cursor"] {
         assert!(matches!(
-            McpStdioClient::connect(config(mode)).await,
+            McpClient::connect(config(mode)).await,
             Err(McpError::Protocol(_))
         ));
     }
     assert!(matches!(
-        McpStdioClient::connect(config("normal").allow_tool("absent", McpToolPolicy::read_only()))
-            .await,
+        McpClient::connect(config("normal").allow_tool("absent", McpToolPolicy::read_only())).await,
         Err(McpError::Configuration(_))
     ));
     assert!(matches!(
-        McpStdioClient::connect(config("normal").allow_tool(
+        McpClient::connect(config("normal").allow_tool(
             "save",
             McpToolPolicy {
                 effect: ToolEffect::Mutating,
@@ -226,25 +219,28 @@ async fn rejects_invalid_catalogs_and_unsafe_configuration() {
         .await,
         Err(McpError::Configuration(_))
     ));
-    let mcp = McpStdioClient::connect(config("normal")).await.unwrap();
+    let mcp = McpClient::connect(config("normal")).await.unwrap();
     assert!(mcp.tool_specs().is_empty());
     mcp.close();
 }
 
 #[tokio::test]
-async fn oversized_stdio_frame_closes_the_transport() {
-    let mcp =
-        McpStdioClient::connect(config("normal").allow_tool("big", McpToolPolicy::read_only()))
-            .await
-            .unwrap();
+async fn oversized_stdio_frame_closes_the_transport_and_the_next_call_reconnects() {
+    let mcp = McpClient::connect(
+        config("normal")
+            .allow_tool("big", McpToolPolicy::read_only())
+            .allow_tool("echo", McpToolPolicy::read_only()),
+    )
+    .await
+    .unwrap();
     let provider = Arc::new(ScriptedProvider::new(
         "mock",
         vec![
             tool_call("oversize", "mcp__fixture__big", json!({"value":"bound"})),
             tool_call(
-                "closed",
-                "mcp__fixture__big",
-                json!({"value":"connection closed"}),
+                "again",
+                "mcp__fixture__echo",
+                json!({"value":"after reconnect"}),
             ),
             complete(),
         ],
@@ -255,7 +251,7 @@ async fn oversized_stdio_frame_closes_the_transport() {
         .agent(
             AgentDef::new("demo")
                 .model("mock/script")
-                .tool("mcp__fixture__big"),
+                .tools(["mcp__fixture__big", "mcp__fixture__echo"]),
         )
         .build()
         .await
@@ -267,6 +263,6 @@ async fn oversized_stdio_frame_closes_the_transport() {
         .unwrap();
     assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
     assert_seen_result(&provider, "inbound frame exceeds the byte limit");
-    assert_seen_result(&provider, "MCP connection is closed");
+    assert_seen_result(&provider, "after reconnect");
     mcp.close();
 }

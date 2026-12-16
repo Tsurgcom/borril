@@ -7,7 +7,7 @@ description = "Tokio Virtual-Actor runtime, SQLite WAL + FTS5 store, and tool ex
 
 [features]
 default = []
-otel = ["dep:reqwest"]
+otel = []
 conformance = []
 postgres = ["dep:tokio-postgres", "dep:tokio-rustls", "dep:rustls", "dep:webpki-roots"]
 
@@ -17,7 +17,7 @@ borril-kernel = { path = "../borril-kernel" }
 borril-providers = { path = "../borril-providers" }
 cap-std = "4.0"
 futures.workspace = true
-reqwest = { workspace = true, optional = true }
+reqwest.workspace = true
 rusqlite.workspace = true
 schemars = "1"
 serde.workspace = true

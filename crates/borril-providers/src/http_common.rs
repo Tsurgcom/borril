@@ -36,11 +36,17 @@ impl Default for HttpTransportConfig {
     }
 }
 
-pub fn try_build_http_client(cfg: &HttpTransportConfig) -> Result<reqwest::Client, ProviderError> {
+/// Returns a client builder with the connection settings the model providers use, so other
+/// HTTP clients in Borril behave the same way, proxy environment variables included.
+pub fn http_client_builder(cfg: &HttpTransportConfig) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(cfg.connect_timeout)
         .pool_idle_timeout(cfg.pool_idle_timeout)
         .tcp_keepalive(cfg.tcp_keepalive)
+}
+
+pub fn try_build_http_client(cfg: &HttpTransportConfig) -> Result<reqwest::Client, ProviderError> {
+    http_client_builder(cfg)
         .build()
         .map_err(|e| ProviderError::TransientNetwork {
             detail: format!("failed to build HTTP client: {e}"),

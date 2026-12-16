@@ -71,7 +71,7 @@ pub use hooks::{
     BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, ComposedHooks, HeadMoveInput,
     HeadMoveKind, HookHandler, OnYieldDecision, OnYieldInput,
 };
-pub use mcp::{McpError, McpStdioClient, McpStdioConfig, McpToolPolicy};
+pub use mcp::{McpClient, McpError, McpServerConfig, McpToolPolicy, McpTransport};
 pub use models::{AllowedModel, ModelStatus, ModelSwitch};
 pub use permissions::TemplatePermissions;
 pub use plugin::{Plugin, PluginInfo, PluginRegistrar};
