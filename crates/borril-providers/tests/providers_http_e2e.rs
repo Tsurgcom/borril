@@ -266,16 +266,25 @@ fn count_terminal_events(events: &[ProviderEvent]) -> usize {
 }
 
 #[test]
-fn anthropic_request_places_four_cache_breakpoints_and_strips_on_none() {
+fn anthropic_request_places_cache_breakpoints_at_most_four_and_strips_on_none() {
     let req = sample_projected_request();
 
     let body_ext =
         build_anthropic_request_body("claude-sonnet-4-5", 4096, CacheRetention::Extended, &req);
-    assert_eq!(
-        body_ext["tools"][1]["cache_control"],
-        json!({"type": "ephemeral", "ttl": "1h"})
+    assert!(
+        body_ext["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t.get("cache_control").is_none()),
+        "the system prompt's breakpoint covers the tools before it"
     );
-    assert!(body_ext["tools"][0].get("cache_control").is_none());
+    assert_eq!(
+        body_ext["system"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"}),
+        "the stable system prompt keeps its own breakpoint, so it is read after a compaction changes the epoch block"
+    );
+    assert_eq!(body_ext.to_string().matches("cache_control").count(), 4);
     assert_eq!(body_ext["tools"][0]["strict"], true);
     assert!(body_ext["tools"][1].get("strict").is_none());
 
@@ -295,6 +304,38 @@ fn anthropic_request_places_four_cache_breakpoints_and_strips_on_none() {
     assert_eq!(
         body_ext["messages"][2]["content"][0]["cache_control"],
         json!({"type": "ephemeral", "ttl": "1h"})
+    );
+
+    let mut no_epoch = req.clone();
+    no_epoch.layer2_core_profile = Default::default();
+    no_epoch.layer2_host_truth_baseline = json!({});
+    let body = build_anthropic_request_body(
+        "claude-sonnet-4-5",
+        4096,
+        CacheRetention::Extended,
+        &no_epoch,
+    );
+    assert_eq!(body["system"].as_array().unwrap().len(), 1);
+    assert!(body["system"][0].get("cache_control").is_some());
+    assert_eq!(body.to_string().matches("cache_control").count(), 3);
+
+    let mut no_system = no_epoch.clone();
+    no_system.layer1_persona = String::new();
+    no_system.layer1_prompt = Default::default();
+    no_system.layer1_pinned_skills.clear();
+    no_system.layer1_available_skills.clear();
+    no_system.layer1_deferred_tool_catalog.clear();
+    no_system.layer1_output_schema = None;
+    let body = build_anthropic_request_body(
+        "claude-sonnet-4-5",
+        4096,
+        CacheRetention::Extended,
+        &no_system,
+    );
+    assert!(body.get("system").is_none());
+    assert!(
+        body["tools"][1].get("cache_control").is_some(),
+        "without a system prompt the tools keep the breakpoint"
     );
 
     let body_none =

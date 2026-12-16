@@ -12,7 +12,7 @@ pub const SCHEMA_STEPS: &[(i32, &str)] = &[
     ),
     (
         18,
-        "whether each artifact's source was trusted, and the model and reasoning effort the host or the user chose for each instance",
+        "whether each artifact's source was trusted, and the model and reasoning effort the host or the user chose for each instance, and log entries that hold the session context frozen for each context epoch",
     ),
 ];
 

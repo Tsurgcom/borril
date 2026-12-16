@@ -6572,3 +6572,29 @@ fn the_kept_session_context_is_not_a_turn_and_redo_keeps_the_order() {
     );
     assert_eq!(request.layer2_session_context, None);
 }
+
+#[test]
+fn stored_entry_kinds_keep_their_json() {
+    let epoch = FrameEntryKind::EpochContext {
+        checkpoint_seq: 4,
+        text: "Recorded when this part of the conversation began, and not updated since.\nDate: 2026-12-14, a Monday, in the time zone Europe/Berlin (UTC+01:00).".into(),
+    };
+    let golden = r#"{"EpochContext":{"checkpoint_seq":4,"text":"Recorded when this part of the conversation began, and not updated since.\nDate: 2026-12-14, a Monday, in the time zone Europe/Berlin (UTC+01:00)."}}"#;
+    assert_eq!(serde_json::to_string(&epoch).unwrap(), golden);
+    assert_eq!(
+        serde_json::from_str::<FrameEntryKind>(golden).unwrap(),
+        epoch
+    );
+    for older in [
+        r#"{"SystemNotice":{"text":"hi"}}"#,
+        r#"{"Rewind":{"from_seq":2,"to_seq":5}}"#,
+        r#"{"Redo":{"rewind_seq":6}}"#,
+        r#"{"UserInput":{"port_id":"ask","payload":"hi"}}"#,
+    ] {
+        let kind: FrameEntryKind = serde_json::from_str(older).unwrap();
+        assert!(
+            !matches!(kind, FrameEntryKind::EpochContext { .. }),
+            "{older}"
+        );
+    }
+}

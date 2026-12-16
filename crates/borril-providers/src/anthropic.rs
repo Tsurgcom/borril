@@ -375,10 +375,10 @@ pub fn build_anthropic_request_body_with_model(
             "text": layer2,
         }));
     }
-    if let Some(ref cc_val) = cc
-        && let Some(last) = system_blocks.last_mut()
-    {
-        last["cache_control"] = cc_val.clone();
+    if let Some(ref cc_val) = cc {
+        for block in &mut system_blocks {
+            block["cache_control"] = cc_val.clone();
+        }
     }
 
     let allow_strict_tools = strict_tools_override.unwrap_or(caps.strict_tools);
@@ -409,6 +409,7 @@ pub fn build_anthropic_request_body_with_model(
         })
         .collect();
     if let Some(ref cc_val) = cc
+        && system_blocks.is_empty()
         && let Some(last_tool) = tools.last_mut()
     {
         last_tool["cache_control"] = cc_val.clone();
