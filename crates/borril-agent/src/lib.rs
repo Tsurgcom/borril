@@ -15,6 +15,10 @@
 //! assert_eq!(agent.id(), borril_agent::AGENT_ID);
 //! ```
 
+pub mod commands;
+pub mod extensions;
+pub mod hooks;
+
 use borril_plugins::{Checkpoints, CodingPlugin, OsSandbox};
 use borril_runtime::search::WEB_SEARCH_TOOL;
 use borril_runtime::{
@@ -149,6 +153,8 @@ pub struct AgentConfig {
     pub sandbox_network: bool,
     /// More paths sandboxed commands may write, such as a build cache.
     pub writable_paths: Vec<PathBuf>,
+    /// The user's own hooks, which run without asking because the user wrote them.
+    pub hooks: Vec<hooks::HookDef>,
 }
 
 impl Default for AgentConfig {
@@ -162,6 +168,7 @@ impl Default for AgentConfig {
             sandbox: true,
             sandbox_network: true,
             writable_paths: Vec::new(),
+            hooks: Vec::new(),
         }
     }
 }
@@ -175,6 +182,7 @@ const KEYS: &[&str] = &[
     "sandbox",
     "sandbox_network",
     "writable_paths",
+    "hooks",
 ];
 
 fn text<'a>(key: &str, value: &'a Value) -> Result<&'a str, String> {
@@ -247,6 +255,7 @@ impl AgentConfig {
                     config.writable_paths =
                         list(key, value)?.into_iter().map(PathBuf::from).collect();
                 }
+                "hooks" => config.hooks = hooks::parse_hooks(value)?,
                 other => {
                     return Err(format!(
                         "unknown key 'agent.{other}'; expected one of {}",

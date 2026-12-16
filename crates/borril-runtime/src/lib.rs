@@ -56,7 +56,7 @@ pub use borril_kernel::{
     JudgeVerdict, Limit, MAX_HOST_NOTICE_BYTES, MAX_TOOL_DETAILS_BYTES, PLAN_MODE_OFF_NOTICE,
     PLAN_MODE_ON_NOTICE, PLAN_MODE_REFUSAL, PermissionMode, PermissionRule, ProactiveSettings,
     ReasoningEffort, RuleAction, RuleScope, RuleSubject, ScopedRule, TimeSettings, ToolDetail,
-    UndoneSideEffect,
+    ToolExecutionOutcome, UndoneSideEffect,
 };
 pub use builder::RuntimeBuilder;
 pub use checkpoints::{

@@ -1,0 +1,557 @@
+//! Hooks: shell commands the agent runs before and after tool calls and when a turn ends.
+
+use async_trait::async_trait;
+use borril_runtime::{
+    AfterToolInput, AfterTurnInput, BeforeToolDecision, BeforeToolInput, HookHandler,
+    ToolExecutionOutcome,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// How long a hook may run when its `timeout` is not set.
+pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
+
+const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const BLOCK_EXIT: i32 = 2;
+
+/// When a hook runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HookEvent {
+    /// Before a tool call runs, after the call is stored. Exit 2 refuses the call.
+    BeforeTool,
+    /// After a tool call ran, before the model sees the result. Output is added to the result.
+    AfterTool,
+    /// After a turn ends, whatever its outcome. The hook only observes.
+    AfterTurn,
+}
+
+impl HookEvent {
+    /// Returns the name the event is written as: `before_tool`, `after_tool` or `after_turn`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BeforeTool => "before_tool",
+            Self::AfterTool => "after_tool",
+            Self::AfterTurn => "after_turn",
+        }
+    }
+}
+
+/// One hook from a config file's `[[agent.hooks]]` list.
+///
+/// ```toml
+/// [[agent.hooks]]
+/// event = "before_tool"
+/// matcher = "bash|write"
+/// command = "./scripts/check-call.sh"
+/// timeout = 30
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookDef {
+    /// When the hook runs.
+    pub event: HookEvent,
+    /// The tools it runs for, as names where `*` matches any characters and `|` separates
+    /// alternatives; every tool when unset. Only tool events take one.
+    pub matcher: Option<String>,
+    /// The shell command, run with `sh -c` in the project root.
+    pub command: String,
+    /// How long it may run before it is stopped.
+    pub timeout: Duration,
+}
+
+impl HookDef {
+    fn matches(&self, tool: &str) -> bool {
+        self.matcher
+            .as_deref()
+            .is_none_or(|m| m.split('|').any(|alt| glob(alt.trim(), tool)))
+    }
+}
+
+fn glob(pattern: &str, text: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == text,
+        Some((head, tail)) => {
+            text.starts_with(head)
+                && (0..=text.len() - head.len()).any(|skip| {
+                    text.is_char_boundary(head.len() + skip)
+                        && glob(tail, &text[head.len() + skip..])
+                })
+        }
+    }
+}
+
+/// Parses the `hooks` list of an `[agent]` table.
+///
+/// # Errors
+///
+/// Returns what is wrong, naming the key: an unknown event or key, a missing command, a
+/// matcher on `after_turn`, or a timeout that is not a positive number of seconds.
+pub fn parse_hooks(value: &Value) -> Result<Vec<HookDef>, String> {
+    let items = value
+        .as_array()
+        .ok_or("agent.hooks must be a list of tables such as [[agent.hooks]]")?;
+    let mut hooks = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let at = format!("agent.hooks[{index}]");
+        let table = item
+            .as_object()
+            .ok_or_else(|| format!("{at} must be a table"))?;
+        let mut event = None;
+        let mut matcher = None;
+        let mut command = None;
+        let mut timeout = DEFAULT_HOOK_TIMEOUT;
+        for (key, value) in table {
+            let text = || {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("{at}.{key} must be a string"))
+            };
+            match key.as_str() {
+                "event" => {
+                    event = Some(match text()?.as_str() {
+                        "before_tool" => HookEvent::BeforeTool,
+                        "after_tool" => HookEvent::AfterTool,
+                        "after_turn" => HookEvent::AfterTurn,
+                        other => {
+                            return Err(format!(
+                                "{at}.event {other:?} is unknown; expected before_tool, \
+                                 after_tool or after_turn"
+                            ));
+                        }
+                    });
+                }
+                "matcher" => matcher = Some(text()?),
+                "command" => command = Some(text()?),
+                "timeout" => {
+                    let secs = value.as_u64().filter(|s| *s > 0).ok_or_else(|| {
+                        format!("{at}.timeout must be a positive whole number of seconds")
+                    })?;
+                    timeout = Duration::from_secs(secs);
+                }
+                other => {
+                    return Err(format!(
+                        "unknown key '{at}.{other}'; expected event, matcher, command or timeout"
+                    ));
+                }
+            }
+        }
+        let event = event.ok_or_else(|| format!("{at} needs an event"))?;
+        let command = command
+            .filter(|c| !c.trim().is_empty())
+            .ok_or_else(|| format!("{at} needs a command"))?;
+        if event == HookEvent::AfterTurn && matcher.is_some() {
+            return Err(format!("{at}.matcher applies only to tool events"));
+        }
+        hooks.push(HookDef {
+            event,
+            matcher,
+            command,
+            timeout,
+        });
+    }
+    Ok(hooks)
+}
+
+/// Returns a digest of hook definitions, which changes when any event, matcher, command or
+/// timeout changes.
+pub fn hooks_digest(hooks: &[HookDef]) -> String {
+    let canonical: Vec<Value> = hooks
+        .iter()
+        .map(|h| json!([h.event.name(), h.matcher, h.command, h.timeout.as_secs()]))
+        .collect();
+    let digest = Sha256::digest(Value::Array(canonical).to_string().as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The projects whose hooks the user trusted, kept in one file outside every project.
+///
+/// Each project is keyed by its canonical root and remembers the digest of the hooks the
+/// user saw, so a change to them asks again.
+#[derive(Clone, Debug)]
+pub struct HookTrust {
+    path: PathBuf,
+}
+
+impl HookTrust {
+    /// Uses the trust store at `path`, which need not exist yet.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// The file the store is kept in.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read(&self) -> BTreeMap<String, String> {
+        std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Returns whether the user trusted exactly these hooks for the project at `root`.
+    pub fn is_trusted(&self, root: &Path, digest: &str) -> bool {
+        self.read()
+            .get(&root.to_string_lossy().into_owned())
+            .is_some_and(|d| d == digest)
+    }
+
+    /// Records that the user trusts the hooks with `digest` for the project at `root`,
+    /// replacing what was trusted for it before.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error when the store can't be written.
+    pub fn trust(&self, root: &Path, digest: &str) -> std::io::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let mut all = self.read();
+        all.insert(root.to_string_lossy().into_owned(), digest.to_string());
+        if let Some(dir) = self.path.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        let temp = self
+            .path
+            .with_extension(format!("tmp{}", std::process::id()));
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&temp)?;
+            file.write_all(serde_json::to_string_pretty(&all)?.as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&temp, &self.path)
+    }
+}
+
+/// Where a hook's warnings go: the terminal's notice line, or standard error.
+pub type HookNotices = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Runs the user's hooks, and the project's once the user trusts them, as shell commands.
+///
+/// A hook gets a JSON description of the event on standard input and runs in the project
+/// root as the user, with the user's environment. Exit 0 goes on, and after a tool call its
+/// output is added to the result. Exit 2 refuses a call before it runs, with standard error
+/// as the reason the model sees, and after a call adds standard error to the result. Any
+/// other exit, a timeout or a hook that can't start is a warning to the user and the call
+/// goes on.
+///
+/// A hook can refuse a call or add to its result, but never approve one: it answers only
+/// "go on" or "refuse", so the permission rules, the bash floor, the secret checks and plan
+/// mode still decide every call it lets through.
+pub struct ShellHooks {
+    root: PathBuf,
+    user: Vec<HookDef>,
+    project: Vec<HookDef>,
+    project_trusted: Arc<AtomicBool>,
+    notices: HookNotices,
+}
+
+struct Ran {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl ShellHooks {
+    /// Runs `user` hooks, then `project` hooks while `project_trusted` is set, in `root`.
+    pub fn new(
+        root: impl Into<PathBuf>,
+        user: Vec<HookDef>,
+        project: Vec<HookDef>,
+        project_trusted: Arc<AtomicBool>,
+        notices: HookNotices,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            user,
+            project,
+            project_trusted,
+            notices,
+        }
+    }
+
+    /// Returns how long the runtime must let one event's hooks run: the sum of the longest
+    /// event's timeouts, plus a margin.
+    pub fn time_budget(&self) -> Duration {
+        let mut sums: BTreeMap<HookEvent, Duration> = BTreeMap::new();
+        for hook in self.user.iter().chain(&self.project) {
+            *sums.entry(hook.event).or_default() += hook.timeout;
+        }
+        sums.into_values().max().unwrap_or_default() + Duration::from_secs(5)
+    }
+
+    fn active(&self, event: HookEvent, tool: Option<&str>) -> Vec<&HookDef> {
+        let project = self.project_trusted.load(Ordering::SeqCst);
+        self.user
+            .iter()
+            .chain(self.project.iter().filter(|_| project))
+            .filter(|h| h.event == event && tool.is_none_or(|t| h.matches(t)))
+            .collect()
+    }
+
+    async fn run(&self, hook: &HookDef, input: &Value) -> Option<Ran> {
+        let mut child = match tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(&hook.command)
+            .current_dir(&self.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                (self.notices)(format!("⚠ hook {:?} could not start: {e}", hook.command));
+                return None;
+            }
+        };
+        let stdin = child.stdin.take();
+        let payload = input.to_string();
+        let mut stdout = child.stdout.take()?;
+        let mut stderr = child.stderr.take()?;
+        let write = async move {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(payload.as_bytes()).await;
+            }
+        };
+        let work = async {
+            let ((), out, err) = tokio::join!(write, capped(&mut stdout), capped(&mut stderr));
+            let status = child.wait().await.ok();
+            (status, out, err)
+        };
+        match tokio::time::timeout(hook.timeout, work).await {
+            Ok((status, stdout, stderr)) => Some(Ran {
+                code: status.and_then(|s| s.code()),
+                stdout,
+                stderr,
+            }),
+            Err(_) => {
+                (self.notices)(format!(
+                    "⚠ hook {:?} timed out after {}s and was stopped",
+                    hook.command,
+                    hook.timeout.as_secs()
+                ));
+                None
+            }
+        }
+    }
+
+    fn warn(&self, hook: &HookDef, ran: &Ran) {
+        let code = ran
+            .code
+            .map_or_else(|| "a signal".to_string(), |c| c.to_string());
+        let detail = ran.stderr.trim();
+        (self.notices)(if detail.is_empty() {
+            format!("⚠ hook {:?} exited with {code}", hook.command)
+        } else {
+            format!("⚠ hook {:?} exited with {code}: {detail}", hook.command)
+        });
+    }
+}
+
+async fn capped(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
+    let mut kept = Vec::new();
+    let mut buffer = [0u8; 8192];
+    while let Ok(n) = reader.read(&mut buffer).await {
+        if n == 0 {
+            break;
+        }
+        let room = MAX_OUTPUT_BYTES.saturating_sub(kept.len());
+        kept.extend_from_slice(&buffer[..n.min(room)]);
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+fn add_note(outcome: ToolExecutionOutcome, note: &str) -> ToolExecutionOutcome {
+    match outcome {
+        ToolExecutionOutcome::Ok {
+            content,
+            raw_byte_len,
+            profile_patch,
+            trust,
+            details,
+        } => {
+            let content = match content {
+                Value::String(text) => Value::String(format!("{text}\n\n{note}")),
+                other => json!({ "result": other, "hook": note }),
+            };
+            ToolExecutionOutcome::Ok {
+                content,
+                raw_byte_len: raw_byte_len + note.len(),
+                profile_patch,
+                trust,
+                details,
+            }
+        }
+        ToolExecutionOutcome::Error { message } => ToolExecutionOutcome::Error {
+            message: format!("{message}\n\n{note}"),
+        },
+        suspend @ ToolExecutionOutcome::Suspend { .. } => suspend,
+    }
+}
+
+#[async_trait]
+impl HookHandler for ShellHooks {
+    async fn before_tool(&self, input: BeforeToolInput) -> BeforeToolDecision {
+        let payload = json!({
+            "event": HookEvent::BeforeTool.name(),
+            "project": self.root,
+            "instance_id": input.instance_id,
+            "turn_id": input.turn_id,
+            "call_id": input.call_id,
+            "tool": input.tool_name,
+            "args": input.args,
+        });
+        for hook in self.active(HookEvent::BeforeTool, Some(&input.tool_name)) {
+            let Some(ran) = self.run(hook, &payload).await else {
+                continue;
+            };
+            match ran.code {
+                Some(0) => {}
+                Some(BLOCK_EXIT) => {
+                    let reason = ran.stderr.trim();
+                    return BeforeToolDecision::Deny {
+                        reason: if reason.is_empty() {
+                            format!("a hook refused this call: {}", hook.command)
+                        } else {
+                            format!("a hook refused this call: {reason}")
+                        },
+                    };
+                }
+                _ => self.warn(hook, &ran),
+            }
+        }
+        BeforeToolDecision::Allow
+    }
+
+    async fn after_tool(
+        &self,
+        input: AfterToolInput,
+        mut outcome: ToolExecutionOutcome,
+    ) -> ToolExecutionOutcome {
+        if matches!(outcome, ToolExecutionOutcome::Suspend { .. }) {
+            return outcome;
+        }
+        let hooks = self.active(HookEvent::AfterTool, Some(&input.tool_name));
+        if hooks.is_empty() {
+            return outcome;
+        }
+        let result = match &outcome {
+            ToolExecutionOutcome::Ok { content, .. } => json!({ "ok": true, "content": content }),
+            ToolExecutionOutcome::Error { message } => json!({ "ok": false, "error": message }),
+            ToolExecutionOutcome::Suspend { .. } => Value::Null,
+        };
+        let payload = json!({
+            "event": HookEvent::AfterTool.name(),
+            "project": self.root,
+            "instance_id": input.instance_id,
+            "turn_id": input.turn_id,
+            "call_id": input.call_id,
+            "tool": input.tool_name,
+            "args": input.args,
+            "result": result,
+        });
+        for hook in hooks {
+            let Some(ran) = self.run(hook, &payload).await else {
+                continue;
+            };
+            match ran.code {
+                Some(0) if !ran.stdout.trim().is_empty() => {
+                    outcome = add_note(outcome, &format!("[hook] {}", ran.stdout.trim()));
+                }
+                Some(0) => {}
+                Some(BLOCK_EXIT) => {
+                    let reason = ran.stderr.trim();
+                    let reason = if reason.is_empty() {
+                        hook.command.as_str()
+                    } else {
+                        reason
+                    };
+                    outcome = add_note(outcome, &format!("[hook objected] {reason}"));
+                }
+                _ => self.warn(hook, &ran),
+            }
+        }
+        outcome
+    }
+
+    async fn after_turn(&self, input: AfterTurnInput) {
+        let hooks = self.active(HookEvent::AfterTurn, None);
+        if hooks.is_empty() {
+            return;
+        }
+        let payload = json!({
+            "event": HookEvent::AfterTurn.name(),
+            "project": self.root,
+            "instance_id": input.instance_id,
+            "turn_id": input.turn_id,
+            "outcome": input.outcome,
+        });
+        for hook in hooks {
+            if let Some(ran) = self.run(hook, &payload).await
+                && ran.code != Some(0)
+            {
+                self.warn(hook, &ran);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hooks_parse_with_defaults_and_refuse_mistakes() {
+        let hooks = parse_hooks(&json!([
+            { "event": "before_tool", "matcher": "bash|mcp__*", "command": "true", "timeout": 5 },
+            { "event": "after_turn", "command": "echo done" },
+        ]))
+        .unwrap();
+        assert_eq!(hooks[0].timeout, Duration::from_secs(5));
+        assert_eq!(hooks[1].timeout, DEFAULT_HOOK_TIMEOUT);
+        assert!(hooks[0].matches("bash") && hooks[0].matches("mcp__github__search"));
+        assert!(!hooks[0].matches("write"));
+        for bad in [
+            json!({ "event": "before_tool" }),
+            json!([{ "event": "session_start", "command": "x" }]),
+            json!([{ "event": "before_tool", "command": "x", "approve": true }]),
+            json!([{ "event": "after_turn", "command": "x", "matcher": "bash" }]),
+            json!([{ "event": "after_tool", "command": "x", "timeout": 0 }]),
+            json!([{ "event": "after_tool", "command": " " }]),
+        ] {
+            assert!(parse_hooks(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_digest_follows_every_field() {
+        let base = parse_hooks(&json!([{ "event": "before_tool", "command": "a" }])).unwrap();
+        let digest = hooks_digest(&base);
+        assert_eq!(digest, hooks_digest(&base.clone()));
+        for changed in [
+            json!([{ "event": "after_tool", "command": "a" }]),
+            json!([{ "event": "before_tool", "command": "b" }]),
+            json!([{ "event": "before_tool", "command": "a", "matcher": "bash" }]),
+            json!([{ "event": "before_tool", "command": "a", "timeout": 1 }]),
+        ] {
+            assert_ne!(digest, hooks_digest(&parse_hooks(&changed).unwrap()));
+        }
+    }
+}
