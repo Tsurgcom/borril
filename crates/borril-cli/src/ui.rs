@@ -6,8 +6,9 @@ use crate::screen::{Line, Live, Screen, Tone};
 use crate::status::{LiveTool, Meter, Status, status_line};
 use borril_kernel::{PendingInteraction, ResumeDecision, RuleScope, TurnOutcome};
 use borril_runtime::{
-    AgentEvent, BorrilRuntime, CheckpointError, CommandInfo, CommandKind, CommandOutcome,
-    FileChangeKind, RestorePlan, RestoreRequest, RuntimeError, Session, SessionInput, TurnStream,
+    AgentEvent, BorrilRuntime, CheckpointError, CheckpointTarget, CommandInfo, CommandKind,
+    CommandOutcome, FileChangeKind, RestorePlan, RestoreRequest, RuntimeError, Session,
+    SessionInput, TurnStream,
 };
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
@@ -173,7 +174,7 @@ enum Job {
     AfterTurn(BorrilRuntime, Session, String),
     Invoke(Session, String, Value),
     Resume(Session, PendingInteraction, Decision),
-    PlanRestore(Session),
+    PlanRestore(Session, CheckpointTarget),
     Restore(Session, RestorePlan),
 }
 
@@ -239,11 +240,12 @@ async fn run_job(job: Job) -> Done {
             };
             stream.map(Done::Turn)
         }
-        Job::PlanRestore(session) => Ok(Done::RestorePlan(
+        Job::PlanRestore(session, target) => Ok(Done::RestorePlan(
             session
                 .restore_files(RestoreRequest {
+                    to: Some(target),
                     dry_run: true,
-                    ..RestoreRequest::default()
+                    force: Vec::new(),
                 })
                 .await,
         )),
@@ -447,6 +449,17 @@ pub fn head_move_lines(verb: &str, report: &Value) -> Vec<(String, bool)> {
 
 fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The checkpoint that matches the conversation after `/undo` or `/redo` reported `report`:
+/// before the first turn undone, or after the last turn redone.
+pub fn restore_target(command: &str, report: &Value) -> Option<CheckpointTarget> {
+    let turns = report.get("turn_ids").and_then(Value::as_array)?;
+    match command {
+        "undo" => turns.first()?.as_str().map(CheckpointTarget::before),
+        "redo" => turns.last()?.as_str().map(CheckpointTarget::after),
+        _ => None,
+    }
 }
 
 /// Describes what restoring files after an undo or redo would change, and what blocks it.
@@ -1367,8 +1380,9 @@ impl<W: Write> Ui<W> {
                 }
                 if self.commands.iter().any(|c| c.name == "checkpoints")
                     && let Some(session) = self.session.clone()
+                    && let Some(target) = restore_target(&outcome.name, &outcome.result)
                 {
-                    self.queue_job(Job::PlanRestore(session));
+                    self.queue_job(Job::PlanRestore(session, target));
                 }
             }
             "checkpoints" if !outcome.is_error => {
@@ -1526,7 +1540,7 @@ pub async fn run<W: Write>(
 mod tests {
     use super::{
         FileChangeKind, RestorePlan, checkpoint_lines, head_move_lines, model_lines,
-        restore_answer, restore_plan_lines, restore_prompt, restored_lines,
+        restore_answer, restore_plan_lines, restore_prompt, restore_target, restored_lines,
     };
     use serde_json::json;
 
@@ -1634,6 +1648,20 @@ mod tests {
         assert!(restore_prompt(&conflicted).contains("[a]ll / [N]o"));
         assert!(!restore_answer(&conflicted, "y"));
         assert!(restore_answer(&conflicted, "all"));
+    }
+
+    #[test]
+    fn undo_restores_to_before_its_first_turn_and_redo_to_after_its_last() {
+        let report = json!({ "turn_ids": ["t1", "t2"] });
+        assert_eq!(
+            restore_target("undo", &report),
+            Some(borril_runtime::CheckpointTarget::before("t1"))
+        );
+        assert_eq!(
+            restore_target("redo", &report),
+            Some(borril_runtime::CheckpointTarget::after("t2"))
+        );
+        assert_eq!(restore_target("undo", &json!({})), None);
     }
 
     #[test]

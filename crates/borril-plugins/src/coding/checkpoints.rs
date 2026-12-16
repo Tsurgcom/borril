@@ -17,6 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const GITLINK: &str = "160000";
 const SYMLINK: &str = "120000";
 const EXECUTABLE: &str = "100755";
+const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(60);
+const NEUTRAL_ATTRIBUTES: &str = "* -text -filter -ident -working-tree-encoding\n";
 
 /// Where and how the `coding` plugin keeps file checkpoints, so the host can put the
 /// project's files back after an undo, redo or edit.
@@ -215,15 +217,41 @@ impl Store {
     }
 
     fn git(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
-        self.git_status(args, input, false)
+        let out = self.run(args, input)?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {} failed: {}",
+                args[0],
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(out.stdout)
     }
 
-    fn git_status(
-        &self,
-        args: &[&str],
-        input: Option<&[u8]>,
-        tolerate_failure: bool,
-    ) -> Result<Vec<u8>, String> {
+    fn add_all(&self) -> Result<(), String> {
+        let args = ["add", "--all", "--ignore-errors", "--", "."];
+        for attempt in 0..2 {
+            let out = self.run(&args, None)?;
+            if out.status.code() != Some(128) {
+                return Ok(());
+            }
+            let lock = self.repo.join("index.lock");
+            let stale = std::fs::metadata(&lock)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > STALE_LOCK);
+            if attempt > 0 || !stale || std::fs::remove_file(&lock).is_err() {
+                return Err(format!(
+                    "git add failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<std::process::Output, String> {
         let mut cmd = self.command();
         cmd.args(args);
         if input.is_some() {
@@ -239,17 +267,9 @@ impl Store {
                 .write_all(input)
                 .map_err(|e| format!("git {}: {e}", args[0]))?;
         }
-        let out = child
+        child
             .wait_with_output()
-            .map_err(|e| format!("git {}: {e}", args[0]))?;
-        if !out.status.success() && !tolerate_failure {
-            return Err(format!(
-                "git {} failed: {}",
-                args[0],
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(out.stdout)
+            .map_err(|e| format!("git {}: {e}", args[0]))
     }
 
     fn ensure_ready(&self) -> Result<(), String> {
@@ -269,6 +289,12 @@ impl Store {
                 }
                 std::fs::create_dir_all(self.repo.join("borril"))
                     .map_err(|e| format!("can't create {}: {e}", self.repo.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&self.repo, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|e| format!("can't protect {}: {e}", self.repo.display()))?;
+                }
                 if !self.repo.join("HEAD").exists() {
                     let out = self
                         .command()
@@ -347,6 +373,7 @@ impl Store {
     fn snapshot(&self) -> Result<(String, Vec<String>), String> {
         let info = self.repo.join("info");
         std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
+        std::fs::write(info.join("attributes"), NEUTRAL_ATTRIBUTES).map_err(|e| e.to_string())?;
         let user_exclude =
             std::fs::read_to_string(self.root.join(".git/info/exclude")).unwrap_or_default();
         let exclude = info.join("exclude");
@@ -399,7 +426,7 @@ impl Store {
                 Some(&list),
             )?;
         }
-        self.git_status(&["add", "--all", "--ignore-errors", "--", "."], None, true)?;
+        self.add_all()?;
         let tree = String::from_utf8_lossy(&self.git(&["write-tree"], None)?)
             .trim()
             .to_owned();
@@ -875,10 +902,15 @@ impl Store {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let mode = if entry.dst_mode == EXECUTABLE {
-                    0o755
-                } else {
-                    0o644
+                let executable = entry.dst_mode == EXECUTABLE;
+                let mode = match existing.as_ref().filter(|m| m.is_file()) {
+                    Some(m) if executable => {
+                        let mode = m.permissions().mode() & 0o7777;
+                        mode | ((mode & 0o444) >> 2)
+                    }
+                    Some(m) => m.permissions().mode() & 0o7777 & !0o111,
+                    None if executable => 0o755,
+                    None => 0o644,
                 };
                 std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
                     .map_err(|e| e.to_string())?;

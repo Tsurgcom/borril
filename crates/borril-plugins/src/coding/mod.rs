@@ -496,7 +496,7 @@ impl Plugin for CodingPlugin {
                 let p = p.clone();
                 let subject = path_subject(&p.root, "path", true, ask_outside);
                 async move {
-                    checkpoints::before_change(&cp, &cx.instance_id, &cx.turn_id).await;
+                    checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
                     let p = guarded(&p, &cx, "write", subject);
                     let result =
                         blocking(move || files::write(&p, &args.path, &args.content)).await?;
@@ -516,7 +516,7 @@ impl Plugin for CodingPlugin {
                 let p = p.clone();
                 let subject = path_subject(&p.root, "path", true, ask_outside);
                 async move {
-                    checkpoints::before_change(&cp, &cx.instance_id, &cx.turn_id).await;
+                    checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
                     let p = guarded(&p, &cx, "edit", subject);
                     let replacement = Replacement {
                         old_string: args.old_string,
@@ -541,7 +541,7 @@ impl Plugin for CodingPlugin {
                 let p = p.clone();
                 let subject = path_subject(&p.root, "path", true, ask_outside);
                 async move {
-                    checkpoints::before_change(&cp, &cx.instance_id, &cx.turn_id).await;
+                    checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
                     let p = guarded(&p, &cx, "multi_edit", subject);
                     let result =
                         blocking(move || files::multi_edit(&p, &args.path, &args.edits)).await?;
@@ -624,7 +624,7 @@ impl Plugin for CodingPlugin {
                 let s = s.clone();
                 let cp = cp.clone();
                 async move {
-                    checkpoints::before_change(&cp, &cx.instance_id, &cx.turn_id).await;
+                    checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
                     if let Some(description) = args.description.filter(|d| !d.trim().is_empty()) {
                         cx.progress.send_text(description);
                     }

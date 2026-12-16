@@ -85,6 +85,9 @@ pub struct ToolCx {
     /// the session that started the subagent, so `session.key` names the user or conversation
     /// whose data a tool should use.
     pub session: InstanceId,
+    /// The session's turn the call belongs to. For a subagent's call, the turn of the
+    /// session that started the subagent; otherwise the same as `turn_id`.
+    pub session_turn_id: String,
     /// Cancelled when the turn is cancelled or the call times out.
     pub cancel: CancellationToken,
     /// Sends progress updates to the host while the tool runs.
@@ -681,6 +684,7 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
             turn_id: ctx.turn_id.clone(),
             instance_id: ctx.instance_id.clone(),
             session: ctx.root_instance_id.clone(),
+            session_turn_id: ctx.root_turn_id.clone(),
             cancel: ctx.cancel.clone(),
             progress,
             notices: match &self.notices {

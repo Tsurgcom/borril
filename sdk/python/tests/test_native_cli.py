@@ -409,6 +409,54 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
 
+    async def test_undo_offers_to_restore_the_files_the_agent_changed(self) -> None:
+        project = Path(self.dir.name) / "project"
+        project.mkdir()
+        notes = project / "notes.txt"
+        notes.write_text("before\n")
+        self.mock._responses[:] = [
+            tool_use("w1", "write", {"path": "notes.txt", "content": "after\n"}),
+            text_reply("Wrote the notes."),
+        ]
+        path = Path(self.dir.name) / "coder.py"
+        path.write_text(
+            textwrap.dedent(
+                f"""
+                from borril import Agent, PermissionMode, ProviderSpec
+
+                agent = Agent(
+                    model="anthropic_mock/claude-sonnet-5-5",
+                    plugins=["coding"],
+                    permission_mode=PermissionMode.ALLOW_ALL,
+                    provider=ProviderSpec(
+                        id="anthropic_mock",
+                        kind="anthropic",
+                        base_url={self.mock.base_url!r},
+                        api_key="sk-mock",
+                    ),
+                    daemon_args=["--coding-root", {str(project)!r}, "--no-sandbox"],
+                )
+                """
+            )
+        )
+        term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
+        await term.expect("(login name)")
+        term.send("change the notes\r")
+        await term.idle("Wrote the notes.")
+        self.assertEqual(notes.read_text(), "after\n")
+        term.send("/checkpoints\r")
+        await term.expect("file checkpoints for 1 turn")
+        term.send("/undo\r")
+        await term.expect("↶ undid 1 turn")
+        await term.expect("~ notes.txt")
+        await term.expect("also restore 1 file? [y/N]")
+        self.assertEqual(notes.read_text(), "after\n")
+        term.send("y\r")
+        await term.expect("⟲ restored 1 file")
+        self.assertEqual(notes.read_text(), "before\n")
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
     async def test_a_broken_file_is_reported_and_exits(self) -> None:
         path = Path(self.dir.name) / "broken.py"
         path.write_text("raise ValueError('nope')\n")

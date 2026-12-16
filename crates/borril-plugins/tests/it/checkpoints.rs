@@ -494,3 +494,122 @@ async fn an_agent_without_checkpoints_reports_them_unavailable() {
     );
     agent.rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_subagents_changes_belong_to_the_session_turn_that_started_it() {
+    let dir = TempDir::new();
+    dir.put("a.txt", "0\n");
+    let script: Vec<Vec<ProviderEvent>> = vec![
+        turn(&[(
+            "s",
+            "spawn_subagent",
+            json!({ "template_id": "helper", "brief": "write it" }),
+        )])
+        .remove(0),
+        turn(&[("w", "write", json!({ "path": "a.txt", "content": "1\n" }))]).remove(0),
+        turn(&[]).remove(0),
+        turn(&[]).remove(0),
+    ];
+    let rt = BorrilRuntime::builder()
+        .provider(Arc::new(ScriptedProvider::new("mock", script)))
+        .plugin(plugin(&dir))
+        .agent(
+            AgentDef::new("coder")
+                .model("mock/m1")
+                .plugin("coding")
+                .subagents(["helper"]),
+        )
+        .agent(AgentDef::new("helper").model("mock/m1").plugin("coding"))
+        .build()
+        .await
+        .unwrap();
+    for template in ["coder", "helper"] {
+        rt.set_template_permission_mode(template, PermissionMode::AllowAll)
+            .unwrap();
+    }
+    let session = rt.session("coder", "ada");
+    let result = session.run("delegate").await.unwrap();
+    assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+    assert_eq!(dir.get("a.txt").unwrap(), "1\n");
+    assert_eq!(session.checkpoints().await.unwrap()[0].changed, ["a.txt"]);
+    session.undo(1).await.unwrap();
+    let plan = session
+        .restore_files(RestoreRequest::default())
+        .await
+        .unwrap();
+    assert!(plan.applied, "{plan:?}");
+    assert_eq!(dir.get("a.txt").unwrap(), "0\n");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn restores_keep_line_endings_and_permissions_and_the_store_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    dir.put(".gitattributes", "* text eol=lf\n");
+    dir.put("crlf.txt", "a\r\nb\r\n");
+    dir.put("secret.txt", "s0\n");
+    let secret = dir.proj().join("secret.txt");
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let agent = Agent::new(
+        plugin(&dir),
+        vec![vec![(
+            "b",
+            "bash",
+            json!({ "command": "printf 'x\\r\\n' > crlf.txt && printf 's1\\n' > secret.txt" }),
+        )]],
+    )
+    .await;
+    agent.turn().await;
+    agent.session.undo(1).await.unwrap();
+    assert!(agent.restore(&[]).await.applied);
+    assert_eq!(
+        std::fs::read(dir.proj().join("crlf.txt")).unwrap(),
+        b"a\r\nb\r\n"
+    );
+    assert_eq!(dir.get("secret.txt").unwrap(), "s0\n");
+    assert_eq!(
+        std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let repo = std::fs::read_dir(dir.store())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(repo.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    agent.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stale_index_lock_left_by_a_killed_snapshot_is_cleared() {
+    let dir = TempDir::new();
+    dir.put("a.txt", "0\n");
+    let agent = Agent::new(
+        plugin(&dir),
+        vec![
+            vec![("w", "write", json!({ "path": "a.txt", "content": "1\n" }))],
+            vec![("w2", "write", json!({ "path": "a.txt", "content": "2\n" }))],
+        ],
+    )
+    .await;
+    agent.turn().await;
+    let repo = std::fs::read_dir(dir.store())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let lock = std::fs::File::create(repo.join("index.lock")).unwrap();
+    lock.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+    drop(lock);
+    agent.turn().await;
+    let listed = agent.session.checkpoints().await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[1].changed, ["a.txt"]);
+    agent.session.undo(1).await.unwrap();
+    assert!(agent.restore(&[]).await.applied);
+    assert_eq!(dir.get("a.txt").unwrap(), "1\n");
+    agent.rt.shutdown().await;
+}
