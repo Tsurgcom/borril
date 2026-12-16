@@ -284,6 +284,7 @@ fn helper_script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
 fn parent_ctx(parent: &InstanceId, call_id: &str) -> ActorContext {
     ActorContext {
         plan_mode: false,
+        approved_by_person: false,
         instance_id: parent.clone(),
         root_instance_id: parent.clone(),
         fence: 1,

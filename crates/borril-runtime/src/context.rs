@@ -20,4 +20,7 @@ pub struct ActorContext {
     /// Whether the call runs in plan mode, where a tool declared with
     /// [`FnTool::runs_in_plan_mode`](crate::FnTool::runs_in_plan_mode) must change nothing.
     pub plan_mode: bool,
+    /// Whether a person or the host approved this specific call, rather than the judge, a
+    /// grant or a permission rule.
+    pub approved_by_person: bool,
 }

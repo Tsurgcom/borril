@@ -44,6 +44,8 @@ pub struct PendingToolCall {
     pub tool_name: String,
     pub args: Value,
     pub approved: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approved_by_person: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args_error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -59,6 +61,7 @@ impl PendingToolCall {
             tool_name: tool_name.into(),
             args,
             approved: false,
+            approved_by_person: false,
             args_error: None,
             reviewed: false,
             reviewed_args: None,

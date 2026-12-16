@@ -2040,6 +2040,7 @@ impl ChildLoop {
     ) -> ActorContext {
         ActorContext {
             plan_mode: false,
+            approved_by_person: false,
             template_generation: self.template_generation,
             instance_id: self.instance_id.clone(),
             root_instance_id: self.driver.root_instance_id.clone(),

@@ -771,6 +771,7 @@ impl BorrilRuntime {
         let turn_id = format!("command_{}", Uuid::new_v4().simple());
         let ctx = ActorContext {
             plan_mode: false,
+            approved_by_person: false,
             instance_id: instance_id.clone(),
             root_instance_id: instance_id.clone(),
             fence: 0,

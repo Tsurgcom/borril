@@ -1784,6 +1784,7 @@ fn handle_model_completed(
     if !response.tool_calls.is_empty() {
         for call in &mut response.tool_calls {
             call.approved = false;
+            call.approved_by_person = false;
             call.reviewed = false;
             call.reviewed_args = None;
         }
@@ -3152,7 +3153,7 @@ fn apply_judge_decision(state: &mut InstanceState, now_ms: u64) -> Vec<Effect> {
             reason: UNATTENDED_DENIAL.into(),
         },
     };
-    resume_suspended(state, interaction_id, resume, now_ms)
+    resume_suspended(state, interaction_id, resume, false, now_ms)
 }
 
 fn handle_host_resume(
@@ -3168,13 +3169,14 @@ fn handle_host_resume(
     {
         return Vec::new();
     }
-    resume_suspended(state, interaction_id, decision, now_ms)
+    resume_suspended(state, interaction_id, decision, true, now_ms)
 }
 
 fn resume_suspended(
     state: &mut InstanceState,
     interaction_id: String,
     decision: ResumeDecision,
+    by_person: bool,
     now_ms: u64,
 ) -> Vec<Effect> {
     if state.lifecycle != LifecycleState::Suspended || state.active_turn.is_some() {
@@ -3229,6 +3231,7 @@ fn resume_suspended(
                     ResumeDecision::Approve => {
                         let mut approved_call = call;
                         approved_call.approved = true;
+                        approved_call.approved_by_person = by_person;
                         match resolve_call_policy(&state.template, &approved_call) {
                             Ok(resolved) => {
                                 resume_call =
@@ -3250,6 +3253,7 @@ fn resume_suspended(
                             new_args
                         };
                         edited_call.approved = true;
+                        edited_call.approved_by_person = by_person;
                         edited_call.args_error = None;
                         edited_call.reviewed_args = None;
                         match resolve_call_policy(&state.template, &edited_call) {
@@ -4188,6 +4192,7 @@ impl ResolvedCallPolicy {
             concurrency: self.concurrency,
             trust: self.trust,
             approved: call.approved,
+            approved_by_person: call.approved_by_person,
             reviewed: call.reviewed,
         }
     }

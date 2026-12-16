@@ -110,6 +110,11 @@ pub struct ToolCx {
     /// [`FnTool::runs_in_plan_mode`](crate::FnTool::runs_in_plan_mode) must then change
     /// nothing, or suspend to ask a person first.
     pub plan_mode: bool,
+    /// Whether a person or the host approved this specific call, rather than only the judge.
+    ///
+    /// A call that runs under a grant or a permission rule, even one a person added, leaves
+    /// this unset, because nobody looked at it. Implies [`approved`](Self::approved).
+    pub approved_by_person: bool,
 }
 
 impl ToolCx {
@@ -804,6 +809,7 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
             ),
             approved,
             plan_mode: ctx.plan_mode,
+            approved_by_person: approved && ctx.approved_by_person,
         };
 
         let res = self.tool.call(typed_args, cx).await;

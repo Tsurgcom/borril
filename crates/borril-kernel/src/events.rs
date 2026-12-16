@@ -79,6 +79,8 @@ pub struct ExecutableToolCall {
     pub trust: TrustLevel,
     pub approved: bool,
     #[serde(default)]
+    pub approved_by_person: bool,
+    #[serde(default)]
     pub reviewed: bool,
     #[serde(default)]
     pub plan_mode: bool,

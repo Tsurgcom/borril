@@ -4031,6 +4031,7 @@ mod snapshot_tests {
         assert_eq!(policies.permission("act"), Permission::Ask);
         let ctx = ActorContext {
             plan_mode: false,
+            approved_by_person: false,
             template_generation: 0,
             instance_id: InstanceId::new("t", "k"),
             root_instance_id: InstanceId::new("t", "k"),

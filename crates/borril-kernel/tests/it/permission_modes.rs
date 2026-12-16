@@ -1707,3 +1707,51 @@ fn a_floor_command_gets_no_always_allow_suggestion() {
         .is_some()
     );
 }
+
+#[test]
+fn only_a_person_approving_the_call_itself_marks_it_approved_by_a_person() {
+    let mut state = instance(PermissionMode::Auto, true);
+    let request = start(&mut state, "t1", "Pay the invoice");
+    let effects = call_tools(&mut state, request, &[("p1", "pay")]);
+    persist_suspension(&mut state, &effects);
+    let effects = step(
+        &mut state,
+        KernelEvent::HostResume {
+            interaction_id: "approve_p1".into(),
+            decision: ResumeDecision::Approve,
+            now_ms: 3_000,
+        },
+    );
+    let calls = executed(&effects);
+    assert!(calls[0].approved && calls[0].approved_by_person);
+    let running = format!("{:?}", state.active_turn.as_ref().unwrap().phase);
+    assert!(running.contains("approved_by_person: true"), "{running}");
+
+    let mut state = instance(PermissionMode::Auto, true);
+    let request = start(&mut state, "t1", "Email Bob");
+    let effects = call_tools(&mut state, request, &[("e1", "send_email")]);
+    let judged = judge_request(&persist_suspension(&mut state, &effects));
+    let effects = send_verdict(&mut state, &judged, verdict(JudgeVerdict::Approve, true));
+    let calls = executed(&effects);
+    assert!(calls[0].approved && !calls[0].approved_by_person);
+
+    let mut state = instance(PermissionMode::Ask, false);
+    state.permissions.session_grants.insert("write_note".into());
+    let request = read_untrusted_page(&mut state);
+    let calls = executed(&call_tools(&mut state, request, &[("w1", "write_note")]));
+    assert!(calls[0].approved && !calls[0].approved_by_person);
+
+    let stored: PendingToolCall = serde_json::from_value(json!({
+        "call_id": "c1",
+        "tool_name": "pay",
+        "args": {},
+        "approved": true,
+    }))
+    .unwrap();
+    assert!(!stored.approved_by_person);
+    assert!(
+        !serde_json::to_string(&stored)
+            .unwrap()
+            .contains("approved_by_person")
+    );
+}

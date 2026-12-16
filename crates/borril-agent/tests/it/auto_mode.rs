@@ -830,3 +830,108 @@ async fn a_restart_without_the_sandbox_sends_test_runs_to_the_judge_again() {
     second.rt.shutdown().await;
     let _ = std::fs::remove_file(&db);
 }
+
+const CREDENTIALS_CHILD: &str = "BORRIL_TEST_CREDENTIALS_CHILD";
+const PROBE: &str = "import os\nkey = os.path.join(os.environ['HOME'], '.ssh', 'id_test')\ntry:\n    print('key', open(key).read().strip())\nexcept OSError as e:\n    print('key hidden', e.errno)\nprint('token', os.environ.get('FAKE_TOKEN', 'unset'))\n";
+
+#[test]
+fn only_a_call_a_person_approved_runs_with_the_users_credentials() {
+    if std::env::var_os(CREDENTIALS_CHILD).is_some() {
+        return;
+    }
+    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("borril_home_{}", uuid::Uuid::new_v4().simple()));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "auto_mode::credentials_in_a_child_with_its_own_home",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(CREDENTIALS_CHILD, "1")
+        .env("HOME", &home)
+        .env("FAKE_TOKEN", "fake-token-value")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let out = String::from_utf8_lossy(&output.stdout);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{out}\n{err}");
+    assert!(out.contains("1 passed"), "{out}\n{err}");
+    assert!(
+        out.contains("credentials checked") || err.contains("skipped"),
+        "{out}\n{err}"
+    );
+}
+
+#[tokio::test]
+async fn credentials_in_a_child_with_its_own_home() {
+    if std::env::var_os(CREDENTIALS_CHILD).is_none() {
+        return;
+    }
+    if !sandboxed().await {
+        return;
+    }
+    let project = Project::new(&[("probe.py", PROBE)]);
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_test"), "id-test-contents\n").unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.email=a@b", "-c", "user.name=a"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+    };
+    let _ = std::fs::remove_dir_all(project.root.join(".git"));
+    git(&project.root, &["init", "-q", "-b", "main"]);
+    git(&project.root, &["add", "probe.py"]);
+    git(&project.root, &["commit", "-qm", "init"]);
+    git(&project.root, &["init", "-q", "--bare", "remote.git"]);
+    git(&project.root, &["remote", "add", "origin", "remote.git"]);
+
+    let a = agent_with(
+        &project,
+        &auto(),
+        PermissionMode::Auto,
+        vec![
+            step(&[bash("push", "git push -q origin main && python3 probe.py")]),
+            text("pushed"),
+            step(&[bash("judged", "python3 probe.py")]),
+            text("done"),
+        ],
+        Options {
+            judge: vec![text("APPROVE the user asked for it")],
+            ..Options::default()
+        },
+    )
+    .await;
+    let outcome = a.session.run("push it").await.unwrap().outcome;
+    let asked = pending(&outcome);
+    assert_eq!(asked.payload["tool_name"], "bash");
+    let outcome = a
+        .session
+        .approve(asked.interaction_id)
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap()
+        .outcome;
+    completed(&outcome);
+    let pushed = ran(&a, "push");
+    assert!(pushed.contains("key id-test-contents"), "{pushed}");
+    assert!(pushed.contains("token fake-token-value"), "{pushed}");
+
+    completed(&a.session.run("probe it").await.unwrap().outcome);
+    assert_eq!(a.provider.seen_judge_requests().len(), 1);
+    let judged = ran(&a, "judged");
+    assert!(
+        judged.contains("key hidden") && !judged.contains("id-test-contents"),
+        "{judged}"
+    );
+    assert!(judged.contains("token unset"), "{judged}");
+    a.rt.shutdown().await;
+    println!("credentials checked");
+}

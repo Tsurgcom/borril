@@ -4233,6 +4233,7 @@ async fn drive_effects(
                     .unwrap_or(0);
                 let ctx = ActorContext {
                     plan_mode: false,
+                    approved_by_person: false,
                     template_generation: handles.template.generation,
                     instance_id: state.id.clone(),
                     root_instance_id: state.id.clone(),
@@ -4317,6 +4318,7 @@ async fn drive_effects(
                     .cloned();
                 let ctx = ActorContext {
                     plan_mode: false,
+                    approved_by_person: false,
                     template_generation: handles.template.generation,
                     instance_id: state.id.clone(),
                     root_instance_id: state.id.clone(),
@@ -5294,6 +5296,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     {
                         let spec_ctx = ActorContext {
                             plan_mode: false,
+                            approved_by_person: false,
                             template_generation,
                             instance_id: instance_id.clone(),
                             root_instance_id: root_instance_id.clone(),

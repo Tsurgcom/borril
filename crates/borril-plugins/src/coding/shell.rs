@@ -321,6 +321,13 @@ impl Job {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SandboxCall {
+    plan_mode: bool,
+    approved: bool,
+    approved_by_person: bool,
+}
+
 pub(crate) struct Shell {
     pub(crate) secrets: SecretFiles,
     pub(crate) policy: borril_kernel::ShellPolicy,
@@ -409,6 +416,67 @@ impl Shell {
         self.probed.get_or_init(|| sandbox.check()).await.clone()
     }
 
+    fn sandbox_args(
+        &self,
+        sandbox: &OsSandbox,
+        command: &str,
+        cx: &SandboxCall,
+        env: &[OsString],
+    ) -> Vec<OsString> {
+        let mut args: Vec<OsString> = [
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--die-with-parent",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        if !sandbox.network || cx.plan_mode {
+            args.push("--unshare-net".into());
+        }
+        if cx.plan_mode {
+            args.extend(["--ro-bind".into(), (&self.root).into(), (&self.root).into()]);
+        } else {
+            for path in std::iter::once(&self.root).chain(&sandbox.writable) {
+                args.extend(["--bind".into(), path.into(), path.into()]);
+            }
+        }
+        for path in self.protected.iter().filter(|p| p.exists()) {
+            args.extend(["--ro-bind".into(), path.into(), path.into()]);
+        }
+        if cx.approved_by_person {
+            return args;
+        }
+        let shown: Vec<String> = if cx.approved {
+            self.reads(command)
+        } else {
+            Vec::new()
+        };
+        for (path, dir) in self.secrets.masks(&self.root) {
+            if shown.iter().any(|read| Path::new(read) == path) {
+                continue;
+            }
+            if dir {
+                args.extend(["--tmpfs".into(), path.into()]);
+            } else {
+                args.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
+            }
+        }
+        for name in env.iter().filter(|name| secret_env(name)) {
+            args.extend(["--unsetenv".into(), name.clone()]);
+        }
+        args
+    }
+
     async fn command(
         &self,
         command: &str,
@@ -433,54 +501,13 @@ impl Shell {
         let mut cmd = match sandbox {
             Some((sandbox, bwrap)) => {
                 let mut cmd = tokio::process::Command::new(bwrap);
-                let mut args: Vec<OsString> = [
-                    "--ro-bind",
-                    "/",
-                    "/",
-                    "--dev",
-                    "/dev",
-                    "--proc",
-                    "/proc",
-                    "--tmpfs",
-                    "/tmp",
-                    "--die-with-parent",
-                    "--unshare-pid",
-                    "--unshare-ipc",
-                    "--unshare-uts",
-                ]
-                .map(OsString::from)
-                .to_vec();
-                if !sandbox.network || cx.plan_mode {
-                    args.push("--unshare-net".into());
-                }
-                if cx.plan_mode {
-                    args.extend(["--ro-bind".into(), (&self.root).into(), (&self.root).into()]);
-                } else {
-                    for path in std::iter::once(&self.root).chain(&sandbox.writable) {
-                        args.extend(["--bind".into(), path.into(), path.into()]);
-                    }
-                }
-                for path in self.protected.iter().filter(|p| p.exists()) {
-                    args.extend(["--ro-bind".into(), path.into(), path.into()]);
-                }
-                let shown: Vec<String> = if cx.approved {
-                    self.reads(command)
-                } else {
-                    Vec::new()
+                let env: Vec<OsString> = std::env::vars_os().map(|(name, _)| name).collect();
+                let call = SandboxCall {
+                    plan_mode: cx.plan_mode,
+                    approved: cx.approved,
+                    approved_by_person: cx.approved_by_person,
                 };
-                for (path, dir) in self.secrets.masks(&self.root) {
-                    if shown.iter().any(|read| Path::new(read) == path) {
-                        continue;
-                    }
-                    if dir {
-                        args.extend(["--tmpfs".into(), path.into()]);
-                    } else {
-                        args.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
-                    }
-                }
-                for (name, _) in std::env::vars_os().filter(|(name, _)| secret_env(name)) {
-                    args.extend(["--unsetenv".into(), name]);
-                }
+                let mut args = self.sandbox_args(sandbox, command, &call, &env);
                 args.extend(["--chdir".into(), self.root.clone().into(), "--".into()]);
                 cmd.args(args).args(["bash", "-c", command]);
                 cmd
@@ -918,8 +945,76 @@ fn collect_output(mut reader: impl Read, max: usize, pending: &Mutex<Vec<u8>>) -
 
 #[cfg(test)]
 mod tests {
-    use super::secret_env;
-    use std::ffi::OsStr;
+    use super::{OsSandbox, SandboxCall, SecretFiles, Shell, secret_env};
+    use std::ffi::{OsStr, OsString};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn shell_with_secret() -> (Shell, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("borril-shell-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let key = dir.join("id_test");
+        std::fs::write(&key, "key").unwrap();
+        let shell = Shell::new(
+            root.clone(),
+            Vec::new(),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            1024,
+            None,
+            SecretFiles {
+                patterns: vec![key.display().to_string()],
+                rules: Arc::new(Vec::new()),
+                subject: borril_kernel::RuleSubject::Path {
+                    arg: "path".into(),
+                    root: root.display().to_string(),
+                    write: false,
+                    ask_outside_root: false,
+                },
+            },
+        );
+        (shell, key)
+    }
+
+    #[test]
+    fn a_call_a_person_approved_runs_with_the_users_secrets() {
+        let (shell, key) = shell_with_secret();
+        let env = [OsString::from("GITHUB_TOKEN"), OsString::from("PATH")];
+        let args_for = |approved, approved_by_person| {
+            shell.sandbox_args(
+                &OsSandbox::new(),
+                "git push",
+                &SandboxCall {
+                    plan_mode: false,
+                    approved,
+                    approved_by_person,
+                },
+                &env,
+            )
+        };
+        let key = key.into_os_string();
+        let by_judge = args_for(true, false);
+        assert!(by_judge.contains(&key), "{by_judge:?}");
+        assert!(by_judge.contains(&OsString::from("--unsetenv")));
+        assert!(by_judge.contains(&OsString::from("GITHUB_TOKEN")));
+        let by_person = args_for(true, true);
+        assert!(!by_person.contains(&key), "{by_person:?}");
+        assert!(!by_person.contains(&OsString::from("--unsetenv")));
+        assert!(by_person.contains(&OsString::from("--unshare-net")));
+        let root = shell.root.clone().into_os_string();
+        assert!(
+            by_person
+                .windows(3)
+                .any(|w| w[0] == "--bind" && w[1] == root)
+        );
+        assert!(
+            by_person
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == "/")
+        );
+        let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
+    }
 
     #[test]
     fn variables_that_look_secret_are_left_out_of_the_sandbox() {
