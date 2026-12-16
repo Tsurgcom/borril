@@ -4,22 +4,44 @@ on:
   push:
     branches:
       - master
-      - main
-      - harness
+      - release
   pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  RUST_BACKTRACE: "1"
   UV_PYTHON: "3.12"
 
 jobs:
   borril-ci:
     name: Borril Rust & Python CI
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          clean: false
+
+      - name: Remove leftovers from earlier runs, keeping the build cache
+        run: git clean -ffdx -e /target/
+
+      - name: Keep the build cache under 40 GB
+        run: |
+          if [ -d target ] && [ "$(du -s --block-size=1G target | cut -f1)" -ge 40 ]; then
+            rm -rf target
+          fi
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -38,36 +60,95 @@ jobs:
           enable-cache: true
           cache-dependency-glob: sdk/python/uv.lock
 
-      - name: Cache Cargo registry, git, and target
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
       - name: Check Rust lint
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: Check Rust lint with Postgres
+        run: cargo clippy --locked --workspace --all-targets --features borril-runtime/postgres,borrild/postgres -- -D warnings
+
       - name: Check Python formatting and lint
         run: |
           uv run --locked --project sdk/python ruff format --check sdk/python
           uv run --locked --project sdk/python ruff check sdk/python
 
-      - name: Run cargo test (kernel, providers, runtime, borrild, eval)
+      - name: Run cargo test
         run: cargo test --locked --workspace
 
-      - name: Build borrild binary
-        run: cargo build --locked --bin borrild
+      - name: Build borrild and borril
+        run: cargo build --locked --bin borrild --bin borril
 
       - name: Run Python SDK tests
+        env:
+          BORRIL_REQUIRE_NATIVE_CLI: "1"
         run: uv run --locked --project sdk/python python -m unittest discover -s sdk/python/tests -v
 
       - name: Run Python SDK tests on Python 3.10
+        env:
+          BORRIL_REQUIRE_NATIVE_CLI: "1"
         run: uv run --locked --isolated --python 3.10 --project sdk/python python -m unittest discover -s sdk/python/tests -v
+
+      - name: Report disk usage
+        if: always()
+        run: |
+          df -h .
+          du -sh target 2>/dev/null || true
+
+  image:
+    name: Image build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          clean: false
+
+      - name: Use the persistent buildx builder
+        run: |
+          docker buildx inspect borril >/dev/null 2>&1 \
+            || docker buildx create --name borril --driver docker-container
+          docker buildx inspect --bootstrap borril >/dev/null
+
+      - name: Build borrild image without pushing
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: >-
+          docker buildx build
+          --builder borril
+          --file deploy/Dockerfile
+          --platform "linux/$ARCH"
+          --build-arg "REVISION=$GITHUB_SHA"
+          --tag "borril/borrild:ci-$ARCH"
+          .
+
+  deploy-config:
+    name: Deployment config checks
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          clean: false
+
+      - name: Verify the systemd unit
+        run: |
+          stub="$RUNNER_TEMP/borrild"
+          printf '#!/bin/sh\nexit 0\n' > "$stub"
+          chmod 0755 "$stub"
+          sed "s|/usr/local/bin/borrild|$stub|g" deploy/systemd/borrild.service > "$RUNNER_TEMP/borrild.service"
+          systemd-analyze verify --man=no "$RUNNER_TEMP/borrild.service"
+
+      - name: Validate the compose file
+        working-directory: deploy/compose
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          docker compose --profile test config --quiet

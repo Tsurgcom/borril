@@ -1,0 +1,347 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  IMAGE: ghcr.io/tsurgcom/borrild
+
+jobs:
+  gate:
+    name: Check the tag is a release
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      minor: ${{ steps.version.outputs.minor }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Require the tagged commit on origin/release
+        run: |
+          git fetch --no-tags origin +refs/heads/release:refs/remotes/origin/release
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/release; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on the release branch; refusing to publish"
+            exit 1
+          fi
+
+      - name: Require the tag to match the package versions
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag $GITHUB_REF_NAME is not vX.Y.Z"
+            exit 1
+          fi
+          cargo_version="$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "borrild") | .version')"
+          python_version="$(sed -n 's/^version = "\(.*\)"/\1/p' sdk/python/pyproject.toml | head -n1)"
+          for found in "$cargo_version" "$python_version"; do
+            if [ "$found" != "$version" ]; then
+              echo "::error::tag $version does not match package version $found"
+              exit 1
+            fi
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "minor=${version%.*}" >> "$GITHUB_OUTPUT"
+
+  binaries:
+    name: Binaries (${{ matrix.arch }})
+    needs: gate
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          clean: false
+
+      - name: Use the persistent buildx builder
+        run: |
+          docker buildx inspect borril >/dev/null 2>&1 \
+            || docker buildx create --name borril --driver docker-container
+          docker buildx inspect --bootstrap borril >/dev/null
+
+      - name: Build borrild and borril in Docker
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          rm -rf "$RUNNER_TEMP/bin-$ARCH"
+          docker buildx build \
+            --builder borril \
+            --file deploy/Dockerfile \
+            --platform "linux/$ARCH" \
+            --target binaries \
+            --output "type=local,dest=$RUNNER_TEMP/bin-$ARCH" \
+            .
+
+      - name: Package binaries
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          rm -rf dist stage
+          mkdir -p dist
+          for bin in borrild borril; do
+            name="$bin-$VERSION-$TARGET"
+            mkdir -p "stage/$name"
+            cp "$RUNNER_TEMP/bin-$ARCH/$bin" LICENSE README.md "stage/$name/"
+            tar -C stage -czf "dist/$name.tar.gz" "$name"
+          done
+          (cd dist && sha256sum ./*.tar.gz > "SHA256SUMS-$TARGET")
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: binaries-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  image:
+    name: Image (${{ matrix.arch }})
+    needs: gate
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    timeout-minutes: 90
+    env:
+      BUILDER: borril
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          clean: false
+
+      - name: Use the persistent buildx builder
+        run: |
+          docker buildx inspect "$BUILDER" >/dev/null 2>&1 \
+            || docker buildx create --name "$BUILDER" --driver docker-container
+          docker buildx inspect --bootstrap "$BUILDER" >/dev/null
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          SOURCE: https://github.com/${{ github.repository }}
+        run: |
+          metadata="$RUNNER_TEMP/metadata-$ARCH.json"
+          docker buildx build \
+            --builder "$BUILDER" \
+            --file deploy/Dockerfile \
+            --platform "linux/$ARCH" \
+            --build-arg "VERSION=$VERSION" \
+            --build-arg "REVISION=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=$SOURCE" \
+            --provenance mode=max \
+            --sbom true \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file "$metadata" \
+            .
+          echo "digest=$(jq -r '."containerimage.digest"' "$metadata")" >> "$GITHUB_OUTPUT"
+
+      - name: Record the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          rm -rf digests
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+
+      - name: Upload the digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+
+  image-manifest:
+    name: Image manifest and signature
+    needs: [gate, image]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Clear digests from earlier runs
+        run: rm -rf digests
+
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digests
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create the multi-arch manifest
+        id: manifest
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          MINOR: ${{ needs.gate.outputs.minor }}
+        run: |
+          sources=()
+          for digest in digests/*; do
+            sources+=("$IMAGE@sha256:$(basename "$digest")")
+          done
+          docker buildx imagetools create \
+            -t "$IMAGE:$VERSION" -t "$IMAGE:$MINOR" -t "$IMAGE:latest" \
+            "${sources[@]}"
+          digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v4
+
+      - name: Sign the image keylessly
+        env:
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+
+  github-release:
+    name: GitHub release
+    needs: [gate, binaries, image-manifest]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Clear binaries from earlier runs
+        run: rm -rf dist
+
+      - name: Download binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binaries-*
+          merge-multiple: true
+          path: dist
+
+      - name: Combine checksums
+        run: |
+          cat dist/SHA256SUMS-* > dist/SHA256SUMS
+          rm dist/SHA256SUMS-*
+          (cd dist && sha256sum --check SHA256SUMS)
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Borril ${{ needs.gate.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*
+
+  python-build:
+    name: Python SDK build
+    needs: gate
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.12.5"
+
+      - name: Build sdist and wheel
+        run: |
+          rm -rf dist
+          uv build --project sdk/python --out-dir dist
+
+      - name: Upload the distributions
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-dist
+          path: dist/*
+          if-no-files-found: error
+
+  pypi:
+    name: Publish to PyPI
+    needs: [gate, python-build, github-release]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    environment:
+      name: release
+      url: https://pypi.org/project/borril/${{ needs.gate.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      - name: Clear distributions from earlier runs
+        run: rm -rf dist
+
+      - name: Download the distributions
+        uses: actions/download-artifact@v8
+        with:
+          name: python-dist
+          path: dist
+
+      - name: Publish with trusted publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  crates:
+    name: Publish to crates.io
+    needs: [gate, github-release]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    environment: release
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          for crate in borril-kernel borril-plugin-guest borril-providers borril-runtime borril-plugins borrild borril-cli; do
+            if curl -fsS -A "borril-release (github actions)" \
+                "https://crates.io/api/v1/crates/$crate/$VERSION" >/dev/null 2>&1; then
+              echo "$crate $VERSION is already published"
+              continue
+            fi
+            cargo publish --locked -p "$crate"
+          done
