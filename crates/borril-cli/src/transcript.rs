@@ -54,6 +54,10 @@ pub enum ToolStatus {
     Failed,
     /// The turn ended before the tool did.
     Interrupted,
+    /// The user refused the call.
+    Refused,
+    /// The model moved on without a result being shown, such as after invalid arguments.
+    NoResult,
 }
 
 /// One tool call as a block: a header line and its output or diff.
@@ -209,7 +213,8 @@ pub fn tool_header(block: &ToolBlock) -> Line {
         ToolStatus::Waiting => ("?", Hue::Warn),
         ToolStatus::Done => ("⏺", Hue::Success),
         ToolStatus::Failed => ("✗", Hue::Error),
-        ToolStatus::Interrupted => ("⏺", Hue::Warn),
+        ToolStatus::Interrupted | ToolStatus::NoResult => ("⏺", Hue::Warn),
+        ToolStatus::Refused => ("✗", Hue::Warn),
     };
     let mut spans = vec![
         Span::new(format!("{mark} "), Style::hue(hue)),
@@ -232,6 +237,8 @@ pub fn tool_header(block: &ToolBlock) -> Line {
         ToolStatus::Waiting => notes.push("waiting for approval".to_string()),
         ToolStatus::Failed => notes.push("error".to_string()),
         ToolStatus::Interrupted => notes.push("interrupted".to_string()),
+        ToolStatus::Refused => notes.push("refused".to_string()),
+        ToolStatus::NoResult => notes.push("no result".to_string()),
         ToolStatus::Done => {}
     }
     for detail in details_list(&block.details) {
@@ -425,16 +432,51 @@ impl Transcript {
         out
     }
 
-    /// Ends the reply, rendering `text` when nothing of it streamed.
+    /// Ends the reply, rendering `text` first when it did not stream.
     pub fn message_end(&mut self, text: Option<&str>) -> Vec<Line> {
         let mut out = self.flush_reasoning();
-        if let Some(text) = text
-            && self.text.is_empty()
-        {
+        if let Some(text) = text {
             out.extend(self.text.push(text));
         }
         out.extend(self.text.finish());
         out
+    }
+
+    /// Starts the model's next step: calls of the last step still open without a result,
+    /// such as one whose arguments were invalid, end as having none.
+    pub fn next_step(&mut self) -> Vec<Line> {
+        for block in &mut self.open {
+            if matches!(block.status, ToolStatus::Running | ToolStatus::Waiting) {
+                block.status = ToolStatus::NoResult;
+            }
+        }
+        self.commit_ready()
+    }
+
+    /// Marks a call the user refused.
+    pub fn tool_refused(&mut self, call_id: &str) -> Vec<Line> {
+        if let Some(block) = self.open.iter_mut().find(|b| b.call_id == call_id) {
+            block.status = ToolStatus::Refused;
+        }
+        self.commit_ready()
+    }
+
+    fn commit_ready(&mut self) -> Vec<Line> {
+        let mut out = Vec::new();
+        while self.open.first().is_some_and(|b| {
+            !matches!(
+                b.status,
+                ToolStatus::Streaming | ToolStatus::Running | ToolStatus::Waiting
+            )
+        }) {
+            let block = self.open.remove(0);
+            out.extend(self.commit(block));
+        }
+        out
+    }
+
+    fn finished(&self, call_id: &str) -> bool {
+        self.done.iter().any(|b| b.call_id == call_id)
     }
 
     /// Feeds a piece of the model's reasoning, drawn dimmed.
@@ -476,7 +518,13 @@ impl Transcript {
 
     /// Feeds a piece of a tool call's arguments as the model writes them.
     pub fn tool_args(&mut self, call_id: &str, name: &str, delta: &str) -> Vec<Line> {
-        let out = self.flush();
+        if self.finished(call_id) {
+            return Vec::new();
+        }
+        let mut out = self.flush();
+        if !self.open.iter().any(|b| b.call_id == call_id) {
+            out.extend(self.next_step());
+        }
         let block = self.block(call_id, name);
         if block.status == ToolStatus::Streaming {
             block.args_text.push_str(delta);
@@ -486,6 +534,9 @@ impl Transcript {
 
     /// Records that a tool call started with its complete arguments.
     pub fn tool_started(&mut self, call_id: &str, name: &str, args: &Value) -> Vec<Line> {
+        if self.finished(call_id) {
+            return Vec::new();
+        }
         let out = self.flush();
         let block = self.block(call_id, name);
         block.args = args.clone();
@@ -530,6 +581,9 @@ impl Transcript {
         duration_ms: Option<u64>,
         details: Option<Value>,
     ) -> Vec<Line> {
+        if self.finished(call_id) {
+            return Vec::new();
+        }
         let mut out = self.flush();
         let block = self.block(call_id, name);
         block.status = if is_error {
@@ -541,14 +595,7 @@ impl Transcript {
         block.duration_ms = duration_ms;
         block.details = details;
         block.progress.clear();
-        while self
-            .open
-            .first()
-            .is_some_and(|b| matches!(b.status, ToolStatus::Done | ToolStatus::Failed))
-        {
-            let block = self.open.remove(0);
-            out.extend(self.commit(block));
-        }
+        out.extend(self.commit_ready());
         out
     }
 
@@ -573,7 +620,7 @@ impl Transcript {
             if drop_open || block.status == ToolStatus::Streaming {
                 continue;
             }
-            if block.status != ToolStatus::Done && block.status != ToolStatus::Failed {
+            if matches!(block.status, ToolStatus::Running | ToolStatus::Waiting) {
                 block.status = ToolStatus::Interrupted;
             }
             out.extend(self.commit(block));
@@ -787,6 +834,34 @@ mod tests {
         );
         assert_eq!(texts(&t.expand(2).unwrap())[0], "⏺ read a · 7ms");
         assert!(t.expand(3).is_none());
+        assert!(
+            t.tool_finished("a", "read", &json!("A"), false, Some(7), None)
+                .is_empty()
+        );
+        assert!(
+            t.tool_started("a", "read", &json!({ "path": "a" }))
+                .is_empty()
+        );
+        assert!(!t.in_progress());
+    }
+
+    #[test]
+    fn calls_without_a_result_do_not_hold_back_later_ones() {
+        let mut t = Transcript::new(None, true);
+        t.tool_waiting("a", "rm", &json!({ "path": "x" }));
+        t.tool_started("b", "read", &json!({ "path": "b" }));
+        assert!(
+            t.tool_finished("b", "read", &json!("B"), false, None, None)
+                .is_empty()
+        );
+        assert_eq!(
+            texts(&t.tool_refused("a")),
+            ["✗ rm x · refused", "⏺ read b", "  ⎿ B"]
+        );
+        t.tool_started("c", "bad", &json!({}));
+        let next = t.tool_args("d", "read", "{");
+        assert_eq!(texts(&next), ["⏺ bad · no result"]);
+        assert_eq!(texts(&t.live()), ["⏺ read · writing 1 B"]);
     }
 
     fn entry(seq: u64, kind: FrameEntryKind, details: Option<Value>) -> FrameEntry {
@@ -813,7 +888,7 @@ mod tests {
         drawn.extend(live.tool_started("c1", "edit", &args));
         drawn.extend(live.tool_finished("c1", "edit", &result, false, None, Some(details.clone())));
         drawn.extend(live.message_delta("Done."));
-        drawn.extend(live.message_end(Some("Done.")));
+        drawn.extend(live.message_end(None));
         drawn.extend(live.end_turn(false));
 
         let entries = vec![

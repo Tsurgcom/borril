@@ -20,7 +20,7 @@ use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,6 +33,7 @@ const FRAME: Duration = Duration::from_millis(16);
 const SPINNER_FRAME: Duration = Duration::from_millis(120);
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const APPROVAL_DIFF_LINES: usize = 40;
+const REPLAY_LINES: usize = 400;
 const APPROVAL_ARG_LINES: usize = 12;
 const CONTINUE_MESSAGE: &str = "Your previous turn stopped during a tool call and did not \
 finish. The tool may or may not have run: check its effects before you run it again, then \
@@ -376,6 +377,8 @@ struct Ui<W: Write> {
     order: VecDeque<String>,
     finished: HashSet<String>,
     transcript: Transcript,
+    streamed: HashSet<String>,
+    waiting: HashMap<String, String>,
     activity: String,
     busy_since: Option<Instant>,
     meter: Meter,
@@ -879,6 +882,9 @@ impl<W: Write> Ui<W> {
     }
 
     fn show_recovery(&mut self) {
+        if matches!(self.mode, Mode::Recover) {
+            return;
+        }
         self.say(
             "⚠ the last turn stopped during a tool call and needs recovery: the tool may have \
              run, and Borril never runs it twice",
@@ -906,7 +912,11 @@ impl<W: Write> Ui<W> {
             self.say("┄ earlier messages not shown ┄", Tone::Dim);
         }
         let shown: Vec<_> = entries.into_iter().filter(|e| e.seq >= from).collect();
-        let lines = self.transcript.replay(&shown, turn_running);
+        let mut lines = self.transcript.replay(&shown, turn_running);
+        if lines.len() > REPLAY_LINES {
+            lines.drain(..lines.len() - REPLAY_LINES);
+            self.say("┄ earlier lines not shown ┄", Tone::Dim);
+        }
         self.print(lines);
     }
 
@@ -922,7 +932,9 @@ impl<W: Write> Ui<W> {
             Ok(events) => self.events = Some(events),
             Err(e) => self.say(format!("✗ live events: {}", clean_line(&e)), Tone::Error),
         }
-        self.plan = session.permission_mode().await.ok() == Some(PermissionMode::Plan);
+        let mode = session.permission_mode().await.ok();
+        self.plan = mode == Some(PermissionMode::Plan);
+        self.status.mode = mode;
         let Ok(Some(info)) = session.inspect().await else {
             return;
         };
@@ -1006,7 +1018,6 @@ impl<W: Write> Ui<W> {
 
     fn take_status(&mut self, info: &borril_runtime::InstanceInspection) {
         self.status.model = info.model.clone();
-        self.status.mode = info.permission_mode.or(self.status.mode);
         if self.plan {
             self.status.mode = Some(PermissionMode::Plan);
         }
@@ -1471,22 +1482,26 @@ impl<W: Write> Ui<W> {
                 self.activity = "compacting the history".into();
             }
             AgentEvent::CompactionFailed { detail, .. } => {
-                self.flush_text();
                 self.say(
                     format!("⟲ compaction failed: {}", clean_line(&detail)),
                     Tone::Dim,
                 );
             }
             AgentEvent::MessageStart { .. } => {
-                self.flush_text();
+                let lines = self.transcript.next_step();
+                self.print(lines);
                 self.activity = "writing".into();
             }
-            AgentEvent::MessageDelta { delta, .. } => {
+            AgentEvent::MessageDelta { item_id, delta, .. } => {
+                self.streamed.insert(item_id);
                 let lines = self.transcript.message_delta(&delta);
                 self.print(lines);
             }
-            AgentEvent::MessageEnd { text, .. } => {
-                let lines = self.transcript.message_end(Some(&text));
+            AgentEvent::MessageEnd { item_id, text, .. } => {
+                let unstreamed = !self.streamed.remove(&item_id) && !text.is_empty();
+                let lines = self
+                    .transcript
+                    .message_end(unstreamed.then_some(text.as_str()));
                 self.print(lines);
             }
             AgentEvent::ReasoningDelta { delta, .. } => {
@@ -1531,7 +1546,6 @@ impl<W: Write> Ui<W> {
                 decision,
                 ..
             } => {
-                self.flush_text();
                 self.say(
                     format!(
                         "⚖ {} {:?}: {}",
@@ -1545,7 +1559,6 @@ impl<W: Write> Ui<W> {
             AgentEvent::Retrying {
                 attempt, reason, ..
             } => {
-                self.flush_text();
                 self.say(
                     format!("↻ retrying (attempt {attempt}): {}", clean_line(&reason)),
                     Tone::Dim,
@@ -1559,7 +1572,6 @@ impl<W: Write> Ui<W> {
                 );
             }
             AgentEvent::Compaction { reason, .. } => {
-                self.flush_text();
                 self.say(
                     format!("⟲ compacted the history ({reason:?})").to_lowercase(),
                     Tone::Dim,
@@ -1586,11 +1598,15 @@ impl<W: Write> Ui<W> {
                     interaction.payload.get("call_id").and_then(Value::as_str),
                     tool_name(&interaction),
                 ) {
-                    (Some(call_id), Some(name)) => self.transcript.tool_waiting(
-                        call_id,
-                        &name,
-                        interaction.payload.get("args").unwrap_or(&Value::Null),
-                    ),
+                    (Some(call_id), Some(name)) => {
+                        self.waiting
+                            .insert(interaction.interaction_id.clone(), call_id.to_string());
+                        self.transcript.tool_waiting(
+                            call_id,
+                            &name,
+                            interaction.payload.get("args").unwrap_or(&Value::Null),
+                        )
+                    }
                     _ => self.transcript.flush(),
                 };
                 self.print(lines);
@@ -1641,6 +1657,12 @@ impl<W: Write> Ui<W> {
                 if matches!(&self.mode, Mode::Approve(i) if i.interaction_id == interaction_id) {
                     self.mode = Mode::Normal;
                 }
+                if let Some(call_id) = self.waiting.remove(&interaction_id)
+                    && !approved
+                {
+                    let lines = self.transcript.tool_refused(&call_id);
+                    self.print(lines);
+                }
                 self.track(turn_id);
                 if let Some(by) = by
                     && Some(by.as_str()) != self.own_label()
@@ -1668,7 +1690,6 @@ impl<W: Write> Ui<W> {
                     MessageSource::Proactive => "a proactive check".into(),
                     MessageSource::Agent { from } => from,
                 };
-                self.flush_text();
                 if steer {
                     self.say(format!("↳ {} (from {who})", clean_line(&text)), Tone::Dim);
                     return;
@@ -1865,8 +1886,20 @@ async fn next_event(events: &mut Option<BoxStream<'static, AgentEvent>>) -> Opti
 }
 
 async fn external_edit(text: &str, output: Output) -> Result<String, String> {
-    let path = std::env::temp_dir().join(format!("borril-message-{}.md", std::process::id()));
-    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let path =
+        std::env::temp_dir().join(format!("borril-message-{}-{nanos}.md", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    drop(file);
     crate::terminal::restore();
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
@@ -1926,6 +1959,8 @@ pub async fn run<W: Write>(
         screen: Screen::new(out, cols, rows, output, opts.theme.clone()),
         editor: Editor::new(),
         transcript: Transcript::new(Some(highlighter), opts.tools),
+        streamed: HashSet::new(),
+        waiting: HashMap::new(),
         opts,
         approver,
         template_id: None,
