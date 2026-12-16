@@ -702,6 +702,11 @@ pub enum ResumeDecision {
         source: DenialSource,
         reason: String,
     },
+    /// Answers a question the model asked with `ask_user`. The answers become the call's
+    /// result; they never approve a call or change a mode.
+    Answer {
+        answers: Vec<crate::dialog::DialogAnswer>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

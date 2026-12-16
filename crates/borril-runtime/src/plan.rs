@@ -10,13 +10,7 @@ use serde_json::{Value, json};
 /// ends. A template lists it by name.
 pub const PROPOSE_PLAN_TOOL: &str = "propose_plan";
 
-/// The [`PendingInteraction::kind`] of the question `propose_plan` asks. Its payload holds
-/// the `plan` text.
-///
-/// Approving it ends plan mode, through
-/// [`BorrilRuntime::approve_plan`](crate::BorrilRuntime::approve_plan) or an ordinary
-/// approval; rejecting it keeps plan mode and returns the reason to the model.
-pub const PLAN_APPROVAL_KIND: &str = "plan_approval";
+pub use borril_kernel::PLAN_APPROVAL_KIND;
 
 /// Longest plan, in bytes, `propose_plan` accepts.
 pub const MAX_PLAN_BYTES: usize = 64 * 1024;

@@ -6598,3 +6598,233 @@ fn stored_entry_kinds_keep_their_json() {
         );
     }
 }
+
+fn ask_user_dialog() -> Dialog {
+    Dialog {
+        id: "ask_c1".into(),
+        title: "Which database?".into(),
+        body: String::new(),
+        questions: vec![DialogQuestion {
+            id: "db".into(),
+            text: "Which database should the service use?".into(),
+            options: vec![
+                DialogOption {
+                    id: "sqlite".into(),
+                    label: "SQLite".into(),
+                    description: None,
+                },
+                DialogOption {
+                    id: "postgres".into(),
+                    label: "Postgres".into(),
+                    description: Some("Needs a server".into()),
+                },
+            ],
+            multi_select: false,
+            allow_free_text: true,
+            recommended: Some("sqlite".into()),
+        }],
+    }
+}
+
+fn suspended_on_dialog() -> InstanceState {
+    let mut state = new_instance(10, false);
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
+    let req = first_call_model_id(&effects);
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id: req,
+            response: tool_response(vec![PendingToolCall::new("c1", "check_sympy", json!({}))]),
+        },
+    );
+    let batch_id = first_batch_id(&effects);
+    step(&mut state, KernelEvent::ToolCallsPersisted { batch_id });
+    step(
+        &mut state,
+        KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
+            batch_id,
+            call_id: "c1".into(),
+            outcome: ToolExecutionOutcome::Suspend {
+                interaction: PendingInteraction {
+                    interaction_id: "ask_c1".into(),
+                    kind: ASK_USER_KIND.into(),
+                    prompt: "Which database?".into(),
+                    payload: json!({ "call_id": "c1", "dialog": ask_user_dialog() }),
+                    on_steer: OnSteerPolicy::Keep,
+                },
+            },
+        },
+    );
+    step(
+        &mut state,
+        KernelEvent::SuspensionPersisted {
+            interaction_id: "ask_c1".into(),
+        },
+    );
+    assert_eq!(state.lifecycle, LifecycleState::Suspended);
+    state
+}
+
+fn resume_with(state: &mut InstanceState, decision: ResumeDecision) -> Vec<Effect> {
+    step(
+        state,
+        KernelEvent::HostResume {
+            interaction_id: "ask_c1".into(),
+            decision,
+            now_ms: 2_000,
+        },
+    )
+}
+
+#[test]
+fn invariant_15_a_dialog_answer_settles_the_call_and_never_approves_it() {
+    let mut state = suspended_on_dialog();
+    for refused in [
+        ResumeDecision::Approve,
+        ResumeDecision::Edit {
+            new_args: json!({}),
+        },
+        ResumeDecision::Answer {
+            answers: vec![DialogAnswer::choose("db", ["mysql"])],
+        },
+        ResumeDecision::Answer {
+            answers: vec![DialogAnswer::choose("db", ["sqlite", "postgres"])],
+        },
+        ResumeDecision::Answer {
+            answers: vec![DialogAnswer::choose("db", Vec::<String>::new())],
+        },
+        ResumeDecision::Answer { answers: vec![] },
+    ] {
+        assert!(resume_with(&mut state, refused).is_empty());
+        assert_eq!(state.lifecycle, LifecycleState::Suspended);
+    }
+
+    let effects = resume_with(
+        &mut state,
+        ResumeDecision::Answer {
+            answers: vec![DialogAnswer::choose("db", ["postgres"]).with_text("on port 5433")],
+        },
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::ExecuteToolBatch { .. })),
+        "an answer must never run the call"
+    );
+    let result = state
+        .frame
+        .entries()
+        .iter()
+        .find_map(|e| match &e.kind {
+            FrameEntryKind::ToolResult(r) if r.call_id == "c1" => Some(r.clone()),
+            _ => None,
+        })
+        .expect("the answer is the call's result");
+    assert!(!result.is_error);
+    assert_eq!(
+        result.content,
+        json!({ "answers": [{
+            "question_id": "db",
+            "question": "Which database should the service use?",
+            "selected": [{ "id": "postgres", "label": "Postgres" }],
+            "text": "on port 5433",
+        }]})
+    );
+}
+
+#[test]
+fn invariant_15b_a_declined_dialog_returns_the_reason_and_approvals_take_no_answer() {
+    let mut state = suspended_on_dialog();
+    resume_with(
+        &mut state,
+        ResumeDecision::Reject {
+            source: DenialSource::User,
+            reason: "not now".into(),
+        },
+    );
+    let result = state
+        .frame
+        .entries()
+        .iter()
+        .find_map(|e| match &e.kind {
+            FrameEntryKind::ToolResult(r) if r.call_id == "c1" => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(result.is_error);
+
+    let approval = PendingInteraction {
+        interaction_id: "approve_c9".into(),
+        kind: TOOL_APPROVAL_KIND.into(),
+        prompt: "Approve tool 'write'?".into(),
+        payload: json!({ "tool_name": "write", "call_id": "c9", "args": {} }),
+        on_steer: OnSteerPolicy::Keep,
+    };
+    assert!(
+        check_resume(
+            &approval,
+            &ResumeDecision::Answer {
+                answers: vec![DialogAnswer::choose(APPROVAL_QUESTION, [APPROVE_OPTION])],
+            }
+        )
+        .is_err()
+    );
+    let dialog = interaction_dialog(&approval).unwrap();
+    dialog.validate().unwrap();
+    assert_eq!(
+        approval_choice(
+            &approval,
+            &[DialogAnswer::choose(APPROVAL_QUESTION, [ALWAYS_OPTION])]
+        ),
+        Ok(ApprovalChoice::ApproveAlways)
+    );
+    assert_eq!(
+        approval_choice(
+            &approval,
+            &[DialogAnswer::choose(APPROVAL_QUESTION, Vec::<String>::new()).with_text("use edit")]
+        ),
+        Ok(ApprovalChoice::Reject("use edit".into()))
+    );
+    assert!(
+        approval_choice(
+            &approval,
+            &[DialogAnswer::choose(APPROVAL_QUESTION, [APPROVE_OPTION]).with_text("hm")]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn dialog_validation_caps_what_the_model_writes() {
+    ask_user_dialog().validate().unwrap();
+    let mut long = ask_user_dialog();
+    long.questions[0].options[0].label = "x".repeat(81);
+    assert!(long.validate().unwrap_err().contains("80"));
+    let mut one = ask_user_dialog();
+    one.questions[0].options.truncate(1);
+    assert!(one.validate().is_err());
+    let mut dup = ask_user_dialog();
+    dup.questions[0].options[1].id = "sqlite".into();
+    assert!(dup.validate().is_err());
+    let mut bad_rec = ask_user_dialog();
+    bad_rec.questions[0].recommended = Some("mysql".into());
+    assert!(bad_rec.validate().is_err());
+    let mut many = ask_user_dialog();
+    many.questions = (0..5)
+        .map(|i| {
+            let mut q = ask_user_dialog().questions[0].clone();
+            q.id = format!("q{i}");
+            q
+        })
+        .collect();
+    assert!(many.validate().is_err());
+    let mut no_text = ask_user_dialog();
+    no_text.questions[0].allow_free_text = false;
+    assert!(
+        no_text
+            .check_answers(&[DialogAnswer::choose("db", ["sqlite"]).with_text("x")])
+            .is_err()
+    );
+}

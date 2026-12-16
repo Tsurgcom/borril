@@ -2839,7 +2839,7 @@ fn ask_interaction(
     if taint_gate {
         PendingInteraction {
             interaction_id: format!("taint_gate_{call_id}"),
-            kind: "tainted_tool_approval".into(),
+            kind: crate::dialog::TAINTED_TOOL_APPROVAL_KIND.into(),
             prompt: format!(
                 "Approve side-effecting tool '{tool_name}' while session contains untrusted external input?"
             ),
@@ -2849,7 +2849,7 @@ fn ask_interaction(
     } else {
         PendingInteraction {
             interaction_id: format!("approve_{call_id}"),
-            kind: "tool_approval".into(),
+            kind: crate::dialog::TOOL_APPROVAL_KIND.into(),
             prompt: format!("Approve tool '{tool_name}'?"),
             payload: json!({ "tool_name": tool_name, "call_id": call_id, "args": args }),
             on_steer: OnSteerPolicy::Keep,
@@ -3151,6 +3151,13 @@ fn resume_suspended(
     if state.lifecycle != LifecycleState::Suspended || state.active_turn.is_some() {
         return Vec::new();
     }
+    if state
+        .suspended
+        .as_ref()
+        .is_some_and(|s| crate::dialog::check_resume(&s.interaction, &decision).is_err())
+    {
+        return Vec::new();
+    }
     let Some(snapshot) = state.suspended.take() else {
         return Vec::new();
     };
@@ -3223,6 +3230,22 @@ fn resume_suspended(
                             }
                             Err(msg) => *slot = bridge_error_slot(edited_call, msg),
                         }
+                    }
+                    ResumeDecision::Answer { answers } => {
+                        let content = crate::dialog::interaction_dialog(&snapshot.interaction)
+                            .map(|d| d.answers_for_model(&answers))
+                            .unwrap_or(Value::Null);
+                        let len = content.to_string().len();
+                        *slot = ToolCallSlot::Settled(ToolCallResult {
+                            details: None,
+                            call_id: call.call_id,
+                            tool_name: call.tool_name,
+                            content,
+                            is_error: false,
+                            trust: TrustLevel::Trusted,
+                            denial_source: None,
+                            raw_byte_len: len,
+                        });
                     }
                     ResumeDecision::Reject { source, reason } => {
                         let len = reason.len();

@@ -1,5 +1,6 @@
 pub mod budget;
 pub mod details;
+pub mod dialog;
 pub mod events;
 pub mod frame;
 pub mod guardrails;
@@ -18,6 +19,12 @@ pub use budget::{
     SpendReservation, TreeRole,
 };
 pub use details::{MAX_TOOL_DETAILS_BYTES, ToolDetail, cap_tool_details, tool_details_len};
+pub use dialog::{
+    ALWAYS_OPTION, APPROVAL_QUESTION, APPROVE_OPTION, ASK_USER_KIND, ApprovalChoice, Dialog,
+    DialogAnswer, DialogOption, DialogQuestion, PLAN_APPROVAL_KIND, REJECT_OPTION,
+    TAINTED_TOOL_APPROVAL_KIND, TOOL_APPROVAL_KIND, approval_choice, check_resume,
+    interaction_dialog, is_approval_kind,
+};
 pub use events::{
     Effect, ExecutableToolCall, GateVerdict, HookVerdict, HostEvent, KernelEvent, ModelError,
     ModelResponse, ToolCallReview, ToolExecutionOutcome,
