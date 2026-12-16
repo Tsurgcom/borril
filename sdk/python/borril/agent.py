@@ -4,7 +4,6 @@ import asyncio
 import atexit
 import os
 import re
-import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence, TextIO
@@ -37,7 +36,6 @@ from .timekeeping import TimeSettings
 from .tools import Tool
 from .types import (
     BorrilEvent,
-    BorrilRpcError,
     BorrilSuspendedError,
     BorrilTurnError,
     CompactionReport,
@@ -324,13 +322,11 @@ class Session:
         key: str,
         *,
         template_id: Optional[str] = None,
-        model: Optional[str] = None,
         timezone: Optional[str] = None,
     ) -> None:
         self._agent = agent
         self.key = key
         self.template_id = template_id or agent.template_id
-        self.model = model or agent.model
         self.instance_id = f"{self.template_id}:{key}"
         self._pending_timezone = timezone
 
@@ -477,13 +473,14 @@ class Session:
         """
         return await self._agent.client.model_status(self.template_id, self.key)
 
-    async def set_model(
+    async def switch_model(
         self, model: str, effort: Optional[ReasoningEffort] = None
     ) -> dict[str, Any]:
         """Switches this session to a model its agent allows, keeping its history.
 
-        Unlike `switch_model`, the session keeps its key: the switch applies
-        from its next turn and survives restarts.
+        The switch applies from the session's next turn and survives restarts.
+        An agent allows its own model and fallback, plus those it lists in
+        `switchable_models`.
 
         Args:
             model: `provider/model`, or a model name only one allowed model has.
@@ -509,7 +506,7 @@ class Session:
             effort: An effort the model catalog lists for the model.
 
         Returns:
-            The switch, as `set_model` returns it.
+            The switch, as `switch_model` returns it.
 
         Raises:
             BorrilRpcError: The model does not support the effort.
@@ -522,7 +519,7 @@ class Session:
         """Puts this session back on its agent's model and effort, from its next turn.
 
         Returns:
-            The switch, as `set_model` returns it.
+            The switch, as `switch_model` returns it.
         """
         return await self._agent.client.reset_model(self.template_id, self.key)
 
@@ -1186,25 +1183,8 @@ class Session:
         return await self._agent.client.instance_export(self.template_id, self.key)
 
     async def fork(self, new_key: str) -> "Session":
-        target = Session(
-            self._agent, new_key, template_id=self.template_id, model=self.model
-        )
+        target = Session(self._agent, new_key, template_id=self.template_id)
         await self._agent.client.fork(self.instance_id, target.instance_id)
-        return target
-
-    async def switch_model(self, model: str, *, key: Optional[str] = None) -> "Session":
-        template_id = await self._agent._model_template(model)
-        target = Session(
-            self._agent,
-            key or f"{self.key}-{uuid.uuid4().hex[:4]}",
-            template_id=template_id,
-            model=model,
-        )
-        try:
-            await self._agent.client.fork(self.instance_id, target.instance_id)
-        except BorrilRpcError as err:
-            if "not found" not in err.message:
-                raise
         return target
 
 
@@ -1291,7 +1271,7 @@ class Agent:
         providers: Extra model providers to register.
         fallback_model: Model used when the primary model fails.
         switchable_models: Models, as `provider/model`, that the host or the
-            user may switch a session to with `Session.set_model`. The model
+            user may switch a session to with `Session.switch_model`. The model
             and the fallback model are always allowed; the model itself can
             never switch.
         reasoning_effort: Reasoning effort for models that support it.
@@ -1508,7 +1488,6 @@ class Agent:
             self._providers.append(provider)
 
         self._started = False
-        self._model_templates: set[str] = set()
         self._proactive_callbacks: list[ProactiveCallback] = []
         self._reply_callbacks: list[ReplyCallback] = []
         self._callback_templates: set[str] = set()
@@ -1661,19 +1640,8 @@ class Agent:
             surface=self.surface,
         )
 
-    async def _model_template(self, model: str) -> str:
-        if model == self.model:
-            return self.template_id
-        template_id = f"{self.template_id}--{_slugify(model)}"
-        if template_id not in self._model_templates:
-            await self._upsert_template(template_id, model)
-            self._model_templates.add(template_id)
-            self._attach_callbacks(template_id)
-        return template_id
-
     async def close(self) -> None:
         self._started = False
-        self._model_templates.clear()
         if self._owns_client:
             await self.client.close()
 

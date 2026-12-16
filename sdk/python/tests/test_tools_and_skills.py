@@ -373,6 +373,7 @@ class TestAgentSkillsOverStdio(unittest.IsolatedAsyncioTestCase):
                     instructions="Be concise.",
                     skills=[tmp],
                     pinned_skills=[pinned],
+                    switchable_models=["anthropic_mock/claude-haiku-4-5"],
                     provider=ProviderSpec(
                         id="anthropic_mock",
                         kind="anthropic",
@@ -400,14 +401,15 @@ class TestAgentSkillsOverStdio(unittest.IsolatedAsyncioTestCase):
                         ["house-style", "pdf-forms"],
                     )
 
-                    switched = await session.switch_model(
-                        "anthropic_mock/claude-haiku-4-5"
-                    )
-                    reply = await switched.run("Again.")
+                    await session.switch_model("anthropic_mock/claude-haiku-4-5")
+                    reply = await session.run("Again.")
                     self.assertEqual(reply.text, "Switched.")
                     last = json.dumps(mock_llm.seen_bodies[-1])
                     self.assertIn("PINNED-BODY", last)
                     self.assertIn("Fill in PDF forms.", last)
+                    self.assertEqual(
+                        mock_llm.seen_bodies[-1]["model"], "claude-haiku-4-5"
+                    )
             finally:
                 await mock_llm.stop()
 

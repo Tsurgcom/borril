@@ -365,7 +365,7 @@ impl BorrilRuntime {
             [one] => (*one).clone(),
             [] => {
                 return Err(RuntimeError::Validation(format!(
-                    "agent '{}' does not allow model '{wanted}'; it allows {}",
+                    "agent '{}' does not allow model '{wanted}'; it allows {}. List more in the agent's switchable models (switchable_models) to allow them",
                     spec.id,
                     names()
                 )));

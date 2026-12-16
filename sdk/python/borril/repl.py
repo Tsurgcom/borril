@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 _HELP = """\
 /new              start a fresh session
 /session [key]    show the current session, or switch to <key>
-/model [name]     show the model, or switch to provider/model keeping history
+/model [name]     list the allowed models, or switch to one keeping history
 /history [n]      show the conversation so far, or its last n entries
 /undo [n]         take back the last n turns (1 by default); tool effects stay
 /redo             bring back what the last /undo took back
@@ -145,7 +145,7 @@ class Repl:
 
     def banner(self) -> None:
         tools = ", ".join(t.name for t in self.agent.tools) or "none"
-        self._say(f"borril · {self.session.model} · session {self.session.key}", _BOLD)
+        self._say(f"borril · {self.agent.model} · session {self.session.key}", _BOLD)
         self._say(f"tools: {tools}", _DIM)
         self._say("/help for commands · Ctrl-C interrupts · Ctrl-D exits", _DIM)
 
@@ -181,7 +181,7 @@ class Repl:
         elif name == "/session":
             if arg:
                 self.session = self._same_model(arg)
-            self._say(f"session {self.session.key} · {self.session.model}", _DIM)
+            self._say(f"session {self.session.key}", _DIM)
         elif name == "/model":
             await self._switch_model(arg)
         elif name == "/history":
@@ -204,27 +204,49 @@ class Repl:
     def _same_model(self, key: str) -> "Session":
         from .agent import Session
 
-        return Session(
-            self.agent,
-            key,
-            template_id=self.session.template_id,
-            model=self.session.model,
-        )
+        return Session(self.agent, key, template_id=self.session.template_id)
 
-    async def _switch_model(self, model: str) -> None:
-        if not model:
-            self._say(f"model {self.session.model}", _DIM)
-            self._say("switch with /model provider/model", _DIM)
-            return
-        if model == self.session.model:
-            self._say(f"already using {model}", _DIM)
-            return
+    async def _switch_model(self, arg: str) -> None:
+        words = arg.split()
         try:
-            self.session = await self.session.switch_model(model)
+            if not words:
+                status = await self.session.model_status()
+                self._say(f"model {_model_name(status.get('current'))}", _DIM)
+                for allowed in status.get("allowed", []):
+                    name = f"{allowed['provider']}/{allowed['model']}"
+                    current = status.get("current") or {}
+                    mark = (
+                        "▸"
+                        if (current.get("provider"), current.get("model"))
+                        == (allowed["provider"], allowed["model"])
+                        else " "
+                    )
+                    efforts = ", ".join(allowed.get("reasoning_efforts") or [])
+                    suffix = f"  efforts: {efforts}" if efforts else ""
+                    self._say(f"  {mark} {name}{suffix}", _DIM)
+                if len(status.get("allowed", [])) < 2:
+                    self._say(
+                        "this agent allows no other models; list them in "
+                        "Agent(switchable_models=[...]) to switch",
+                        _DIM,
+                    )
+                else:
+                    self._say("switch with /model NAME [effort]", _DIM)
+                return
+            if len(words) > 2:
+                self._say("usage: /model [NAME [effort]]", _YELLOW)
+                return
+            if words[0] == "default":
+                switch = await self.session.reset_model()
+            else:
+                effort = words[1] if len(words) == 2 else None
+                switch = await self.session.switch_model(words[0], effort)
         except BorrilRpcError as err:
-            self._say(f"cannot switch to {model}: {err.message}", _YELLOW)
+            self._say(f"cannot switch to {arg}: {err.message}", _YELLOW)
             return
-        self._say(f"model {model} · session {self.session.key}", _DIM)
+        self._say(
+            f"model {_model_name(switch.get('current'))} from the next turn", _DIM
+        )
 
     async def _head_move(self, name: str, arg: str) -> None:
         if (name == "/redo" and arg) or (arg and not (arg.isdigit() and int(arg) > 0)):
@@ -344,3 +366,11 @@ class Repl:
                     self._say(f"invalid JSON: {err}", _YELLOW)
                     continue
             self._say("answer y, n or e", _DIM)
+
+
+def _model_name(model: Any) -> str:
+    if not isinstance(model, dict):
+        return "unknown"
+    name = f"{model.get('provider')}/{model.get('model')}"
+    effort = model.get("reasoning_effort")
+    return f"{name} {effort}" if effort else name

@@ -37,10 +37,10 @@ class TestModelSwitchingAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
 
                 await session.run("Hello.")
                 with self.assertRaises(BorrilRpcError) as refused:
-                    await session.set_model("anthropic_mock/claude-haiku-4-5")
+                    await session.switch_model("anthropic_mock/claude-haiku-4-5")
                 self.assertIn("does not allow", refused.exception.message)
 
-                switch = await session.set_model("claude-opus-4-5")
+                switch = await session.switch_model("claude-opus-4-5")
                 self.assertEqual(switch["previous"]["model"], "claude-sonnet-4-5")
                 self.assertEqual(switch["current"]["model"], "claude-opus-4-5")
                 self.assertTrue(switch["overridden"])

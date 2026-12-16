@@ -11,7 +11,7 @@ import textwrap
 import threading
 import unittest
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 
@@ -70,9 +70,10 @@ def _anthropic_text(text: str) -> str:
     )
 
 
-def _mock_agent(base_url: str, tools: list) -> Agent:
+def _mock_agent(base_url: str, tools: list, **kwargs: Any) -> Agent:
     return Agent(
         model="anthropic_mock/claude-sonnet-4-5",
+        **kwargs,
         instructions="Be concise.",
         tools=tools,
         provider=ProviderSpec(
@@ -436,20 +437,26 @@ class TestPrintAndReplE2E(unittest.IsolatedAsyncioTestCase):
 
         out = io.StringIO()
         try:
-            async with _mock_agent(mock_llm.base_url, [get_weather]) as agent:
+            async with _mock_agent(
+                mock_llm.base_url,
+                [get_weather],
+                switchable_models=["anthropic_mock/claude-opus-4-5"],
+            ) as agent:
                 repl = Repl(agent, session="m1", out=out, input_fn=fake_input)
                 await repl.run()
-                final_model = repl.session.model
+                status = await agent.session("m1").model_status()
         finally:
             await mock_llm.stop()
 
         text = out.getvalue()
-        self.assertEqual(final_model, "anthropic_mock/claude-opus-4-5")
+        self.assertEqual(status["current"]["model"], "claude-opus-4-5")
+        self.assertTrue(status["overridden"])
         self.assertIn("model anthropic_mock/claude-sonnet-4-5\n", text)
+        self.assertIn("  ▸ anthropic_mock/claude-sonnet-4-5", text)
+        self.assertIn("    anthropic_mock/claude-opus-4-5", text)
         self.assertIn("cannot switch to nope/x", text)
-        self.assertRegex(
-            text, r"model anthropic_mock/claude-opus-4-5 · session m1-\w{4}"
-        )
+        self.assertIn("switchable", text)
+        self.assertIn("model anthropic_mock/claude-opus-4-5 from the next turn", text)
         self.assertEqual(mock_llm.seen_bodies[1]["model"], "claude-sonnet-4-5")
         self.assertEqual(mock_llm.seen_bodies[2]["model"], "claude-opus-4-5")
         self.assertIn("weather in Oslo?", json.dumps(mock_llm.seen_bodies[2]))
