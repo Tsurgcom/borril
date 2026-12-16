@@ -153,48 +153,48 @@ pub async fn serve_host<R, W>(
             return;
         }
     };
-    let opts = match daemon_options(handshake.daemon_args.clone()) {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = ready.send(Err(e));
-            closed.cancel();
-            return;
-        }
-    };
-    let db = opts.db.clone();
     let label = terminal_label(&who.user);
-    if let Some(remote) = reach_holder(db.as_deref(), &who, &label, false).await {
-        drop((reader, writer));
-        return attached(remote, handshake.template_id, db, who, ready, closed).await;
-    }
-    let launched = match launch(opts).await {
-        Ok(l) => Ok(l),
-        Err(e) => Err((
-            e.downcast_ref::<borrild::DatabaseHeld>().is_some(),
-            e.to_string(),
-        )),
-    };
-    let launched = match launched {
-        Ok(l) => l,
-        Err((true, e)) => {
-            match reach_holder(db.as_deref(), &who, &label, true).await {
-                Some(remote) => {
-                    drop((reader, writer));
-                    return attached(remote, handshake.template_id, db, who, ready, closed).await;
-                }
-                None => {
-                    let _ = ready.send(Err(format!(
-                        "{e}, and that process does not answer on its attach socket"
-                    )));
-                }
+    let deadline = tokio::time::Instant::now() + HELD_PATIENCE;
+    let launched = loop {
+        let opts = match daemon_options(handshake.daemon_args.clone()) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                closed.cancel();
+                return;
             }
-            closed.cancel();
-            return;
+        };
+        let db = opts.db.clone();
+        if let Some(socket) = db.as_deref().and_then(attach_socket)
+            && let Ok(remote) = Remote::connect(&socket, !who.writable, label.clone()).await
+        {
+            drop((reader, writer));
+            return attached(remote, handshake.template_id, db, who, ready, closed).await;
         }
-        Err((false, e)) => {
-            let _ = ready.send(Err(format!("could not start the runtime: {e}")));
-            closed.cancel();
-            return;
+        let outcome = match launch(opts).await {
+            Ok(l) => Ok(l),
+            Err(e) => Err((
+                e.downcast_ref::<borrild::DatabaseHeld>().is_some(),
+                e.to_string(),
+            )),
+        };
+        match outcome {
+            Ok(l) => break l,
+            Err((true, _)) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err((true, e)) => {
+                let _ = ready.send(Err(format!(
+                    "{e}, and that process does not answer on its attach socket"
+                )));
+                closed.cancel();
+                return;
+            }
+            Err((false, e)) => {
+                let _ = ready.send(Err(format!("could not start the runtime: {e}")));
+                closed.cancel();
+                return;
+            }
         }
     };
     let runtime = launched.runtime.clone();
@@ -237,26 +237,6 @@ pub async fn serve_host<R, W>(
         let _ = std::fs::remove_dir_all(dir);
     }
     drop(launched.store);
-}
-
-async fn reach_holder(
-    db: Option<&str>,
-    who: &Who,
-    label: &str,
-    patient: bool,
-) -> Option<Arc<Remote>> {
-    let deadline = tokio::time::Instant::now() + HELD_PATIENCE;
-    loop {
-        if let Some(socket) = db.and_then(attach_socket)
-            && let Ok(remote) = Remote::connect(&socket, !who.writable, label.to_string()).await
-        {
-            return Some(remote);
-        }
-        if !patient || tokio::time::Instant::now() >= deadline {
-            return None;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 }
 
 async fn attached(
