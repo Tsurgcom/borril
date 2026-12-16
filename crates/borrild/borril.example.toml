@@ -112,6 +112,14 @@ rules = []
 # bwrap can't create namespaces, such as under Docker's default seccomp profile.
 # sandbox = true
 
+# Project directory of the built-in coding plugin, relative to this file (--coding-root).
+# The plugin's tools read, write and run commands there on the host; without it, no coding
+# plugin is offered.
+# coding_root = "/home/me/src/app"
+
+# Run the coding plugin's bash in bubblewrap with the project writable (--coding-sandbox).
+# coding_sandbox = false
+
 # Extra catalog files, relative to this file (--models, repeatable).
 # models = []
 

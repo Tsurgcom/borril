@@ -86,6 +86,8 @@ struct DaemonSection {
     confirm_allow_all: Option<bool>,
     sandbox: Option<bool>,
     db_password_file: Option<PathBuf>,
+    coding_root: Option<PathBuf>,
+    coding_sandbox: Option<bool>,
 }
 
 impl Default for DaemonOptions {
@@ -350,6 +352,21 @@ impl DaemonOptions {
                 }
                 if self.db_password_file.is_none() {
                     self.db_password_file = section.db_password_file.map(|p| base.join(p));
+                }
+                if self.builtin_plugins.coding_root.is_none()
+                    && let Some(root) = section.coding_root.map(|p| base.join(p))
+                {
+                    if !root.is_dir() {
+                        return Err(format!(
+                            "config file {}: [daemon] coding_root '{}' is not a directory",
+                            file.path.display(),
+                            root.display()
+                        ));
+                    }
+                    self.builtin_plugins.coding_root = Some(root);
+                }
+                if section.coding_sandbox == Some(true) {
+                    self.builtin_plugins.coding_sandbox = true;
                 }
                 limits.apply(file.limits(profile), LimitSource::ConfigFile);
             }

@@ -174,3 +174,37 @@ fn borrild_upgrade_checks_then_upgrades_after_a_backup_and_production_waits_for_
     assert!(stdout.contains("up to date"), "{stdout}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn the_coding_root_comes_from_the_config_file_unless_a_flag_names_one() {
+    let dir = std::env::temp_dir().join(format!("borrild_coding_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("proj")).unwrap();
+    std::fs::create_dir_all(dir.join("other")).unwrap();
+    let path = dir.join("borril.toml");
+    std::fs::write(
+        &path,
+        "[daemon]\ncoding_root = \"proj\"\ncoding_sandbox = true\n",
+    )
+    .unwrap();
+    let from_file = prepare(&["--config", path.to_str().unwrap()]).unwrap();
+    assert_eq!(
+        from_file.builtin_plugins.coding_root.as_deref(),
+        Some(dir.join("proj").as_path())
+    );
+    assert!(from_file.builtin_plugins.coding_sandbox);
+    let other = dir.join("other");
+    let flagged = prepare(&[
+        "--config",
+        path.to_str().unwrap(),
+        "--coding-root",
+        other.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(
+        flagged.builtin_plugins.coding_root.as_deref(),
+        Some(other.as_path())
+    );
+    std::fs::write(&path, "[daemon]\ncoding_root = \"missing\"\n").unwrap();
+    assert!(prepare(&["--config", path.to_str().unwrap()]).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
