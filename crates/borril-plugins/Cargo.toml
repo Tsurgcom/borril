@@ -31,6 +31,7 @@ tracing = { version = "0.1", optional = true }
 wasmi = { version = "2.0.6", optional = true, default-features = false, features = ["std", "validate", "auto-dispatch"] }
 
 [dev-dependencies]
+borril-plugin-guest = { path = "../borril-plugin-guest" }
 futures.workspace = true
 borril-providers = { path = "../borril-providers" }
 tokio = { workspace = true, features = ["test-util"] }

@@ -287,7 +287,7 @@ for pure computation such as conversions, parsers, validators and scoring.
 The [`borril-plugin-guest`](../borril-plugin-guest) crate provides the plumbing. Write the
 tools as plain functions over `serde` argument types, then export a `PluginDef`:
 
-```rust,ignore
+```rust,no_run
 use borril_plugin_guest::{log, PluginDef};
 use schemars::JsonSchema;
 use serde::Deserialize;

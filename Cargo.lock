@@ -302,6 +302,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "borril-kernel",
+ "borril-plugin-guest",
  "borril-providers",
  "borril-runtime",
  "cap-std",
