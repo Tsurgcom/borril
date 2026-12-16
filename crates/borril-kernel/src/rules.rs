@@ -242,6 +242,11 @@ pub enum RuleSubject {
     Command {
         /// The argument holding the command.
         arg: String,
+        /// How the tool runs commands, which lets known-safe commands run without asking,
+        /// makes the fixed floor patterns always ask, and binds the files a command reads to
+        /// a file tool's path rules. `None` leaves commands to the rules and the mode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell: Option<crate::ShellPolicy>,
     },
     /// Any other argument, matched as text.
     Value {
@@ -355,7 +360,7 @@ pub fn evaluate_rules(
                 None => single(Subject::Bare),
             }
         }
-        Some(RuleSubject::Command { arg }) => {
+        Some(RuleSubject::Command { arg, .. }) => {
             let command = args.get(arg).and_then(Value::as_str).unwrap_or("");
             let (parts, vouched) = split_command(command);
             let mut actions = Vec::with_capacity(parts.len());
@@ -430,10 +435,19 @@ pub fn suggest_rule(
             let path = NormalPath::resolve(raw, root, home)?;
             path.relative.unwrap_or(path.absolute)
         }
-        Some(RuleSubject::Command { arg }) => {
+        Some(RuleSubject::Command { arg, shell }) => {
             let command = args.get(arg).and_then(Value::as_str)?;
             let (parts, vouched) = split_command(command);
             if !vouched || parts.len() != 1 || runs_other_code(&parts[0]) {
+                return None;
+            }
+            let fallback = crate::ShellPolicy {
+                root: "/".into(),
+                read_tool: None,
+                sandboxed: false,
+            };
+            let policy = shell.as_ref().unwrap_or(&fallback);
+            if crate::classify_shell(command, policy, home).floor.is_some() {
                 return None;
             }
             let words: Vec<&str> = parts[0].split(' ').take(2).collect();
@@ -450,7 +464,7 @@ pub fn suggest_rule(
     ))
 }
 
-const INTERPRETERS: &[&str] = &[
+pub(crate) const INTERPRETERS: &[&str] = &[
     "python",
     "python2",
     "python3",
@@ -592,7 +606,7 @@ impl NormalPath {
     }
 }
 
-fn expand_home(raw: &str, home: Option<&str>) -> String {
+pub(crate) fn expand_home(raw: &str, home: Option<&str>) -> String {
     match home {
         Some(home) if raw == "~" => home.to_string(),
         Some(home) if raw.starts_with("~/") => {
@@ -602,7 +616,7 @@ fn expand_home(raw: &str, home: Option<&str>) -> String {
     }
 }
 
-fn normalize(path: &str) -> Option<String> {
+pub(crate) fn normalize(path: &str) -> Option<String> {
     if !path.starts_with('/') {
         return None;
     }
@@ -684,7 +698,7 @@ fn glob_at(
     result
 }
 
-const SAFE_REDIRECTS: &[&str] = &[
+pub(crate) const SAFE_REDIRECTS: &[&str] = &[
     ">/dev/null",
     "2>/dev/null",
     "2>&1",
@@ -937,6 +951,7 @@ mod tests {
     fn bash() -> RuleSubject {
         RuleSubject::Command {
             arg: "command".into(),
+            shell: None,
         }
     }
 

@@ -56,6 +56,7 @@ fn shell(log: Log) -> FnTool<ShellArgs> {
     .permission(Permission::AskIfMutating)
     .rule_subject(RuleSubject::Command {
         arg: "command".into(),
+        shell: None,
     })
 }
 

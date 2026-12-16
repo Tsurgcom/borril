@@ -43,10 +43,14 @@ fn relative<'a>(base: &Path, path: &'a Path) -> &'a Path {
     path.strip_prefix(base).unwrap_or(path)
 }
 
+pub(crate) const PROTECTED_NOTE: &str = "These files hold secrets: they exist, but reading \
+     them with read, grep or bash is refused or needs a person's approval.";
+
 pub(crate) fn glob(
     project: &Project,
     pattern: &str,
     raw: Option<&str>,
+    protected: &dyn Fn(&Path) -> bool,
 ) -> Result<Value, ToolError> {
     let resolved = project.resolve(raw.unwrap_or("."))?;
     let base = &resolved.real;
@@ -83,7 +87,17 @@ pub(crate) fn glob(
     }
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let files: Vec<String> = found.iter().map(|(_, p)| project.show(p)).collect();
-    Ok(json!({ "files": files, "truncated": truncated }))
+    let mut result = json!({ "files": files, "truncated": truncated });
+    let marked: Vec<String> = found
+        .iter()
+        .filter(|(_, p)| protected(p))
+        .map(|(_, p)| project.show(p))
+        .collect();
+    if !marked.is_empty() {
+        result["protected"] = json!(marked);
+        result["protected_note"] = json!(PROTECTED_NOTE);
+    }
+    Ok(result)
 }
 
 /// How grep reports what it found.

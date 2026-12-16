@@ -67,23 +67,9 @@ impl OsSandbox {
     /// Returns why commands would run without the sandbox: `bwrap` is missing, can't start,
     /// or can't create the namespaces it needs.
     pub async fn check(&self) -> Result<PathBuf, String> {
-        let Some(bwrap) = find_on_path(&self.bwrap) else {
-            return Err(format!(
-                "bubblewrap was not found at '{}'; install it (apt install bubblewrap, \
-                 dnf install bubblewrap or pacman -S bubblewrap)",
-                self.bwrap.display()
-            ));
-        };
+        let bwrap = self.found()?;
         let probe = tokio::process::Command::new(&bwrap)
-            .args([
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--unshare-pid",
-                "true",
-            ])
+            .args(PROBE_ARGS)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -99,6 +85,154 @@ impl OsSandbox {
             Ok(Err(e)) => Err(format!("bubblewrap could not start: {e}")),
             Err(_) => Err("bubblewrap did not start in time".into()),
         }
+    }
+
+    fn found(&self) -> Result<PathBuf, String> {
+        find_on_path(&self.bwrap).ok_or_else(|| {
+            format!(
+                "bubblewrap was not found at '{}'; install it (apt install bubblewrap, \
+                 dnf install bubblewrap or pacman -S bubblewrap)",
+                self.bwrap.display()
+            )
+        })
+    }
+
+    pub(crate) fn check_blocking(&self) -> Result<PathBuf, String> {
+        let bwrap = self.found()?;
+        let mut child = std::process::Command::new(&bwrap)
+            .args(PROBE_ARGS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("bubblewrap could not start: {e}"))?;
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(bwrap),
+                Ok(Some(_)) => {
+                    let mut stderr = String::new();
+                    if let Some(mut pipe) = child.stderr.take() {
+                        let _ = pipe.read_to_string(&mut stderr);
+                    }
+                    return Err(format!(
+                        "bubblewrap could not create a sandbox ({}); it needs unprivileged user \
+                         namespaces",
+                        stderr.trim()
+                    ));
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("bubblewrap did not start in time".into());
+                }
+                Err(e) => return Err(format!("bubblewrap could not start: {e}")),
+            }
+        }
+    }
+}
+
+const PROBE_ARGS: [&str; 7] = [
+    "--ro-bind",
+    "/",
+    "/",
+    "--dev",
+    "/dev",
+    "--unshare-pid",
+    "true",
+];
+
+const SKIPPED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+];
+const MASK_WALK_DEPTH: usize = 8;
+const MASK_WALK_ENTRIES: usize = 50_000;
+const SECRET_ENV: &[&str] = &[
+    "API_KEY",
+    "APIKEY",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "TOKEN",
+    "ACCESS_KEY",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+];
+
+fn secret_env(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_uppercase();
+    SECRET_ENV.iter().any(|part| name.contains(part)) || name == "SSH_AUTH_SOCK"
+}
+
+pub(crate) struct SecretFiles {
+    pub(crate) patterns: Vec<String>,
+    pub(crate) rules: Arc<Vec<borril_kernel::ScopedRule>>,
+    pub(crate) subject: borril_kernel::RuleSubject,
+}
+
+impl SecretFiles {
+    fn masks(&self, root: &Path) -> Vec<(PathBuf, bool)> {
+        let mut out = Vec::new();
+        if self.patterns.is_empty() {
+            return out;
+        }
+        for pattern in &self.patterns {
+            let expanded = match (pattern.strip_prefix("~/"), super::paths::home()) {
+                (Some(rest), Some(home)) => home.join(rest),
+                (Some(_), None) => continue,
+                _ if pattern.starts_with('/') => PathBuf::from(pattern),
+                _ => continue,
+            };
+            let text = expanded.to_string_lossy();
+            let base = text.strip_suffix("/**").unwrap_or(&text);
+            if base.contains(['*', '?', '[']) {
+                continue;
+            }
+            let path = PathBuf::from(base);
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && (meta.is_dir() || meta.is_file())
+            {
+                out.push((path, meta.is_dir()));
+            }
+        }
+        let walker = ignore::WalkBuilder::new(root)
+            .standard_filters(false)
+            .hidden(false)
+            .follow_links(false)
+            .max_depth(Some(MASK_WALK_DEPTH))
+            .filter_entry(|entry| {
+                !(entry.file_type().is_some_and(|t| t.is_dir())
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| SKIPPED_DIRS.contains(&name)))
+            })
+            .build();
+        for entry in walker.take(MASK_WALK_ENTRIES).flatten() {
+            if entry.depth() == 0 {
+                continue;
+            }
+            let Some(kind) = entry.file_type() else {
+                continue;
+            };
+            if !(kind.is_dir() || kind.is_file()) {
+                continue;
+            }
+            if super::is_secret(&self.rules, &self.subject, entry.path())
+                && !out.iter().any(|(p, _)| entry.path().starts_with(p))
+            {
+                out.push((entry.path().to_path_buf(), kind.is_dir()));
+            }
+        }
+        out
     }
 }
 
@@ -165,6 +299,8 @@ impl Job {
 }
 
 pub(crate) struct Shell {
+    pub(crate) secrets: SecretFiles,
+    pub(crate) policy: borril_kernel::ShellPolicy,
     pub(crate) root: PathBuf,
     pub(crate) protected: Vec<PathBuf>,
     pub(crate) default_timeout: Duration,
@@ -218,8 +354,17 @@ impl Shell {
         max_timeout: Duration,
         max_output: usize,
         sandbox: Option<OsSandbox>,
+        secrets: SecretFiles,
     ) -> Self {
+        let probed = sandbox.as_ref().map(OsSandbox::check_blocking);
+        let policy = borril_kernel::ShellPolicy {
+            root: root.display().to_string(),
+            read_tool: Some("read".into()),
+            sandboxed: matches!(probed, Some(Ok(_))),
+        };
         Self {
+            secrets,
+            policy,
             root,
             protected,
             default_timeout,
@@ -228,8 +373,13 @@ impl Shell {
             sandbox,
             jobs: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
-            probed: OnceCell::new(),
+            probed: OnceCell::new_with(probed),
         }
+    }
+
+    pub(crate) fn reads(&self, command: &str) -> Vec<String> {
+        let home = super::paths::home().map(|h| h.display().to_string());
+        borril_kernel::classify_shell(command, &self.policy, home.as_deref()).reads
     }
 
     async fn probe(&self, sandbox: &OsSandbox) -> Result<PathBuf, String> {
@@ -289,6 +439,24 @@ impl Shell {
                 }
                 for path in self.protected.iter().filter(|p| p.exists()) {
                     args.extend(["--ro-bind".into(), path.into(), path.into()]);
+                }
+                let shown: Vec<String> = if cx.approved {
+                    self.reads(command)
+                } else {
+                    Vec::new()
+                };
+                for (path, dir) in self.secrets.masks(&self.root) {
+                    if shown.iter().any(|read| Path::new(read) == path) {
+                        continue;
+                    }
+                    if dir {
+                        args.extend(["--tmpfs".into(), path.into()]);
+                    } else {
+                        args.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
+                    }
+                }
+                for (name, _) in std::env::vars_os().filter(|(name, _)| secret_env(name)) {
+                    args.extend(["--unsetenv".into(), name]);
                 }
                 args.extend(["--chdir".into(), self.root.clone().into(), "--".into()]);
                 cmd.args(args).args(["bash", "-c", command]);

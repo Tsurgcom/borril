@@ -8,6 +8,7 @@ pub mod limit;
 pub mod permissions;
 pub mod rewind;
 pub mod rules;
+pub mod shell;
 pub mod state;
 pub mod step;
 pub mod time;
@@ -51,6 +52,7 @@ pub use rules::{
     PermissionRule, RuleAction, RuleScope, RuleSubject, RuleVerdict, ScopedRule, evaluate_rules,
     glob_match, outside_root_asks, split_command, suggest_rule, url_host,
 };
+pub use shell::{ShellClass, ShellPolicy, classify_shell};
 pub use state::{
     BackgroundCompaction, InstanceState, LEGACY_TRUNCATED_ARGS_KEY, LifecycleState,
     PendingToolCall, ResumePoint, StreamState, SuspendedSnapshot, ToolCallResult, ToolCallSlot,

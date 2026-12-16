@@ -2,6 +2,7 @@ use crate::rules::{
     PermissionRule, RuleScope, RuleSubject, RuleVerdict, ScopedRule, evaluate_rules,
     outside_root_asks,
 };
+use crate::shell::{ShellClass, ShellPolicy, classify_shell};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,6 +93,23 @@ impl PermissionSettings {
         )
     }
 
+    /// Classifies a call of a shell tool whose rule subject carries a [`ShellPolicy`], or
+    /// returns `None` for any other call.
+    pub fn shell_class(&self, tool_name: &str, args: &Value) -> Option<(ShellClass, ShellPolicy)> {
+        let Some(RuleSubject::Command {
+            arg,
+            shell: Some(policy),
+        }) = self.subjects.get(tool_name)
+        else {
+            return None;
+        };
+        let command = args.get(arg).and_then(Value::as_str).unwrap_or("");
+        Some((
+            classify_shell(command, policy, self.home.as_deref()),
+            policy.clone(),
+        ))
+    }
+
     fn developer_allows(&self, tool_name: &str, args: &Value) -> bool {
         let developer: Vec<ScopedRule> = self
             .rules
@@ -137,6 +155,49 @@ fn percent_encoded(value: &str, lower: bool) -> String {
     out
 }
 
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_unpadded(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..=chunk.len() {
+            out.push(BASE64[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn encoded_forms(value: &str) -> Vec<String> {
+    let mut forms = vec![
+        value.to_string(),
+        percent_encoded(value, false),
+        percent_encoded(value, true),
+    ];
+    let bytes = value.as_bytes();
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    forms.push(hex.to_ascii_uppercase());
+    forms.push(hex);
+    for offset in 0..3usize {
+        let mut shifted = vec![0u8; offset];
+        shifted.extend_from_slice(bytes);
+        let encoded = base64_unpadded(&shifted);
+        let start = (offset * 8).div_ceil(6);
+        let end = (shifted.len() * 8) / 6;
+        if end > start {
+            let core = &encoded[start..end];
+            forms.push(core.to_string());
+            forms.push(core.replace('+', "-").replace('/', "_"));
+        }
+    }
+    forms.sort();
+    forms.dedup();
+    forms
+}
+
 fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
     match value {
         Value::String(text) => out.push(text),
@@ -147,7 +208,9 @@ fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
 }
 
 /// Returns where a secret value that `args` carries was read, if any: the value itself,
-/// or percent-encoded with upper- or lower-case hex digits, anywhere in a string argument.
+/// percent-encoded with upper- or lower-case hex digits, as hex in either case, or in
+/// standard or URL-safe base64 at any byte alignment, with or without padding, anywhere in
+/// a string argument.
 pub fn carried_secret<'a>(secrets: &'a BTreeMap<String, String>, args: &Value) -> Option<&'a str> {
     if secrets.is_empty() {
         return None;
@@ -158,11 +221,7 @@ pub fn carried_secret<'a>(secrets: &'a BTreeMap<String, String>, args: &Value) -
         .iter()
         .filter(|(value, _)| value.chars().count() >= MIN_SECRET_CHARS)
         .find(|(value, _)| {
-            let forms = [
-                value.to_string(),
-                percent_encoded(value, false),
-                percent_encoded(value, true),
-            ];
+            let forms = encoded_forms(value);
             texts
                 .iter()
                 .any(|text| forms.iter().any(|form| text.contains(form.as_str())))
@@ -191,6 +250,25 @@ pub fn decide(
     if let RuleVerdict::Deny(rule) = verdict {
         return Decision::Deny(rule);
     }
+    let shell = settings.shell_class(tool_name, args);
+    let mut read_asks = false;
+    if let Some((class, policy)) = &shell
+        && let Some(read_tool) = &policy.read_tool
+    {
+        for path in &class.reads {
+            match evaluate_rules(
+                &settings.rules,
+                read_tool,
+                &serde_json::json!({ "path": path }),
+                settings.subjects.get(read_tool),
+                settings.home.as_deref(),
+            ) {
+                RuleVerdict::Deny(rule) => return Decision::Deny(rule),
+                RuleVerdict::Ask => read_asks = true,
+                RuleVerdict::Allow | RuleVerdict::None => {}
+            }
+        }
+    }
     if !approved
         && settings.egress.contains(tool_name)
         && let Some(source) = carried_secret(&settings.secrets, args)
@@ -202,6 +280,7 @@ pub fn decide(
             return Decision::PlanRefused;
         }
         return match verdict {
+            _ if read_asks && !approved => Decision::Ask,
             RuleVerdict::Ask if !approved => Decision::Ask,
             _ => Decision::Run,
         };
@@ -209,12 +288,25 @@ pub fn decide(
     if approved {
         return Decision::RunApproved;
     }
+    if read_asks {
+        return Decision::Ask;
+    }
+    let floored = shell
+        .as_ref()
+        .is_some_and(|(class, _)| class.floor.is_some());
+    if floored
+        && settings.effective_mode() != PermissionMode::AllowAll
+        && !settings.developer_allows(tool_name, args)
+    {
+        return Decision::Ask;
+    }
     match verdict {
-        RuleVerdict::Allow if !tainted || settings.developer_allows(tool_name, args) => {
-            return Decision::RunApproved;
-        }
+        RuleVerdict::Allow => return Decision::RunApproved,
         RuleVerdict::Ask => return Decision::Ask,
-        RuleVerdict::Allow | RuleVerdict::None | RuleVerdict::Deny(_) => {}
+        RuleVerdict::None | RuleVerdict::Deny(_) => {}
+    }
+    if shell.as_ref().is_some_and(|(class, _)| class.safe) {
+        return Decision::Run;
     }
     if outside_root_asks(
         settings.subjects.get(tool_name),

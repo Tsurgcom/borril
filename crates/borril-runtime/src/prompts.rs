@@ -184,6 +184,9 @@ pub(crate) fn add_plugin_environment(prompt: &mut PromptLayers, text: &str) {
 
 pub(crate) type SessionContextSource = std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
+pub(crate) type SecretSource =
+    std::sync::Arc<dyn Fn(&[(String, serde_json::Value)]) -> Vec<(String, String)> + Send + Sync>;
+
 const SESSION_CONTEXT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) async fn epoch_facts(

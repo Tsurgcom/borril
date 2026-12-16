@@ -128,6 +128,8 @@ pub struct PluginRegistrar {
     project_instructions: Vec<crate::ProjectInstructions>,
     environment: Vec<String>,
     session_context: Vec<crate::prompts::SessionContextSource>,
+    judge_guidance: Vec<String>,
+    secret_sources: Vec<crate::prompts::SecretSource>,
     hooks: Vec<Arc<dyn HookHandler>>,
     checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
     commands: Vec<crate::Command>,
@@ -302,6 +304,41 @@ impl PluginRegistrar {
         self
     }
 
+    /// Adds guidance for the judge that decides this plugin's calls in
+    /// [`PermissionMode::Auto`](borril_kernel::PermissionMode::Auto), such as which routine
+    /// calls serve what users of these tools ask for.
+    ///
+    /// The judge reads it after Borril's own rules for judging, as the developer's word, for
+    /// every agent that enables the plugin, and it never sees text a model, a tool or a web
+    /// page wrote there. Write it for the calls the judge would otherwise escalate only because
+    /// the user did not name them, and keep the real risks in view. Text that is empty or
+    /// only whitespace is ignored.
+    pub fn judge_guidance(&mut self, text: impl Into<String>) -> &mut Self {
+        let text = text.into();
+        if !text.trim().is_empty() {
+            self.judge_guidance.push(text.trim().to_owned());
+        }
+        self
+    }
+
+    /// Adds a source of the secret values a conversation has read, which the runtime asks
+    /// when it loads the conversation: after a restart, a wake from hibernation or a takeover
+    /// by another process.
+    ///
+    /// `source` gets the name and arguments of every tool call in the conversation's stored
+    /// history that ran without an error, oldest first, and returns the secret values those calls read, each with where
+    /// it was read, as a tool records them with [`ToolCx::secrets`](crate::ToolCx). The
+    /// values join the session's secret set in memory only, so a later call that would send
+    /// one off the machine asks a person again. `source` runs on a blocking thread and may
+    /// read files.
+    pub fn secret_source(
+        &mut self,
+        source: impl Fn(&[(String, serde_json::Value)]) -> Vec<(String, String)> + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.secret_sources.push(Arc::new(source));
+        self
+    }
+
     /// Adds hooks that run only for instances whose template enables the plugin.
     pub fn hooks(&mut self, hooks: Arc<dyn HookHandler>) -> &mut Self {
         self.hooks.push(hooks);
@@ -364,6 +401,8 @@ pub(crate) struct LoadedPlugin {
     pub(crate) project_instructions: Vec<crate::ProjectInstructions>,
     pub(crate) environment: Vec<String>,
     pub(crate) session_context: Vec<crate::prompts::SessionContextSource>,
+    pub(crate) judge_guidance: Vec<String>,
+    pub(crate) secret_sources: Vec<crate::prompts::SecretSource>,
     pub(crate) plugin: Arc<dyn Plugin>,
 }
 
@@ -490,6 +529,8 @@ pub(crate) fn load_plugin(
         project_instructions: registrar.project_instructions,
         environment: registrar.environment,
         session_context: registrar.session_context,
+        judge_guidance: registrar.judge_guidance,
+        secret_sources: registrar.secret_sources,
         plugin,
     })
 }
@@ -509,6 +550,8 @@ pub(crate) struct PluginExpansion {
     pub(crate) hooks: Option<Arc<dyn HookHandler>>,
     pub(crate) checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
     pub(crate) session_context: Vec<crate::prompts::SessionContextSource>,
+    pub(crate) judge_guidance: Vec<String>,
+    pub(crate) secret_sources: Vec<crate::prompts::SecretSource>,
 }
 
 pub(crate) fn expand_plugins(
@@ -522,6 +565,8 @@ pub(crate) fn expand_plugins(
         hooks: None,
         checkpoints: None,
         session_context: Vec::new(),
+        judge_guidance: Vec::new(),
+        secret_sources: Vec::new(),
     };
     let mut hooks = Vec::new();
     let mut checkpoints_owner: Option<&str> = None;
@@ -610,6 +655,12 @@ pub(crate) fn expand_plugins(
         expansion
             .session_context
             .extend(plugin.session_context.iter().cloned());
+        expansion
+            .judge_guidance
+            .extend(plugin.judge_guidance.iter().cloned());
+        expansion
+            .secret_sources
+            .extend(plugin.secret_sources.iter().cloned());
         if let Some(h) = &plugin.hooks {
             hooks.push(h.clone());
         }

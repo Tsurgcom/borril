@@ -115,6 +115,8 @@ pub(crate) struct TemplateEntry {
     pub(crate) plugin_hooks: Option<Arc<dyn HookHandler>>,
     pub(crate) checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
     pub(crate) session_context: Vec<crate::prompts::SessionContextSource>,
+    pub(crate) judge_guidance: Vec<String>,
+    pub(crate) secret_sources: Vec<crate::prompts::SecretSource>,
     plugins: Vec<Arc<LoadedPlugin>>,
     pub(crate) commands: crate::commands::CommandRegistry,
     pub(crate) generation: u64,
@@ -1016,6 +1018,7 @@ impl RuntimeInner {
             claimed => claimed?,
         };
 
+        self.reseed_secrets(instance_id, instance_id).await;
         let initially_tainted = hydrated.tainted;
         let last_active_at_ms = hydrated.last_active_at_ms;
         let timezone = Arc::new(StdMutex::new(hydrated.timezone.clone()));
@@ -2202,6 +2205,8 @@ impl BorrilRuntime {
             plugin_hooks: expansion.hooks,
             checkpoints: expansion.checkpoints,
             session_context: expansion.session_context,
+            judge_guidance: expansion.judge_guidance,
+            secret_sources: expansion.secret_sources,
             plugins: loaded,
             commands,
             generation: self

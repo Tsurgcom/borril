@@ -105,6 +105,16 @@ impl Project {
 
     pub(crate) fn resolve_for_write(&self, raw: &str) -> Result<Resolved, ToolError> {
         let resolved = self.resolve(raw)?;
+        if resolved.real.strip_prefix(&self.root).is_ok_and(|rel| {
+            rel.components()
+                .any(|part| part == Component::Normal(".git".as_ref()))
+        }) {
+            return Err(ToolError::model(format!(
+                "{} is inside a .git directory, which the file tools never change: \
+                 git runs the hooks and settings kept there. Use git commands instead.",
+                self.show(&resolved.real)
+            )));
+        }
         if let Some(protected) = self.protected.iter().find(|p| resolved.real.starts_with(p)) {
             return Err(ToolError::model(format!(
                 "{} is protected: the host doesn't let tools change {}",

@@ -538,6 +538,7 @@ struct ChildRun {
     provider: Arc<dyn ModelProvider>,
     hooks: HookSlot,
     session_context: Vec<crate::prompts::SessionContextSource>,
+    judge_guidance: Vec<String>,
     gates: Arc<HashMap<String, Arc<dyn VerifierGateHandler>>>,
     driver: ChildDriver,
     prefix_gate: Option<PrefixGateRole>,
@@ -688,6 +689,7 @@ impl RuntimeInner {
             provider,
             hooks: HookSlot::new(self.hooks.clone(), entry.plugin_hooks.clone()),
             session_context: entry.session_context.clone(),
+            judge_guidance: entry.judge_guidance.clone(),
             gates: Arc::new(self.gates.read().await.clone()),
             driver,
             prefix_gate,
@@ -1478,6 +1480,7 @@ struct ChildLoop {
     provider: Arc<dyn ModelProvider>,
     hooks: HookSlot,
     session_context: Vec<crate::prompts::SessionContextSource>,
+    judge_guidance: Vec<String>,
     gates: Arc<HashMap<String, Arc<dyn VerifierGateHandler>>>,
     driver: ChildDriver,
     prefix_gate: Option<PrefixGateRole>,
@@ -1540,6 +1543,7 @@ impl ChildLoop {
             provider: run.provider,
             hooks: run.hooks,
             session_context: run.session_context,
+            judge_guidance: run.judge_guidance,
             gates: run.gates,
             driver: run.driver,
             prefix_gate: run.prefix_gate,
@@ -1630,6 +1634,9 @@ impl ChildLoop {
             }
         };
         self.holding_lease = true;
+        self.rt
+            .reseed_secrets(&self.instance_id, &self.driver.root_instance_id)
+            .await;
         let (template, provider) = self
             .rt
             .instance_model(
@@ -2217,6 +2224,7 @@ impl ChildLoop {
                         self.instance_id.canonical(),
                         self.driver.root_turn_id.clone(),
                         request,
+                        self.judge_guidance.clone(),
                         crate::spend_gate::SpendGate {
                             budget: self.driver.tree_budget.clone(),
                             pricing: self.rt.pricing.clone(),

@@ -127,6 +127,14 @@ pub struct Agent {
     pub session: borril_runtime::Session,
 }
 
+#[derive(Default)]
+pub struct Options<'a> {
+    pub rules: &'a [&'a str],
+    pub judge: Vec<Vec<ProviderEvent>>,
+    pub db: Option<PathBuf>,
+    pub evict: Option<std::time::Duration>,
+}
+
 pub async fn agent(
     project: &Project,
     config: &AgentConfig,
@@ -134,20 +142,54 @@ pub async fn agent(
     user_rules: &[&str],
     script: Vec<Vec<ProviderEvent>>,
 ) -> Agent {
-    let provider = Arc::new(ScriptedProvider::new("mock", script));
-    let rt = BorrilRuntime::builder()
+    agent_with(
+        project,
+        config,
+        mode,
+        script,
+        Options {
+            rules: user_rules,
+            ..Options::default()
+        },
+    )
+    .await
+}
+
+pub async fn agent_with(
+    project: &Project,
+    config: &AgentConfig,
+    mode: PermissionMode,
+    script: Vec<Vec<ProviderEvent>>,
+    options: Options<'_>,
+) -> Agent {
+    let provider =
+        Arc::new(ScriptedProvider::new("mock", script).with_judge_scripts(options.judge));
+    let mut builder = BorrilRuntime::builder()
         .provider(provider.clone())
         .plugin(coding_plugin(project.path(), config, None).no_user_instructions())
-        .plugin(WebPlugin::new())
-        .build()
-        .await
-        .unwrap();
+        .plugin(WebPlugin::new());
+    if let Some(db) = &options.db {
+        builder = builder.sqlite_file(db);
+    }
+    let rt = builder.build().await.unwrap();
     rt.set_search_backend(Some(Arc::new(Hits))).await;
-    rt.register_agent(definition(config, "mock/m1", &[]))
-        .await
-        .unwrap();
+    let mut definition = definition(config, "mock/m1", &[]);
+    if let Some(evict) = options.evict {
+        definition = definition.idle_evict(evict);
+    }
+    rt.register_agent(definition).await.unwrap();
     rt.set_template_permission_mode(AGENT_ID, mode).unwrap();
-    let user: Vec<PermissionRule> = user_rules.iter().map(|r| r.parse().unwrap()).collect();
+    rt.set_template_judge_model(
+        AGENT_ID,
+        Some(borril_kernel::ModelRef {
+            provider: "mock".into(),
+            model: "m1".into(),
+            reasoning_effort: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let user: Vec<PermissionRule> = options.rules.iter().map(|r| r.parse().unwrap()).collect();
     rt.set_developer_permission_rules(developer_rules(&user, config));
     let session = rt.session(AGENT_ID, "ada");
     Agent {

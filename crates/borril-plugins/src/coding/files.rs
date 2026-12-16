@@ -315,7 +315,12 @@ pub(crate) fn multi_edit(
     Ok(with_diff(result, &shown, &original, &text))
 }
 
-pub(crate) fn list(project: &Project, raw: &str, depth: usize) -> Result<Value, ToolError> {
+pub(crate) fn list(
+    project: &Project,
+    raw: &str,
+    depth: usize,
+    protected: &dyn Fn(&Path) -> bool,
+) -> Result<Value, ToolError> {
     let resolved = project.resolve(raw)?;
     let base = &resolved.real;
     if !base.is_dir() {
@@ -325,6 +330,7 @@ pub(crate) fn list(project: &Project, raw: &str, depth: usize) -> Result<Value, 
         )));
     }
     let mut entries = Vec::new();
+    let mut marked = Vec::new();
     let mut truncated = false;
     let walker = super::search::walker(base)
         .max_depth(Some(depth.max(1)))
@@ -346,13 +352,22 @@ pub(crate) fn list(project: &Project, raw: &str, depth: usize) -> Result<Value, 
             .display()
             .to_string();
         let kind = entry.file_type();
+        if kind.is_some_and(|k| k.is_file()) && protected(entry.path()) {
+            marked.push(rel.clone());
+        }
         entries.push(match kind {
             Some(k) if k.is_symlink() => format!("{rel}@"),
             Some(k) if k.is_dir() => format!("{rel}/"),
             _ => rel,
         });
     }
-    Ok(json!({ "path": project.show(base), "entries": entries, "truncated": truncated }))
+    let mut result =
+        json!({ "path": project.show(base), "entries": entries, "truncated": truncated });
+    if !marked.is_empty() {
+        result["protected"] = json!(marked);
+        result["protected_note"] = json!(super::search::PROTECTED_NOTE);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

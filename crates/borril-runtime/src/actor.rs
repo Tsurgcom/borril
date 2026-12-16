@@ -879,6 +879,7 @@ async fn spawn_judge(
         state.id.canonical(),
         request.turn_id.clone(),
         request,
+        handles.template.judge_guidance.clone(),
         crate::spend_gate::SpendGate {
             budget: state.tree_budget.clone(),
             pricing: handles.pricing.clone(),

@@ -188,6 +188,63 @@ impl RuntimeInner {
         }
     }
 
+    pub(crate) async fn reseed_secrets(&self, history: &InstanceId, into: &InstanceId) {
+        const PAGE: usize = 500;
+        let sources = match self.templates.read().await.get(&history.template_id) {
+            Some(entry) if !entry.secret_sources.is_empty() => entry.secret_sources.clone(),
+            _ => return,
+        };
+        let mut calls: Vec<(String, String, serde_json::Value)> = Vec::new();
+        let mut succeeded: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut after = 0;
+        loop {
+            let page = match self.store.list_frame_entries(history, after, PAGE).await {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%error, instance = %history.canonical(), "secret values not reloaded");
+                    return;
+                }
+            };
+            for entry in &page {
+                match &entry.kind {
+                    borril_kernel::FrameEntryKind::AssistantToolCalls { calls: made, .. } => {
+                        calls.extend(
+                            made.iter()
+                                .map(|c| (c.call_id.clone(), c.tool_name.clone(), c.args.clone())),
+                        );
+                    }
+                    borril_kernel::FrameEntryKind::ToolResult(result) if !result.is_error => {
+                        succeeded.insert(result.call_id.clone());
+                    }
+                    _ => {}
+                }
+            }
+            match page.last() {
+                Some(last) if page.len() == PAGE => after = last.seq,
+                _ => break,
+            }
+        }
+        let calls: Vec<(String, serde_json::Value)> = calls
+            .into_iter()
+            .filter(|(id, ..)| succeeded.contains(id))
+            .map(|(_, name, args)| (name, args))
+            .collect();
+        if calls.is_empty() {
+            return;
+        }
+        let found = tokio::task::spawn_blocking(move || {
+            sources
+                .iter()
+                .flat_map(|source| source(&calls))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        for (source, value) in found {
+            self.record_secrets(into, &source, vec![value]);
+        }
+    }
+
     pub(crate) fn secrets_of(&self, session: &InstanceId) -> BTreeMap<String, String> {
         self.secret_flow
             .lock()
