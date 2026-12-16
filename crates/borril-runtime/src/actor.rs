@@ -6053,6 +6053,7 @@ async fn spawn_background_review(
         None
     };
     let user_requests = borril_kernel::host_requests(state);
+    let parent_requests = borril_kernel::parent_requests(state);
     let judge_gate = crate::spend_gate::SpendGate {
         budget: state.tree_budget.clone(),
         pricing: handles.pricing.clone(),
@@ -6183,6 +6184,7 @@ async fn spawn_background_review(
             if judge.is_some() {
                 let request = borril_kernel::background_memory_judge_request(
                     user_requests.clone(),
+                    parent_requests.clone(),
                     &turn_id,
                     index,
                     &category,

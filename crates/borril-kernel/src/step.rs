@@ -359,6 +359,7 @@ fn start_turn(
                 .map_or(env.timestamp_ms, |prev| prev.max(env.timestamp_ms)),
         );
         let origin = match (&env.sender, env.provenance.wake) {
+            (SenderRef::Instance(_), _) if env.provenance.delegated => InputOrigin::Parent,
             (SenderRef::Instance(_), _) => InputOrigin::Instance,
             (SenderRef::Host, true) => InputOrigin::Wake,
             (SenderRef::Host, false) => InputOrigin::Host,
@@ -2803,6 +2804,7 @@ pub fn background_memory_review(state: &InstanceState) -> BackgroundMemoryReview
 
 pub fn background_memory_judge_request(
     user_requests: Vec<String>,
+    parent_requests: Vec<String>,
     turn_id: &str,
     index: usize,
     category: &str,
@@ -2817,6 +2819,7 @@ pub fn background_memory_judge_request(
         args: json!({ "category": category, "content": content }),
         mutating: true,
         user_requests,
+        parent_requests,
         attended: false,
     }
 }
@@ -2891,6 +2894,7 @@ fn judge_request(
         args: args.clone(),
         mutating,
         user_requests: host_requests(state),
+        parent_requests: parent_requests(state),
         attended: turn_started_by_host(state, turn_id),
     }
 }
@@ -2916,12 +2920,20 @@ fn payload_text(payload: &Value) -> String {
 }
 
 pub fn host_requests(state: &InstanceState) -> Vec<String> {
+    requests_from(state, InputOrigin::Host)
+}
+
+pub fn parent_requests(state: &InstanceState) -> Vec<String> {
+    requests_from(state, InputOrigin::Parent)
+}
+
+fn requests_from(state: &InstanceState, origin: InputOrigin) -> Vec<String> {
     let mut requests: Vec<String> = state
         .frame
         .entries()
         .iter()
         .rev()
-        .filter(|e| e.metadata.origin.is_host())
+        .filter(|e| e.metadata.origin == origin)
         .filter_map(|e| match &e.kind {
             FrameEntryKind::UserInput { payload, .. } => Some(payload_text(payload)),
             FrameEntryKind::SystemNotice { text } if e.metadata.is_steer => Some(text.clone()),

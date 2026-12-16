@@ -30,6 +30,7 @@ class TestToolPermissions(unittest.TestCase):
             return "ok"
 
         self.assertIs(tool(note).permission, Permission.ASK_IF_MUTATING)
+        self.assertIs(tool(approval=False)(note).permission, Permission.ALLOW)
         self.assertFalse(tool(note).approval)
         self.assertTrue(tool(concurrency=Concurrency.EXCLUSIVE)(note).approval)
         self.assertIs(tool(approval=True)(note).permission, Permission.ASK)

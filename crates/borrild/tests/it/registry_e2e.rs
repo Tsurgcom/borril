@@ -534,3 +534,42 @@ async fn a_plugin_is_a_new_version_when_its_tools_approval_changes() {
     shutdown.cancel();
     let _ = std::fs::remove_file(&sock);
 }
+
+#[tokio::test]
+async fn approval_false_means_allow_and_an_unset_permission_reviews_mutating_calls() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![tool_call("c1", "act"), text("done"), tool_call("c2", "act")],
+    ));
+    let (mut conn, shutdown, sock) = start(provider).await;
+    let mut legacy = guarded(false);
+    legacy.as_object_mut().unwrap().remove("permission");
+    legacy["approval"] = json!(false);
+    conn.rpc("registry.register_tool", legacy).await.unwrap();
+    conn.rpc(
+        "template.upsert",
+        json!({"id": "guard", "model": "scripted/m1", "tools": ["act"], "permission_mode": "ask"}),
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let alice = dispatch(&mut conn, "guard:alice").await;
+        let (call, params) = conn.next_tool_call().await;
+        assert_eq!(params["tool_name"], "act");
+        conn.reply_tool(call, "acted").await;
+        conn.turn_completed(&alice).await;
+
+        let mut unset = guarded(false);
+        unset.as_object_mut().unwrap().remove("permission");
+        conn.rpc("registry.register_tool", unset).await.unwrap();
+        dispatch(&mut conn, "guard:bob").await;
+        let asked = conn.asks_before_running().await;
+        assert_eq!(asked["payload"]["tool_name"], "act");
+    })
+    .await
+    .expect("the legacy flag keeps its meaning");
+
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}

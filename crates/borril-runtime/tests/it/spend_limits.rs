@@ -546,9 +546,20 @@ async fn a_subagents_judge_spend_is_traced_under_its_root_turn() {
     let judged = judge.seen_judge_requests();
     assert_eq!(judged.len(), 1);
     let shown = serde_json::to_string(&judged[0].layer3_messages).unwrap();
+    let parent_block = shown
+        .split("<parent_agent_requests>")
+        .nth(1)
+        .and_then(|rest| rest.split("</parent_agent_requests>").next())
+        .unwrap_or_else(|| panic!("the parent's brief is shown in its own block: {shown}"));
+    assert!(parent_block.contains("save a note"), "{shown}");
+    let user_block = shown
+        .split("<user_requests>")
+        .nth(1)
+        .and_then(|rest| rest.split("</user_requests>").next())
+        .unwrap();
     assert!(
-        shown.contains("(none: the user has not asked for anything in this session)"),
-        "a subagent's judge sees no user request, only the call: {shown}"
+        user_block.contains("(none: the user has not asked for anything in this session)"),
+        "the parent's brief is not presented as the user's: {shown}"
     );
     assert!(!shown.contains("Call write_note."), "{shown}");
     rt.shutdown().await;

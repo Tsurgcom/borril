@@ -108,7 +108,7 @@ impl SubagentResult {
             raw_byte_len: content.to_string().len(),
             content,
             profile_patch: None,
-            trust: TrustLevel::Trusted,
+            trust: TrustLevel::UntrustedExternal,
         }
     }
 
@@ -1746,7 +1746,10 @@ impl ChildLoop {
             host_truth: None,
             timestamp_ms: now_ms,
             preamble: Vec::new(),
-            provenance: Default::default(),
+            provenance: borril_kernel::Provenance {
+                delegated: matches!(self.driver.sender, SenderRef::Instance(_)),
+                ..Default::default()
+            },
         };
         let effects = self
             .step(
@@ -2745,7 +2748,7 @@ pub fn subagent_tool_specs() -> Vec<ToolSpec> {
                 .into(),
             params_schema: json!({ "type": "object", "properties": {} }),
             concurrency: ConcurrencyClass::ReadOnlyParallel,
-            trust: TrustLevel::Trusted,
+            trust: TrustLevel::UntrustedExternal,
             deferred: false,
         },
         ToolSpec {
@@ -2769,7 +2772,7 @@ pub fn subagent_tool_specs() -> Vec<ToolSpec> {
                 "required": ["subagent_id"]
             }),
             concurrency: ConcurrencyClass::Exclusive,
-            trust: TrustLevel::Trusted,
+            trust: TrustLevel::UntrustedExternal,
             deferred: false,
         },
         ToolSpec {

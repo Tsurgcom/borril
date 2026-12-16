@@ -369,6 +369,9 @@ pub struct JudgeRequest {
     pub args: Value,
     pub mutating: bool,
     pub user_requests: Vec<String>,
+    /// What the parent agent asked this subagent to do, written by that agent, not the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parent_requests: Vec<String>,
     #[serde(default)]
     pub attended: bool,
 }
@@ -380,6 +383,7 @@ pub enum InputOrigin {
     Host,
     Wake,
     Instance,
+    Parent,
 }
 
 impl InputOrigin {
@@ -392,6 +396,10 @@ impl InputOrigin {
 #[serde(default)]
 pub struct Provenance {
     pub wake: bool,
+    /// Whether the parent agent that runs this instance as a subagent sent the message, as a
+    /// brief or a resume.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub delegated: bool,
     /// The client that sent the message, such as an attached terminal, when it named itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,

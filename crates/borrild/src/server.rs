@@ -1749,7 +1749,7 @@ struct RegisterToolParams {
     #[serde(default)]
     max_wall_ms: Option<u64>,
     #[serde(default)]
-    approval: bool,
+    approval: Option<bool>,
     #[serde(default)]
     permission: Option<Permission>,
 }
@@ -1822,10 +1822,10 @@ async fn handle_register_tool(
         tool.max_wall_ms = mw;
     }
     tool.progress = Some(state.runtime.tool_progress_callback());
-    let permission = p.permission.unwrap_or(if p.approval {
-        Permission::Ask
-    } else {
-        Permission::default()
+    let permission = p.permission.unwrap_or(match p.approval {
+        Some(true) => Permission::Ask,
+        Some(false) => Permission::Allow,
+        None => Permission::default(),
     });
     let settings = HostToolSettings {
         timeout_ms: tool.timeout_ms,
@@ -2973,7 +2973,11 @@ async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Valu
                     "concurrency": spec.concurrency,
                     "trust": spec.trust,
                     "deferred": spec.deferred,
-                    "approval": settings.permission != Permission::Allow,
+                    "approval": match settings.permission {
+                        Permission::Allow => false,
+                        Permission::AskIfMutating => spec.concurrency.is_mutating(),
+                        Permission::Ask => true,
+                    },
                     "permission": settings.permission,
                     "timeout_ms": settings.timeout_ms,
                 })

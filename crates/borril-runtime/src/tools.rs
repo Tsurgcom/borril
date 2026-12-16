@@ -505,7 +505,7 @@ impl BorrilSpawnSubagentHandler {
                 "required": ["template_id", "brief"]
             }),
             concurrency: ConcurrencyClass::Exclusive,
-            trust: TrustLevel::Trusted,
+            trust: TrustLevel::UntrustedExternal,
             deferred: false,
         }
     }

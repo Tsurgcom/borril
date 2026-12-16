@@ -321,7 +321,7 @@ async fn deliver_firing(inner: &std::sync::Arc<RuntimeInner>, firing: DueSchedul
         preamble: Vec::new(),
         provenance: borril_kernel::Provenance {
             wake: true,
-            by: None,
+            ..Default::default()
         },
     };
     if let Err(error) = inner

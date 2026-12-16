@@ -702,3 +702,52 @@ async fn a_before_tool_hook_runs_once_per_call_and_the_judge_sees_its_edit() {
     assert!(!input.contains("pwned"), "{input}");
     rt.shutdown().await;
 }
+
+fn remember(mutating: bool) -> FnTool<NoteArgs> {
+    let tool = tool_fn("remember", |args: NoteArgs, _cx: ToolCx| async move {
+        Ok::<_, ToolError>(ToolOutput::text("saved").with_profile_patch(
+            borril_kernel::ProfilePatch::Upsert {
+                slot: "facts".into(),
+                key: "drink".into(),
+                value: args.text,
+            },
+        ))
+    })
+    .description("Remember a fact about the user.");
+    if mutating { tool.mutating() } else { tool }
+}
+
+#[tokio::test]
+async fn in_auto_a_memory_tool_declared_mutating_is_judged_and_an_undeclared_one_is_refused() {
+    for (mutating, judged, refused) in [(true, 1, false), (false, 0, true)] {
+        let primary = Arc::new(ScriptedProvider::new(
+            "primary",
+            vec![
+                tool_call_turn("r1", "remember", json!({ "text": "tea" })),
+                completed_turn("done"),
+            ],
+        ));
+        let judge = Arc::new(
+            ScriptedProvider::new("judge", vec![])
+                .with_judge_scripts(judge_says("APPROVE the user asked to remember this")),
+        );
+        let agent = AgentDef::new("keeper")
+            .model("primary/main-1")
+            .utility_model("judge/mini-1")
+            .with_tool(remember(mutating));
+        let rt = runtime(None, primary.clone(), judge.clone(), agent).await;
+        let result = rt
+            .session("keeper", "alice")
+            .run("Remember that I drink tea")
+            .await
+            .unwrap();
+        assert_eq!(result.text, "done");
+        assert_eq!(judge.seen_judge_requests().len(), judged, "{mutating}");
+        let seen = last_tool_result(&primary);
+        assert_eq!(seen.contains("memory_write_refused"), refused, "{seen}");
+        if refused {
+            assert!(seen.contains("declared mutating"), "{seen}");
+        }
+        rt.shutdown().await;
+    }
+}

@@ -762,7 +762,7 @@ impl RuntimeInner {
             preamble: Vec::new(),
             provenance: borril_kernel::Provenance {
                 wake: true,
-                by: None,
+                ..Default::default()
             },
         };
         let turn_id = match self

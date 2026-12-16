@@ -1094,6 +1094,32 @@ fn committed_patches_after(state: &mut InstanceState, call_id: &str, value: &str
 }
 
 #[test]
+fn a_memory_write_from_a_call_a_grant_or_allow_rule_ran_is_kept() {
+    for granted in [true, false] {
+        let mut state = instance(PermissionMode::Auto, true);
+        if granted {
+            state
+                .permissions
+                .session_grants
+                .insert("write_note".to_string());
+        } else {
+            state.permissions.rules = vec![ScopedRule {
+                scope: RuleScope::Developer,
+                rule: "write_note".parse().unwrap(),
+            }];
+        }
+        let request = start(&mut state, "t1", "Remember that I prefer tea");
+        let effects = call_tools(&mut state, request, &[("w1", "write_note")]);
+        assert_eq!(executed(&effects).len(), 1, "granted: {granted}");
+        assert_eq!(
+            committed_patches_after(&mut state, "w1", "tea"),
+            1,
+            "granted: {granted}"
+        );
+    }
+}
+
+#[test]
 fn in_ask_mode_a_memory_write_is_kept_once_a_person_approves_its_call() {
     let mut state = instance(PermissionMode::Ask, true);
     let request = start(&mut state, "t1", "Remember that I prefer tea");
@@ -1977,6 +2003,7 @@ fn background_memory_is_judged_in_auto_kept_in_allow_all_and_dropped_otherwise()
     read_untrusted_page(&mut state);
     let request = background_memory_judge_request(
         host_requests(&state),
+        Vec::new(),
         "t1",
         0,
         "fact",

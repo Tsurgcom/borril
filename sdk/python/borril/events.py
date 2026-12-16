@@ -91,7 +91,11 @@ class ToolResult:
 
     Attributes:
         content: The result the model reads.
-        profile_patch: A change to the session's core profile.
+        profile_patch: A change to the session's core profile. It is kept only
+            when the call was approved, by the judge in auto mode or a person in
+            ask mode, or when the session runs in allow_all, so a tool that
+            returns one is declared `Concurrency.EXCLUSIVE` and keeps its default
+            permission.
         name: Name of the tool.
         call_id: ID of the call.
         is_error: Whether the call failed.
