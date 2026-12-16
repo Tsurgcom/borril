@@ -8,7 +8,7 @@ mod shell;
 
 pub use shell::OsSandbox;
 
-use borril_kernel::{InstanceId, RuleSubject, TrustLevel};
+use borril_kernel::{InstanceId, RuleSubject, RuleVerdict, TrustLevel};
 use borril_runtime::{Permission, Plugin, PluginRegistrar, ToolCx, ToolError, tool_fn};
 use files::Replacement;
 use paths::Project;
@@ -188,6 +188,10 @@ struct BashStopArgs {
 /// ask in the `ask` mode, and file contents and command output are untrusted, so the
 /// instance is tainted once the model has read them.
 ///
+/// A path rule such as `read(~/.ssh/**)=deny` binds the file tools, including through
+/// symbolic links, but not `bash`: a command can read or write any path its user can, so
+/// `bash` is governed by its own rules, such as `bash(cat*)=deny`, and by the OS sandbox.
+///
 /// `bash` runs on the host as the host's user. [`os_sandbox`](Self::os_sandbox) adds a
 /// bubblewrap sandbox, with the project writable and the rest of the file system read-only,
 /// as a second safeguard behind the permission rules, never in place of them.
@@ -253,7 +257,8 @@ impl CodingPlugin {
     }
 
     /// Refuses writes and edits under `path`, relative to the root or absolute, whatever the
-    /// rules say. `bash` is not covered; add a `bash` rule or the OS sandbox for that.
+    /// rules say. With the [`os_sandbox`](Self::os_sandbox) running, `bash` sees the path
+    /// read-only too; without it, `bash` is governed only by its own rules.
     pub fn protect_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.protected.push(path.into());
         self
@@ -304,7 +309,11 @@ impl CodingPlugin {
                 paths::canonical_root(&joined)
             })
             .collect();
-        Project { root, protected }
+        Project {
+            root,
+            protected,
+            guard: None,
+        }
     }
 
     fn instructions(&self, project: &Project) -> String {
@@ -335,6 +344,22 @@ fn path_subject(root: &Path, arg: &str, write: bool, ask_outside_root: bool) -> 
         write,
         ask_outside_root,
     }
+}
+
+fn guarded(project: &Project, cx: &ToolCx, tool: &'static str, subject: RuleSubject) -> Project {
+    let mut project = project.clone();
+    let cx = cx.clone();
+    project.guard = Some(Arc::new(move |real: &Path| {
+        match cx.rule_verdict(
+            tool,
+            &json!({ "path": real.display().to_string() }),
+            Some(&subject),
+        ) {
+            RuleVerdict::Deny(rule) => Some(rule.to_string()),
+            _ => None,
+        }
+    }));
+    project
 }
 
 async fn blocking<T: Send + 'static>(
@@ -384,6 +409,7 @@ impl Plugin for CodingPlugin {
         let ask_outside = self.ask_outside_root;
         let shell = Arc::new(Shell::new(
             root.clone(),
+            project.protected.clone(),
             self.timeout,
             self.max_timeout.max(self.timeout),
             self.max_output,
@@ -395,7 +421,9 @@ impl Plugin for CodingPlugin {
         plugin.tool(
             tool_fn("read", move |args: ReadArgs, cx: ToolCx| {
                 let (p, s) = (p.clone(), s.clone());
+                let subject = path_subject(&p.root, "path", false, ask_outside);
                 async move {
+                    let p = guarded(&p, &cx, "read", subject);
                     let result =
                         blocking(move || files::read(&p, &args.path, args.offset, args.limit))
                             .await?;
@@ -411,7 +439,9 @@ impl Plugin for CodingPlugin {
         plugin.tool(
             tool_fn("write", move |args: WriteArgs, cx: ToolCx| {
                 let (p, s) = (p.clone(), s.clone());
+                let subject = path_subject(&p.root, "path", true, ask_outside);
                 async move {
+                    let p = guarded(&p, &cx, "write", subject);
                     let result =
                         blocking(move || files::write(&p, &args.path, &args.content)).await?;
                     Ok::<_, ToolError>(with_notices(&s, &cx, result))
@@ -426,7 +456,9 @@ impl Plugin for CodingPlugin {
         plugin.tool(
             tool_fn("edit", move |args: EditArgs, cx: ToolCx| {
                 let (p, s) = (p.clone(), s.clone());
+                let subject = path_subject(&p.root, "path", true, ask_outside);
                 async move {
+                    let p = guarded(&p, &cx, "edit", subject);
                     let replacement = Replacement {
                         old_string: args.old_string,
                         new_string: args.new_string,
@@ -446,7 +478,9 @@ impl Plugin for CodingPlugin {
         plugin.tool(
             tool_fn("multi_edit", move |args: MultiEditArgs, cx: ToolCx| {
                 let (p, s) = (p.clone(), s.clone());
+                let subject = path_subject(&p.root, "path", true, ask_outside);
                 async move {
+                    let p = guarded(&p, &cx, "multi_edit", subject);
                     let result =
                         blocking(move || files::multi_edit(&p, &args.path, &args.edits)).await?;
                     Ok::<_, ToolError>(with_notices(&s, &cx, result))
@@ -461,7 +495,9 @@ impl Plugin for CodingPlugin {
         plugin.tool(
             tool_fn("glob", move |args: GlobArgs, cx: ToolCx| {
                 let (p, s) = (p.clone(), s.clone());
+                let subject = path_subject(&p.root, "path", false, ask_outside);
                 async move {
+                    let p = guarded(&p, &cx, "glob", subject);
                     let result =
                         blocking(move || search::glob(&p, &args.pattern, args.path.as_deref()))
                             .await?;
@@ -476,7 +512,9 @@ impl Plugin for CodingPlugin {
         plugin.tool(
             tool_fn("grep", move |args: GrepArgs, cx: ToolCx| {
                 let (p, s) = (p.clone(), s.clone());
+                let subject = path_subject(&p.root, "path", false, ask_outside);
                 async move {
+                    let p = guarded(&p, &cx, "grep", subject);
                     let result = blocking(move || {
                         search::grep(
                             &p,
@@ -504,7 +542,9 @@ impl Plugin for CodingPlugin {
         plugin.tool(
             tool_fn("list", move |args: ListArgs, cx: ToolCx| {
                 let (p, s) = (p.clone(), s.clone());
+                let subject = path_subject(&p.root, "path", false, ask_outside);
                 async move {
+                    let p = guarded(&p, &cx, "list", subject);
                     let depth = args.depth.unwrap_or(1).clamp(1, 5);
                     let path = args.path.unwrap_or_else(|| ".".into());
                     let result = blocking(move || files::list(&p, &path, depth)).await?;

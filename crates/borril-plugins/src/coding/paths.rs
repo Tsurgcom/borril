@@ -1,10 +1,14 @@
 use borril_runtime::ToolError;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
-#[derive(Clone, Debug)]
+pub(crate) type Guard = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
+
+#[derive(Clone)]
 pub(crate) struct Project {
     pub(crate) root: PathBuf,
     pub(crate) protected: Vec<PathBuf>,
+    pub(crate) guard: Option<Guard>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,10 +81,21 @@ impl Project {
     pub(crate) fn resolve(&self, raw: &str) -> Result<Resolved, ToolError> {
         let named = self.expand(raw);
         let real = real_path(&named);
-        if real != named {
+        if real == named {
+            return Ok(Resolved { real });
+        }
+        if named.starts_with(&self.root) && !real.starts_with(&self.root) {
             return Err(ToolError::model(format!(
-                "{} leads through a symbolic link to {}. Use that path instead, so the \
-                 permission rules for it apply.",
+                "{} leads through a symbolic link to {}, outside the project. Use that path \
+                 instead, so the permissions for paths outside the project apply.",
+                self.show(&named),
+                real.display()
+            )));
+        }
+        if let Some(denied) = self.guard.as_ref().and_then(|guard| guard(&real)) {
+            return Err(ToolError::model(format!(
+                "Not run: {} leads through a symbolic link to {}, and the permission rule \
+                 {denied} denies that path.",
                 self.show(&named),
                 self.show(&real)
             )));
@@ -130,6 +145,11 @@ mod tests {
         let project = Project {
             root: canonical_root(&dir.join("proj")),
             protected: Vec::new(),
+            guard: Some(Arc::new(|real: &Path| {
+                real.to_string_lossy()
+                    .contains("/secrets")
+                    .then(|| "read(secrets/**)=deny".to_string())
+            })),
         };
         std::fs::create_dir_all(dir.join("proj/secrets")).unwrap();
         std::os::unix::fs::symlink(dir.join("proj/secrets"), dir.join("proj/alias")).unwrap();
@@ -137,8 +157,14 @@ mod tests {
         assert!(inside.real.starts_with(&project.root));
         assert!(project.resolve("link/x.txt").is_err());
         assert!(project.resolve("link").is_err());
+        std::fs::create_dir_all(dir.join("proj/real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("proj/real"), dir.join("proj/linked")).unwrap();
         assert!(project.resolve("alias/key").is_err());
         assert!(project.resolve("secrets/key").is_ok());
+        assert_eq!(
+            project.resolve("linked/x").unwrap().real,
+            project.root.join("real/x")
+        );
         let outside = project.resolve("../outside/x.txt").unwrap();
         assert_eq!(
             outside.real,

@@ -119,6 +119,7 @@ impl Job {
 
 pub(crate) struct Shell {
     pub(crate) root: PathBuf,
+    pub(crate) protected: Vec<PathBuf>,
     pub(crate) default_timeout: Duration,
     pub(crate) max_timeout: Duration,
     pub(crate) max_output: usize,
@@ -165,6 +166,7 @@ enum Ending {
 impl Shell {
     pub(crate) fn new(
         root: PathBuf,
+        protected: Vec<PathBuf>,
         default_timeout: Duration,
         max_timeout: Duration,
         max_output: usize,
@@ -172,6 +174,7 @@ impl Shell {
     ) -> Self {
         Self {
             root,
+            protected,
             default_timeout,
             max_timeout,
             max_output,
@@ -250,6 +253,9 @@ impl Shell {
                     }
                     for path in std::iter::once(&self.root).chain(&sandbox.writable) {
                         args.extend(["--bind".into(), path.into(), path.into()]);
+                    }
+                    for path in self.protected.iter().filter(|p| p.exists()) {
+                        args.extend(["--ro-bind".into(), path.into(), path.into()]);
                     }
                     args.extend(["--chdir".into(), self.root.clone().into(), "--".into()]);
                     cmd.args(args).args(["bash", "-c", command]);

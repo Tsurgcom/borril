@@ -649,3 +649,72 @@ async fn a_path_deny_rule_cannot_be_sidestepped_through_a_link() {
     );
     assert!(!linked.contains("hunter2"));
 }
+
+#[tokio::test]
+async fn a_linked_root_and_links_inside_the_project_work() {
+    let dir = TempDir::new();
+    dir.put("real_modules/pkg/index.js", "module.exports = 1;\n");
+    std::os::unix::fs::symlink(
+        dir.proj().join("real_modules"),
+        dir.proj().join("node_modules"),
+    )
+    .unwrap();
+    let linked_root = dir.0.join("proj-link");
+    std::os::unix::fs::symlink(dir.proj(), &linked_root).unwrap();
+    let run = run(
+        CodingPlugin::new(&linked_root),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![
+            (
+                "inside",
+                "read",
+                json!({ "path": "node_modules/pkg/index.js" }),
+            ),
+            (
+                "write",
+                "write",
+                json!({ "path": "node_modules/pkg/new.js", "content": "x" }),
+            ),
+            ("pwd", "bash", json!({ "command": "pwd" })),
+        ]],
+    )
+    .await;
+    assert_eq!(
+        ok(&run.requests, "inside")["content"],
+        "     1\tmodule.exports = 1;\n"
+    );
+    assert_eq!(dir.get("real_modules/pkg/new.js"), "x");
+    let root = std::fs::canonicalize(dir.proj()).unwrap();
+    assert_eq!(
+        ok(&run.requests, "pwd")["output"],
+        format!("{}\n", root.display())
+    );
+}
+
+#[tokio::test]
+async fn the_os_sandbox_mounts_protected_paths_read_only_for_bash() {
+    if !bwrap_works() {
+        eprintln!("skipping: bubblewrap can't create a sandbox here");
+        return;
+    }
+    let dir = TempDir::new();
+    dir.put(".git/config", "original\n");
+    let run = run(
+        CodingPlugin::new(dir.proj())
+            .protect_path(".git")
+            .os_sandbox(OsSandbox::new()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![(
+            "c",
+            "bash",
+            json!({ "command": "echo changed > .git/config; echo ok > free.txt" }),
+        )]],
+    )
+    .await;
+    let out = ok(&run.requests, "c");
+    assert_eq!(out["sandboxed"], true);
+    assert_eq!(dir.get(".git/config"), "original\n");
+    assert_eq!(dir.get("free.txt"), "ok\n");
+}
