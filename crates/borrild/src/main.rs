@@ -47,6 +47,12 @@ fn install_logging(flag: Option<String>, format: LogFormat) -> Result<(), String
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag] = args.as_slice()
+        && (flag == "--version" || flag == "-V")
+    {
+        println!("borrild {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("health") {
         args.remove(0);
         let socket = match args.as_slice() {
