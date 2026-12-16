@@ -1182,9 +1182,15 @@ class TestCodingAgent(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Hello from the second terminal.", system)
         dbs = list((self.home / "projects").glob("project-*/agent.borril.db"))
         self.assertEqual(len(dbs), 1, dbs)
-        self.assertEqual(subprocess.run(
-            ["git", "status", "--porcelain"], cwd=self.project, capture_output=True, text=True
-        ).stdout.strip(), "?? notes.txt")
+        self.assertEqual(
+            subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=self.project,
+                capture_output=True,
+                text=True,
+            ).stdout.strip(),
+            "?? notes.txt",
+        )
 
     async def test_a_stray_word_is_a_usage_error(self) -> None:
         result = await asyncio.to_thread(

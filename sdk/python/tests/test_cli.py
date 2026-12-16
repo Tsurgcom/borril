@@ -149,6 +149,7 @@ class TestDoctor(unittest.TestCase):
                 "providers",
                 "db",
                 "sandbox",
+                "agent_bash",
                 "profile",
                 "checks",
                 "ok",
