@@ -268,7 +268,7 @@ impl Shell {
                 ]
                 .map(OsString::from)
                 .to_vec();
-                if !sandbox.network {
+                if !sandbox.network || cx.plan_mode {
                     args.push("--unshare-net".into());
                 }
                 if cx.plan_mode {
