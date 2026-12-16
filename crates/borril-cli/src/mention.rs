@@ -27,14 +27,11 @@ const IMAGES: &[(&str, &str)] = &[
 ];
 
 fn masked(path: &Path, text: &str) -> String {
-    let env_file = path
+    let name = path
         .file_name()
-        .is_some_and(|name| name.to_string_lossy().starts_with(".env"));
-    if env_file {
-        borril_kernel::mask_secret_file(text)
-    } else {
-        borril_kernel::mask_text(text)
-    }
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    borril_kernel::mask_file(&name, text)
 }
 
 /// Wraps a mentioned file's contents for the model.

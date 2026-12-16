@@ -240,6 +240,11 @@ fn trivial(value: &str) -> bool {
     value.is_empty()
         || value == MASK
         || value.starts_with('$')
+        || value.contains("${")
+        || value.contains("{{")
+        || ["env(", "env.", "process.env", "os.environ", "ENV["]
+            .iter()
+            .any(|p| value.starts_with(p))
         || !value.chars().any(char::is_alphanumeric)
         || PLAIN_WORDS.iter().any(|b| value.eq_ignore_ascii_case(b))
         || (value.len() < 8 && value.chars().all(|c| c.is_ascii_digit()))
@@ -706,6 +711,120 @@ pub fn mask_secret_file(text: &str) -> String {
     )
 }
 
+const CONFIG_EXTENSIONS: &[&str] = &[
+    "yml",
+    "yaml",
+    "toml",
+    "ini",
+    "cfg",
+    "conf",
+    "properties",
+    "json",
+    "jsonc",
+    "json5",
+];
+
+const CONFIG_NAMES: &[&str] = &[".npmrc", ".netrc", "_netrc", ".pypirc", ".yarnrc"];
+
+/// Returns whether a file called `name` is a configuration file whose entries are masked by
+/// name whatever their case: YAML, TOML, INI, properties and JSON files, `.npmrc`, `.netrc`,
+/// `.pypirc` and `.yarnrc`.
+pub fn config_file(name: &str) -> bool {
+    let name = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    CONFIG_NAMES.contains(&name.as_str())
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && CONFIG_EXTENSIONS.contains(&ext))
+}
+
+fn config_entry(line: &str) -> Option<(&str, Range<usize>)> {
+    let lead = line.len() - line.trim_start().len();
+    let mut start = lead;
+    for prefix in ["- ", "export "] {
+        if line[start..].starts_with(prefix) {
+            start += prefix.len();
+        }
+    }
+    let body = &line[start..];
+    if body.starts_with(['#', ';', '[', '/']) && !body.starts_with("//") {
+        return None;
+    }
+    let sep = match (body.find('='), body.find(':')) {
+        (Some(eq), Some(colon)) if colon < eq && !body[..colon].contains("//") => colon,
+        (Some(eq), _) => eq,
+        (None, Some(colon)) => colon,
+        (None, None) => return None,
+    };
+    let key = body[..sep].trim().trim_matches(['"', '\'']);
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return None;
+    }
+    let mut from = start + sep + 1;
+    from += line[from..].len() - line[from..].trim_start().len();
+    let mut end = line.trim_end().len().max(from);
+    if line[from..end].ends_with(',') {
+        end -= 1;
+    }
+    let value = &line[from..end];
+    if value.starts_with(['{', '[', '&', '*', '|', '>']) {
+        return None;
+    }
+    if let Some(q) = value.chars().next().filter(|c| "\"'`".contains(*c))
+        && value.len() >= 2
+        && value.ends_with(q)
+    {
+        from += 1;
+        end -= 1;
+    }
+    Some((key, from..end))
+}
+
+fn netrc_passwords(line: &str, ranges: &mut Vec<Range<usize>>) {
+    let mut words = line
+        .split_whitespace()
+        .map(|w| (w.as_ptr() as usize - line.as_ptr() as usize, w));
+    while let Some((_, word)) = words.next() {
+        if (word == "password" || word == "passwd")
+            && let Some((at, value)) = words.next()
+            && !trivial(value)
+        {
+            ranges.push(at..at + value.len());
+        }
+    }
+}
+
+/// Returns the text of a configuration file, as [`config_file`] recognises one, with the
+/// literal value of every entry whose name, in any case, or value is a credential replaced by
+/// [`MASK`], and everything [`mask_text`] masks. A reference such as `${DB_PASSWORD}`,
+/// `$VAR` or `env("X")` stays as written.
+pub fn mask_config_file(text: &str) -> String {
+    mask_lines(
+        text,
+        Some(&|line: &str, ranges: &mut Vec<Range<usize>>| {
+            if let Some((key, span)) = config_entry(line)
+                && let Some(found) = secret_span(Some(key), &line[span.clone()])
+            {
+                ranges.push(span.start + found.start..span.start + found.end);
+            }
+            netrc_passwords(line, ranges);
+        }),
+    )
+}
+
+/// Returns the text of a file called `name` masked for the model: a `.env` file as
+/// [`mask_secret_file`] masks it, a configuration file as [`mask_config_file`] does, and any
+/// other file, such as source code, as [`mask_text`] does.
+pub fn mask_file(name: &str, text: &str) -> String {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    if base.starts_with(".env") {
+        mask_secret_file(text)
+    } else if config_file(base) {
+        mask_config_file(text)
+    } else {
+        mask_text(text)
+    }
+}
+
 /// Returns the credentials in the text of a secret file, each with the name of its entry
 /// if it has one: what [`mask_secret_file`] would hide, for recording.
 pub fn secret_file_values(text: &str) -> Vec<(Option<String>, String)> {
@@ -929,6 +1048,67 @@ mod tests {
         assert_eq!(mask_text(&mask_text(inline)), mask_text(inline));
         let code = "if line.contains(\"-----BEGIN \") && line.contains(\"PRIVATE KEY\") {";
         assert_eq!(mask_text(code), code);
+    }
+
+    #[test]
+    fn config_files_mask_entries_of_any_case_but_not_references() {
+        let cases = [
+            (
+                "application.yml",
+                "spring:\n  datasource:\n    url: jdbc:postgresql://db/app\n    password: hunter2\n    username: app\n    secret: ${DB_SECRET}\n",
+                "spring:\n  datasource:\n    url: jdbc:postgresql://db/app\n    password: ***\n    username: app\n    secret: ${DB_SECRET}\n",
+            ),
+            (
+                "docker-compose.yml",
+                "    environment:\n      - db_password=s3cret\n      api_key: \"abc\"\n",
+                "    environment:\n      - db_password=***\n      api_key: \"***\"\n",
+            ),
+            (
+                "config.toml",
+                "[db]\nhost = \"localhost\"\npassword = \"hunter2\"\ntoken = env(\"TOKEN\")\n",
+                "[db]\nhost = \"localhost\"\npassword = \"***\"\ntoken = env(\"TOKEN\")\n",
+            ),
+            (
+                "settings.ini",
+                "; db\n[db]\npassword=hunter2\nport=5432\nsecret=$VAR\n",
+                "; db\n[db]\npassword=***\nport=5432\nsecret=$VAR\n",
+            ),
+            (
+                "app.properties",
+                "spring.datasource.password=hunter2\nserver.port=8080\n",
+                "spring.datasource.password=***\nserver.port=8080\n",
+            ),
+            (
+                ".npmrc",
+                "//registry.npmjs.org/:_authToken=abc123def\nregistry=https://registry.npmjs.org/\n",
+                "//registry.npmjs.org/:_authToken=***\nregistry=https://registry.npmjs.org/\n",
+            ),
+            (
+                ".netrc",
+                "machine github.com login me password hunter2\n",
+                "machine github.com login me password ***\n",
+            ),
+            (
+                "config.json",
+                "{\n  \"password\": \"hunter2\",\n  \"max_tokens\": 4096,\n  \"name\": \"app\"\n}\n",
+                "{\n  \"password\": \"***\",\n  \"max_tokens\": 4096,\n  \"name\": \"app\"\n}\n",
+            ),
+        ];
+        for (name, text, masked) in cases {
+            assert!(config_file(name), "{name}");
+            assert_eq!(mask_file(name, text), masked, "{name}");
+            assert_eq!(mask_file(name, masked), masked, "{name}");
+        }
+        for (name, code) in [
+            ("main.rs", "struct Login {\n    password: String,\n}\n"),
+            (
+                "app.py",
+                "api_key = os.environ[\"API_KEY\"]\npassword = \"hunter2\"\n",
+            ),
+        ] {
+            assert!(!config_file(name), "{name}");
+            assert_eq!(mask_file(name, code), code, "{name}");
+        }
     }
 
     #[test]

@@ -145,7 +145,7 @@ pub(crate) fn add_plugin_instructions(prompt: &mut PromptLayers, plugin: &str, t
     let block = InstructionBlock {
         kind: InstructionSource::Plugin,
         source: plugin.to_string(),
-        text: text.to_string(),
+        text: borril_kernel::mask_text(text),
     };
     if !prompt.app_instructions.contains(&block) {
         let at = prompt
@@ -164,7 +164,7 @@ pub(crate) fn add_project_instructions(prompt: &mut PromptLayers, source: &str, 
     let block = InstructionBlock {
         kind: InstructionSource::Project,
         source: source.to_string(),
-        text: text.to_string(),
+        text: borril_kernel::mask_text(text),
     };
     if !prompt.app_instructions.contains(&block) {
         prompt.app_instructions.push(block);
@@ -172,6 +172,7 @@ pub(crate) fn add_project_instructions(prompt: &mut PromptLayers, source: &str, 
 }
 
 pub(crate) fn add_plugin_environment(prompt: &mut PromptLayers, text: &str) {
+    let text = borril_kernel::mask_text(text);
     let text = text.trim();
     if text.is_empty() || format!("\n{}\n", prompt.environment).contains(&format!("\n{text}\n")) {
         return;
@@ -199,7 +200,9 @@ pub(crate) async fn epoch_facts(
         let source = source.clone();
         let task = tokio::task::spawn_blocking(move || source());
         match tokio::time::timeout(SESSION_CONTEXT_TIMEOUT, task).await {
-            Ok(Ok(lines)) => environment.extend(lines),
+            Ok(Ok(lines)) => {
+                environment.extend(lines.iter().map(|line| borril_kernel::mask_text(line)));
+            }
             Ok(Err(e)) => tracing::warn!(error = %e, "a session context source failed"),
             Err(_) => tracing::warn!("a session context source took too long and was left out"),
         }

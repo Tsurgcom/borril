@@ -203,8 +203,8 @@ fn parse_skill(source: &str, path: &Path) -> Result<SkillSummary, FileSkillError
     }
     Ok(SkillSummary {
         id: name,
-        summary,
-        body_md: Some(body.into()),
+        summary: borril_kernel::mask_text(&summary),
+        body_md: Some(borril_kernel::mask_text(body)),
     })
 }
 

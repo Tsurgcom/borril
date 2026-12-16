@@ -2941,6 +2941,7 @@ impl BorrilRuntime {
         content: String,
         by: Option<String>,
     ) -> Result<bool, RuntimeError> {
+        let content = self.inner.hygiene.mask_str(&content);
         let ts = now_epoch_ms();
         let (tx, rx) = oneshot::channel();
         let reply: crate::actor::SteerReply = Arc::new(StdMutex::new(Some(tx)));
@@ -3724,8 +3725,8 @@ impl BorrilRuntime {
             .await?)
     }
 
-    /// Redacts the secrets the runtime's output hygiene knows from the user's messages, steers
-    /// and text attachments in `entries`, as [`AgentEvent::UserMessage`] redacts them live.
+    /// Masks credentials in the user's messages, steers and text attachments in `entries`, as
+    /// [`AgentEvent::UserMessage`] masks them live, with [`OutputHygiene::mask_str`].
     ///
     /// For showing history to someone other than the host, such as an attached terminal, so
     /// that replaying history never shows what the live view hid. Other entries are already
@@ -3739,15 +3740,15 @@ impl BorrilRuntime {
                     attachments,
                     ..
                 } => {
-                    *payload = hygiene.redact_value(std::mem::take(payload));
+                    *payload = hygiene.mask_value(std::mem::take(payload));
                     for part in attachments {
                         if let borril_kernel::ContentPart::Text { text } = part {
-                            *text = hygiene.redact_str(text);
+                            *text = hygiene.mask_str(text);
                         }
                     }
                 }
                 borril_kernel::FrameEntryKind::SystemNotice { text } if entry.metadata.is_steer => {
-                    *text = hygiene.redact_str(text);
+                    *text = hygiene.mask_str(text);
                 }
                 _ => {}
             }

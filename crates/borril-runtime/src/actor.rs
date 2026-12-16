@@ -2363,7 +2363,7 @@ async fn handle_actor_command(
                 })
                 .map(|turn_id| AgentEvent::UserMessage {
                     turn_id,
-                    text: handles.hygiene.redact_str(&steer.content),
+                    text: handles.hygiene.mask_str(&steer.content),
                     attachments: Vec::new(),
                     source: MessageSource::Host { by },
                     steer: true,
@@ -6048,7 +6048,7 @@ fn user_message_event(envelope: &borril_kernel::Envelope, hygiene: &OutputHygien
     };
     AgentEvent::UserMessage {
         turn_id: envelope.turn_id.clone(),
-        text: hygiene.redact_str(&text),
+        text: hygiene.mask_str(&text),
         attachments: envelope
             .attachments
             .iter()

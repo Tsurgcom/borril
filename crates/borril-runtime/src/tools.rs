@@ -953,6 +953,21 @@ impl OutputHygiene {
         }
     }
 
+    /// Returns a message as it is queued and stored: its payload, text attachments and the
+    /// text a command adds before it masked as [`mask_value`](Self::mask_value) masks them.
+    pub fn mask_envelope(&self, mut envelope: borril_kernel::Envelope) -> borril_kernel::Envelope {
+        envelope.payload = self.mask_value(std::mem::take(&mut envelope.payload));
+        for part in &mut envelope.attachments {
+            if let borril_kernel::ContentPart::Text { text } = part {
+                *text = self.mask_str(text);
+            }
+        }
+        for preamble in &mut envelope.preamble {
+            preamble.text = self.mask_str(&preamble.text);
+        }
+        envelope
+    }
+
     fn known(&self) -> Vec<String> {
         let mut known = self.learned.values();
         known.extend(self.secret_values.iter().cloned());

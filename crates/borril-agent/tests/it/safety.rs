@@ -524,3 +524,100 @@ async fn accept_edits_runs_edits_in_the_project_only() {
     );
     assert!(!outside.exists());
 }
+
+#[tokio::test]
+async fn config_files_read_with_credentials_masked_by_name_and_code_as_written() {
+    let files = [
+        (
+            "application.yml",
+            "db:\n  password: hunter2yml\n  host: db\n  token: ${TOKEN}\n",
+        ),
+        (
+            "config.toml",
+            "[db]\npassword = \"hunter2toml\"\nport = 5432\n",
+        ),
+        ("settings.ini", "[db]\npassword=hunter2ini\nuser=app\n"),
+        (".npmrc", "//registry.npmjs.org/:_authToken=npmtoken123\n"),
+        (
+            ".netrc",
+            "machine example.com login me password hunter2netrc\n",
+        ),
+        (
+            "config.json",
+            "{\n  \"api_key\": \"jsonkey123\",\n  \"name\": \"app\"\n}\n",
+        ),
+        (
+            "login.py",
+            "password = \"hunter2py\"\napi_key = os.environ[\"API_KEY\"]\n",
+        ),
+    ];
+    let project = Project::new(&files);
+    let script: Vec<_> = files
+        .iter()
+        .map(|(path, _)| calls(&[(*path, "read", json!({ "path": path }))]))
+        .chain([text("done")])
+        .collect();
+    let a = agent(
+        &project,
+        &AgentConfig::default(),
+        PermissionMode::Ask,
+        &[],
+        script,
+    )
+    .await;
+    let outcome = a.session.run("read the config").await.unwrap().outcome;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let requests = a.provider.seen_requests();
+    for (path, hidden, shown) in [
+        ("application.yml", "hunter2yml", "${TOKEN}"),
+        ("config.toml", "hunter2toml", "port = 5432"),
+        ("settings.ini", "hunter2ini", "user=app"),
+        (".npmrc", "npmtoken123", "_authToken=***"),
+        (".netrc", "hunter2netrc", "password ***"),
+        ("config.json", "jsonkey123", "app"),
+    ] {
+        let (content, failed) = result(&requests, path);
+        assert!(!failed && content.contains(shown), "{path}: {content}");
+        assert!(
+            !content.contains(hidden) && content.contains("***"),
+            "{path}: {content}"
+        );
+    }
+    let (code, _) = result(&requests, "login.py");
+    assert!(
+        code.contains("hunter2py") && code.contains("os.environ"),
+        "{code}"
+    );
+}
+
+#[tokio::test]
+async fn instructions_and_user_messages_reach_the_model_and_store_masked() {
+    let token = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+    let key = "sk-proj-abc123def456ghi789jkl";
+    let project = Project::new(&[(
+        "AGENTS.md",
+        "Use OPENAI_API_KEY=sk-proj-abc123def456ghi789jkl for tests.\n",
+    )]);
+    let a = agent(
+        &project,
+        &AgentConfig::default(),
+        PermissionMode::Ask,
+        &[],
+        vec![text("noted")],
+    )
+    .await;
+    a.session.run(format!("my token is {token}")).await.unwrap();
+    let seen = serde_json::to_string(&a.provider.seen_requests()).unwrap();
+    assert!(seen.contains("OPENAI_API_KEY=***"), "{seen}");
+    assert!(!seen.contains(key) && !seen.contains(token), "{seen}");
+    let history =
+        a.rt.list_frame_entries(a.session.instance_id(), 0, 100)
+            .await
+            .unwrap();
+    let stored = serde_json::to_string(&history).unwrap();
+    assert!(stored.contains("my token is ***"), "{stored}");
+    assert!(!stored.contains(token), "{stored}");
+}

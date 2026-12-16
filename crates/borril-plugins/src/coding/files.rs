@@ -68,17 +68,27 @@ pub(crate) const MASKED_WRITE: &str = "*** in this file's content as you read it
      lines that show *** unchanged, edit only the other lines, and ask the person to change a \
      secret value themselves.";
 
-fn masker(secret: bool) -> fn(&str) -> String {
+fn masker(path: &Path, secret: bool) -> fn(&str) -> String {
+    let config = path
+        .file_name()
+        .is_some_and(|name| borril_kernel::config_file(&name.to_string_lossy()));
     if secret {
         borril_kernel::mask_secret_file
+    } else if config {
+        borril_kernel::mask_config_file
     } else {
         borril_kernel::mask_text
     }
 }
 
-fn check_masked_write(shown: &str, old: &str, new: &str, secret: bool) -> Result<(), ToolError> {
-    let mask = borril_kernel::MASK;
-    if new.matches(mask).count() > old.matches(mask).count() && masker(secret)(old) != old {
+fn check_masked_write(
+    shown: &str,
+    old: &str,
+    new: &str,
+    mask: fn(&str) -> String,
+) -> Result<(), ToolError> {
+    let token = borril_kernel::MASK;
+    if new.matches(token).count() > old.matches(token).count() && mask(old) != old {
         return Err(ToolError::model(format!(
             "Not written to {shown}: {MASKED_WRITE}"
         )));
@@ -95,7 +105,11 @@ pub(crate) fn read(
 ) -> Result<ToolOutput, ToolError> {
     let resolved = project.resolve(raw)?;
     let path = &resolved.real;
-    let masked = secret(path);
+    let line_mask = (secret(path)
+        || path
+            .file_name()
+            .is_some_and(|name| borril_kernel::config_file(&name.to_string_lossy())))
+    .then(|| masker(path, secret(path)));
     let meta = std::fs::metadata(path).map_err(|e| io_error(project, path, e))?;
     if meta.is_dir() {
         return Err(ToolError::model(format!(
@@ -143,8 +157,8 @@ pub(crate) fn read(
         }
         let text = String::from_utf8_lossy(&line);
         let text = text.strip_suffix('\r').unwrap_or(&text);
-        let text = if masked {
-            std::borrow::Cow::Owned(borril_kernel::mask_secret_file(text))
+        let text = if let Some(mask) = line_mask {
+            std::borrow::Cow::Owned(mask(text))
         } else {
             std::borrow::Cow::Borrowed(text)
         };
@@ -256,15 +270,14 @@ pub(crate) fn write(
     }
     let shown = project.show(&resolved.real);
     let before = read_text(project, &resolved.real).unwrap_or_default();
-    let masked = secret(&resolved.real);
-    check_masked_write(&shown, &before, content, masked)?;
+    let mask = masker(&resolved.real, secret(&resolved.real));
+    check_masked_write(&shown, &before, content, mask)?;
     let created = write_atomically(project, &resolved.real, content)?;
     let result = json!({
         "path": shown,
         "bytes_written": content.len(),
         "created": created,
     });
-    let mask = masker(masked);
     Ok(with_diff(result, &shown, &mask(&before), &mask(content)))
 }
 
@@ -326,11 +339,10 @@ pub(crate) fn edit(
     let shown = project.show(&resolved.real);
     let text = read_text(project, &resolved.real)?;
     let (updated, replaced) = apply(&text, edit, &shown, None)?;
-    let masked = secret(&resolved.real);
-    check_masked_write(&shown, &text, &updated, masked)?;
+    let mask = masker(&resolved.real, secret(&resolved.real));
+    check_masked_write(&shown, &text, &updated, mask)?;
     write_atomically(project, &resolved.real, &updated)?;
     let result = json!({ "path": shown, "replacements": replaced });
-    let mask = masker(masked);
     Ok(with_diff(result, &shown, &mask(&text), &mask(&updated)))
 }
 
@@ -358,12 +370,11 @@ pub(crate) fn multi_edit(
         text = updated;
         replaced += n;
     }
-    let masked = secret(&resolved.real);
-    check_masked_write(&shown, &original, &text, masked)
+    let mask = masker(&resolved.real, secret(&resolved.real));
+    check_masked_write(&shown, &original, &text, mask)
         .map_err(|e| ToolError::model(format!("{e} No edit was made: the file is unchanged.")))?;
     write_atomically(project, &resolved.real, &text)?;
     let result = json!({ "path": shown, "edits": edits.len(), "replacements": replaced });
-    let mask = masker(masked);
     Ok(with_diff(result, &shown, &mask(&original), &mask(&text)))
 }
 

@@ -188,8 +188,13 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
+        let config = file
+            .file_name()
+            .is_some_and(|name| borril_kernel::config_file(&name.to_string_lossy()));
         let text = if access == Access::Masked {
             std::borrow::Cow::Owned(borril_kernel::mask_secret_file(&text))
+        } else if config {
+            std::borrow::Cow::Owned(borril_kernel::mask_config_file(&text))
         } else {
             text
         };

@@ -466,8 +466,8 @@ async fn history_hides_from_clients_the_secrets_the_live_view_hides() {
     }
     let raw = user_text(&owner.host.rpc("instance.history", query).await.unwrap());
     assert!(
-        raw.contains(&message),
-        "the host keeps the text as stored: {raw}"
+        !raw.contains(SECRET) && raw.contains("my key is ***"),
+        "the message is stored masked: {raw}"
     );
     owner.stop().await;
 }

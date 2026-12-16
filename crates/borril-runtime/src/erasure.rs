@@ -90,6 +90,7 @@ impl RuntimeInner {
             self.check_daily_spend(instance_id, crate::actor::now_epoch_ms())
                 .await?;
         }
+        let envelope = &self.hygiene.mask_envelope(envelope.clone());
         self.admitted(instance_id, || async {
             Ok(self
                 .store
