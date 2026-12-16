@@ -6,10 +6,13 @@
 
 use crate::ui::Decision;
 use borril_kernel::frame::FrameEntry;
-use borril_kernel::{InstanceId, PendingInteraction, PermissionMode, ResumeDecision, RuleScope};
+use borril_kernel::{
+    ContentPart, HostEvent, InstanceId, PendingInteraction, PermissionMode, ResumeDecision,
+    RuleScope, TurnOutcome,
+};
 use borril_runtime::{
     AgentEvent, BorrilRuntime, CheckpointError, CommandInfo, CommandOutcome, InstanceInspection,
-    RestorePlan, RestoreRequest, RuntimeError, Session, SessionInput,
+    RestorePlan, RestoreRequest, RuntimeError, Session, SessionInput, TurnInput,
 };
 use borrild::wire::{RpcError, WireFrame, read_frame, write_frame};
 use futures::StreamExt;
@@ -227,6 +230,81 @@ impl Link {
         }
     }
 
+    /// Sends a message with attachments, such as mentioned files; it is never read as a
+    /// command. Returns the turn it started or queued.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the message is refused.
+    pub async fn send(&self, text: &str, attachments: Vec<ContentPart>) -> Result<String, String> {
+        match &self.inner {
+            Inner::Local(_, session) => session
+                .send(TurnInput::text(text).with_attachments(attachments))
+                .await
+                .map(|stream| stream.turn_id().to_string())
+                .map_err(|e| e.to_string()),
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        "instance.dispatch",
+                        json!({
+                            "instance_id": self.id.canonical(),
+                            "payload": { "message": text },
+                            "attachments": attachments,
+                            "subscribe_deltas": false,
+                        }),
+                    )
+                    .await?;
+                reply
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("unexpected reply: {reply}"))
+            }
+        }
+    }
+
+    /// How the conversation's latest finished turn ended, read from the stored event log, so
+    /// a terminal that opens after the turn ended still learns of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the log can't be read.
+    pub async fn last_outcome(&self) -> Result<Option<(String, TurnOutcome)>, String> {
+        let Some(info) = self.inspect().await? else {
+            return Ok(None);
+        };
+        let after = info.latest_event_seq.saturating_sub(1);
+        let events: Vec<HostEvent> = match &self.inner {
+            Inner::Local(rt, _) => rt
+                .events_since(&self.id, after, 1)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|r| r.event)
+                .collect(),
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        "instance.events_since",
+                        json!({ "instance_id": self.id.canonical(), "after_seq": after, "limit": 1 }),
+                    )
+                    .await?;
+                reply
+                    .get("events")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| serde_json::from_value(r.get("event")?.clone()).ok())
+                    .collect()
+            }
+        };
+        Ok(events.into_iter().find_map(|event| match event {
+            HostEvent::TurnFinished { turn_id, outcome } => Some((turn_id, outcome)),
+            _ => None,
+        }))
+    }
+
     /// Adds `text` to the running turn; `false` when the turn can't take it now.
     ///
     /// # Errors
@@ -325,7 +403,8 @@ impl Link {
         }
     }
 
-    async fn suggested_rule(
+    /// The permission rule that answering "always" would add for `interaction`, if any.
+    pub async fn suggested_rule(
         &self,
         interaction: &PendingInteraction,
     ) -> Option<borril_kernel::PermissionRule> {

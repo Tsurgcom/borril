@@ -9,8 +9,10 @@ use borril_cli::host::{PythonHost, PythonTarget, attach, find_python};
 use borril_cli::identity::{self, Who, login_name};
 use borril_cli::link::{Backend, Opened, check_attached, open_or_attach, terminal_label};
 use borril_cli::sanitize::{clean, clean_line, truncate};
+use borril_cli::screen::Output;
 use borril_cli::status::{dollars, tokens};
-use borril_cli::terminal::{RawTerminal, color_enabled};
+use borril_cli::terminal::{self, RawTerminal};
+use borril_cli::theme::Theme;
 use borril_cli::ui::{self, HostLink, Ready, TerminalApprover, UiOptions};
 use borril_kernel::{DenialSource, ResumeDecision, TurnOutcome};
 use borril_runtime::{AgentDef, AgentEvent, BorrilRuntime};
@@ -435,16 +437,19 @@ async fn interactive(link: HostLink, display: Display, label: String) -> Result<
             "repl needs a terminal; use `borril run -m MESSAGE` to send one message".into(),
         );
     }
-    let cols = crossterm::terminal::size()
-        .map(|(c, _)| c as usize)
-        .unwrap_or(80);
+    let size = crossterm::terminal::size()
+        .map(|(c, r)| (c as usize, r as usize))
+        .unwrap_or((80, 24));
+    let output = terminal::output();
     let opts = UiOptions {
         reasoning: display.reasoning,
         tools: display.tools,
-        color: color_enabled(),
+        output,
+        theme: Theme::default(),
         label,
     };
-    let guard = RawTerminal::enter().map_err(|e| format!("cannot use the terminal: {e}"))?;
+    let guard = RawTerminal::enter(output == Output::Plain)
+        .map_err(|e| format!("cannot use the terminal: {e}"))?;
     let signalled = async {
         use tokio::signal::unix::{SignalKind, signal};
         let (Ok(mut term), Ok(mut hup)) = (
@@ -459,7 +464,7 @@ async fn interactive(link: HostLink, display: Display, label: String) -> Result<
         }
     };
     let result = tokio::select! {
-        result = ui::run(link, stdout, cols, opts, Box::new(TerminalApprover)) => result,
+        result = ui::run(link, stdout, size, opts, Box::new(TerminalApprover)) => result,
         () = signalled => Ok(143),
     };
     drop(guard);

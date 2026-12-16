@@ -1,11 +1,17 @@
-use crate::editor::{Action, Editor, MenuItem, QUEUE_PREFIX};
+use crate::diff;
+use crate::editor::{Action, Editor, MenuItem, MenuKind};
+use crate::highlight::Highlighter;
 use crate::history;
 use crate::identity::Who;
 use crate::link::{Backend, Link, Restore, Submitted};
+use crate::markdown::Markdown;
+use crate::mention;
 use crate::sanitize::{clean, clean_line, truncate};
-use crate::screen::{Line, Live, Screen, Tone};
-use crate::status::{LiveTool, Meter, Status, status_line};
-use borril_kernel::{PendingInteraction, PermissionMode, TurnOutcome};
+use crate::screen::{Line, Live, Output, Screen, Span, Tone};
+use crate::status::{Bar, Meter, Reach, Status, bar, status_line};
+use crate::theme::{Hue, Style, Theme};
+use crate::transcript::{Transcript, key_arg, user_lines};
+use borril_kernel::{ContentPart, FailureCode, PendingInteraction, PermissionMode, TurnOutcome};
 use borril_runtime::{
     AgentEvent, CheckpointTarget, CommandInfo, CommandKind, CommandOutcome, CommandSource,
     FileChangeKind, MessageSource, RestorePlan, RestoreRequest, SkipReason,
@@ -14,15 +20,23 @@ use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::io::Write;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const PROMPT: &str = "› ";
-const LIVE_TAIL_CHARS: usize = 600;
 const EXCHANGES_ON_OPEN: usize = 3;
+const FRAME: Duration = Duration::from_millis(16);
+const SPINNER_FRAME: Duration = Duration::from_millis(120);
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const APPROVAL_DIFF_LINES: usize = 40;
+const APPROVAL_ARG_LINES: usize = 12;
+const CONTINUE_MESSAGE: &str = "Your previous turn stopped during a tool call and did not \
+finish. The tool may or may not have run: check its effects before you run it again, then \
+continue the task.";
 const HIDDEN_COMMANDS: &[&str] = &["new", "fork", "sessions", "resume", "delete"];
 const READ_ONLY_COMMANDS: &[&str] = &[
     "help",
@@ -33,6 +47,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "model",
     "export",
     "checkpoints",
+    "expand",
 ];
 
 /// The agent the interface talks to, once its host has registered it.
@@ -79,8 +94,10 @@ pub struct UiOptions {
     pub reasoning: bool,
     /// Show tool calls and their results.
     pub tools: bool,
-    /// Use colours.
-    pub color: bool,
+    /// How to write to the terminal: redrawn in place, or appended as plain text.
+    pub output: Output,
+    /// The colours.
+    pub theme: Theme,
     /// What the interface is attached to, for the banner, such as `agent.py`.
     pub label: String,
 }
@@ -115,7 +132,8 @@ pub trait Approver: Send {
     fn decide(&self, interaction: &PendingInteraction, answer: &str) -> Result<Decision, String>;
 }
 
-/// Asks `[y]es / [n]o / [a]lways` in the terminal.
+/// Asks `[y]es / [n]o / [a]lways / [e]xplain` in the terminal, showing the call's key
+/// argument and, for an edit, its diff.
 pub struct TerminalApprover;
 
 fn is_plan_approval(interaction: &PendingInteraction) -> bool {
@@ -130,42 +148,106 @@ fn tool_name(interaction: &PendingInteraction) -> Option<String> {
         .map(str::to_string)
 }
 
+fn indent(lines: Vec<Line>, by: &str) -> Vec<Line> {
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut spans = vec![Span::new(by, Style::default())];
+            spans.extend(line.spans());
+            Line::styled(spans)
+        })
+        .collect()
+}
+
+/// The change a call's arguments describe, as a unified diff: a string replacement, a list
+/// of them, or a whole file's new content, whatever the tool is called.
+pub fn args_diff(args: &Value) -> Option<String> {
+    let pair = |v: &Value| {
+        Some(diff::unified(
+            v.get("old_string")?.as_str()?,
+            v.get("new_string")?.as_str()?,
+        ))
+    };
+    if let Some(d) = pair(args) {
+        return Some(d);
+    }
+    if let Some(edits) = args.get("edits").and_then(Value::as_array) {
+        let all: Vec<String> = edits.iter().filter_map(pair).collect();
+        if !all.is_empty() {
+            return Some(all.join(""));
+        }
+    }
+    let content = args
+        .get("content")
+        .or_else(|| args.get("text"))
+        .and_then(Value::as_str)?;
+    args.get("path").or_else(|| args.get("file_path"))?;
+    Some(diff::unified("", content))
+}
+
+/// Describes a pending approval: the question, the tool with its key argument, and the
+/// change for an edit or the arguments otherwise. A plan is rendered as Markdown.
+pub fn approval_lines(interaction: &PendingInteraction) -> Vec<Line> {
+    let mut lines = vec![Line::new(
+        format!("? {}", clean_line(&interaction.prompt)),
+        Tone::Notice,
+    )];
+    if is_plan_approval(interaction) {
+        let plan = interaction
+            .payload
+            .get("plan")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        lines.extend(indent(Markdown::render(plan, None), "  "));
+        return lines;
+    }
+    let Some(name) = tool_name(interaction) else {
+        return lines;
+    };
+    let args = interaction
+        .payload
+        .get("args")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut header = vec![
+        Span::new("  ⏺ ", Style::hue(Hue::Warn)),
+        Span::new(clean_line(&name), Style::hue(Hue::Tool).bold()),
+    ];
+    if let Some(key) = key_arg(&args) {
+        header.push(Span::new(format!(" {key}"), Style::default()));
+    }
+    lines.push(Line::styled(header));
+    if let Some(change) = args_diff(&args) {
+        lines.extend(indent(diff::render(&change, APPROVAL_DIFF_LINES), "    "));
+        return lines;
+    }
+    let pretty = serde_json::to_string_pretty(&args).unwrap_or_default();
+    let all: Vec<String> = clean(&pretty).lines().map(str::to_string).collect();
+    for line in all.iter().take(APPROVAL_ARG_LINES) {
+        lines.push(Line::new(format!("    {line}"), Tone::Dim));
+    }
+    if all.len() > APPROVAL_ARG_LINES {
+        lines.push(Line::new(
+            format!(
+                "    … {} more lines · e shows them",
+                all.len() - APPROVAL_ARG_LINES
+            ),
+            Tone::Dim,
+        ));
+    }
+    lines
+}
+
 impl Approver for TerminalApprover {
     fn describe(&self, interaction: &PendingInteraction) -> Vec<Line> {
-        let mut lines = vec![Line::new(
-            format!("? {}", clean_line(&interaction.prompt)),
-            Tone::Notice,
-        )];
-        if is_plan_approval(interaction) {
-            let plan = interaction
-                .payload
-                .get("plan")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            for line in clean(plan).lines() {
-                lines.push(Line::new(format!("  {line}"), Tone::Plain));
-            }
-            return lines;
-        }
-        if let Some(name) = tool_name(interaction) {
-            let args = interaction
-                .payload
-                .get("args")
-                .map(|a| serde_json::to_string_pretty(a).unwrap_or_default())
-                .unwrap_or_default();
-            lines.push(Line::new(format!("  {}", clean_line(&name)), Tone::Tool));
-            for line in clean(&args).lines() {
-                lines.push(Line::new(format!("    {line}"), Tone::Dim));
-            }
-        }
-        lines
+        approval_lines(interaction)
     }
 
     fn prompt(&self, interaction: &PendingInteraction) -> String {
         if is_plan_approval(interaction) {
             return "approve the plan and leave plan mode? [y]es / [n]o [feedback] › ".to_string();
         }
-        "approve? [y]es / [n]o [reason] / [a]lways › ".to_string()
+        "approve? [y]es / [n]o [reason] / [a]lways / [e]xplain › ".to_string()
     }
 
     fn decide(&self, interaction: &PendingInteraction, answer: &str) -> Result<Decision, String> {
@@ -185,16 +267,18 @@ impl Approver for TerminalApprover {
             } else {
                 rest.trim().to_string()
             })),
-            _ => Err("answer y, n (optionally with a reason) or a".to_string()),
+            _ => Err("answer y, n (optionally with a reason), a or e".to_string()),
         }
     }
 }
 
 enum Job {
     Submit(Link, String),
+    Send(Link, String, Vec<ContentPart>),
     AfterTurn(Link, String),
     Invoke(Link, String, Value),
     Resume(Link, PendingInteraction, Decision),
+    Explain(Link, PendingInteraction),
     PlanRestore(Link, CheckpointTarget),
     Restore(Link, RestorePlan),
 }
@@ -203,6 +287,7 @@ enum Done {
     Turn(String),
     Command(CommandOutcome),
     Answered,
+    Explained(Option<String>),
     RestorePlan(Restore),
     Restored(Restore),
     Failed(String),
@@ -232,6 +317,7 @@ fn submitted(result: Result<Submitted, String>) -> Result<Done, String> {
 async fn run_job(job: Job) -> Done {
     let result: Result<Done, String> = match job {
         Job::Submit(link, text) => submitted(link.submit(&text).await),
+        Job::Send(link, text, attachments) => link.send(&text, attachments).await.map(Done::Turn),
         Job::AfterTurn(link, text) => {
             wait_until_settled(&link).await;
             submitted(link.submit(&text).await)
@@ -241,6 +327,11 @@ async fn run_job(job: Job) -> Done {
             .answer(&interaction, decision)
             .await
             .map(|()| Done::Answered),
+        Job::Explain(link, interaction) => Ok(Done::Explained(
+            link.suggested_rule(&interaction)
+                .await
+                .map(|r| r.to_string()),
+        )),
         Job::PlanRestore(link, target) => Ok(Done::RestorePlan(
             link.restore_files(RestoreRequest {
                 to: Some(target),
@@ -266,6 +357,7 @@ enum Mode {
     Approve(PendingInteraction),
     ConfirmDelete,
     ConfirmRestore(RestorePlan),
+    Recover,
 }
 
 struct Ui<W: Write> {
@@ -283,13 +375,15 @@ struct Ui<W: Write> {
     events: Option<BoxStream<'static, AgentEvent>>,
     order: VecDeque<String>,
     finished: HashSet<String>,
-    partial: Option<(Tone, String)>,
-    streamed_items: HashMap<String, bool>,
+    transcript: Transcript,
     activity: String,
+    busy_since: Option<Instant>,
     meter: Meter,
-    live_tool: Option<LiveTool>,
+    status: Bar,
     plan: bool,
     jobs: mpsc::UnboundedSender<Job>,
+    files: mpsc::UnboundedSender<Vec<String>>,
+    listing_files: bool,
     last_interrupt: Option<Instant>,
     exit: bool,
 }
@@ -594,66 +688,33 @@ fn compact_json(value: &Value) -> String {
     }
 }
 
+fn ui_command(name: &str, description: &str, hint: Option<&str>) -> CommandInfo {
+    CommandInfo {
+        name: name.into(),
+        description: description.into(),
+        kind: CommandKind::Ui,
+        source: CommandSource::Builtin,
+        plugin: None,
+        args_schema: json!({ "type": "object", "properties": {} }),
+        arg_hint: hint.map(str::to_string),
+    }
+}
+
 impl<W: Write> Ui<W> {
     fn print(&mut self, lines: Vec<Line>) {
-        let _ = self.screen.print(&lines);
+        self.screen.print(&lines);
     }
 
     fn say(&mut self, text: impl Into<String>, tone: Tone) {
         self.print(vec![Line::new(clean_line(&text.into()), tone)]);
     }
 
-    fn echo_user(&mut self, text: &str) {
-        let lines = text
-            .split('\n')
-            .enumerate()
-            .map(|(i, part)| {
-                let prefix = if i == 0 { PROMPT } else { "  " };
-                Line::new(format!("{prefix}{}", clean_line(part)), Tone::Plain)
-            })
-            .collect();
-        self.print(lines);
-    }
-
     fn busy(&self) -> bool {
         !self.order.is_empty()
     }
 
-    fn refresh(&mut self) {
-        let mut above = Vec::new();
-        if let Some((tone, text)) = &self.partial
-            && !text.is_empty()
-        {
-            let chars = text.chars().count();
-            let tail: String = text
-                .chars()
-                .skip(chars.saturating_sub(LIVE_TAIL_CHARS))
-                .collect();
-            above.push(Line::new(tail, *tone));
-        }
-        if self.session.is_none() {
-            above.push(Line::new(
-                format!("● loading {}…", self.opts.label),
-                Tone::Dim,
-            ));
-        } else if self.busy() {
-            let queued = self.order.len().saturating_sub(1);
-            let mut text = format!(
-                "● {} · Enter steers · {QUEUE_PREFIX} or Alt+Enter queues · Ctrl-C cancels",
-                self.activity
-            );
-            if queued > 0 {
-                text.push_str(&format!(" · {queued} queued"));
-            }
-            text.push_str(&format!(" · {}", self.meter.summary()));
-            if let Some(tool) = &self.live_tool
-                && self.opts.tools
-            {
-                above.push(Line::new(tool.line(160), Tone::Tool));
-            }
-            above.push(Line::new(text, Tone::Dim));
-        }
-        let prompt = match &self.mode {
+    fn prompt(&self) -> String {
+        match &self.mode {
             Mode::Normal if self.plan => format!("plan {PROMPT}"),
             Mode::Normal => PROMPT.to_string(),
             Mode::Approve(interaction) => self.approver.prompt(interaction),
@@ -662,21 +723,69 @@ impl<W: Write> Ui<W> {
                 clean_line(&self.user())
             ),
             Mode::ConfirmRestore(plan) => restore_prompt(plan),
-        };
+            Mode::Recover => {
+                "continue the interrupted turn? [c]ontinue / [d]ismiss, or type a message › "
+                    .to_string()
+            }
+        }
+    }
+
+    fn busy_line(&self) -> Line {
+        let elapsed = self.busy_since.map_or(0, |t| t.elapsed().as_secs());
+        let frame = self.busy_since.map_or(0, |t| {
+            (t.elapsed().as_millis() / SPINNER_FRAME.as_millis()) as usize
+        });
+        let queued = self.order.len().saturating_sub(1);
+        let mut hints = format!(
+            " · {} · esc interrupts · enter steers · alt+enter queues",
+            crate::status::duration(elapsed)
+        );
+        if queued > 0 {
+            hints.push_str(&format!(" · {queued} queued"));
+        }
+        Line::styled(vec![
+            Span::new(
+                format!("{} ", SPINNER[frame % SPINNER.len()]),
+                Style::hue(Hue::Accent),
+            ),
+            Span::new(self.activity.clone(), Style::hue(Hue::Accent)),
+            Span::new(hints, Style::hue(Hue::Muted).dim()),
+        ])
+    }
+
+    fn refresh(&mut self) {
+        let mut above = Vec::new();
+        if self.session.is_none() {
+            above.push(Line::new(
+                format!("● loading {}…", self.opts.label),
+                Tone::Dim,
+            ));
+        } else {
+            above.extend(self.transcript.live());
+            if self.busy() {
+                above.push(self.busy_line());
+            }
+        }
         let mut below = Vec::new();
-        if let Some((items, selected)) = self.editor.menu() {
-            for (i, item) in items.iter().enumerate() {
-                let hint = item.hint.as_deref().unwrap_or("");
-                let text = format!(
-                    "{} /{:<14} {:<16} {}",
-                    if i == selected { "▸" } else { " " },
-                    item.name,
-                    hint,
-                    item.description
-                );
+        if let Some(menu) = self.editor.menu() {
+            for (i, item) in menu.items.iter().enumerate() {
+                let text = match menu.kind {
+                    MenuKind::Command => format!(
+                        "{} /{:<14} {:<16} {}",
+                        if i == menu.selected { "▸" } else { " " },
+                        item.name,
+                        item.hint.as_deref().unwrap_or(""),
+                        item.description
+                    ),
+                    MenuKind::File => format!(
+                        "{} @{}",
+                        if i == menu.selected { "▸" } else { " " },
+                        clean_line(&item.name)
+                    ),
+                };
                 below.push(Line::new(
-                    truncate(&text, 120),
-                    if i == selected {
+                    truncate(&text, self.screen.cols().saturating_sub(1).max(20)),
+                    if i == menu.selected {
                         Tone::Prompt
                     } else {
                         Tone::Dim
@@ -684,35 +793,27 @@ impl<W: Write> Ui<W> {
                 ));
             }
         }
-        let _ = self.screen.set_live(Live {
+        if self.session.is_some() && self.opts.output != Output::Plain {
+            let mut status = self.status.clone();
+            status.read_only = !self.writable();
+            if self.busy() {
+                status.turn_usd = Some(self.meter.turn_cost_usd);
+                status.context = self.meter.context.or(status.context);
+            }
+            below.push(bar(&status, self.screen.cols().saturating_sub(1)));
+        }
+        self.screen.set_live(Live {
             above,
-            prompt,
-            input: self.editor.text().replace('\n', "↵"),
+            prompt: self.prompt(),
+            input: self.editor.text(),
             cursor: self.editor.cursor(),
             below,
         });
     }
 
-    fn flush_partial(&mut self) {
-        if let Some((tone, text)) = self.partial.take()
-            && !text.is_empty()
-        {
-            self.print(vec![Line::new(text, tone)]);
-        }
-    }
-
-    fn push_text(&mut self, tone: Tone, delta: &str) {
-        if self.partial.as_ref().is_some_and(|(t, _)| *t != tone) {
-            self.flush_partial();
-        }
-        let (_, buffer) = self.partial.get_or_insert_with(|| (tone, String::new()));
-        buffer.push_str(&clean(delta));
-        if let Some(pos) = buffer.rfind('\n') {
-            let done: String = buffer[..pos].to_string();
-            let rest = buffer[pos + 1..].to_string();
-            *buffer = rest;
-            self.print(vec![Line::new(done, tone)]);
-        }
+    fn flush_text(&mut self) {
+        let lines = self.transcript.flush();
+        self.print(lines);
     }
 
     fn user(&self) -> String {
@@ -738,21 +839,23 @@ impl<W: Write> Ui<W> {
                 arg_hint: None,
                 ..c.clone()
             });
-        let plan = CommandInfo {
-            name: "plan".into(),
-            description: "Toggle plan mode: the agent reads and plans without changing anything"
-                .into(),
-            kind: CommandKind::Ui,
-            source: CommandSource::Builtin,
-            plugin: None,
-            args_schema: json!({ "type": "object", "properties": {} }),
-            arg_hint: None,
-        };
+        let local = [
+            ui_command(
+                "plan",
+                "Toggle plan mode: the agent reads and plans without changing anything",
+                None,
+            ),
+            ui_command(
+                "expand",
+                "Show a tool call's full output; 1 is the latest (also Ctrl+O)",
+                Some("[n]"),
+            ),
+        ];
         let commands: Vec<CommandInfo> = commands
             .into_iter()
             .filter(|c| !HIDDEN_COMMANDS.contains(&c.name.as_str()))
             .chain(clear)
-            .chain(std::iter::once(plan))
+            .chain(local)
             .collect();
         self.editor.set_commands(
             commands
@@ -775,6 +878,38 @@ impl<W: Write> Ui<W> {
         }
     }
 
+    fn show_recovery(&mut self) {
+        self.say(
+            "⚠ the last turn stopped during a tool call and needs recovery: the tool may have \
+             run, and Borril never runs it twice",
+            Tone::Notice,
+        );
+        if self.writable() && matches!(self.mode, Mode::Normal) {
+            self.mode = Mode::Recover;
+        }
+    }
+
+    async fn replay(&mut self, session: &Link, after: Option<u64>, turn_running: bool) {
+        let entries = history::read_all(0, |after, limit| {
+            let session = session.clone();
+            async move { session.entries(after, limit).await }
+        })
+        .await
+        .unwrap_or_default();
+        let messages = history::messages(&entries);
+        let recent = history::last_exchanges(&messages, EXCHANGES_ON_OPEN);
+        let from = match after {
+            Some(seq) => seq,
+            None => recent.first().map_or(u64::MAX, |m| m.seq),
+        };
+        if after.is_none() && recent.len() < messages.len() {
+            self.say("┄ earlier messages not shown ┄", Tone::Dim);
+        }
+        let shown: Vec<_> = entries.into_iter().filter(|e| e.seq >= from).collect();
+        let lines = self.transcript.replay(&shown, turn_running);
+        self.print(lines);
+    }
+
     async fn open(&mut self) {
         let (Some(template), Some(backend)) = (self.template_id.clone(), self.backend.clone())
         else {
@@ -791,44 +926,18 @@ impl<W: Write> Ui<W> {
         let Ok(Some(info)) = session.inspect().await else {
             return;
         };
+        self.take_status(&info);
+        let running = info.active_turn.is_some() && info.suspended_interaction.is_none();
         if let Some(turn) = &info.active_turn
-            && info.suspended_interaction.is_none()
+            && running
         {
-            self.order.push_back(turn.turn_id.clone());
+            self.track(turn.turn_id.clone());
             self.activity = "working".into();
         }
-        let entries = history::read_all(0, |after, limit| {
-            let session = session.clone();
-            async move { session.entries(after, limit).await }
-        })
-        .await
-        .unwrap_or_default();
-        let messages = history::messages(&entries);
-        let recent = history::last_exchanges(&messages, EXCHANGES_ON_OPEN);
-        if info.compaction_summary.is_some()
-            || info.checkpoint_seq > 0
-            || recent.len() < messages.len()
-        {
-            let text = if info.compaction_summary.is_some() || info.checkpoint_seq > 0 {
-                "┄ earlier conversation summarized ┄"
-            } else {
-                "┄ earlier messages not shown ┄"
-            };
-            self.say(text, Tone::Dim);
+        if info.compaction_summary.is_some() || info.checkpoint_seq > 0 {
+            self.say("┄ earlier conversation summarized ┄", Tone::Dim);
         }
-        let lines: Vec<Line> = recent
-            .iter()
-            .flat_map(|m| {
-                let tone = match m.speaker {
-                    history::Speaker::User => Tone::Plain,
-                    history::Speaker::Agent => Tone::Dim,
-                };
-                history::render(m)
-                    .into_iter()
-                    .map(move |l| Line::new(l, tone))
-            })
-            .collect();
-        self.print(lines);
+        self.replay(&session, None, running).await;
         if let Some(interaction) = info.suspended_interaction {
             self.say("this agent is waiting for an answer:", Tone::Notice);
             let lines = self.approver.describe(&interaction);
@@ -836,6 +945,11 @@ impl<W: Write> Ui<W> {
             if self.writable() {
                 self.mode = Mode::Approve(interaction);
             }
+        } else if !running
+            && let Ok(Some((_, TurnOutcome::Failed { code, .. }))) = session.last_outcome().await
+            && code == FailureCode::RecoveryRequired
+        {
+            self.show_recovery();
         }
     }
 
@@ -845,6 +959,11 @@ impl<W: Write> Ui<W> {
         self.reload_commands().await;
         let who = ready.who;
         let attached = ready.backend.remote().is_some();
+        self.status.reach = if attached {
+            Reach::Attached
+        } else {
+            Reach::Owner
+        };
         self.say(
             format!(
                 "{} · agent {} · user {} ({}) · {}",
@@ -859,7 +978,10 @@ impl<W: Write> Ui<W> {
                 Tone::Notice,
             );
         }
-        self.say("/help lists commands · Ctrl-D exits", Tone::Dim);
+        self.say(
+            "/help lists commands · @ attaches a file · Ctrl-G opens $EDITOR · Ctrl-D exits",
+            Tone::Dim,
+        );
         if !who.writable {
             self.say(format!("read-only: {}", who.refusal()), Tone::Notice);
         } else if who.foreign {
@@ -882,12 +1004,27 @@ impl<W: Write> Ui<W> {
             .map(|c| c.kind)
     }
 
+    fn take_status(&mut self, info: &borril_runtime::InstanceInspection) {
+        self.status.model = info.model.clone();
+        self.status.mode = info.permission_mode.or(self.status.mode);
+        if self.plan {
+            self.status.mode = Some(PermissionMode::Plan);
+        }
+        if info.context.is_some() {
+            self.status.context = info.context;
+        }
+        self.status.total_usd = info.usage_summary.total_cost_usd;
+        self.status.turn_usd = info.last_turn_usage.as_ref().map(|u| u.total_cost_usd);
+        self.status.subagents = info.active_subagents;
+    }
+
     async fn show_status(&mut self) {
         let Some(session) = &self.session else {
             return;
         };
         match session.inspect().await {
             Ok(Some(info)) => {
+                self.take_status(&info);
                 let mut status = Status::from(&info);
                 status.plan = self.plan;
                 let line = status_line(&status, now_ms());
@@ -922,21 +1059,32 @@ impl<W: Write> Ui<W> {
                 Tone::Dim,
             ));
         }
-        lines.push(Line::new(
-            format!(
-                "Shift+Enter adds a line. While the agent works, Enter steers it; start a line with \
-                 {QUEUE_PREFIX} or press Alt+Enter to send it after the turn instead"
-            ),
-            Tone::Dim,
-        ));
+        for keys in [
+            "keys: Enter sends · Shift+Enter, Ctrl+J or a trailing \\ adds a line · Alt+Enter adds \
+             a line, or queues while the agent works",
+            "      while the agent works Enter steers it, and Alt+Enter, Tab or a leading >> \
+             queue the message for after the turn · Esc interrupts",
+            "      @path attaches a file or image · Ctrl+G edits in $EDITOR · Ctrl+O expands the \
+             latest tool output · ↑/↓ history",
+        ] {
+            lines.push(Line::new(keys, Tone::Dim));
+        }
         self.print(lines);
     }
 
-    async fn local_command(&mut self, name: &str) -> bool {
+    fn expand(&mut self, back: usize) {
+        match self.transcript.expand(back) {
+            Some(lines) => self.print(lines),
+            None => self.say("no tool output to expand", Tone::Dim),
+        }
+    }
+
+    async fn local_command(&mut self, name: &str, rest: &str) -> bool {
         match name {
             "exit" | "quit" => self.exit = true,
             "help" => self.help(),
             "status" => self.show_status().await,
+            "expand" => self.expand(rest.trim().parse().unwrap_or(1)),
             "reasoning" => {
                 self.opts.reasoning = !self.opts.reasoning;
                 let state = if self.opts.reasoning {
@@ -961,6 +1109,15 @@ impl<W: Write> Ui<W> {
         true
     }
 
+    fn set_plan(&mut self, plan: bool) {
+        self.plan = plan;
+        self.status.mode = if plan {
+            Some(PermissionMode::Plan)
+        } else {
+            self.status.mode.filter(|m| *m != PermissionMode::Plan)
+        };
+    }
+
     async fn toggle_plan(&mut self) {
         let Some(session) = self.session.clone() else {
             return;
@@ -979,7 +1136,10 @@ impl<W: Write> Ui<W> {
         };
         match mode {
             Ok(()) => {
-                self.plan = !self.plan;
+                self.set_plan(!self.plan);
+                if !self.plan {
+                    self.status.mode = session.permission_mode().await.ok();
+                }
                 let text = if self.plan {
                     "plan mode on: the agent reads and plans without changing anything"
                 } else {
@@ -999,6 +1159,10 @@ impl<W: Write> Ui<W> {
 
     fn queue_job(&self, job: Job) {
         let _ = self.jobs.send(job);
+    }
+
+    fn echo(&mut self, text: &str, names: &[String]) {
+        self.print(user_lines(text, names, None));
     }
 
     async fn submit(&mut self, line: String, queue: bool) {
@@ -1032,7 +1196,7 @@ impl<W: Write> Ui<W> {
             }
             let local = self.command_kind(name) == Some(CommandKind::Ui)
                 || (self.commands.is_empty() && matches!(name, "exit" | "quit" | "help"));
-            if local && self.local_command(name).await {
+            if local && self.local_command(name, rest).await {
                 return;
             }
             match self.command_kind(name) {
@@ -1057,38 +1221,62 @@ impl<W: Write> Ui<W> {
             self.say(refusal, Tone::Notice);
             return;
         }
-        if self.busy() && !queue {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let mentions = mention::collect(&line, &cwd);
+        for problem in &mentions.problems {
+            self.say(format!("⚠ {problem}"), Tone::Notice);
+        }
+        let attaching = !mentions.attachments.is_empty();
+        if self.busy() && !queue && !attaching {
             match session.steer(line.clone()).await {
                 Ok(true) => self.say(format!("↳ {}", clean_line(&line)), Tone::Dim),
                 Ok(false) => self.say(
-                    format!(
-                        "the turn can't take that now; press ↑ and send it with {QUEUE_PREFIX} \
-                         to queue it"
-                    ),
+                    "the turn can't take that now; press ↑ and send it with Alt+Enter to queue it",
                     Tone::Notice,
                 ),
                 Err(e) => self.say(format!("steer: {e}"), Tone::Error),
             }
             return;
         }
-        self.echo_user(&line);
-        self.queue_job(Job::Submit(session, line));
+        if self.busy() && !queue {
+            self.say(
+                "attachments can't join a running turn; queued for after it",
+                Tone::Dim,
+            );
+        }
+        self.echo(&line, &mentions.names);
+        if attaching {
+            self.queue_job(Job::Send(session, line, mentions.attachments));
+        } else {
+            self.queue_job(Job::Submit(session, line));
+        }
+    }
+
+    fn interrupt_turn(&mut self) -> bool {
+        if !self.busy() {
+            return false;
+        }
+        if let Some(session) = self.session.clone() {
+            tokio::spawn(async move { session.cancel().await });
+        }
+        self.say("cancelling…", Tone::Dim);
+        true
     }
 
     async fn on_action(&mut self, action: Action) {
         match action {
-            Action::None => {}
+            Action::None | Action::ExternalEditor => {}
             Action::ClearScreen => {
                 let _ = self.screen.clear();
             }
             Action::Exit => self.exit = true,
+            Action::Expand => self.expand(1),
+            Action::Escape => {
+                self.interrupt_turn();
+            }
+            Action::Interrupt if self.interrupt_turn() => {}
             Action::Interrupt => {
-                if self.busy() {
-                    if let Some(session) = &self.session {
-                        session.cancel().await;
-                    }
-                    self.say("cancelling…", Tone::Dim);
-                } else if !self.editor.text().is_empty() {
+                if !self.editor.text().is_empty() {
                     self.editor.set_text("");
                 } else if self
                     .last_interrupt
@@ -1128,11 +1316,49 @@ impl<W: Write> Ui<W> {
                     _ => self.say("files left as they are", Tone::Dim),
                 }
             }
+            Action::Submit(line) | Action::Queue(line) if matches!(self.mode, Mode::Recover) => {
+                self.mode = Mode::Normal;
+                match line.trim().to_lowercase().as_str() {
+                    "c" | "continue" => {
+                        if let Some(session) = self.session.clone() {
+                            self.echo("continue", &[]);
+                            self.queue_job(Job::Send(
+                                session,
+                                CONTINUE_MESSAGE.to_string(),
+                                Vec::new(),
+                            ));
+                        }
+                    }
+                    "d" | "dismiss" | "" => self.say("left the turn as it ended", Tone::Dim),
+                    _ => self.submit(line, false).await,
+                }
+            }
             Action::Submit(line) if matches!(self.mode, Mode::Approve(_)) => {
                 let Mode::Approve(interaction) = &self.mode else {
                     return;
                 };
                 let interaction = interaction.clone();
+                if !is_plan_approval(&interaction)
+                    && matches!(line.trim().to_lowercase().as_str(), "e" | "explain")
+                {
+                    let args = interaction
+                        .payload
+                        .get("args")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let pretty = serde_json::to_string_pretty(&args).unwrap_or_default();
+                    let mut lines = vec![Line::new("  the call's full arguments:", Tone::Dim)];
+                    lines.extend(
+                        clean(&pretty)
+                            .lines()
+                            .map(|l| Line::new(format!("    {l}"), Tone::Dim)),
+                    );
+                    self.print(lines);
+                    if let Some(session) = self.session.clone() {
+                        self.queue_job(Job::Explain(session, interaction));
+                    }
+                    return;
+                }
                 match self.approver.decide(&interaction, &line) {
                     Ok(decision) => {
                         self.mode = Mode::Normal;
@@ -1154,14 +1380,19 @@ impl<W: Write> Ui<W> {
         }
         if self.order.is_empty() {
             self.activity = "thinking".into();
+            self.busy_since = Some(Instant::now());
         }
         self.order.push_back(turn_id);
+        self.editor.set_busy(true);
     }
 
     fn settle(&mut self, turn_id: &str) {
         self.order.retain(|t| t != turn_id);
         if !self.order.is_empty() {
             self.activity = "thinking".into();
+        } else {
+            self.busy_since = None;
+            self.editor.set_busy(false);
         }
     }
 
@@ -1174,11 +1405,25 @@ impl<W: Write> Ui<W> {
         };
         let info = info.as_ref();
         self.order.clear();
+        self.settle("");
+        let running =
+            info.is_some_and(|i| i.active_turn.is_some() && i.suspended_interaction.is_none());
         if let Some(turn) = info.and_then(|i| i.active_turn.as_ref())
-            && info.is_some_and(|i| i.suspended_interaction.is_none())
+            && running
         {
             self.track(turn.turn_id.clone());
         }
+        self.transcript.end_turn(true);
+        self.say("┄ reloaded the last exchange from history ┄", Tone::Dim);
+        let entries = history::read_all(0, |after, limit| {
+            let session = session.clone();
+            async move { session.entries(after, limit).await }
+        })
+        .await
+        .unwrap_or_default();
+        let messages = history::messages(&entries);
+        let from = history::last_exchanges(&messages, 1).first().map(|m| m.seq);
+        self.replay(&session, from, running).await;
         match info.and_then(|i| i.suspended_interaction.clone()) {
             Some(interaction) if self.writable() => self.mode = Mode::Approve(interaction),
             _ if matches!(self.mode, Mode::Approve(_)) => self.mode = Mode::Normal,
@@ -1196,6 +1441,9 @@ impl<W: Write> Ui<W> {
                 self.track(turn_id);
                 self.activity = "thinking".into();
                 self.meter.start_turn();
+                if matches!(self.mode, Mode::Recover) {
+                    self.mode = Mode::Normal;
+                }
             }
             AgentEvent::ToolCallArgsDelta {
                 call_id,
@@ -1203,30 +1451,18 @@ impl<W: Write> Ui<W> {
                 delta,
                 ..
             } => {
-                if self.live_tool.as_ref().is_none_or(|t| t.call_id != call_id) {
-                    self.live_tool = Some(LiveTool {
-                        call_id,
-                        name: clean_line(&tool_name),
-                        ..LiveTool::default()
-                    });
-                }
-                if let Some(tool) = self.live_tool.as_mut() {
-                    tool.push_args(&clean_line(&delta));
-                }
+                let lines = self.transcript.tool_args(&call_id, &tool_name, &delta);
+                self.print(lines);
                 self.activity = format!("writing {}", clean_line(&tool_name));
             }
             AgentEvent::ToolCallProgress {
                 call_id, progress, ..
             } => {
-                if let Some(tool) = self.live_tool.as_mut()
-                    && tool.call_id == call_id
-                {
-                    let text = progress
-                        .message
-                        .clone()
-                        .unwrap_or_else(|| compact_json(&progress.data));
-                    tool.progress = Some(truncate(&clean_line(&text), 120));
-                }
+                let text = progress
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| compact_json(&progress.data));
+                self.transcript.tool_progress(&call_id, &text);
             }
             AgentEvent::Usage {
                 cost_usd, context, ..
@@ -1235,31 +1471,29 @@ impl<W: Write> Ui<W> {
                 self.activity = "compacting the history".into();
             }
             AgentEvent::CompactionFailed { detail, .. } => {
-                self.flush_partial();
+                self.flush_text();
                 self.say(
                     format!("⟲ compaction failed: {}", clean_line(&detail)),
                     Tone::Dim,
                 );
             }
-            AgentEvent::MessageStart { item_id, .. } => {
-                self.flush_partial();
-                self.streamed_items.insert(item_id, false);
+            AgentEvent::MessageStart { .. } => {
+                self.flush_text();
                 self.activity = "writing".into();
             }
-            AgentEvent::MessageDelta { item_id, delta, .. } => {
-                self.streamed_items.insert(item_id, true);
-                self.push_text(Tone::Plain, &delta);
+            AgentEvent::MessageDelta { delta, .. } => {
+                let lines = self.transcript.message_delta(&delta);
+                self.print(lines);
             }
-            AgentEvent::MessageEnd { item_id, text, .. } => {
-                if self.streamed_items.remove(&item_id) != Some(true) && !text.is_empty() {
-                    self.push_text(Tone::Plain, &text);
-                }
-                self.flush_partial();
+            AgentEvent::MessageEnd { text, .. } => {
+                let lines = self.transcript.message_end(Some(&text));
+                self.print(lines);
             }
             AgentEvent::ReasoningDelta { delta, .. } => {
                 self.activity = "reasoning".into();
                 if self.opts.reasoning {
-                    self.push_text(Tone::Dim, &delta);
+                    let lines = self.transcript.reasoning_delta(&delta);
+                    self.print(lines);
                 }
             }
             AgentEvent::ToolCallStarted {
@@ -1268,55 +1502,36 @@ impl<W: Write> Ui<W> {
                 args,
                 ..
             } => {
-                self.flush_partial();
-                self.live_tool = Some(LiveTool {
-                    call_id,
-                    name: clean_line(&tool_name),
-                    ..LiveTool::default()
-                });
+                let lines = self.transcript.tool_started(&call_id, &tool_name, &args);
+                self.print(lines);
                 self.activity = format!("running {}", clean_line(&tool_name));
-                if self.opts.tools {
-                    self.say(
-                        truncate(
-                            &format!(
-                                "⏺ {}({})",
-                                clean_line(&tool_name),
-                                clean_line(&compact_json(&args))
-                            ),
-                            200,
-                        ),
-                        Tone::Tool,
-                    );
-                }
             }
             AgentEvent::ToolCallFinished {
                 call_id,
+                tool_name,
                 result,
                 is_error,
+                duration_ms,
+                details,
                 ..
             } => {
-                if self
-                    .live_tool
-                    .as_ref()
-                    .is_some_and(|t| t.call_id == call_id)
-                {
-                    self.live_tool = None;
-                }
+                let lines = self.transcript.tool_finished(
+                    &call_id,
+                    &tool_name,
+                    &result,
+                    is_error,
+                    Some(duration_ms),
+                    details,
+                );
+                self.print(lines);
                 self.activity = "thinking".into();
-                if self.opts.tools {
-                    let text = truncate(&clean_line(&compact_json(&result)), 160);
-                    self.say(
-                        format!("  ⎿ {text}"),
-                        if is_error { Tone::Error } else { Tone::Dim },
-                    );
-                }
             }
             AgentEvent::ToolJudged {
                 tool_name,
                 decision,
                 ..
             } => {
-                self.flush_partial();
+                self.flush_text();
                 self.say(
                     format!(
                         "⚖ {} {:?}: {}",
@@ -1330,22 +1545,21 @@ impl<W: Write> Ui<W> {
             AgentEvent::Retrying {
                 attempt, reason, ..
             } => {
-                self.flush_partial();
+                self.flush_text();
                 self.say(
                     format!("↻ retrying (attempt {attempt}): {}", clean_line(&reason)),
                     Tone::Dim,
                 );
             }
             AgentEvent::StreamReset { reason, .. } => {
-                self.partial = None;
-                self.live_tool = None;
+                self.transcript.reset_stream();
                 self.say(
                     format!("↻ the reply restarted: {}", clean_line(&reason)),
                     Tone::Dim,
                 );
             }
             AgentEvent::Compaction { reason, .. } => {
-                self.flush_partial();
+                self.flush_text();
                 self.say(
                     format!("⟲ compacted the history ({reason:?})").to_lowercase(),
                     Tone::Dim,
@@ -1368,7 +1582,18 @@ impl<W: Write> Ui<W> {
                 interaction,
             } => {
                 self.settle(&turn_id);
-                self.flush_partial();
+                let lines = match (
+                    interaction.payload.get("call_id").and_then(Value::as_str),
+                    tool_name(&interaction),
+                ) {
+                    (Some(call_id), Some(name)) => self.transcript.tool_waiting(
+                        call_id,
+                        &name,
+                        interaction.payload.get("args").unwrap_or(&Value::Null),
+                    ),
+                    _ => self.transcript.flush(),
+                };
+                self.print(lines);
                 let lines = self.approver.describe(&interaction);
                 self.print(lines);
                 if self.writable() {
@@ -1378,9 +1603,13 @@ impl<W: Write> Ui<W> {
             AgentEvent::TurnFinished { turn_id, outcome } => {
                 self.finished.insert(turn_id.clone());
                 self.settle(&turn_id);
-                self.flush_partial();
-                self.live_tool = None;
+                let lines = self.transcript.end_turn(false);
+                self.print(lines);
                 match outcome {
+                    TurnOutcome::Failed {
+                        code: FailureCode::RecoveryRequired,
+                        ..
+                    } => self.show_recovery(),
                     TurnOutcome::Failed { code, detail, .. } => {
                         self.say(format!("✗ {code:?}: {}", clean_line(&detail)), Tone::Error)
                     }
@@ -1439,24 +1668,21 @@ impl<W: Write> Ui<W> {
                     MessageSource::Proactive => "a proactive check".into(),
                     MessageSource::Agent { from } => from,
                 };
+                self.flush_text();
                 if steer {
                     self.say(format!("↳ {} (from {who})", clean_line(&text)), Tone::Dim);
-                } else {
-                    self.echo_user(&text);
-                    self.say(format!("  from {who}"), Tone::Dim);
+                    return;
                 }
-                if !attachments.is_empty() {
-                    let names: Vec<String> = attachments
-                        .iter()
-                        .map(|a| {
-                            a.filename
-                                .clone()
-                                .or_else(|| a.media_type.clone())
-                                .unwrap_or_else(|| a.kind.clone())
-                        })
-                        .collect();
-                    self.say(format!("  + {}", names.join(", ")), Tone::Dim);
-                }
+                let names: Vec<String> = attachments
+                    .iter()
+                    .map(|a| {
+                        a.filename
+                            .clone()
+                            .or_else(|| a.media_type.clone())
+                            .unwrap_or_else(|| a.kind.clone())
+                    })
+                    .collect();
+                self.print(user_lines(&text, &names, Some(&who)));
             }
             AgentEvent::PermissionModeChanged { mode } => {
                 let plan = mode == PermissionMode::Plan;
@@ -1470,7 +1696,8 @@ impl<W: Write> Ui<W> {
                         Tone::Dim,
                     );
                 }
-                self.plan = plan;
+                self.set_plan(plan);
+                self.status.mode = Some(mode);
             }
         }
     }
@@ -1479,6 +1706,13 @@ impl<W: Write> Ui<W> {
         match done {
             Done::Turn(turn_id) => self.track(turn_id),
             Done::Answered => {}
+            Done::Explained(rule) => self.say(
+                match rule {
+                    Some(rule) => format!("  a approves and adds the rule {}", clean_line(&rule)),
+                    None => "  a approves this call once: no rule describes it safely".into(),
+                },
+                Tone::Dim,
+            ),
             Done::Failed(error) => self.say(format!("✗ {}", clean_line(&error)), Tone::Error),
             Done::Command(outcome) => self.on_outcome(outcome).await,
             Done::RestorePlan(Ok(Some(plan)))
@@ -1563,6 +1797,13 @@ impl<W: Write> Ui<W> {
                 for (text, notice) in model_lines(&outcome.result) {
                     self.say(text, if notice { Tone::Notice } else { Tone::Dim });
                 }
+                if let Some(Ok(model)) = outcome
+                    .result
+                    .get("current")
+                    .map(|m| serde_json::from_value(m.clone()))
+                {
+                    self.status.model = Some(model);
+                }
             }
             "compact" => {
                 let status = outcome
@@ -1598,6 +1839,18 @@ impl<W: Write> Ui<W> {
         }
         self.reload_commands().await;
     }
+
+    fn list_files(&mut self) {
+        if self.listing_files || !self.editor.wants_files() {
+            return;
+        }
+        self.listing_files = true;
+        let files = self.files.clone();
+        tokio::task::spawn_blocking(move || {
+            let root = std::env::current_dir().unwrap_or_default();
+            let _ = files.send(mention::list_files(&root, mention::MAX_FILES));
+        });
+    }
 }
 
 /// What [`run`] returns when the process this terminal attached to went away, so the caller
@@ -1611,10 +1864,40 @@ async fn next_event(events: &mut Option<BoxStream<'static, AgentEvent>>) -> Opti
     }
 }
 
+async fn external_edit(text: &str, output: Output) -> Result<String, String> {
+    let path = std::env::temp_dir().join(format!("borril-message-{}.md", std::process::id()));
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    crate::terminal::restore();
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".to_string());
+    let status = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(&path)
+        .status()
+        .await;
+    let resumed = crate::terminal::resume(output == Output::Plain);
+    let edited = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    resumed.map_err(|e| e.to_string())?;
+    match status {
+        Ok(status) if status.success() => edited
+            .map(|t| t.trim_end_matches('\n').to_string())
+            .map_err(|e| e.to_string()),
+        Ok(status) => Err(format!("{editor} exited with {status}")),
+        Err(e) => Err(format!("{editor}: {e}")),
+    }
+}
+
 /// Runs the interactive terminal interface until the user exits or the host goes away.
 ///
 /// Returns the process exit status: 0 when the user exited, 1 when the host failed or
 /// exited first, and [`OWNER_GONE`] when the process this terminal attached to went away.
+///
+/// Output is coalesced into frames at most every 16 ms, so a fast stream redraws the live
+/// region at most about 60 times a second, and an idle interface draws nothing.
 ///
 /// # Errors
 ///
@@ -1622,12 +1905,13 @@ async fn next_event(events: &mut Option<BoxStream<'static, AgentEvent>>) -> Opti
 pub async fn run<W: Write>(
     mut link: HostLink,
     out: W,
-    cols: usize,
+    (cols, rows): (usize, usize),
     opts: UiOptions,
     approver: Box<dyn Approver>,
 ) -> std::io::Result<i32> {
     let (jobs_tx, mut jobs_rx) = mpsc::unbounded_channel::<Job>();
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
+    let (files_tx, mut files_rx) = mpsc::unbounded_channel::<Vec<String>>();
     let worker = tokio::spawn(async move {
         while let Some(job) = jobs_rx.recv().await {
             if done_tx.send(run_job(job).await).is_err() {
@@ -1635,11 +1919,13 @@ pub async fn run<W: Write>(
             }
         }
     });
-    let color = opts.color;
+    let highlighter = Arc::new(Highlighter::new());
+    let output = opts.output;
     let mut ui = Ui {
         backend: None,
-        screen: Screen::new(out, cols, color),
+        screen: Screen::new(out, cols, rows, output, opts.theme.clone()),
         editor: Editor::new(),
+        transcript: Transcript::new(Some(highlighter), opts.tools),
         opts,
         approver,
         template_id: None,
@@ -1651,29 +1937,53 @@ pub async fn run<W: Write>(
         events: None,
         order: VecDeque::new(),
         finished: HashSet::new(),
-        partial: None,
-        streamed_items: HashMap::new(),
         activity: String::new(),
+        busy_since: None,
         meter: Meter::default(),
-        live_tool: None,
+        status: Bar::default(),
         plan: false,
         jobs: jobs_tx,
+        files: files_tx,
+        listing_files: false,
         last_interrupt: None,
         exit: false,
     };
     ui.refresh();
+    ui.screen.frame()?;
     let mut keys = EventStream::new();
     let mut ready_pending = true;
     let mut code = 0;
+    let mut due: Option<tokio::time::Instant> = None;
     loop {
+        let mut now_frame = false;
         tokio::select! {
             event = keys.next() => match event {
                 Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
                     let action = ui.editor.handle(key);
-                    ui.on_action(action).await;
+                    if action == Action::ExternalEditor {
+                        drop(keys);
+                        let _ = ui.screen.finish();
+                        let edited = external_edit(&ui.editor.text(), output).await;
+                        keys = EventStream::new();
+                        ui.screen.invalidate();
+                        match edited {
+                            Ok(text) => ui.editor.set_text(&text),
+                            Err(e) => ui.say(format!("✗ editor: {}", clean_line(&e)), Tone::Error),
+                        }
+                    } else {
+                        ui.on_action(action).await;
+                    }
+                    ui.list_files();
+                    now_frame = true;
                 }
-                Some(Ok(Event::Paste(text))) => ui.editor.paste(&text),
-                Some(Ok(Event::Resize(cols, _))) => ui.screen.resize(cols as usize),
+                Some(Ok(Event::Paste(text))) => {
+                    ui.editor.paste(&text);
+                    now_frame = true;
+                }
+                Some(Ok(Event::Resize(cols, rows))) => {
+                    ui.screen.resize(cols as usize, rows as usize);
+                    now_frame = true;
+                }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => return Err(e),
                 None => ui.exit = true,
@@ -1693,12 +2003,13 @@ pub async fn run<W: Write>(
                         ui.exit = true;
                     }
                 }
+                now_frame = true;
             }
             Some(line) = link.output.recv() => {
                 ui.say(format!("│ {}", clean_line(&line)), Tone::Dim);
             }
             () = link.closed.cancelled(), if !ui.exit && !ready_pending => {
-                ui.flush_partial();
+                ui.flush_text();
                 if ui.backend.as_ref().is_some_and(|b| b.remote().is_some()) {
                     ui.say(
                         "⚠ the process that held this agent went away",
@@ -1715,13 +2026,32 @@ pub async fn run<W: Write>(
                 Some(event) => ui.render(event).await,
                 None => ui.events = None,
             },
-            Some(done) = done_rx.recv() => ui.on_done(done).await,
+            Some(done) = done_rx.recv() => {
+                ui.on_done(done).await;
+                now_frame = true;
+            }
+            Some(files) = files_rx.recv() => {
+                ui.editor.set_files(files);
+                now_frame = true;
+            }
+            () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                now_frame = true;
+            }
         }
         if ui.exit {
             break;
         }
-        ui.refresh();
+        let now = tokio::time::Instant::now();
+        if now_frame || due.is_some_and(|d| now >= d) {
+            ui.refresh();
+            ui.screen.frame()?;
+            due = ui.busy().then(|| now + SPINNER_FRAME);
+        } else if due.is_none_or(|d| d > now + FRAME) {
+            due = Some(now + FRAME);
+        }
     }
+    let lines = ui.transcript.end_turn(true);
+    ui.print(lines);
     let _ = ui.screen.finish();
     worker.abort();
     Ok(code)
@@ -1730,9 +2060,9 @@ pub async fn run<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Approver, Decision, FileChangeKind, RestorePlan, TerminalApprover, checkpoint_lines,
-        head_move_lines, model_lines, restore_answer, restore_plan_lines, restore_prompt,
-        restore_target, restored_lines,
+        Approver, Decision, FileChangeKind, RestorePlan, TerminalApprover, args_diff,
+        checkpoint_lines, head_move_lines, model_lines, restore_answer, restore_plan_lines,
+        restore_prompt, restore_target, restored_lines,
     };
     use borril_kernel::{OnSteerPolicy, PendingInteraction};
     use serde_json::json;
@@ -1770,6 +2100,59 @@ mod tests {
             Ok(Decision::Reject(reason)) if reason == "keep the old API"
         ));
         assert!(approver.decide(&interaction, "a").is_err());
+    }
+
+    fn tool_approval(args: serde_json::Value) -> PendingInteraction {
+        PendingInteraction {
+            interaction_id: "i1".into(),
+            kind: "tool_approval".into(),
+            prompt: "Approve edit?".into(),
+            payload: json!({ "tool_name": "edit", "call_id": "c1", "args": args }),
+            on_steer: OnSteerPolicy::Keep,
+        }
+    }
+
+    #[test]
+    fn an_edit_approval_shows_the_key_argument_and_the_diff() {
+        let interaction = tool_approval(json!({
+            "path": "src/lib.rs", "old_string": "fn b() {}\n", "new_string": "fn b() -> u8 { 1 }\n",
+        }));
+        let approver = TerminalApprover;
+        let lines: Vec<String> = approver
+            .describe(&interaction)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "? Approve edit?",
+                "  ⏺ edit src/lib.rs",
+                "    1 - fn b() {}",
+                "    1 + fn b() -> u8 { 1 }",
+            ]
+        );
+        assert!(approver.prompt(&interaction).contains("[e]xplain"));
+        assert!(matches!(
+            approver.decide(&interaction, "a"),
+            Ok(Decision::ApproveAlways)
+        ));
+        let write = json!({ "path": "new.txt", "content": "hello\n" });
+        assert_eq!(args_diff(&write).unwrap(), "@@ -0,0 +1 @@\n+hello\n");
+        let edits = json!({ "path": "a", "edits": [
+            { "old_string": "a\n", "new_string": "b\n" },
+            { "old_string": "c\n", "new_string": "d\n" },
+        ] });
+        assert_eq!(args_diff(&edits).unwrap().matches("@@").count(), 4);
+        assert!(args_diff(&json!({ "command": "ls" })).is_none());
+        let shell = tool_approval(json!({ "command": "rm -rf build" }));
+        let lines: Vec<String> = approver
+            .describe(&shell)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(lines[1], "  ⏺ edit rm -rf build");
+        assert_eq!(lines[3], "      \"command\": \"rm -rf build\"");
     }
 
     #[test]

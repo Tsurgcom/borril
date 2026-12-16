@@ -1,6 +1,10 @@
-use borril_kernel::ModelRef;
+use crate::sanitize::clean_line;
+use crate::screen::{Line, Span};
+use crate::theme::{Hue, Style};
 use borril_kernel::state::ContextUsage;
+use borril_kernel::{ModelRef, PermissionMode};
 use borril_runtime::{InstanceInspection, MetricsSummary};
+use unicode_width::UnicodeWidthStr;
 
 /// Formats a token count compactly: `950`, `12.3k`, `1.2M`.
 pub fn tokens(n: u64) -> String {
@@ -186,64 +190,140 @@ impl Meter {
     }
 }
 
-/// A tool call shown in the live region while its arguments stream and while it runs.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LiveTool {
-    /// The call.
-    pub call_id: String,
-    /// The tool's name.
-    pub name: String,
-    /// The arguments' JSON text streamed so far, empty once the call has started.
-    pub args: String,
-    /// The latest progress message the running tool sent.
-    pub progress: Option<String>,
+/// Formats milliseconds briefly: `7ms`, `3.4s`, `4m05s`.
+pub fn duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        duration(ms / 1_000)
+    }
 }
 
-impl LiveTool {
-    const MAX_ARGS_CHARS: usize = 400;
-
-    /// Appends a streamed piece of the arguments, keeping only the tail.
-    pub fn push_args(&mut self, delta: &str) {
-        self.args.push_str(delta);
-        let chars = self.args.chars().count();
-        if chars > Self::MAX_ARGS_CHARS {
-            self.args = self
-                .args
-                .chars()
-                .skip(chars - Self::MAX_ARGS_CHARS)
-                .collect();
-        }
+/// Formats a byte count: `15 B`, `1.2 KiB`, `3.0 MiB`.
+pub fn size(bytes: u64) -> String {
+    if bytes < 1_024 {
+        format!("{bytes} B")
+    } else if bytes < 1_024 * 1_024 {
+        format!("{:.1} KiB", bytes as f64 / 1_024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1_024.0 * 1_024.0))
     }
+}
 
-    /// Renders the line, at most `width` characters, from already sanitized text.
-    pub fn line(&self, width: usize) -> String {
-        let body = match &self.progress {
-            Some(progress) => format!("⏺ {} · {progress}", self.name),
-            None if self.args.is_empty() => format!("⏺ {} …", self.name),
-            None => format!("⏺ {} ‹{}", self.name, self.args),
+/// How this terminal reaches the agent, as the status bar shows it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    /// This process runs the agent.
+    #[default]
+    Owner,
+    /// Another process runs it and this terminal is attached.
+    Attached,
+}
+
+/// What the status bar below the input shows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Bar {
+    /// The model and reasoning effort the next turn runs on.
+    pub model: Option<ModelRef>,
+    /// The conversation's permission mode.
+    pub mode: Option<PermissionMode>,
+    /// The context size after the latest model call.
+    pub context: Option<ContextUsage>,
+    /// What the running or last turn cost, in US dollars.
+    pub turn_usd: Option<f64>,
+    /// What the whole conversation cost, in US dollars.
+    pub total_usd: f64,
+    /// Whether this terminal owns the agent or is attached to it.
+    pub reach: Reach,
+    /// Whether the conversation may not be written to.
+    pub read_only: bool,
+    /// Subagents running in the background.
+    pub subagents: usize,
+}
+
+/// Names a permission mode as the wire spells it: `ask`, `plan`, `allow_all`.
+pub fn mode_name(mode: PermissionMode) -> String {
+    match serde_json::to_value(mode) {
+        Ok(serde_json::Value::String(name)) => name.replace('_', " "),
+        _ => String::new(),
+    }
+}
+
+/// Renders the status bar, dropping the least important parts until it fits in `width`
+/// columns.
+///
+/// Shows the model and effort, the permission mode with plan mode highlighted, context use
+/// as a share of the model's window, the turn's and the conversation's cost, whether the
+/// terminal owns the agent or is attached to it, and running subagents.
+pub fn bar(info: &Bar, width: usize) -> Line {
+    let muted = Style::hue(Hue::Muted).dim();
+    let mut parts: Vec<(u8, Span)> = Vec::new();
+    if let Some(model) = &info.model {
+        let mut name = model.model.clone();
+        if let Some(effort) = model.reasoning_effort.map(effort_name) {
+            name = format!("{name} {effort}");
+        }
+        parts.push((0, Span::new(clean_line(&name), muted)));
+    }
+    match info.mode {
+        Some(PermissionMode::Plan) => {
+            parts.push((0, Span::new("plan mode", Style::hue(Hue::Warn).bold())))
+        }
+        Some(mode) => parts.push((3, Span::new(mode_name(mode), muted))),
+        None => {}
+    }
+    if let Some(context) = &info.context {
+        let window = context.context_window.max(1);
+        let pct = u64::from(context.tokens) * 100 / u64::from(window);
+        let style = if u64::from(context.tokens) >= u64::from(context.compaction_threshold) {
+            Style::hue(Hue::Warn)
+        } else {
+            muted
         };
-        let chars = body.chars().count();
-        if chars <= width {
-            return body;
-        }
-        match &self.progress {
-            Some(_) => {
-                let mut out: String = body.chars().take(width.saturating_sub(1)).collect();
-                out.push('…');
-                out
-            }
-            None => {
-                let head = format!("⏺ {} ‹…", self.name);
-                let keep = width.saturating_sub(head.chars().count());
-                let tail: String = self
-                    .args
-                    .chars()
-                    .skip(self.args.chars().count().saturating_sub(keep))
-                    .collect();
-                format!("{head}{tail}")
-            }
-        }
+        parts.push((1, Span::new(format!("ctx {pct}%"), style)));
     }
+    if let Some(turn) = info.turn_usd {
+        parts.push((2, Span::new(format!("{} turn", dollars(turn)), muted)));
+    }
+    parts.push((
+        1,
+        Span::new(format!("{} total", dollars(info.total_usd)), muted),
+    ));
+    if info.read_only {
+        parts.push((0, Span::new("read-only", Style::hue(Hue::Warn))));
+    }
+    match info.reach {
+        Reach::Attached => parts.push((0, Span::new("⇄ attached", Style::hue(Hue::Accent)))),
+        Reach::Owner => parts.push((4, Span::new("owner", muted))),
+    }
+    if info.subagents > 0 {
+        let n = info.subagents;
+        let text = format!("{n} subagent{}", if n == 1 { "" } else { "s" });
+        parts.push((1, Span::new(text, Style::hue(Hue::Accent))));
+    }
+    let fits = |parts: &[(u8, Span)]| {
+        let text: usize = parts.iter().map(|(_, s)| s.text.width()).sum();
+        text + parts.len().saturating_sub(1) * 3 <= width
+    };
+    while !fits(&parts) && parts.len() > 1 {
+        let worst = parts
+            .iter()
+            .enumerate()
+            .max_by_key(|(i, (rank, _))| (*rank, *i))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        parts.remove(worst);
+    }
+    let mut spans = Vec::new();
+    for (i, (_, span)) in parts.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::new(" · ", muted));
+        }
+        spans.push(span);
+    }
+    Line::styled(spans)
 }
 
 #[cfg(test)]
@@ -267,29 +347,6 @@ mod tests {
     }
 
     #[test]
-    fn live_tool_shows_the_tail_of_streaming_args_then_progress() {
-        let mut tool = LiveTool {
-            call_id: "c1".into(),
-            name: "write_file".into(),
-            ..LiveTool::default()
-        };
-        assert_eq!(tool.line(80), "⏺ write_file …");
-        tool.push_args("{\"path\":\"a.rs\",");
-        tool.push_args("\"text\":\"fn main() {}\"}");
-        assert_eq!(
-            tool.line(80),
-            "⏺ write_file ‹{\"path\":\"a.rs\",\"text\":\"fn main() {}\"}"
-        );
-        assert_eq!(tool.line(24), "⏺ write_file ‹…in() {}\"}");
-        tool.push_args(&"x".repeat(1_000));
-        assert_eq!(tool.args.chars().count(), 400);
-        tool.args.clear();
-        tool.progress = Some("compiling 3/10".into());
-        assert_eq!(tool.line(80), "⏺ write_file · compiling 3/10");
-        assert_eq!(tool.line(16), "⏺ write_file · …");
-    }
-
-    #[test]
     fn formats_numbers_compactly() {
         assert_eq!(tokens(950), "950");
         assert_eq!(tokens(12_345), "12.3k");
@@ -299,6 +356,53 @@ mod tests {
         assert_eq!(duration(7_800), "2h10m");
         assert_eq!(dollars(0.01234), "$0.0123");
         assert_eq!(dollars(3.5), "$3.50");
+        assert_eq!(duration_ms(7), "7ms");
+        assert_eq!(duration_ms(3_400), "3.4s");
+        assert_eq!(duration_ms(245_000), "4m05s");
+        assert_eq!(size(15), "15 B");
+        assert_eq!(size(1_300), "1.3 KiB");
+    }
+
+    #[test]
+    fn the_bar_shows_model_mode_context_cost_and_reach_and_drops_parts_to_fit() {
+        let mut info = Bar {
+            model: Some(ModelRef {
+                provider: "anthropic".into(),
+                model: "claude-opus-5-5".into(),
+                reasoning_effort: Some(borril_kernel::ReasoningEffort::High),
+            }),
+            mode: Some(PermissionMode::Ask),
+            context: Some(ContextUsage {
+                tokens: 24_000,
+                compaction_threshold: 150_000,
+                context_window: 200_000,
+            }),
+            turn_usd: Some(0.0123),
+            total_usd: 0.25,
+            reach: Reach::Owner,
+            read_only: false,
+            subagents: 2,
+        };
+        assert_eq!(
+            bar(&info, 200).text,
+            "claude-opus-5-5 high · ask · ctx 12% · $0.0123 turn · $0.2500 total · owner · \
+             2 subagents"
+        );
+        assert_eq!(
+            bar(&info, 60).text,
+            "claude-opus-5-5 high · ctx 12% · $0.2500 total · 2 subagents"
+        );
+        info.mode = Some(PermissionMode::Plan);
+        info.reach = Reach::Attached;
+        let line = bar(&info, 60);
+        assert!(
+            line.text.contains("plan mode") && line.text.contains("⇄ attached"),
+            "{}",
+            line.text
+        );
+        let plan = line.spans.iter().find(|s| s.text == "plan mode").unwrap();
+        assert_eq!(plan.style.hue, Hue::Warn);
+        assert!(!bar(&info, 200).text.contains("session $"));
     }
 
     #[test]

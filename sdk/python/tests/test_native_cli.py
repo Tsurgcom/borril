@@ -45,7 +45,7 @@ if CLI_BIN is None:
     )
 
 AGENT_FILE = """
-from borril import Agent, Command, ProviderSpec, command, tool
+from borril import Agent, Command, ProviderSpec, ToolResult, command, tool
 
 @tool
 def lookup(city: str) -> str:
@@ -87,11 +87,26 @@ def wipe(target: str) -> str:
     \"\"\"
     return f"wiped {{target}}"
 
+@tool(approval=True)
+def edit_file(path: str, old_string: str, new_string: str) -> ToolResult:
+    \"\"\"Replace text in a file.
+
+    Args:
+        path: The file.
+        old_string: The text to replace.
+        new_string: What replaces it.
+    \"\"\"
+    diff = f"@@ -1 +1 @@\\n-{{old_string}}\\n+{{new_string}}\\n"
+    return ToolResult(
+        content=f"edited {{path}}",
+        details={{"type": "diff", "path": path, "diff": diff}},
+    )
+
 print("printed while loading")
 
 agent = Agent(
     model="anthropic_mock/claude-sonnet-5-5",
-    tools=[lookup, slow, wipe],
+    tools=[lookup, slow, wipe, edit_file],
     commands=[Command.prompt("terse", "Answer in one word."), shout],
     provider=ProviderSpec(
         id="anthropic_mock", kind="anthropic", base_url={base_url!r}, api_key="sk-mock"
@@ -312,8 +327,8 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(term.wait(), 0)
 
         term = Pty(argv, _env(), self.dir.name)
-        await term.expect("you: remember the pineapple")
-        await term.expect("agent: One.")
+        await term.expect("remember the pineapple")
+        await term.expect("One.", after="pineapple")
         term.send("still there?\r")
         await term.idle("Two.")
         self.assertIn("pineapple", json.dumps(self.mock.seen_bodies[-1]))
@@ -341,7 +356,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
 
         term = Pty(base, _env(), self.dir.name)
         await term.expect("read-only: bob is not your login name")
-        await term.expect("agent: Hello Bob.")
+        await term.expect("Hello Bob.", after="read-only")
         term.send("are you there?\r")
         await term.expect("pass --write")
         term.send("/clear\r")
@@ -490,7 +505,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         os.kill(a.pid, signal.SIGKILL)
         os.waitpid(a.pid, 0)
         await b.expect("went away")
-        await b.expect("you: wait", after="went away", timeout=60)
+        await b.expect("wait", after="went away", timeout=60)
         b.send("hello\r")
         await b.expect("Back.")
         self.assertEqual(len(self.mock.seen_bodies), 2)
@@ -646,6 +661,101 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(notes.read_text(), "before\n")
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
+
+    async def test_a_markdown_answer_streams_with_its_code_block_in_plain_output(
+        self,
+    ) -> None:
+        self.mock._responses[:] = [
+            text_reply("Here is **the fix**:\n\n```python\nprint('hi')\n```\n\n- done"),
+        ]
+        path = self.write_agent()
+        env = _env()
+        env["NO_COLOR"] = "1"
+        term = Pty([str(CLI_BIN), "repl", str(path)], env, self.dir.name)
+        await term.expect("(login name)")
+        term.send("fix it\r")
+        await term.expect("• done")
+        text = term.text()
+        self.assertIn("Here is the fix:\r\n\r\n```python\r\nprint('hi')\r\n```", text)
+        self.assertNotIn("\x1b", text)
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_an_edit_approval_shows_its_diff_and_the_result_keeps_it(
+        self,
+    ) -> None:
+        self.mock._responses[:] = [
+            tool_use(
+                "c1",
+                "edit_file",
+                {
+                    "path": "notes.txt",
+                    "old_string": "old line",
+                    "new_string": "new line",
+                },
+            ),
+            text_reply("Edited."),
+        ]
+        path = self.write_agent()
+        env = _env()
+        env["NO_COLOR"] = "1"
+        term = Pty([str(CLI_BIN), "repl", str(path)], env, self.dir.name)
+        await term.expect("(login name)")
+        term.send("change it\r")
+        await term.expect("approve?")
+        text = term.text()
+        self.assertIn("⏺ edit_file notes.txt", text)
+        self.assertIn("1 - old line", text)
+        self.assertIn("1 + new line", text)
+        term.send("y\r")
+        await term.expect("Edited.")
+        self.assertIn("⏺ edit_file notes.txt · +1 -1", term.text())
+        term.send("\x0f")
+        await term.expect("1 + new line", after="Edited.")
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_an_at_mention_attaches_the_file(self) -> None:
+        self.mock._responses[:] = [text_reply("It says hello.")]
+        path = self.write_agent()
+        Path(self.dir.name, "notes.md").write_text("hello from the notes\n")
+        term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
+        await term.expect("(login name)")
+        term.send("what does @notes.md say?\r")
+        await term.expect("+ notes.md")
+        await term.idle("It says hello.")
+        body = json.dumps(self.mock.seen_bodies[-1])
+        self.assertIn('<file path=\\"notes.md\\">', body)
+        self.assertIn("hello from the notes", body)
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_an_attached_terminal_draws_the_same_blocks(self) -> None:
+        self.mock._responses[:] = [
+            tool_use("c1", "lookup", {"city": "Paris"}),
+            text_reply("Sunny:\n\n```sh\necho sunny\n```"),
+        ]
+        path = self.write_agent()
+        db = str(Path(self.dir.name) / "shared.db")
+        argv = [str(CLI_BIN), "repl", str(path), "--db", db]
+        env = _env()
+        env["NO_COLOR"] = "1"
+        a = Pty(argv, env, self.dir.name)
+        await a.expect("(login name)")
+        b = Pty(argv, env, self.dir.name)
+        await b.expect("attached: another process holds this agent")
+        a.send("weather?\r")
+        for term in (a, b):
+            await term.idle("echo sunny")
+            text = term.text()
+            self.assertIn("⏺ lookup Paris", text)
+            self.assertIn("⎿ Paris is sunny.", text)
+            self.assertIn("```sh\r\necho sunny\r\n", text)
+        a.send("/exit\r")
+        self.assertEqual(a.wait(), 0)
+        await b.expect("went away")
+        b.send("/exit\r")
+        self.assertEqual(b.wait(), 0)
 
     async def test_a_broken_file_is_reported_and_exits(self) -> None:
         path = Path(self.dir.name) / "broken.py"
