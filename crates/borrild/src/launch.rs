@@ -56,6 +56,11 @@ pub struct DaemonOptions {
     pub db_password_file: Option<PathBuf>,
     /// What [`DaemonOptions::prepare`] resolved; `None` until it runs.
     pub prepared: Option<Prepared>,
+    /// Where the attach socket of a SQLite database goes: `None` for
+    /// [`attach::default_dir`](crate::attach::default_dir).
+    pub attach_dir: Option<PathBuf>,
+    /// Serve no attach socket, so no other process can join this one.
+    pub no_attach: bool,
 }
 
 /// The profile, config file and limits [`DaemonOptions::prepare`] resolved.
@@ -110,12 +115,14 @@ impl Default for DaemonOptions {
             confirm_allow_all: false,
             db_password_file: None,
             prepared: None,
+            attach_dir: None,
+            no_attach: false,
         }
     }
 }
 
 /// The usage line `borrild --help` prints.
-pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--coding-root DIR [--coding-sandbox] [--no-coding-instructions] [--coding-checkpoints DIR | --no-coding-checkpoints] [--coding-checkpoint-turns N] [--coding-checkpoint-max-mib N] [--coding-checkpoint-file-mib N]] [--sandbox-root DIR | --no-sandbox] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json] [--profile development|production] [--config FILE.toml] [--allow-uid UID]... [--confirm-allow-all] [--db-password-file FILE] [--max-steps-per-turn N|unlimited] [--max-turn-spend-usd USD|unlimited] [--daily-spend-per-user-usd USD|unlimited] [--max-subagent-depth N] [--max-concurrent-subagents N] [--max-turn-model-calls N|unlimited] [--wrap-up-warning-at FRACTION] [--wrap-up-allowance-usd USD] [--wrap-up-steps N] [--wrap-up-notice-amounts true|false]\n       borrild health [--socket PATH]\n       borrild upgrade [--db PATH|postgres://URL] [--config FILE] [--profile development|production] [--check]";
+pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--coding-root DIR [--coding-sandbox] [--no-coding-instructions] [--coding-checkpoints DIR | --no-coding-checkpoints] [--coding-checkpoint-turns N] [--coding-checkpoint-max-mib N] [--coding-checkpoint-file-mib N]] [--sandbox-root DIR | --no-sandbox] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json] [--profile development|production] [--config FILE.toml] [--allow-uid UID]... [--confirm-allow-all] [--db-password-file FILE] [--attach-dir DIR | --no-attach] [--max-steps-per-turn N|unlimited] [--max-turn-spend-usd USD|unlimited] [--daily-spend-per-user-usd USD|unlimited] [--max-subagent-depth N] [--max-concurrent-subagents N] [--max-turn-model-calls N|unlimited] [--wrap-up-warning-at FRACTION] [--wrap-up-allowance-usd USD] [--wrap-up-steps N] [--wrap-up-notice-amounts true|false]\n       borrild health [--socket PATH]\n       borrild upgrade [--db PATH|postgres://URL] [--config FILE] [--profile development|production] [--check]";
 
 impl DaemonOptions {
     /// Parses `borrild`'s flags, without the program name.
@@ -270,6 +277,13 @@ impl DaemonOptions {
                 }
                 "--confirm-allow-all" => {
                     opts.confirm_allow_all = true;
+                }
+                "--attach-dir" => {
+                    let dir = args.next().ok_or("--attach-dir requires a directory")?;
+                    opts.attach_dir = Some(PathBuf::from(dir));
+                }
+                "--no-attach" => {
+                    opts.no_attach = true;
                 }
                 flag if flag
                     .strip_prefix("--")
@@ -437,6 +451,8 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
         mut builtin_plugins,
         db_password_file,
         confirm_allow_all,
+        attach_dir,
+        no_attach,
         ..
     } = opts;
     daemon_cfg.wasm_limits.validate()?;
@@ -538,6 +554,15 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
     daemon_cfg.sandbox_root = builtin_plugins
         .sandbox_enabled
         .then(|| sandbox_root.clone());
+    if let StoreLocation::Sqlite(path) = &db
+        && !no_attach
+    {
+        let dir = match attach_dir {
+            Some(dir) => dir,
+            None => crate::attach::default_dir()?,
+        };
+        daemon_cfg.attach_socket = Some(crate::attach::socket_path_in(&dir, path)?);
+    }
 
     Ok(Launched {
         runtime,

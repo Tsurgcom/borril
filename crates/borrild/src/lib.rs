@@ -1,3 +1,4 @@
+pub mod attach;
 pub mod bridge;
 pub mod db;
 pub mod launch;
@@ -6,8 +7,10 @@ pub mod sys;
 mod wasm;
 pub mod wire;
 
-pub use db::{OpenStore, StoreLocation};
-pub use server::{DaemonConfig, DaemonState, EnvPolicy, serve_connection};
+pub use db::{DatabaseHeld, OpenStore, StoreLocation};
+pub use server::{
+    DaemonConfig, DaemonState, EnvPolicy, PeerRole, serve_connection, serve_connection_as,
+};
 pub use sys::{ExclusiveFileLock, acquire_db_lock, default_socket_path};
 
 use borril_plugins::{
@@ -414,6 +417,35 @@ fn start_sandbox_sweeper(sandbox: SandboxPlugin, every: Duration, stop: Cancella
     });
 }
 
+/// A running attach socket, stopped with [`stop_attach_socket`].
+pub struct AttachSocket {
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Starts the attach socket [`DaemonConfig::attach_socket`] names, if any, so other processes
+/// can join `state` as clients.
+///
+/// # Errors
+///
+/// Returns an error when the socket's directory is not private or the socket can't be bound.
+pub fn serve_attach_socket(state: &Arc<DaemonState>) -> std::io::Result<Option<AttachSocket>> {
+    let Some(socket) = state.config.attach_socket.clone() else {
+        return Ok(None);
+    };
+    let stop = CancellationToken::new();
+    let task = attach::serve(state.clone(), &socket, stop.clone())?;
+    Ok(Some(AttachSocket { stop, task }))
+}
+
+/// Stops an attach socket: attached clients are disconnected and the socket file removed.
+pub async fn stop_attach_socket(attach: Option<AttachSocket>) {
+    if let Some(attach) = attach {
+        attach.stop.cancel();
+        let _ = attach.task.await;
+    }
+}
+
 pub async fn run_daemon(
     runtime: BorrilRuntime,
     socket_path: impl AsRef<Path>,
@@ -464,6 +496,7 @@ pub async fn run_daemon_with_config(
     state.load_configured_wasm_plugins().await?;
     state.install_hook_router().await;
     server::spawn_proactive_forwarder(&state);
+    let attach = serve_attach_socket(&state)?;
 
     let conn_shutdown = CancellationToken::new();
     let conn_sem = Arc::new(Semaphore::new(max_conns));
@@ -505,6 +538,7 @@ pub async fn run_daemon_with_config(
 
     drop(listener);
     let _ = std::fs::remove_file(&socket_path);
+    stop_attach_socket(attach).await;
 
     let _ = runtime.shutdown_with_timeout(Duration::from_secs(5)).await;
 
@@ -541,9 +575,11 @@ where
     state.load_configured_wasm_plugins().await?;
     state.install_hook_router().await;
     server::spawn_proactive_forwarder(&state);
+    let attach = serve_attach_socket(&state)?;
 
     let conn_shutdown = shutdown.child_token();
     serve_connection(reader, writer, state.clone(), conn_shutdown).await;
+    stop_attach_socket(attach).await;
 
     let _ = runtime.shutdown_with_timeout(Duration::from_secs(5)).await;
     state.daemon_shutdown.cancel();

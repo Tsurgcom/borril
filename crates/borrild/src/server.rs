@@ -173,6 +173,9 @@ pub struct DaemonConfig {
     /// Directory of the built-in sandbox's workspaces, which `sandbox.workspace` reports.
     /// `None` when the daemon offers no sandbox.
     pub sandbox_root: Option<std::path::PathBuf>,
+    /// The attach socket to serve beside the host's connection, so other processes can join
+    /// the agents of the database this daemon holds. `None` serves none.
+    pub attach_socket: Option<std::path::PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -186,6 +189,7 @@ impl Default for DaemonConfig {
             wasm_plugins: Vec::new(),
             wasm_limits: borril_plugins::WasmLimits::default(),
             sandbox_root: None,
+            attach_socket: None,
         }
     }
 }
@@ -568,25 +572,89 @@ impl DaemonState {
     }
 }
 
+/// What a connection may do, from reading to registering the agent's tools.
+///
+/// A listener caps the role its connections can take: the attach socket of a process that
+/// holds a database accepts clients and observers, never a second host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PeerRole {
+    /// Reads state, history and events, and changes nothing.
+    Observer,
+    /// Talks to agents the host registered: sends, steers and cancels, answers approvals,
+    /// undoes and redoes, switches the model and permission mode and runs commands. It can't
+    /// register or replace tools, templates, plugins, hooks or configuration.
+    Client,
+    /// Registers the agents, their tools and hooks, and serves the tools' calls.
+    Host,
+}
+
+impl PeerRole {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            2 => Self::Host,
+            1 => Self::Client,
+            _ => Self::Observer,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Observer => "observer",
+            Self::Client => "client",
+            Self::Host => "host",
+        }
+    }
+}
+
 struct ConnSession {
     conn_id: u64,
     hello_done: AtomicBool,
-    is_observer: AtomicBool,
+    role: std::sync::atomic::AtomicU8,
+    ceiling: PeerRole,
+    label: StdMutex<Option<String>>,
+    rich_events: AtomicBool,
     ordered_requests: AtomicBool,
 }
 
 impl ConnSession {
-    fn new(conn_id: u64) -> Self {
+    fn new(conn_id: u64, ceiling: PeerRole) -> Self {
         Self {
             conn_id,
             hello_done: AtomicBool::new(false),
-            is_observer: AtomicBool::new(true),
+            role: std::sync::atomic::AtomicU8::new(PeerRole::Observer as u8),
+            ceiling,
+            label: StdMutex::new(None),
+            rich_events: AtomicBool::new(false),
             ordered_requests: AtomicBool::new(false),
+        }
+    }
+
+    fn role(&self) -> PeerRole {
+        PeerRole::from_u8(self.role.load(Ordering::Acquire))
+    }
+
+    fn set_role(&self, role: PeerRole) {
+        self.role.store(role as u8, Ordering::Release);
+    }
+
+    fn answered_by(&self) -> Option<String> {
+        let label = self.label.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match (label, self.role()) {
+            (Some(label), _) => Some(label),
+            (None, PeerRole::Client) => Some(format!("client {}", self.conn_id)),
+            (None, _) => None,
         }
     }
 }
 
 enum PostReplyForward {
+    Watch {
+        conn_id: u64,
+        watch_id: String,
+        instance_id: String,
+        fanout_rx: broadcast::Receiver<FanoutEvent>,
+        cancel: CancellationToken,
+    },
     Live {
         conn_id: u64,
         stream_id: Option<String>,
@@ -664,10 +732,27 @@ async fn write_frame_safe<W: AsyncWrite + Unpin>(
 }
 
 pub async fn serve_connection<R, W>(
+    reader: R,
+    writer: W,
+    state: Arc<DaemonState>,
+    conn_shutdown: CancellationToken,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_connection_as(reader, writer, state, conn_shutdown, PeerRole::Host).await;
+}
+
+/// Serves one connection whose `host.hello` may take any role up to `ceiling`.
+///
+/// The attach socket serves its connections with [`PeerRole::Client`], so a peer there can
+/// talk to the agents but never register tools or take over as host.
+pub async fn serve_connection_as<R, W>(
     mut reader: R,
     mut writer: W,
     state: Arc<DaemonState>,
     conn_shutdown: CancellationToken,
+    ceiling: PeerRole,
 ) where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -762,7 +847,7 @@ pub async fn serve_connection<R, W>(
 
     let req_tasks = TaskTracker::new();
     let peer_closed = CancellationToken::new();
-    let session = Arc::new(ConnSession::new(conn_id));
+    let session = Arc::new(ConnSession::new(conn_id, ceiling));
     let max_inflight = state.config.max_inflight_requests_per_conn.max(1);
     let req_sem = Arc::new(Semaphore::new(max_inflight));
     let body_timeout = Some(state.config.frame_body_timeout);
@@ -974,6 +1059,11 @@ fn is_observer_allowed_method(method: &str) -> bool {
             | "instance.events_since"
             | "instance.subscribe"
             | "instance.unsubscribe"
+            | "instance.watch"
+            | "instance.permission_mode"
+            | "instance.permission_rules"
+            | "instance.model"
+            | "instance.checkpoints"
             | "trace.query"
             | "metrics.summary"
             | "artifact.get"
@@ -984,6 +1074,58 @@ fn is_observer_allowed_method(method: &str) -> bool {
             | "command.list"
             | "user.daily_spend"
     )
+}
+
+fn is_client_allowed_method(method: &str) -> bool {
+    is_observer_allowed_method(method)
+        || matches!(
+            method,
+            "instance.prewarm"
+                | "instance.dispatch"
+                | "instance.steer"
+                | "instance.cancel"
+                | "instance.resume"
+                | "instance.edit"
+                | "instance.undo"
+                | "instance.redo"
+                | "instance.restore_files"
+                | "instance.compact"
+                | "instance.export"
+                | "instance.switch_model"
+                | "instance.set_reasoning_effort"
+                | "instance.reset_model"
+                | "instance.set_permission_mode"
+                | "instance.suggest_rule"
+                | "instance.add_permission_rule"
+                | "command.invoke"
+                | "subagent.answer"
+        )
+}
+
+fn role_allows(role: PeerRole, method: &str, params: &Value) -> Result<(), RpcError> {
+    let allowed = match role {
+        PeerRole::Host => true,
+        PeerRole::Client => {
+            is_client_allowed_method(method)
+                && (method != "instance.add_permission_rule"
+                    || params.get("scope").and_then(Value::as_str) == Some("conversation"))
+        }
+        PeerRole::Observer => is_observer_allowed_method(method),
+    };
+    if allowed {
+        return Ok(());
+    }
+    Err(RpcError::validation(format!(
+        "method '{method}' is not permitted on a '{}' connection{}",
+        role.as_str(),
+        match role {
+            PeerRole::Observer => " (read-only)",
+            PeerRole::Client =>
+                "; only the host that registered the agent can change its tools, templates, \
+                 plugins, hooks or configuration",
+            PeerRole::Host => "",
+        }
+    )))
 }
 
 fn handle_notification(state: &DaemonState, conn_id: u64, method: &str, params: Value) {
@@ -1015,13 +1157,8 @@ async fn handle_request(
         );
     }
 
-    if session.is_observer.load(Ordering::Acquire) && !is_observer_allowed_method(method) {
-        return (
-            Err(RpcError::validation(format!(
-                "method '{method}' is not permitted on a read-only 'observer' connection"
-            ))),
-            None,
-        );
+    if let Err(refused) = role_allows(session.role(), method, &params) {
+        return (Err(refused), None);
     }
 
     let conn_id = session.conn_id;
@@ -1053,7 +1190,8 @@ async fn handle_request(
         "instance.dispatch" => handle_dispatch(state, conn_id, params).await,
         "instance.steer" => (handle_steer(state, params).await, None),
         "instance.cancel" => (handle_cancel(state, params).await, None),
-        "instance.resume" => handle_resume(state, conn_id, params).await,
+        "instance.resume" => handle_resume(state, session, params).await,
+        "instance.watch" => handle_watch(state, session, params).await,
         "instance.subscribe" => handle_subscribe(state, conn_id, params).await,
         "instance.unsubscribe" => (handle_unsubscribe(state, conn_id, params).await, None),
         "instance.fork" => (handle_fork(state, params).await, None),
@@ -1134,6 +1272,8 @@ struct HelloParams {
     #[serde(default)]
     role: Option<String>,
     #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
     observer: Option<bool>,
     #[serde(default)]
     takeover: bool,
@@ -1165,8 +1305,31 @@ async fn handle_hello(
         (None, Some(false)) | (None, None) => "host",
     };
 
-    let role = match effective_role {
-        "host" => {
+    let requested = match effective_role {
+        "host" => PeerRole::Host,
+        "client" => PeerRole::Client,
+        "observer" => PeerRole::Observer,
+        other => {
+            return Err(RpcError::invalid_params(format!(
+                "unknown role '{other}' (expected 'host', 'client' or 'observer')"
+            )));
+        }
+    };
+    if requested > session.ceiling {
+        return Err(RpcError::unauthorized(format!(
+            "this connection can't be a '{}': the process that holds the database is the \
+             host, and its attach socket takes 'client' or 'observer' connections",
+            requested.as_str()
+        )));
+    }
+    let rich_events = crate::wire::version_at_least(&negotiated, "0.13");
+    if requested == PeerRole::Client && !rich_events {
+        return Err(RpcError::invalid_params(
+            "the 'client' role needs protocol 0.13 or later",
+        ));
+    }
+    let role = match requested {
+        PeerRole::Host => {
             let rewinds =
                 accepted_proactive_cursors(state, p.proactive_cursors, p.event_log.as_deref())
                     .await?;
@@ -1191,19 +1354,17 @@ async fn handle_hello(
             if !deliveries.is_empty() {
                 state.proactive_wake.notify_one();
             }
-            session.is_observer.store(false, Ordering::Release);
-            "host"
+            PeerRole::Host
         }
-        "observer" => {
-            session.is_observer.store(true, Ordering::Release);
-            "observer"
-        }
-        other => {
-            return Err(RpcError::invalid_params(format!(
-                "unknown role '{other}' (expected 'host' or 'observer')"
-            )));
-        }
+        other => other,
     };
+    session.set_role(role);
+    session.rich_events.store(rich_events, Ordering::Release);
+    *session.label.lock().unwrap_or_else(|e| e.into_inner()) = p
+        .label
+        .map(|label| label.chars().filter(|c| !c.is_control()).take(80).collect())
+        .filter(|label: &String| !label.trim().is_empty());
+    let role = role.as_str();
 
     session
         .ordered_requests
@@ -1211,6 +1372,9 @@ async fn handle_hello(
     let mut opt_out: HashSet<String> = p.capabilities.opt_out_notifications.into_iter().collect();
     if !crate::wire::version_at_least(&negotiated, "0.8") {
         opt_out.extend(NOTIFICATIONS_SINCE_0_8.iter().map(|m| m.to_string()));
+    }
+    if !rich_events {
+        opt_out.extend(NOTIFICATIONS_SINCE_0_13.iter().map(|m| m.to_string()));
     }
     if !opt_out.is_empty() {
         state
@@ -1243,6 +1407,8 @@ async fn handle_hello(
             "schedules": true,
             "proactive": true,
             "subagents": true,
+            "watch": rich_events,
+            "roles": ["host", "client", "observer"],
         },
     }))
 }
@@ -4154,9 +4320,11 @@ impl WireResumeDecision {
 
 async fn handle_resume(
     state: &Arc<DaemonState>,
-    conn_id: u64,
+    session: &ConnSession,
     params: Value,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
+    let conn_id = session.conn_id;
+    let by = session.answered_by();
     let p: ResumeParams = match serde_json::from_value(params) {
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e.to_string())), None),
@@ -4182,14 +4350,26 @@ async fn handle_resume(
 
     let fanout_rx = state.follow(&id).await;
 
-    let resumed = match plan_mode {
-        Some(mode) => {
+    let resumed = match (plan_mode, by) {
+        (Some(mode), Some(by)) => {
+            state
+                .runtime
+                .approve_plan_as(&id, p.interaction_id, mode, by)
+                .await
+        }
+        (Some(mode), None) => {
             state
                 .runtime
                 .approve_plan(&id, p.interaction_id, mode)
                 .await
         }
-        None => {
+        (None, Some(by)) => {
+            state
+                .runtime
+                .resume_as(&id, p.interaction_id, decision, by)
+                .await
+        }
+        (None, None) => {
             state
                 .runtime
                 .resume_with_meta(&id, p.interaction_id, decision)
@@ -4317,6 +4497,62 @@ async fn handle_unsubscribe(
         false
     };
     Ok(json!({ "ok": true, "removed": removed }))
+}
+
+#[derive(Deserialize)]
+struct WatchParams {
+    instance_id: String,
+}
+
+async fn handle_watch(
+    state: &Arc<DaemonState>,
+    session: &ConnSession,
+    params: Value,
+) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
+    if !session.rich_events.load(Ordering::Acquire) {
+        return (
+            Err(RpcError::invalid_params(
+                "instance.watch needs protocol 0.13 or later",
+            )),
+            None,
+        );
+    }
+    let p: WatchParams = match serde_json::from_value(params) {
+        Ok(v) => v,
+        Err(e) => return (Err(RpcError::invalid_params(e.to_string())), None),
+    };
+    let id = match parse_instance_id(&p.instance_id) {
+        Ok(v) => v,
+        Err(e) => return (Err(RpcError::invalid_params(e)), None),
+    };
+    let fanout_rx = state.follow(&id).await;
+    let info = state.runtime.inspect(&id).await.ok().flatten();
+    let watch_id = format!("watch_{}", Uuid::new_v4().simple());
+    let cancel = CancellationToken::new();
+    state
+        .subscriptions
+        .write()
+        .await
+        .insert(watch_id.clone(), (session.conn_id, cancel.clone()));
+    let reply = json!({
+        "watch_id": watch_id,
+        "instance_id": id.canonical(),
+        "latest_seq": info.as_ref().map_or(0, |i| i.latest_event_seq),
+        "active_turn_id": info
+            .as_ref()
+            .and_then(|i| i.active_turn.as_ref().map(|t| t.turn_id.clone())),
+        "suspended_interaction": info.as_ref().and_then(|i| i.suspended_interaction.clone()),
+    });
+    (
+        Ok(reply),
+        Some(PostReplyForward::Watch {
+            conn_id: session.conn_id,
+            watch_id,
+            instance_id: id.canonical(),
+            fanout_rx,
+            cancel,
+        }),
+    )
 }
 
 #[derive(Deserialize)]
@@ -5013,6 +5249,24 @@ fn spawn_event_forwarder(
     let tasks = state.tasks.clone();
     tasks.spawn(async move {
         match fwd {
+            PostReplyForward::Watch {
+                conn_id,
+                watch_id,
+                instance_id,
+                fanout_rx,
+                cancel,
+            } => {
+                forward_rich_events(
+                    &state,
+                    conn_id,
+                    &watch_id,
+                    &instance_id,
+                    fanout_rx,
+                    forwarding_cancelled(&conn_shutdown, &peer_closed, Some(&cancel)),
+                )
+                .await;
+                state.subscriptions.write().await.remove(&watch_id);
+            }
             PostReplyForward::ReplayTerminal {
                 conn_id,
                 stream_id,
@@ -5475,6 +5729,46 @@ async fn forward_fanout_to_peer(
     }
 }
 
+async fn forward_rich_events(
+    state: &DaemonState,
+    conn_id: u64,
+    watch_id: &str,
+    instance_id: &str,
+    mut fanout_rx: broadcast::Receiver<FanoutEvent>,
+    cancelled: impl std::future::Future<Output = ()>,
+) {
+    tokio::pin!(cancelled);
+    loop {
+        let event = tokio::select! {
+            biased;
+            () = &mut cancelled => return,
+            received = fanout_rx.recv() => match received {
+                Ok(FanoutEvent::Rich { event, .. }) => event,
+                Ok(FanoutEvent::StreamLost { .. }) | Err(broadcast::error::RecvError::Closed) => {
+                    return;
+                }
+                Ok(_) => continue,
+                Err(broadcast::error::RecvError::Lagged(missed)) => AgentEvent::Gap {
+                    missed,
+                    channel: borril_runtime::GapChannel::Events,
+                },
+            },
+        };
+        let payload = json!({
+            "instance_id": instance_id,
+            "watch_id": watch_id,
+            "event": event,
+        });
+        if !state
+            .hub
+            .notify_peer_reliable(conn_id, "agent.event", payload)
+            .await
+        {
+            return;
+        }
+    }
+}
+
 async fn forwarding_cancelled(
     conn_shutdown: &CancellationToken,
     peer_closed: &CancellationToken,
@@ -5741,6 +6035,8 @@ fn format_agent_event(
     payload["stream_seq"] = json!(stream_seq);
     Some((method, payload, delivery))
 }
+
+const NOTIFICATIONS_SINCE_0_13: &[&str] = &["agent.event"];
 
 const NOTIFICATIONS_SINCE_0_8: &[&str] = &[
     "tool.args_delta",
@@ -6441,9 +6737,9 @@ mod tests {
     use borril_runtime::{OutputHygiene, SqliteStore};
 
     fn host_session(conn_id: u64) -> ConnSession {
-        let session = ConnSession::new(conn_id);
+        let session = ConnSession::new(conn_id, PeerRole::Host);
         session.hello_done.store(true, Ordering::Release);
-        session.is_observer.store(false, Ordering::Release);
+        session.set_role(PeerRole::Host);
         session
     }
 

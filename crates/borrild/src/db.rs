@@ -19,6 +19,26 @@ pub enum StoreLocation {
     Postgres(String),
 }
 
+/// Another process holds the lock of the SQLite database at `path`.
+///
+/// [`StoreLocation::open`] and [`launch`](crate::launch::launch) fail with this error, so a
+/// caller can attach to the holder instead.
+#[derive(Debug)]
+pub struct DatabaseHeld {
+    /// The database file.
+    pub path: PathBuf,
+    /// The lock error.
+    pub source: std::io::Error,
+}
+
+impl fmt::Display for DatabaseHeld {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.source)
+    }
+}
+
+impl std::error::Error for DatabaseHeld {}
+
 /// A store opened by [`StoreLocation::open`], holding the daemon's exclusive claim on it.
 pub struct OpenStore {
     /// The opened store.
@@ -169,7 +189,16 @@ impl StoreLocation {
                 _owner: None,
             }),
             Self::Sqlite(path) => {
-                let lock = acquire_db_lock(path)?;
+                let lock = acquire_db_lock(path).map_err(|source| {
+                    if source.kind() == std::io::ErrorKind::AddrInUse {
+                        Box::new(DatabaseHeld {
+                            path: path.clone(),
+                            source,
+                        }) as Box<dyn std::error::Error>
+                    } else {
+                        Box::new(source)
+                    }
+                })?;
                 Ok(OpenStore {
                     store: Arc::new(SqliteStore::open_file_with_options(
                         path,
