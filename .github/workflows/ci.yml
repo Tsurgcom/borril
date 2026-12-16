@@ -48,17 +48,17 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
       - name: Setup uv
         uses: astral-sh/setup-uv@v10.4.2
         with:
           version: "0.12.5"
           enable-cache: true
           cache-dependency-glob: sdk/python/uv.lock
+
+      - name: Setup Python 3.12 and 3.10
+        run: |
+          uv python install 3.12 3.10
+          dirname "$(uv python find 3.12)" >> "$GITHUB_PATH"
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
