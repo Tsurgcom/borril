@@ -8,7 +8,7 @@ use borril_kernel::{PendingInteraction, ResumeDecision, RuleScope, TurnOutcome};
 use borril_runtime::{
     AgentEvent, BorrilRuntime, CheckpointError, CheckpointTarget, CommandInfo, CommandKind,
     CommandOutcome, FileChangeKind, RestorePlan, RestoreRequest, RuntimeError, Session,
-    SessionInput, TurnStream,
+    SessionInput, SkipReason, TurnStream,
 };
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
@@ -479,6 +479,7 @@ pub fn restore_plan_lines(plan: &RestorePlan) -> Vec<(String, bool)> {
         };
         lines.push((format!("    {mark} {}", clean_line(&change.path)), false));
     }
+    lines.extend(skipped_lines(plan).into_iter().map(|l| (l, true)));
     if !plan.conflicts.is_empty() {
         lines.push((
             format!(
@@ -492,6 +493,22 @@ pub fn restore_plan_lines(plan: &RestorePlan) -> Vec<(String, bool)> {
         }
     }
     lines
+}
+
+/// Describes the paths a restore leaves as they are, such as nested repositories.
+pub fn skipped_lines(plan: &RestorePlan) -> Vec<String> {
+    plan.skipped
+        .iter()
+        .map(|s| {
+            let why = match s.reason {
+                SkipReason::NestedRepository => {
+                    "a nested git repository; its files are not checkpointed"
+                }
+                SkipReason::TooLarge => "too large to checkpoint",
+            };
+            format!("  ⚠ not restored: {} ({why})", clean_line(&s.path))
+        })
+        .collect()
 }
 
 /// The question asked before files are restored.
@@ -1324,6 +1341,11 @@ impl<W: Write> Ui<W> {
                 }
                 self.mode = Mode::ConfirmRestore(plan);
             }
+            Done::RestorePlan(Ok(plan)) if !plan.skipped.is_empty() => {
+                for line in skipped_lines(&plan) {
+                    self.say(line, Tone::Notice);
+                }
+            }
             Done::RestorePlan(Ok(_))
             | Done::RestorePlan(Err(RuntimeError::Checkpoint(CheckpointError::NotFound(_)))) => {}
             Done::RestorePlan(Err(e)) => self.say(
@@ -1610,6 +1632,7 @@ mod tests {
                 })
                 .collect(),
             conflicts: conflicts.iter().map(|p| (*p).into()).collect(),
+            skipped: Vec::new(),
             applied: false,
         }
     }
@@ -1648,6 +1671,22 @@ mod tests {
         assert!(restore_prompt(&conflicted).contains("[a]ll / [N]o"));
         assert!(!restore_answer(&conflicted, "y"));
         assert!(restore_answer(&conflicted, "all"));
+
+        let mut nested = plan(&[("a.rs", FileChangeKind::Modify)], &[]);
+        nested.skipped.push(borril_runtime::SkippedPath {
+            path: "vendor/lib".into(),
+            reason: borril_runtime::SkipReason::NestedRepository,
+        });
+        let lines = restore_plan_lines(&nested);
+        assert_eq!(
+            lines[2],
+            (
+                "  ⚠ not restored: vendor/lib (a nested git repository; its files are not \
+                 checkpointed)"
+                    .to_string(),
+                true
+            )
+        );
     }
 
     #[test]

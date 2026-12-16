@@ -129,6 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = launched.db;
     let sandbox_root = launched.sandbox_root;
     let temporary_sandbox = launched.temporary_sandbox;
+    let temporary_checkpoints = launched.temporary_checkpoints;
     let env_providers = launched.env_providers;
     let profile = launched.prepared.profile.as_str();
     let profile_source = launched.prepared.profile_source;
@@ -175,6 +176,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if temporary_sandbox {
             let _ = std::fs::remove_dir_all(&sandbox_root);
         }
+        if let Some(dir) = &temporary_checkpoints {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         served?;
     } else {
         let resolved_socket = match socket_path {
@@ -194,6 +198,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             borrild::run_daemon_with_config(runtime, &resolved_socket, daemon_cfg, shutdown).await;
         if temporary_sandbox {
             let _ = std::fs::remove_dir_all(&sandbox_root);
+        }
+        if let Some(dir) = &temporary_checkpoints {
+            let _ = std::fs::remove_dir_all(dir);
         }
         served?;
     }

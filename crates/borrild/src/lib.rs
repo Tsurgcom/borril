@@ -61,6 +61,17 @@ pub struct BuiltinPlugins {
     /// with a coding root and no `--coding-checkpoints`, it uses a directory next to a SQLite
     /// database, or a temporary one for an in-memory database.
     pub coding_checkpoints: Option<PathBuf>,
+    /// Whether `coding` keeps no file checkpoints, even with a default location.
+    pub coding_checkpoints_off: bool,
+    /// How many of the latest turns that changed files keep checkpoints, or `None` for the
+    /// plugin's default.
+    pub coding_checkpoint_turns: Option<usize>,
+    /// Roughly how many bytes one project's checkpoints may take, or `None` for the default.
+    pub coding_checkpoint_bytes: Option<u64>,
+    /// The size above which a file is left out of snapshots, or `None` for the default.
+    pub coding_checkpoint_file_bytes: Option<u64>,
+    /// Paths never snapshotted or restored, such as the database and its sidecar files.
+    pub coding_checkpoint_exclude: Vec<PathBuf>,
 }
 
 const MIB: u64 = 1 << 20;
@@ -86,6 +97,11 @@ impl BuiltinPlugins {
             coding_root: None,
             coding_sandbox: false,
             coding_checkpoints: None,
+            coding_checkpoints_off: false,
+            coding_checkpoint_turns: None,
+            coding_checkpoint_bytes: None,
+            coding_checkpoint_file_bytes: None,
+            coding_checkpoint_exclude: Vec::new(),
         }
     }
 
@@ -112,6 +128,24 @@ impl BuiltinPlugins {
         }
         if flag == "--coding-sandbox" {
             self.coding_sandbox = true;
+            return Ok(true);
+        }
+        if flag == "--no-coding-checkpoints" {
+            self.coding_checkpoints_off = true;
+            return Ok(true);
+        }
+        if let Some(kind) = flag.strip_prefix("--coding-checkpoint-") {
+            let raw = value().ok_or_else(|| format!("{flag} requires an argument"))?;
+            let number =
+                raw.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                    format!("{flag} requires a positive whole number, got '{raw}'")
+                })?;
+            match kind {
+                "turns" => self.coding_checkpoint_turns = usize::try_from(number).ok(),
+                "max-mib" => self.coding_checkpoint_bytes = Some(number.saturating_mul(MIB)),
+                "file-mib" => self.coding_checkpoint_file_bytes = Some(number.saturating_mul(MIB)),
+                _ => return Ok(false),
+            }
             return Ok(true);
         }
         if flag == "--coding-checkpoints" {
@@ -281,8 +315,25 @@ pub async fn register_builtin_plugins(
                     .network(plugins.sandbox_network),
             );
         }
-        if let Some(dir) = &plugins.coding_checkpoints {
-            coding = coding.checkpoints(Checkpoints::new(dir));
+        if let Some(dir) = plugins
+            .coding_checkpoints
+            .as_ref()
+            .filter(|_| !plugins.coding_checkpoints_off)
+        {
+            let mut checkpoints = Checkpoints::new(dir);
+            if let Some(turns) = plugins.coding_checkpoint_turns {
+                checkpoints = checkpoints.max_turns(turns);
+            }
+            if let Some(bytes) = plugins.coding_checkpoint_bytes {
+                checkpoints = checkpoints.max_bytes(bytes);
+            }
+            if let Some(bytes) = plugins.coding_checkpoint_file_bytes {
+                checkpoints = checkpoints.max_file_bytes(bytes);
+            }
+            for path in &plugins.coding_checkpoint_exclude {
+                checkpoints = checkpoints.exclude(path);
+            }
+            coding = coding.checkpoints(checkpoints);
         }
         runtime.register_plugin(coding).await?;
     }

@@ -115,7 +115,7 @@ impl Default for DaemonOptions {
 }
 
 /// The usage line `borrild --help` prints.
-pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--coding-root DIR [--coding-sandbox] [--coding-checkpoints DIR]] [--sandbox-root DIR | --no-sandbox] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json] [--profile development|production] [--config FILE.toml] [--allow-uid UID]... [--confirm-allow-all] [--db-password-file FILE] [--max-steps-per-turn N|unlimited] [--max-turn-spend-usd USD|unlimited] [--daily-spend-per-user-usd USD|unlimited] [--max-subagent-depth N] [--max-concurrent-subagents N] [--max-turn-model-calls N|unlimited] [--wrap-up-warning-at FRACTION] [--wrap-up-allowance-usd USD] [--wrap-up-steps N] [--wrap-up-notice-amounts true|false]\n       borrild health [--socket PATH]\n       borrild upgrade [--db PATH|postgres://URL] [--config FILE] [--profile development|production] [--check]";
+pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--coding-root DIR [--coding-sandbox] [--coding-checkpoints DIR | --no-coding-checkpoints] [--coding-checkpoint-turns N] [--coding-checkpoint-max-mib N] [--coding-checkpoint-file-mib N]] [--sandbox-root DIR | --no-sandbox] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json] [--profile development|production] [--config FILE.toml] [--allow-uid UID]... [--confirm-allow-all] [--db-password-file FILE] [--max-steps-per-turn N|unlimited] [--max-turn-spend-usd USD|unlimited] [--daily-spend-per-user-usd USD|unlimited] [--max-subagent-depth N] [--max-concurrent-subagents N] [--max-turn-model-calls N|unlimited] [--wrap-up-warning-at FRACTION] [--wrap-up-allowance-usd USD] [--wrap-up-steps N] [--wrap-up-notice-amounts true|false]\n       borrild health [--socket PATH]\n       borrild upgrade [--db PATH|postgres://URL] [--config FILE] [--profile development|production] [--check]";
 
 impl DaemonOptions {
     /// Parses `borrild`'s flags, without the program name.
@@ -409,6 +409,8 @@ pub struct Launched {
     pub sandbox_root: PathBuf,
     /// Whether `sandbox_root` is temporary and should be removed on exit.
     pub temporary_sandbox: bool,
+    /// A checkpoint directory made for an in-memory database, to remove on exit.
+    pub temporary_checkpoints: Option<PathBuf>,
     /// Providers registered because their credentials are in the environment.
     pub env_providers: Vec<String>,
     /// Keeps the store's file lock for as long as it is held.
@@ -513,8 +515,18 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
         None => db.default_sandbox_root()?,
     };
     builtin_plugins.sandbox_root = sandbox_root.clone();
-    if builtin_plugins.coding_root.is_some() && builtin_plugins.coding_checkpoints.is_none() {
+    let mut temporary_checkpoints = None;
+    if builtin_plugins.coding_root.is_some()
+        && builtin_plugins.coding_checkpoints.is_none()
+        && !builtin_plugins.coding_checkpoints_off
+    {
         builtin_plugins.coding_checkpoints = db.default_checkpoints_dir();
+        if matches!(db, StoreLocation::Memory) {
+            temporary_checkpoints = builtin_plugins.coding_checkpoints.clone();
+        }
+    }
+    if let StoreLocation::Sqlite(path) = &db {
+        builtin_plugins.coding_checkpoint_exclude.push(path.clone());
     }
     crate::register_builtin_plugins(&runtime, &builtin_plugins).await?;
     if let Some(file) = &prepared.config_file {
@@ -532,6 +544,7 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
         db,
         sandbox_root,
         temporary_sandbox,
+        temporary_checkpoints,
         env_providers,
         store: opened,
         prepared,

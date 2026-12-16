@@ -344,3 +344,52 @@ async fn the_coding_plugin_is_registered_only_with_a_project_root() {
     with.shutdown().await;
     assert!(flags(&["--coding-root", "/nonexistent/project"]).is_err());
 }
+
+#[tokio::test]
+async fn checkpoint_flags_set_the_limits_and_can_turn_checkpoints_off() {
+    let base = std::env::temp_dir().join(format!("borril-cpflags-{}", uuid::Uuid::new_v4()));
+    let project = base.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let store = base.join("store");
+    let plugins = flags(&[
+        "--no-sandbox",
+        "--coding-root",
+        project.to_str().unwrap(),
+        "--coding-checkpoints",
+        store.to_str().unwrap(),
+        "--coding-checkpoint-turns",
+        "7",
+        "--coding-checkpoint-max-mib",
+        "64",
+        "--coding-checkpoint-file-mib",
+        "2",
+    ])
+    .unwrap();
+    assert_eq!(plugins.coding_checkpoint_turns, Some(7));
+    assert_eq!(plugins.coding_checkpoint_bytes, Some(64 << 20));
+    assert_eq!(plugins.coding_checkpoint_file_bytes, Some(2 << 20));
+    assert!(flags(&["--coding-checkpoint-turns", "0"]).is_err());
+
+    let mut off = plugins.clone();
+    off.coding_checkpoints_off = true;
+    for (plugins, kept) in [(plugins, true), (off, false)] {
+        let rt = BorrilRuntime::builder().build().await.unwrap();
+        borrild::register_builtin_plugins(&rt, &plugins)
+            .await
+            .unwrap();
+        let coding = rt
+            .list_plugins()
+            .await
+            .into_iter()
+            .find(|p| p.name == "coding")
+            .unwrap();
+        assert_eq!(coding.hooks, kept);
+        rt.shutdown().await;
+    }
+    assert!(
+        flags(&["--no-coding-checkpoints"])
+            .unwrap()
+            .coding_checkpoints_off
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

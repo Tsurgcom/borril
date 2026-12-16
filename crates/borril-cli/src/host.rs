@@ -203,6 +203,9 @@ pub async fn serve_host<R, W>(
     if launched.temporary_sandbox {
         let _ = std::fs::remove_dir_all(&launched.sandbox_root);
     }
+    if let Some(dir) = &launched.temporary_checkpoints {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     drop(launched.store);
 }
 
