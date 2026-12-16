@@ -1,0 +1,14 @@
+# Deployment config for the compose example, mounted at /etc/borril/borril.toml.
+# Every key is documented in crates/borrild/borril.example.toml.
+profile = "production"
+
+[daemon]
+# The password is appended from the Docker secret, so it stays out of this file,
+# the environment and the process list.
+db = "postgres://borril@postgres:5432/borril"
+db_password_file = "/run/secrets/postgres_password"
+socket = "/run/borril/borril.sock"
+# No bwrap in the image: Docker's default seccomp profile blocks the user namespaces it needs.
+sandbox = false
+log_format = "json"
+log_level = "warn,borrild=info"

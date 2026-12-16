@@ -1,0 +1,59 @@
+# borrild as a system service, in the production profile.
+#   install -m 0644 borrild.service /etc/systemd/system/
+#   install -m 0640 borrild.env.example /etc/borril/borrild.env   # then edit
+#   install -m 0640 -g borril borril.toml /etc/borril/borril.toml
+#   systemctl daemon-reload && systemctl enable --now borrild
+# Host apps connect to /run/borril/borril.sock and must run as the borril user:
+# borrild only accepts socket peers with its own UID.
+
+[Unit]
+Description=Borril agent daemon
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=no
+User=borril
+Group=borril
+EnvironmentFile=-/etc/borril/borrild.env
+Environment=BORRIL_PROFILE=production
+Environment=BORRIL_CONFIG=/etc/borril/borril.toml
+StateDirectory=borril borril/sandbox
+StateDirectoryMode=0700
+RuntimeDirectory=borril
+RuntimeDirectoryMode=0700
+ConfigurationDirectory=borril
+ExecStart=/usr/local/bin/borrild --profile production --config /etc/borril/borril.toml
+ExecStartPost=/bin/sh -c 'for i in $(seq 50); do /usr/local/bin/borrild health --socket /run/borril/borril.sock && exit 0; sleep 0.2; done; exit 1'
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+LimitNOFILE=65536
+# bwrap needs unprivileged user namespaces: keep RestrictNamespaces and
+# PrivateUsers off, and leave MemoryDenyWriteExecute off for the WebAssembly JIT.
+
+[Install]
+WantedBy=multi-user.target

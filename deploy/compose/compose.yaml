@@ -1,0 +1,125 @@
+# Borril example stack: Postgres, borrild and a sample host app sharing a Unix socket.
+#   cp .env.example .env
+#   mkdir -p secrets && openssl rand -hex 24 > secrets/postgres_password
+#   chmod 0444 secrets/postgres_password   # bind-mounted: borrild (65532) and postgres read it
+#   docker compose -p borril-deploy up -d --build
+# Offline smoke test with a mock model server instead of a real provider:
+#   docker compose -p borril-deploy --profile test up -d --build
+# Image build context is the repository root.
+#
+# borrild and app both run as UID/GID 65532. borrild only accepts socket peers with
+# its own UID, binds the socket 0600 and needs its parent directory owned by that UID;
+# the borril-run volume is initialised from the image's /run/borril, owned by 65532.
+
+name: borril-deploy
+
+x-borrild-image: &borrild-image
+  image: ${BORRILD_IMAGE:-borril/borrild:dev}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: borril
+      POSTGRES_DB: borril
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      - borril-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U borril -d borril"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  borrild:
+    <<: *borrild-image
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile
+      args:
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-8}
+    environment:
+      BORRIL_PROFILE: production
+      BORRIL_CONFIG: /etc/borril/borril.toml
+      BORRIL_MODELS: ${BORRIL_MODELS:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes:
+      - ./borril.toml:/etc/borril/borril.toml:ro
+      - ./mock/models.mock.json:/etc/borril/models.mock.json:ro
+      - borril-data:/var/lib/borril
+      - borril-run:/run/borril
+    secrets:
+      - postgres_password
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/borrild", "health", "--socket", "/run/borril/borril.sock"]
+      interval: 5s
+      timeout: 3s
+      start_period: 10s
+      retries: 10
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  app:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/app/Dockerfile
+    image: borril/compose-sample-app:dev
+    user: "65532:65532"
+    environment:
+      BORRIL_SOCKET: /run/borril/borril.sock
+      BORRIL_MODEL: ${BORRIL_MODEL:-mock/canned}
+    volumes:
+      - borril-run:/run/borril
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/turn-ok"]
+      interval: 5s
+      timeout: 3s
+      start_period: 30s
+      retries: 12
+    depends_on:
+      borrild:
+        condition: service_healthy
+      mockllm:
+        condition: service_healthy
+        required: false
+    restart: on-failure
+
+  mockllm:
+    profiles: [test]
+    image: python:3.12-slim-bookworm
+    user: "65534:65534"
+    command: ["python", "/srv/mockllm.py"]
+    volumes:
+      - ./mock/mockllm.py:/srv/mockllm.py:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+
+volumes:
+  borril-pg:
+  borril-data:
+  borril-run:

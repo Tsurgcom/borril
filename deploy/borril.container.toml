@@ -1,0 +1,9 @@
+# Default config baked into the borrild image at /etc/borril/borril.toml.
+# Mount your own file over it; crates/borrild/borril.example.toml documents every key.
+# The database is left out on purpose: set [daemon] db or BORRIL_DB.
+profile = "production"
+
+[daemon]
+socket = "/run/borril/borril.sock"
+sandbox = false
+log_format = "json"

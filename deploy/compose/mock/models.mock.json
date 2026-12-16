@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "providers": {
+    "mock": {
+      "name": "Offline mock (test only)",
+      "api": "openai_chat",
+      "base_url": "http://mockllm:8080/v1",
+      "models": {
+        "canned": {
+          "name": "Canned reply",
+          "context_window": 32768,
+          "max_output_tokens": 1024,
+          "pricing": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0 },
+          "capabilities": { "tool_call": false }
+        }
+      }
+    }
+  }
+}

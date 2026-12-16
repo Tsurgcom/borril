@@ -1,0 +1,9 @@
+target
+**/target
+.git
+**/__pycache__
+**/.venv
+**/*.db
+**/*.db-*
+**/*.sqlite*
+deploy/compose/.env
