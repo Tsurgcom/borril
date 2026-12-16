@@ -26,6 +26,7 @@ pub struct FnTool<A> {
     deferred: bool,
     speculative_safe: bool,
     runs_in_plan_mode: bool,
+    sends_data: bool,
     rule_subject: Option<RuleSubject>,
     timeout: Option<std::time::Duration>,
     handler: Handler<A>,
@@ -42,6 +43,7 @@ impl<A> Clone for FnTool<A> {
             deferred: self.deferred,
             speculative_safe: self.speculative_safe,
             runs_in_plan_mode: self.runs_in_plan_mode,
+            sends_data: self.sends_data,
             rule_subject: self.rule_subject.clone(),
             timeout: self.timeout,
             handler: self.handler.clone(),
@@ -178,6 +180,7 @@ where
         deferred: false,
         speculative_safe: false,
         runs_in_plan_mode: false,
+        sends_data: false,
         rule_subject: None,
         timeout: None,
         handler,
@@ -257,6 +260,17 @@ impl<A> FnTool<A> {
         self
     }
 
+    /// Declares that a call can send data off the machine, such as a fetch, a search or a
+    /// call to a remote service.
+    ///
+    /// Once untrusted output has tainted the conversation, such a call needs approval like a
+    /// mutating one, and the permission mode decides who gives it, so text injected into
+    /// the context can't send what the agent read elsewhere to a place of its choosing.
+    pub fn sends_data(mut self) -> Self {
+        self.sends_data = true;
+        self
+    }
+
     /// Declares the argument that permission rule patterns match, such as the path in
     /// `edit(src/**)` or the command in `bash(git status*)`.
     pub fn rule_subject(mut self, subject: RuleSubject) -> Self {
@@ -310,6 +324,10 @@ where
 
     fn runs_in_plan_mode(&self) -> bool {
         self.runs_in_plan_mode
+    }
+
+    fn sends_data(&self) -> bool {
+        self.sends_data
     }
 
     fn rule_subject(&self) -> Option<RuleSubject> {

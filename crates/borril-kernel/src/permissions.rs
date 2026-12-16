@@ -62,6 +62,12 @@ pub struct PermissionSettings {
     pub home: Option<String>,
     #[serde(default)]
     pub plan_safe: BTreeSet<String>,
+    #[serde(default)]
+    pub egress: BTreeSet<String>,
+    /// Values the conversation read from secret files, each with where it was read. Kept
+    /// in memory only, never stored.
+    #[serde(skip)]
+    pub secrets: BTreeMap<String, String>,
 }
 
 impl PermissionSettings {
@@ -109,8 +115,59 @@ pub enum Decision {
     RunApproved,
     Judge,
     Ask,
+    AskSecret(String),
     Deny(PermissionRule),
     PlanRefused,
+}
+
+/// Shortest secret value a call is checked for; shorter ones match too much ordinary text.
+pub const MIN_SECRET_CHARS: usize = 8;
+
+fn percent_encoded(value: &str, lower: bool) -> String {
+    let mut out = String::with_capacity(value.len() * 3);
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(byte as char);
+        } else if lower {
+            out.push_str(&format!("%{byte:02x}"));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::String(text) => out.push(text),
+        Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+        Value::Object(map) => map.values().for_each(|item| strings(item, out)),
+        _ => {}
+    }
+}
+
+/// Returns where a secret value that `args` carries was read, if any: the value itself,
+/// or percent-encoded with upper- or lower-case hex digits, anywhere in a string argument.
+pub fn carried_secret<'a>(secrets: &'a BTreeMap<String, String>, args: &Value) -> Option<&'a str> {
+    if secrets.is_empty() {
+        return None;
+    }
+    let mut texts = Vec::new();
+    strings(args, &mut texts);
+    secrets
+        .iter()
+        .filter(|(value, _)| value.chars().count() >= MIN_SECRET_CHARS)
+        .find(|(value, _)| {
+            let forms = [
+                value.to_string(),
+                percent_encoded(value, false),
+                percent_encoded(value, true),
+            ];
+            texts
+                .iter()
+                .any(|text| forms.iter().any(|form| text.contains(form.as_str())))
+        })
+        .map(|(_, source)| source.as_str())
 }
 
 /// The error result of a call plan mode refuses because it could change something.
@@ -133,6 +190,12 @@ pub fn decide(
     let verdict = settings.rule_verdict(tool_name, args);
     if let RuleVerdict::Deny(rule) = verdict {
         return Decision::Deny(rule);
+    }
+    if !approved
+        && settings.egress.contains(tool_name)
+        && let Some(source) = carried_secret(&settings.secrets, args)
+    {
+        return Decision::AskSecret(source.to_string());
     }
     if settings.effective_mode() == PermissionMode::Plan && mutating {
         if !settings.plan_safe.contains(tool_name) {

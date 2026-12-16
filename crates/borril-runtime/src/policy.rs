@@ -10,6 +10,7 @@ pub(crate) struct PinnedTool {
     pub(crate) permission: Permission,
     pub(crate) speculative_safe: bool,
     pub(crate) runs_in_plan_mode: bool,
+    pub(crate) sends_data: bool,
     pub(crate) rule_subject: Option<RuleSubject>,
 }
 
@@ -23,6 +24,7 @@ pub(crate) fn pin_tools(entry: &TemplateEntry, globals: &GlobalTools) -> PinnedT
                 permission: m.permission,
                 speculative_safe: m.speculative_safe,
                 runs_in_plan_mode: m.runs_in_plan_mode,
+                sends_data: m.sends_data,
                 rule_subject: m.rule_subject.clone(),
             }
         } else if let Some(m) = globals.meta.get(&spec.name) {
@@ -30,6 +32,7 @@ pub(crate) fn pin_tools(entry: &TemplateEntry, globals: &GlobalTools) -> PinnedT
                 permission: m.permission,
                 speculative_safe: m.speculative_safe,
                 runs_in_plan_mode: m.runs_in_plan_mode,
+                sends_data: m.sends_data,
                 rule_subject: m.rule_subject.clone(),
             }
         } else {
@@ -45,6 +48,7 @@ pub(crate) struct ToolPolicies {
     pub(crate) permissions: HashMap<String, Permission>,
     pub(crate) speculative_safe: HashSet<String>,
     pub(crate) plan_safe: HashSet<String>,
+    pub(crate) egress: HashSet<String>,
     pub(crate) schema_conflicts: HashMap<String, String>,
     pub(crate) identities: HashMap<String, String>,
     pub(crate) subjects: HashMap<String, RuleSubject>,
@@ -132,19 +136,21 @@ pub(crate) fn tool_policies(
     let mut permissions = HashMap::new();
     let mut speculative_safe = HashSet::new();
     let mut plan_safe = HashSet::new();
+    let mut egress = HashSet::new();
     let mut schema_conflicts = HashMap::new();
     let mut identities = HashMap::new();
     let mut subjects = HashMap::new();
     for spec in &base.tools {
         let mut effective = spec.clone();
         let builtin = !pinned.contains_key(&spec.name) && !globals.meta.contains_key(&spec.name);
-        let (mut permission, mut safe, mut in_plan, mut subject) = pinned
+        let (mut permission, mut safe, mut in_plan, mut sends, mut subject) = pinned
             .get(&spec.name)
             .map(|p| {
                 (
                     p.permission,
                     p.speculative_safe,
                     p.runs_in_plan_mode,
+                    p.sends_data,
                     p.rule_subject.clone(),
                 )
             })
@@ -152,12 +158,14 @@ pub(crate) fn tool_policies(
                 Permission::Allow,
                 false,
                 builtin && crate::subagent::PLAN_SAFE_TOOLS.contains(&spec.name.as_str()),
+                builtin && spec.name == crate::search::WEB_SEARCH_TOOL,
                 None,
             ));
         if let Some(global) = globals.meta.get(&spec.name) {
             permission = stricter_permission(permission, global.permission);
             safe &= global.speculative_safe;
             in_plan &= global.runs_in_plan_mode;
+            sends |= global.sends_data;
             if subject.is_none() {
                 subject.clone_from(&global.rule_subject);
             }
@@ -182,6 +190,7 @@ pub(crate) fn tool_policies(
                 permission = stricter_permission(permission, newer.permission);
                 safe &= newer.speculative_safe;
                 in_plan &= newer.runs_in_plan_mode;
+                sends |= newer.sends_data;
                 if subject.is_none() {
                     subject.clone_from(&newer.rule_subject);
                 }
@@ -192,6 +201,9 @@ pub(crate) fn tool_policies(
         }
         if in_plan {
             plan_safe.insert(spec.name.clone());
+        }
+        if sends {
+            egress.insert(spec.name.clone());
         }
         if permission != Permission::Allow {
             permissions.insert(spec.name.clone(), permission);
@@ -218,6 +230,7 @@ pub(crate) fn tool_policies(
         permissions,
         speculative_safe,
         plan_safe,
+        egress,
         schema_conflicts,
         identities,
         subjects,

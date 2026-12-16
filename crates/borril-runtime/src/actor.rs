@@ -763,6 +763,7 @@ async fn refresh_permissions(
             .map(|(name, permission)| (name.clone(), *permission))
             .collect(),
         session_grants: rt
+            .as_ref()
             .map(|rt| policies.granted(&rt.session_grants_for(&state.id)))
             .unwrap_or_default()
             .into_iter()
@@ -777,6 +778,11 @@ async fn refresh_permissions(
             .collect(),
         home: crate::permissions::home_dir(),
         plan_safe: policies.plan_safe.iter().cloned().collect(),
+        egress: policies.egress.iter().cloned().collect(),
+        secrets: rt
+            .as_ref()
+            .map(|rt| rt.secrets_of(&state.id))
+            .unwrap_or_default(),
     };
 }
 

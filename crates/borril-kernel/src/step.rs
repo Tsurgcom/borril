@@ -2250,6 +2250,12 @@ fn decide_tool_calls(
                 slots.push(ToolCallSlot::AwaitingResume { call, interaction });
                 continue;
             }
+            Decision::AskSecret(source) => {
+                let interaction =
+                    secret_interaction(&call.call_id, &resolved.name, &resolved.args, &source);
+                slots.push(ToolCallSlot::AwaitingResume { call, interaction });
+                continue;
+            }
             Decision::Judge => {
                 let request = judge_request(
                     state,
@@ -2855,6 +2861,28 @@ fn ask_interaction(
             payload: json!({ "tool_name": tool_name, "call_id": call_id, "args": args }),
             on_steer: OnSteerPolicy::Keep,
         }
+    }
+}
+
+fn secret_interaction(
+    call_id: &str,
+    tool_name: &str,
+    args: &Value,
+    source: &str,
+) -> PendingInteraction {
+    PendingInteraction {
+        interaction_id: format!("secret_{call_id}"),
+        kind: crate::dialog::TOOL_APPROVAL_KIND.into(),
+        prompt: format!(
+            "Approve tool '{tool_name}'? It would send a secret value read from {source} out of this machine."
+        ),
+        payload: json!({
+            "tool_name": tool_name,
+            "call_id": call_id,
+            "args": args,
+            "secret_source": source,
+        }),
+        on_steer: OnSteerPolicy::Keep,
     }
 }
 

@@ -2095,6 +2095,8 @@ impl ChildLoop {
                 .collect(),
             home: crate::permissions::home_dir(),
             plan_safe: policies.plan_safe.iter().cloned().collect(),
+            egress: policies.egress.iter().cloned().collect(),
+            secrets: self.rt.secrets_of(&self.driver.root_instance_id),
         };
     }
 

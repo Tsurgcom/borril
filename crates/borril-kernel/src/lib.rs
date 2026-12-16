@@ -42,8 +42,9 @@ pub use guardrails::{
 };
 pub use limit::{Limit, LimitValue};
 pub use permissions::{
-    Decision, InputOrigin, JudgeDecision, JudgeRequest, JudgeVerdict, PLAN_MODE_REFUSAL,
-    Permission, PermissionMode, PermissionSettings, Provenance, decide,
+    Decision, InputOrigin, JudgeDecision, JudgeRequest, JudgeVerdict, MIN_SECRET_CHARS,
+    PLAN_MODE_REFUSAL, Permission, PermissionMode, PermissionSettings, Provenance, carried_secret,
+    decide,
 };
 pub use rewind::{HeadMoveRefusal, HeadMoveReport, UndoneSideEffect};
 pub use rules::{

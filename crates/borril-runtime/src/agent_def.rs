@@ -371,6 +371,7 @@ impl AgentDef {
             permission: tool.permission(),
             speculative_safe: tool.speculative_safe(),
             runs_in_plan_mode: tool.runs_in_plan_mode(),
+            sends_data: tool.sends_data(),
             rule_subject: tool.rule_subject(),
         };
         let tool = Arc::new(tool);

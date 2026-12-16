@@ -112,6 +112,7 @@ struct PendingTool {
     permission: Permission,
     speculative_safe: bool,
     runs_in_plan_mode: bool,
+    sends_data: bool,
     rule_subject: Option<borril_kernel::RuleSubject>,
     handler: PendingHandler,
 }
@@ -140,12 +141,14 @@ impl PluginRegistrar {
         let permission = tool.permission();
         let speculative_safe = tool.speculative_safe();
         let runs_in_plan_mode = tool.runs_in_plan_mode();
+        let sends_data = tool.sends_data();
         let rule_subject = tool.rule_subject();
         self.tools.push(PendingTool {
             spec,
             permission,
             speculative_safe,
             runs_in_plan_mode,
+            sends_data,
             rule_subject,
             handler: PendingHandler::Typed(Box::new(move |rt: &BorrilRuntime| {
                 rt.typed_tool_handler(tool)
@@ -175,6 +178,7 @@ impl PluginRegistrar {
             permission,
             speculative_safe: false,
             runs_in_plan_mode: false,
+            sends_data: false,
             rule_subject: None,
             handler: PendingHandler::Ready(handler),
         });
@@ -343,6 +347,7 @@ pub(crate) struct LoadedTool {
     pub(crate) permission: Permission,
     pub(crate) speculative_safe: bool,
     pub(crate) runs_in_plan_mode: bool,
+    pub(crate) sends_data: bool,
     pub(crate) rule_subject: Option<borril_kernel::RuleSubject>,
     pub(crate) handler: Arc<dyn ToolHandler>,
 }
@@ -437,6 +442,7 @@ pub(crate) fn load_plugin(
             permission: tool.permission,
             speculative_safe: tool.speculative_safe,
             runs_in_plan_mode: tool.runs_in_plan_mode,
+            sends_data: tool.sends_data,
             rule_subject: tool.rule_subject,
         })
         .collect();
@@ -493,6 +499,7 @@ pub(crate) struct PluginToolMeta {
     pub(crate) permission: Permission,
     pub(crate) speculative_safe: bool,
     pub(crate) runs_in_plan_mode: bool,
+    pub(crate) sends_data: bool,
     pub(crate) rule_subject: Option<borril_kernel::RuleSubject>,
 }
 
@@ -554,6 +561,7 @@ pub(crate) fn expand_plugins(
                     permission: tool.permission,
                     speculative_safe: tool.speculative_safe,
                     runs_in_plan_mode: tool.runs_in_plan_mode,
+                    sends_data: tool.sends_data,
                     rule_subject: tool.rule_subject.clone(),
                 },
             );

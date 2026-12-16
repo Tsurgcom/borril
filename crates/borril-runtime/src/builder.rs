@@ -578,4 +578,5 @@ fn same_registration(a: &ToolRegistrationMeta, b: &ToolRegistrationMeta) -> bool
         && a.permission == b.permission
         && a.speculative_safe == b.speculative_safe
         && a.runs_in_plan_mode == b.runs_in_plan_mode
+        && a.sends_data == b.sends_data
 }

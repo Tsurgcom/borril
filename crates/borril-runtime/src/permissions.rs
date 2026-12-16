@@ -4,6 +4,7 @@ use borril_kernel::{
     InstanceId, ModelRef, PendingInteraction, PermissionMode, PermissionRule, RuleScope,
     RuleSubject, ScopedRule,
 };
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::oneshot;
 
@@ -173,6 +174,29 @@ impl BorrilRuntime {
 }
 
 impl RuntimeInner {
+    pub(crate) fn record_secrets(&self, session: &InstanceId, source: &str, values: Vec<String>) {
+        let mut flow = self.secret_flow.lock().unwrap_or_else(|e| e.into_inner());
+        let known = flow.entry(session.canonical()).or_default();
+        let before = known.len();
+        for value in values {
+            known.entry(value).or_insert_with(|| source.to_string());
+        }
+        let grew = known.len() != before;
+        drop(flow);
+        if grew {
+            self.bump_registry_generation();
+        }
+    }
+
+    pub(crate) fn secrets_of(&self, session: &InstanceId) -> BTreeMap<String, String> {
+        self.secret_flow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session.canonical())
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub(crate) async fn effective_rules(&self, session: &InstanceId) -> Vec<ScopedRule> {
         self.rules_now(session)
     }

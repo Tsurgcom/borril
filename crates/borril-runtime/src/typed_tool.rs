@@ -94,6 +94,9 @@ pub struct ToolCx {
     pub progress: ProgressSink,
     /// Sends notices the model reads at its next call, even after this call has returned.
     pub notices: NoticeSink,
+    /// Records secret values the call read, for the session's later calls to be checked
+    /// against.
+    pub secrets: SecretSink,
     /// The permission rules in effect for the session when the call started, in the order
     /// they are tried.
     pub permission_rules: Arc<Vec<ScopedRule>>,
@@ -431,6 +434,13 @@ pub trait Tool: Send + Sync + 'static {
         false
     }
 
+    /// Returns whether a call can send data off the machine, such as a fetch, a search or a
+    /// call to a remote service. Once the conversation is tainted, such a call needs approval
+    /// like a mutating one.
+    fn sends_data(&self) -> bool {
+        false
+    }
+
     /// Returns the argument that permission rule patterns match, or `None` when rules on the
     /// tool can only name the tool.
     fn rule_subject(&self) -> Option<RuleSubject> {
@@ -490,6 +500,10 @@ impl<T: Tool> Tool for Arc<T> {
         self.as_ref().runs_in_plan_mode()
     }
 
+    fn sends_data(&self) -> bool {
+        self.as_ref().sends_data()
+    }
+
     fn rule_subject(&self) -> Option<RuleSubject> {
         self.as_ref().rule_subject()
     }
@@ -540,6 +554,7 @@ pub struct ToolRegistrationMeta {
     pub permission: Permission,
     pub speculative_safe: bool,
     pub runs_in_plan_mode: bool,
+    pub sends_data: bool,
     pub rule_subject: Option<RuleSubject>,
 }
 
@@ -550,6 +565,7 @@ impl Default for ToolRegistrationMeta {
             permission: Permission::Allow,
             speculative_safe: false,
             runs_in_plan_mode: false,
+            sends_data: false,
             rule_subject: None,
         }
     }
@@ -560,6 +576,59 @@ pub type ToolProgressCallback = Arc<dyn Fn(&str, &str, &str, ToolProgress) + Sen
 pub type RulesSource = Arc<dyn Fn(&InstanceId) -> Vec<ScopedRule> + Send + Sync>;
 
 pub type NoticeCallback = Arc<dyn Fn(&InstanceId, String) + Send + Sync>;
+
+pub type SecretCallback = Arc<dyn Fn(&InstanceId, String, Vec<String>) + Send + Sync>;
+
+/// Records secret values a tool read, so that a later call that would send one off the
+/// machine asks a person first.
+///
+/// The values are kept in memory for the session, never stored, and checked against the
+/// arguments of every tool that [sends data](crate::FnTool::sends_data), whatever the mode
+/// and the rules. Values shorter than [`MIN_SECRET_CHARS`](borril_kernel::MIN_SECRET_CHARS)
+/// are ignored.
+#[derive(Clone)]
+pub struct SecretSink {
+    session: InstanceId,
+    send: Option<SecretCallback>,
+}
+
+impl std::fmt::Debug for SecretSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretSink")
+            .field("session", &self.session)
+            .field("connected", &self.send.is_some())
+            .finish()
+    }
+}
+
+impl SecretSink {
+    /// Creates a sink that records through `send` for `session`.
+    pub fn new(session: InstanceId, send: SecretCallback) -> Self {
+        Self {
+            session,
+            send: Some(send),
+        }
+    }
+
+    /// Creates a sink that records nothing.
+    pub fn noop(session: InstanceId) -> Self {
+        Self {
+            session,
+            send: None,
+        }
+    }
+
+    /// Records `values` read from `source`, such as a file's path, which the question names.
+    pub fn record(&self, source: impl Into<String>, values: Vec<String>) {
+        let values: Vec<String> = values
+            .into_iter()
+            .filter(|v| v.chars().count() >= borril_kernel::MIN_SECRET_CHARS)
+            .collect();
+        if let (Some(send), false) = (&self.send, values.is_empty()) {
+            send(&self.session, source.into(), values);
+        }
+    }
+}
 
 /// Sends notices to the instance whose model made a tool call, for it to read later.
 ///
@@ -615,6 +684,7 @@ pub struct TypedToolAdapter<T: Tool> {
     progress_sink: Option<ToolProgressCallback>,
     rules: Option<RulesSource>,
     notices: Option<NoticeCallback>,
+    secrets: Option<SecretCallback>,
 }
 
 impl<T: Tool> TypedToolAdapter<T> {
@@ -626,6 +696,7 @@ impl<T: Tool> TypedToolAdapter<T> {
             progress_sink: None,
             rules: None,
             notices: None,
+            secrets: None,
         }
     }
 
@@ -636,6 +707,11 @@ impl<T: Tool> TypedToolAdapter<T> {
 
     pub fn with_notice_sink(mut self, send: NoticeCallback) -> Self {
         self.notices = Some(send);
+        self
+    }
+
+    pub fn with_secret_sink(mut self, send: SecretCallback) -> Self {
+        self.secrets = Some(send);
         self
     }
 
@@ -654,6 +730,7 @@ impl<T: Tool> TypedToolAdapter<T> {
             permission: self.tool.permission(),
             speculative_safe: self.tool.speculative_safe(),
             runs_in_plan_mode: self.tool.runs_in_plan_mode(),
+            sends_data: self.tool.sends_data(),
             rule_subject: self.tool.rule_subject(),
         }
     }
@@ -714,6 +791,10 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
             notices: match &self.notices {
                 Some(send) => NoticeSink::new(ctx.instance_id.clone(), send.clone()),
                 None => NoticeSink::noop(ctx.instance_id.clone()),
+            },
+            secrets: match &self.secrets {
+                Some(send) => SecretSink::new(ctx.root_instance_id.clone(), send.clone()),
+                None => SecretSink::noop(ctx.root_instance_id.clone()),
             },
             permission_rules: Arc::new(
                 self.rules

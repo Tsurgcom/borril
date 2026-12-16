@@ -11,7 +11,10 @@ mod shell;
 pub use checkpoints::Checkpoints;
 pub use shell::OsSandbox;
 
-use borril_kernel::{InstanceId, RuleSubject, RuleVerdict, TrustLevel};
+use borril_kernel::{
+    InstanceId, PermissionRule, RuleAction, RuleScope, RuleSubject, RuleVerdict, ScopedRule,
+    TrustLevel,
+};
 use borril_runtime::{Permission, Plugin, PluginRegistrar, ToolCx, ToolError, ToolOutput, tool_fn};
 use files::Replacement;
 use paths::Project;
@@ -241,6 +244,7 @@ pub struct CodingPlugin {
     root: PathBuf,
     ask_outside_root: bool,
     protected: Vec<PathBuf>,
+    secrets: Vec<String>,
     timeout: Duration,
     max_timeout: Duration,
     max_output: usize,
@@ -263,6 +267,7 @@ impl CodingPlugin {
             root: root.into(),
             ask_outside_root: false,
             protected: Vec::new(),
+            secrets: Vec::new(),
             timeout: Duration::from_secs(120),
             max_timeout: Duration::from_secs(600),
             max_output: 16_000,
@@ -293,6 +298,16 @@ impl CodingPlugin {
     /// read-only too; without it, `bash` is governed only by its own rules.
     pub fn protect_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.protected.push(path.into());
+        self
+    }
+
+    /// Marks the files matching `pattern`, written as in a path rule such as `**/.env*` or
+    /// `~/.ssh/**`, as secret. When `read` returns one, the values in it are recorded with
+    /// [`ToolCx::secrets`], so a later call that would send one of them off the machine asks
+    /// a person first, whatever the mode and the rules. Whether such a file may be read at all
+    /// is up to the permission rules.
+    pub fn secret_path(mut self, pattern: impl Into<String>) -> Self {
+        self.secrets.push(pattern.into());
         self
     }
 
@@ -417,6 +432,66 @@ impl CodingPlugin {
     }
 }
 
+const SECRET_FILE_BYTES: u64 = 256 * 1024;
+
+fn secret_rules(patterns: &[String]) -> Vec<ScopedRule> {
+    patterns
+        .iter()
+        .map(|pattern| ScopedRule {
+            scope: RuleScope::Developer,
+            rule: PermissionRule::with_pattern("read", pattern.clone(), RuleAction::Deny),
+        })
+        .collect()
+}
+
+fn secret_file(
+    project: &Project,
+    rules: &[ScopedRule],
+    subject: &RuleSubject,
+    raw: &str,
+) -> Option<(String, Vec<String>)> {
+    if rules.is_empty() {
+        return None;
+    }
+    let real = project.resolve(raw).ok()?.real;
+    let home = std::env::var("HOME").ok();
+    let verdict = borril_kernel::evaluate_rules(
+        rules,
+        "read",
+        &json!({ "path": real.display().to_string() }),
+        Some(subject),
+        home.as_deref(),
+    );
+    if !matches!(verdict, RuleVerdict::Deny(_)) {
+        return None;
+    }
+    let meta = std::fs::metadata(&real).ok()?;
+    if meta.len() > SECRET_FILE_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(&real).ok()?;
+    Some((project.show(&real), secret_values(&text)))
+}
+
+fn secret_values(text: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let value = match line.find(['=', ':']) {
+            Some(at) => &line[at + 1..],
+            None => line,
+        };
+        let value = value.trim().trim_matches(['"', '\'', '`']).trim();
+        if value.chars().count() >= borril_kernel::MIN_SECRET_CHARS {
+            values.push(value.to_string());
+        }
+    }
+    values
+}
+
 fn path_subject(root: &Path, arg: &str, write: bool, ask_outside_root: bool) -> RuleSubject {
     RuleSubject::Path {
         arg: arg.into(),
@@ -536,15 +611,23 @@ impl Plugin for CodingPlugin {
         }
 
         let p = project.clone();
+        let secrets = Arc::new(secret_rules(&self.secrets));
         plugin.tool(
             tool_fn("read", move |args: ReadArgs, cx: ToolCx| {
                 let p = p.clone();
+                let secrets = secrets.clone();
                 let subject = path_subject(&p.root, "path", false, ask_outside);
                 async move {
-                    let p = guarded(&p, &cx, "read", subject);
-                    let result =
-                        blocking(move || files::read(&p, &args.path, args.offset, args.limit))
-                            .await?;
+                    let p = guarded(&p, &cx, "read", subject.clone());
+                    let (result, found) = blocking(move || {
+                        let result = files::read(&p, &args.path, args.offset, args.limit)?;
+                        let found = secret_file(&p, &secrets, &subject, &args.path);
+                        Ok((result, found))
+                    })
+                    .await?;
+                    if let Some((source, values)) = found {
+                        cx.secrets.record(source, values);
+                    }
                     Ok::<_, ToolError>(result)
                 }
             })
@@ -706,6 +789,7 @@ impl Plugin for CodingPlugin {
             })
             .mutating()
             .runs_in_plan_mode()
+            .sends_data()
             .permission(Permission::AskIfMutating)
             .trust(TrustLevel::UntrustedExternal)
             .timeout(call_limit + file_limit.unwrap_or_default())

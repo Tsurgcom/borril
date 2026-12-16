@@ -38,7 +38,7 @@ use borril_providers::{
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -289,6 +289,7 @@ pub(crate) struct RuntimeInner {
     pub(crate) template_permissions: StdMutex<HashMap<String, TemplatePermissions>>,
     pub(crate) conversation_rules: StdMutex<HashMap<String, Vec<PermissionRule>>>,
     pub(crate) config_rules: StdMutex<Vec<PermissionRule>>,
+    pub(crate) secret_flow: StdMutex<HashMap<String, BTreeMap<String, String>>>,
     pub(crate) subagent_semaphores: Arc<StdMutex<HashMap<String, Arc<Semaphore>>>>,
     pub(crate) proactive_events: broadcast::Sender<ProactiveEvent>,
     pub(crate) proactive_in_flight: StdMutex<HashSet<String>>,
@@ -1259,6 +1260,7 @@ impl BorrilRuntime {
                     template_permissions: StdMutex::new(HashMap::new()),
                     conversation_rules: StdMutex::new(HashMap::new()),
                     config_rules: StdMutex::new(Vec::new()),
+                    secret_flow: StdMutex::new(HashMap::new()),
                     subagent_semaphores: Arc::new(StdMutex::new(HashMap::new())),
                     proactive_events: crate::proactive::proactive_channel(),
                     proactive_in_flight: StdMutex::new(HashSet::new()),
@@ -1601,7 +1603,13 @@ impl BorrilRuntime {
     fn typed_adapter<T: Tool>(&self, tool: T) -> TypedToolAdapter<T> {
         let inner = Arc::downgrade(&self.inner);
         let notify_inner = inner.clone();
+        let secret_inner = inner.clone();
         TypedToolAdapter::new(tool)
+            .with_secret_sink(Arc::new(move |session, source, values| {
+                if let Some(inner) = secret_inner.upgrade() {
+                    inner.record_secrets(session, &source, values);
+                }
+            }))
             .with_notice_sink(Arc::new(move |instance, text| {
                 let Some(inner) = notify_inner.upgrade() else {
                     return;

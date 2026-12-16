@@ -943,6 +943,10 @@ impl Tool for McpTool {
         self.selected().policy.permission
     }
 
+    fn sends_data(&self) -> bool {
+        true
+    }
+
     fn trust(&self) -> TrustLevel {
         if self.shared.config.trusted {
             TrustLevel::Trusted

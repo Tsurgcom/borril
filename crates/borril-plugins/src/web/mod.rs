@@ -149,6 +149,7 @@ impl Plugin for WebPlugin {
             })
             .read_only()
             .untrusted()
+            .sends_data()
             .rule_subject(RuleSubject::Url { arg: "url".into() }),
         );
         plugin.instructions(
