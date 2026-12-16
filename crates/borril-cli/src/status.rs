@@ -1,3 +1,4 @@
+use borril_kernel::ModelRef;
 use borril_kernel::state::ContextUsage;
 use borril_runtime::{InstanceInspection, MetricsSummary};
 
@@ -55,6 +56,10 @@ fn usage(summary: &MetricsSummary) -> String {
 /// The parts of a session's inspection the status line shows.
 #[derive(Clone, Debug, Default)]
 pub struct Status {
+    /// The model and reasoning effort the next turn runs on.
+    pub model: Option<ModelRef>,
+    /// Whether the model or effort was switched away from the agent's own.
+    pub model_switched: bool,
     /// Context size and compaction threshold.
     pub context: Option<ContextUsage>,
     /// When the idle session will be compacted.
@@ -70,6 +75,8 @@ pub struct Status {
 impl From<&InstanceInspection> for Status {
     fn from(info: &InstanceInspection) -> Self {
         Self {
+            model: info.model.clone(),
+            model_switched: info.model_override.is_some(),
             context: info.context,
             idle_compaction_due_at_ms: info.idle_compaction_due_at_ms,
             prompt_cache_expires_at_ms: info.prompt_cache_expires_at_ms,
@@ -79,13 +86,38 @@ impl From<&InstanceInspection> for Status {
     }
 }
 
+/// Names a model as `provider/model`, followed by its reasoning effort when it has one.
+pub fn model_name(model: &ModelRef) -> String {
+    let name = format!("{}/{}", model.provider, model.model);
+    match model.reasoning_effort.map(effort_name) {
+        Some(effort) => format!("{name} {effort}"),
+        None => name,
+    }
+}
+
+/// Names a reasoning effort as the wire spells it: `low`, `high`, `adaptive`.
+pub fn effort_name(effort: borril_kernel::ReasoningEffort) -> String {
+    match serde_json::to_value(effort) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => String::new(),
+    }
+}
+
 /// Renders the status line from a session's inspection, as of `now_ms`.
 ///
-/// Shows the context as a share of the compaction threshold, the time until idle
+/// Shows the model, marked when it was switched, the context as a share of the compaction threshold, the time until idle
 /// compaction and until the prompt cache expires, the last turn's tokens and cache use,
 /// and the cost of the last turn and of the whole session.
 pub fn status_line(info: &Status, now_ms: u64) -> String {
     let mut parts = Vec::new();
+    if let Some(model) = &info.model {
+        let switched = if info.model_switched {
+            " (switched)"
+        } else {
+            ""
+        };
+        parts.push(format!("{}{switched}", model_name(model)));
+    }
     if let Some(context) = &info.context {
         let threshold = context.compaction_threshold.max(1);
         parts.push(format!(
@@ -266,6 +298,8 @@ mod tests {
     #[test]
     fn renders_context_deadlines_usage_and_cost() {
         let info = Status {
+            model: None,
+            model_switched: false,
             context: Some(ContextUsage {
                 tokens: 30_000,
                 compaction_threshold: 120_000,
@@ -297,5 +331,18 @@ mod tests {
             ..Status::default()
         };
         assert_eq!(status_line(&cold, 10), "cache cold · session $0.0000");
+        let switched = Status {
+            model: Some(ModelRef {
+                provider: "anthropic".into(),
+                model: "claude-opus-5-5".into(),
+                reasoning_effort: Some(borril_kernel::ReasoningEffort::High),
+            }),
+            model_switched: true,
+            ..Status::default()
+        };
+        assert_eq!(
+            status_line(&switched, 10),
+            "anthropic/claude-opus-5-5 high (switched) · session $0.0000"
+        );
     }
 }

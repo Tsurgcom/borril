@@ -146,6 +146,7 @@ pub fn row_json(row: &InstanceInspection) -> Value {
         "last_active_at_ms": row.last_active_at_ms,
         "entries": row.frame_entry_count,
         "cost_usd": row.usage_summary.total_cost_usd,
+        "model_override": row.model_override,
         "waiting_for": row.suspended_interaction.as_ref().map(|p| json!({
             "interaction_id": p.interaction_id,
             "kind": p.kind,
@@ -183,6 +184,13 @@ pub fn details(row: &InstanceInspection, now_ms: u64) -> Vec<String> {
             dollars(usage.total_cost_usd)
         ),
     ];
+    lines.push(match &row.model_override {
+        Some(model) => format!(
+            "model     {} (switched from the agent's)",
+            clean_line(&crate::status::model_name(model))
+        ),
+        None => "model     the agent's own".to_string(),
+    });
     if row.mailbox_queued + row.mailbox_claimed > 0 {
         lines.push(format!(
             "queued    {} waiting, {} running",
@@ -229,6 +237,24 @@ pub fn message_json(message: &Message) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_name_a_switched_model() {
+        let mut switched = row("assistant:alice", 0);
+        switched.model_override = Some(borril_kernel::ModelRef {
+            provider: "anthropic".into(),
+            model: "claude-opus-5-5".into(),
+            reasoning_effort: Some(borril_kernel::ReasoningEffort::Low),
+        });
+        assert!(details(&switched, 0).contains(
+            &"model     anthropic/claude-opus-5-5 low (switched from the agent's)".into()
+        ));
+        assert!(details(&row("assistant:bob", 0), 0).contains(&"model     the agent's own".into()));
+        assert_eq!(
+            row_json(&switched)["model_override"]["model"],
+            "claude-opus-5-5"
+        );
+    }
 
     fn row(id: &str, active_ms: u64) -> InstanceInspection {
         serde_json::from_value(json!({

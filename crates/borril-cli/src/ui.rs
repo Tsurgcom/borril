@@ -278,6 +278,104 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn model_value_name(model: &Value) -> String {
+    match serde_json::from_value::<borril_kernel::ModelRef>(model.clone()) {
+        Ok(model) => clean_line(&crate::status::model_name(&model)),
+        Err(_) => "an unknown model".to_string(),
+    }
+}
+
+/// Describes the result of `/model` or `/effort`: the models an agent allows with the current
+/// one marked, or what a switch changed and what it costs.
+///
+/// Each line comes with whether it is a notice the user should not miss.
+pub fn model_lines(result: &Value) -> Vec<(String, bool)> {
+    let mut lines = Vec::new();
+    if let Some(allowed) = result.get("allowed").and_then(Value::as_array) {
+        let current = result.get("current").cloned().unwrap_or(Value::Null);
+        let switched = result.get("overridden").and_then(Value::as_bool) == Some(true);
+        lines.push((
+            format!(
+                "model {}{}",
+                model_value_name(&current),
+                if switched {
+                    format!(
+                        " (switched from {})",
+                        model_value_name(result.get("definition").unwrap_or(&Value::Null))
+                    )
+                } else {
+                    String::new()
+                }
+            ),
+            false,
+        ));
+        for model in allowed {
+            let provider = model.get("provider").and_then(Value::as_str).unwrap_or("");
+            let name = model.get("model").and_then(Value::as_str).unwrap_or("");
+            let is_current = current.get("provider").and_then(Value::as_str) == Some(provider)
+                && current.get("model").and_then(Value::as_str) == Some(name);
+            let efforts: Vec<&str> = model
+                .get("reasoning_efforts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let efforts = if efforts.is_empty() {
+                String::new()
+            } else {
+                format!("  efforts: {}", efforts.join(", "))
+            };
+            lines.push((
+                clean_line(&format!(
+                    "  {} {provider}/{name}{efforts}",
+                    if is_current { "▸" } else { " " }
+                )),
+                false,
+            ));
+        }
+        lines.push((
+            "switch with /model NAME [effort], /effort LEVEL, or /model default".to_string(),
+            false,
+        ));
+        return lines;
+    }
+    let current = result.get("current").cloned().unwrap_or(Value::Null);
+    lines.push((
+        format!("⇄ model {} from the next turn", model_value_name(&current)),
+        false,
+    ));
+    if result
+        .get("compacts_before_next_turn")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        lines.push((
+            "  the history is over the new model's threshold and is summarized first".to_string(),
+            true,
+        ));
+    }
+    let cold = result
+        .get("cold_prefix_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if cold > 0 {
+        let cost = result
+            .get("cold_prefix_cost_microdollars")
+            .and_then(Value::as_u64)
+            .map(|micro| format!(", about {}", crate::status::dollars(micro as f64 / 1e6)))
+            .unwrap_or_default();
+        lines.push((
+            format!(
+                "  the next turn reads {} prompt tokens without a cache hit{cost}",
+                crate::status::tokens(cold)
+            ),
+            false,
+        ));
+    }
+    lines
+}
+
 /// Describes an undo or redo report: how many turns moved and what stays done.
 pub fn head_move_lines(verb: &str, report: &Value) -> Vec<(String, bool)> {
     let turns = report
@@ -681,7 +779,7 @@ impl<W: Write> Ui<W> {
         };
         let trimmed = line.trim_start();
         if let Some(command) = trimmed.strip_prefix('/') {
-            let (name, _) = command.split_once(' ').unwrap_or((command, ""));
+            let (name, rest) = command.split_once(' ').unwrap_or((command, ""));
             if HIDDEN_COMMANDS.contains(&name) {
                 self.say(
                     format!(
@@ -692,7 +790,9 @@ impl<W: Write> Ui<W> {
                 );
                 return;
             }
-            if !self.writable() && !READ_ONLY_COMMANDS.contains(&name) && name != "clear" {
+            let reads_only =
+                READ_ONLY_COMMANDS.contains(&name) && !(name == "model" && !rest.trim().is_empty());
+            if !self.writable() && !reads_only && name != "clear" {
                 let refusal = self.refusal();
                 self.say(refusal, Tone::Notice);
                 return;
@@ -1093,6 +1193,11 @@ impl<W: Write> Ui<W> {
                     self.say(text, if warning { Tone::Notice } else { Tone::Dim });
                 }
             }
+            "model" | "effort" if !outcome.is_error => {
+                for (text, notice) in model_lines(&outcome.result) {
+                    self.say(text, if notice { Tone::Notice } else { Tone::Dim });
+                }
+            }
             "compact" => {
                 let status = outcome
                     .result
@@ -1236,8 +1341,63 @@ pub async fn run<W: Write>(
 
 #[cfg(test)]
 mod tests {
-    use super::head_move_lines;
+    use super::{head_move_lines, model_lines};
     use serde_json::json;
+
+    #[test]
+    fn the_model_list_marks_the_current_model_and_its_efforts() {
+        let status = json!({
+            "current": { "provider": "anthropic", "model": "claude-opus-5-5", "reasoning_effort": "high" },
+            "definition": { "provider": "anthropic", "model": "claude-sonnet-5-5" },
+            "overridden": true,
+            "allowed": [
+                { "provider": "anthropic", "model": "claude-sonnet-5-5", "priced": true },
+                { "provider": "anthropic", "model": "claude-opus-5-5",
+                  "reasoning_efforts": ["low", "high"], "priced": true },
+            ],
+        });
+        let lines: Vec<String> = model_lines(&status).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(
+            lines[0],
+            "model anthropic/claude-opus-5-5 high (switched from anthropic/claude-sonnet-5-5)"
+        );
+        assert_eq!(lines[1], "    anthropic/claude-sonnet-5-5");
+        assert_eq!(
+            lines[2],
+            "  ▸ anthropic/claude-opus-5-5  efforts: low, high"
+        );
+        assert!(lines[3].contains("/effort"));
+    }
+
+    #[test]
+    fn a_switch_reports_the_compaction_and_the_cold_prefix() {
+        let switch = json!({
+            "previous": { "provider": "anthropic", "model": "claude-sonnet-5-5" },
+            "current": { "provider": "anthropic", "model": "claude-haiku-5-5" },
+            "overridden": true,
+            "compacts_before_next_turn": true,
+            "cold_prefix_tokens": 42_000,
+            "cold_prefix_cost_microdollars": 52_500,
+        });
+        let lines = model_lines(&switch);
+        assert_eq!(
+            lines[0],
+            (
+                "⇄ model anthropic/claude-haiku-5-5 from the next turn".to_string(),
+                false
+            )
+        );
+        assert!(lines[1].1);
+        assert_eq!(
+            lines[2].0,
+            "  the next turn reads 42.0k prompt tokens without a cache hit, about $0.0525"
+        );
+        let effort_only = json!({
+            "current": { "provider": "a", "model": "m", "reasoning_effort": "low" },
+            "cold_prefix_tokens": 0,
+        });
+        assert_eq!(model_lines(&effort_only).len(), 1);
+    }
 
     #[test]
     fn an_undo_report_names_the_turns_and_what_stays_done() {
