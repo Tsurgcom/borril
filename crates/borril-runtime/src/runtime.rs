@@ -1488,8 +1488,8 @@ impl BorrilRuntime {
     /// Declares whether this runtime is the only process using its store.
     ///
     /// When it is, a lease left by an earlier boot belongs to a process that is gone, so
-    /// deleting an instance right after a crash takes that lease over instead of waiting for
-    /// it to expire. Set it only while something such as a lock file keeps every other process
+    /// recovery and deletion right after a crash take that lease over instead of waiting for
+    /// it to expire: a turn the gone process was running resumes at once. Set it only while something such as a lock file keeps every other process
     /// away from the store; `borrild` does while it holds its database lock.
     pub fn set_exclusive_store(&self, exclusive: bool) {
         let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
@@ -2367,10 +2367,15 @@ impl BorrilRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_or_insert(before);
+        let orphaned_before = if self.inner.config_snapshot().exclusive_store {
+            i64::MAX as u64
+        } else {
+            now_epoch_ms()
+        };
         let reaped = self
             .inner
             .store
-            .reap_orphaned_leases(&self.inner.boot_id, now_epoch_ms())
+            .reap_orphaned_leases(&self.inner.boot_id, orphaned_before)
             .await?;
         if !reaped.is_empty() {
             self.inner
