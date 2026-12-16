@@ -371,8 +371,8 @@ async fn own_or_attach(
     template_id: &str,
     who: &Who,
     attach: bool,
+    coding: bool,
 ) -> Result<Result<Launched, (Started, HostLink)>, String> {
-    let coding = template_id == borril_agent::AGENT_ID;
     if !attach {
         return local_runtime(Some(db.to_string()), coding).await.map(Ok);
     }
@@ -422,7 +422,7 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
                 agent = agent.model(model);
             }
             let template_id = agent.id().to_string();
-            let launched = match own_or_attach(&db, &template_id, &who, attach).await? {
+            let launched = match own_or_attach(&db, &template_id, &who, attach, false).await? {
                 Ok(launched) => launched,
                 Err(attached) => return Ok(attached),
             };
@@ -433,11 +433,18 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
             Ok(owner(launched, template_id, who))
         }
         Target::Coding(coding) => {
-            let launched =
-                match own_or_attach(&coding.db, borril_agent::AGENT_ID, &who, attach).await? {
-                    Ok(launched) => launched,
-                    Err(attached) => return Ok(attached),
-                };
+            let launched = match own_or_attach(
+                &coding.db,
+                borril_agent::AGENT_ID,
+                &who,
+                attach,
+                true,
+            )
+            .await?
+            {
+                Ok(launched) => launched,
+                Err(attached) => return Ok(attached),
+            };
             if let Err(e) = register_coding(&launched, &coding, &who).await {
                 Started::Local(Box::new(launched), None).stop().await;
                 return Err(e);
@@ -445,7 +452,7 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
             Ok(owner(launched, borril_agent::AGENT_ID.into(), who))
         }
         Target::Personal { model, db } => {
-            let launched = match own_or_attach(&db, "chat", &who, attach).await? {
+            let launched = match own_or_attach(&db, "chat", &who, attach, false).await? {
                 Ok(launched) => launched,
                 Err(attached) => return Ok(attached),
             };
@@ -487,6 +494,12 @@ async fn register_coding(launched: &Launched, coding: &Coding, who: &Who) -> Res
         _ => None,
     };
     let rt = &launched.runtime;
+    rt.set_template_permission_mode(borril_agent::AGENT_ID, coding.config.mode.permission_mode())
+        .map_err(|e| e.to_string())?;
+    let user = file
+        .map(|f| f.permission_rules(profile).to_vec())
+        .unwrap_or_default();
+    rt.set_developer_permission_rules(borril_agent::developer_rules(&user, &coding.config));
     rt.register_plugin(borril_agent::coding_plugin(
         &coding.root,
         &coding.config,
@@ -507,12 +520,6 @@ async fn register_coding(launched: &Launched, coding: &Coding, who: &Who) -> Res
     ))
     .await
     .map_err(|e| e.to_string())?;
-    rt.set_template_permission_mode(borril_agent::AGENT_ID, coding.config.mode.permission_mode())
-        .map_err(|e| e.to_string())?;
-    let user = file
-        .map(|f| f.permission_rules(profile).to_vec())
-        .unwrap_or_default();
-    rt.set_developer_permission_rules(borril_agent::developer_rules(&user, &coding.config));
     if coding.plan {
         let id = borril_kernel::InstanceId::new(borril_agent::AGENT_ID, &who.user);
         rt.set_permission_mode(&id, Some(borril_runtime::PermissionMode::Plan))
