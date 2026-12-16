@@ -40,13 +40,6 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
    - A web fetch tool turns pages into text marked as untrusted. Web search uses provider-native search where the model has it, with a pluggable backend otherwise.
    - MCP gains the streamable HTTP transport and loading from `borril.toml`.
    - The daemon's MCP mounts, which are stored and validated but never connected, are either wired up or removed.
-2. **Events a rich client needs, whatever started the work.** Live events reach attached clients for every turn and every compaction, not only for turns a wire client dispatched.
-   - Idle, background and manual compaction, and scheduled and proactive turns, are relayed too.
-   - An in-process session can subscribe to its events outside a turn.
-4. **One agent, many terminals.**
-   - A coding agent's database lives with the project, giving one conversation per user per project.
-   - A second terminal, or the terminal and a running app, can attach to the process that holds the database instead of failing on its lock. Roles are defined for who answers approvals.
-   - This reverses the rule that the host is the daemon's only peer, so design.md records the new rule and why.
 5. **The terminal UI.**
    - The UI gains:
      - Markdown and syntax highlighting;
