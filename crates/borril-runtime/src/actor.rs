@@ -2478,6 +2478,21 @@ async fn handle_actor_command(
             if !state.is_child_subagent {
                 state.tree_budget = fresh_turn_tree_budget(&state.template);
             }
+            if let Some(suspended) = &state.suspended
+                && let Some(hook) = handles.hooks.snapshot().await
+            {
+                let input = crate::hooks::SuspendInput {
+                    instance_id: state.id.canonical(),
+                    turn_id: suspended.turn_id.clone(),
+                };
+                let hook_timeout = handles.config_snapshot().hook_timeout;
+                if tokio::time::timeout(hook_timeout, hook.before_resume(input))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(instance_id = %state.id.canonical(), "before_resume hook timed out");
+                }
+            }
             let effects = borril_kernel::step(
                 state,
                 KernelEvent::HostResume {
@@ -3183,6 +3198,19 @@ async fn drive_effects(
                                 cleanup.remove_now().await;
                             }
                             None => cleanup.remove_now().await,
+                        }
+                        if let Some(hook) = handles.hooks.snapshot().await {
+                            let input = crate::hooks::SuspendInput {
+                                instance_id: state.id.canonical(),
+                                turn_id: snapshot.turn_id.clone(),
+                            };
+                            let hook_timeout = handles.config_snapshot().hook_timeout;
+                            if tokio::time::timeout(hook_timeout, hook.after_suspend(input))
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!(instance_id = %state.id.canonical(), "after_suspend hook timed out");
+                            }
                         }
                         KernelEvent::SuspensionPersisted { interaction_id }
                     }

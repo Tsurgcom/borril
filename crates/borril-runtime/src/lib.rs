@@ -53,7 +53,7 @@ pub use borril_kernel::{
 pub use builder::RuntimeBuilder;
 pub use checkpoints::{
     CheckpointError, CheckpointInfo, CheckpointSide, CheckpointTarget, FileChange, FileChangeKind,
-    FileCheckpoints, RestorePlan, RestoreRequest,
+    FileCheckpoints, RestorePlan, RestoreRequest, SkipReason, SkippedPath,
 };
 pub use commands::{
     Command, CommandInfo, CommandKind, CommandOutcome, CommandSet, CommandSource, ParsedInput,
@@ -72,7 +72,7 @@ pub use fn_tool::{FnTool, tool_fn};
 pub use hooks::{
     AfterCompactInput, AfterToolInput, AfterTurnInput, BeforeCompactDecision, BeforeCompactInput,
     BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, ComposedHooks, HeadMoveInput,
-    HeadMoveKind, HookHandler, OnYieldDecision, OnYieldInput,
+    HeadMoveKind, HookHandler, OnYieldDecision, OnYieldInput, SuspendInput,
 };
 pub use mcp::{McpClient, McpError, McpServerConfig, McpToolPolicy, McpTransport};
 pub use models::{AllowedModel, ModelStatus, ModelSwitch};

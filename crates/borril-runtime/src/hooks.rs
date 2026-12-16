@@ -99,6 +99,16 @@ pub struct AfterTurnInput {
     pub outcome: TurnOutcome,
 }
 
+/// A turn that stopped to wait for an answer, or is about to go on after one, passed to
+/// [`HookHandler::after_suspend`] and [`HookHandler::before_resume`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuspendInput {
+    /// The instance whose turn waits.
+    pub instance_id: String,
+    /// The turn.
+    pub turn_id: String,
+}
+
 /// Which operation moved a conversation's head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,6 +177,13 @@ pub trait HookHandler: Send + Sync {
     /// The caller of the head move gets its result after this returns, up to the hook
     /// timeout. It never runs for a refused move.
     async fn after_head_move(&self, _input: HeadMoveInput) {}
+
+    /// Runs after a turn suspends to wait for an approval or another answer, once the
+    /// suspension is stored.
+    async fn after_suspend(&self, _input: SuspendInput) {}
+
+    /// Runs when an answer arrives for a suspended turn, before the turn goes on.
+    async fn before_resume(&self, _input: SuspendInput) {}
 }
 
 /// The hooks that apply to one instance: the host's hooks and those of its template's plugins.
@@ -207,7 +224,8 @@ impl HookSlot {
 /// arguments on to the next. `after_tool` passes each handler's outcome to the next.
 /// `on_yield` and `before_compact` take the first decision other than the default.
 /// `before_provider_request` merges overrides, later handlers winning on conflicts.
-/// `after_compact`, `after_turn` and `after_head_move` run every handler.
+/// `after_compact`, `after_turn`, `after_head_move`, `after_suspend` and `before_resume` run
+/// every handler.
 pub struct ComposedHooks {
     handlers: Vec<Arc<dyn HookHandler>>,
 }
@@ -305,6 +323,18 @@ impl HookHandler for ComposedHooks {
     async fn after_head_move(&self, input: HeadMoveInput) {
         for handler in &self.handlers {
             handler.after_head_move(input.clone()).await;
+        }
+    }
+
+    async fn after_suspend(&self, input: SuspendInput) {
+        for handler in &self.handlers {
+            handler.after_suspend(input.clone()).await;
+        }
+    }
+
+    async fn before_resume(&self, input: SuspendInput) {
+        for handler in &self.handlers {
+            handler.before_resume(input.clone()).await;
         }
     }
 }

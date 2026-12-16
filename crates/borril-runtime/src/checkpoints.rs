@@ -77,6 +77,25 @@ pub struct FileChange {
     pub kind: FileChangeKind,
 }
 
+/// Why a restore leaves a path alone that it might otherwise have put back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// A nested git repository or submodule, whose files are not checkpointed.
+    NestedRepository,
+    /// A file over the size limit, which is left out of snapshots.
+    TooLarge,
+}
+
+/// A path a restore does not put back, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedPath {
+    /// Path relative to the project root, with `/` separators.
+    pub path: String,
+    /// Why it is left alone.
+    pub reason: SkipReason,
+}
+
 /// What a restore changed, or would change in a dry run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestorePlan {
@@ -87,6 +106,10 @@ pub struct RestorePlan {
     /// Files the restore would put back but that changed outside the agent since, and
     /// that were not forced. While there are any, nothing is restored.
     pub conflicts: Vec<String>,
+    /// Paths the restore can't cover, such as nested repositories, so a UI can say what
+    /// stays as it is.
+    #[serde(default)]
+    pub skipped: Vec<SkippedPath>,
     /// Whether the files were changed. Always false for a dry run or when there are
     /// conflicts.
     pub applied: bool,
