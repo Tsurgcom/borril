@@ -3595,6 +3595,7 @@ async fn e2e_threshold_compaction_reports_its_start_and_end_and_usage_reports_co
         },
         utility: None,
         fallback: None,
+        switchable: Vec::new(),
     };
     tpl.budget_policy = BudgetPolicy {
         max_context_tokens: 150,

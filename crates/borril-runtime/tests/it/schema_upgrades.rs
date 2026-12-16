@@ -205,6 +205,25 @@ async fn fixture_runtime(store: Arc<dyn BorrilStore>) -> BorrilRuntime {
 }
 
 async fn the_upgraded_fixture_still_works(store: Arc<dyn BorrilStore>) {
+    for (artifact_id, trusted) in [("upgraded_trusted", true), ("upgraded_untrusted", false)] {
+        store
+            .store_artifact(&borril_runtime::store::ArtifactRecord {
+                artifact_id: artifact_id.into(),
+                instance_id: "assistant:alice".into(),
+                turn_id: "turn_upgraded".into(),
+                bookmark_key: None,
+                content_type: "text/plain".into(),
+                byte_len: 2,
+                sha256: "0".repeat(64),
+                content: "ok".into(),
+                created_at_ms: 1,
+                trusted,
+            })
+            .await
+            .unwrap();
+        let loaded = store.load_artifact(artifact_id).await.unwrap().unwrap();
+        assert_eq!(loaded.trusted, trusted, "{artifact_id}");
+    }
     let rt = fixture_runtime(store).await;
 
     let listed = rt
