@@ -440,6 +440,7 @@ impl RuntimeBuilder {
 
         let specs = rt.registered_tool_specs().await;
         for mut agent in agents {
+            open_every_model(&rt, &mut agent).await;
             let skill_resources = agent.take_file_skill_resources();
             let plugins = agent.take_plugins();
             let commands = agent.take_commands();
@@ -492,6 +493,7 @@ impl BorrilRuntime {
         let mut agents = [agent];
         register_attached_tools(self, &mut agents).await?;
         let [mut agent] = agents;
+        open_every_model(self, &mut agent).await;
         let providers = self.list_providers().await;
         let default_provider = (providers.len() == 1).then(|| providers[0].id.clone());
         let specs = self.registered_tool_specs().await;
@@ -502,6 +504,27 @@ impl BorrilRuntime {
         self.register_template_with_commands(tpl, &plugins, skill_resources, commands)
             .await
     }
+}
+
+async fn open_every_model(rt: &BorrilRuntime, agent: &mut AgentDef) {
+    if !agent.take_switchable_to_every_model() {
+        return;
+    }
+    let providers: Vec<String> = rt
+        .list_providers()
+        .await
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    let mut models: Vec<String> = rt
+        .catalog()
+        .all_models()
+        .into_iter()
+        .filter(|m| !m.deprecated && m.pricing.is_some() && providers.contains(&m.provider))
+        .map(|m| format!("{}/{}", m.provider, m.id))
+        .collect();
+    models.sort();
+    agent.add_switchable_models(models);
 }
 
 async fn register_attached_tools(

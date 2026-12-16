@@ -7,7 +7,8 @@ use std::path::Path;
 ///
 /// The file holds `name`, `model` and optionally `purpose`, `instructions`, `skills` (directories
 /// of skill folders, relative to the file), `plugins` (built-in plugin names such as
-/// `sandbox`) and `max_steps`.
+/// `sandbox`), `switchable_models` (the `provider/model` names a session may be switched to)
+/// and `max_steps`.
 ///
 /// # Errors
 ///
@@ -58,6 +59,13 @@ pub fn parse(text: &str, base: &Path) -> Result<AgentDef, String> {
     if let Some(steps) = value.get("max_steps").and_then(Value::as_u64) {
         agent = agent.max_steps(steps as u32);
     }
+    let switchable = strings(&value, "switchable_models")?;
+    if let Some(bad) = switchable.iter().find(|m| !m.contains('/')) {
+        return Err(format!(
+            "'switchable_models' must list provider/model names, got '{bad}'"
+        ));
+    }
+    agent = agent.switchable_models(switchable);
     for plugin in strings(&value, "plugins")? {
         agent = agent.plugin(plugin);
     }
@@ -94,6 +102,34 @@ mod tests {
                 Path::new(".")
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn lists_the_models_a_session_may_switch_to() {
+        let agent = parse(
+            r#"{"name": "helper", "model": "anthropic/claude-sonnet-5-5",
+                "switchable_models": ["anthropic/claude-opus-5-5", "openai/gpt-6-luna"]}"#,
+            Path::new("."),
+        )
+        .unwrap();
+        let spec = agent
+            .into_template_spec(&std::collections::HashMap::new(), None)
+            .unwrap();
+        let names: Vec<String> = spec
+            .model_policy
+            .switchable
+            .iter()
+            .map(|m| format!("{}/{}", m.provider, m.model))
+            .collect();
+        assert_eq!(names, ["anthropic/claude-opus-5-5", "openai/gpt-6-luna"]);
+        assert!(
+            parse(
+                r#"{"name": "x", "model": "a/b", "switchable_models": ["bare"]}"#,
+                Path::new(".")
+            )
+            .unwrap_err()
+            .contains("provider/model")
         );
     }
 }

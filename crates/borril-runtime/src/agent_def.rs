@@ -50,6 +50,7 @@ pub struct AgentDef {
     utility_model: Option<String>,
     fallback_model: Option<String>,
     switchable_models: Vec<String>,
+    switchable_to_every_model: bool,
     tool_names: Vec<String>,
     explicit_tool_specs: Vec<ToolSpec>,
     attached_tools: Vec<AttachedTool>,
@@ -83,6 +84,7 @@ impl AgentDef {
             utility_model: None,
             fallback_model: None,
             switchable_models: Vec::new(),
+            switchable_to_every_model: false,
             tool_names: Vec::new(),
             explicit_tool_specs: Vec::new(),
             attached_tools: Vec::new(),
@@ -125,6 +127,7 @@ impl AgentDef {
         Self::new(id)
             .instructions(include_str!("../prompts/personal.md"))
             .auto_recall_vault(true)
+            .switchable_to_every_model()
     }
 
     pub fn work(id: impl Into<String>) -> Self {
@@ -204,6 +207,36 @@ impl AgentDef {
         self.switchable_models
             .extend(models.into_iter().map(Into::into));
         self
+    }
+
+    /// Lets the host or the user switch this agent to any priced catalog model whose provider
+    /// is registered when the agent is.
+    ///
+    /// Meant for an agent that belongs to its user, such as [`AgentDef::personal`], which
+    /// sets it. A provider registered later adds its models when the agent is registered
+    /// again.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::AgentDef;
+    ///
+    /// let agent = AgentDef::new("mine")
+    ///     .model("anthropic/claude-sonnet-5-5")
+    ///     .switchable_to_every_model();
+    /// # let _ = agent;
+    /// ```
+    pub fn switchable_to_every_model(mut self) -> Self {
+        self.switchable_to_every_model = true;
+        self
+    }
+
+    pub(crate) fn take_switchable_to_every_model(&mut self) -> bool {
+        std::mem::take(&mut self.switchable_to_every_model)
+    }
+
+    pub(crate) fn add_switchable_models(&mut self, models: Vec<String>) {
+        self.switchable_models.extend(models);
     }
 
     pub fn instructions(mut self, instructions: impl Into<String>) -> Self {

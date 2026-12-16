@@ -567,3 +567,39 @@ async fn production_refuses_an_unpriced_switchable_model() {
     .expect("a price registered in code satisfies the check");
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_personal_agent_may_switch_to_every_priced_model_with_credentials() {
+    let catalog = ModelCatalog::with_builtin_defaults();
+    catalog
+        .merge_json_str(
+            r#"{"providers": {"scripted": {"api": "openai_chat", "base_url": "http://127.0.0.1:9",
+                "models": {
+                    "small": {"pricing": {"input": 1, "output": 2}},
+                    "large": {"pricing": {"input": 3, "output": 6}},
+                    "plain": {}
+                }}}}"#,
+        )
+        .unwrap();
+    let rt = BorrilRuntime::builder()
+        .catalog(catalog)
+        .provider(scripted(vec![]))
+        .agent(AgentDef::personal("me").model("scripted/large"))
+        .build()
+        .await
+        .unwrap();
+    let status = rt
+        .model_status(&InstanceId::new("me", "alice"))
+        .await
+        .unwrap();
+    let allowed: Vec<String> = status
+        .allowed
+        .iter()
+        .map(|m| format!("{}/{}", m.provider, m.model))
+        .collect();
+    assert_eq!(allowed, ["scripted/large", "scripted/small"]);
+    rt.switch_model(&InstanceId::new("me", "alice"), "small", None)
+        .await
+        .unwrap();
+    rt.shutdown().await;
+}
