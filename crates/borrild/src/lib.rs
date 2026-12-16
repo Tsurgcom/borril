@@ -269,6 +269,9 @@ pub async fn register_builtin_plugins(
     runtime
         .register_plugin(PythonPlugin::new().limits(plugins.python_limits.clone()))
         .await?;
+    runtime
+        .register_plugin(borril_plugins::WebPlugin::new())
+        .await?;
     if let Some(root) = &plugins.coding_root {
         let mut coding = CodingPlugin::new(root);
         if plugins.coding_sandbox {

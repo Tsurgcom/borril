@@ -41,7 +41,7 @@ pub use permissions::{
 pub use rewind::{HeadMoveRefusal, HeadMoveReport, UndoneSideEffect};
 pub use rules::{
     PermissionRule, RuleAction, RuleScope, RuleSubject, RuleVerdict, ScopedRule, evaluate_rules,
-    glob_match, outside_root_asks, split_command, suggest_rule,
+    glob_match, outside_root_asks, split_command, suggest_rule, url_host,
 };
 pub use state::{
     BackgroundCompaction, InstanceState, LEGACY_TRUNCATED_ARGS_KEY, LifecycleState,

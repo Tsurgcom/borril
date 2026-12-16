@@ -248,6 +248,42 @@ pub enum RuleSubject {
         /// The argument holding the value.
         arg: String,
     },
+    /// A URL, matched by its host: `web_fetch(docs.rs)` or `web_fetch(*.github.com)`.
+    ///
+    /// The host is lowercased, without port, brackets or a trailing dot. A URL with user
+    /// information (`user@host`) or no host has no subject, so only rules on the bare tool
+    /// name match it.
+    Url {
+        /// The argument holding the URL.
+        arg: String,
+    },
+}
+
+/// Returns the host a URL names, as [`RuleSubject::Url`] matches it: lowercased, without
+/// port, IPv6 brackets or a trailing dot.
+///
+/// Returns `None` for text without `scheme://`, an empty host, or user information before
+/// the host.
+pub fn url_host(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    {
+        return None;
+    }
+    let authority = &rest[..rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len())];
+    if authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        &inner[..inner.find(']')?]
+    } else {
+        &authority[..authority.find(':').unwrap_or(authority.len())]
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
 }
 
 /// What the rules say about one call.
@@ -306,6 +342,12 @@ pub fn evaluate_rules(
             Some(other) => single(Subject::Text(&other.to_string())),
             None => single(Subject::Bare),
         },
+        Some(RuleSubject::Url { arg }) => {
+            match args.get(arg).and_then(Value::as_str).and_then(url_host) {
+                Some(host) => single(Subject::Text(&host)),
+                None => single(Subject::Bare),
+            }
+        }
         Some(RuleSubject::Path { arg, root, .. }) => {
             let raw = args.get(arg).and_then(Value::as_str).unwrap_or(".");
             match NormalPath::resolve(raw, root, home) {
@@ -382,6 +424,7 @@ pub fn suggest_rule(
             Value::String(text) => text.clone(),
             other => other.to_string(),
         },
+        Some(RuleSubject::Url { arg }) => url_host(args.get(arg)?.as_str()?)?,
         Some(RuleSubject::Path { arg, root, .. }) => {
             let raw = args.get(arg).and_then(Value::as_str).unwrap_or(".");
             let path = NormalPath::resolve(raw, root, home)?;
@@ -837,6 +880,58 @@ mod tests {
                 rule: r.parse().unwrap(),
             })
             .collect()
+    }
+
+    #[test]
+    fn url_subjects_match_the_host() {
+        assert_eq!(
+            url_host("https://Docs.RS./std?x").as_deref(),
+            Some("docs.rs")
+        );
+        assert_eq!(url_host("http://[::1]:8080/").as_deref(), Some("::1"));
+        assert_eq!(
+            url_host("http://127.0.0.1:9/a").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(url_host("https://docs.rs@evil.com/"), None);
+        assert_eq!(url_host("docs.rs/std"), None);
+        assert_eq!(url_host("https:///path"), None);
+        let subject = RuleSubject::Url { arg: "url".into() };
+        let rules = rules(&[
+            "web_fetch(*.github.com)",
+            "web_fetch(docs.rs)",
+            "web_fetch(evil.com)=deny",
+        ]);
+        let verdict = |url: &str| {
+            evaluate_rules(
+                &rules,
+                "web_fetch",
+                &json!({ "url": url }),
+                Some(&subject),
+                None,
+            )
+        };
+        assert_eq!(verdict("https://docs.rs/serde"), RuleVerdict::Allow);
+        assert_eq!(verdict("https://api.github.com/x"), RuleVerdict::Allow);
+        assert_eq!(verdict("https://docs.rs.evil.net/"), RuleVerdict::None);
+        assert_eq!(verdict("https://docs.rs@evil.com/"), RuleVerdict::None);
+        assert!(matches!(
+            verdict("http://EVIL.com:80/"),
+            RuleVerdict::Deny(_)
+        ));
+        assert_eq!(
+            suggest_rule(
+                "web_fetch",
+                &json!({"url": "https://docs.rs/a"}),
+                Some(&subject),
+                None
+            ),
+            Some(PermissionRule::with_pattern(
+                "web_fetch",
+                "docs.rs",
+                RuleAction::Allow
+            ))
+        );
     }
 
     fn bash() -> RuleSubject {

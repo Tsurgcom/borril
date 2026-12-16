@@ -97,6 +97,12 @@ pub struct ToolCx {
     /// The permission rules in effect for the session when the call started, in the order
     /// they are tried.
     pub permission_rules: Arc<Vec<ScopedRule>>,
+    /// Whether a person, the judge or the host approved this call, either before it ran or
+    /// after the tool suspended it with [`ToolError::suspend`]. A tool that suspends to ask
+    /// about something it found while running runs again with this set once the answer is
+    /// yes; it should remember what it asked about, because an approval given before the
+    /// call ran sets this too.
+    pub approved: bool,
 }
 
 impl ToolCx {
@@ -645,7 +651,7 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
         &self,
         ctx: &ActorContext,
         args: Value,
-        _approved: bool,
+        approved: bool,
     ) -> ToolExecutionOutcome {
         if let Err(errors) = validate_json_schema(&self.schema, &args) {
             return ToolExecutionOutcome::Error {
@@ -697,6 +703,7 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
                     .map(|source| source(&ctx.root_instance_id))
                     .unwrap_or_default(),
             ),
+            approved,
         };
 
         let res = self.tool.call(typed_args, cx).await;

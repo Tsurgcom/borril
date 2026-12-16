@@ -5,6 +5,7 @@ pub mod python;
 pub mod sandbox;
 #[cfg(feature = "wasm")]
 pub mod wasm;
+pub mod web;
 
 pub use coding::{Checkpoints, CodingPlugin, OsSandbox};
 pub use python::{PythonLimits, PythonPlugin};
@@ -15,3 +16,4 @@ pub use sandbox::{
 pub use wasm::{
     WASM_ABI_VERSION, WasmLimits, WasmManifest, WasmPlugin, WasmPluginError, WasmToolInfo,
 };
+pub use web::WebPlugin;

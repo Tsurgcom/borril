@@ -312,6 +312,7 @@ dependencies = [
  "monty",
  "monty-types",
  "regex",
+ "reqwest",
  "rustix",
  "schemars",
  "serde",
