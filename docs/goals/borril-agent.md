@@ -45,7 +45,7 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
    - A failed search releases the spend reservation it held.
 2. **The terminal UI.**
    - A full-screen view behind the same renderer interface as the inline one.
-   - Pasting images from the clipboard, once it needs no native dependency; image paths and `@` mentions already attach.
+   - Pasting images from the clipboard without a native dependency.
    - Themes and keybindings that the user configures.
    - UI blocks that plugins add.
 
