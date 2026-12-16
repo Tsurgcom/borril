@@ -697,6 +697,25 @@ impl BorrilRuntime {
         }
     }
 
+    /// The context a subagent holds: measured while it is loaded, otherwise the average
+    /// prompt of its last turn's model calls, or of all its calls.
+    async fn subagent_context_tokens(&self, instance_id: &InstanceId) -> Result<u32, RuntimeError> {
+        let Some(info) = self.inspect(instance_id).await? else {
+            return Ok(0);
+        };
+        if let Some(context) = info.context {
+            return Ok(context.tokens);
+        }
+        Ok(info
+            .last_turn_usage
+            .filter(|u| u.total_calls > 0)
+            .or(Some(info.usage_summary))
+            .filter(|u| u.total_calls > 0)
+            .map_or(0, |u| {
+                u32::try_from(u.tokens_in / u.total_calls).unwrap_or(u32::MAX)
+            }))
+    }
+
     async fn apply_model_choice(
         &self,
         instance_id: &InstanceId,
@@ -717,6 +736,12 @@ impl BorrilRuntime {
             && record.template_id == instance_id.template_id
         {
             let previous = self.current_model(instance_id, spec).await?;
+            if let Some(guard) = &guard
+                && !same_model(&previous, &choice)
+            {
+                let tokens = self.subagent_context_tokens(instance_id).await?;
+                guard.check(&previous, &choice, tokens, &self.inner().pricing)?;
+            }
             self.store()
                 .set_instance_model(
                     instance_id,

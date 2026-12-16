@@ -726,3 +726,71 @@ fn the_switch_confirmation_defaults_to_100k_tokens_in_both_profiles() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_subagent_switched_by_its_own_id_asks_first_too() {
+    let parent = scripted(vec![
+        vec![
+            ProviderEvent::ToolCallReady {
+                index: 0,
+                call_id: "c_spawn".into(),
+                name: "spawn_subagent".into(),
+                args: json!({"template_id": "helper", "brief": "look it up"}),
+            },
+            ProviderEvent::Completed {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ],
+        say("delegated"),
+    ]);
+    let helper = Arc::new(ScriptedProvider::new(
+        "ph",
+        vec![vec![
+            ProviderEvent::TextDelta("helper done".into()),
+            ProviderEvent::Completed {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage {
+                    input_tokens: 900,
+                    output_tokens: 5,
+                    ..TokenUsage::default()
+                },
+            },
+        ]],
+    ));
+    let rt = BorrilRuntime::builder()
+        .catalog(catalog())
+        .provider(parent.clone())
+        .provider(helper.clone())
+        .limit(
+            borril_runtime::LimitName::SwitchConfirmContextTokens,
+            borril_kernel::Limit::At(1),
+        )
+        .unwrap()
+        .agent(agent().subagents(["helper"]))
+        .agent(
+            AgentDef::new("helper")
+                .model("ph/h1")
+                .instructions("HELPER")
+                .switchable_models(["ph/h2"]),
+        )
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("assistant", "alice");
+    session.run("ask the helper").await.unwrap();
+    let export = session.export().await.unwrap().unwrap();
+    let sub = &export.subagents[0];
+    let sub_id = InstanceId::new(&sub.record.template_id, &sub.record.subagent_id);
+
+    let ask = required(rt.switch_model(&sub_id, "h2", None).await);
+    assert!(ask.dialog.body.contains("uncached"), "{}", ask.dialog.body);
+    assert_eq!(rt.model_status(&sub_id).await.unwrap().current.model, "h1");
+    let switched = rt
+        .switch_model_confirmed(&sub_id, "h2", None, &Confirmation::accept(&ask))
+        .await
+        .unwrap();
+    assert_eq!(switched.current.model, "h2");
+    required(rt.reset_model(&sub_id).await);
+    rt.shutdown().await;
+}
