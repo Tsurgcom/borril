@@ -55,7 +55,8 @@ pub use borril_kernel::{
     ActiveHours, ClockTime, HeadMoveRefusal, HeadMoveReport, HostNotice, JudgeDecision,
     JudgeVerdict, Limit, MAX_HOST_NOTICE_BYTES, MAX_TOOL_DETAILS_BYTES, PLAN_MODE_OFF_NOTICE,
     PLAN_MODE_ON_NOTICE, PLAN_MODE_REFUSAL, PermissionMode, PermissionRule, ProactiveSettings,
-    RuleAction, RuleScope, RuleSubject, ScopedRule, TimeSettings, ToolDetail, UndoneSideEffect,
+    ReasoningEffort, RuleAction, RuleScope, RuleSubject, ScopedRule, TimeSettings, ToolDetail,
+    UndoneSideEffect,
 };
 pub use builder::RuntimeBuilder;
 pub use checkpoints::{

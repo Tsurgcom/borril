@@ -16,7 +16,7 @@ pub const CONFIG_ENV: &str = "BORRIL_CONFIG";
 /// The environment variable naming the profile.
 pub const PROFILE_ENV: &str = "BORRIL_PROFILE";
 
-const TOP_LEVEL_KEYS: [&str; 8] = [
+const TOP_LEVEL_KEYS: [&str; 9] = [
     "profile",
     "mcp",
     "models_file",
@@ -25,6 +25,7 @@ const TOP_LEVEL_KEYS: [&str; 8] = [
     "development",
     "production",
     "daemon",
+    "agent",
 ];
 
 /// A config file that could not be used. Startup stops on it rather than running without it.
@@ -77,6 +78,8 @@ pub struct ConfigFile {
     pub production_permissions: Vec<PermissionRule>,
     /// The `[daemon]` table, which `borrild` reads and checks itself.
     pub daemon: Map<String, Value>,
+    /// The `[agent]` table, which the `borril agent` coding agent reads and checks itself.
+    pub agent: Map<String, Value>,
     /// MCP servers from the `[mcp.NAME]` tables, for both profiles.
     pub mcp: Vec<ConfigMcpServer>,
     /// MCP servers from `[development.mcp.NAME]`, which replace a shared one of the same name.
@@ -292,6 +295,12 @@ impl ConfigFile {
                         .as_object()
                         .cloned()
                         .ok_or_else(|| invalid("daemon must be a table".into()))?;
+                }
+                "agent" => {
+                    out.agent = val
+                        .as_object()
+                        .cloned()
+                        .ok_or_else(|| invalid("agent must be a table".into()))?;
                 }
                 other => {
                     return Err(invalid(format!(
@@ -736,6 +745,9 @@ rules = ["bash(git push*)=ask", "bash(git *)", "read(~/.ssh/**)=deny"]
 
 [daemon]
 log_format = "json"
+
+[agent]
+mode = "accept-edits"
 "#,
         )
         .unwrap();
@@ -785,6 +797,8 @@ log_format = "json"
             assert!(parse(bad).is_err(), "{bad}");
         }
         assert_eq!(cfg.daemon["log_format"], "json");
+        assert_eq!(cfg.agent["mode"], "accept-edits");
+        assert!(parse("agent = 1").is_err());
     }
 
     #[test]
