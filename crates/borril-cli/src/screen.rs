@@ -18,8 +18,6 @@ pub enum Tone {
     Dim,
     /// Errors.
     Error,
-    /// Tool calls.
-    Tool,
     /// The prompt.
     Prompt,
     /// Warnings and questions.
@@ -33,7 +31,6 @@ impl Tone {
             Tone::Plain => Style::default(),
             Tone::Dim => Style::hue(Hue::Muted).dim(),
             Tone::Error => Style::hue(Hue::Error),
-            Tone::Tool => Style::hue(Hue::Tool),
             Tone::Prompt => Style::hue(Hue::Accent).bold(),
             Tone::Notice => Style::hue(Hue::Warn),
         }

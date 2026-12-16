@@ -174,20 +174,6 @@ impl Meter {
             self.context = context;
         }
     }
-
-    /// Renders the figures as `$0.0123 · ctx 12% of 200.0k`, against the context window.
-    pub fn summary(&self) -> String {
-        let mut parts = vec![dollars(self.turn_cost_usd)];
-        if let Some(context) = &self.context {
-            let window = context.context_window.max(1);
-            parts.push(format!(
-                "ctx {}% of {}",
-                u64::from(context.tokens) * 100 / u64::from(window),
-                tokens(u64::from(window))
-            ));
-        }
-        parts.join(" · ")
-    }
 }
 
 /// Formats milliseconds briefly: `7ms`, `3.4s`, `4m05s`.
@@ -333,7 +319,6 @@ mod tests {
     #[test]
     fn meter_sums_turn_cost_and_keeps_context() {
         let mut meter = Meter::default();
-        assert_eq!(meter.summary(), "$0.0000");
         let context = ContextUsage {
             tokens: 50_000,
             compaction_threshold: 150_000,
@@ -341,9 +326,11 @@ mod tests {
         };
         meter.record(0.01, Some(context));
         meter.record(0.0025, None);
-        assert_eq!(meter.summary(), "$0.0125 · ctx 25% of 200.0k");
+        assert!((meter.turn_cost_usd - 0.0125).abs() < 1e-9);
+        assert_eq!(meter.context, Some(context));
         meter.start_turn();
-        assert_eq!(meter.summary(), "$0.0000 · ctx 25% of 200.0k");
+        assert_eq!(meter.turn_cost_usd, 0.0);
+        assert_eq!(meter.context, Some(context));
     }
 
     #[test]
