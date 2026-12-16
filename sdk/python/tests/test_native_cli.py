@@ -1096,7 +1096,13 @@ class TestCodingAgent(unittest.IsolatedAsyncioTestCase):
                     },
                 ),
                 text_reply("Edited the notes."),
-                tool_use("b1", "bash", {"command": "cat notes.txt"}),
+                tool_use("b0", "bash", {"command": "cat notes.txt | wc -l"}),
+                text_reply("Counted."),
+                tool_use(
+                    "b1",
+                    "bash",
+                    {"command": "python3 -c 'print(open(\"notes.txt\").read())'"},
+                ),
                 text_reply("Ran it."),
                 text_reply("Hello from the second terminal."),
                 text_reply("One shot done."),
@@ -1141,22 +1147,35 @@ class TestCodingAgent(unittest.IsolatedAsyncioTestCase):
         await a.idle("Edited the notes.")
         self.assertEqual(self.notes.read_text(), "after\n")
 
+        a.send("count the lines\r")
+        await a.idle("Counted.")
+        counted = a.text().split("count the lines")[-1]
+        self.assertIn("cat notes.txt | wc -l", counted)
+        self.assertNotIn("approve?", counted)
+
         a.send("show the file\r")
         await a.expect("approve?", after="show the file")
         a.send("y\r")
         await a.idle("Ran it.")
-        self.assertIn("cat notes.txt", a.text().split("show the file")[-1])
+        self.assertIn("python3 -c", a.text().split("show the file")[-1])
 
-        a.send("/undo 2\r")
+        a.send("/undo 3\r")
         await a.expect("~ notes.txt")
         await a.expect("also restore 1 file? [y/N]")
         a.send("y\r")
         await a.expect("restored 1 file")
         self.assertEqual(self.notes.read_text(), "before\n")
 
-        b = Pty(argv, self.env(), str(self.project))
+        c = Pty(
+            [str(CLI_BIN), "agent", "--mode", "auto"], self.env(), str(self.project)
+        )
+        await c.expect("--mode can't change this project's agent")
+        self.assertEqual(c.wait(), 2)
+
+        b = Pty([str(CLI_BIN), "agent"], self.env(), str(self.project))
         await b.expect("attached: another process holds this agent")
         await b.expect("the process that owns this agent decides")
+        await b.expect("mode ask")
         b.send("hello\r")
         await b.idle("Hello from the second terminal.")
         await a.idle("Hello from the second terminal.")

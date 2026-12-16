@@ -109,6 +109,19 @@ pub struct UiOptions {
     /// Lines the banner shows under the header when this terminal runs the agent, such as
     /// whether commands are sandboxed. An attached terminal says the owner decides instead.
     pub notices: Vec<String>,
+    /// Shows the conversation's permission mode in the banner, as it is stored, so a plan
+    /// mode set earlier shows too; the name given is used when the mode is the one paired with
+    /// it and this terminal runs the agent, such as `accept-edits` for `ask`.
+    pub mode_name: Option<(PermissionMode, String)>,
+}
+
+fn mode_label(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::AllowAll => "allow-all",
+        PermissionMode::Auto => "auto",
+        PermissionMode::Ask => "ask",
+        PermissionMode::Plan => "plan",
+    }
 }
 
 /// An answer to a suspended turn.
@@ -1193,6 +1206,20 @@ impl<W: Write> Ui<W> {
                 };
                 self.say(line, tone);
             }
+        }
+        if let Some((paired, name)) = self.opts.mode_name.clone() {
+            let stored = ready
+                .backend
+                .session(&ready.template_id, who.user.clone())
+                .permission_mode()
+                .await
+                .ok();
+            let shown = match stored {
+                Some(mode) if mode == paired && !attached => name,
+                Some(mode) => mode_label(mode).to_string(),
+                None => name,
+            };
+            self.say(format!("mode {shown}"), Tone::Dim);
         }
         self.say(
             "/help lists commands · @ attaches a file · Ctrl-G opens $EDITOR · Ctrl-D exits",

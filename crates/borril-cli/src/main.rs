@@ -634,19 +634,25 @@ async fn cmd_agent(args: CodingArgs) -> ExitCode {
     let Target::Coding(coding) = &target else {
         return usage_error("not the coding agent");
     };
-    let notices = vec![
-        format!(
-            "project {} · mode {}",
-            clean_line(&coding.root.display().to_string()),
-            if coding.plan {
-                "plan"
-            } else {
-                coding.config.mode.name()
-            }
-        ),
-        sandbox_notice(&coding.config).await,
-    ];
-    exit_code(interactive_until_exit(target, who, &args.display, "agent".into(), notices).await)
+    let mut owner_only = Vec::new();
+    if args.plan || args.mode.is_some() {
+        owner_only.push(if args.plan { "--plan" } else { "--mode" });
+    }
+    if args.no_sandbox {
+        owner_only.push("--no-sandbox");
+    }
+    let banner = Banner {
+        notices: vec![
+            format!("project {}", clean_line(&coding.root.display().to_string())),
+            sandbox_notice(&coding.config).await,
+        ],
+        mode_name: Some((
+            coding.config.mode.permission_mode(),
+            coding.config.mode.name().to_string(),
+        )),
+        owner_only,
+    };
+    exit_code(interactive_until_exit(target, who, &args.display, "agent".into(), banner).await)
 }
 
 async fn cmd_chat(args: ChatArgs) -> ExitCode {
@@ -673,7 +679,16 @@ async fn cmd_chat(args: ChatArgs) -> ExitCode {
         };
         return run_target(target, who, turn).await;
     }
-    exit_code(interactive_until_exit(target, who, &args.display, "chat".into(), Vec::new()).await)
+    exit_code(
+        interactive_until_exit(target, who, &args.display, "chat".into(), Banner::default()).await,
+    )
+}
+
+#[derive(Clone, Default)]
+struct Banner {
+    notices: Vec<String>,
+    mode_name: Option<(borril_runtime::PermissionMode, String)>,
+    owner_only: Vec<&'static str>,
 }
 
 async fn interactive_until_exit(
@@ -681,11 +696,25 @@ async fn interactive_until_exit(
     who: Who,
     display: &DisplayArgs,
     label: String,
-    notices: Vec<String>,
+    banner: Banner,
 ) -> Result<i32, String> {
     loop {
         let (started, link) = start(target.clone(), who.clone(), true).await?;
-        let code = interactive(link, display.into(), label.clone(), notices.clone()).await;
+        if matches!(started, Started::Attached) && !banner.owner_only.is_empty() {
+            started.stop().await;
+            return Err(format!(
+                "{} can't change this project's agent: another process runs it and owns its \
+                 mode and sandbox. Run borril agent without {}, use /plan in this terminal, \
+                 or quit the other terminal first",
+                banner.owner_only.join(" and "),
+                if banner.owner_only.len() == 1 {
+                    "it"
+                } else {
+                    "them"
+                }
+            ));
+        }
+        let code = interactive(link, display.into(), label.clone(), banner.clone()).await;
         started.stop().await;
         if code != Ok(ui::OWNER_GONE) {
             return code;
@@ -704,7 +733,7 @@ async fn interactive(
     link: HostLink,
     display: Display,
     label: String,
-    notices: Vec<String>,
+    banner: Banner,
 ) -> Result<i32, String> {
     let stdout = std::io::stdout();
     if !std::io::stdin().is_terminal() || !stdout.is_terminal() {
@@ -722,7 +751,8 @@ async fn interactive(
         output,
         theme: Theme::default(),
         label,
-        notices,
+        notices: banner.notices,
+        mode_name: banner.mode_name,
     };
     let guard = RawTerminal::enter().map_err(|e| format!("cannot use the terminal: {e}"))?;
     let signalled = async {
@@ -784,8 +814,14 @@ async fn cmd_repl(args: ReplArgs) -> ExitCode {
         creation_hint(fresh, &args.file);
         return code;
     }
-    let code =
-        interactive_until_exit(target, who, &args.display, label(&args.file), Vec::new()).await;
+    let code = interactive_until_exit(
+        target,
+        who,
+        &args.display,
+        label(&args.file),
+        Banner::default(),
+    )
+    .await;
     creation_hint(fresh, &args.file);
     exit_code(code)
 }
@@ -800,7 +836,7 @@ async fn cmd_attach(args: AttachArgs) -> ExitCode {
         link,
         (&args.display).into(),
         clean_line(&args.label),
-        Vec::new(),
+        Banner::default(),
     )
     .await;
     shutdown.cancel();
