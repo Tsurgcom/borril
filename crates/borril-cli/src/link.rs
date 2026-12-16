@@ -634,8 +634,21 @@ where
 }
 
 /// The name this terminal gives itself when it attaches.
+///
+/// The label stays within what the owner shows other terminals, 64 characters with no control
+/// characters, so the terminal still recognises its own messages when they come back.
 pub fn terminal_label(user: &str) -> String {
-    format!("{user} in terminal {}", std::process::id())
+    let suffix = format!(" in terminal {}", std::process::id());
+    let room = 64usize.saturating_sub(suffix.chars().count());
+    let user: String = user
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')
+        })
+        .take(room)
+        .collect();
+    format!("{user}{suffix}")
 }
 
 /// Checks that the attached process runs the agent `template_id`.
@@ -655,4 +668,17 @@ pub async fn check_attached(
         .map_err(|e| {
             format!("another process holds {db} but does not run the agent {template_id:?}: {e}")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_or_escaped_user_still_fits_the_label_the_owner_shows() {
+        let label = terminal_label(&format!("\u{1b}[31m{}", "u".repeat(200)));
+        assert_eq!(label.chars().count(), 64);
+        assert!(label.chars().all(|c| !c.is_control()));
+        assert!(label.ends_with(&format!(" in terminal {}", std::process::id())));
+    }
 }

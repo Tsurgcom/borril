@@ -5,7 +5,7 @@
 //! before it reaches anyone's terminal.
 
 use borril_kernel::{JUDGE_INTERACTION_KIND, PendingInteraction, TurnOutcome};
-use borril_runtime::{AgentEvent, MessageSource};
+use borril_runtime::{AgentEvent, AttachmentSummary, MessageSource};
 
 /// The most characters of a client's label that other clients are shown.
 pub(crate) const MAX_LABEL_CHARS: usize = 64;
@@ -13,9 +13,9 @@ pub(crate) const MAX_LABEL_CHARS: usize = 64;
 /// Returns the event as wire clients may see it, or `None` when they must not see it.
 ///
 /// A judge's wait is the instance's own state, never a question for a person, so neither
-/// its suspension nor a turn that ends on it is relayed. Labels and message text that
-/// another connection wrote lose their control characters, and labels are capped at
-/// [`MAX_LABEL_CHARS`].
+/// its suspension nor a turn that ends on it is relayed. Labels, message text and
+/// attachment names that another connection wrote lose their control characters, and
+/// labels and names are capped at [`MAX_LABEL_CHARS`].
 pub(crate) fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
     match event {
         AgentEvent::Suspended {
@@ -47,7 +47,14 @@ pub(crate) fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
         } => Some(AgentEvent::UserMessage {
             turn_id,
             text: strip_controls(&text, true),
-            attachments,
+            attachments: attachments
+                .into_iter()
+                .map(|a| AttachmentSummary {
+                    kind: clean_label(&a.kind),
+                    media_type: a.media_type.map(|m| clean_label(&m)),
+                    filename: a.filename.map(|f| clean_label(&f)),
+                })
+                .collect(),
             source: match source {
                 MessageSource::Host { by } => MessageSource::Host {
                     by: by.map(|by| clean_label(&by)),
@@ -113,10 +120,10 @@ mod tests {
     use super::*;
     use borril_kernel::state::ContextUsage;
     use borril_kernel::{
-        CompactionReason, HeadMoveReport, JudgeDecision, JudgeVerdict, OnSteerPolicy,
+        CompactionReason, FailureCode, HeadMoveReport, JudgeDecision, JudgeVerdict, OnSteerPolicy,
         PermissionMode, TokenUsage,
     };
-    use borril_runtime::{AttachmentSummary, GapChannel, ToolProgress, TurnSpend};
+    use borril_runtime::{GapChannel, ToolProgress, TurnSpend};
     use serde_json::{Value, json};
 
     const GOLDENS: &str = concat!(
@@ -358,6 +365,90 @@ mod tests {
                 },
             ),
             (
+                "turn_finished_failed",
+                AgentEvent::TurnFinished {
+                    turn_id: t(),
+                    outcome: TurnOutcome::Failed {
+                        code: FailureCode::ModelFatal,
+                        detail: "key revoked".into(),
+                        usage: usage(),
+                    },
+                },
+            ),
+            (
+                "turn_finished_suspended",
+                AgentEvent::TurnFinished {
+                    turn_id: t(),
+                    outcome: TurnOutcome::Suspended {
+                        interaction: interaction("approval"),
+                        usage: usage(),
+                    },
+                },
+            ),
+            (
+                "turn_finished_gate_failed",
+                AgentEvent::TurnFinished {
+                    turn_id: t(),
+                    outcome: TurnOutcome::GateFailed {
+                        last_draft: json!("draft"),
+                        diagnostics: "not JSON".into(),
+                        usage: usage(),
+                    },
+                },
+            ),
+            (
+                "turn_finished_budget_exhausted",
+                AgentEvent::TurnFinished {
+                    turn_id: t(),
+                    outcome: TurnOutcome::BudgetExhausted {
+                        output: json!("Out of budget."),
+                        usage: usage(),
+                    },
+                },
+            ),
+            (
+                "user_message_schedule",
+                AgentEvent::UserMessage {
+                    turn_id: t(),
+                    text: "Check the build".into(),
+                    attachments: vec![],
+                    source: MessageSource::Schedule,
+                    steer: false,
+                },
+            ),
+            (
+                "user_message_proactive",
+                AgentEvent::UserMessage {
+                    turn_id: t(),
+                    text: "Remind them".into(),
+                    attachments: vec![],
+                    source: MessageSource::Proactive,
+                    steer: false,
+                },
+            ),
+            (
+                "user_message_agent_steer",
+                AgentEvent::UserMessage {
+                    turn_id: t(),
+                    text: "Also this".into(),
+                    attachments: vec![],
+                    source: MessageSource::Agent {
+                        from: "planner:ada".into(),
+                    },
+                    steer: true,
+                },
+            ),
+            (
+                "user_message_host",
+                AgentEvent::UserMessage {
+                    turn_id: t(),
+                    text: "Hi".into(),
+                    attachments: vec![],
+                    source: MessageSource::Host { by: None },
+                    steer: false,
+                },
+            ),
+            (
                 "permission_mode_changed",
                 AgentEvent::PermissionModeChanged {
                     mode: PermissionMode::Plan,
@@ -461,20 +552,32 @@ mod tests {
         );
         assert_eq!(by.chars().count(), MAX_LABEL_CHARS);
 
-        let Some(AgentEvent::UserMessage { text, source, .. }) =
-            wire_agent_event(AgentEvent::UserMessage {
-                turn_id: "t1".into(),
-                text: "line one\n\tline two\u{1b}[31m\u{9b}red".into(),
-                attachments: vec![],
-                source: MessageSource::Agent {
-                    from: format!("{label}\nnext"),
-                },
-                steer: true,
-            })
+        let Some(AgentEvent::UserMessage {
+            text,
+            source,
+            attachments,
+            ..
+        }) = wire_agent_event(AgentEvent::UserMessage {
+            turn_id: "t1".into(),
+            text: "line one\n\tline two\u{1b}[31m\u{9b}red".into(),
+            attachments: vec![AttachmentSummary {
+                kind: "text".into(),
+                media_type: Some("text/plain\u{1b}[2J".into()),
+                filename: Some(label.clone()),
+            }],
+            source: MessageSource::Agent {
+                from: format!("{label}\nnext"),
+            },
+            steer: true,
+        })
         else {
             panic!("relayed");
         };
         assert_eq!(text, "line one\n\tline two[31mred");
+        assert_eq!(attachments[0].media_type.as_deref(), Some("text/plain[2J"));
+        let name = attachments[0].filename.as_deref().unwrap();
+        assert!(name.chars().all(|c| !c.is_control()), "{name:?}");
+        assert_eq!(name.chars().count(), MAX_LABEL_CHARS);
         let MessageSource::Agent { from } = source else {
             panic!("{source:?}");
         };

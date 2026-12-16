@@ -166,6 +166,80 @@
     "turn_id": "t1",
     "type": "turn_finished"
   },
+  "turn_finished_budget_exhausted": {
+    "outcome": {
+      "BudgetExhausted": {
+        "output": "Out of budget.",
+        "usage": {
+          "cache_write_tokens": 0,
+          "cached_read_tokens": 0,
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "reasoning_tokens": 0
+        }
+      }
+    },
+    "turn_id": "t1",
+    "type": "turn_finished"
+  },
+  "turn_finished_failed": {
+    "outcome": {
+      "Failed": {
+        "code": "ModelFatal",
+        "detail": "key revoked",
+        "usage": {
+          "cache_write_tokens": 0,
+          "cached_read_tokens": 0,
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "reasoning_tokens": 0
+        }
+      }
+    },
+    "turn_id": "t1",
+    "type": "turn_finished"
+  },
+  "turn_finished_gate_failed": {
+    "outcome": {
+      "GateFailed": {
+        "diagnostics": "not JSON",
+        "last_draft": "draft",
+        "usage": {
+          "cache_write_tokens": 0,
+          "cached_read_tokens": 0,
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "reasoning_tokens": 0
+        }
+      }
+    },
+    "turn_id": "t1",
+    "type": "turn_finished"
+  },
+  "turn_finished_suspended": {
+    "outcome": {
+      "Suspended": {
+        "interaction": {
+          "interaction_id": "i1",
+          "kind": "approval",
+          "on_steer": "Keep",
+          "payload": {
+            "call_id": "c1"
+          },
+          "prompt": "May I?"
+        },
+        "usage": {
+          "cache_write_tokens": 0,
+          "cached_read_tokens": 0,
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "reasoning_tokens": 0
+        }
+      }
+    },
+    "turn_id": "t1",
+    "type": "turn_finished"
+  },
   "turn_started": {
     "port_id": "chat",
     "turn_id": "t1",
@@ -239,6 +313,43 @@
     },
     "steer": false,
     "text": "Fix the bug",
+    "turn_id": "t1",
+    "type": "user_message"
+  },
+  "user_message_agent_steer": {
+    "source": {
+      "from": "planner:ada",
+      "kind": "agent"
+    },
+    "steer": true,
+    "text": "Also this",
+    "turn_id": "t1",
+    "type": "user_message"
+  },
+  "user_message_host": {
+    "source": {
+      "kind": "host"
+    },
+    "steer": false,
+    "text": "Hi",
+    "turn_id": "t1",
+    "type": "user_message"
+  },
+  "user_message_proactive": {
+    "source": {
+      "kind": "proactive"
+    },
+    "steer": false,
+    "text": "Remind them",
+    "turn_id": "t1",
+    "type": "user_message"
+  },
+  "user_message_schedule": {
+    "source": {
+      "kind": "schedule"
+    },
+    "steer": false,
+    "text": "Check the build",
     "turn_id": "t1",
     "type": "user_message"
   }
