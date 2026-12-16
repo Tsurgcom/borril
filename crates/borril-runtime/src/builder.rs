@@ -243,8 +243,9 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Applies a config file: its profile when none was chosen, its catalog, and its limits
-    /// for the active profile, below the builder's own limits.
+    /// Applies a config file: its profile when none was chosen, its catalog, its limits for
+    /// the active profile, below the builder's own limits, and its permission rules for the
+    /// active profile.
     pub fn config_file(mut self, file: ConfigFile) -> Self {
         self.config_file = Some(file);
         self
@@ -357,6 +358,9 @@ impl RuntimeBuilder {
 
         let rt =
             BorrilRuntime::construct(store, self.hygiene, self.telemetry, pricing, config, false);
+        if let Some(file) = &self.config_file {
+            rt.set_developer_permission_rules(file.permission_rules(profile).to_vec());
+        }
         for (pattern, price) in self.pricing {
             rt.register_pricing(pattern, price);
         }

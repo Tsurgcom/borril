@@ -29,8 +29,8 @@ use crate::tools::{
 use crate::typed_tool::{Permission, Tool, ToolRegistrationMeta, TypedToolAdapter};
 use borril_kernel::{
     CALL_TOOL_NAME, CancelReason, CancelScope, ContentPart, Envelope, FrameEntry, InstanceId,
-    ModelRef, PermissionMode, ResumeDecision, SEARCH_TOOLS_NAME, SenderRef, SteerMessage,
-    TemplateSpec, ToolSpec, TurnOutcome,
+    ModelRef, PermissionMode, PermissionRule, ResumeDecision, SEARCH_TOOLS_NAME, SenderRef,
+    SteerMessage, TemplateSpec, ToolSpec, TurnOutcome,
 };
 use borril_providers::{
     ModelCatalog, ModelPricing, ModelProvider, PricingEntry, PricingRegistry, ProviderCapabilities,
@@ -109,7 +109,7 @@ pub(crate) const RESERVED_TOOL_NAMES: &[&str] = &[
 pub(crate) struct TemplateEntry {
     pub(crate) spec: Arc<TemplateSpec>,
     builtins: HashMap<String, Arc<dyn ToolHandler>>,
-    pub(crate) plugin_tool_meta: std::collections::BTreeMap<String, (Permission, bool)>,
+    pub(crate) plugin_tool_meta: std::collections::BTreeMap<String, crate::plugin::PluginToolMeta>,
     pub(crate) plugin_hooks: Option<Arc<dyn HookHandler>>,
     plugins: Vec<Arc<LoadedPlugin>>,
     pub(crate) commands: crate::commands::CommandRegistry,
@@ -264,6 +264,8 @@ pub(crate) struct RuntimeInner {
     pub(crate) proxied_interactions: ProxiedInteractionMap,
     pub(crate) session_approved_tools: Arc<StdMutex<HashMap<String, HashMap<String, String>>>>,
     pub(crate) template_permissions: StdMutex<HashMap<String, TemplatePermissions>>,
+    pub(crate) conversation_rules: StdMutex<HashMap<String, Vec<PermissionRule>>>,
+    pub(crate) config_rules: StdMutex<Vec<PermissionRule>>,
     pub(crate) subagent_semaphores: Arc<StdMutex<HashMap<String, Arc<Semaphore>>>>,
     pub(crate) proactive_events: broadcast::Sender<ProactiveEvent>,
     pub(crate) proactive_in_flight: StdMutex<HashSet<String>>,
@@ -1138,6 +1140,8 @@ impl BorrilRuntime {
                     proxied_interactions: Arc::new(StdMutex::new(HashMap::new())),
                     session_approved_tools: Arc::new(StdMutex::new(HashMap::new())),
                     template_permissions: StdMutex::new(HashMap::new()),
+                    conversation_rules: StdMutex::new(HashMap::new()),
+                    config_rules: StdMutex::new(Vec::new()),
                     subagent_semaphores: Arc::new(StdMutex::new(HashMap::new())),
                     proactive_events: crate::proactive::proactive_channel(),
                     proactive_in_flight: StdMutex::new(HashSet::new()),

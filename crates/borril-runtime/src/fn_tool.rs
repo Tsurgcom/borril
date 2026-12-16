@@ -2,7 +2,7 @@ use crate::typed_tool::{
     IntoToolOutput, Permission, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
 };
 use async_trait::async_trait;
-use borril_kernel::TrustLevel;
+use borril_kernel::{RuleSubject, TrustLevel};
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -25,6 +25,7 @@ pub struct FnTool<A> {
     permission: Permission,
     deferred: bool,
     speculative_safe: bool,
+    rule_subject: Option<RuleSubject>,
     handler: Handler<A>,
 }
 
@@ -38,6 +39,7 @@ impl<A> Clone for FnTool<A> {
             permission: self.permission,
             deferred: self.deferred,
             speculative_safe: self.speculative_safe,
+            rule_subject: self.rule_subject.clone(),
             handler: self.handler.clone(),
         }
     }
@@ -171,6 +173,7 @@ where
         permission: Permission::Allow,
         deferred: false,
         speculative_safe: false,
+        rule_subject: None,
         handler,
     }
 }
@@ -234,6 +237,13 @@ impl<A> FnTool<A> {
         self.speculative_safe = true;
         self
     }
+
+    /// Declares the argument that permission rule patterns match, such as the path in
+    /// `edit(src/**)` or the command in `bash(git status*)`.
+    pub fn rule_subject(mut self, subject: RuleSubject) -> Self {
+        self.rule_subject = Some(subject);
+        self
+    }
 }
 
 #[async_trait]
@@ -269,6 +279,10 @@ where
 
     fn speculative_safe(&self) -> bool {
         self.speculative_safe
+    }
+
+    fn rule_subject(&self) -> Option<RuleSubject> {
+        self.rule_subject.clone()
     }
 
     async fn call(&self, args: A, cx: ToolCx) -> Result<ToolOutput, ToolError> {

@@ -1,14 +1,15 @@
 use crate::runtime::{GlobalTools, TemplateEntry};
 use crate::typed_tool::Permission;
-use borril_kernel::{ConcurrencyClass, TemplateSpec, ToolSpec, TrustLevel};
+use borril_kernel::{ConcurrencyClass, RuleSubject, TemplateSpec, ToolSpec, TrustLevel};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PinnedTool {
     pub(crate) permission: Permission,
     pub(crate) speculative_safe: bool,
+    pub(crate) rule_subject: Option<RuleSubject>,
 }
 
 pub(crate) type PinnedTools = Arc<HashMap<String, PinnedTool>>;
@@ -16,20 +17,21 @@ pub(crate) type PinnedTools = Arc<HashMap<String, PinnedTool>>;
 pub(crate) fn pin_tools(entry: &TemplateEntry, globals: &GlobalTools) -> PinnedTools {
     let mut pinned = HashMap::new();
     for spec in &entry.spec.tools {
-        let meta =
-            if let Some(&(permission, speculative_safe)) = entry.plugin_tool_meta.get(&spec.name) {
-                PinnedTool {
-                    permission,
-                    speculative_safe,
-                }
-            } else if let Some(m) = globals.meta.get(&spec.name) {
-                PinnedTool {
-                    permission: m.permission,
-                    speculative_safe: m.speculative_safe,
-                }
-            } else {
-                continue;
-            };
+        let meta = if let Some(m) = entry.plugin_tool_meta.get(&spec.name) {
+            PinnedTool {
+                permission: m.permission,
+                speculative_safe: m.speculative_safe,
+                rule_subject: m.rule_subject.clone(),
+            }
+        } else if let Some(m) = globals.meta.get(&spec.name) {
+            PinnedTool {
+                permission: m.permission,
+                speculative_safe: m.speculative_safe,
+                rule_subject: m.rule_subject.clone(),
+            }
+        } else {
+            continue;
+        };
         pinned.insert(spec.name.clone(), meta);
     }
     Arc::new(pinned)
@@ -41,6 +43,7 @@ pub(crate) struct ToolPolicies {
     pub(crate) speculative_safe: HashSet<String>,
     pub(crate) schema_conflicts: HashMap<String, String>,
     pub(crate) identities: HashMap<String, String>,
+    pub(crate) subjects: HashMap<String, RuleSubject>,
 }
 
 impl ToolPolicies {
@@ -101,8 +104,12 @@ fn tighten(spec: &mut ToolSpec, other: &ToolSpec) {
     spec.concurrency = stricter_concurrency(&spec.concurrency, &other.concurrency);
 }
 
-fn identity(spec: &ToolSpec, permission: Permission) -> String {
-    let bytes = serde_json::to_vec(&(spec, permission)).unwrap_or_default();
+fn identity(spec: &ToolSpec, permission: Permission, subject: Option<&RuleSubject>) -> String {
+    let bytes = match subject {
+        Some(subject) => serde_json::to_vec(&(spec, permission, subject)),
+        None => serde_json::to_vec(&(spec, permission)),
+    }
+    .unwrap_or_default();
     Sha256::digest(&bytes)
         .iter()
         .take(16)
@@ -122,15 +129,19 @@ pub(crate) fn tool_policies(
     let mut speculative_safe = HashSet::new();
     let mut schema_conflicts = HashMap::new();
     let mut identities = HashMap::new();
+    let mut subjects = HashMap::new();
     for spec in &base.tools {
         let mut effective = spec.clone();
-        let (mut permission, mut safe) = pinned
+        let (mut permission, mut safe, mut subject) = pinned
             .get(&spec.name)
-            .map(|p| (p.permission, p.speculative_safe))
-            .unwrap_or((Permission::Allow, false));
+            .map(|p| (p.permission, p.speculative_safe, p.rule_subject.clone()))
+            .unwrap_or((Permission::Allow, false, None));
         if let Some(global) = globals.meta.get(&spec.name) {
             permission = stricter_permission(permission, global.permission);
             safe &= global.speculative_safe;
+            if subject.is_none() {
+                subject.clone_from(&global.rule_subject);
+            }
             if let Some(registered) = &global.spec {
                 tighten(&mut effective, registered);
                 if registered.params_schema != spec.params_schema {
@@ -148,9 +159,12 @@ pub(crate) fn tool_policies(
             && let Some(newer) = entry.spec.tool(&spec.name)
         {
             tighten(&mut effective, newer);
-            if let Some(&(newer_permission, newer_safe)) = entry.plugin_tool_meta.get(&spec.name) {
-                permission = stricter_permission(permission, newer_permission);
-                safe &= newer_safe;
+            if let Some(newer) = entry.plugin_tool_meta.get(&spec.name) {
+                permission = stricter_permission(permission, newer.permission);
+                safe &= newer.speculative_safe;
+                if subject.is_none() {
+                    subject.clone_from(&newer.rule_subject);
+                }
             }
         }
         if safe && !schema_conflicts.contains_key(&spec.name) {
@@ -159,7 +173,13 @@ pub(crate) fn tool_policies(
         if permission != Permission::Allow {
             permissions.insert(spec.name.clone(), permission);
         }
-        identities.insert(spec.name.clone(), identity(&effective, permission));
+        identities.insert(
+            spec.name.clone(),
+            identity(&effective, permission, subject.as_ref()),
+        );
+        if let Some(subject) = subject {
+            subjects.insert(spec.name.clone(), subject);
+        }
         changed |= effective != *spec;
         tools.push(effective);
     }
@@ -176,6 +196,7 @@ pub(crate) fn tool_policies(
         speculative_safe,
         schema_conflicts,
         identities,
+        subjects,
     }
 }
 

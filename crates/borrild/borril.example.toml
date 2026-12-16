@@ -70,6 +70,24 @@ wrap_up_allowance_usd = 2.5           # 0 = strict stop at max_turn_spend_usd
 wrap_up_steps = 3
 wrap_up_notice_amounts = false
 
+# Permission rules for the profile, tried in order after a conversation's own rules.
+# A rule is TOOL or TOOL(PATTERN), optionally followed by =allow (the default), =ask or =deny.
+# A deny rule wins wherever it is; otherwise the first rule that matches a call decides it.
+# PATTERN matches the argument the tool declares: a path (`*` stays within a directory, `**`
+# crosses directories, relative to the tool's root, `~` is the home directory), a shell
+# command's words (each part of `a && b`, `a | b` or `a; b` must match), or a plain value.
+[development.permissions]
+rules = [
+  # "bash(git status*)",
+  # "bash(cargo test*)",
+  # "edit(src/**)",
+  # "read(~/.ssh/**)=deny",
+  # "mcp__github__*=ask",
+]
+
+[production.permissions]
+rules = []
+
 # Daemon settings. A borrild flag of the same meaning wins over the key.
 [daemon]
 # Database: a SQLite path, sqlite://PATH or postgres://URL (--db). Falls back to BORRIL_DB,

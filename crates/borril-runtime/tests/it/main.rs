@@ -8,6 +8,7 @@ mod fn_tools;
 mod instance_deletion;
 mod mcp_stdio;
 mod permission_modes;
+mod permission_rules;
 #[cfg(feature = "postgres")]
 mod pg_support;
 mod plugins;

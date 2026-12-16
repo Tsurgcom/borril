@@ -677,6 +677,62 @@ impl Session {
         self.resume(interaction_id, ResumeDecision::Approve).await
     }
 
+    /// Approves a pending call and adds `rule`, typically from
+    /// [`suggested_rule`](Self::suggested_rule), so matching calls run without asking.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`BorrilRuntime::add_permission_rule`] and [`resume`](Self::resume)
+    /// return. The rule is added before the call resumes, so it stays even if resuming fails.
+    pub async fn approve_with_rule(
+        &self,
+        interaction_id: impl Into<String>,
+        scope: borril_kernel::RuleScope,
+        rule: borril_kernel::PermissionRule,
+    ) -> Result<TurnStream, RuntimeError> {
+        self.runtime
+            .add_permission_rule(&self.instance_id, scope, rule)
+            .await?;
+        self.resume(interaction_id, ResumeDecision::Approve).await
+    }
+
+    /// Suggests the rule an "always allow" answer to `interaction` would add. See
+    /// [`BorrilRuntime::suggested_rule`].
+    pub async fn suggested_rule(
+        &self,
+        interaction: &borril_kernel::PendingInteraction,
+    ) -> Option<borril_kernel::PermissionRule> {
+        self.runtime
+            .suggested_rule(&self.instance_id, interaction)
+            .await
+    }
+
+    /// Adds a permission rule to this conversation or to the developer's rules. See
+    /// [`BorrilRuntime::add_permission_rule`].
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`BorrilRuntime::add_permission_rule`] returns.
+    pub async fn add_permission_rule(
+        &self,
+        scope: borril_kernel::RuleScope,
+        rule: borril_kernel::PermissionRule,
+    ) -> Result<bool, RuntimeError> {
+        self.runtime
+            .add_permission_rule(&self.instance_id, scope, rule)
+            .await
+    }
+
+    /// Returns the permission rules in effect for this conversation, in the order they are
+    /// tried. See [`BorrilRuntime::permission_rules`].
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`BorrilRuntime::permission_rules`] returns.
+    pub async fn permission_rules(&self) -> Result<Vec<borril_kernel::ScopedRule>, RuntimeError> {
+        self.runtime.permission_rules(&self.instance_id).await
+    }
+
     pub async fn reject(
         &self,
         interaction_id: impl Into<String>,

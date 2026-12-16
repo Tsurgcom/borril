@@ -5,6 +5,7 @@ pub mod guardrails;
 pub mod limit;
 pub mod permissions;
 pub mod rewind;
+pub mod rules;
 pub mod state;
 pub mod step;
 pub mod time;
@@ -36,6 +37,10 @@ pub use permissions::{
     PermissionSettings, Provenance, decide,
 };
 pub use rewind::{HeadMoveRefusal, HeadMoveReport, UndoneSideEffect};
+pub use rules::{
+    PermissionRule, RuleAction, RuleScope, RuleSubject, RuleVerdict, ScopedRule, evaluate_rules,
+    glob_match, outside_root_asks, split_command, suggest_rule,
+};
 pub use state::{
     BackgroundCompaction, InstanceState, LEGACY_TRUNCATED_ARGS_KEY, LifecycleState,
     PendingToolCall, ResumePoint, StreamState, SuspendedSnapshot, ToolCallResult, ToolCallSlot,

@@ -307,6 +307,7 @@ impl AgentDef {
             spec: Some(spec.clone()),
             permission: tool.permission(),
             speculative_safe: tool.speculative_safe(),
+            rule_subject: tool.rule_subject(),
         };
         let tool = Arc::new(tool);
         let register: ToolRegistration = Arc::new(move |rt: BorrilRuntime| {

@@ -1,6 +1,9 @@
 use crate::actor::ActorCommand;
-use crate::runtime::{BorrilRuntime, RuntimeError};
-use borril_kernel::{InstanceId, ModelRef, PermissionMode};
+use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
+use borril_kernel::{
+    InstanceId, ModelRef, PendingInteraction, PermissionMode, PermissionRule, RuleScope,
+    RuleSubject, ScopedRule,
+};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::oneshot;
 
@@ -166,5 +169,217 @@ impl BorrilRuntime {
                 instance_id.canonical()
             ))),
         }
+    }
+}
+
+impl RuntimeInner {
+    pub(crate) async fn effective_rules(&self, session: &InstanceId) -> Vec<ScopedRule> {
+        let mut out: Vec<ScopedRule> = self
+            .conversation_rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session.canonical())
+            .into_iter()
+            .flatten()
+            .map(|rule| ScopedRule {
+                scope: RuleScope::Conversation,
+                rule: rule.clone(),
+            })
+            .collect();
+        out.extend(
+            self.config_rules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|rule| ScopedRule {
+                    scope: RuleScope::Developer,
+                    rule: rule.clone(),
+                }),
+        );
+        out
+    }
+
+    pub(crate) async fn rule_subject_for(
+        &self,
+        template_id: &str,
+        tool_name: &str,
+    ) -> Option<RuleSubject> {
+        if let Some(entry) = self.templates.read().await.get(template_id)
+            && let Some(meta) = entry.plugin_tool_meta.get(tool_name)
+            && meta.rule_subject.is_some()
+        {
+            return meta.rule_subject.clone();
+        }
+        self.tools
+            .read()
+            .await
+            .meta
+            .get(tool_name)
+            .and_then(|meta| meta.rule_subject.clone())
+    }
+}
+
+pub(crate) fn home_dir() -> Option<String> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|home| home.starts_with('/'))
+}
+
+impl BorrilRuntime {
+    /// Adds a permission rule to a conversation or to the developer's rules, and returns
+    /// whether it was new.
+    ///
+    /// A [`RuleScope::Conversation`] rule applies to `instance_id`'s conversation until the
+    /// runtime stops or the conversation is deleted. A [`RuleScope::Developer`] rule applies
+    /// to every conversation in the runtime, after the config file's rules. Rules live in
+    /// memory and are never written to the store. They apply from the next call the model
+    /// makes. Only the host can add rules: nothing a model, tool, steer, wake or bus message
+    /// sends can.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use borril_runtime::BorrilRuntime;
+    /// # use borril_kernel::{InstanceId, RuleScope};
+    /// # async fn demo(rt: &BorrilRuntime) -> Result<(), Box<dyn std::error::Error>> {
+    /// let id = InstanceId::new("coder", "alice");
+    /// rt.add_permission_rule(&id, RuleScope::Developer, "read(~/.ssh/**)=deny".parse()?)
+    ///     .await?;
+    /// rt.add_permission_rule(&id, RuleScope::Conversation, "bash(cargo test*)".parse()?)
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Never fails today; the `Result` leaves room for scopes that are checked.
+    pub async fn add_permission_rule(
+        &self,
+        instance_id: &InstanceId,
+        scope: RuleScope,
+        rule: PermissionRule,
+    ) -> Result<bool, RuntimeError> {
+        let added = {
+            let mut conversations;
+            let mut developer;
+            let rules = match scope {
+                RuleScope::Conversation => {
+                    conversations = self
+                        .inner()
+                        .conversation_rules
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    conversations.entry(instance_id.canonical()).or_default()
+                }
+                RuleScope::Developer => {
+                    developer = self
+                        .inner()
+                        .config_rules
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    &mut *developer
+                }
+            };
+            if rules.contains(&rule) {
+                false
+            } else {
+                rules.push(rule);
+                true
+            }
+        };
+        self.inner().bump_registry_generation();
+        Ok(added)
+    }
+
+    /// Removes a permission rule from a conversation or from the developer's rules, and
+    /// returns whether it was there.
+    ///
+    /// # Errors
+    ///
+    /// Never fails today; the `Result` leaves room for scopes that are checked.
+    pub async fn remove_permission_rule(
+        &self,
+        instance_id: &InstanceId,
+        scope: RuleScope,
+        rule: &PermissionRule,
+    ) -> Result<bool, RuntimeError> {
+        let removed = {
+            let mut conversations;
+            let mut developer;
+            let rules = match scope {
+                RuleScope::Conversation => {
+                    conversations = self
+                        .inner()
+                        .conversation_rules
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    conversations.entry(instance_id.canonical()).or_default()
+                }
+                RuleScope::Developer => {
+                    developer = self
+                        .inner()
+                        .config_rules
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    &mut *developer
+                }
+            };
+            let before = rules.len();
+            rules.retain(|r| r != rule);
+            before != rules.len()
+        };
+        self.inner().bump_registry_generation();
+        Ok(removed)
+    }
+
+    /// Replaces the developer's rules, which apply to every conversation after its own. The
+    /// builder starts them from the active profile's `[permissions]` table in the config file.
+    pub fn set_developer_permission_rules(&self, rules: Vec<PermissionRule>) {
+        *self
+            .inner()
+            .config_rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = rules;
+        self.inner().bump_registry_generation();
+    }
+
+    /// Returns the rules in effect for a conversation, in the order they are tried: the
+    /// conversation's own, then the developer's, each oldest first. A deny rule wins wherever
+    /// it is; otherwise the first rule that matches a call decides it.
+    ///
+    /// # Errors
+    ///
+    /// Never fails today; the `Result` leaves room for rules that must be loaded.
+    pub async fn permission_rules(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<ScopedRule>, RuntimeError> {
+        Ok(self.inner().effective_rules(instance_id).await)
+    }
+
+    /// Suggests the rule an "always allow" answer to an approval would add: the command's
+    /// first two words for a shell tool, such as `bash(git status*)`, the exact path or value
+    /// for other tools that declare a rule subject, or the bare tool name.
+    ///
+    /// Returns `None` when the interaction is not a tool approval, or for a shell command
+    /// with several parts or one the rule parser can't vouch for, which no prefix rule
+    /// describes safely.
+    pub async fn suggested_rule(
+        &self,
+        instance_id: &InstanceId,
+        interaction: &PendingInteraction,
+    ) -> Option<PermissionRule> {
+        let tool_name = interaction.payload.get("tool_name")?.as_str()?;
+        let args = interaction
+            .payload
+            .get("args")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let subject = self
+            .inner()
+            .rule_subject_for(&instance_id.template_id, tool_name)
+            .await;
+        borril_kernel::suggest_rule(tool_name, &args, subject.as_ref(), home_dir().as_deref())
     }
 }

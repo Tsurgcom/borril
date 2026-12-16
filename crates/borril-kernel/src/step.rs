@@ -2033,10 +2033,25 @@ fn decide_tool_calls(
         match decide(
             &state.permissions,
             &resolved.name,
+            &resolved.args,
             mutating,
             turn_tainted,
             call.approved,
         ) {
+            Decision::Deny(rule) => {
+                let message = Decision::denial_message(&rule);
+                let len = message.len();
+                slots.push(ToolCallSlot::Settled(ToolCallResult {
+                    call_id: call.call_id,
+                    tool_name: call.tool_name,
+                    content: json!({ "error": message }),
+                    is_error: true,
+                    trust: TrustLevel::Trusted,
+                    denial_source: Some(DenialSource::Policy),
+                    raw_byte_len: len,
+                }));
+                continue;
+            }
             Decision::Run => {}
             Decision::RunApproved => call.approved = true,
             Decision::Ask => {

@@ -1,7 +1,7 @@
 use crate::profile::{
     LimitKind, LimitName, LimitOverrides, Profile, fraction_to_permille, usd_to_micro,
 };
-use borril_kernel::Limit;
+use borril_kernel::{Limit, PermissionRule};
 use borril_providers::{CatalogDocument, ModelCatalog};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -67,6 +67,10 @@ pub struct ConfigFile {
     pub development: LimitOverrides,
     /// Limits for the `production` profile.
     pub production: LimitOverrides,
+    /// Permission rules for the `development` profile, in the order they are tried.
+    pub development_permissions: Vec<PermissionRule>,
+    /// Permission rules for the `production` profile, in the order they are tried.
+    pub production_permissions: Vec<PermissionRule>,
     /// The `[daemon]` table, which `borrild` reads and checks itself.
     pub daemon: Map<String, Value>,
 }
@@ -148,8 +152,14 @@ impl ConfigFile {
                     }
                 }
                 "catalog" => out.catalog = Some(parse_catalog(val).map_err(invalid)?),
-                "development" => out.development = parse_section(key, val).map_err(invalid)?,
-                "production" => out.production = parse_section(key, val).map_err(invalid)?,
+                "development" => {
+                    (out.development, out.development_permissions) =
+                        parse_section(key, val).map_err(invalid)?;
+                }
+                "production" => {
+                    (out.production, out.production_permissions) =
+                        parse_section(key, val).map_err(invalid)?;
+                }
                 "daemon" => {
                     out.daemon = val
                         .as_object()
@@ -172,6 +182,14 @@ impl ConfigFile {
         match profile {
             Profile::Development => &self.development,
             Profile::Production => &self.production,
+        }
+    }
+
+    /// Returns the permission rules the file sets for `profile`, in the order they are tried.
+    pub fn permission_rules(&self, profile: Profile) -> &[PermissionRule] {
+        match profile {
+            Profile::Development => &self.development_permissions,
+            Profile::Production => &self.production_permissions,
         }
     }
 
@@ -218,12 +236,20 @@ pub fn resolve_profile(
     Ok((Profile::Development, "default"))
 }
 
-fn parse_section(section: &str, val: &Value) -> Result<LimitOverrides, String> {
+fn parse_section(
+    section: &str,
+    val: &Value,
+) -> Result<(LimitOverrides, Vec<PermissionRule>), String> {
     let table = val
         .as_object()
         .ok_or_else(|| format!("[{section}] must be a table"))?;
     let mut out = LimitOverrides::default();
+    let mut rules = Vec::new();
     for (key, val) in table {
+        if key == "permissions" {
+            rules = parse_permissions(section, val)?;
+            continue;
+        }
         if key == "limits" {
             let limits = val
                 .as_object()
@@ -241,10 +267,41 @@ fn parse_section(section: &str, val: &Value) -> Result<LimitOverrides, String> {
                     .map_err(|e| format!("{section}.limits: {e}"))?;
             }
         } else {
-            return Err(format!("unknown key '{section}.{key}'; expected 'limits'"));
+            return Err(format!(
+                "unknown key '{section}.{key}'; expected 'limits' or 'permissions'"
+            ));
         }
     }
-    Ok(out)
+    Ok((out, rules))
+}
+
+fn parse_permissions(section: &str, val: &Value) -> Result<Vec<PermissionRule>, String> {
+    let table = val
+        .as_object()
+        .ok_or_else(|| format!("[{section}.permissions] must be a table"))?;
+    let mut rules = Vec::new();
+    for (key, val) in table {
+        if key != "rules" {
+            return Err(format!(
+                "unknown key '{section}.permissions.{key}'; expected 'rules'"
+            ));
+        }
+        let items = val.as_array().ok_or_else(|| {
+            format!(
+                "{section}.permissions.rules must be a list of rules such as \"bash(git status*)\""
+            )
+        })?;
+        for item in items {
+            let text = item
+                .as_str()
+                .ok_or_else(|| format!("{section}.permissions.rules must be a list of strings"))?;
+            rules.push(
+                text.parse()
+                    .map_err(|e| format!("{section}.permissions.rules: {e}"))?,
+            );
+        }
+    }
+    Ok(rules)
 }
 
 fn parse_limit(name: LimitName, val: &Value) -> Result<Limit<u64>, String> {
@@ -344,6 +401,9 @@ max_steps_per_turn = 40
 max_turn_spend_usd = 2.5
 daily_spend_per_user_usd = 10
 
+[development.permissions]
+rules = ["bash(git push*)=ask", "bash(git *)", "read(~/.ssh/**)=deny"]
+
 [daemon]
 log_format = "json"
 "#,
@@ -366,7 +426,34 @@ log_format = "json"
             cfg.development.get(LimitName::StepsPerTurn),
             Limit::Unlimited
         );
-        assert!(cfg.catalog.unwrap().providers.contains_key("local"));
+        assert!(
+            cfg.catalog
+                .as_ref()
+                .unwrap()
+                .providers
+                .contains_key("local")
+        );
+        let rules: Vec<String> = cfg
+            .permission_rules(Profile::Development)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                "bash(git push*)=ask",
+                "bash(git *)=allow",
+                "read(~/.ssh/**)=deny"
+            ]
+        );
+        assert!(cfg.permission_rules(Profile::Production).is_empty());
+        for bad in [
+            "[development.permissions]\nrules = [\"bash(\"]",
+            "[development.permissions]\nallow = []",
+            "[production.permissions]\nrules = \"bash\"",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
         assert_eq!(cfg.daemon["log_format"], "json");
     }
 

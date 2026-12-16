@@ -2037,6 +2037,7 @@ impl ChildLoop {
 
     async fn refresh_permissions(&self, state: &mut InstanceState, policies: &ToolPolicies) {
         let judge_available = self.judge(state).await.is_some();
+        let rules = self.rt.effective_rules(&self.driver.root_instance_id).await;
         state.permissions = PermissionSettings {
             mode: self.mode,
             tools: policies
@@ -2047,6 +2048,13 @@ impl ChildLoop {
             session_grants: Default::default(),
             judge_available,
             review_calls: self.hooks.snapshot().await.is_some(),
+            rules,
+            subjects: policies
+                .subjects
+                .iter()
+                .map(|(name, subject)| (name.clone(), subject.clone()))
+                .collect(),
+            home: crate::permissions::home_dir(),
         };
     }
 

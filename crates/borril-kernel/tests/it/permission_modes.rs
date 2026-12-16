@@ -98,6 +98,7 @@ fn instance(mode: PermissionMode, judge_available: bool) -> InstanceState {
         session_grants: Default::default(),
         judge_available,
         review_calls: false,
+        ..Default::default()
     };
     state
 }
@@ -324,11 +325,12 @@ fn last_tool_result(state: &InstanceState, call_id: &str) -> ToolCallResult {
 }
 
 #[test]
+#[allow(non_upper_case_globals)]
 fn the_mode_table_decides_every_combination() {
     use Decision::{Judge, Run, RunApproved};
     use Permission::{Allow, Ask, AskIfMutating};
     use PermissionMode::{AllowAll, Auto};
-    let ask = Decision::Ask;
+    const ask: Decision = Decision::Ask;
     let cases = [
         (Allow, false, false, [Run, Run, Run]),
         (Allow, true, false, [Run, Run, Run]),
@@ -353,17 +355,20 @@ fn the_mode_table_decides_every_combination() {
             };
             settings.tools.insert("t".into(), policy);
             assert_eq!(
-                decide(&settings, "t", mutating, tainted, false),
+                decide(&settings, "t", &Value::Null, mutating, tainted, false),
                 want,
                 "{policy:?} mutating={mutating} tainted={tainted} in {mode:?}"
             );
             settings.session_grants.insert("t".into());
-            let granted = decide(&settings, "t", mutating, tainted, false);
+            let granted = decide(&settings, "t", &Value::Null, mutating, tainted, false);
             assert!(
                 matches!(granted, Run | RunApproved),
                 "a session grant runs {policy:?} in {mode:?}, got {granted:?}"
             );
-            assert_eq!(decide(&settings, "t", mutating, tainted, true), RunApproved);
+            assert_eq!(
+                decide(&settings, "t", &Value::Null, mutating, tainted, true),
+                RunApproved
+            );
         }
     }
 
@@ -373,7 +378,7 @@ fn the_mode_table_decides_every_combination() {
         ..Default::default()
     };
     assert_eq!(no_judge.effective_mode(), PermissionMode::Ask);
-    assert_eq!(decide(&no_judge, "t", true, true, false), ask);
+    assert_eq!(decide(&no_judge, "t", &Value::Null, true, true, false), ask);
     assert_eq!(PermissionSettings::default().mode, Auto);
 }
 
@@ -1051,4 +1056,87 @@ fn a_memory_write_from_a_call_the_judge_approved_is_kept_while_tainted() {
         })
         .unwrap();
     assert_eq!(patches.len(), 1);
+}
+
+fn with_rules(state: &mut InstanceState, rules: &[&str]) {
+    state.permissions.rules = rules
+        .iter()
+        .map(|r| ScopedRule {
+            scope: RuleScope::Developer,
+            rule: r.parse().unwrap(),
+        })
+        .collect();
+    state
+        .permissions
+        .subjects
+        .insert("send_email".into(), RuleSubject::Value { arg: "to".into() });
+}
+
+#[test]
+fn a_deny_rule_settles_the_call_before_the_judge_or_a_person() {
+    for mode in [
+        PermissionMode::AllowAll,
+        PermissionMode::Auto,
+        PermissionMode::Ask,
+    ] {
+        let mut state = instance(mode, true);
+        with_rules(&mut state, &["send_email(x)", "send_email(x)=deny"]);
+        let request = read_untrusted_page(&mut state);
+        let effects = call_tools(&mut state, request, &[("s1", "send_email")]);
+        assert!(executed(&effects).is_empty(), "{mode:?}");
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::JudgeToolCall { .. }))
+        );
+        assert!(suspended_interaction(&effects).is_none());
+        let result = last_tool_result(&state, "s1");
+        assert!(result.is_error);
+        assert_eq!(result.denial_source, Some(DenialSource::Policy));
+        assert!(result.content.to_string().contains("send_email(x)=deny"));
+    }
+}
+
+#[test]
+fn an_allow_rule_skips_the_judge_and_an_ask_rule_asks_in_every_mode() {
+    let mut state = instance(PermissionMode::Auto, true);
+    with_rules(&mut state, &["send_email(x)"]);
+    let request = read_untrusted_page(&mut state);
+    let effects = call_tools(&mut state, request, &[("s1", "send_email")]);
+    let calls = executed(&effects);
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].approved);
+
+    for mode in [
+        PermissionMode::AllowAll,
+        PermissionMode::Auto,
+        PermissionMode::Ask,
+    ] {
+        let mut state = instance(mode, true);
+        with_rules(&mut state, &["lookup=ask"]);
+        let request = start(&mut state, "t1", "look it up");
+        let effects = call_tools(&mut state, request, &[("l1", "lookup")]);
+        assert!(executed(&effects).is_empty(), "{mode:?}");
+        let effects = persist_suspension(&mut state, &effects);
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::JudgeToolCall { .. }))
+        );
+        assert_eq!(
+            suspended_interaction(&effects).unwrap().kind,
+            "tool_approval"
+        );
+    }
+}
+
+#[test]
+fn a_rule_on_another_value_leaves_the_mode_in_charge() {
+    let mut state = instance(PermissionMode::Auto, true);
+    with_rules(&mut state, &["send_email(y)"]);
+    let request = read_untrusted_page(&mut state);
+    let effects = call_tools(&mut state, request, &[("s1", "send_email")]);
+    assert!(executed(&effects).is_empty());
+    let effects = persist_suspension(&mut state, &effects);
+    assert_eq!(judge_request(&effects).tool_name, "send_email");
 }

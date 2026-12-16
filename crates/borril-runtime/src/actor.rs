@@ -653,6 +653,10 @@ async fn refresh_permissions(
             .is_some(),
         None => false,
     };
+    let rules = match &rt {
+        Some(rt) => rt.effective_rules(&state.id).await,
+        None => Vec::new(),
+    };
     state.permissions = PermissionSettings {
         mode: own.unwrap_or(template.mode),
         tools: policies
@@ -667,6 +671,13 @@ async fn refresh_permissions(
             .collect(),
         judge_available,
         review_calls: handles.hooks.snapshot().await.is_some(),
+        rules,
+        subjects: policies
+            .subjects
+            .iter()
+            .map(|(name, subject)| (name.clone(), subject.clone()))
+            .collect(),
+        home: crate::permissions::home_dir(),
     };
 }
 
@@ -677,38 +688,47 @@ pub(crate) fn recheck_permissions(
     settings: &PermissionSettings,
     calls: Vec<borril_kernel::ExecutableToolCall>,
     tainted: bool,
-) -> (Vec<borril_kernel::ExecutableToolCall>, Vec<String>) {
+) -> (
+    Vec<borril_kernel::ExecutableToolCall>,
+    Vec<(String, String)>,
+) {
     let mut run = Vec::with_capacity(calls.len());
     let mut refused = Vec::new();
     for call in calls {
         let decision = borril_kernel::decide(
             settings,
             &call.tool_name,
+            &call.args,
             call.concurrency.is_mutating(),
             tainted,
             call.approved,
         );
         match decision {
             borril_kernel::Decision::Run | borril_kernel::Decision::RunApproved => run.push(call),
-            _ => refused.push(call.call_id),
+            borril_kernel::Decision::Deny(rule) => {
+                refused.push((call.call_id, borril_kernel::Decision::denial_message(&rule)))
+            }
+            _ => refused.push((call.call_id, PERMISSION_CHANGED.into())),
         }
     }
     (run, refused)
 }
 
-pub(crate) fn refuse_calls(batch_id: u64, refused: Vec<String>, tx: mpsc::Sender<KernelEvent>) {
+pub(crate) fn refuse_calls(
+    batch_id: u64,
+    refused: Vec<(String, String)>,
+    tx: mpsc::Sender<KernelEvent>,
+) {
     if refused.is_empty() {
         return;
     }
     tokio::spawn(async move {
-        for call_id in refused {
+        for (call_id, message) in refused {
             let _ = tx
                 .send(KernelEvent::ToolCallFinished {
                     batch_id,
                     call_id,
-                    outcome: ToolExecutionOutcome::Error {
-                        message: PERMISSION_CHANGED.into(),
-                    },
+                    outcome: ToolExecutionOutcome::Error { message },
                     now_ms: now_epoch_ms(),
                 })
                 .await;

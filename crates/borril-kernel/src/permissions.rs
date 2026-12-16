@@ -1,3 +1,6 @@
+use crate::rules::{
+    PermissionRule, RuleSubject, RuleVerdict, ScopedRule, evaluate_rules, outside_root_asks,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,6 +51,12 @@ pub struct PermissionSettings {
     pub session_grants: BTreeSet<String>,
     pub judge_available: bool,
     pub review_calls: bool,
+    #[serde(default)]
+    pub rules: Vec<ScopedRule>,
+    #[serde(default)]
+    pub subjects: BTreeMap<String, RuleSubject>,
+    #[serde(default)]
+    pub home: Option<String>,
 }
 
 impl PermissionSettings {
@@ -61,25 +70,62 @@ impl PermissionSettings {
     pub fn tool(&self, tool_name: &str) -> Permission {
         self.tools.get(tool_name).copied().unwrap_or_default()
     }
+
+    pub fn rule_verdict(&self, tool_name: &str, args: &Value) -> RuleVerdict {
+        evaluate_rules(
+            &self.rules,
+            tool_name,
+            args,
+            self.subjects.get(tool_name),
+            self.home.as_deref(),
+        )
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
     Run,
     RunApproved,
     Judge,
     Ask,
+    Deny(PermissionRule),
+}
+
+impl Decision {
+    pub fn denial_message(rule: &PermissionRule) -> String {
+        format!("Not run: the permission rule {rule} denies this call.")
+    }
 }
 
 pub fn decide(
     settings: &PermissionSettings,
     tool_name: &str,
+    args: &Value,
     mutating: bool,
     tainted: bool,
     approved: bool,
 ) -> Decision {
+    let verdict = settings.rule_verdict(tool_name, args);
+    if let RuleVerdict::Deny(rule) = verdict {
+        return Decision::Deny(rule);
+    }
     if approved {
         return Decision::RunApproved;
+    }
+    match verdict {
+        RuleVerdict::Allow => return Decision::RunApproved,
+        RuleVerdict::Ask => return Decision::Ask,
+        RuleVerdict::None | RuleVerdict::Deny(_) => {}
+    }
+    if outside_root_asks(
+        settings.subjects.get(tool_name),
+        args,
+        settings.home.as_deref(),
+    ) {
+        return match settings.effective_mode() {
+            PermissionMode::AllowAll => Decision::RunApproved,
+            _ => Decision::Ask,
+        };
     }
     let policy = settings.tool(tool_name);
     let needs_approval = match policy {

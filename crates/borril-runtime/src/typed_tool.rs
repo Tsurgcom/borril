@@ -4,8 +4,8 @@ use crate::schema::{format_validation_error, validate_json_schema};
 use crate::tools::ToolHandler;
 use async_trait::async_trait;
 use borril_kernel::{
-    ConcurrencyClass, InstanceId, PendingInteraction, ProfilePatch, ToolExecutionOutcome, ToolSpec,
-    TrustLevel,
+    ConcurrencyClass, InstanceId, PendingInteraction, ProfilePatch, RuleSubject,
+    ToolExecutionOutcome, ToolSpec, TrustLevel,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -341,6 +341,12 @@ pub trait Tool: Send + Sync + 'static {
         false
     }
 
+    /// Returns the argument that permission rule patterns match, or `None` when rules on the
+    /// tool can only name the tool.
+    fn rule_subject(&self) -> Option<RuleSubject> {
+        None
+    }
+
     /// Returns the JSON schema of the arguments, as built by [`args_schema`].
     fn parameters(&self) -> Value {
         args_schema::<Self::Args>().0
@@ -379,6 +385,10 @@ impl<T: Tool> Tool for Arc<T> {
 
     fn speculative_safe(&self) -> bool {
         self.as_ref().speculative_safe()
+    }
+
+    fn rule_subject(&self) -> Option<RuleSubject> {
+        self.as_ref().rule_subject()
     }
 
     fn parameters(&self) -> Value {
@@ -422,6 +432,7 @@ pub struct ToolRegistrationMeta {
     pub spec: Option<ToolSpec>,
     pub permission: Permission,
     pub speculative_safe: bool,
+    pub rule_subject: Option<RuleSubject>,
 }
 
 impl Default for ToolRegistrationMeta {
@@ -430,6 +441,7 @@ impl Default for ToolRegistrationMeta {
             spec: None,
             permission: Permission::Allow,
             speculative_safe: false,
+            rule_subject: None,
         }
     }
 }
@@ -466,6 +478,7 @@ impl<T: Tool> TypedToolAdapter<T> {
             spec: Some(self.spec()),
             permission: self.tool.permission(),
             speculative_safe: self.tool.speculative_safe(),
+            rule_subject: self.tool.rule_subject(),
         }
     }
 }

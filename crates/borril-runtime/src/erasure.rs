@@ -128,6 +128,10 @@ impl RuntimeInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key);
+        self.conversation_rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         self.subagent_semaphores
             .lock()
             .unwrap_or_else(|e| e.into_inner())
