@@ -734,8 +734,19 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         self.mock._responses[:] = [
             tool_use("c1", "lookup", {"city": "Paris"}),
             text_reply("Sunny:\n\n```sh\necho sunny\n```"),
+            tool_use(
+                "c2",
+                "edit_file",
+                {
+                    "path": "notes.md",
+                    "old_string": "old line",
+                    "new_string": "new line",
+                },
+            ),
+            text_reply("Edited."),
         ]
         path = self.write_agent()
+        Path(self.dir.name, "notes.md").write_text("old line\n")
         db = str(Path(self.dir.name) / "shared.db")
         argv = [str(CLI_BIN), "repl", str(path), "--db", db]
         env = _env()
@@ -751,6 +762,20 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
             self.assertIn("⏺ lookup Paris", text)
             self.assertIn("⎿ Paris is sunny.", text)
             self.assertIn("```sh\r\necho sunny\r\n", text)
+        b.send("fix @notes.md\r")
+        await b.expect("+ notes.md")
+        await a.expect("approve?", after="fix")
+        await b.expect("approve?", after="fix")
+        b.send("y\r")
+        for term in (a, b):
+            await term.idle("Edited.")
+            text = term.text().split("echo sunny")[-1]
+            self.assertIn("1 - old line", text)
+            self.assertIn("⏺ edit_file notes.md · +1 -1", text)
+            self.assertIn("1 + new line", text.split("+1 -1")[-1])
+        self.assertIn(
+            '<file path=\\"notes.md\\">', json.dumps(self.mock.seen_bodies[2])
+        )
         a.send("/exit\r")
         self.assertEqual(a.wait(), 0)
         await b.expect("went away")
