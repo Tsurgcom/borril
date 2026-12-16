@@ -19,6 +19,7 @@ mod pg_support;
 mod plan_mode;
 mod plugins;
 mod postgres_store;
+mod postgres_takeover;
 mod proactive;
 mod prompts;
 mod recovery;

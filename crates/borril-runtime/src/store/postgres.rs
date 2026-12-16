@@ -3745,6 +3745,32 @@ pub async fn drop_schema(url: &str, schema: &str) -> Result<(), StoreError> {
     result
 }
 
+/// Ends the server connection that holds the owner claim on `schema`, as a network failure
+/// or `pg_terminate_backend` would, for tests of what a lost claim does. Returns how many
+/// connections it ended.
+///
+/// # Errors
+///
+/// Returns an error when the server can't be reached.
+#[cfg(feature = "conformance")]
+pub async fn terminate_owner_claim(url: &str, schema: &str) -> Result<u64, StoreError> {
+    let target = conn::parse_target(url, None)?;
+    let (client, driver) = conn::connect(&target).await?;
+    let result = client
+        .query(
+            "SELECT pg_terminate_backend(pid) FROM pg_locks
+             WHERE locktype = 'advisory' AND granted AND objsubid = 2
+               AND classid = ($1::int4)::oid AND objid = (hashtext($2))::oid",
+            &[&OWNER_LOCK, &schema],
+        )
+        .await
+        .map(|rows| rows.len() as u64)
+        .map_err(map_pg_err);
+    drop(client);
+    let _ = driver.await;
+    result
+}
+
 /// Returns the database server's current write-ahead log position in bytes, for tests that
 /// measure how much a store writes.
 ///

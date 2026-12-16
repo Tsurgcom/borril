@@ -1963,3 +1963,62 @@ async fn p0_3_and_p1_4_hook_and_gate_timeouts_fail_closed_and_send_host_cancel_p
     drop(c_r);
     srv.await.unwrap();
 }
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daemon_that_loses_its_postgres_claim_exits() {
+    let Ok(url) = std::env::var("BORRIL_TEST_POSTGRES_URL") else {
+        eprintln!("skipped: BORRIL_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = format!("borrild_t_{}", uuid::Uuid::new_v4().simple());
+    let created = borril_runtime::PostgresStore::connect_with_options(
+        &url,
+        borril_runtime::PostgresOptions {
+            schema: Some(schema.clone()),
+            max_connections: 1,
+            ..borril_runtime::PostgresOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    drop(created);
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{separator}options=-c%20search_path%3D{schema}");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_borrild"))
+        .args(["--stdio", "--no-sandbox", "--db", &scoped])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn borrild");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut notes = Vec::new();
+    send_rpc(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "host.hello",
+        json!({ "protocol_version": "0.2", "host_id": "claim-test" }),
+        &mut notes,
+    )
+    .await
+    .expect("the daemon serves");
+    assert_eq!(
+        borril_runtime::store::postgres::terminate_owner_claim(&url, &schema)
+            .await
+            .unwrap(),
+        1
+    );
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("a daemon without its claim stops serving")
+        .unwrap();
+    assert!(!status.success(), "{status:?}");
+    drop(stdin);
+    borril_runtime::store::postgres::drop_schema(&url, &schema)
+        .await
+        .unwrap();
+}
