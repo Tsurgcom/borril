@@ -7,7 +7,7 @@ use std::io::{self, Read};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OnceCell, watch};
@@ -17,7 +17,6 @@ const JOB_BUFFER_BYTES: usize = 1 << 20;
 const MAX_JOBS: usize = 16;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
-const NOTICE_COMMAND_CHARS: usize = 200;
 
 /// The optional OS sandbox for `bash`: bubblewrap with the project writable and everything
 /// else read-only.
@@ -83,6 +82,7 @@ struct Job {
     output: Mutex<Output>,
     state: watch::Sender<JobState>,
     reported: Mutex<bool>,
+    waiters: AtomicUsize,
     started: Instant,
 }
 
@@ -318,8 +318,10 @@ impl Shell {
             .and_then(|id| i32::try_from(id).ok())
             .unwrap_or(0);
         let max = self.max_output;
-        let progress = cx.progress.clone();
-        let collector = tokio::task::spawn_blocking(move || collect_output(reader, max, &progress));
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let shared = pending.clone();
+        let collector = tokio::task::spawn_blocking(move || collect_output(reader, max, &shared));
+        let relay = tokio::spawn(relay_progress(pending, cx.progress.clone()));
         let ending = tokio::select! {
             status = child.wait() => match status {
                 Ok(status) => Ending::Exited(status),
@@ -329,6 +331,7 @@ impl Shell {
             () = cx.cancel.cancelled() => Ending::Cancelled,
         };
         kill_group(pgid);
+        relay.abort();
         if !matches!(ending, Ending::Exited(_)) {
             let _ = child.wait().await;
         }
@@ -421,6 +424,7 @@ impl Shell {
             }),
             state,
             reported: Mutex::new(false),
+            waiters: AtomicUsize::new(0),
             started: Instant::now(),
         });
         self.jobs
@@ -502,9 +506,11 @@ impl Shell {
         id: &str,
         wait_secs: Option<u64>,
         cx: &ToolCx,
-    ) -> Result<Value, ToolError> {
+    ) -> Result<ToolOutput, ToolError> {
         let job = self.job(&cx.instance_id.canonical(), id)?;
         if let Some(secs) = wait_secs.filter(|s| *s > 0) {
+            job.waiters.fetch_add(1, Ordering::SeqCst);
+            let _waiting = Waiting(&job);
             let mut rx = job.state.subscribe();
             let wait = rx.wait_for(|state| *state != JobState::Running);
             tokio::select! {
@@ -525,7 +531,15 @@ impl Shell {
         output.push_str(&tail(&text, self.max_output));
         result["output"] = json!(output);
         result["running_secs"] = json!(job.started.elapsed().as_secs());
-        Ok(result)
+        let unseen = missed + text.len();
+        let out = ToolOutput::json(result);
+        if unseen > self.max_output {
+            return Ok(out.with_detail(ToolDetail::Truncated {
+                original_bytes: unseen as u64,
+                artifact_id: None,
+            }));
+        }
+        Ok(out)
     }
 
     pub(crate) fn stop(&self, id: &str, cx: &ToolCx) -> Result<Value, ToolError> {
@@ -553,9 +567,17 @@ impl Shell {
     }
 }
 
+struct Waiting<'a>(&'a Job);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn announce(job: &Job, notices: &NoticeSink) {
     let mut reported = job.reported.lock().unwrap_or_else(|e| e.into_inner());
-    if *reported {
+    if *reported || job.waiters.load(Ordering::SeqCst) > 0 {
         return;
     }
     *reported = true;
@@ -564,10 +586,6 @@ fn announce(job: &Job, notices: &NoticeSink) {
 }
 
 fn finish_notice(job: &Job) -> String {
-    let mut command: String = job.command.chars().take(NOTICE_COMMAND_CHARS).collect();
-    if command.len() < job.command.len() {
-        command.push('…');
-    }
     let ending = match job.state() {
         JobState::Exited(Some(code), _) => format!("exited with code {code}"),
         JobState::Exited(None, Some(signal)) => format!("was killed by signal {signal}"),
@@ -576,7 +594,7 @@ fn finish_notice(job: &Job) -> String {
         JobState::Running => "is running".to_string(),
     };
     format!(
-        "Background command {id} ({command}) {ending} after {secs} s. Read its output with \
+        "Background command {id} {ending} after {secs} s. Read its output with \
          bash_output(background_id=\"{id}\").",
         id = job.id,
         secs = job.started.elapsed().as_secs(),
@@ -594,15 +612,25 @@ fn tail(text: &str, max: usize) -> String {
     format!("[{} earlier bytes not shown]\n{}", start, &text[start..])
 }
 
-fn collect_output(mut reader: impl Read, max: usize, progress: &ProgressSink) -> (String, usize) {
+async fn relay_progress(pending: Arc<Mutex<Vec<u8>>>, progress: ProgressSink) {
+    let mut tick = tokio::time::interval(PROGRESS_EVERY);
+    loop {
+        tick.tick().await;
+        let chunk = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+        if !chunk.is_empty() {
+            let keep = chunk.len().saturating_sub(4096);
+            progress.send_text(String::from_utf8_lossy(&chunk[keep..]).into_owned());
+        }
+    }
+}
+
+fn collect_output(mut reader: impl Read, max: usize, pending: &Mutex<Vec<u8>>) -> (String, usize) {
     let head_cap = max / 2;
     let tail_cap = max - head_cap;
     let mut head: Vec<u8> = Vec::new();
     let mut tail: VecDeque<u8> = VecDeque::new();
     let mut total = 0usize;
     let mut buf = [0u8; 8192];
-    let mut last_progress: Option<Instant> = None;
-    let mut pending: Vec<u8> = Vec::new();
     loop {
         let n = match reader.read(&mut buf) {
             Ok(0) => break,
@@ -611,12 +639,13 @@ fn collect_output(mut reader: impl Read, max: usize, progress: &ProgressSink) ->
             Err(_) => break,
         };
         total += n;
-        pending.extend_from_slice(&buf[..n]);
-        if last_progress.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
-            let keep = pending.len().saturating_sub(4096);
-            progress.send_text(String::from_utf8_lossy(&pending[keep..]).into_owned());
-            pending.clear();
-            last_progress = Some(Instant::now());
+        {
+            let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.extend_from_slice(&buf[..n]);
+            if pending.len() > 2 * 4096 {
+                let excess = pending.len() - 4096;
+                pending.drain(..excess);
+            }
         }
         let mut chunk = &buf[..n];
         if head.len() < head_cap {

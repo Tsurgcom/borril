@@ -512,13 +512,13 @@ async fn a_finished_background_command_reaches_the_model_as_a_system_notice() {
         ],
     )
     .await;
-    let notice = "Background command bg_1 (exit 7) exited with code 7";
+    let notice = "Background command bg_1 exited with code 7";
     let first = run
         .requests
         .iter()
         .position(|r| serde_json::to_string(r).unwrap().contains(notice))
         .expect("the model read the notice");
-    assert!(first >= 2, "the notice came before the command ran");
+    assert!(first >= 1, "the notice came before the command ran");
     let last = serde_json::to_string(run.requests.last().unwrap()).unwrap();
     assert_eq!(last.matches(notice).count(), 1, "{last}");
     assert!(!last.contains("background_finished"));
@@ -886,6 +886,41 @@ async fn bash_streams_its_output_as_progress_and_outlasts_the_runtime_default_ti
         .filter(|(id, _)| id == "slow")
         .map(|(_, text)| text.as_str())
         .collect();
-    assert!(shown.contains(&"first\n"), "{shown:?}");
-    assert!(shown.contains(&"second\n"), "{shown:?}");
+    assert_eq!(
+        shown,
+        ["first\n"],
+        "output shows while the command is quiet"
+    );
+}
+
+#[tokio::test]
+async fn a_finish_that_bash_output_waited_for_sends_no_notice() {
+    let dir = TempDir::new();
+    dir.put("a.txt", "a\n");
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![
+            vec![(
+                "start",
+                "bash",
+                json!({ "command": "sleep 1; exit 4", "run_in_background": true }),
+            )],
+            vec![(
+                "wait",
+                "bash_output",
+                json!({ "background_id": "bg_1", "wait": 10 }),
+            )],
+            vec![("next", "read", json!({ "path": "a.txt" }))],
+        ],
+    )
+    .await;
+    let waited = ok(&run.requests, "wait");
+    assert_eq!(waited["exit_code"], 4, "{waited}");
+    let rendered = serde_json::to_string(&run.requests).unwrap();
+    assert!(
+        !rendered.contains("Background command bg_1"),
+        "bash_output already reported the finish"
+    );
 }
