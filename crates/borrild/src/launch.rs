@@ -518,7 +518,7 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
         TelemetryExporter::new(tel_cfg),
         catalog.clone(),
     );
-    runtime.set_exclusive_store(true);
+    runtime.set_exclusive_store(!matches!(db, StoreLocation::Postgres(_)));
     runtime.set_limits(prepared.limits.clone());
     if let Some(file) = &prepared.config_file {
         runtime.set_developer_permission_rules(file.permission_rules(prepared.profile).to_vec());
