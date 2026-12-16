@@ -6,12 +6,14 @@ from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 from test_tools_and_skills import text_reply, tool_use
 
 from borril import (
+    PLAN_APPROVAL_KIND,
     Agent,
     BorrilSuspendedError,
     Concurrency,
     Permission,
     PermissionMode,
     ProviderSpec,
+    ResumeDecision,
     RuleScope,
     ScopedRule,
     ToolJudged,
@@ -227,5 +229,76 @@ class TestPermissionRulesAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
                     await other.permission_rules(),
                     [ScopedRule(RuleScope.DEVELOPER, "erase_notes=deny")],
                 )
+        finally:
+            await mock_llm.stop()
+
+
+class TestPlanModeAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
+    async def test_plan_mode_refuses_writes_and_a_person_approves_the_plan(
+        self,
+    ) -> None:
+        mock_llm = MockSseServer(
+            [
+                tool_use("toolu_w1", "write_note", {"text": "early"}),
+                tool_use("toolu_p1", "propose_plan", {"plan": "1. Write the note."}),
+                text_reply("Revising."),
+                tool_use("toolu_p2", "propose_plan", {"plan": "1. Write it short."}),
+                tool_use("toolu_w2", "write_note", {"text": "short"}),
+                text_reply("Written."),
+            ]
+        )
+        await mock_llm.start()
+        writes: list[str] = []
+
+        @tool(concurrency=Concurrency.EXCLUSIVE)
+        def write_note(text: str) -> str:
+            """Write a note."""
+            writes.append(text)
+            return "written"
+
+        try:
+            async with Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                tools=[write_note],
+                propose_plan=True,
+                provider=ProviderSpec(
+                    id="anthropic_mock",
+                    kind="anthropic",
+                    base_url=mock_llm.base_url,
+                    api_key="sk-mock",
+                ),
+                borrild_bin=BORRILD_BIN,
+            ) as agent:
+                session = agent.session("user-1")
+                self.assertIs(
+                    await session.set_permission_mode(PermissionMode.PLAN),
+                    PermissionMode.PLAN,
+                )
+                with self.assertRaises(BorrilSuspendedError) as asked:
+                    await session.run("Plan a note.")
+                pending = asked.exception.suspended
+                self.assertEqual(pending.kind, PLAN_APPROVAL_KIND)
+                self.assertEqual(pending.payload["plan"], "1. Write the note.")
+                self.assertEqual(writes, [])
+
+                reply = await session.resume(
+                    pending.interaction_id, ResumeDecision.reject("Shorter.")
+                )
+                self.assertEqual(reply.text, "Revising.")
+                self.assertIs(await session.permission_mode(), PermissionMode.PLAN)
+
+                with self.assertRaises(BorrilSuspendedError) as asked:
+                    await session.run("Try again.")
+                pending = asked.exception.suspended
+                with self.assertRaises(Exception):
+                    await session.approve_plan(
+                        pending.interaction_id, mode=PermissionMode.PLAN
+                    )
+                reply = await session.approve_plan(
+                    pending.interaction_id, mode=PermissionMode.ALLOW_ALL
+                )
+                self.assertEqual(reply.text, "Written.")
+                self.assertEqual(writes, ["short"])
+                self.assertIs(await session.permission_mode(), PermissionMode.ALLOW_ALL)
         finally:
             await mock_llm.stop()

@@ -37,6 +37,8 @@ from .terminal import TerminalPrinter
 from .timekeeping import Proactive, TimeSettings
 from .tools import Tool, ToolArgumentError, infer_tool_params_schema, tool
 from .types import (
+    PLAN_APPROVAL_KIND,
+    PROPOSE_PLAN_TOOL,
     BorrilDailyLimitError,
     BorrilEvent,
     BorrilRpcError,
@@ -111,6 +113,8 @@ __all__ = [
     "ModelRef",
     "OnSteerPolicy",
     "Permission",
+    "PLAN_APPROVAL_KIND",
+    "PROPOSE_PLAN_TOOL",
     "PermissionMode",
     "Plugin",
     "Port",

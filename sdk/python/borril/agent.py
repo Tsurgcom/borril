@@ -35,6 +35,7 @@ from .terminal import TerminalPrinter
 from .timekeeping import TimeSettings
 from .tools import Tool
 from .types import (
+    PROPOSE_PLAN_TOOL,
     BorrilEvent,
     BorrilSuspendedError,
     BorrilTurnError,
@@ -462,6 +463,36 @@ class Session:
         await self.add_permission_rule(rule, scope=scope)
         return await self.resume(
             interaction_id, ResumeDecision.approve(), timeout=timeout
+        )
+
+    async def approve_plan(
+        self,
+        interaction_id: str,
+        *,
+        mode: Optional[PermissionMode] = None,
+        timeout: Optional[float] = None,
+    ) -> TurnReply:
+        """Approves the plan the model proposed, ends plan mode and lets the
+        turn go on.
+
+        Reject a plan with `resume(interaction_id, ResumeDecision.reject(...))`;
+        the session stays in plan mode and the model reads the feedback.
+
+        Args:
+            interaction_id: The plan approval to answer.
+            mode: The mode the session continues in. `None` follows the
+                agent's mode, or `ask` when that is plan.
+            timeout: Seconds to wait for the next event before giving up.
+
+        Returns:
+            The reply of the resumed turn.
+
+        Raises:
+            BorrilRpcError: The session isn't waiting on that plan approval,
+                or `mode` is plan.
+        """
+        return await self.resume(
+            interaction_id, ResumeDecision.approve_plan(mode), timeout=timeout
         )
 
     async def model_status(self) -> dict[str, Any]:
@@ -1402,6 +1433,10 @@ class Agent:
             same name replaces one of them.
         disabled_commands: Names of commands to remove, built-in ones
             included.
+        propose_plan: Give the model the built-in `propose_plan` tool. In plan
+            mode it presents the plan as a suspension of kind
+            `PLAN_APPROVAL_KIND` for a person to approve with
+            `Session.approve_plan` or reject with feedback.
         permission_mode: Who approves calls that need approval in sessions
             without a mode of their own. `None` leaves the daemon's default,
             `PermissionMode.AUTO`, which asks a person when there is no judge
@@ -1481,6 +1516,7 @@ class Agent:
         permission_mode: Optional[PermissionMode] = None,
         judge_model: Optional[str] = None,
         profile: Optional[Profile | str] = None,
+        propose_plan: bool = False,
     ) -> None:
         if (client is not None or socket is not None) and (
             sandbox is not None or daemon_args or profile is not None
@@ -1542,6 +1578,7 @@ class Agent:
         self.disabled_commands: list[str] = list(disabled_commands)
         self.permission_mode = permission_mode
         self.judge_model = judge_model
+        self.propose_plan = propose_plan
 
         self._providers: list[ProviderSpec] = list(providers)
         if provider is not None:
@@ -1672,7 +1709,8 @@ class Agent:
             id=template_id,
             model=model,
             instructions=self.instructions,
-            tools=[t.name for t in self.tools],
+            tools=[t.name for t in self.tools]
+            + ([PROPOSE_PLAN_TOOL] if self.propose_plan else []),
             skills=[sk.name for sk in self.skills],
             pinned_skills=[sk.name for sk in self.pinned_skills],
             fallback_model=self.fallback_model,

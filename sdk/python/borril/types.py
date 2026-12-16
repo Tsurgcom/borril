@@ -56,6 +56,14 @@ class Permission(str, Enum):
     ASK = "ask"
 
 
+PROPOSE_PLAN_TOOL = "propose_plan"
+"""Name of the built-in tool the model presents its plan with in plan mode."""
+
+PLAN_APPROVAL_KIND = "plan_approval"
+"""The `kind` of a suspension asking a person to approve a plan. Its payload
+holds the `plan` text."""
+
+
 class PermissionMode(str, Enum):
     """Who approves a session's calls that need approval. Only the host sets it.
 
@@ -64,11 +72,15 @@ class PermissionMode(str, Enum):
         AUTO: A judge model approves or denies each call and asks a person
             when unsure. Without a judge model it behaves as `ASK`.
         ALLOW_ALL: Every call runs without approval.
+        PLAN: The agent reads and plans without changing anything. Calls
+            that would change files or other state are refused, and the
+            model can only propose its plan for a person to approve.
     """
 
     ASK = "ask"
     AUTO = "auto"
     ALLOW_ALL = "allow_all"
+    PLAN = "plan"
 
 
 class RuleScope(str, Enum):
@@ -776,6 +788,7 @@ class ResumeDecision:
     edited_args: Any = None
     source: str = "user"
     reason: str = ""
+    mode: Optional[PermissionMode] = None
 
     @classmethod
     def approve(cls) -> "ResumeDecision":
@@ -786,6 +799,19 @@ class ResumeDecision:
         return cls(kind="edit", edited_args=edited_args)
 
     @classmethod
+    def approve_plan(cls, mode: Optional[PermissionMode] = None) -> "ResumeDecision":
+        """Approves a plan the model proposed and ends plan mode.
+
+        Args:
+            mode: The mode the session continues in. `None` follows the
+                template's mode, or `ask` when that is plan.
+
+        Returns:
+            The decision to pass to `resume`.
+        """
+        return cls(kind="approve_plan", mode=mode)
+
+    @classmethod
     def reject(cls, reason: str, *, source: str = "user") -> "ResumeDecision":
         return cls(kind="reject", reason=reason, source=source)
 
@@ -794,6 +820,11 @@ class ResumeDecision:
             return {"kind": "approve"}
         if self.kind == "edit":
             return {"kind": "edit", "edited_args": self.edited_args}
+        if self.kind == "approve_plan":
+            out: dict[str, Any] = {"kind": "approve_plan"}
+            if self.mode is not None:
+                out["mode"] = PermissionMode(self.mode).value
+            return out
         return {"kind": "reject", "source": self.source, "reason": self.reason}
 
 

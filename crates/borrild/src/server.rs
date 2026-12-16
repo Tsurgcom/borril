@@ -2227,6 +2227,8 @@ async fn handle_register_template(
             tools.push(borril_runtime::tools::BorrilVaultRecallHandler::tool_spec());
         } else if tname == borril_runtime::search::WEB_SEARCH_TOOL {
             tools.push(borril_runtime::search::tool_spec());
+        } else if tname == borril_runtime::PROPOSE_PLAN_TOOL {
+            tools.push(borril_runtime::plan::tool_spec());
         } else {
             return Err(RpcError::validation(format!(
                 "template '{}' references unregistered tool '{tname}'",
@@ -2602,6 +2604,8 @@ async fn handle_upsert_template(
             resolved_specs.push(borril_runtime::tools::BorrilVaultRecallHandler::tool_spec());
         } else if tname == borril_runtime::search::WEB_SEARCH_TOOL {
             resolved_specs.push(borril_runtime::search::tool_spec());
+        } else if tname == borril_runtime::PROPOSE_PLAN_TOOL {
+            resolved_specs.push(borril_runtime::plan::tool_spec());
         } else {
             return Err(RpcError::validation(format!(
                 "template '{}' references unregistered tool '{tname}'",
@@ -4076,6 +4080,10 @@ struct ResumeParams {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum WireResumeDecision {
     Approve,
+    ApprovePlan {
+        #[serde(default)]
+        mode: Option<PermissionMode>,
+    },
     Edit {
         edited_args: Value,
     },
@@ -4094,7 +4102,7 @@ fn default_denial_source() -> String {
 impl WireResumeDecision {
     fn into_kernel(self) -> ResumeDecision {
         match self {
-            Self::Approve => ResumeDecision::Approve,
+            Self::Approve | Self::ApprovePlan { .. } => ResumeDecision::Approve,
             Self::Edit { edited_args } => ResumeDecision::Edit {
                 new_args: edited_args,
             },
@@ -4123,6 +4131,10 @@ async fn handle_resume(
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e)), None),
     };
+    let plan_mode = match &p.decision {
+        WireResumeDecision::ApprovePlan { mode } => Some(*mode),
+        _ => None,
+    };
     let decision = p.decision.into_kernel();
 
     let initial_durable_seq = state
@@ -4136,11 +4148,21 @@ async fn handle_resume(
 
     let fanout_rx = state.stream_hub.subscribe(&id.canonical()).await;
 
-    let handle = match state
-        .runtime
-        .resume_with_meta(&id, p.interaction_id, decision)
-        .await
-    {
+    let resumed = match plan_mode {
+        Some(mode) => {
+            state
+                .runtime
+                .approve_plan(&id, p.interaction_id, mode)
+                .await
+        }
+        None => {
+            state
+                .runtime
+                .resume_with_meta(&id, p.interaction_id, decision)
+                .await
+        }
+    };
+    let handle = match resumed {
         Ok(h) => h,
         Err(e) => return (Err(RpcError::validation(e.to_string())), None),
     };
