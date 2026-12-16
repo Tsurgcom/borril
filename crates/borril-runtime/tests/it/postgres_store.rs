@@ -1,7 +1,6 @@
 #![cfg(feature = "postgres")]
 
-mod pg_support;
-
+use crate::pg_support::PgSchema;
 use async_trait::async_trait;
 use borril_kernel::{
     EntryMetadata, Envelope, FrameEntry, FrameEntryKind, HostEvent, InstanceId, SenderRef,
@@ -12,7 +11,6 @@ use borril_runtime::{
     ArtifactRecord, BorrilStore, PostgresStore, Schedule, ScheduleCreator, ScheduleKind,
     StoreError, VaultEntry,
 };
-use pg_support::PgSchema;
 use serde_json::json;
 
 struct Postgres(String);
@@ -35,7 +33,7 @@ impl ConformanceBackend for Postgres {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_conforms() {
-    let Some(url) = pg_support::url() else {
+    let Some(url) = crate::pg_support::url() else {
         return;
     };
     run_conformance(&Postgres(url)).await;
@@ -80,7 +78,7 @@ fn finished(turn_id: &str) -> HostEvent {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_claims_from_two_handles_lease_an_instance_once() {
-    let Some(url) = pg_support::url() else {
+    let Some(url) = crate::pg_support::url() else {
         return;
     };
     let schema = PgSchema::new(&url);
@@ -100,7 +98,7 @@ async fn concurrent_claims_from_two_handles_lease_an_instance_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_fence_cannot_commit_after_another_handle_takes_over() {
-    let Some(url) = pg_support::url() else {
+    let Some(url) = crate::pg_support::url() else {
         return;
     };
     let schema = PgSchema::new(&url);
@@ -146,7 +144,7 @@ async fn a_stale_fence_cannot_commit_after_another_handle_takes_over() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_pops_never_claim_the_same_message_twice() {
-    let Some(url) = pg_support::url() else {
+    let Some(url) = crate::pg_support::url() else {
         return;
     };
     let schema = PgSchema::new(&url);
@@ -182,7 +180,7 @@ async fn concurrent_pops_never_claim_the_same_message_twice() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_schedulers_fire_each_due_schedule_exactly_once() {
-    let Some(url) = pg_support::url() else {
+    let Some(url) = crate::pg_support::url() else {
         return;
     };
     let schema = PgSchema::new(&url);
@@ -239,7 +237,7 @@ async fn concurrent_schedulers_fire_each_due_schedule_exactly_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn event_cursors_never_appear_out_of_order_under_concurrent_writers() {
-    let Some(url) = pg_support::url() else {
+    let Some(url) = crate::pg_support::url() else {
         return;
     };
     let schema = PgSchema::new(&url);
@@ -296,7 +294,7 @@ async fn event_cursors_never_appear_out_of_order_under_concurrent_writers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writes_racing_a_deletion_leave_no_rows() {
-    let Some(url) = pg_support::url() else {
+    let Some(url) = crate::pg_support::url() else {
         return;
     };
     let schema = PgSchema::new(&url);
@@ -357,7 +355,7 @@ async fn writes_racing_a_deletion_leave_no_rows() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn text_with_nul_bytes_round_trips_or_is_replaced() {
-    let Some(url) = pg_support::url() else {
+    let Some(url) = crate::pg_support::url() else {
         return;
     };
     let schema = PgSchema::new(&url);
@@ -404,7 +402,7 @@ async fn text_with_nul_bytes_round_trips_or_is_replaced() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_owner_is_refused_and_errors_hide_the_password() {
-    let Some(url) = pg_support::url() else {
+    let Some(url) = crate::pg_support::url() else {
         return;
     };
     let schema = PgSchema::new(&url);

@@ -1,5 +1,6 @@
 #![cfg(feature = "postgres")]
 
+#[path = "it/pg_support.rs"]
 mod pg_support;
 
 use borril_kernel::{

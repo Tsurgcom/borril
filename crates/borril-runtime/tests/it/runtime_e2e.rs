@@ -1283,9 +1283,6 @@ async fn e2e_concurrent_cold_hydration_and_idempotent_dispatch_never_fail() {
 }
 
 #[cfg(feature = "postgres")]
-mod pg_support;
-
-#[cfg(feature = "postgres")]
 mod on_postgres {
     use super::*;
 
@@ -1294,10 +1291,10 @@ mod on_postgres {
         F: FnOnce(Arc<dyn BorrilStore>) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        let Some(url) = super::pg_support::url() else {
+        let Some(url) = crate::pg_support::url() else {
             return;
         };
-        let schema = super::pg_support::PgSchema::new(&url);
+        let schema = crate::pg_support::PgSchema::new(&url);
         scenario(Arc::new(schema.open().await)).await;
     }
 

@@ -1,6 +1,3 @@
-#[cfg(feature = "postgres")]
-mod pg_support;
-
 use borril_kernel::{
     BudgetPolicy, CoreProfile, EntryMetadata, Envelope, FrameEntryKind, HostEvent, Limit,
     Permission, StopReason, SuspendedSnapshot, TokenUsage, TurnOutcome,
@@ -507,8 +504,8 @@ fn step_limits_v16_wrote_read_as_unlimited_or_their_value() {
 #[cfg(feature = "postgres")]
 mod postgres {
     use super::*;
+    use crate::pg_support::PgSchema;
     use borril_runtime::{PostgresOptions, PostgresStore};
-    use pg_support::PgSchema;
 
     async fn client(url: &str) -> tokio_postgres::Client {
         let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
@@ -573,7 +570,7 @@ mod postgres {
 
     #[tokio::test]
     async fn each_postgres_fixture_upgrades_and_keeps_working() {
-        let Some(url) = pg_support::url() else {
+        let Some(url) = crate::pg_support::url() else {
             return;
         };
         for version in released_versions() {
@@ -610,7 +607,7 @@ mod postgres {
 
     #[tokio::test]
     async fn a_failing_postgres_step_leaves_the_version_and_every_row_unchanged() {
-        let Some(url) = pg_support::url() else {
+        let Some(url) = crate::pg_support::url() else {
             return;
         };
         for version in released_versions() {
@@ -635,7 +632,7 @@ mod postgres {
 
     #[tokio::test]
     async fn every_postgres_open_path_refuses_a_newer_schema() {
-        let Some(url) = pg_support::url() else {
+        let Some(url) = crate::pg_support::url() else {
             return;
         };
         let schema = PgSchema::new(&url);

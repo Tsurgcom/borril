@@ -45,7 +45,7 @@ uv run --locked --project sdk/python ruff check sdk/python
 uv run --locked --project sdk/python python -m unittest discover -s sdk/python/tests -v
 ```
 
-Single test: `cargo test -p borril-runtime --test runtime_e2e -- <name> --exact`.
+Single test: `cargo test -p borril-runtime --test it -- runtime_e2e::<name> --exact`. Each crate's integration tests are modules of one binary, `tests/it/main.rs`; add a new file there as a module, not as a new `tests/*.rs` binary. `borril-runtime/tests/postgres_writes.rs` stays separate because it measures server-wide WAL and must not share a process with other Postgres tests.
 
 - Python tests run `target/debug/borrild` and `target/debug/borril`. Rebuild both after Rust changes. Without `borril` the native CLI tests skip; set `BORRIL_REQUIRE_NATIVE_CLI=1` to make that a failure.
 - Default builds leave out the `postgres` feature, so the second clippy line is what compiles `PostgresStore`. A new `BorrilStore` method needs a Postgres implementation too.
@@ -67,7 +67,7 @@ Single test: `cargo test -p borril-runtime --test runtime_e2e -- <name> --exact`
 ## Changes that span files
 
 - **Wire protocol**: `borrild` (`wire.rs`, `server.rs`, `bridge.rs`), and the Python SDK. `PROTOCOL_VERSION` is defined in both `wire.rs` and `wire.py` and must match.
-- **Store schema**: bump `SCHEMA_VERSION` in `store/sqlite.rs` with an upgrade step in both stores, and describe it in `store/upgrade.rs`. Before the bump, commit fixtures of the version it replaces in `crates/borril-runtime/tests/fixtures/` (the guard test in `tests/schema_upgrades.rs` says how to generate them), and pass that suite against SQLite and Postgres.
+- **Store schema**: bump `SCHEMA_VERSION` in `store/sqlite.rs` with an upgrade step in both stores, and describe it in `store/upgrade.rs`. Before the bump, commit fixtures of the version it replaces in `crates/borril-runtime/tests/fixtures/` (the guard test in `tests/it/schema_upgrades.rs` says how to generate them), and pass that suite against SQLite and Postgres.
 - **Kernel event or effect**: `events.rs`, `step.rs`, `actor.rs`, plus an invariant test.
 - **Docs**: `docs/` records goals and the reasons behind decisions, never current behaviour or status. When you change a decision, update its entry in `docs/design.md`. When you reach a goal, delete its file in `docs/goals/`.
 
