@@ -3,6 +3,7 @@ mod config_file;
 mod erasure_e2e;
 mod hardening_e2e;
 mod logging_e2e;
+mod models_e2e;
 mod plugins_e2e;
 mod proactive_e2e;
 mod python_flags;

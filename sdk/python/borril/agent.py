@@ -468,6 +468,64 @@ class Session:
             interaction_id, ResumeDecision.approve(), timeout=timeout
         )
 
+    async def model_status(self) -> dict[str, Any]:
+        """Returns the model this session runs on and the models it may switch to.
+
+        Returns:
+            `current`, `definition`, `overridden` and `allowed`, as
+            `BorrilClient.model_status` returns them.
+        """
+        return await self._agent.client.model_status(self.template_id, self.key)
+
+    async def set_model(
+        self, model: str, effort: Optional[ReasoningEffort] = None
+    ) -> dict[str, Any]:
+        """Switches this session to a model its agent allows, keeping its history.
+
+        Unlike `switch_model`, the session keeps its key: the switch applies
+        from its next turn and survives restarts.
+
+        Args:
+            model: `provider/model`, or a model name only one allowed model has.
+            effort: Reasoning effort, or `None` for the one the agent gives
+                the model.
+
+        Returns:
+            The switch, with the context measured against the new model and
+            the uncached prompt the next turn sends.
+
+        Raises:
+            BorrilRpcError: The agent does not allow the model or effort, or
+                the session is waiting on an approval.
+        """
+        return await self._agent.client.switch_model(
+            self.template_id, self.key, model, effort
+        )
+
+    async def set_reasoning_effort(self, effort: ReasoningEffort) -> dict[str, Any]:
+        """Changes the reasoning effort of this session's model, from its next turn.
+
+        Args:
+            effort: An effort the model catalog lists for the model.
+
+        Returns:
+            The switch, as `set_model` returns it.
+
+        Raises:
+            BorrilRpcError: The model does not support the effort.
+        """
+        return await self._agent.client.set_reasoning_effort(
+            self.template_id, self.key, effort
+        )
+
+    async def reset_model(self) -> dict[str, Any]:
+        """Puts this session back on its agent's model and effort, from its next turn.
+
+        Returns:
+            The switch, as `set_model` returns it.
+        """
+        return await self._agent.client.reset_model(self.template_id, self.key)
+
     async def clear_taint(self) -> None:
         """Clears this session's taint.
 
@@ -1232,6 +1290,10 @@ class Agent:
         provider: Extra model provider to register.
         providers: Extra model providers to register.
         fallback_model: Model used when the primary model fails.
+        switchable_models: Models, as `provider/model`, that the host or the
+            user may switch a session to with `Session.set_model`. The model
+            and the fallback model are always allowed; the model itself can
+            never switch.
         reasoning_effort: Reasoning effort for models that support it.
         port_id: Name of the input port.
         stream_mode: How replies are streamed.
@@ -1346,6 +1408,7 @@ class Agent:
         provider: Optional[ProviderSpec] = None,
         providers: Sequence[ProviderSpec] = (),
         fallback_model: Optional[str] = None,
+        switchable_models: Sequence[str] = (),
         reasoning_effort: Optional[ReasoningEffort] = None,
         port_id: str = "chat",
         stream_mode: StreamMode = StreamMode.LIVE_TEXT,
@@ -1418,6 +1481,7 @@ class Agent:
         self.stream_mode = stream_mode
         self.output_schema = output_schema
         self.fallback_model = fallback_model
+        self.switchable_models = list(switchable_models)
         self.reasoning_effort = reasoning_effort
         self.max_steps_per_turn = max_steps_per_turn
         self.max_turn_spend_usd = max_turn_spend_usd
@@ -1567,6 +1631,7 @@ class Agent:
             skills=[sk.name for sk in self.skills],
             pinned_skills=[sk.name for sk in self.pinned_skills],
             fallback_model=self.fallback_model,
+            switchable_models=self.switchable_models,
             reasoning_effort=self.reasoning_effort,
             port_id=self.port_id,
             stream_mode=self.stream_mode,

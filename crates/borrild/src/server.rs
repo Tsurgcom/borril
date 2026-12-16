@@ -870,7 +870,14 @@ fn is_registry_write(method: &str) -> bool {
 }
 
 fn is_unordered_wait_method(method: &str) -> bool {
-    matches!(method, "instance.compact" | "command.invoke")
+    matches!(
+        method,
+        "instance.compact"
+            | "command.invoke"
+            | "instance.switch_model"
+            | "instance.set_reasoning_effort"
+            | "instance.reset_model"
+    )
 }
 
 async fn dispatch_runs_command(state: &DaemonState, method: &str, params: &Value) -> bool {
@@ -1031,6 +1038,10 @@ async fn handle_request(
         }
         "instance.permission_rules" => (handle_permission_rules(state, params).await, None),
         "instance.suggest_rule" => (handle_suggest_rule(state, params).await, None),
+        "instance.model" => (handle_model_status(state, params).await, None),
+        "instance.switch_model" => (handle_switch_model(state, params).await, None),
+        "instance.set_reasoning_effort" => (handle_set_reasoning_effort(state, params).await, None),
+        "instance.reset_model" => (handle_reset_model(state, params).await, None),
         "template.set_permission_mode" => (
             handle_set_template_permission_mode(state, params).await,
             None,
@@ -2193,6 +2204,8 @@ struct UpsertTemplateParams {
     #[serde(default)]
     fallback_model: Option<String>,
     #[serde(default)]
+    switchable_models: Vec<String>,
+    #[serde(default)]
     reasoning_effort: Option<ReasoningEffort>,
     #[serde(default = "default_chat_port")]
     port_id: String,
@@ -2435,6 +2448,13 @@ async fn handle_upsert_template(
         Some(fb) => Some(parse_provider_model(fb, p.reasoning_effort)?),
         None => None,
     };
+    let mut switchable: Vec<ModelRef> = Vec::with_capacity(p.switchable_models.len());
+    for spec in &p.switchable_models {
+        let model = parse_provider_model(spec, None)?;
+        if !switchable.contains(&model) {
+            switchable.push(model);
+        }
+    }
 
     let tools_map = state.tool_specs.read().await;
     let mut resolved_specs = Vec::with_capacity(p.tools.len());
@@ -2489,7 +2509,7 @@ async fn handle_upsert_template(
             primary,
             utility: None,
             fallback,
-            switchable: Vec::new(),
+            switchable,
         },
         pinned_skills: skills.pinned,
         available_skills: skills.available,
@@ -3417,6 +3437,82 @@ async fn handle_suggest_rule(state: &DaemonState, params: Value) -> Result<Value
     };
     let rule = state.runtime.suggested_rule(&id, &interaction).await;
     Ok(json!({ "rule": rule }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwitchModelParams {
+    template_id: String,
+    key: String,
+    model: String,
+    #[serde(default)]
+    effort: Option<ReasoningEffort>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetReasoningEffortParams {
+    template_id: String,
+    key: String,
+    effort: ReasoningEffort,
+}
+
+fn model_rpc_error(e: RuntimeError) -> RpcError {
+    match e {
+        RuntimeError::Validation(message) => RpcError::validation(message),
+        RuntimeError::UnknownTemplate(_)
+        | RuntimeError::UnknownProvider(_)
+        | RuntimeError::Deleting(_)
+        | RuntimeError::Draining => RpcError::validation(e.to_string()),
+        other => RpcError::internal(other.to_string()),
+    }
+}
+
+async fn handle_model_status(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let id = InstanceKeyParams::parse(params)?;
+    let status = state
+        .runtime
+        .model_status(&id)
+        .await
+        .map_err(model_rpc_error)?;
+    serde_json::to_value(status).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+async fn handle_switch_model(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: SwitchModelParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = schedule_instance(&p.template_id, &p.key)?;
+    let switch = state
+        .runtime
+        .switch_model(&id, &p.model, p.effort)
+        .await
+        .map_err(model_rpc_error)?;
+    serde_json::to_value(switch).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+async fn handle_set_reasoning_effort(
+    state: &DaemonState,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: SetReasoningEffortParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = schedule_instance(&p.template_id, &p.key)?;
+    let switch = state
+        .runtime
+        .set_reasoning_effort(&id, p.effort)
+        .await
+        .map_err(model_rpc_error)?;
+    serde_json::to_value(switch).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+async fn handle_reset_model(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let id = InstanceKeyParams::parse(params)?;
+    let switch = state
+        .runtime
+        .reset_model(&id)
+        .await
+        .map_err(model_rpc_error)?;
+    serde_json::to_value(switch).map_err(|e| RpcError::internal(e.to_string()))
 }
 
 #[derive(Deserialize)]

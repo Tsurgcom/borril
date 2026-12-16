@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+import unittest
+
+from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
+from test_tools_and_skills import text_reply
+
+from borril import Agent, BorrilRpcError, ProviderSpec, ReasoningEffort
+
+
+class TestModelSwitchingAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
+    async def test_a_session_switches_model_and_effort_and_goes_back(self) -> None:
+        mock_llm = MockSseServer(
+            [text_reply("From sonnet."), text_reply("From opus."), text_reply("Back.")]
+        )
+        await mock_llm.start()
+        try:
+            async with Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                switchable_models=["anthropic_mock/claude-opus-4-5"],
+                provider=ProviderSpec(
+                    id="anthropic_mock",
+                    kind="anthropic",
+                    base_url=mock_llm.base_url,
+                    api_key="sk-mock",
+                ),
+                borrild_bin=BORRILD_BIN,
+            ) as agent:
+                session = agent.session("user-1")
+                status = await session.model_status()
+                self.assertEqual(status["current"]["model"], "claude-sonnet-4-5")
+                self.assertFalse(status["overridden"])
+                self.assertEqual(
+                    [m["model"] for m in status["allowed"]],
+                    ["claude-sonnet-4-5", "claude-opus-4-5"],
+                )
+
+                await session.run("Hello.")
+                with self.assertRaises(BorrilRpcError) as refused:
+                    await session.set_model("anthropic_mock/claude-haiku-4-5")
+                self.assertIn("does not allow", refused.exception.message)
+
+                switch = await session.set_model("claude-opus-4-5")
+                self.assertEqual(switch["previous"]["model"], "claude-sonnet-4-5")
+                self.assertEqual(switch["current"]["model"], "claude-opus-4-5")
+                self.assertTrue(switch["overridden"])
+                self.assertGreater(switch["cold_prefix_tokens"], 0)
+                self.assertIn("context_window", switch["context"])
+
+                effort = await session.set_reasoning_effort(ReasoningEffort.HIGH)
+                self.assertEqual(effort["current"]["reasoning_effort"], "high")
+                self.assertEqual(effort["cold_prefix_tokens"], 0)
+
+                reply = await session.run("Again.")
+                self.assertEqual(reply.text, "From opus.")
+                self.assertEqual(mock_llm.seen_bodies[-1]["model"], "claude-opus-4-5")
+                inspected = await session.inspect()
+                self.assertEqual(
+                    inspected["instance"]["model"]["model"], "claude-opus-4-5"
+                )
+                self.assertEqual(
+                    inspected["instance"]["model_override"]["reasoning_effort"], "high"
+                )
+
+                back = await session.reset_model()
+                self.assertFalse(back["overridden"])
+                reply = await session.run("And now?")
+                self.assertEqual(reply.text, "Back.")
+                self.assertEqual(mock_llm.seen_bodies[-1]["model"], "claude-sonnet-4-5")
+        finally:
+            await mock_llm.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1114,6 +1114,7 @@ class BorrilClient:
         skills: Optional[list[str | Skill]] = None,
         pinned_skills: Optional[list[str | Skill]] = None,
         fallback_model: Optional[str] = None,
+        switchable_models: Optional[list[str]] = None,
         reasoning_effort: Optional[ReasoningEffort] = None,
         port_id: str = "chat",
         stream_mode: StreamMode = StreamMode.LIVE_TEXT,
@@ -1155,6 +1156,9 @@ class BorrilClient:
             skills: Skills the model loads on demand, by name or object.
             pinned_skills: Skills always included in the prompt.
             fallback_model: Model used when the primary model fails.
+            switchable_models: Models, as `provider/model`, that the host or
+                the user may switch a session to with `switch_model`. The
+                primary and fallback models are always allowed.
             reasoning_effort: Reasoning effort for models that support it.
             port_id: Name of the template's input port.
             stream_mode: How the reply is streamed.
@@ -1281,6 +1285,8 @@ class BorrilClient:
             params["plugins"] = plugin_names
         if fallback_model is not None:
             params["fallback_model"] = fallback_model
+        if switchable_models:
+            params["switchable_models"] = list(switchable_models)
         if reasoning_effort is not None:
             params["reasoning_effort"] = reasoning_effort.value
         if output_schema is not None:
@@ -2491,6 +2497,108 @@ class BorrilClient:
         )
         rule = res.get("rule")
         return None if rule is None else str(rule)
+
+    async def model_status(self, template_id: str, key: str) -> dict[str, Any]:
+        """Returns the model a session runs on and the models it may switch to.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+
+        Returns:
+            `current` and `definition` as `{"provider", "model",
+            "reasoning_effort"}`, `overridden`, and `allowed`, the models the
+            agent allows with their reasoning efforts and whether they are
+            priced.
+
+        Raises:
+            BorrilRpcError: The template is unknown.
+        """
+        return await self._rpc(
+            "instance.model", {"template_id": template_id, "key": key}
+        )
+
+    async def switch_model(
+        self,
+        template_id: str,
+        key: str,
+        model: str,
+        effort: Optional[ReasoningEffort] = None,
+    ) -> dict[str, Any]:
+        """Switches a session to another model its agent allows, from its next turn.
+
+        A running turn finishes on its model first. The choice is stored with
+        the session and survives restarts. Only the host or the user switches
+        models; the model itself cannot.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+            model: `provider/model`, or a model name only one allowed model has.
+            effort: Reasoning effort for the new model, or `None` for the one
+                the agent gives it.
+
+        Returns:
+            The switch: `previous`, `current`, `overridden`, `context` measured
+            against the new model, `compacts_before_next_turn`, and the
+            uncached prompt the next turn sends as `cold_prefix_tokens` and
+            `cold_prefix_cost_microdollars`.
+
+        Raises:
+            BorrilRpcError: The agent does not allow the model or effort, or
+                the session is waiting on an approval.
+        """
+        params: dict[str, Any] = {
+            "template_id": template_id,
+            "key": key,
+            "model": model,
+        }
+        if effort is not None:
+            params["effort"] = ReasoningEffort(effort).value
+        return await self._rpc("instance.switch_model", params)
+
+    async def set_reasoning_effort(
+        self, template_id: str, key: str, effort: ReasoningEffort
+    ) -> dict[str, Any]:
+        """Changes the reasoning effort of a session's model, from its next turn.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+            effort: An effort the model catalog lists for the model.
+
+        Returns:
+            The switch, as `switch_model` returns it.
+
+        Raises:
+            BorrilRpcError: The model does not support the effort, or a port
+                of the agent sets its own effort.
+        """
+        return await self._rpc(
+            "instance.set_reasoning_effort",
+            {
+                "template_id": template_id,
+                "key": key,
+                "effort": ReasoningEffort(effort).value,
+            },
+        )
+
+    async def reset_model(self, template_id: str, key: str) -> dict[str, Any]:
+        """Puts a session back on its agent's model and effort, from its next turn.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+
+        Returns:
+            The switch, as `switch_model` returns it.
+
+        Raises:
+            BorrilRpcError: The session is waiting on an approval.
+        """
+        return await self._rpc(
+            "instance.reset_model", {"template_id": template_id, "key": key}
+        )
 
     async def clear_taint(self, template_id: str, key: str) -> None:
         """Clears a session's taint.
