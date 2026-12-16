@@ -7,10 +7,10 @@ description = "Built-in plugins for Borril agents: project tools for coding agen
 
 [features]
 default = ["wasm"]
-wasm = ["dep:wasmi", "dep:async-trait", "dep:tokio-util", "dep:tracing"]
+wasm = ["dep:wasmi", "dep:tokio-util"]
 
 [dependencies]
-async-trait = { workspace = true, optional = true }
+async-trait.workspace = true
 borril-kernel = { path = "../borril-kernel" }
 borril-runtime = { path = "../borril-runtime" }
 cap-std = "4.0"
@@ -28,7 +28,7 @@ similar = { version = "2", default-features = false, features = ["text"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["process"] }
 tokio-util = { workspace = true, optional = true }
-tracing = { version = "0.1", optional = true }
+tracing = "0.1"
 wasmi = { version = "2.0.6", optional = true, default-features = false, features = ["std", "validate", "auto-dispatch"] }
 
 [dev-dependencies]

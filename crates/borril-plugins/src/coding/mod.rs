@@ -1,11 +1,13 @@
 //! Project tools for a coding agent: files, search and a shell, bound to a project directory
 //! on the host.
 
+mod checkpoints;
 mod files;
 mod paths;
 mod search;
 mod shell;
 
+pub use checkpoints::Checkpoints;
 pub use shell::OsSandbox;
 
 use borril_kernel::{InstanceId, RuleSubject, RuleVerdict, TrustLevel};
@@ -222,7 +224,9 @@ pub struct CodingPlugin {
     max_timeout: Duration,
     max_output: usize,
     sandbox: Option<OsSandbox>,
+    checkpoints: Option<Checkpoints>,
     shell: std::sync::Mutex<Option<Arc<Shell>>>,
+    store: std::sync::Mutex<Option<Arc<checkpoints::Store>>>,
 }
 
 impl CodingPlugin {
@@ -240,7 +244,9 @@ impl CodingPlugin {
             max_timeout: Duration::from_secs(600),
             max_output: 16_000,
             sandbox: None,
+            checkpoints: None,
             shell: std::sync::Mutex::new(None),
+            store: std::sync::Mutex::new(None),
         }
     }
 
@@ -296,6 +302,14 @@ impl CodingPlugin {
     /// sandbox, commands run without it and each result says why.
     pub fn os_sandbox(mut self, sandbox: OsSandbox) -> Self {
         self.sandbox = Some(sandbox);
+        self
+    }
+
+    /// Keeps file checkpoints, so the host can put files back after an undo, redo or edit
+    /// with [`BorrilRuntime::restore_files`](borril_runtime::BorrilRuntime::restore_files).
+    /// Off by default.
+    pub fn checkpoints(mut self, checkpoints: Checkpoints) -> Self {
+        self.checkpoints = Some(checkpoints);
         self
     }
 
@@ -396,6 +410,14 @@ impl Plugin for CodingPlugin {
         {
             shell.stop_all(&instance.canonical());
         }
+        if let Some(store) = self
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            store.forget(&instance.canonical())?;
+        }
         Ok(())
     }
 
@@ -413,6 +435,18 @@ impl Plugin for CodingPlugin {
         ));
         *self.shell.lock().unwrap_or_else(|e| e.into_inner()) = Some(shell.clone());
         let call_limit = shell.max_timeout + CALL_MARGIN;
+        let store = self.checkpoints.clone().map(|settings| {
+            let store = Arc::new(checkpoints::Store::new(settings, &root));
+            plugin
+                .hooks(Arc::new(checkpoints::CheckpointHooks {
+                    store: store.clone(),
+                }))
+                .file_checkpoints(Arc::new(checkpoints::StoreCheckpoints {
+                    store: store.clone(),
+                }));
+            store
+        });
+        *self.store.lock().unwrap_or_else(|e| e.into_inner()) = store.clone();
 
         let p = project.clone();
         plugin.tool(
@@ -432,12 +466,15 @@ impl Plugin for CodingPlugin {
             .rule_subject(path_subject(&root, "path", false, ask_outside)),
         );
 
+        let cp = store.clone();
         let p = project.clone();
         plugin.tool(
             tool_fn("write", move |args: WriteArgs, cx: ToolCx| {
+                let cp = cp.clone();
                 let p = p.clone();
                 let subject = path_subject(&p.root, "path", true, ask_outside);
                 async move {
+                    checkpoints::before_change(&cp, &cx.instance_id, &cx.turn_id).await;
                     let p = guarded(&p, &cx, "write", subject);
                     let result =
                         blocking(move || files::write(&p, &args.path, &args.content)).await?;
@@ -449,12 +486,15 @@ impl Plugin for CodingPlugin {
             .rule_subject(path_subject(&root, "path", true, ask_outside)),
         );
 
+        let cp = store.clone();
         let p = project.clone();
         plugin.tool(
             tool_fn("edit", move |args: EditArgs, cx: ToolCx| {
+                let cp = cp.clone();
                 let p = p.clone();
                 let subject = path_subject(&p.root, "path", true, ask_outside);
                 async move {
+                    checkpoints::before_change(&cp, &cx.instance_id, &cx.turn_id).await;
                     let p = guarded(&p, &cx, "edit", subject);
                     let replacement = Replacement {
                         old_string: args.old_string,
@@ -471,12 +511,15 @@ impl Plugin for CodingPlugin {
             .rule_subject(path_subject(&root, "path", true, ask_outside)),
         );
 
+        let cp = store.clone();
         let p = project.clone();
         plugin.tool(
             tool_fn("multi_edit", move |args: MultiEditArgs, cx: ToolCx| {
+                let cp = cp.clone();
                 let p = p.clone();
                 let subject = path_subject(&p.root, "path", true, ask_outside);
                 async move {
+                    checkpoints::before_change(&cp, &cx.instance_id, &cx.turn_id).await;
                     let p = guarded(&p, &cx, "multi_edit", subject);
                     let result =
                         blocking(move || files::multi_edit(&p, &args.path, &args.edits)).await?;
@@ -553,10 +596,13 @@ impl Plugin for CodingPlugin {
         );
 
         let s = shell.clone();
+        let cp = store.clone();
         plugin.tool(
             tool_fn("bash", move |args: BashArgs, cx: ToolCx| {
                 let s = s.clone();
+                let cp = cp.clone();
                 async move {
+                    checkpoints::before_change(&cp, &cx.instance_id, &cx.turn_id).await;
                     if let Some(description) = args.description.filter(|d| !d.trim().is_empty()) {
                         cx.progress.send_text(description);
                     }
