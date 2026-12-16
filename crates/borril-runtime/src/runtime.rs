@@ -106,7 +106,6 @@ pub(crate) const RESERVED_TOOL_NAMES: &[&str] = &[
     crate::subagent::LIST_SUBAGENTS_TOOL,
     crate::subagent::RESUME_SUBAGENT_TOOL,
     crate::subagent::DISCARD_SUBAGENT_TOOL,
-    crate::plan::PROPOSE_PLAN_TOOL,
 ];
 
 pub(crate) struct TemplateEntry {
@@ -2003,6 +2002,14 @@ impl BorrilRuntime {
             .tools
             .iter()
             .any(|t| t.name == crate::plan::PROPOSE_PLAN_TOOL)
+            && !builtins.contains_key(crate::plan::PROPOSE_PLAN_TOOL)
+            && !self
+                .inner
+                .tools
+                .read()
+                .await
+                .handlers
+                .contains_key(crate::plan::PROPOSE_PLAN_TOOL)
         {
             builtins.insert(
                 crate::plan::PROPOSE_PLAN_TOOL.into(),
