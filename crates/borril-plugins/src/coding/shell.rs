@@ -3,7 +3,7 @@ use borril_runtime::{NoticeSink, ProgressSink, ToolCx, ToolDetail, ToolError, To
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -153,23 +153,24 @@ const SKIPPED_DIRS: &[&str] = &[
     "venv",
     "__pycache__",
 ];
+const MAX_PARTIAL_LINE: usize = 4096;
 const MASK_WALK_DEPTH: usize = 8;
 const MASK_WALK_ENTRIES: usize = 50_000;
-const SECRET_ENV: &[&str] = &[
-    "API_KEY",
-    "APIKEY",
-    "SECRET",
-    "PASSWORD",
-    "PASSWD",
-    "TOKEN",
-    "ACCESS_KEY",
-    "PRIVATE_KEY",
-    "CREDENTIAL",
-];
+fn scrubbed(name: &OsStr, value: &OsStr) -> bool {
+    name == "SSH_AUTH_SOCK"
+        || borril_kernel::is_secret(Some(&name.to_string_lossy()), &value.to_string_lossy())
+}
 
-fn secret_env(name: &std::ffi::OsStr) -> bool {
-    let name = name.to_string_lossy().to_ascii_uppercase();
-    SECRET_ENV.iter().any(|part| name.contains(part)) || name == "SSH_AUTH_SOCK"
+fn child_env(
+    env: Vec<(OsString, OsString)>,
+    approved_by_person: bool,
+) -> Vec<(OsString, OsString)> {
+    if approved_by_person {
+        return env;
+    }
+    env.into_iter()
+        .filter(|(name, value)| !scrubbed(name, value))
+        .collect()
 }
 
 pub(crate) struct SecretFiles {
@@ -295,12 +296,24 @@ impl Job {
     }
 
     fn take_new_output(&self) -> (String, usize) {
+        let running = self.state() == JobState::Running;
         let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
-        let total = out.dropped + out.text.len();
         let skipped = out.read_to.saturating_sub(out.dropped);
         let missed = out.dropped.saturating_sub(out.read_to);
-        let bytes: Vec<u8> = out.text.iter().skip(skipped).copied().collect();
-        out.read_to = total;
+        let mut bytes: Vec<u8> = out.text.iter().skip(skipped).copied().collect();
+        if missed > 0 {
+            bytes.drain(..after_newline(&bytes, 0));
+        }
+        if running && let Some(last) = bytes.iter().rposition(|b| *b == b'\n') {
+            let held = bytes.len() - last - 1;
+            bytes.truncate(last + 1);
+            out.read_to = out.dropped + out.text.len() - held;
+        } else if running && bytes.len() < MAX_PARTIAL_LINE {
+            out.read_to = out.dropped + out.text.len() - bytes.len();
+            bytes.clear();
+        } else {
+            out.read_to = out.dropped + out.text.len();
+        }
         (String::from_utf8_lossy(&bytes).into_owned(), missed)
     }
 
@@ -416,13 +429,7 @@ impl Shell {
         self.probed.get_or_init(|| sandbox.check()).await.clone()
     }
 
-    fn sandbox_args(
-        &self,
-        sandbox: &OsSandbox,
-        command: &str,
-        cx: &SandboxCall,
-        env: &[OsString],
-    ) -> Vec<OsString> {
+    fn sandbox_args(&self, sandbox: &OsSandbox, command: &str, cx: &SandboxCall) -> Vec<OsString> {
         let mut args: Vec<OsString> = [
             "--ro-bind",
             "/",
@@ -471,9 +478,6 @@ impl Shell {
                 args.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
             }
         }
-        for name in env.iter().filter(|name| secret_env(name)) {
-            args.extend(["--unsetenv".into(), name.clone()]);
-        }
         args
     }
 
@@ -498,38 +502,50 @@ impl Shell {
         if cx.plan_mode && sandbox.is_none() && !cx.approved {
             return Err(plan_mode_ask(command, cx));
         }
+        let call = SandboxCall {
+            plan_mode: cx.plan_mode,
+            approved: cx.approved,
+            approved_by_person: cx.approved_by_person,
+        };
+        if cx.plan_mode && sandbox.is_none() {
+            notice = Some(
+                "plan mode is on and no OS sandbox kept this command read-only; a person \
+                 approved running it"
+                    .into(),
+            );
+        }
+        let cmd = self.spawnable(command, &call, sandbox, std::env::vars_os().collect());
+        Ok((cmd, notice))
+    }
+
+    fn spawnable(
+        &self,
+        command: &str,
+        call: &SandboxCall,
+        sandbox: Option<(&OsSandbox, PathBuf)>,
+        env: Vec<(OsString, OsString)>,
+    ) -> tokio::process::Command {
         let mut cmd = match sandbox {
             Some((sandbox, bwrap)) => {
                 let mut cmd = tokio::process::Command::new(bwrap);
-                let env: Vec<OsString> = std::env::vars_os().map(|(name, _)| name).collect();
-                let call = SandboxCall {
-                    plan_mode: cx.plan_mode,
-                    approved: cx.approved,
-                    approved_by_person: cx.approved_by_person,
-                };
-                let mut args = self.sandbox_args(sandbox, command, &call, &env);
+                let mut args = self.sandbox_args(sandbox, command, call);
                 args.extend(["--chdir".into(), self.root.clone().into(), "--".into()]);
                 cmd.args(args).args(["bash", "-c", command]);
                 cmd
             }
             None => {
-                if cx.plan_mode {
-                    notice = Some(
-                        "plan mode is on and no OS sandbox kept this command read-only; a person \
-                         approved running it"
-                            .into(),
-                    );
-                }
                 let mut cmd = tokio::process::Command::new("bash");
                 cmd.args(["-c", command]);
                 cmd
             }
         };
-        cmd.current_dir(&self.root)
+        cmd.env_clear()
+            .envs(child_env(env, call.approved_by_person))
+            .current_dir(&self.root)
             .stdin(Stdio::null())
             .process_group(0)
             .kill_on_drop(true);
-        Ok((cmd, notice))
+        cmd
     }
 
     fn spawn_piped(
@@ -871,11 +887,18 @@ fn finish_notice(job: &Job) -> String {
     )
 }
 
+fn after_newline(bytes: &[u8], from: usize) -> usize {
+    bytes[from.min(bytes.len())..]
+        .iter()
+        .position(|b| *b == b'\n')
+        .map_or(from, |at| from + at + 1)
+}
+
 fn tail(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }
-    let mut start = text.len() - max;
+    let mut start = after_newline(text.as_bytes(), text.len() - max);
     while !text.is_char_boundary(start) {
         start += 1;
     }
@@ -886,9 +909,22 @@ async fn relay_progress(pending: Arc<Mutex<Vec<u8>>>, progress: ProgressSink) {
     let mut tick = tokio::time::interval(PROGRESS_EVERY);
     loop {
         tick.tick().await;
-        let chunk = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+        let chunk = {
+            let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+            match pending.iter().rposition(|b| *b == b'\n') {
+                Some(last) => {
+                    let rest = pending.split_off(last + 1);
+                    std::mem::replace(&mut *pending, rest)
+                }
+                None if pending.len() >= MAX_PARTIAL_LINE => std::mem::take(&mut *pending),
+                None => Vec::new(),
+            }
+        };
         if !chunk.is_empty() {
-            let keep = chunk.len().saturating_sub(4096);
+            let keep = match chunk.len().checked_sub(4096) {
+                Some(cut) if cut > 0 => after_newline(&chunk, cut),
+                _ => 0,
+            };
             progress.send_text(String::from_utf8_lossy(&chunk[keep..]).into_owned());
         }
     }
@@ -913,7 +949,7 @@ fn collect_output(mut reader: impl Read, max: usize, pending: &Mutex<Vec<u8>>) -
             let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.extend_from_slice(&buf[..n]);
             if pending.len() > 2 * 4096 {
-                let excess = pending.len() - 4096;
+                let excess = after_newline(&pending, pending.len() - 4096);
                 pending.drain(..excess);
             }
         }
@@ -934,19 +970,29 @@ fn collect_output(mut reader: impl Read, max: usize, pending: &Mutex<Vec<u8>>) -
         head.extend_from_slice(&tail);
         return (String::from_utf8_lossy(&head).into_owned(), total);
     }
+    let partial = |len: usize| if len > MAX_PARTIAL_LINE { 0 } else { len };
+    let head_end = head
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(head.len() - partial(head.len()), |at| at + 1);
+    let tail_start = tail
+        .iter()
+        .position(|b| *b == b'\n')
+        .map_or(partial(tail.len()), |at| at + 1);
+    let (head, tail) = (&head[..head_end], &tail[tail_start..]);
     let text = format!(
         "{}\n[output truncated: {} of {total} bytes omitted]\n{}",
-        String::from_utf8_lossy(&head),
+        String::from_utf8_lossy(head),
         total - head.len() - tail.len(),
-        String::from_utf8_lossy(&tail)
+        String::from_utf8_lossy(tail)
     );
     (text, total)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{OsSandbox, SandboxCall, SecretFiles, Shell, secret_env};
-    use std::ffi::{OsStr, OsString};
+    use super::{OsSandbox, SandboxCall, SecretFiles, Shell, child_env};
+    use std::ffi::OsString;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -980,7 +1026,6 @@ mod tests {
     #[test]
     fn a_call_a_person_approved_runs_with_the_users_secrets() {
         let (shell, key) = shell_with_secret();
-        let env = [OsString::from("GITHUB_TOKEN"), OsString::from("PATH")];
         let args_for = |approved, approved_by_person| {
             shell.sandbox_args(
                 &OsSandbox::new(),
@@ -990,17 +1035,13 @@ mod tests {
                     approved,
                     approved_by_person,
                 },
-                &env,
             )
         };
         let key = key.into_os_string();
         let by_judge = args_for(true, false);
         assert!(by_judge.contains(&key), "{by_judge:?}");
-        assert!(by_judge.contains(&OsString::from("--unsetenv")));
-        assert!(by_judge.contains(&OsString::from("GITHUB_TOKEN")));
         let by_person = args_for(true, true);
         assert!(!by_person.contains(&key), "{by_person:?}");
-        assert!(!by_person.contains(&OsString::from("--unsetenv")));
         assert!(by_person.contains(&OsString::from("--unshare-net")));
         let root = shell.root.clone().into_os_string();
         assert!(
@@ -1016,19 +1057,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
     }
 
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect()
+    }
+
     #[test]
-    fn variables_that_look_secret_are_left_out_of_the_sandbox() {
-        for name in [
-            "OPENAI_API_KEY",
-            "github_token",
-            "AWS_SECRET_ACCESS_KEY",
-            "SSH_AUTH_SOCK",
-            "DB_PASSWORD",
-        ] {
-            assert!(secret_env(OsStr::new(name)), "{name}");
+    fn variables_holding_credentials_are_left_out_unless_a_person_approved() {
+        let env = vars(&[
+            ("OPENAI_API_KEY", "sk-proj-abc123def456ghi789jkl"),
+            ("github_token", "x"),
+            ("DB_PASSWORD", "hunter2hunter2"),
+            ("SSH_AUTH_SOCK", "/run/user/1000/ssh"),
+            ("CI_JOB", "ghp_0123456789abcdefghijABCDEFGHIJ012345"),
+            ("PATH", "/usr/bin"),
+            ("MAX_TOKENS", "4096"),
+            ("TOKENIZERS_PARALLELISM", "false"),
+            ("GITHUB_TOKEN", ""),
+        ]);
+        let names = |env: Vec<(OsString, OsString)>| -> Vec<String> {
+            env.into_iter()
+                .map(|(name, _)| name.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            names(child_env(env.clone(), false)),
+            [
+                "PATH",
+                "MAX_TOKENS",
+                "TOKENIZERS_PARALLELISM",
+                "GITHUB_TOKEN"
+            ]
+        );
+        assert_eq!(names(child_env(env.clone(), true)).len(), env.len());
+    }
+
+    #[tokio::test]
+    async fn an_unsandboxed_command_nobody_reviewed_runs_without_credentials() {
+        let (shell, _) = shell_with_secret();
+        let env = vars(&[
+            ("PATH", &std::env::var("PATH").unwrap_or_default()),
+            ("GITHUB_TOKEN", "ghp_0123456789abcdefghijABCDEFGHIJ012345"),
+            ("NODE_ENV", "development"),
+        ]);
+        let run = |approved, approved_by_person| {
+            let mut cmd = shell.spawnable(
+                "printenv",
+                &SandboxCall {
+                    plan_mode: false,
+                    approved,
+                    approved_by_person,
+                },
+                None,
+                env.clone(),
+            );
+            async move { String::from_utf8(cmd.output().await.unwrap().stdout).unwrap() }
+        };
+        for shown in [run(false, false).await, run(true, false).await] {
+            assert!(shown.contains("NODE_ENV=development"), "{shown}");
+            assert!(!shown.contains("GITHUB_TOKEN"), "{shown}");
         }
-        for name in ["PATH", "HOME", "CARGO_HOME", "LANG", "RUST_LOG"] {
-            assert!(!secret_env(OsStr::new(name)), "{name}");
-        }
+        let by_person = run(true, true).await;
+        assert!(by_person.contains("GITHUB_TOKEN=ghp_"), "{by_person}");
+        let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
+    }
+
+    #[test]
+    fn cut_output_starts_and_ends_on_whole_lines() {
+        let text = "API_KEY=abcdefgh1\nB=2\nC=3\n";
+        let cut = super::tail(text, 10);
+        assert!(
+            cut.ends_with("\nB=2\nC=3\n") || cut.ends_with("\nC=3\n"),
+            "{cut}"
+        );
+        assert!(!cut.contains("efgh1"), "{cut}");
+        let mut big = String::from("DB_PASSWORD=");
+        big.push_str(&"x".repeat(40));
+        big.push('\n');
+        big.push_str(&"line\n".repeat(50));
+        big.push_str("TOKEN=");
+        big.push_str(&"y".repeat(40));
+        let (out, total) =
+            super::collect_output(big.as_bytes(), 100, &std::sync::Mutex::new(Vec::new()));
+        assert_eq!(total, big.len());
+        assert!(!out.contains("xxxx"), "{out}");
+        assert!(
+            out.lines().all(|l| l.is_empty()
+                || l == "line"
+                || l.starts_with('[')
+                || l.starts_with("TOKEN=")),
+            "{out}"
+        );
     }
 }

@@ -61,14 +61,41 @@ pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(SNIFF_BYTES)].contains(&0)
 }
 
+pub(crate) type SecretCheck<'a> = &'a dyn Fn(&Path) -> bool;
+
+pub(crate) const MASKED_WRITE: &str = "*** in this file's content as you read it stands for a \
+     secret value that is masked from you, and writing *** would destroy the value. Leave the \
+     lines that show *** unchanged, edit only the other lines, and ask the person to change a \
+     secret value themselves.";
+
+fn masker(secret: bool) -> fn(&str) -> String {
+    if secret {
+        borril_kernel::mask_secret_file
+    } else {
+        borril_kernel::mask_text
+    }
+}
+
+fn check_masked_write(shown: &str, old: &str, new: &str, secret: bool) -> Result<(), ToolError> {
+    let mask = borril_kernel::MASK;
+    if new.matches(mask).count() > old.matches(mask).count() && masker(secret)(old) != old {
+        return Err(ToolError::model(format!(
+            "Not written to {shown}: {MASKED_WRITE}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn read(
     project: &Project,
     raw: &str,
     offset: Option<usize>,
     limit: Option<usize>,
+    secret: SecretCheck<'_>,
 ) -> Result<ToolOutput, ToolError> {
     let resolved = project.resolve(raw)?;
     let path = &resolved.real;
+    let masked = secret(path);
     let meta = std::fs::metadata(path).map_err(|e| io_error(project, path, e))?;
     if meta.is_dir() {
         return Err(ToolError::model(format!(
@@ -116,6 +143,11 @@ pub(crate) fn read(
         }
         let text = String::from_utf8_lossy(&line);
         let text = text.strip_suffix('\r').unwrap_or(&text);
+        let text = if masked {
+            std::borrow::Cow::Owned(borril_kernel::mask_secret_file(text))
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
         let shown: String = if text.chars().count() > MAX_LINE_CHARS {
             let kept: String = text.chars().take(MAX_LINE_CHARS).collect();
             format!("{kept}… [line cut at {MAX_LINE_CHARS} characters]")
@@ -209,7 +241,12 @@ fn write_atomically(project: &Project, path: &Path, content: &str) -> Result<boo
     Ok(!existed)
 }
 
-pub(crate) fn write(project: &Project, raw: &str, content: &str) -> Result<ToolOutput, ToolError> {
+pub(crate) fn write(
+    project: &Project,
+    raw: &str,
+    content: &str,
+    secret: SecretCheck<'_>,
+) -> Result<ToolOutput, ToolError> {
     let resolved = project.resolve_for_write(raw)?;
     if resolved.real.is_dir() {
         return Err(ToolError::model(format!(
@@ -219,13 +256,16 @@ pub(crate) fn write(project: &Project, raw: &str, content: &str) -> Result<ToolO
     }
     let shown = project.show(&resolved.real);
     let before = read_text(project, &resolved.real).unwrap_or_default();
+    let masked = secret(&resolved.real);
+    check_masked_write(&shown, &before, content, masked)?;
     let created = write_atomically(project, &resolved.real, content)?;
     let result = json!({
         "path": shown,
         "bytes_written": content.len(),
         "created": created,
     });
-    Ok(with_diff(result, &shown, &before, content))
+    let mask = masker(masked);
+    Ok(with_diff(result, &shown, &mask(&before), &mask(content)))
 }
 
 /// One exact replacement in a file.
@@ -260,6 +300,9 @@ fn apply(
     }
     let count = text.matches(&edit.old_string).count();
     match count {
+        0 if edit.old_string.contains(borril_kernel::MASK) => Err(ToolError::model(format!(
+            "{label}old_string was not found in {shown}. {MASKED_WRITE}"
+        ))),
         0 => Err(ToolError::model(format!(
             "{label}old_string was not found in {shown}. Read the file again and copy the \
              text exactly, including whitespace."
@@ -277,20 +320,25 @@ pub(crate) fn edit(
     project: &Project,
     raw: &str,
     edit: &Replacement,
+    secret: SecretCheck<'_>,
 ) -> Result<ToolOutput, ToolError> {
     let resolved = project.resolve_for_write(raw)?;
     let shown = project.show(&resolved.real);
     let text = read_text(project, &resolved.real)?;
     let (updated, replaced) = apply(&text, edit, &shown, None)?;
+    let masked = secret(&resolved.real);
+    check_masked_write(&shown, &text, &updated, masked)?;
     write_atomically(project, &resolved.real, &updated)?;
     let result = json!({ "path": shown, "replacements": replaced });
-    Ok(with_diff(result, &shown, &text, &updated))
+    let mask = masker(masked);
+    Ok(with_diff(result, &shown, &mask(&text), &mask(&updated)))
 }
 
 pub(crate) fn multi_edit(
     project: &Project,
     raw: &str,
     edits: &[Replacement],
+    secret: SecretCheck<'_>,
 ) -> Result<ToolOutput, ToolError> {
     if edits.is_empty() {
         return Err(ToolError::model("edits is empty; give at least one edit"));
@@ -310,9 +358,13 @@ pub(crate) fn multi_edit(
         text = updated;
         replaced += n;
     }
+    let masked = secret(&resolved.real);
+    check_masked_write(&shown, &original, &text, masked)
+        .map_err(|e| ToolError::model(format!("{e} No edit was made: the file is unchanged.")))?;
     write_atomically(project, &resolved.real, &text)?;
     let result = json!({ "path": shown, "edits": edits.len(), "replacements": replaced });
-    Ok(with_diff(result, &shown, &original, &text))
+    let mask = masker(masked);
+    Ok(with_diff(result, &shown, &mask(&original), &mask(&text)))
 }
 
 pub(crate) fn list(

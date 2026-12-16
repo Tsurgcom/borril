@@ -43,8 +43,17 @@ fn relative<'a>(base: &Path, path: &'a Path) -> &'a Path {
     path.strip_prefix(base).unwrap_or(path)
 }
 
-pub(crate) const PROTECTED_NOTE: &str = "These files hold secrets: they exist, but reading \
-     them with read, grep or bash is refused or needs a person's approval.";
+pub(crate) const PROTECTED_NOTE: &str = "These files hold secrets. Where reading them is \
+     allowed, read and grep show each secret value as ***; otherwise reading them is refused or \
+     needs a person's approval. bash refuses commands that print them unless a person approved \
+     the command.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    Plain,
+    Masked,
+    Skipped,
+}
 
 pub(crate) fn glob(
     project: &Project,
@@ -121,7 +130,7 @@ pub(crate) struct GrepQuery<'a> {
     pub(crate) case_insensitive: bool,
     pub(crate) context: usize,
     pub(crate) max_results: Option<usize>,
-    pub(crate) protected: &'a (dyn Fn(&Path) -> bool + Sync),
+    pub(crate) access: &'a (dyn Fn(&Path) -> Access + Sync),
 }
 
 pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, ToolError> {
@@ -161,7 +170,8 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
     let mut matched_files = 0usize;
     let mut skipped = 0usize;
     'files: for file in files {
-        if (query.protected)(&file) {
+        let access = (query.access)(&file);
+        if access == Access::Skipped {
             skipped += 1;
             continue;
         }
@@ -178,6 +188,11 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
+        let text = if access == Access::Masked {
+            std::borrow::Cow::Owned(borril_kernel::mask_secret_file(&text))
+        } else {
+            text
+        };
         let lines: Vec<&str> = text.lines().collect();
         let hits: Vec<usize> = lines
             .iter()
