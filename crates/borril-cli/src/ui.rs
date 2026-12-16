@@ -1165,6 +1165,27 @@ impl<W: Write> Ui<W> {
         }
     }
 
+    async fn resync(&mut self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let Ok(info) = session.inspect().await else {
+            return;
+        };
+        let info = info.as_ref();
+        self.order.clear();
+        if let Some(turn) = info.and_then(|i| i.active_turn.as_ref())
+            && info.is_some_and(|i| i.suspended_interaction.is_none())
+        {
+            self.track(turn.turn_id.clone());
+        }
+        match info.and_then(|i| i.suspended_interaction.clone()) {
+            Some(interaction) if self.writable() => self.mode = Mode::Approve(interaction),
+            _ if matches!(self.mode, Mode::Approve(_)) => self.mode = Mode::Normal,
+            _ => {}
+        }
+    }
+
     fn own_label(&self) -> Option<&str> {
         self.session.as_ref().map(Link::label)
     }
@@ -1371,7 +1392,8 @@ impl<W: Write> Ui<W> {
                 self.show_status().await;
             }
             AgentEvent::Gap { missed, .. } => {
-                self.say(format!("(missed {missed} events)"), Tone::Dim)
+                self.say(format!("(missed {missed} events)"), Tone::Dim);
+                self.resync().await;
             }
             AgentEvent::TurnsUndone { report } => self.say(
                 format!("↶ undid {} turn(s)", report.turn_ids.len()),
