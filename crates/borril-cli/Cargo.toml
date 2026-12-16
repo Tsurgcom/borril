@@ -14,9 +14,9 @@ default = []
 postgres = ["borrild/postgres"]
 
 [dependencies]
-borril-kernel = { path = "../borril-kernel" }
-borril-runtime = { path = "../borril-runtime" }
-borrild = { path = "../borrild" }
+borril-kernel = { path = "../borril-kernel", version = "0.2.0" }
+borril-runtime = { path = "../borril-runtime", version = "0.2.0" }
+borrild = { path = "../borrild", version = "0.2.0" }
 base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = "4.6"

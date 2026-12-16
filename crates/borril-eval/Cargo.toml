@@ -7,9 +7,9 @@ description = "Deterministic trajectory replay evaluation harness and CI regress
 
 [dependencies]
 async-trait.workspace = true
-borril-kernel = { path = "../borril-kernel" }
-borril-providers = { path = "../borril-providers" }
-borril-runtime = { path = "../borril-runtime" }
+borril-kernel = { path = "../borril-kernel", version = "0.2.0" }
+borril-providers = { path = "../borril-providers", version = "0.2.0" }
+borril-runtime = { path = "../borril-runtime", version = "0.2.0" }
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
