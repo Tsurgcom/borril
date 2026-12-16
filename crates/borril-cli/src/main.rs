@@ -13,7 +13,7 @@ use borril_cli::status::{dollars, tokens};
 use borril_cli::terminal::{self, RawTerminal};
 use borril_cli::theme::Theme;
 use borril_cli::ui::{self, HostLink, Ready, TerminalApprover, UiOptions};
-use borril_kernel::{DenialSource, ResumeDecision, TurnOutcome};
+use borril_kernel::{DenialSource, DialogAnswer, ResumeDecision, TurnOutcome};
 use borril_runtime::{AgentDef, AgentEvent, BorrilRuntime};
 use borrild::launch::{DaemonOptions, Launched, launch};
 use clap::{CommandFactory, Parser};
@@ -49,35 +49,90 @@ impl From<&DisplayArgs> for Display {
     }
 }
 
+enum Reply {
+    Decide(ResumeDecision),
+    Answer(Vec<DialogAnswer>),
+}
+
 struct OneTurn {
     message: Option<String>,
     json: bool,
     usage: bool,
-    decision: Option<ResumeDecision>,
+    reply: Option<Reply>,
     display: Display,
 }
 
+/// Reads `--answer QUESTION=OPTION[,OPTION]` and `--answer-text QUESTION=TEXT` into one
+/// answer per question.
+fn dialog_answers(choices: &[String], texts: &[String]) -> Result<Vec<DialogAnswer>, String> {
+    let mut answers: Vec<DialogAnswer> = Vec::new();
+    let entry = |raw: &str, flag: &str| -> Result<(String, String), String> {
+        let (question, value) = raw
+            .split_once('=')
+            .filter(|(q, _)| !q.trim().is_empty())
+            .ok_or_else(|| format!("{flag} takes QUESTION=VALUE, got '{raw}'"))?;
+        Ok((question.trim().to_string(), value.to_string()))
+    };
+    let slot = |question: String, answers: &mut Vec<DialogAnswer>| -> usize {
+        match answers.iter().position(|a| a.question_id == question) {
+            Some(at) => at,
+            None => {
+                answers.push(DialogAnswer::choose(question, Vec::<String>::new()));
+                answers.len() - 1
+            }
+        }
+    };
+    for raw in choices {
+        let (question, value) = entry(raw, "--answer")?;
+        let at = slot(question, &mut answers);
+        answers[at].selected.extend(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|o| !o.is_empty())
+                .map(str::to_string),
+        );
+    }
+    for raw in texts {
+        let (question, value) = entry(raw, "--answer-text")?;
+        let at = slot(question, &mut answers);
+        answers[at].text = Some(value);
+    }
+    Ok(answers)
+}
+
 impl OneTurn {
-    fn new(message: Option<String>, turn: &TurnArgs, display: &DisplayArgs) -> Self {
-        let decision = if turn.approve {
-            Some(ResumeDecision::Approve)
-        } else {
-            turn.reject.clone().map(|reason| ResumeDecision::Reject {
+    fn new(
+        message: Option<String>,
+        turn: &TurnArgs,
+        display: &DisplayArgs,
+    ) -> Result<Self, String> {
+        let reply = if turn.approve {
+            Some(Reply::Decide(ResumeDecision::Approve))
+        } else if let Some(reason) = turn.reject.clone() {
+            Some(Reply::Decide(ResumeDecision::Reject {
                 source: DenialSource::User,
                 reason: if reason.is_empty() {
                     "denied by user".into()
                 } else {
                     reason
                 },
-            })
+            }))
+        } else if !turn.answer.is_empty() || !turn.answer_text.is_empty() {
+            Some(Reply::Answer(dialog_answers(
+                &turn.answer,
+                &turn.answer_text,
+            )?))
+        } else {
+            None
         };
-        Self {
+        Ok(Self {
             message,
             json: turn.json,
             usage: turn.usage,
-            decision,
+            reply,
             display: display.into(),
-        }
+        })
     }
 }
 
@@ -397,10 +452,15 @@ async fn cmd_chat(args: ChatArgs) -> ExitCode {
         || args.turn.json
         || args.turn.approve
         || args.turn.reject.is_some()
+        || !args.turn.answer.is_empty()
+        || !args.turn.answer_text.is_empty()
         || !std::io::stdin().is_terminal()
         || !std::io::stdout().is_terminal();
     if one_turn {
-        let turn = OneTurn::new(args.message, &args.turn, &args.display);
+        let turn = match OneTurn::new(args.message, &args.turn, &args.display) {
+            Ok(turn) => turn,
+            Err(e) => return usage_error(&e),
+        };
         return run_target(target, who, turn).await;
     }
     exit_code(interactive_until_exit(target, who, &args.display, "chat".into()).await)
@@ -564,12 +624,39 @@ fn suspended_report(report: &mut Value, interaction: &borril_kernel::PendingInte
     if !interaction.prompt.is_empty() {
         eprintln!("⏸ {}", clean_line(&interaction.prompt));
     }
-    eprintln!(
-        "borril: turn suspended awaiting {} (interaction {}); resume it with \
-         --approve or --reject REASON",
-        clean_line(&interaction.kind),
-        clean_line(&interaction.interaction_id)
-    );
+    let dialog = borril_kernel::interaction_dialog(interaction);
+    if let Some(dialog) = &dialog {
+        report["dialog"] = serde_json::to_value(dialog).unwrap_or_default();
+    }
+    match dialog {
+        Some(dialog) if interaction.kind == borril_kernel::ASK_USER_KIND => {
+            for q in &dialog.questions {
+                let options: Vec<String> = q
+                    .options
+                    .iter()
+                    .map(|o| format!("{}={}", clean_line(&o.id), clean_line(&o.label)))
+                    .collect();
+                eprintln!(
+                    "  {}: {} [{}]",
+                    clean_line(&q.id),
+                    clean_line(&q.text),
+                    options.join(", ")
+                );
+            }
+            eprintln!(
+                "borril: turn waits for an answer (interaction {}); answer it with \
+                 --answer QUESTION=OPTION or --answer-text QUESTION=TEXT, or decline with \
+                 --reject REASON",
+                clean_line(&interaction.interaction_id)
+            );
+        }
+        _ => eprintln!(
+            "borril: turn suspended awaiting {} (interaction {}); resume it with \
+             --approve or --reject REASON",
+            clean_line(&interaction.kind),
+            clean_line(&interaction.interaction_id)
+        ),
+    }
     EXIT_SUSPENDED
 }
 
@@ -601,14 +688,18 @@ async fn turn(
         .await
         .map_err(|e| e.to_string())?
         .and_then(|i| i.suspended_interaction);
-    let mut stream = match (opts.decision, pending) {
-        (Some(decision), Some(pending)) => session
+    let mut stream = match (opts.reply, pending) {
+        (Some(Reply::Decide(decision)), Some(pending)) => session
             .resume(pending.interaction_id, decision)
+            .await
+            .map_err(|e| e.to_string())?,
+        (Some(Reply::Answer(answers)), Some(pending)) => session
+            .answer(pending.interaction_id, answers)
             .await
             .map_err(|e| e.to_string())?,
         (Some(_), None) => {
             return Err(format!(
-                "{}'s agent has no suspended turn to approve or reject",
+                "{}'s agent has no suspended turn to approve, reject or answer",
                 clean_line(key)
             ));
         }
@@ -742,7 +833,10 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
         Ok(w) => w,
         Err(e) => return usage_error(&e),
     };
-    let turn = OneTurn::new(args.message, &args.turn, &args.display);
+    let turn = match OneTurn::new(args.message, &args.turn, &args.display) {
+        Ok(turn) => turn,
+        Err(e) => return usage_error(&e),
+    };
     match target(&args.file, &args.agent, &who, args.who.temp) {
         Ok((t, fresh)) => {
             let code = run_target(t, who, turn).await;

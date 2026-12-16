@@ -11,8 +11,9 @@ use borril_kernel::{
     RuleScope, TurnOutcome,
 };
 use borril_runtime::{
-    AgentEvent, BorrilRuntime, CheckpointError, CommandInfo, CommandOutcome, InstanceInspection,
-    RestorePlan, RestoreRequest, RuntimeError, Session, SessionInput, TurnInput,
+    AgentEvent, BorrilRuntime, CheckpointError, CommandInfo, CommandOutcome, ConfirmationRequired,
+    DialogAnswer, InstanceInspection, RestorePlan, RestoreRequest, RuntimeError, Session,
+    SessionInput, TurnInput,
 };
 use borrild::wire::{RpcError, WireFrame, read_frame, write_frame};
 use futures::StreamExt;
@@ -40,7 +41,18 @@ pub enum Submitted {
     Turn(String),
     /// The line was a command, and this is what it did.
     Command(CommandOutcome),
+    /// The command waits for the person to confirm it; nothing was done.
+    Confirm(ConfirmationRequired),
 }
+
+fn confirmation(e: &RpcError) -> Option<ConfirmationRequired> {
+    (e.code == CONFIRMATION_REQUIRED)
+        .then(|| e.data.clone())
+        .flatten()
+        .and_then(|d| serde_json::from_value(d).ok())
+}
+
+const CONFIRMATION_REQUIRED: i32 = -32008;
 
 /// What a dry run or a restore of files found; `None` when the turn had no checkpoint.
 pub type Restore = Result<Option<RestorePlan>, String>;
@@ -204,11 +216,14 @@ impl Link {
             Inner::Local(_, session) => match session.submit(text).await {
                 Ok(SessionInput::Turn(stream)) => Ok(Submitted::Turn(stream.turn_id().into())),
                 Ok(SessionInput::Command(outcome)) => Ok(Submitted::Command(outcome)),
+                Err(RuntimeError::ConfirmationRequired(required)) => {
+                    Ok(Submitted::Confirm(*required))
+                }
                 Err(e) => Err(e.to_string()),
             },
             Inner::Remote(remote) => {
-                let reply = remote
-                    .call(
+                let reply = match remote
+                    .request(
                         "instance.dispatch",
                         json!({
                             "instance_id": self.id.canonical(),
@@ -217,7 +232,11 @@ impl Link {
                             "subscribe_deltas": false,
                         }),
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(reply) => reply,
+                    Err(e) => return confirmation(&e).map(Submitted::Confirm).ok_or(e.message),
+                };
                 match (
                     reply.get("turn_id").and_then(Value::as_str),
                     reply.get("command"),
@@ -433,20 +452,58 @@ impl Link {
     /// # Errors
     ///
     /// Returns a description when the command is unknown or refused.
-    pub async fn invoke_command(&self, name: &str, args: Value) -> Result<CommandOutcome, String> {
+    pub async fn invoke_command(&self, name: &str, args: Value) -> Result<Submitted, String> {
+        match &self.inner {
+            Inner::Local(_, session) => match session.invoke_command(name, args).await {
+                Ok(outcome) => Ok(Submitted::Command(outcome)),
+                Err(RuntimeError::ConfirmationRequired(required)) => {
+                    Ok(Submitted::Confirm(*required))
+                }
+                Err(e) => Err(e.to_string()),
+            },
+            Inner::Remote(remote) => match remote
+                .request(
+                    "command.invoke",
+                    json!({ "instance_id": self.id.canonical(), "name": name, "args": args }),
+                )
+                .await
+            {
+                Ok(outcome) => decode(outcome).map(Submitted::Command),
+                Err(e) => confirmation(&e).map(Submitted::Confirm).ok_or(e.message),
+            },
+        }
+    }
+
+    /// Answers the dialog the turn waits on, such as a question the model asked.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the answer is refused, such as when another terminal
+    /// answered first.
+    pub async fn answer_dialog(
+        &self,
+        interaction: &PendingInteraction,
+        answers: Vec<DialogAnswer>,
+    ) -> Result<(), String> {
+        let id = interaction.interaction_id.clone();
         match &self.inner {
             Inner::Local(_, session) => session
-                .invoke_command(name, args)
+                .answer(id, answers)
                 .await
+                .map(drop)
                 .map_err(|e| e.to_string()),
-            Inner::Remote(remote) => decode(
-                remote
-                    .call(
-                        "command.invoke",
-                        json!({ "instance_id": self.id.canonical(), "name": name, "args": args }),
-                    )
-                    .await?,
-            ),
+            Inner::Remote(remote) => remote
+                .call(
+                    "instance.resume",
+                    json!({
+                        "instance_id": self.id.canonical(),
+                        "interaction_id": id,
+                        "decision": { "kind": "answer", "answers": answers },
+                        "subscribe_deltas": false,
+                    }),
+                )
+                .await
+                .map(drop),
         }
     }
 

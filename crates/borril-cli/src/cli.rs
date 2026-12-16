@@ -16,7 +16,8 @@ Exit status of run and of chat with a message:
   0    the turn completed
   1    the turn failed
   2    usage or configuration error
-  3    the turn is suspended awaiting approval; resume it with --approve or --reject
+  3    the turn waits for a person: resume it with --approve or --reject, or answer its
+       question with --answer
   130  interrupted";
 
 const FILE_DB: &str = "\
@@ -204,9 +205,25 @@ pub struct TurnArgs {
         long,
         value_name = "REASON",
         allow_hyphen_values = true,
-        conflicts_with = "message"
+        conflicts_with_all = ["message", "answer", "answer_text"]
     )]
     pub reject: Option<String>,
+    /// Answer a question of the dialog the turn waits on by choosing options; repeat for
+    /// each question
+    #[arg(
+        long,
+        value_name = "QUESTION=OPTION[,OPTION]",
+        conflicts_with_all = ["message", "approve"]
+    )]
+    pub answer: Vec<String>,
+    /// Answer a question of the dialog the turn waits on in your own words
+    #[arg(
+        long,
+        value_name = "QUESTION=TEXT",
+        allow_hyphen_values = true,
+        conflicts_with_all = ["message", "approve"]
+    )]
+    pub answer_text: Vec<String>,
     /// Print the turn's tokens and cost to stderr
     #[arg(long)]
     pub usage: bool,
@@ -466,6 +483,10 @@ mod tests {
         );
         assert_eq!(
             kind(&["chat", "--approve", "--reject", "no"]),
+            ErrorKind::ArgumentConflict
+        );
+        assert_eq!(
+            kind(&["run", "a.py", "--answer", "db=pg", "--approve"]),
             ErrorKind::ArgumentConflict
         );
         assert_eq!(kind(&["run"]), ErrorKind::MissingRequiredArgument);

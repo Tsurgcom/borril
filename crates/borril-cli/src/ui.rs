@@ -1,3 +1,4 @@
+use crate::dialog::{DialogView, Step};
 use crate::diff;
 use crate::editor::{Action, Editor, MenuItem, MenuKind};
 use crate::highlight::Highlighter;
@@ -11,10 +12,14 @@ use crate::screen::{Line, Live, Output, Screen, Span, Tone};
 use crate::status::{Bar, Meter, Reach, Status, bar, status_line};
 use crate::theme::{Hue, Style, Theme};
 use crate::transcript::{Transcript, key_arg, user_lines};
-use borril_kernel::{ContentPart, FailureCode, PendingInteraction, PermissionMode, TurnOutcome};
+use borril_kernel::{
+    ALWAYS_OPTION, APPROVE_OPTION, ASK_USER_KIND, ContentPart, DialogAnswer, FailureCode,
+    PendingInteraction, PermissionMode, TurnOutcome, interaction_dialog,
+};
 use borril_runtime::{
     AgentEvent, CheckpointTarget, CommandInfo, CommandKind, CommandOutcome, CommandSource,
-    FileChangeKind, GapChannel, MessageSource, RestorePlan, RestoreRequest, SkipReason,
+    ConfirmationRequired, FileChangeKind, GapChannel, MessageSource, RestorePlan, RestoreRequest,
+    SkipReason,
 };
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
@@ -279,12 +284,30 @@ impl Approver for TerminalApprover {
     }
 }
 
+fn approval_decision(answers: &[DialogAnswer]) -> Decision {
+    let answer = answers.first();
+    let text = answer
+        .and_then(|a| a.text.as_deref())
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    match answer.and_then(|a| a.selected.first()).map(String::as_str) {
+        Some(APPROVE_OPTION) => Decision::Approve,
+        Some(ALWAYS_OPTION) => Decision::ApproveAlways,
+        _ => Decision::Reject(text.unwrap_or("denied by user").to_string()),
+    }
+}
+
+fn before_answer(before: &DialogView, after: &DialogView) -> Option<DialogAnswer> {
+    after.answered().get(before.answered().len()).cloned()
+}
+
 enum Job {
     Submit(Link, String),
     Send(Link, String, Vec<ContentPart>),
     AfterTurn(Link, String),
     Invoke(Link, String, Value),
     Resume(Link, PendingInteraction, Decision),
+    Answer(Link, PendingInteraction, Vec<DialogAnswer>),
     Explain(Link, PendingInteraction),
     PlanRestore(Link, CheckpointTarget),
     Restore(Link, RestorePlan),
@@ -293,6 +316,7 @@ enum Job {
 enum Done {
     Turn(String),
     Command(CommandOutcome),
+    Confirm(Option<(String, Value)>, ConfirmationRequired),
     Answered,
     Explained(Option<String>),
     RestorePlan(Restore),
@@ -314,24 +338,42 @@ async fn wait_until_settled(link: &Link) {
     }
 }
 
-fn submitted(result: Result<Submitted, String>) -> Result<Done, String> {
+fn submitted(
+    result: Result<Submitted, String>,
+    repeat: Option<(String, Value)>,
+) -> Result<Done, String> {
     result.map(|input| match input {
         Submitted::Turn(turn_id) => Done::Turn(turn_id),
         Submitted::Command(outcome) => Done::Command(outcome),
+        Submitted::Confirm(required) => Done::Confirm(repeat, required),
     })
+}
+
+/// The command a typed line runs, as it is repeated once the person confirms it.
+fn repeat_of(line: &str) -> Option<(String, Value)> {
+    let command = line.trim().strip_prefix('/')?;
+    let (name, rest) = command.split_once(' ').unwrap_or((command, ""));
+    (name == "model").then(|| (name.to_string(), json!({ "model": rest.trim() })))
 }
 
 async fn run_job(job: Job) -> Done {
     let result: Result<Done, String> = match job {
-        Job::Submit(link, text) => submitted(link.submit(&text).await),
+        Job::Submit(link, text) => submitted(link.submit(&text).await, repeat_of(&text)),
         Job::Send(link, text, attachments) => link.send(&text, attachments).await.map(Done::Turn),
         Job::AfterTurn(link, text) => {
             wait_until_settled(&link).await;
-            submitted(link.submit(&text).await)
+            submitted(link.submit(&text).await, repeat_of(&text))
         }
-        Job::Invoke(link, name, args) => link.invoke_command(&name, args).await.map(Done::Command),
+        Job::Invoke(link, name, args) => {
+            let repeat = Some((name.clone(), args.clone()));
+            submitted(link.invoke_command(&name, args).await, repeat)
+        }
         Job::Resume(link, interaction, decision) => link
             .answer(&interaction, decision)
+            .await
+            .map(|()| Done::Answered),
+        Job::Answer(link, interaction, answers) => link
+            .answer_dialog(&interaction, answers)
             .await
             .map(|()| Done::Answered),
         Job::Explain(link, interaction) => Ok(Done::Explained(
@@ -361,7 +403,13 @@ async fn run_job(job: Job) -> Done {
 
 enum Mode {
     Normal,
-    Approve(PendingInteraction),
+    Approve(PendingInteraction, Option<DialogView>),
+    Confirm {
+        name: String,
+        args: Value,
+        confirm_option: String,
+        view: DialogView,
+    },
     ConfirmDelete,
     ConfirmRestore(RestorePlan),
     Recover,
@@ -726,7 +774,11 @@ impl<W: Write> Ui<W> {
         match &self.mode {
             Mode::Normal if self.plan => format!("plan {PROMPT}"),
             Mode::Normal => PROMPT.to_string(),
-            Mode::Approve(interaction) => self.approver.prompt(interaction),
+            Mode::Approve(interaction, Some(view)) if interaction.kind == ASK_USER_KIND => {
+                view.prompt()
+            }
+            Mode::Approve(interaction, _) => self.approver.prompt(interaction),
+            Mode::Confirm { view, .. } => view.prompt(),
             Mode::ConfirmDelete => format!(
                 "clear this agent's conversation and memory for {}? [y/N] › ",
                 clean_line(&self.user())
@@ -774,6 +826,11 @@ impl<W: Write> Ui<W> {
             if self.busy() {
                 above.push(self.busy_line());
             }
+        }
+        if self.opts.output != Output::Plain
+            && let Some(view) = self.dialog_view()
+        {
+            above.extend(view.question_lines(true));
         }
         let mut below = Vec::new();
         if let Some(menu) = self.editor.menu() {
@@ -989,10 +1046,92 @@ impl<W: Write> Ui<W> {
     fn await_answer(&mut self, interaction: PendingInteraction) {
         let lines = self.mark_waiting(&interaction);
         self.print(lines);
-        let lines = self.approver.describe(&interaction);
+        let view = interaction_dialog(&interaction).map(DialogView::new);
+        let lines = match &view {
+            Some(view) if interaction.kind == ASK_USER_KIND => view.header(),
+            _ => self.approver.describe(&interaction),
+        };
         self.print(lines);
+        if let Some(view) = &view
+            && self.opts.output == Output::Plain
+        {
+            let lines = view.question_lines(false);
+            self.print(lines);
+        }
         if self.writable() {
-            self.mode = Mode::Approve(interaction);
+            self.mode = Mode::Approve(interaction, view);
+        }
+    }
+
+    fn dialog_view(&self) -> Option<&DialogView> {
+        match &self.mode {
+            Mode::Approve(_, view) => view.as_ref(),
+            Mode::Confirm { view, .. } => Some(view),
+            _ => None,
+        }
+    }
+
+    /// Takes the arrow keys, space and an empty Enter while a dialog waits and the input is
+    /// empty, so the highlight moves instead of the history. An approval takes an empty Enter
+    /// only once the highlight has moved, so Enter alone never approves a call.
+    fn dialog_key(&mut self, key: crossterm::event::KeyEvent) -> Option<Action> {
+        use crossterm::event::KeyCode;
+        if self.opts.output == Output::Plain || !self.editor.text().is_empty() {
+            return None;
+        }
+        let (view, approval) = match &mut self.mode {
+            Mode::Approve(interaction, Some(view)) => (view, interaction.kind != ASK_USER_KIND),
+            Mode::Confirm { view, .. } => (view, false),
+            _ => return None,
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Down => {
+                view.move_cursor(key.code == KeyCode::Down);
+                Some(Action::None)
+            }
+            KeyCode::Char(' ') => {
+                view.toggle();
+                Some(Action::None)
+            }
+            KeyCode::Enter if approval && !view.moved() => None,
+            KeyCode::Enter => Some(Action::Submit(String::new())),
+            _ => None,
+        }
+    }
+
+    /// Answers the waiting dialog with a typed line, or the highlight when it is empty.
+    /// Returns the answers once every question is answered.
+    fn answer_line(&mut self, line: &str) -> Option<Vec<DialogAnswer>> {
+        let plain = self.opts.output == Output::Plain;
+        let view = match &mut self.mode {
+            Mode::Approve(_, Some(view)) => view,
+            Mode::Confirm { view, .. } => view,
+            _ => return None,
+        };
+        let before = view.clone();
+        match view.submit(line) {
+            Ok(Step::Next) => {
+                let mut lines = Vec::new();
+                if let Some(last) = before_answer(&before, view) {
+                    lines.push(before.answered_line(&last));
+                }
+                if plain {
+                    lines.extend(view.question_lines(false));
+                }
+                self.print(lines);
+                None
+            }
+            Ok(Step::Done(answers)) => {
+                if let Some(last) = answers.last() {
+                    let line = before.answered_line(last);
+                    self.print(vec![line]);
+                }
+                Some(answers)
+            }
+            Err(hint) => {
+                self.say(hint, Tone::Notice);
+                None
+            }
         }
     }
 
@@ -1375,8 +1514,51 @@ impl<W: Write> Ui<W> {
                     _ => self.submit(line, false).await,
                 }
             }
-            Action::Submit(line) if matches!(self.mode, Mode::Approve(_)) => {
-                let Mode::Approve(interaction) = &self.mode else {
+            Action::Submit(line) | Action::Queue(line)
+                if matches!(self.mode, Mode::Confirm { .. }) =>
+            {
+                let Some(answers) = self.answer_line(&line) else {
+                    return;
+                };
+                let Mode::Confirm {
+                    name,
+                    mut args,
+                    confirm_option,
+                    view,
+                } = std::mem::replace(&mut self.mode, Mode::Normal)
+                else {
+                    return;
+                };
+                let option = answers
+                    .first()
+                    .and_then(|a| a.selected.first())
+                    .cloned()
+                    .unwrap_or_default();
+                if option != confirm_option {
+                    self.say(format!("/{name} cancelled"), Tone::Dim);
+                    return;
+                }
+                args["confirm"] = json!({ "dialog_id": view.dialog().id, "option": option });
+                if let Some(session) = self.session.clone() {
+                    self.activity = format!("running /{name}");
+                    self.queue_job(Job::Invoke(session, name, args));
+                }
+            }
+            Action::Submit(line) if matches!(&self.mode, Mode::Approve(i, Some(_)) if i.kind == ASK_USER_KIND) =>
+            {
+                let Some(answers) = self.answer_line(&line) else {
+                    return;
+                };
+                let Mode::Approve(interaction, _) = std::mem::replace(&mut self.mode, Mode::Normal)
+                else {
+                    return;
+                };
+                if let Some(session) = self.session.clone() {
+                    self.queue_job(Job::Answer(session, interaction, answers));
+                }
+            }
+            Action::Submit(line) if matches!(self.mode, Mode::Approve(..)) => {
+                let Mode::Approve(interaction, view) = &self.mode else {
                     return;
                 };
                 let interaction = interaction.clone();
@@ -1401,7 +1583,21 @@ impl<W: Write> Ui<W> {
                     }
                     return;
                 }
-                match self.approver.decide(&interaction, &line) {
+                let by_choice = view.is_some()
+                    && (line.trim().is_empty()
+                        || line
+                            .split(|c: char| c == ',' || c.is_whitespace())
+                            .filter(|t| !t.is_empty())
+                            .all(|t| t.parse::<usize>().is_ok()));
+                let decision = if by_choice {
+                    match self.answer_line(&line) {
+                        Some(answers) => Ok(approval_decision(&answers)),
+                        None => return,
+                    }
+                } else {
+                    self.approver.decide(&interaction, &line)
+                };
+                match decision {
                     Ok(decision) => {
                         self.mode = Mode::Normal;
                         if let Some(session) = self.session.clone() {
@@ -1473,10 +1669,11 @@ impl<W: Write> Ui<W> {
                 let lines = self.mark_waiting(&interaction);
                 self.print(lines);
                 if self.writable() {
-                    self.mode = Mode::Approve(interaction);
+                    let view = interaction_dialog(&interaction).map(DialogView::new);
+                    self.mode = Mode::Approve(interaction, view);
                 }
             }
-            None if matches!(self.mode, Mode::Approve(_)) => self.mode = Mode::Normal,
+            None if matches!(self.mode, Mode::Approve(..)) => self.mode = Mode::Normal,
             None => {}
         }
     }
@@ -1678,7 +1875,7 @@ impl<W: Write> Ui<W> {
                 answers,
                 by,
             } => {
-                if matches!(&self.mode, Mode::Approve(i) if i.interaction_id == interaction_id) {
+                if matches!(&self.mode, Mode::Approve(i, _) if i.interaction_id == interaction_id) {
                     self.mode = Mode::Normal;
                 }
                 let answered = answers.is_some();
@@ -1766,6 +1963,27 @@ impl<W: Write> Ui<W> {
             ),
             Done::Failed(error) => self.say(format!("✗ {}", clean_line(&error)), Tone::Error),
             Done::Command(outcome) => self.on_outcome(outcome).await,
+            Done::Confirm(Some((name, args)), required) => {
+                let view = DialogView::new(required.dialog);
+                let mut lines = view.header();
+                if self.opts.output == Output::Plain {
+                    lines.extend(view.question_lines(false));
+                }
+                self.print(lines);
+                self.mode = Mode::Confirm {
+                    name,
+                    args,
+                    confirm_option: required.confirm_option,
+                    view,
+                };
+            }
+            Done::Confirm(None, required) => self.say(
+                format!(
+                    "✗ {} needs a confirmation",
+                    clean_line(&required.dialog.title)
+                ),
+                Tone::Error,
+            ),
             Done::RestorePlan(Ok(Some(plan)))
                 if !plan.changes.is_empty() || !plan.conflicts.is_empty() =>
             {
@@ -2024,7 +2242,10 @@ pub async fn run<W: Write>(
         tokio::select! {
             event = keys.next() => match event {
                 Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
-                    let action = ui.editor.handle(key);
+                    let action = match ui.dialog_key(key) {
+                        Some(action) => action,
+                        None => ui.editor.handle(key),
+                    };
                     if action == Action::ExternalEditor {
                         drop(keys);
                         let _ = ui.screen.finish();

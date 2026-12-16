@@ -105,7 +105,7 @@ class TestCommandLine(unittest.TestCase):
         for command in ("chat", "run", "repl", "doctor", "completions"):
             self.assertIn(command, top.stdout)
         self.assertNotIn("attach", top.stdout)
-        self.assertIn("3    the turn is suspended", top.stdout)
+        self.assertIn("3    the turn waits for a person", top.stdout)
         run_help = _borril("run", "--help", env=_env())
         self.assertIn("--message", run_help.stdout)
         bash = _borril("completions", "bash", env=_env())
@@ -128,7 +128,7 @@ class TestDoctor(unittest.TestCase):
         self.assertNotIn(FAKE_KEY, result.stdout + result.stderr)
         self.assertIn("ANTHROPIC_API_KEY=set", result.stdout)
         self.assertIn("OPENAI_API_KEY=unset", result.stdout)
-        self.assertIn("borril SDK protocol 0.13", result.stdout)
+        self.assertIn("borril SDK protocol 0.14", result.stdout)
 
     def test_json_shape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

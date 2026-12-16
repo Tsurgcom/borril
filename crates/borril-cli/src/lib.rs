@@ -9,6 +9,7 @@
 pub mod agent_file;
 pub mod agents;
 pub mod cli;
+pub mod dialog;
 pub mod diff;
 pub mod editor;
 pub mod highlight;

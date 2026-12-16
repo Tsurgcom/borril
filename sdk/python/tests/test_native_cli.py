@@ -116,6 +116,27 @@ agent = Agent(
 """
 
 
+COLOUR_QUESTION = {
+    "title": "Logo colour",
+    "questions": [
+        {
+            "id": "colour",
+            "text": "Which colour should the logo be?",
+            "options": [
+                {"id": "red", "label": "Red"},
+                {"id": "blue", "label": "Blue", "description": "Calm"},
+            ],
+            "recommended": "blue",
+            "allow_free_text": True,
+        }
+    ],
+}
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+
+
 class Pty:
     def __init__(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
         self.pid, self.fd = pty.fork()
@@ -339,6 +360,57 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         term.send("fresh start\r")
         await term.expect("Three.")
         self.assertNotIn("pineapple", json.dumps(self.mock.seen_bodies[-1]))
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_a_question_from_the_agent_is_answered_by_number(self) -> None:
+        self.mock._responses[:] = [
+            tool_use("q1", "ask_user", COLOUR_QUESTION),
+            text_reply("Blue it is."),
+        ]
+        path = self.write_agent("agent.ask_user = True\n")
+        term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
+        await term.expect("(login name)")
+        term.send("pick a colour\r")
+        await term.expect("Logo colour")
+        await term.expect("Which colour should the logo be?")
+        await term.expect("(recommended)")
+        await term.expect("choose 1-2")
+        term.send("2\r")
+        await term.expect("Blue it is.")
+        self.assertIn("Which colour should the logo be? → Blue", _plain(term.text()))
+        self.assertIn('"label": "Blue"', json.dumps(self.mock.seen_bodies[-1]))
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_a_model_switch_of_a_large_conversation_asks_first(self) -> None:
+        self.mock._responses[:] = [text_reply("Hello."), text_reply("From opus.")]
+        config = Path(self.dir.name) / "borril.toml"
+        config.write_text("[development.limits]\nswitch_confirm_context_tokens = 1\n")
+        env = _env()
+        env["BORRIL_CONFIG"] = str(config)
+        path = self.write_agent(
+            "agent.switchable_models = ['anthropic_mock/claude-opus-4-5']\n"
+        )
+        term = Pty([str(CLI_BIN), "repl", str(path)], env, self.dir.name)
+        await term.expect("(login name)")
+        term.send("hi\r")
+        await term.expect("Hello.")
+        term.send("/model claude-opus-4-5\r")
+        await term.expect("Switch to anthropic_mock/claude-opus-4-5?")
+        await term.expect("uncached")
+        await term.expect("Keep the current model")
+        term.send("2\r")
+        await term.expect("/model cancelled")
+        term.send("/model claude-opus-4-5\r")
+        await term.expect(
+            "Switch to anthropic_mock/claude-opus-4-5?", after="cancelled"
+        )
+        term.send("1\r")
+        await term.expect("⇄ model anthropic_mock/claude-opus-4-5 from the next turn")
+        term.send("again\r")
+        await term.expect("From opus.")
+        self.assertEqual(self.mock.seen_bodies[-1]["model"], "claude-opus-4-5")
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
 
@@ -843,6 +915,49 @@ class TestNativeRun(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["status"], "completed")
         self.assertEqual(report["text"], "Hello from the agent.")
         self.assertEqual(report["user"], os.environ["USER"])
+
+    async def test_run_exits_3_on_a_question_and_answer_resumes_it(self) -> None:
+        mock = MockSseServer(
+            [tool_use("q1", "ask_user", COLOUR_QUESTION), text_reply("Blue it is.")]
+        )
+        await mock.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "agent.py"
+                path.write_text(
+                    textwrap.dedent(AGENT_FILE).format(
+                        base_url=mock.base_url, tail="agent.ask_user = True\n"
+                    )
+                )
+
+                def run(*argv: str) -> subprocess.CompletedProcess[str]:
+                    return subprocess.run(
+                        [str(CLI_BIN), "run", str(path), *argv, "--json"],
+                        env=_env(),
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+
+                asked = await asyncio.to_thread(run, "-m", "pick a colour")
+                self.assertEqual(asked.returncode, 3, asked.stderr)
+                report = json.loads(asked.stdout.strip().splitlines()[-1])
+                self.assertEqual(report["kind"], "ask_user")
+                self.assertEqual(report["dialog"]["questions"][0]["id"], "colour")
+                self.assertIn("--answer", asked.stderr)
+                self.assertIn("blue=Blue", asked.stderr)
+
+                wrong = await asyncio.to_thread(run, "--answer", "colour=green")
+                self.assertNotEqual(wrong.returncode, 0)
+                answered = await asyncio.to_thread(
+                    run, "--answer", "colour=blue", "--answer-text", "colour=navy"
+                )
+        finally:
+            await mock.stop()
+        self.assertEqual(answered.returncode, 0, answered.stderr)
+        report = json.loads(answered.stdout.strip().splitlines()[-1])
+        self.assertEqual(report["text"], "Blue it is.")
+        self.assertIn("navy", json.dumps(mock.seen_bodies[-1]))
 
     async def test_a_json_agent_runs_without_python(self) -> None:
         mock = MockSseServer([text_reply("No Python here.")])
