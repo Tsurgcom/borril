@@ -449,20 +449,12 @@ fn secret_file(
     rules: &[ScopedRule],
     subject: &RuleSubject,
     raw: &str,
-) -> Option<(String, Vec<String>)> {
+) -> Option<Vec<(String, String)>> {
     if rules.is_empty() {
         return None;
     }
     let real = project.resolve(raw).ok()?.real;
-    let home = std::env::var("HOME").ok();
-    let verdict = borril_kernel::evaluate_rules(
-        rules,
-        "read",
-        &json!({ "path": real.display().to_string() }),
-        Some(subject),
-        home.as_deref(),
-    );
-    if !matches!(verdict, RuleVerdict::Deny(_)) {
+    if !is_secret(rules, subject, &real) {
         return None;
     }
     let meta = std::fs::metadata(&real).ok()?;
@@ -470,23 +462,64 @@ fn secret_file(
         return None;
     }
     let text = std::fs::read_to_string(&real).ok()?;
-    Some((project.show(&real), secret_values(&text)))
+    let shown = project.show(&real);
+    Some(
+        secret_values(&text)
+            .into_iter()
+            .map(|(key, value)| match key {
+                Some(key) => (format!("{key} in {shown}"), value),
+                None => (shown.clone(), value),
+            })
+            .collect(),
+    )
 }
 
-fn secret_values(text: &str) -> Vec<String> {
+fn is_secret(rules: &[ScopedRule], subject: &RuleSubject, real: &Path) -> bool {
+    if rules.is_empty() {
+        return false;
+    }
+    let home = std::env::var("HOME").ok();
+    matches!(
+        borril_kernel::evaluate_rules(
+            rules,
+            "read",
+            &json!({ "path": real.display().to_string() }),
+            Some(subject),
+            home.as_deref(),
+        ),
+        RuleVerdict::Deny(_)
+    )
+}
+
+fn looks_secret(value: &str) -> bool {
+    let chars = value.chars().count();
+    chars >= borril_kernel::MIN_SECRET_CHARS
+        && (chars >= 16
+            || value
+                .chars()
+                .any(|c| c.is_ascii_digit() || !(c.is_alphanumeric() || c == '-' || c == '_')))
+}
+
+fn secret_values(text: &str) -> Vec<(Option<String>, String)> {
     let mut values = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let value = match line.find(['=', ':']) {
-            Some(at) => &line[at + 1..],
-            None => line,
+        let (key, value) = match line.find(['=', ':']) {
+            Some(at) => {
+                let key = line[..at].trim().trim_start_matches("export ").trim();
+                (
+                    Some(key.to_string()).filter(|k| !k.is_empty()),
+                    &line[at + 1..],
+                )
+            }
+            None => (None, line),
         };
         let value = value.trim().trim_matches(['"', '\'', '`']).trim();
-        if value.chars().count() >= borril_kernel::MIN_SECRET_CHARS {
-            values.push(value.to_string());
+        if looks_secret(value) {
+            values.push((key, value.to_string()));
         }
     }
     values
@@ -625,8 +658,8 @@ impl Plugin for CodingPlugin {
                         Ok((result, found))
                     })
                     .await?;
-                    if let Some((source, values)) = found {
-                        cx.secrets.record(source, values);
+                    for (source, value) in found.into_iter().flatten() {
+                        cx.secrets.record(source, vec![value]);
                     }
                     Ok::<_, ToolError>(result)
                 }
@@ -722,13 +755,25 @@ impl Plugin for CodingPlugin {
         );
 
         let p = project.clone();
+        let secrets = Arc::new(secret_rules(&self.secrets));
         plugin.tool(
             tool_fn("grep", move |args: GrepArgs, cx: ToolCx| {
                 let p = p.clone();
+                let secrets = secrets.clone();
                 let subject = path_subject(&p.root, "path", false, ask_outside);
                 async move {
-                    let p = guarded(&p, &cx, "grep", subject);
+                    let p = guarded(&p, &cx, "grep", subject.clone());
                     let result = blocking(move || {
+                        let protected = |file: &Path| {
+                            let args = json!({ "path": file.display().to_string() });
+                            is_secret(&secrets, &subject, file)
+                                || ["grep", "read"].iter().any(|tool| {
+                                    matches!(
+                                        cx.rule_verdict(tool, &args, Some(&subject)),
+                                        RuleVerdict::Deny(_) | RuleVerdict::Ask
+                                    )
+                                })
+                        };
                         search::grep(
                             &p,
                             &GrepQuery {
@@ -739,6 +784,7 @@ impl Plugin for CodingPlugin {
                                 case_insensitive: args.case_insensitive,
                                 context: args.context.unwrap_or(0),
                                 max_results: args.max_results,
+                                protected: &protected,
                             },
                         )
                     })

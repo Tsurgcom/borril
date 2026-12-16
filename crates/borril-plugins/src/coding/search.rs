@@ -107,6 +107,7 @@ pub(crate) struct GrepQuery<'a> {
     pub(crate) case_insensitive: bool,
     pub(crate) context: usize,
     pub(crate) max_results: Option<usize>,
+    pub(crate) protected: &'a (dyn Fn(&Path) -> bool + Sync),
 }
 
 pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, ToolError> {
@@ -144,7 +145,12 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
     let mut results: Vec<String> = Vec::new();
     let mut truncated = false;
     let mut matched_files = 0usize;
+    let mut skipped = 0usize;
     'files: for file in files {
+        if (query.protected)(&file) {
+            skipped += 1;
+            continue;
+        }
         let Ok(meta) = std::fs::metadata(&file) else {
             continue;
         };
@@ -209,7 +215,7 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
             break;
         }
     }
-    Ok(json!({
+    let mut out = json!({
         "mode": match query.mode {
             OutputMode::FilesWithMatches => "files_with_matches",
             OutputMode::Content => "content",
@@ -218,5 +224,9 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
         "results": results,
         "files_matched": matched_files,
         "truncated": truncated,
-    }))
+    });
+    if skipped > 0 {
+        out["skipped_protected_files"] = json!(skipped);
+    }
+    Ok(out)
 }
