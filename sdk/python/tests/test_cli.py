@@ -159,8 +159,8 @@ class TestDoctor(unittest.TestCase):
         limits = {limit["key"]: limit for limit in report["profile"]["limits"]}
         self.assertEqual(limits["max_turn_spend_usd"]["value"], "$15")
         self.assertEqual(limits["max_turn_spend_usd"]["source"], "built-in")
-        self.assertEqual(report["protocol_version"], "0.13")
-        self.assertEqual(report["python"]["sdk_protocol_version"], "0.13")
+        self.assertEqual(report["protocol_version"], "0.14")
+        self.assertEqual(report["python"]["sdk_protocol_version"], "0.14")
         self.assertEqual(
             report["db"],
             {"path": db, "source": "--db", "schema": {"exists": False, "build": 18}},

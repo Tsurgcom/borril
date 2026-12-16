@@ -4,6 +4,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
 
+from .dialogs import Dialog, interaction_dialog
+
 
 @dataclass(frozen=True)
 class Usage:
@@ -294,6 +296,16 @@ class Suspended:
     turn_id: str = ""
     instance_id: str = ""
     event_seq: int = 0
+
+    @property
+    def dialog(self) -> Optional[Dialog]:
+        """The dialog the turn waits on, or `None` when it asks none.
+
+        Answer it with `Session.answer`.
+        """
+        return interaction_dialog(
+            self.kind, self.interaction_id, self.prompt, self.payload
+        )
 
 
 @dataclass(frozen=True)

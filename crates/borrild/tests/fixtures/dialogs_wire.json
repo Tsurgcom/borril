@@ -1,0 +1,202 @@
+[
+  {
+    "dialog": {
+      "body": "",
+      "id": "approve_c1",
+      "questions": [
+        {
+          "allow_free_text": true,
+          "id": "decision",
+          "multi_select": false,
+          "options": [
+            {
+              "description": "Run this call once.",
+              "id": "approve",
+              "label": "Approve"
+            },
+            {
+              "description": "Run it, and run matching calls in this conversation without asking.",
+              "id": "always",
+              "label": "Approve and allow similar calls"
+            },
+            {
+              "description": "Don't run it. Your words, if any, tell the model why.",
+              "id": "reject",
+              "label": "Reject"
+            }
+          ],
+          "text": "Run write?"
+        }
+      ],
+      "title": "Approve tool 'write'?"
+    },
+    "interaction": {
+      "interaction_id": "approve_c1",
+      "kind": "tool_approval",
+      "on_steer": "Keep",
+      "payload": {
+        "args": {
+          "path": "a"
+        },
+        "call_id": "c1",
+        "tool_name": "write"
+      },
+      "prompt": "Approve tool 'write'?"
+    }
+  },
+  {
+    "dialog": {
+      "body": "",
+      "id": "taint_gate_c2",
+      "questions": [
+        {
+          "allow_free_text": true,
+          "id": "decision",
+          "multi_select": false,
+          "options": [
+            {
+              "description": "Run this call once.",
+              "id": "approve",
+              "label": "Approve"
+            },
+            {
+              "description": "Run it, and run matching calls in this conversation without asking.",
+              "id": "always",
+              "label": "Approve and allow similar calls"
+            },
+            {
+              "description": "Don't run it. Your words, if any, tell the model why.",
+              "id": "reject",
+              "label": "Reject"
+            }
+          ],
+          "text": "Run bash?"
+        }
+      ],
+      "title": "Approve side-effecting tool 'bash'?"
+    },
+    "interaction": {
+      "interaction_id": "taint_gate_c2",
+      "kind": "tainted_tool_approval",
+      "on_steer": "Cancel",
+      "payload": {
+        "args": {},
+        "call_id": "c2",
+        "tool_name": "bash"
+      },
+      "prompt": "Approve side-effecting tool 'bash'?"
+    }
+  },
+  {
+    "dialog": {
+      "body": "1. Edit",
+      "id": "plan_c3",
+      "questions": [
+        {
+          "allow_free_text": true,
+          "id": "decision",
+          "multi_select": false,
+          "options": [
+            {
+              "description": "Leave plan mode and carry out the plan.",
+              "id": "approve",
+              "label": "Approve"
+            },
+            {
+              "description": "Stay in plan mode. Your words, if any, are feedback on the plan.",
+              "id": "reject",
+              "label": "Keep planning"
+            }
+          ],
+          "text": "Approve this plan and leave plan mode?"
+        }
+      ],
+      "title": "Approve this plan and leave plan mode?"
+    },
+    "interaction": {
+      "interaction_id": "plan_c3",
+      "kind": "plan_approval",
+      "on_steer": "Keep",
+      "payload": {
+        "call_id": "c3",
+        "plan": "1. Edit",
+        "tool_name": "propose_plan"
+      },
+      "prompt": "Approve this plan and leave plan mode?"
+    }
+  },
+  {
+    "dialog": {
+      "body": "",
+      "id": "ask_c4",
+      "questions": [
+        {
+          "allow_free_text": true,
+          "id": "colour",
+          "multi_select": true,
+          "options": [
+            {
+              "id": "red",
+              "label": "Red"
+            },
+            {
+              "description": "Calm",
+              "id": "blue",
+              "label": "Blue"
+            }
+          ],
+          "recommended": "blue",
+          "text": "Which colour?"
+        }
+      ],
+      "title": "Logo colour"
+    },
+    "interaction": {
+      "interaction_id": "ask_c4",
+      "kind": "ask_user",
+      "on_steer": "Keep",
+      "payload": {
+        "call_id": "c4",
+        "dialog": {
+          "body": "",
+          "id": "ask_c4",
+          "questions": [
+            {
+              "allow_free_text": true,
+              "id": "colour",
+              "multi_select": true,
+              "options": [
+                {
+                  "id": "red",
+                  "label": "Red"
+                },
+                {
+                  "description": "Calm",
+                  "id": "blue",
+                  "label": "Blue"
+                }
+              ],
+              "recommended": "blue",
+              "text": "Which colour?"
+            }
+          ],
+          "title": "Logo colour"
+        },
+        "tool_name": "ask_user"
+      },
+      "prompt": "Logo colour"
+    }
+  },
+  {
+    "dialog": null,
+    "interaction": {
+      "interaction_id": "i1",
+      "kind": "judge_tool_call",
+      "on_steer": "Keep",
+      "payload": {
+        "call_id": "c1"
+      },
+      "prompt": "May I?"
+    }
+  }
+]

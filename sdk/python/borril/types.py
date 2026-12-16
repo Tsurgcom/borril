@@ -8,6 +8,12 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Sequence, TypedDict
 
+from .dialogs import (
+    CONFIRMATION_REQUIRED_CODE,
+    Confirmation,
+    Dialog,
+    DialogAnswer,
+)
 from .events import Suspended, ToolResult, TurnFailed
 from .limits import (
     UNLIMITED,
@@ -248,9 +254,48 @@ class BorrilDailyLimitError(BorrilRpcError):
         return self.message
 
 
+class BorrilConfirmationRequired(BorrilRpcError):
+    """A command waits for a person to confirm it; nothing was done.
+
+    Show `dialog`, then repeat the same command with the confirmation the
+    person gave, such as `confirm=error.confirm()`. A switch of a
+    conversation whose context reaches `switch_confirm_context_tokens` to
+    another model raises it, because the new model re-reads the context
+    uncached.
+
+    Attributes:
+        dialog: What to ask, with the cost and the threshold in its body.
+        confirm_option: The option that lets the command go ahead.
+    """
+
+    def __init__(self, message: str, data: dict[str, Any]) -> None:
+        super().__init__(CONFIRMATION_REQUIRED_CODE, message, data)
+        self.dialog: Dialog = Dialog.from_wire(data.get("dialog") or {})
+        self.confirm_option: str = str(data.get("confirm_option", ""))
+
+    def confirm(self, option: Optional[str] = None) -> Confirmation:
+        """Returns the confirmation to repeat the command with.
+
+        Args:
+            option: The option the person chose; `None` goes ahead.
+
+        Returns:
+            The confirmation naming this dialog and the option.
+        """
+        return Confirmation(
+            dialog_id=self.dialog.id,
+            option=self.confirm_option if option is None else option,
+        )
+
+    def __str__(self) -> str:
+        return self.message
+
+
 def rpc_error(code: int, message: str, data: Any = None) -> BorrilRpcError:
     if code == DAILY_SPEND_LIMIT_CODE and isinstance(data, dict):
         return BorrilDailyLimitError(message, data)
+    if code == CONFIRMATION_REQUIRED_CODE and isinstance(data, dict):
+        return BorrilConfirmationRequired(message, data)
     return BorrilRpcError(code, message, data)
 
 
@@ -789,6 +834,23 @@ class ResumeDecision:
     source: str = "user"
     reason: str = ""
     mode: Optional[PermissionMode] = None
+    answers: tuple[DialogAnswer, ...] = ()
+
+    @classmethod
+    def answer(cls, answers: Sequence[DialogAnswer]) -> "ResumeDecision":
+        """Answers the dialog the turn waits on.
+
+        An answer to an `ask_user` question becomes the call's result and
+        never approves anything. A tool or plan approval takes the answer to
+        its own dialog: approve, always (tool approvals) or reject.
+
+        Args:
+            answers: One answer per question of the dialog.
+
+        Returns:
+            The decision to pass to `resume`.
+        """
+        return cls(kind="answer", answers=tuple(answers))
 
     @classmethod
     def approve(cls) -> "ResumeDecision":
@@ -825,6 +887,8 @@ class ResumeDecision:
             if self.mode is not None:
                 out["mode"] = PermissionMode(self.mode).value
             return out
+        if self.kind == "answer":
+            return {"kind": "answer", "answers": [a.to_wire() for a in self.answers]}
         return {"kind": "reject", "source": self.source, "reason": self.reason}
 
 

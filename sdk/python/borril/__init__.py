@@ -7,6 +7,15 @@ from .client import (
     attach_socket_path,
 )
 from .commands import Command, CommandInfo, CommandResult, command
+from .dialogs import (
+    ASK_USER_TOOL,
+    Confirmation,
+    Dialog,
+    DialogAnswer,
+    DialogOption,
+    DialogQuestion,
+    interaction_dialog,
+)
 from .events import (
     TOOL_DETAIL_TYPES,
     AgentEvent,
@@ -45,6 +54,7 @@ from .tools import Tool, ToolArgumentError, infer_tool_params_schema, tool
 from .types import (
     PLAN_APPROVAL_KIND,
     PROPOSE_PLAN_TOOL,
+    BorrilConfirmationRequired,
     BorrilDailyLimitError,
     BorrilEvent,
     BorrilRpcError,
@@ -91,6 +101,8 @@ __all__ = [
     "attach_socket_path",
     "BorrilEvent",
     "CustomPrompt",
+    "ASK_USER_TOOL",
+    "BorrilConfirmationRequired",
     "BorrilDailyLimitError",
     "BorrilRpcError",
     "BorrilSuspendedError",
@@ -111,7 +123,12 @@ __all__ = [
     "CoreProfileSchema",
     "CoreProfileSlot",
     "DailySpend",
+    "Confirmation",
     "Cost",
+    "Dialog",
+    "DialogAnswer",
+    "DialogOption",
+    "DialogQuestion",
     "Gap",
     "GateContext",
     "GateResult",
@@ -172,6 +189,7 @@ __all__ = [
     "command",
     "WasmPlugin",
     "infer_tool_params_schema",
+    "interaction_dialog",
     "parse_wire_event",
     "tool",
 ]

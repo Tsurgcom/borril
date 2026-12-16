@@ -16,6 +16,7 @@ from .client import (
     _SubscriberSlot,
 )
 from .commands import Command, CommandInfo, CommandResult
+from .dialogs import ASK_USER_TOOL, Confirmation, DialogAnswer
 from .events import (
     AgentEvent,
     Suspended,
@@ -465,6 +466,38 @@ class Session:
             interaction_id, ResumeDecision.approve(), timeout=timeout
         )
 
+    async def answer(
+        self,
+        interaction_id: str,
+        answers: Sequence[DialogAnswer],
+        *,
+        timeout: Optional[float] = None,
+    ) -> TurnReply:
+        """Answers the dialog the turn waits on and lets the turn go on.
+
+        Read the dialog from the suspension's `dialog`. The answers to a
+        question the model asked with `ask_user` become the call's result and
+        never approve anything. A tool or plan approval takes the answer to
+        its own dialog: `approve`, `always` (tool approvals, adding the
+        suggested rule) or `reject`, with free text as the reason. The first
+        valid answer from any client wins.
+
+        Args:
+            interaction_id: The interaction to answer.
+            answers: One answer per question of the dialog.
+            timeout: Seconds to wait for the next event before giving up.
+
+        Returns:
+            The reply of the resumed turn.
+
+        Raises:
+            BorrilRpcError: The answers don't fit the dialog, or the turn is
+                not waiting on that interaction.
+        """
+        return await self.resume(
+            interaction_id, ResumeDecision.answer(answers), timeout=timeout
+        )
+
     async def approve_plan(
         self,
         interaction_id: str,
@@ -505,29 +538,40 @@ class Session:
         return await self._agent.client.model_status(self.template_id, self.key)
 
     async def switch_model(
-        self, model: str, effort: Optional[ReasoningEffort] = None
+        self,
+        model: str,
+        effort: Optional[ReasoningEffort] = None,
+        *,
+        confirm: Optional[Confirmation] = None,
     ) -> dict[str, Any]:
         """Switches this session to a model its agent allows, keeping its history.
 
         The switch applies from the session's next turn and survives restarts.
         An agent allows its own model and fallback, plus those it lists in
-        `switchable_models`.
+        `switchable_models`. When the conversation's context reaches
+        `switch_confirm_context_tokens`, a switch to another model asks a
+        person first, because the new model re-reads it uncached.
 
         Args:
             model: `provider/model`, or a model name only one allowed model has.
             effort: Reasoning effort, or `None` for the one the agent gives
                 the model.
+            confirm: The person's answer to the confirmation an earlier
+                attempt raised, such as `error.confirm()`.
 
         Returns:
             The switch, with the context measured against the new model and
             the uncached prompt the next turn sends.
 
         Raises:
-            BorrilRpcError: The agent does not allow the model or effort, or
-                the session is waiting on an approval.
+            BorrilConfirmationRequired: The switch waits for a person to
+                confirm it; show its `dialog` and call again with `confirm`.
+            BorrilRpcError: The agent does not allow the model or effort, the
+                session is waiting on an approval, or the person chose to keep
+                the current model.
         """
         return await self._agent.client.switch_model(
-            self.template_id, self.key, model, effort
+            self.template_id, self.key, model, effort, confirm=confirm
         )
 
     async def set_reasoning_effort(self, effort: ReasoningEffort) -> dict[str, Any]:
@@ -546,13 +590,25 @@ class Session:
             self.template_id, self.key, effort
         )
 
-    async def reset_model(self) -> dict[str, Any]:
+    async def reset_model(
+        self, *, confirm: Optional[Confirmation] = None
+    ) -> dict[str, Any]:
         """Puts this session back on its agent's model and effort, from its next turn.
+
+        Args:
+            confirm: The person's answer to the confirmation an earlier
+                attempt raised.
 
         Returns:
             The switch, as `switch_model` returns it.
+
+        Raises:
+            BorrilConfirmationRequired: The switch waits for a person to
+                confirm it, as with `switch_model`.
         """
-        return await self._agent.client.reset_model(self.template_id, self.key)
+        return await self._agent.client.reset_model(
+            self.template_id, self.key, confirm=confirm
+        )
 
     async def clear_taint(self) -> None:
         """Clears this session's taint.
@@ -1437,6 +1493,10 @@ class Agent:
             mode it presents the plan as a suspension of kind
             `PLAN_APPROVAL_KIND` for a person to approve with
             `Session.approve_plan` or reject with feedback.
+        ask_user: Give the model the built-in `ask_user` tool, with which it
+            asks a person a multiple-choice question and waits. The turn
+            suspends with a `Suspended.dialog`; answer it with
+            `Session.answer`. An answer never approves anything.
         permission_mode: Who approves calls that need approval in sessions
             without a mode of their own. `None` leaves the daemon's default,
             `PermissionMode.AUTO`, which asks a person when there is no judge
@@ -1517,6 +1577,7 @@ class Agent:
         judge_model: Optional[str] = None,
         profile: Optional[Profile | str] = None,
         propose_plan: bool = False,
+        ask_user: bool = False,
     ) -> None:
         if (client is not None or socket is not None) and (
             sandbox is not None or daemon_args or profile is not None
@@ -1579,6 +1640,7 @@ class Agent:
         self.permission_mode = permission_mode
         self.judge_model = judge_model
         self.propose_plan = propose_plan
+        self.ask_user = ask_user
 
         self._providers: list[ProviderSpec] = list(providers)
         if provider is not None:
@@ -1710,7 +1772,8 @@ class Agent:
             model=model,
             instructions=self.instructions,
             tools=[t.name for t in self.tools]
-            + ([PROPOSE_PLAN_TOOL] if self.propose_plan else []),
+            + ([PROPOSE_PLAN_TOOL] if self.propose_plan else [])
+            + ([ASK_USER_TOOL] if self.ask_user else []),
             skills=[sk.name for sk in self.skills],
             pinned_skills=[sk.name for sk in self.pinned_skills],
             fallback_model=self.fallback_model,

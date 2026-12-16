@@ -526,6 +526,80 @@ mod tests {
         );
     }
 
+    const DIALOG_GOLDENS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/dialogs_wire.json"
+    );
+
+    #[test]
+    fn every_interaction_keeps_the_dialog_clients_derive_from_it() {
+        let interactions = vec![
+            PendingInteraction {
+                interaction_id: "approve_c1".into(),
+                kind: borril_kernel::TOOL_APPROVAL_KIND.into(),
+                prompt: "Approve tool 'write'?".into(),
+                payload: json!({ "tool_name": "write", "call_id": "c1", "args": {"path": "a"} }),
+                on_steer: OnSteerPolicy::Keep,
+            },
+            PendingInteraction {
+                interaction_id: "taint_gate_c2".into(),
+                kind: borril_kernel::TAINTED_TOOL_APPROVAL_KIND.into(),
+                prompt: "Approve side-effecting tool 'bash'?".into(),
+                payload: json!({ "tool_name": "bash", "call_id": "c2", "args": {} }),
+                on_steer: OnSteerPolicy::Cancel,
+            },
+            PendingInteraction {
+                interaction_id: "plan_c3".into(),
+                kind: borril_kernel::PLAN_APPROVAL_KIND.into(),
+                prompt: "Approve this plan and leave plan mode?".into(),
+                payload: json!({ "tool_name": "propose_plan", "call_id": "c3", "plan": "1. Edit" }),
+                on_steer: OnSteerPolicy::Keep,
+            },
+            PendingInteraction {
+                interaction_id: "ask_c4".into(),
+                kind: borril_kernel::ASK_USER_KIND.into(),
+                prompt: "Logo colour".into(),
+                payload: json!({ "tool_name": "ask_user", "call_id": "c4", "dialog": {
+                    "id": "ask_c4", "title": "Logo colour", "body": "",
+                    "questions": [{"id": "colour", "text": "Which colour?",
+                        "options": [{"id": "red", "label": "Red"}, {"id": "blue", "label": "Blue", "description": "Calm"}],
+                        "multi_select": true, "allow_free_text": true, "recommended": "blue"}]
+                }}),
+                on_steer: OnSteerPolicy::Keep,
+            },
+            interaction(JUDGE_INTERACTION_KIND),
+        ];
+        let actual = Value::Array(
+            interactions
+                .into_iter()
+                .map(|i| {
+                    json!({
+                        "interaction": i,
+                        "dialog": borril_kernel::interaction_dialog(&i),
+                    })
+                })
+                .collect(),
+        );
+        if std::env::var_os("BORRIL_BLESS").is_some() {
+            std::fs::write(
+                DIALOG_GOLDENS,
+                serde_json::to_string_pretty(&actual).unwrap() + "\n",
+            )
+            .unwrap();
+        }
+        let expected: Value = serde_json::from_str(
+            &std::fs::read_to_string(DIALOG_GOLDENS)
+                .expect("run with BORRIL_BLESS=1 to write the goldens"),
+        )
+        .unwrap();
+        assert_eq!(
+            actual, expected,
+            "a dialog derived from an interaction changed: if that is deliberate, rerun with \
+             BORRIL_BLESS=1 and update interaction_dialog in the Python SDK, whose test reads \
+             this file"
+        );
+    }
+
     #[test]
     fn a_judge_wait_never_reaches_a_wire_client() {
         assert!(

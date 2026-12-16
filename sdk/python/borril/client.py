@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
 
 from .commands import HANDLER_TOOL_PREFIX, Command, CommandInfo, CommandResult
+from .dialogs import Confirmation
 from .limits import (
     Limit,
     MoneyLimit,
@@ -2735,12 +2736,17 @@ class BorrilClient:
         key: str,
         model: str,
         effort: Optional[ReasoningEffort] = None,
+        *,
+        confirm: Optional[Confirmation] = None,
     ) -> dict[str, Any]:
         """Switches a session to another model its agent allows, from its next turn.
 
         A running turn finishes on its model first. The choice is stored with
         the session and survives restarts. Only the host or the user switches
-        models; the model itself cannot.
+        models; the model itself cannot. A switch to another model of a
+        conversation whose context reaches `switch_confirm_context_tokens`
+        asks a person first: it raises `BorrilConfirmationRequired`, and the
+        same call with `confirm` set goes ahead.
 
         Args:
             template_id: Template of the session.
@@ -2748,6 +2754,8 @@ class BorrilClient:
             model: `provider/model`, or a model name only one allowed model has.
             effort: Reasoning effort for the new model, or `None` for the one
                 the agent gives it.
+            confirm: The person's answer to the confirmation an earlier
+                attempt raised.
 
         Returns:
             The switch: `previous`, `current`, `overridden`, `context` measured
@@ -2756,8 +2764,11 @@ class BorrilClient:
             `cold_prefix_cost_microdollars`.
 
         Raises:
-            BorrilRpcError: The agent does not allow the model or effort, or
-                the session is waiting on an approval.
+            BorrilConfirmationRequired: The switch waits for a person to
+                confirm it.
+            BorrilRpcError: The agent does not allow the model or effort, the
+                session is waiting on an approval, or the person chose to keep
+                the current model.
         """
         params: dict[str, Any] = {
             "template_id": template_id,
@@ -2766,6 +2777,8 @@ class BorrilClient:
         }
         if effort is not None:
             params["effort"] = ReasoningEffort(effort).value
+        if confirm is not None:
+            params["confirm"] = confirm.to_wire()
         return await self._rpc("instance.switch_model", params)
 
     async def set_reasoning_effort(
@@ -2794,22 +2807,29 @@ class BorrilClient:
             },
         )
 
-    async def reset_model(self, template_id: str, key: str) -> dict[str, Any]:
+    async def reset_model(
+        self, template_id: str, key: str, *, confirm: Optional[Confirmation] = None
+    ) -> dict[str, Any]:
         """Puts a session back on its agent's model and effort, from its next turn.
 
         Args:
             template_id: Template of the session.
             key: Key of the session.
+            confirm: The person's answer to the confirmation an earlier
+                attempt raised.
 
         Returns:
             The switch, as `switch_model` returns it.
 
         Raises:
+            BorrilConfirmationRequired: The switch waits for a person to
+                confirm it, as with `switch_model`.
             BorrilRpcError: The session is waiting on an approval.
         """
-        return await self._rpc(
-            "instance.reset_model", {"template_id": template_id, "key": key}
-        )
+        params: dict[str, Any] = {"template_id": template_id, "key": key}
+        if confirm is not None:
+            params["confirm"] = confirm.to_wire()
+        return await self._rpc("instance.reset_model", params)
 
     async def clear_taint(self, template_id: str, key: str) -> None:
         """Clears a session's taint.
