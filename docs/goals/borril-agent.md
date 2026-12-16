@@ -36,20 +36,12 @@ The UI is therefore written against one session interface with two implementatio
 
 These gaps are fixed in Borril before the agent is built on top of it. Each fix is its own change, with tests, and is usable by any embedder, not only the agent.
 
-1. **Project tools.** Today the file tools write only a private per-agent workspace, and there is no glob or grep.
-   - A `coding` plugin is bound to a project root and provides read, write, edit, multi-edit, glob, grep, list and bash, with background processes and timeouts.
-   - Its path policy covers the root, `.gitignore` and outside-root access, and the permission mode applies to it.
-   - The OS sandbox stays optional for shell commands, with the project mounted writable.
 2. **Model and effort switching.** The model is fixed by the agent definition, and `/model` only reports it.
    - An instance can switch model and reasoning effort mid-conversation; the choice persists and survives restarts.
    - The context budget is recomputed for the new model, and the cache cost of the switch is visible to the host.
 3. **Tool details for the UI.** `ToolOutput::details` is set by tools and then dropped.
    - Details travel on `ToolCallFinished` and the wire, and are stored with the history entry, so diffs and structured results survive a reload.
    - They are never sent to the model.
-4. **Permission rules.** "Always allow" is per tool name only.
-   - Rules match arguments and paths, such as `bash(git status*)` or `edit(src/**)`, and deny rules win.
-   - Scopes are this conversation, this project (persisted) and the config file.
-   - Rules can only be changed by the host and the user, never by the model.
 5. **File checkpoints.** Undo rewinds the conversation but leaves file edits.
    - The working tree is snapshotted per turn without touching the user's git history, and undo, redo and edit restore files to match the conversation.
    - Plugins learn about head moves through a hook, so the coding plugin owns its snapshots.
