@@ -390,7 +390,7 @@ pub fn suggest_rule(
         Some(RuleSubject::Command { arg }) => {
             let command = args.get(arg).and_then(Value::as_str)?;
             let (parts, vouched) = split_command(command);
-            if !vouched || parts.len() != 1 {
+            if !vouched || parts.len() != 1 || runs_other_code(&parts[0]) {
                 return None;
             }
             let words: Vec<&str> = parts[0].split(' ').take(2).collect();
@@ -405,6 +405,101 @@ pub fn suggest_rule(
         pattern,
         RuleAction::Allow,
     ))
+}
+
+const INTERPRETERS: &[&str] = &[
+    "python",
+    "python2",
+    "python3",
+    "pypy",
+    "pypy3",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "ruby",
+    "irb",
+    "perl",
+    "php",
+    "lua",
+    "luajit",
+    "tclsh",
+    "Rscript",
+    "julia",
+    "osascript",
+    "pwsh",
+    "powershell",
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "csh",
+    "tcsh",
+    "busybox",
+];
+
+const WRAPPERS: &[&str] = &[
+    "env",
+    "xargs",
+    "sudo",
+    "doas",
+    "su",
+    "nohup",
+    "timeout",
+    "nice",
+    "ionice",
+    "exec",
+    "eval",
+    "source",
+    ".",
+    "command",
+    "builtin",
+    "time",
+    "watch",
+    "strace",
+    "ltrace",
+    "chroot",
+    "setsid",
+    "stdbuf",
+    "unbuffer",
+    "flock",
+    "parallel",
+    "script",
+    "ssh",
+    "taskset",
+    "chrt",
+    "unshare",
+    "nsenter",
+    "systemd-run",
+    "runuser",
+    "sg",
+    "newgrp",
+    "fakeroot",
+];
+
+const CODE_IN_ARGS: &[&str] = &[
+    "awk", "gawk", "mawk", "nawk", "sed", "gsed", "find", "fd", "fdfind", "rg", "tar", "vim", "vi",
+    "nvim", "emacs", "less", "more", "man", "make", "gdb", "expect",
+];
+
+fn runs_other_code(command: &str) -> bool {
+    let words: Vec<&str> = command.split(' ').filter(|w| !w.is_empty()).collect();
+    let Some(first) = words.first() else {
+        return true;
+    };
+    let program = first.rsplit('/').next().unwrap_or(first);
+    if INTERPRETERS.contains(&program)
+        || WRAPPERS.contains(&program)
+        || CODE_IN_ARGS.contains(&program)
+    {
+        return true;
+    }
+    if program == "git" {
+        return words.get(1).is_none_or(|w| w.starts_with('-'));
+    }
+    false
 }
 
 enum Subject<'a> {
@@ -836,6 +931,55 @@ mod tests {
             RuleVerdict::Deny("mcp__shell__*=deny".parse().unwrap())
         );
         assert_eq!(verdict("mcp__gitlab__list_issues"), RuleVerdict::None);
+    }
+
+    #[test]
+    fn interpreters_and_wrappers_get_no_always_allow_suggestion() {
+        let suggest = |command: &str| {
+            suggest_rule("bash", &json!({ "command": command }), Some(&bash()), None)
+                .map(|r| r.to_string())
+        };
+        assert_eq!(
+            suggest("git status --short").as_deref(),
+            Some("bash(git status*)=allow")
+        );
+        assert_eq!(
+            suggest("cargo test -p x").as_deref(),
+            Some("bash(cargo test*)=allow")
+        );
+        for command in [
+            "python -c 'import os'",
+            "python3 script.py",
+            "/usr/bin/python3 -m http.server",
+            "node -e 1",
+            "ruby -e 1",
+            "perl -e 1",
+            "bash -c ls",
+            "sh run.sh",
+            "zsh -c ls",
+            "env FOO=1 ls",
+            "xargs rm",
+            "sudo ls",
+            "nohup ls",
+            "timeout 5 ls",
+            "nice ls",
+            "exec ls",
+            "eval ls",
+            "source env.sh",
+            ". env.sh",
+            "git -c core.pager=x log",
+            "git --exec-path=/tmp log",
+            "git",
+            "find . -exec rm {} +",
+            "find . -execdir rm {} +",
+            "find . -ok rm {} +",
+            "find . -name x",
+            "awk 1 file",
+            "sed -e s/a/b/ file",
+            "sed -n w/tmp/x file",
+        ] {
+            assert_eq!(suggest(command), None, "{command}");
+        }
     }
 
     #[test]
