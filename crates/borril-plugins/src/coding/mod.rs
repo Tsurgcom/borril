@@ -171,6 +171,11 @@ struct BashOutputArgs {
     wait: Option<u64>,
 }
 
+/// List the turns whose project files can be restored, oldest first, with the files each
+/// changed.
+#[derive(Deserialize, JsonSchema)]
+struct CheckpointsArgs {}
+
 /// Stop a background command started with bash, killing every process it started.
 #[derive(Deserialize, JsonSchema)]
 struct BashStopArgs {
@@ -447,6 +452,23 @@ impl Plugin for CodingPlugin {
             store
         });
         *self.store.lock().unwrap_or_else(|e| e.into_inner()) = store.clone();
+        if let Some(store) = &store {
+            let listing = checkpoints::StoreCheckpoints {
+                store: store.clone(),
+            };
+            let listing = Arc::new(listing);
+            plugin.command(borril_runtime::Command::handler(tool_fn(
+                "checkpoints",
+                move |_: CheckpointsArgs, cx: ToolCx| {
+                    let listing = listing.clone();
+                    async move {
+                        borril_runtime::FileCheckpoints::list(listing.as_ref(), &cx.instance_id)
+                            .await
+                            .map_err(|e| ToolError::model(e.to_string()))
+                    }
+                },
+            )));
+        }
 
         let p = project.clone();
         plugin.tool(

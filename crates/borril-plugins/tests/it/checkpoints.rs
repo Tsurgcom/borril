@@ -220,6 +220,13 @@ async fn restore_follows_undo_and_redo_across_write_edit_and_bash() {
     assert_eq!(listed[0].changed, ["a.txt"]);
     assert!(listed[1].before && listed[1].after);
     assert_eq!(listed[1].changed, ["a.txt", "gen/b.txt", "keep.txt"]);
+    let command = agent
+        .session
+        .invoke_command("checkpoints", json!({}))
+        .await
+        .unwrap();
+    assert!(!command.is_error, "{:?}", command.result);
+    assert_eq!(command.result[1]["changed"][1], "gen/b.txt");
 
     agent.session.undo(1).await.unwrap();
     assert_eq!(

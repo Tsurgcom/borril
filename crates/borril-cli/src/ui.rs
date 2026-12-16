@@ -6,8 +6,8 @@ use crate::screen::{Line, Live, Screen, Tone};
 use crate::status::{LiveTool, Meter, Status, status_line};
 use borril_kernel::{PendingInteraction, ResumeDecision, RuleScope, TurnOutcome};
 use borril_runtime::{
-    AgentEvent, BorrilRuntime, CommandInfo, CommandKind, CommandOutcome, RuntimeError, Session,
-    SessionInput, TurnStream,
+    AgentEvent, BorrilRuntime, CheckpointError, CommandInfo, CommandKind, CommandOutcome,
+    FileChangeKind, RestorePlan, RestoreRequest, RuntimeError, Session, SessionInput, TurnStream,
 };
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
@@ -31,6 +31,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "reasoning",
     "model",
     "export",
+    "checkpoints",
 ];
 
 /// The agent the interface talks to, once its host has registered it.
@@ -172,11 +173,15 @@ enum Job {
     AfterTurn(BorrilRuntime, Session, String),
     Invoke(Session, String, Value),
     Resume(Session, PendingInteraction, Decision),
+    PlanRestore(Session),
+    Restore(Session, RestorePlan),
 }
 
 enum Done {
     Turn(TurnStream),
     Command(CommandOutcome),
+    RestorePlan(Result<RestorePlan, RuntimeError>),
+    Restored(Result<RestorePlan, RuntimeError>),
     Failed(String),
 }
 
@@ -234,6 +239,23 @@ async fn run_job(job: Job) -> Done {
             };
             stream.map(Done::Turn)
         }
+        Job::PlanRestore(session) => Ok(Done::RestorePlan(
+            session
+                .restore_files(RestoreRequest {
+                    dry_run: true,
+                    ..RestoreRequest::default()
+                })
+                .await,
+        )),
+        Job::Restore(session, plan) => Ok(Done::Restored(
+            session
+                .restore_files(RestoreRequest {
+                    to: Some(plan.target),
+                    dry_run: false,
+                    force: plan.conflicts,
+                })
+                .await,
+        )),
     };
     result.unwrap_or_else(|e| Done::Failed(e.to_string()))
 }
@@ -242,6 +264,7 @@ enum Mode {
     Normal,
     Approve(PendingInteraction),
     ConfirmDelete,
+    ConfirmRestore(RestorePlan),
 }
 
 type TurnEvents = BoxStream<'static, (String, Option<AgentEvent>)>;
@@ -422,6 +445,120 @@ pub fn head_move_lines(verb: &str, report: &Value) -> Vec<(String, bool)> {
     lines
 }
 
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Describes what restoring files after an undo or redo would change, and what blocks it.
+pub fn restore_plan_lines(plan: &RestorePlan) -> Vec<(String, bool)> {
+    let mut lines = vec![(
+        format!(
+            "  files the agent changed: {} to put back",
+            plan.changes.len()
+        ),
+        false,
+    )];
+    for change in &plan.changes {
+        let mark = match change.kind {
+            FileChangeKind::Modify => "~",
+            FileChangeKind::Create => "+",
+            FileChangeKind::Delete => "-",
+        };
+        lines.push((format!("    {mark} {}", clean_line(&change.path)), false));
+    }
+    if !plan.conflicts.is_empty() {
+        lines.push((
+            format!(
+                "  ⚠ {} changed outside the agent since; restoring overwrites them:",
+                plural(plan.conflicts.len(), "file")
+            ),
+            true,
+        ));
+        for path in &plan.conflicts {
+            lines.push((format!("    ! {}", clean_line(path)), true));
+        }
+    }
+    lines
+}
+
+/// The question asked before files are restored.
+pub fn restore_prompt(plan: &RestorePlan) -> String {
+    let files = plural(plan.changes.len() + plan.conflicts.len(), "file");
+    if plan.conflicts.is_empty() {
+        format!("also restore {files}? [y/N] › ")
+    } else {
+        format!("also restore {files}, overwriting the changes outside the agent? [a]ll / [N]o › ")
+    }
+}
+
+/// Whether `answer` agrees to the restore `plan` asks about. With conflicts, only `a` or
+/// `all` agrees, because restoring them overwrites the user's own changes.
+pub fn restore_answer(plan: &RestorePlan, answer: &str) -> bool {
+    let answer = answer.trim().to_lowercase();
+    if plan.conflicts.is_empty() {
+        matches!(answer.as_str(), "y" | "yes")
+    } else {
+        matches!(answer.as_str(), "a" | "all")
+    }
+}
+
+/// Describes a finished restore.
+pub fn restored_lines(plan: &RestorePlan) -> Vec<(String, bool)> {
+    if plan.applied {
+        vec![(
+            format!("⟲ restored {}", plural(plan.changes.len(), "file")),
+            false,
+        )]
+    } else if !plan.conflicts.is_empty() {
+        vec![(
+            format!(
+                "nothing restored: {} changed again meanwhile",
+                plan.conflicts
+                    .iter()
+                    .map(|p| clean_line(p))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            true,
+        )]
+    } else {
+        vec![("files already match".to_string(), false)]
+    }
+}
+
+/// Describes the turns `/checkpoints` lists, oldest first.
+pub fn checkpoint_lines(result: &Value) -> Vec<String> {
+    let turns = result.as_array().cloned().unwrap_or_default();
+    if turns.is_empty() {
+        return vec!["no file checkpoints yet".to_string()];
+    }
+    let mut lines = vec![format!(
+        "file checkpoints for {}:",
+        plural(turns.len(), "turn")
+    )];
+    for (i, turn) in turns.iter().enumerate() {
+        let changed: Vec<String> = turn
+            .get("changed")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(clean_line)
+            .collect();
+        let detail = if turn.get("after").and_then(Value::as_bool) != Some(true) {
+            "unfinished".to_string()
+        } else if changed.is_empty() {
+            "no files changed".to_string()
+        } else if changed.len() > 4 {
+            format!("{}, … {} more", changed[..3].join(", "), changed.len() - 3)
+        } else {
+            changed.join(", ")
+        };
+        lines.push(format!("  {:>3}. {detail}", i + 1));
+    }
+    lines
+}
+
 fn compact_json(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -495,6 +632,7 @@ impl<W: Write> Ui<W> {
                 "clear this agent's conversation and memory for {}? [y/N] › ",
                 clean_line(&self.user())
             ),
+            Mode::ConfirmRestore(plan) => restore_prompt(plan),
         };
         let mut below = Vec::new();
         if let Some((items, selected)) = self.editor.menu() {
@@ -883,6 +1021,18 @@ impl<W: Write> Ui<W> {
                     self.say("kept the conversation", Tone::Dim);
                 }
             }
+            Action::Submit(line) | Action::Queue(line)
+                if matches!(self.mode, Mode::ConfirmRestore(_)) =>
+            {
+                let Mode::ConfirmRestore(plan) = std::mem::replace(&mut self.mode, Mode::Normal)
+                else {
+                    return;
+                };
+                match (restore_answer(&plan, &line), self.session.clone()) {
+                    (true, Some(session)) => self.queue_job(Job::Restore(session, plan)),
+                    _ => self.say("files left as they are", Tone::Dim),
+                }
+            }
             Action::Submit(line) if matches!(self.mode, Mode::Approve(_)) => {
                 let Mode::Approve(interaction) = &self.mode else {
                     return;
@@ -1153,6 +1303,29 @@ impl<W: Write> Ui<W> {
             Done::Turn(stream) => self.add_turn(stream),
             Done::Failed(error) => self.say(format!("✗ {}", clean_line(&error)), Tone::Error),
             Done::Command(outcome) => self.on_outcome(outcome).await,
+            Done::RestorePlan(Ok(plan))
+                if !plan.changes.is_empty() || !plan.conflicts.is_empty() =>
+            {
+                for (text, warning) in restore_plan_lines(&plan) {
+                    self.say(text, if warning { Tone::Notice } else { Tone::Dim });
+                }
+                self.mode = Mode::ConfirmRestore(plan);
+            }
+            Done::RestorePlan(Ok(_))
+            | Done::RestorePlan(Err(RuntimeError::Checkpoint(CheckpointError::NotFound(_)))) => {}
+            Done::RestorePlan(Err(e)) => self.say(
+                format!("files not checked: {}", clean_line(&e.to_string())),
+                Tone::Notice,
+            ),
+            Done::Restored(Ok(plan)) => {
+                for (text, warning) in restored_lines(&plan) {
+                    self.say(text, if warning { Tone::Notice } else { Tone::Dim });
+                }
+            }
+            Done::Restored(Err(e)) => self.say(
+                format!("✗ restore: {}", clean_line(&e.to_string())),
+                Tone::Error,
+            ),
         }
         if !self.busy() {
             self.activity.clear();
@@ -1191,6 +1364,16 @@ impl<W: Write> Ui<W> {
                 };
                 for (text, warning) in head_move_lines(verb, &outcome.result) {
                     self.say(text, if warning { Tone::Notice } else { Tone::Dim });
+                }
+                if self.commands.iter().any(|c| c.name == "checkpoints")
+                    && let Some(session) = self.session.clone()
+                {
+                    self.queue_job(Job::PlanRestore(session));
+                }
+            }
+            "checkpoints" if !outcome.is_error => {
+                for line in checkpoint_lines(&outcome.result) {
+                    self.say(line, Tone::Dim);
                 }
             }
             "model" | "effort" if !outcome.is_error => {
@@ -1341,7 +1524,10 @@ pub async fn run<W: Write>(
 
 #[cfg(test)]
 mod tests {
-    use super::{head_move_lines, model_lines};
+    use super::{
+        FileChangeKind, RestorePlan, checkpoint_lines, head_move_lines, model_lines,
+        restore_answer, restore_plan_lines, restore_prompt, restored_lines,
+    };
     use serde_json::json;
 
     #[test]
@@ -1397,6 +1583,82 @@ mod tests {
             "cold_prefix_tokens": 0,
         });
         assert_eq!(model_lines(&effort_only).len(), 1);
+    }
+
+    fn plan(changes: &[(&str, FileChangeKind)], conflicts: &[&str]) -> RestorePlan {
+        RestorePlan {
+            target: borril_runtime::CheckpointTarget::before("t1"),
+            changes: changes
+                .iter()
+                .map(|(path, kind)| borril_runtime::FileChange {
+                    path: (*path).into(),
+                    kind: *kind,
+                })
+                .collect(),
+            conflicts: conflicts.iter().map(|p| (*p).into()).collect(),
+            applied: false,
+        }
+    }
+
+    #[test]
+    fn a_restore_plan_lists_the_files_and_asks_harder_when_it_overwrites_user_edits() {
+        let clean = plan(
+            &[
+                ("a.rs", FileChangeKind::Modify),
+                ("new.rs", FileChangeKind::Delete),
+            ],
+            &[],
+        );
+        let lines: Vec<String> = restore_plan_lines(&clean)
+            .into_iter()
+            .map(|l| l.0)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "  files the agent changed: 2 to put back",
+                "    ~ a.rs",
+                "    - new.rs"
+            ]
+        );
+        assert_eq!(restore_prompt(&clean), "also restore 2 files? [y/N] › ");
+        assert!(restore_answer(&clean, " Y "));
+        assert!(!restore_answer(&clean, ""));
+        assert!(!restore_answer(&clean, "a"));
+
+        let conflicted = plan(&[("a.rs", FileChangeKind::Create)], &["mine.rs"]);
+        let lines = restore_plan_lines(&conflicted);
+        assert_eq!(lines[1].0, "    + a.rs");
+        assert!(lines[2].1, "conflicts are warnings");
+        assert_eq!(lines[3].0, "    ! mine.rs");
+        assert!(restore_prompt(&conflicted).contains("[a]ll / [N]o"));
+        assert!(!restore_answer(&conflicted, "y"));
+        assert!(restore_answer(&conflicted, "all"));
+    }
+
+    #[test]
+    fn a_finished_restore_and_the_checkpoint_list_read_plainly() {
+        let mut done = plan(&[("a.rs", FileChangeKind::Modify)], &[]);
+        done.applied = true;
+        assert_eq!(restored_lines(&done)[0].0, "⟲ restored 1 file");
+        let blocked = plan(&[], &["a.rs"]);
+        assert_eq!(
+            restored_lines(&blocked)[0].0,
+            "nothing restored: a.rs changed again meanwhile"
+        );
+        assert_eq!(checkpoint_lines(&json!([])), ["no file checkpoints yet"]);
+        let listed = checkpoint_lines(&json!([
+            { "turn_id": "t1", "before": true, "after": true, "changed": ["a", "b", "c", "d", "e"] },
+            { "turn_id": "t2", "before": true, "after": false, "changed": [] },
+        ]));
+        assert_eq!(
+            listed,
+            [
+                "file checkpoints for 2 turns:",
+                "    1. a, b, c, … 2 more",
+                "    2. unfinished"
+            ]
+        );
     }
 
     #[test]
