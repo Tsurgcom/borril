@@ -3067,7 +3067,7 @@ async fn fail_turn_on_store_error(
         "non-FenceLost store persistence error; failing turn and releasing lease cleanly"
     );
     exec.cancel_all_inflight().await;
-    if let Some(turn) = state.active_turn.take() {
+    let finished = if let Some(turn) = state.active_turn.take() {
         let outcome = TurnOutcome::Failed {
             code: FailureCode::ModelFatal,
             detail: format!("store persistence error: {err}"),
@@ -3086,17 +3086,22 @@ async fn fail_turn_on_store_error(
                 now_epoch_ms(),
             )
             .await;
-        handles.events.emit_host(HostEvent::TurnFinished {
+        Some(HostEvent::TurnFinished {
             turn_id: turn.turn_id,
             outcome,
-        });
-    }
-    cleanup.remove_now().await;
+        })
+    } else {
+        None
+    };
     let _ = handles
         .store
         .release_lease_fenced(&state.id, state.fence, "hibernated", now_epoch_ms())
         .await;
+    cleanup.remove_now().await;
     sync_live_turn(state, &handles.live_turn, None);
+    if let Some(finished) = finished {
+        handles.events.emit_host(finished);
+    }
     true
 }
 
