@@ -399,3 +399,61 @@ async fn a_message_from_another_agent_names_the_sender() {
         }
     );
 }
+
+#[tokio::test]
+async fn redacting_history_covers_messages_steers_and_text_attachments() {
+    use borril_kernel::{ContentPart, EntryMetadata, FrameEntry, FrameEntryKind};
+    let rt = BorrilRuntime::builder()
+        .provider(Arc::new(ScriptedProvider::new("scripted", vec![])))
+        .hygiene(borril_runtime::OutputHygiene {
+            secret_values: vec!["sk-hidden-42".into()],
+            ..Default::default()
+        })
+        .agent(AgentDef::new("assistant").model("scripted/model"))
+        .build()
+        .await
+        .unwrap();
+    let entry = |seq, kind, is_steer| FrameEntry {
+        seq,
+        turn_id: "t1".into(),
+        kind,
+        metadata: EntryMetadata {
+            is_steer,
+            ..EntryMetadata::default()
+        },
+    };
+    let mut entries = vec![
+        entry(
+            1,
+            FrameEntryKind::UserInput {
+                port_id: "chat".into(),
+                payload: json!({"message": "key sk-hidden-42"}),
+                attachments: vec![ContentPart::Text {
+                    text: "also sk-hidden-42".into(),
+                }],
+            },
+            false,
+        ),
+        entry(
+            2,
+            FrameEntryKind::SystemNotice {
+                text: "steer sk-hidden-42".into(),
+            },
+            true,
+        ),
+        entry(
+            3,
+            FrameEntryKind::SystemNotice {
+                text: "notice sk-hidden-42".into(),
+            },
+            false,
+        ),
+    ];
+    rt.redact_user_messages(&mut entries);
+    let shown = serde_json::to_string(&entries).unwrap();
+    assert_eq!(shown.matches("[REDACTED]").count(), 3, "{shown}");
+    assert!(
+        shown.contains("notice sk-hidden-42"),
+        "only the user's text: {shown}"
+    );
+}
