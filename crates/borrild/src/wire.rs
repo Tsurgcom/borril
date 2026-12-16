@@ -602,7 +602,7 @@ mod tests {
             "0.5"
         );
         assert!(negotiate_protocol_version("1.0", None, None).is_err());
-        assert!(negotiate_protocol_version("0.9", None, None).is_err());
+        assert!(negotiate_protocol_version("0.10", None, None).is_err());
         assert!(negotiate_protocol_version("bad", None, None).is_err());
     }
 
