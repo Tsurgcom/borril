@@ -1146,8 +1146,8 @@ async fn handle_hello(
         .ordered_requests
         .store(p.capabilities.ordered_requests, Ordering::Release);
     let mut opt_out: HashSet<String> = p.capabilities.opt_out_notifications.into_iter().collect();
-    if !crate::wire::version_at_least(&negotiated, "0.7") {
-        opt_out.extend(NOTIFICATIONS_SINCE_0_7.iter().map(|m| m.to_string()));
+    if !crate::wire::version_at_least(&negotiated, "0.8") {
+        opt_out.extend(NOTIFICATIONS_SINCE_0_8.iter().map(|m| m.to_string()));
     }
     if !opt_out.is_empty() {
         state
@@ -5435,7 +5435,7 @@ fn format_agent_event(
     Some((method, payload, delivery))
 }
 
-const NOTIFICATIONS_SINCE_0_7: &[&str] = &[
+const NOTIFICATIONS_SINCE_0_8: &[&str] = &[
     "tool.args_delta",
     "tool.progress",
     "model.usage",

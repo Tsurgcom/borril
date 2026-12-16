@@ -229,7 +229,7 @@ async fn rich_client_events_reach_the_wire_and_only_durable_ones_replay() {
     rt.register_plugin(SlowPlugin).await.unwrap();
     let (sock, shutdown) = start(rt).await;
 
-    let mut host = Conn::open(&sock, "0.7", "host").await;
+    let mut host = Conn::open(&sock, "0.8", "host").await;
     host.rpc(
         "registry.register_tool",
         json!({
@@ -341,14 +341,14 @@ async fn rich_client_events_reach_the_wire_and_only_durable_ones_replay() {
         "details reached the model"
     );
 
-    let mut old = Conn::open(&sock, "0.6", "observer").await;
+    let mut old = Conn::open(&sock, "0.7", "observer").await;
     old.rpc(
         "instance.subscribe",
         json!({"instance_id": "coder:u1", "after_seq": 0, "subscribe_deltas": true}),
     )
     .await
     .unwrap();
-    let mut new = Conn::open(&sock, "0.7", "observer").await;
+    let mut new = Conn::open(&sock, "0.8", "observer").await;
     new.rpc(
         "instance.subscribe",
         json!({"instance_id": "coder:u1", "after_seq": 0, "subscribe_deltas": true}),
@@ -379,7 +379,7 @@ async fn rich_client_events_reach_the_wire_and_only_durable_ones_replay() {
         "tool.progress",
         "turn.retrying",
     ] {
-        assert!(old.of(method).is_empty(), "a 0.6 client got {method}");
+        assert!(old.of(method).is_empty(), "a 0.7 client got {method}");
     }
     let replayed_usage: Vec<_> = new
         .of("model.usage")
@@ -432,7 +432,7 @@ async fn compaction_notifications_reach_the_wire() {
         .await
         .unwrap();
     let (sock, shutdown) = start(rt).await;
-    let mut host = Conn::open(&sock, "0.7", "host").await;
+    let mut host = Conn::open(&sock, "0.8", "host").await;
     for message in ["Explain orbits", "Now escape velocity"] {
         let dispatched = host
             .rpc(
