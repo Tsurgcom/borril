@@ -1124,7 +1124,7 @@ impl ResidentPanicCleanup {
         *self.live_turn.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = self
             .store
-            .release_lease_on_crash_fenced(&self.instance_id, self.fence, now_epoch_ms())
+            .release_lease_on_crash_fenced(&self.instance_id, self.fence, now_epoch_ms(), true)
             .await;
     }
 }
@@ -1163,7 +1163,7 @@ impl Drop for ResidentPanicCleanup {
                     }
                 }
                 let _ = store
-                    .release_lease_on_crash_fenced(&instance_id, fence, now_epoch_ms())
+                    .release_lease_on_crash_fenced(&instance_id, fence, now_epoch_ms(), true)
                     .await;
             });
         }
@@ -4466,7 +4466,12 @@ async fn drive_effects(
                 if handed_off_turn {
                     let _ = handles
                         .store
-                        .release_lease_on_crash_fenced(&state.id, state.fence, now_epoch_ms())
+                        .release_lease_on_crash_fenced(
+                            &state.id,
+                            state.fence,
+                            now_epoch_ms(),
+                            false,
+                        )
                         .await;
                 } else {
                     if state.lifecycle != LifecycleState::Suspended

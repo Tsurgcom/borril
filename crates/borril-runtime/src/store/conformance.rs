@@ -66,6 +66,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         a_live_lease_excludes_others_and_a_stale_fence_cannot_write,
         mailbox_dedupes_by_idempotency_key_across_restarts,
         mailbox_poison_pill_dead_letters_after_max_attempts,
+        a_clean_stop_never_counts_toward_poison_but_a_crash_does,
         approval_snapshot_survives_interruption_until_cleared,
         recovery_lists_unclaimed_work_and_suspensions_can_be_cancelled,
         a_schedule_fires_exactly_once_across_a_crash_between_record_and_dispatch,
@@ -2246,7 +2247,7 @@ async fn approval_snapshot_survives_interruption_until_cleared<B: ConformanceBac
         .await
         .unwrap();
     store
-        .release_lease_on_crash_fenced(&id, before_approval.fence, 1_004)
+        .release_lease_on_crash_fenced(&id, before_approval.fence, 1_004, true)
         .await
         .unwrap();
     let still_pending = store.inspect_instance(&id).await.unwrap().unwrap();
@@ -2290,6 +2291,65 @@ async fn approval_snapshot_survives_interruption_until_cleared<B: ConformanceBac
         turn_id: ended,
         outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. },
     } if ended == turn_id));
+}
+
+async fn a_clean_stop_never_counts_toward_poison_but_a_crash_does<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "handoff-test");
+    store
+        .enqueue_mailbox(&id, &sample_envelope("turn-handoff", 1_000), None)
+        .await
+        .expect("enqueue");
+    let max = DEFAULT_MAILBOX_MAX_ATTEMPTS;
+    let mut now = 10_000;
+    let mut stop = |counts_attempt: bool| {
+        now += 1_000;
+        let store = &store;
+        let id = &id;
+        async move {
+            let hydrated = store
+                .claim_and_hydrate(id, &format!("boot-{now}"), 30_000, now)
+                .await
+                .expect("claim");
+            let popped = store
+                .pop_mailbox_fenced(id, hydrated.fence)
+                .await
+                .expect("pop")
+                .expect("item present");
+            store
+                .release_lease_on_crash_fenced(id, hydrated.fence, now + 1, counts_attempt)
+                .await
+                .expect("release");
+            popped.attempts
+        }
+    };
+    for _ in 0..=max {
+        assert_eq!(stop(false).await, 0, "a clean stop never counts");
+    }
+    for crash in 0..max {
+        assert_eq!(stop(true).await, crash);
+    }
+    let insp = store
+        .inspect_instance(&id)
+        .await
+        .expect("inspect")
+        .expect("exists");
+    assert_eq!(insp.mailbox_queued, 0);
+    assert_eq!(insp.mailbox_dead_letter, 1);
+    let events = store.events_since(&id, 0, 10).await.expect("events");
+    assert!(matches!(
+        &events[..],
+        [rec] if matches!(
+            &rec.event,
+            HostEvent::TurnFinished {
+                outcome: TurnOutcome::Failed { code: FailureCode::PoisonMessage, .. },
+                ..
+            }
+        )
+    ));
 }
 
 async fn mailbox_poison_pill_dead_letters_after_max_attempts<B: ConformanceBackend>(

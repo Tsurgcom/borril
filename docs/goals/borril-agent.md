@@ -49,6 +49,9 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
      - a status line with model, context use and spend;
      - smooth streaming.
    - The pure parts are unit-tested, as `editor.rs` and `screen.rs` are today.
+3. **Loose ends of attach.**
+   - History returns the user's messages as stored, while the live message event redacts known secrets, so a client that replays history can show what the live view hid. Both should redact alike.
+   - Proactive messages and messages from another agent carry their source on the live message event, but no test drives either one.
 
 ## Why
 

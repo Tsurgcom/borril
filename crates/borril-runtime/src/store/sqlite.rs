@@ -1306,6 +1306,7 @@ fn reconcile_claimed_mailbox_rows(
     id_str: &str,
     next_event_seq: &mut u64,
     now_ms: u64,
+    counts_attempt: bool,
 ) -> Result<(), StoreError> {
     let mut mb_stmt = tx
         .prepare(
@@ -1334,9 +1335,9 @@ fn reconcile_claimed_mailbox_rows(
     for (row_id, turn_id, env_json, attempts_raw, max_attempts_raw, tool_intent_recorded) in
         claimed_rows
     {
-        let attempts = (attempts_raw.max(0) as u32).saturating_add(1);
+        let attempts = (attempts_raw.max(0) as u32).saturating_add(u32::from(counts_attempt));
         let max_attempts = max_attempts_raw.max(1) as u32;
-        if tool_intent_recorded || attempts >= max_attempts {
+        if tool_intent_recorded || (counts_attempt && attempts >= max_attempts) {
             tx.execute(
                 "UPDATE mailbox SET status = 'dead_letter', attempts = ?2
                  WHERE id = ?1",
@@ -1864,7 +1865,7 @@ impl BorrilStore for SqliteStore {
 
             let mut next_event_seq = prev_next_event_seq.max(1) as u64;
             if taking_over_expired_lease && prev_susp.is_none() {
-                reconcile_claimed_mailbox_rows(&tx, &id_str, &mut next_event_seq, now_ms)?;
+                reconcile_claimed_mailbox_rows(&tx, &id_str, &mut next_event_seq, now_ms, true)?;
             }
 
             let lease_exp = now_ms.saturating_add(lease_ms);
@@ -2649,7 +2650,13 @@ impl BorrilStore for SqliteStore {
                 let mut next_event_seq = next_ev_raw.max(1) as u64;
 
                 if target_lifecycle == "hibernated" {
-                    reconcile_claimed_mailbox_rows(&tx, &id_str, &mut next_event_seq, now_ms)?;
+                    reconcile_claimed_mailbox_rows(
+                        &tx,
+                        &id_str,
+                        &mut next_event_seq,
+                        now_ms,
+                        true,
+                    )?;
                 }
 
                 tx.execute(
@@ -3506,6 +3513,7 @@ impl BorrilStore for SqliteStore {
         instance_id: &InstanceId,
         expected_fence: u64,
         now_ms: u64,
+        counts_attempt: bool,
     ) -> Result<(), StoreError> {
         let id_str = instance_id.canonical();
         self.run_blocking(move |conn| {
@@ -3523,7 +3531,13 @@ impl BorrilStore for SqliteStore {
             let target = if has_snapshot {
                 "suspended"
             } else {
-                reconcile_claimed_mailbox_rows(&tx, &id_str, &mut next_event_seq, now_ms)?;
+                reconcile_claimed_mailbox_rows(
+                    &tx,
+                    &id_str,
+                    &mut next_event_seq,
+                    now_ms,
+                    counts_attempt,
+                )?;
                 "hibernated"
             };
             tx.execute(

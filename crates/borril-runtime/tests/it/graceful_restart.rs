@@ -216,3 +216,45 @@ async fn a_crash_during_a_tool_call_ends_the_same_way_as_a_graceful_restart() {
     );
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn six_graceful_restarts_while_the_model_answers_still_rerun_the_turn() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let slow = || {
+        ScriptedProvider::new("scripted", vec![answer("Never finished.")])
+            .with_token_delay(Duration::from_secs(30))
+    };
+    let id = start_and_stop(&store, slow(), &runs, |e| {
+        matches!(e, AgentEvent::TurnStarted { .. })
+    })
+    .await;
+    for _ in 0..5 {
+        let owner = boot(store.clone(), slow(), runs.clone()).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let insp = store.inspect_instance(&id).await.unwrap().unwrap();
+                if insp.mailbox_claimed == 1 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the next owner picks the turn up");
+        assert!(owner.shutdown_with_timeout(Duration::from_secs(3)).await);
+    }
+    let last = boot(
+        store.clone(),
+        ScriptedProvider::new("scripted", vec![answer("Done after six restarts.")]),
+        runs.clone(),
+    )
+    .await;
+    let outcomes = finished(&store, &id).await;
+    assert!(
+        matches!(&outcomes[..], [TurnOutcome::Completed { output, .. }]
+            if output.as_str().is_some_and(|o| o.starts_with("Done after six restarts."))),
+        "{outcomes:?}"
+    );
+    drop(last);
+}

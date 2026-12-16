@@ -515,9 +515,10 @@ impl BorrilStore for FaultyStore {
         instance_id: &InstanceId,
         expected_fence: u64,
         now_ms: u64,
+        counts_attempt: bool,
     ) -> Result<(), StoreError> {
         self.inner
-            .release_lease_on_crash_fenced(instance_id, expected_fence, now_ms)
+            .release_lease_on_crash_fenced(instance_id, expected_fence, now_ms, counts_attempt)
             .await
     }
     async fn list_recovery_queue_page(

@@ -963,11 +963,17 @@ pub trait BorrilStore: Send + Sync {
         now_ms: u64,
     ) -> Result<(), StoreError>;
 
+    /// Releases the lease of an actor that stopped mid-turn, leaving its claimed messages for
+    /// recovery as a crash leaves them.
+    ///
+    /// `counts_attempt` is false for a clean stop, such as a deploy, which must not bring a
+    /// message closer to being dead-lettered as poison.
     async fn release_lease_on_crash_fenced(
         &self,
         instance_id: &InstanceId,
         expected_fence: u64,
         now_ms: u64,
+        counts_attempt: bool,
     ) -> Result<(), StoreError>;
 
     async fn list_recovery_queue_page(

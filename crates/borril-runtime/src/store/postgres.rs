@@ -881,6 +881,7 @@ async fn reconcile_claimed_mailbox_rows(
     id_str: &str,
     next_event_seq: &mut u64,
     now_ms: u64,
+    counts_attempt: bool,
 ) -> Result<(), StoreError> {
     let rows = tx
         .query(
@@ -895,10 +896,11 @@ async fn reconcile_claimed_mailbox_rows(
         .map_err(map_pg_err)?;
     for row in rows {
         let row_id: i64 = row.get(0);
-        let attempts = (row.get::<_, i64>(3).max(0) as u32).saturating_add(1);
+        let attempts =
+            (row.get::<_, i64>(3).max(0) as u32).saturating_add(u32::from(counts_attempt));
         let max_attempts = row.get::<_, i64>(4).max(1) as u32;
         let tool_intent_recorded = row.get::<_, i64>(5) != 0;
-        if tool_intent_recorded || attempts >= max_attempts {
+        if tool_intent_recorded || (counts_attempt && attempts >= max_attempts) {
             tx.execute(
                 "UPDATE mailbox SET status = 'dead_letter', attempts = $2 WHERE id = $1",
                 &[&row_id, &i64::from(attempts)],
@@ -1183,7 +1185,7 @@ async fn take_lease_of(
         let mut next_event_seq = row.get::<_, i64>(2).max(1) as u64;
         let target = if suspended { "suspended" } else { "hibernated" };
         if !suspended {
-            reconcile_claimed_mailbox_rows(tx, &id_str, &mut next_event_seq, now_ms).await?;
+            reconcile_claimed_mailbox_rows(tx, &id_str, &mut next_event_seq, now_ms, true).await?;
         }
         tx.execute(
             "UPDATE instances
@@ -1251,7 +1253,7 @@ impl BorrilStore for PostgresStore {
             prev_lifecycle == "active" && prev_lease.is_none_or(|exp| exp < now);
         let mut next_event_seq = prev.get::<_, i64>(3).max(1) as u64;
         if taking_over_expired_lease && !prev.get::<_, bool>(2) {
-            reconcile_claimed_mailbox_rows(&tx, &id_str, &mut next_event_seq, now_ms).await?;
+            reconcile_claimed_mailbox_rows(&tx, &id_str, &mut next_event_seq, now_ms, true).await?;
         }
         let updated = tx
             .execute(
@@ -2372,6 +2374,7 @@ impl BorrilStore for PostgresStore {
         instance_id: &InstanceId,
         expected_fence: u64,
         now_ms: u64,
+        counts_attempt: bool,
     ) -> Result<(), StoreError> {
         let id_str = instance_id.canonical();
         let mut client = self.pool.get().await?;
@@ -2388,7 +2391,14 @@ impl BorrilStore for PostgresStore {
         let target = if has_snapshot {
             "suspended"
         } else {
-            reconcile_claimed_mailbox_rows(&tx, &id_str, &mut next_event_seq, now_ms).await?;
+            reconcile_claimed_mailbox_rows(
+                &tx,
+                &id_str,
+                &mut next_event_seq,
+                now_ms,
+                counts_attempt,
+            )
+            .await?;
             "hibernated"
         };
         tx.execute(
