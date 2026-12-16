@@ -578,3 +578,35 @@ async fn a_scheduled_wakes_private_fetch_waits_for_a_person() {
     assert_eq!(provider.seen_requests().len(), 1, "the fetch ran unasked");
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn web_fetch_runs_in_plan_mode_and_a_private_address_still_asks() {
+    let base = server().await;
+    let a = agent(
+        WebPlugin::new(),
+        PermissionMode::Plan,
+        &["web_fetch(127.0.0.1)"],
+        vec![
+            vec![(
+                "page",
+                "web_fetch",
+                json!({ "url": format!("{base}/page") }),
+            )],
+            vec![(
+                "private",
+                "web_fetch",
+                json!({ "url": format!("{base}/redirect-private") }),
+            )],
+        ],
+    )
+    .await;
+    let outcome = a.session.run("read").await.unwrap().outcome;
+    let asked = pending(&outcome);
+    assert_eq!(asked.payload["host"], "127.0.0.2");
+    let requests = a.provider.seen_requests();
+    assert_eq!(ok(&requests, "page")["title"], "Release notes");
+    assert_eq!(
+        a.session.permission_mode().await.unwrap(),
+        PermissionMode::Plan
+    );
+}

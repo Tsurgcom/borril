@@ -924,3 +924,138 @@ async fn a_finish_that_bash_output_waited_for_sends_no_notice() {
         "bash_output already reported the finish"
     );
 }
+
+#[tokio::test]
+async fn plan_mode_refuses_file_changes_and_bash_stop_even_when_rules_allow_them() {
+    let dir = TempDir::new();
+    dir.put("a.txt", "one\n");
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::Plan,
+        &["write", "edit", "multi_edit", "bash_stop"],
+        vec![vec![
+            ("r", "read", json!({ "path": "a.txt" })),
+            ("w", "write", json!({ "path": "b.txt", "content": "x" })),
+            (
+                "e",
+                "edit",
+                json!({ "path": "a.txt", "old_string": "one", "new_string": "two" }),
+            ),
+            (
+                "m",
+                "multi_edit",
+                json!({ "path": "a.txt", "edits": [{ "old_string": "one", "new_string": "two" }] }),
+            ),
+            ("s", "bash_stop", json!({ "background_id": "bg_1" })),
+        ]],
+    )
+    .await;
+    assert!(ok(&run.requests, "r").to_string().contains("one"));
+    for id in ["w", "e", "m", "s"] {
+        assert!(
+            err(&run.requests, id).contains("plan mode is on"),
+            "{id} was not refused"
+        );
+    }
+    assert_eq!(dir.get("a.txt"), "one\n");
+    assert!(!dir.proj().join("b.txt").exists());
+}
+
+#[tokio::test]
+async fn plan_mode_runs_bash_read_only_in_the_os_sandbox() {
+    if !bwrap_works() {
+        eprintln!("skipping: bubblewrap can't create a sandbox here");
+        return;
+    }
+    let dir = TempDir::new();
+    dir.put("a.txt", "one\n");
+    let spare = dir.outside().join("spare.txt");
+    let command = format!(
+        "cat a.txt; echo two > a.txt; echo spare > {}; echo scratch > /tmp/s && cat /tmp/s",
+        spare.display()
+    );
+    let run = run(
+        CodingPlugin::new(dir.proj()).os_sandbox(OsSandbox::new().writable_path(dir.outside())),
+        PermissionMode::Plan,
+        &["bash"],
+        vec![vec![
+            ("c", "bash", json!({ "command": command })),
+            (
+                "bg",
+                "bash",
+                json!({ "command": "sleep 1", "run_in_background": true }),
+            ),
+        ]],
+    )
+    .await;
+    let out = ok(&run.requests, "c");
+    assert_eq!(out["sandboxed"], true);
+    let text = out["output"].as_str().unwrap();
+    assert!(text.starts_with("one\n"), "{text}");
+    assert!(
+        text.contains("scratch"),
+        "a private /tmp stays writable: {text}"
+    );
+    assert_eq!(dir.get("a.txt"), "one\n");
+    assert!(!spare.exists(), "writable paths are read-only in plan mode");
+    assert!(err(&run.requests, "bg").contains("foreground"));
+}
+
+#[tokio::test]
+async fn plan_mode_asks_before_bash_runs_without_the_os_sandbox() {
+    for sandbox in [
+        None,
+        Some(OsSandbox::new().bwrap_path("/nonexistent/bwrap")),
+    ] {
+        let dir = TempDir::new();
+        let mut plugin = CodingPlugin::new(dir.proj());
+        if let Some(sandbox) = sandbox.clone() {
+            plugin = plugin.os_sandbox(sandbox);
+        }
+        let provider = Arc::new(ScriptedProvider::new(
+            "mock",
+            vec![
+                calls(&[("c", "bash", json!({ "command": "echo ran > out.txt" }))]),
+                done(),
+            ],
+        ));
+        let rt = BorrilRuntime::builder()
+            .provider(provider.clone())
+            .plugin(plugin)
+            .agent(AgentDef::new("coder").model("mock/m1").plugin("coding"))
+            .build()
+            .await
+            .unwrap();
+        rt.set_template_permission_mode("coder", PermissionMode::Plan)
+            .unwrap();
+        let session = rt.session("coder", "ada");
+        session
+            .add_permission_rule(RuleScope::Developer, "bash".parse().unwrap())
+            .await
+            .unwrap();
+        let outcome = session.run("work").await.unwrap().outcome;
+        let asked = pending(&outcome);
+        assert_eq!(asked.kind, "tool_approval");
+        assert!(asked.prompt.contains("Plan mode"), "{}", asked.prompt);
+        assert!(!dir.proj().join("out.txt").exists(), "{sandbox:?}");
+
+        let done = session
+            .approve(asked.interaction_id)
+            .await
+            .unwrap()
+            .collect_result()
+            .await
+            .unwrap();
+        assert_eq!(done.text, "done");
+        assert_eq!(dir.get("out.txt"), "ran\n");
+        let out = ok(&provider.seen_requests(), "c");
+        assert!(
+            out["output"]
+                .as_str()
+                .unwrap()
+                .contains("a person approved"),
+            "{out}"
+        );
+        rt.shutdown().await;
+    }
+}

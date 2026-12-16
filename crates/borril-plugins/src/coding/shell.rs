@@ -1,3 +1,4 @@
+use borril_kernel::{OnSteerPolicy, PendingInteraction};
 use borril_runtime::{NoticeSink, ProgressSink, ToolCx, ToolDetail, ToolError, ToolOutput};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
@@ -226,52 +227,72 @@ impl Shell {
             .clone()
     }
 
-    async fn command(&self, command: &str) -> (tokio::process::Command, Option<String>) {
+    async fn command(
+        &self,
+        command: &str,
+        cx: &ToolCx,
+    ) -> Result<(tokio::process::Command, Option<String>), ToolError> {
         let mut notice = None;
-        let mut cmd = match &self.sandbox {
+        let sandbox = match &self.sandbox {
             Some(sandbox) => match self.probe(sandbox).await {
-                Ok(bwrap) => {
-                    let mut cmd = tokio::process::Command::new(bwrap);
-                    let mut args: Vec<OsString> = [
-                        "--ro-bind",
-                        "/",
-                        "/",
-                        "--dev",
-                        "/dev",
-                        "--proc",
-                        "/proc",
-                        "--tmpfs",
-                        "/tmp",
-                        "--die-with-parent",
-                        "--unshare-pid",
-                        "--unshare-ipc",
-                        "--unshare-uts",
-                    ]
-                    .map(OsString::from)
-                    .to_vec();
-                    if !sandbox.network {
-                        args.push("--unshare-net".into());
-                    }
-                    for path in std::iter::once(&self.root).chain(&sandbox.writable) {
-                        args.extend(["--bind".into(), path.into(), path.into()]);
-                    }
-                    for path in self.protected.iter().filter(|p| p.exists()) {
-                        args.extend(["--ro-bind".into(), path.into(), path.into()]);
-                    }
-                    args.extend(["--chdir".into(), self.root.clone().into(), "--".into()]);
-                    cmd.args(args).args(["bash", "-c", command]);
-                    cmd
-                }
+                Ok(bwrap) => Some((sandbox, bwrap)),
                 Err(why) => {
                     notice = Some(format!(
                         "the OS sandbox is unavailable, so this command ran without it: {why}"
                     ));
-                    let mut cmd = tokio::process::Command::new("bash");
-                    cmd.args(["-c", command]);
-                    cmd
+                    None
                 }
             },
+            None => None,
+        };
+        if cx.plan_mode && sandbox.is_none() && !cx.approved {
+            return Err(plan_mode_ask(command, cx));
+        }
+        let mut cmd = match sandbox {
+            Some((sandbox, bwrap)) => {
+                let mut cmd = tokio::process::Command::new(bwrap);
+                let mut args: Vec<OsString> = [
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                    "--tmpfs",
+                    "/tmp",
+                    "--die-with-parent",
+                    "--unshare-pid",
+                    "--unshare-ipc",
+                    "--unshare-uts",
+                ]
+                .map(OsString::from)
+                .to_vec();
+                if !sandbox.network {
+                    args.push("--unshare-net".into());
+                }
+                if cx.plan_mode {
+                    args.extend(["--ro-bind".into(), (&self.root).into(), (&self.root).into()]);
+                } else {
+                    for path in std::iter::once(&self.root).chain(&sandbox.writable) {
+                        args.extend(["--bind".into(), path.into(), path.into()]);
+                    }
+                }
+                for path in self.protected.iter().filter(|p| p.exists()) {
+                    args.extend(["--ro-bind".into(), path.into(), path.into()]);
+                }
+                args.extend(["--chdir".into(), self.root.clone().into(), "--".into()]);
+                cmd.args(args).args(["bash", "-c", command]);
+                cmd
+            }
             None => {
+                if cx.plan_mode {
+                    notice = Some(
+                        "plan mode is on and no OS sandbox kept this command read-only; a person \
+                         approved running it"
+                            .into(),
+                    );
+                }
                 let mut cmd = tokio::process::Command::new("bash");
                 cmd.args(["-c", command]);
                 cmd
@@ -281,7 +302,7 @@ impl Shell {
             .stdin(Stdio::null())
             .process_group(0)
             .kill_on_drop(true);
-        (cmd, notice)
+        Ok((cmd, notice))
     }
 
     fn spawn_piped(
@@ -310,7 +331,7 @@ impl Shell {
             .map(|secs| Duration::from_secs(secs.max(1)))
             .unwrap_or(self.default_timeout)
             .min(self.max_timeout);
-        let (mut cmd, notice) = self.command(command).await;
+        let (mut cmd, notice) = self.command(command, cx).await?;
         let (mut child, reader) = Self::spawn_piped(&mut cmd)?;
         drop(cmd);
         let pgid = child
@@ -398,13 +419,19 @@ impl Shell {
                     .filter(|j| j.state() == JobState::Running)
                     .count()
             });
+        if cx.plan_mode {
+            return Err(ToolError::model(
+                "plan mode is on, so bash runs in the foreground only; run the command without \
+                 run_in_background",
+            ));
+        }
         if running >= MAX_JOBS {
             return Err(ToolError::model(format!(
                 "{running} background commands are already running; stop one with bash_stop \
                  first"
             )));
         }
-        let (mut cmd, notice) = self.command(command).await;
+        let (mut cmd, notice) = self.command(command, cx).await?;
         let (mut child, mut reader) = Self::spawn_piped(&mut cmd)?;
         drop(cmd);
         let pgid = child
@@ -573,6 +600,22 @@ impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         self.0.waiters.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+fn plan_mode_ask(command: &str, cx: &ToolCx) -> ToolError {
+    let reason = "Plan mode is on and no OS sandbox can keep this command from changing files.";
+    ToolError::suspend(PendingInteraction {
+        interaction_id: format!("bash_plan_{}", cx.call_id),
+        kind: "tool_approval".into(),
+        prompt: format!("{reason} Run it anyway?"),
+        payload: json!({
+            "tool_name": "bash",
+            "call_id": cx.call_id,
+            "args": {"command": command},
+            "reason": reason,
+        }),
+        on_steer: OnSteerPolicy::Keep,
+    })
 }
 
 fn announce(job: &Job, notices: &NoticeSink) {

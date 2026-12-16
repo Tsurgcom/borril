@@ -215,6 +215,10 @@ struct BashStopArgs {
 /// bubblewrap sandbox, with the project writable and the rest of the file system read-only,
 /// as a second safeguard behind the permission rules, never in place of them.
 ///
+/// In plan mode the file tools that change files and `bash_stop` are refused. `bash` runs in
+/// the sandbox with the project read-only and only a private `/tmp` writable, in the
+/// foreground only; without a working sandbox it asks a person before each command.
+///
 /// # Examples
 ///
 /// ```no_run
@@ -646,7 +650,9 @@ impl Plugin for CodingPlugin {
                 let s = s.clone();
                 let cp = cp.clone();
                 async move {
-                    checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
+                    if !cx.plan_mode {
+                        checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
+                    }
                     if let Some(description) = args.description.filter(|d| !d.trim().is_empty()) {
                         cx.progress.send_text(description);
                     }
@@ -659,6 +665,7 @@ impl Plugin for CodingPlugin {
                 }
             })
             .mutating()
+            .runs_in_plan_mode()
             .permission(Permission::AskIfMutating)
             .trust(TrustLevel::UntrustedExternal)
             .timeout(call_limit + file_limit.unwrap_or_default())
