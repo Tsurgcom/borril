@@ -309,7 +309,8 @@ impl BorrilRuntime {
     ///
     /// ```
     /// use borril_providers::ScriptedProvider;
-    /// use borril_runtime::{AgentDef, BorrilRuntime, InstanceId};
+    /// use borril_kernel::InstanceId;
+    /// use borril_runtime::{AgentDef, BorrilRuntime};
     /// use std::sync::Arc;
     ///
     /// # tokio::runtime::Runtime::new().unwrap().block_on(async {

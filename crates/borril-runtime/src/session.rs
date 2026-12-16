@@ -612,7 +612,7 @@ impl Session {
     /// let SessionInput::Command(model) = session.submit("/model").await? else {
     ///     panic!("/model is a session command");
     /// };
-    /// assert_eq!(model.result["model"], "scripted/model");
+    /// assert_eq!(model.result["current"]["model"], "model");
     /// # Ok(())
     /// # }
     /// ```

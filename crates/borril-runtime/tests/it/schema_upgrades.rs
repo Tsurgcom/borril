@@ -174,7 +174,8 @@ async fn fixture_runtime(store: Arc<dyn BorrilStore>) -> BorrilRuntime {
                 .model("pa/m1")
                 .instructions("ASSISTANT")
                 .tools(["write_note"])
-                .subagents(["helper"]),
+                .subagents(["helper"])
+                .switchable_models(["pa/m2"]),
         )
         .agent(
             AgentDef::new("helper")
@@ -280,6 +281,12 @@ async fn the_upgraded_fixture_still_works(store: Arc<dyn BorrilStore>) {
     let bob_history = serde_json::to_string(&bob.history).unwrap();
     assert!(bob_history.contains("bob two"), "{bob_history}");
     assert!(!bob_history.contains("bob one"), "{bob_history}");
+    let bob_id = InstanceId::new("assistant", "bob");
+    assert!(!rt.model_status(&bob_id).await.unwrap().overridden);
+    let switched = rt.switch_model(&bob_id, "m2", None).await.unwrap();
+    assert_eq!(switched.previous.model, "m1");
+    let stored = rt.inspect(&bob_id).await.unwrap().unwrap();
+    assert_eq!(stored.model_override.unwrap().model, "m2");
 
     let carol = rt.session("busy", "carol");
     let reply = carol.run("after the upgrade").await.unwrap();
