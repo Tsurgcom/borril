@@ -54,8 +54,9 @@ def _env(**extra: str) -> dict[str, str]:
         k: v
         for k, v in os.environ.items()
         if not k.endswith("_API_KEY")
-        and k not in ("BORRIL_DB", "BORRILD_BIN", "BORRIL_MODEL")
+        and k not in ("BORRIL_DB", "BORRILD_BIN", "BORRIL_MODEL", "BORRIL_CONFIG")
     }
+    env["XDG_CONFIG_HOME"] = str(Path(tempfile.gettempdir()) / "borril-test-no-config")
     env["BORRILD_BIN"] = str(BORRILD_BIN)
     env["BORRIL_PYTHON"] = sys.executable
     env["NO_COLOR"] = "1"
@@ -173,11 +174,14 @@ class TestDoctor(unittest.TestCase):
                 "db",
                 "sandbox",
                 "agent_bash",
+                "agent",
                 "profile",
                 "checks",
                 "ok",
             },
         )
+        self.assertEqual(set(report["agent"]), {"config", "extensions"})
+        self.assertIsNone(report["agent"]["config"])
         self.assertTrue(report["ok"])
         self.assertEqual(report["profile"]["name"], "development")
         limits = {limit["key"]: limit for limit in report["profile"]["limits"]}
