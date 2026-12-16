@@ -752,6 +752,7 @@ mod tests {
             "GOOGLE_CREDENTIALS",
             "SENTRY_DSN",
             "BASIC_AUTH",
+            "AUTH",
             "apiKey",
             "accessToken",
             "client_secret",
@@ -775,6 +776,8 @@ mod tests {
             "PASSWORD_FILE",
             "GOOGLE_APPLICATION_CREDENTIALS_PATH",
             "AUTH_URL",
+            "KEYBOARD",
+            "MONKEY_ISLAND",
         ] {
             assert!(!secret_name(name), "{name}");
         }

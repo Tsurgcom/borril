@@ -451,7 +451,7 @@ impl ShellHooks {
         let code = ran
             .code
             .map_or_else(|| "a signal".to_string(), |c| c.to_string());
-        let detail = ran.stderr.trim();
+        let detail = borril_kernel::mask_text(ran.stderr.trim());
         (self.notices)(if detail.is_empty() {
             format!("⚠ hook {:?} exited with {code}", hook.command)
         } else {

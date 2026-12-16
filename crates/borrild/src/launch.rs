@@ -514,7 +514,7 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
     }
     let runtime = BorrilRuntime::with_telemetry_and_catalog(
         store,
-        OutputHygiene::default(),
+        OutputHygiene::from_env(),
         TelemetryExporter::new(tel_cfg),
         catalog.clone(),
     );

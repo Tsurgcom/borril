@@ -1620,6 +1620,7 @@ impl BorrilRuntime {
                 let instance = instance.clone();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
+                        let text = inner.hygiene.mask_str(&text);
                         let rt = BorrilRuntime { inner };
                         if let Err(e) = rt.notify(&instance, text).await {
                             tracing::warn!(instance_id = %instance.canonical(), "could not deliver a notice: {e}");

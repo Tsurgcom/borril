@@ -465,7 +465,10 @@ async fn a_search_of_the_whole_project_masks_env_files_and_skips_keys() {
     let (content, failed) = result(&a.provider.seen_requests(), "g");
     assert!(!failed, "{content}");
     assert!(content.contains("src/lib.rs"), "{content}");
-    assert!(content.contains(r#".env:2:API_KEY=\\\"***\\\""#), "{content}");
+    assert!(
+        content.contains(r#".env:2:API_KEY=\\\"***\\\""#),
+        "{content}"
+    );
     assert!(!content.contains("0123456789"), "{content}");
     assert!(content.contains("skipped_protected_files"), "{content}");
 }

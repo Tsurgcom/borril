@@ -1643,57 +1643,6 @@ fn env_set(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| !v.trim().is_empty())
 }
 
-fn secret_values() -> Vec<String> {
-    let mut secrets: Vec<String> = std::env::vars()
-        .filter(|(name, _)| is_secret_name(name))
-        .map(|(_, value)| value.trim().to_string())
-        .filter(|value| value.chars().count() >= 8)
-        .collect();
-    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    secrets.dedup();
-    secrets
-}
-
-fn is_secret_name(name: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "APIKEY",
-        "KEY",
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
-        "CREDENTIAL",
-        "CREDENTIALS",
-        "AUTH",
-    ];
-    let upper = name.to_ascii_uppercase();
-    let parts: Vec<&str> = upper.split('_').collect();
-    parts.iter().enumerate().any(|(i, part)| {
-        (*part == "API" && parts.get(i + 1) == Some(&"KEY"))
-            || (*part != "API" && WORDS.contains(part))
-    })
-}
-
-fn redact(value: Value, secrets: &[String]) -> Value {
-    match value {
-        Value::String(mut s) => {
-            for secret in secrets {
-                s = s.replace(secret.as_str(), "***");
-            }
-            Value::String(s)
-        }
-        Value::Array(items) => {
-            Value::Array(items.into_iter().map(|v| redact(v, secrets)).collect())
-        }
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, v)| (k, redact(v, secrets)))
-                .collect(),
-        ),
-        other => other,
-    }
-}
-
 fn db_problem(db: &str) -> Option<String> {
     if db == ":memory:" || db.contains("://") {
         return None;
@@ -2172,7 +2121,7 @@ async fn cmd_doctor(args: DoctorArgs) -> ExitCode {
     let (mut report, doctor) = doctor_report(&args).await;
     report["ok"] = json!(!doctor.failed());
     report["checks"] = Value::Array(doctor.checks);
-    let report = redact(report, &secret_values());
+    let report = borril_runtime::OutputHygiene::from_env().mask_value(report);
     if args.json {
         println!(
             "{}",
@@ -2226,7 +2175,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{chat_db, is_secret_name, redact};
+    use super::chat_db;
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -2263,37 +2212,17 @@ mod tests {
     }
 
     #[test]
-    fn secret_variables_are_recognised_by_name() {
-        for name in [
-            "ANTHROPIC_API_KEY",
-            "OPENAI_APIKEY",
-            "GITHUB_TOKEN",
-            "DB_PASSWORD",
-            "AUTH",
-        ] {
-            assert!(is_secret_name(name), "{name}");
-        }
-        for name in [
-            "KEYBOARD",
-            "MONKEY_ISLAND",
-            "PATH",
-            "TOKENIZERS_PARALLELISM",
-        ] {
-            assert!(!is_secret_name(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn redaction_hides_secret_values_everywhere() {
-        let secrets = vec!["sk-ant-very-secret".to_string()];
+    fn the_report_masks_credentials_from_the_environment() {
+        let hygiene = borril_runtime::OutputHygiene::default()
+            .with_env([("ANTHROPIC_API_KEY".into(), "sk-ant-very-secret".into())]);
         let report = json!({
             "a": "key sk-ant-very-secret leaked",
-            "b": ["sk-ant-very-secret"],
+            "b": ["sk-ant-very-secret", "ANTHROPIC_API_KEY=set"],
             "c": { "d": 3 },
         });
         assert_eq!(
-            redact(report, &secrets),
-            json!({ "a": "key *** leaked", "b": ["***"], "c": { "d": 3 } })
+            hygiene.mask_value(report),
+            json!({ "a": "key *** leaked", "b": ["***", "ANTHROPIC_API_KEY=set"], "c": { "d": 3 } })
         );
     }
 }

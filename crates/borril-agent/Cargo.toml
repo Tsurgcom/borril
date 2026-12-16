@@ -7,6 +7,7 @@ description = "The borril agent: a coding agent's prompt, tools, permission defa
 
 [dependencies]
 borril-runtime = { path = "../borril-runtime", version = "0.2.0" }
+borril-kernel = { path = "../borril-kernel", version = "0.2.0" }
 borril-plugins = { path = "../borril-plugins", version = "0.2.0", default-features = false }
 serde_json.workspace = true
 async-trait.workspace = true
@@ -15,7 +16,6 @@ toml.workspace = true
 tokio = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
-borril-kernel = { path = "../borril-kernel" }
 borril-providers = { path = "../borril-providers" }
 tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true

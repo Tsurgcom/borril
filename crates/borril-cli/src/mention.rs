@@ -26,6 +26,17 @@ const IMAGES: &[(&str, &str)] = &[
     ("webp", "image/webp"),
 ];
 
+fn masked(path: &Path, text: &str) -> String {
+    let env_file = path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(".env"));
+    if env_file {
+        borril_kernel::mask_secret_file(text)
+    } else {
+        borril_kernel::mask_text(text)
+    }
+}
+
 /// Wraps a mentioned file's contents for the model.
 pub fn file_part(path: &str, contents: &str) -> String {
     let path = path.replace('"', "'");
@@ -212,7 +223,7 @@ pub fn collect(line: &str, cwd: &Path) -> Mentions {
             },
             None => match String::from_utf8(bytes) {
                 Ok(text) => ContentPart::Text {
-                    text: file_part(shown, &text),
+                    text: file_part(shown, &masked(&path, &text)),
                 },
                 Err(_) => {
                     found
@@ -299,6 +310,20 @@ mod tests {
         assert_eq!(
             mentioned_path(&file_part("src/a.rs", "x")),
             Some("src/a.rs".into())
+        );
+        std::fs::write(dir.join(".env"), "db_password=abc\nPORT=1\n").unwrap();
+        std::fs::write(dir.join("cfg.sh"), "export GITHUB_TOKEN=x1y2z3\n").unwrap();
+        let found = collect("@.env @cfg.sh", &dir);
+        assert_eq!(
+            found.attachments,
+            [
+                ContentPart::Text {
+                    text: "<file path=\".env\">\ndb_password=***\nPORT=1\n\n</file>".into()
+                },
+                ContentPart::Text {
+                    text: "<file path=\"cfg.sh\">\nexport GITHUB_TOKEN=***\n\n</file>".into()
+                },
+            ]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
