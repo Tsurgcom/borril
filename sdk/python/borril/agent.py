@@ -47,6 +47,8 @@ from .types import (
     ProviderSpec,
     ReasoningEffort,
     ResumeDecision,
+    RuleScope,
+    ScopedRule,
     StreamMode,
 )
 
@@ -380,6 +382,91 @@ class Session:
     async def permission_mode(self) -> PermissionMode:
         """Returns the permission mode this session's next call is decided in."""
         return await self._agent.client.permission_mode(self.template_id, self.key)
+
+    async def add_permission_rule(
+        self, rule: str, *, scope: RuleScope = RuleScope.CONVERSATION
+    ) -> bool:
+        """Adds an allow, ask or deny rule on a tool and its argument.
+
+        See `BorrilClient.add_permission_rule` for the rule syntax and order.
+
+        Args:
+            rule: The rule, such as `bash(git status*)` or `read(~/.ssh/**)=deny`.
+            scope: `CONVERSATION` for this session, or `DEVELOPER` for every
+                session in the daemon.
+
+        Returns:
+            Whether the rule was new.
+
+        Raises:
+            BorrilRpcError: The rule or the scope doesn't parse.
+        """
+        return await self._agent.client.add_permission_rule(
+            self.template_id, self.key, rule, scope=scope
+        )
+
+    async def remove_permission_rule(
+        self, rule: str, *, scope: RuleScope = RuleScope.CONVERSATION
+    ) -> bool:
+        """Removes a permission rule and returns whether it was there.
+
+        Raises:
+            BorrilRpcError: The rule or the scope doesn't parse.
+        """
+        return await self._agent.client.remove_permission_rule(
+            self.template_id, self.key, rule, scope=scope
+        )
+
+    async def permission_rules(self) -> list[ScopedRule]:
+        """Returns the permission rules in effect, in the order they are tried."""
+        return await self._agent.client.permission_rules(self.template_id, self.key)
+
+    async def suggest_rule(self, suspended: Suspended) -> Optional[str]:
+        """Suggests the rule an "always allow" answer to an approval would add.
+
+        Args:
+            suspended: The suspension asking for approval.
+
+        Returns:
+            A rule such as `bash(git status*)=allow`, or `None` when the
+            suspension is not a tool approval or no rule describes the call
+            safely.
+        """
+        payload = suspended.payload if isinstance(suspended.payload, dict) else {}
+        tool_name = payload.get("tool_name")
+        if not isinstance(tool_name, str):
+            return None
+        return await self._agent.client.suggest_rule(
+            self.template_id, self.key, tool_name, payload.get("args")
+        )
+
+    async def approve_always(
+        self,
+        interaction_id: str,
+        rule: str,
+        *,
+        scope: RuleScope = RuleScope.CONVERSATION,
+        timeout: Optional[float] = None,
+    ) -> TurnReply:
+        """Adds `rule` and approves the pending call, so matching calls run
+        without asking from now on.
+
+        Args:
+            interaction_id: The approval to answer.
+            rule: The rule to add, usually from `suggest_rule`.
+            scope: Where the rule applies.
+            timeout: Seconds to wait for the next event before giving up.
+
+        Returns:
+            The reply of the resumed turn.
+
+        Raises:
+            BorrilRpcError: The rule doesn't parse or the approval is unknown.
+        """
+        await self.add_permission_rule(rule, scope=scope)
+        return await self.resume(
+            interaction_id, ResumeDecision.approve(), timeout=timeout
+        )
 
     async def clear_taint(self) -> None:
         """Clears this session's taint.

@@ -4,7 +4,7 @@ use crate::identity::Who;
 use crate::sanitize::{clean, clean_line, truncate};
 use crate::screen::{Line, Live, Screen, Tone};
 use crate::status::{Status, status_line};
-use borril_kernel::{PendingInteraction, ResumeDecision, TurnOutcome};
+use borril_kernel::{PendingInteraction, ResumeDecision, RuleScope, TurnOutcome};
 use borril_runtime::{
     AgentEvent, BorrilRuntime, CommandInfo, CommandKind, CommandOutcome, RuntimeError, Session,
     SessionInput, TurnStream,
@@ -88,8 +88,10 @@ pub struct UiOptions {
 pub enum Decision {
     /// Run the call once.
     Approve,
-    /// Run the call, and calls of this tool for the rest of the session.
-    ApproveForSession(String),
+    /// Run the call, and add the rule the runtime suggests for it to the conversation, such
+    /// as `bash(git status*)`, so matching calls run without asking. A call no rule describes
+    /// safely, such as a compound shell command, runs once.
+    ApproveAlways,
     /// Refuse, telling the model why.
     Reject(String),
 }
@@ -152,7 +154,7 @@ impl Approver for TerminalApprover {
         match word.to_lowercase().as_str() {
             "y" | "yes" => Ok(Decision::Approve),
             "a" | "always" => match tool_name(interaction) {
-                Some(name) => Ok(Decision::ApproveForSession(name)),
+                Some(_) => Ok(Decision::ApproveAlways),
                 None => Ok(Decision::Approve),
             },
             "n" | "no" => Ok(Decision::Reject(if rest.trim().is_empty() {
@@ -169,7 +171,7 @@ enum Job {
     Submit(Session, String),
     AfterTurn(BorrilRuntime, Session, String),
     Invoke(Session, String, Value),
-    Resume(Session, String, Decision),
+    Resume(Session, PendingInteraction, Decision),
 }
 
 enum Done {
@@ -208,16 +210,26 @@ async fn run_job(job: Job) -> Done {
         Job::Invoke(session, name, args) => {
             session.invoke_command(&name, args).await.map(Done::Command)
         }
-        Job::Resume(session, interaction_id, decision) => {
+        Job::Resume(session, interaction, decision) => {
+            let interaction_id = interaction.interaction_id.clone();
             let stream = match decision {
                 Decision::Approve => {
                     session
                         .resume(interaction_id, ResumeDecision::Approve)
                         .await
                 }
-                Decision::ApproveForSession(tool) => {
-                    session.approve_for_session(interaction_id, tool).await
-                }
+                Decision::ApproveAlways => match session.suggested_rule(&interaction).await {
+                    Some(rule) => {
+                        session
+                            .approve_with_rule(interaction_id, RuleScope::Conversation, rule)
+                            .await
+                    }
+                    None => {
+                        session
+                            .resume(interaction_id, ResumeDecision::Approve)
+                            .await
+                    }
+                },
                 Decision::Reject(reason) => session.reject(interaction_id, reason).await,
             };
             stream.map(Done::Turn)
@@ -772,11 +784,7 @@ impl<W: Write> Ui<W> {
                     Ok(decision) => {
                         self.mode = Mode::Normal;
                         if let Some(session) = self.session.clone() {
-                            self.queue_job(Job::Resume(
-                                session,
-                                interaction.interaction_id.clone(),
-                                decision,
-                            ));
+                            self.queue_job(Job::Resume(session, interaction.clone(), decision));
                         }
                     }
                     Err(hint) => self.say(hint, Tone::Notice),

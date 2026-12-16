@@ -71,6 +71,34 @@ class PermissionMode(str, Enum):
     ALLOW_ALL = "allow_all"
 
 
+class RuleScope(str, Enum):
+    """Where a permission rule applies.
+
+    Attributes:
+        CONVERSATION: One session, until the daemon stops or the session is
+            deleted.
+        DEVELOPER: Every session in the daemon, after the session's own
+            rules. The config file's `[permissions]` table starts it. Held
+            in memory, never stored.
+    """
+
+    CONVERSATION = "conversation"
+    DEVELOPER = "developer"
+
+
+@dataclass(frozen=True)
+class ScopedRule:
+    """A permission rule in effect, with the scope it comes from.
+
+    Attributes:
+        scope: Where the rule applies.
+        rule: The rule in canonical form, such as `bash(git status*)=allow`.
+    """
+
+    scope: RuleScope
+    rule: str
+
+
 class StreamMode(str, Enum):
     LIVE_TEXT = "LiveText"
     BUFFERED_GATED = "BufferedGated"

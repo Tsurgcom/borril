@@ -7,10 +7,13 @@ from test_tools_and_skills import text_reply, tool_use
 
 from borril import (
     Agent,
+    BorrilSuspendedError,
     Concurrency,
     Permission,
     PermissionMode,
     ProviderSpec,
+    RuleScope,
+    ScopedRule,
     ToolJudged,
     Trust,
     parse_wire_event,
@@ -142,3 +145,87 @@ class TestPermissionModesAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPermissionRulesAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
+    async def test_the_host_adds_rules_and_always_allow_keeps_one(self) -> None:
+        mock_llm = MockSseServer(
+            [
+                tool_use("toolu_w1", "write_note", {"text": "one"}),
+                text_reply("First."),
+                tool_use("toolu_w2", "write_note", {"text": "two"}),
+                text_reply("Second."),
+                tool_use("toolu_e1", "erase_notes", {}),
+                text_reply("Refused."),
+            ]
+        )
+        await mock_llm.start()
+        writes: list[str] = []
+
+        @tool(concurrency=Concurrency.EXCLUSIVE, permission="ask")
+        def write_note(text: str) -> str:
+            """Write a note."""
+            writes.append(text)
+            return "written"
+
+        @tool(concurrency=Concurrency.EXCLUSIVE)
+        def erase_notes() -> str:
+            """Erase every note."""
+            writes.clear()
+            return "erased"
+
+        try:
+            async with Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                tools=[write_note, erase_notes],
+                provider=ProviderSpec(
+                    id="anthropic_mock",
+                    kind="anthropic",
+                    base_url=mock_llm.base_url,
+                    api_key="sk-mock",
+                ),
+                permission_mode=PermissionMode.ALLOW_ALL,
+                borrild_bin=BORRILD_BIN,
+            ) as agent:
+                session = agent.session("user-1")
+                self.assertTrue(
+                    await session.add_permission_rule(
+                        "erase_notes=deny", scope=RuleScope.DEVELOPER
+                    )
+                )
+                self.assertTrue(await session.add_permission_rule("write_note=ask"))
+                self.assertEqual(
+                    await session.permission_rules(),
+                    [
+                        ScopedRule(RuleScope.CONVERSATION, "write_note=ask"),
+                        ScopedRule(RuleScope.DEVELOPER, "erase_notes=deny"),
+                    ],
+                )
+                with self.assertRaises(Exception):
+                    await session.add_permission_rule(
+                        "bash(", scope=RuleScope.DEVELOPER
+                    )
+
+                with self.assertRaises(BorrilSuspendedError) as asked:
+                    await session.run("Write one.")
+                pending = asked.exception.suspended
+                suggested = await session.suggest_rule(pending)
+                self.assertEqual(suggested, "write_note=allow")
+                self.assertTrue(await session.remove_permission_rule("write_note=ask"))
+                reply = await session.approve_always(pending.interaction_id, suggested)
+                self.assertEqual(reply.text, "First.")
+                second = await session.run("Write two.")
+                self.assertEqual(second.text, "Second.")
+                self.assertEqual(writes, ["one", "two"])
+
+                refused = await session.run("Erase them.")
+                self.assertEqual(refused.text, "Refused.")
+                self.assertEqual(writes, ["one", "two"])
+
+                other = agent.session("user-2")
+                self.assertEqual(
+                    await other.permission_rules(),
+                    [ScopedRule(RuleScope.DEVELOPER, "erase_notes=deny")],
+                )
+        finally:
+            await mock_llm.stop()

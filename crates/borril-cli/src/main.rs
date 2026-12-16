@@ -886,6 +886,19 @@ async fn agents_history(args: HistoryArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn config_rules(
+    file: Option<&borril_runtime::ConfigFile>,
+    profile: borril_runtime::Profile,
+) -> Vec<String> {
+    file.map(|f| {
+        f.permission_rules(profile)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 async fn cmd_agents(command: AgentsCommand) -> ExitCode {
     let result = match command {
         AgentsCommand::List(args) => agents_list(args).await,
@@ -1145,6 +1158,7 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
             "source": prepared.profile_source,
             "config_file": prepared.config_file.as_ref().map(|f| f.path.display().to_string()),
             "limits": doctor_limits(&prepared.limits),
+            "permissions": config_rules(prepared.config_file.as_ref(), prepared.profile),
         }),
         Err(e) => {
             doctor.check("fail", "config", e);
@@ -1318,6 +1332,16 @@ fn format_doctor(report: &Value) -> String {
                 text(&l["value"]),
                 text(&l["source"])
             ));
+        }
+    }
+    if let Some(rules) = profile["permissions"].as_array() {
+        lines.push(String::new());
+        lines.push(format!("permission rules ({})", text(&profile["name"])));
+        if rules.is_empty() {
+            lines.push("  none in the config file".into());
+        }
+        for rule in rules {
+            lines.push(format!("  {}", text(rule)));
         }
     }
     if let Some(providers) = report["providers"].as_array() {

@@ -9,9 +9,9 @@ use crate::wire::{
 };
 use borril_kernel::{
     ActiveHours, BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart, CoreProfileSchema,
-    DenialSource, HostEvent, InstanceId, Limit, ModelPolicy, ModelRef, PortSpec, ProactiveSettings,
-    ReasoningEffort, ResumeDecision, SkillSummary, StreamMode, TemplateSpec, TimeSettings,
-    ToolSpec, TrustLevel, TurnOutcome,
+    DenialSource, HostEvent, InstanceId, Limit, ModelPolicy, ModelRef, PermissionRule, PortSpec,
+    ProactiveSettings, ReasoningEffort, ResumeDecision, RuleScope, SkillSummary, StreamMode,
+    TemplateSpec, TimeSettings, ToolSpec, TrustLevel, TurnOutcome,
 };
 use borril_providers::{
     AnthropicConfig, AnthropicMessagesProvider, ModelPricing, ModelProvider, OpenAiCompatConfig,
@@ -1012,6 +1012,12 @@ async fn handle_request(
         "instance.set_permission_mode" => (handle_set_permission_mode(state, params).await, None),
         "instance.permission_mode" => (handle_permission_mode(state, params).await, None),
         "instance.clear_taint" => (handle_clear_taint(state, params).await, None),
+        "instance.add_permission_rule" => (handle_add_permission_rule(state, params).await, None),
+        "instance.remove_permission_rule" => {
+            (handle_remove_permission_rule(state, params).await, None)
+        }
+        "instance.permission_rules" => (handle_permission_rules(state, params).await, None),
+        "instance.suggest_rule" => (handle_suggest_rule(state, params).await, None),
         "template.set_permission_mode" => (
             handle_set_template_permission_mode(state, params).await,
             None,
@@ -3317,6 +3323,82 @@ async fn handle_clear_taint(state: &DaemonState, params: Value) -> Result<Value,
         .await
         .map_err(permission_rpc_error)?;
     Ok(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct PermissionRuleParams {
+    template_id: String,
+    key: String,
+    scope: RuleScope,
+    rule: String,
+}
+
+impl PermissionRuleParams {
+    fn parse(params: Value) -> Result<(InstanceId, RuleScope, PermissionRule), RpcError> {
+        let p: Self =
+            serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+        let id = schedule_instance(&p.template_id, &p.key)?;
+        let rule = p.rule.parse().map_err(RpcError::invalid_params)?;
+        Ok((id, p.scope, rule))
+    }
+}
+
+async fn handle_add_permission_rule(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let (id, scope, rule) = PermissionRuleParams::parse(params)?;
+    let shown = rule.to_string();
+    let added = state
+        .runtime
+        .add_permission_rule(&id, scope, rule)
+        .await
+        .map_err(permission_rpc_error)?;
+    Ok(json!({ "ok": true, "added": added, "rule": shown }))
+}
+
+async fn handle_remove_permission_rule(
+    state: &DaemonState,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let (id, scope, rule) = PermissionRuleParams::parse(params)?;
+    let removed = state
+        .runtime
+        .remove_permission_rule(&id, scope, &rule)
+        .await
+        .map_err(permission_rpc_error)?;
+    Ok(json!({ "ok": true, "removed": removed }))
+}
+
+async fn handle_permission_rules(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let id = InstanceKeyParams::parse(params)?;
+    let rules = state
+        .runtime
+        .permission_rules(&id)
+        .await
+        .map_err(permission_rpc_error)?;
+    Ok(json!({ "rules": rules }))
+}
+
+#[derive(Deserialize)]
+struct SuggestRuleParams {
+    template_id: String,
+    key: String,
+    tool_name: String,
+    #[serde(default)]
+    args: Value,
+}
+
+async fn handle_suggest_rule(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: SuggestRuleParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = schedule_instance(&p.template_id, &p.key)?;
+    let interaction = borril_kernel::PendingInteraction {
+        interaction_id: String::new(),
+        kind: "tool_approval".into(),
+        prompt: String::new(),
+        payload: json!({ "tool_name": p.tool_name, "args": p.args }),
+        on_steer: borril_kernel::OnSteerPolicy::Keep,
+    };
+    let rule = state.runtime.suggested_rule(&id, &interaction).await;
+    Ok(json!({ "rule": rule }))
 }
 
 #[derive(Deserialize)]

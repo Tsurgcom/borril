@@ -45,6 +45,8 @@ from .types import (
     ProviderSpec,
     ReasoningEffort,
     ResumeDecision,
+    RuleScope,
+    ScopedRule,
     StreamMode,
     SuspendResult,
     Template,
@@ -2368,6 +2370,127 @@ class BorrilClient:
                 "judge_model": judge_model,
             },
         )
+
+    async def add_permission_rule(
+        self,
+        template_id: str,
+        key: str,
+        rule: str,
+        *,
+        scope: RuleScope = RuleScope.CONVERSATION,
+    ) -> bool:
+        """Adds an allow, ask or deny rule on a tool and its argument.
+
+        A rule is `TOOL` or `TOOL(PATTERN)`, optionally followed by
+        `=allow` (the default), `=ask` or `=deny`, such as
+        `bash(git status*)`, `edit(src/**)` or `read(~/.ssh/**)=deny`. A deny
+        rule wins wherever it is; otherwise the first rule that matches a
+        call decides it, trying the conversation's rules and then the
+        developer's. Rules are held in memory, never stored. Only the host adds rules; nothing the model, a tool or a
+        message sends can.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+            rule: The rule.
+            scope: `CONVERSATION` for this session, or `DEVELOPER` for every
+                session in the daemon.
+
+        Returns:
+            Whether the rule was new.
+
+        Raises:
+            BorrilRpcError: The rule or the scope doesn't parse.
+        """
+        res = await self._rpc(
+            "instance.add_permission_rule",
+            {
+                "template_id": template_id,
+                "key": key,
+                "scope": RuleScope(scope).value,
+                "rule": rule,
+            },
+        )
+        return bool(res["added"])
+
+    async def remove_permission_rule(
+        self,
+        template_id: str,
+        key: str,
+        rule: str,
+        *,
+        scope: RuleScope = RuleScope.CONVERSATION,
+    ) -> bool:
+        """Removes a permission rule.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+            rule: The rule, as added.
+            scope: Where it was added.
+
+        Returns:
+            Whether the rule was there.
+
+        Raises:
+            BorrilRpcError: The rule or the scope doesn't parse.
+        """
+        res = await self._rpc(
+            "instance.remove_permission_rule",
+            {
+                "template_id": template_id,
+                "key": key,
+                "scope": RuleScope(scope).value,
+                "rule": rule,
+            },
+        )
+        return bool(res["removed"])
+
+    async def permission_rules(self, template_id: str, key: str) -> list[ScopedRule]:
+        """Returns the permission rules in effect for a session, in the order
+        they are tried.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+
+        Returns:
+            The conversation's rules, then the developer's.
+        """
+        res = await self._rpc(
+            "instance.permission_rules", {"template_id": template_id, "key": key}
+        )
+        return [
+            ScopedRule(scope=RuleScope(r["scope"]), rule=str(r["rule"]))
+            for r in res["rules"]
+        ]
+
+    async def suggest_rule(
+        self, template_id: str, key: str, tool_name: str, args: Any
+    ) -> Optional[str]:
+        """Suggests the rule an "always allow" answer to an approval would add.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+            tool_name: The tool the approval is for.
+            args: The call's arguments.
+
+        Returns:
+            A rule such as `bash(git status*)=allow`, or `None` for a shell
+            command with several parts or one no prefix rule describes safely.
+        """
+        res = await self._rpc(
+            "instance.suggest_rule",
+            {
+                "template_id": template_id,
+                "key": key,
+                "tool_name": tool_name,
+                "args": args,
+            },
+        )
+        rule = res.get("rule")
+        return None if rule is None else str(rule)
 
     async def clear_taint(self, template_id: str, key: str) -> None:
         """Clears a session's taint.
