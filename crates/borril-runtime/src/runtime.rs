@@ -100,7 +100,6 @@ pub(crate) const RESERVED_TOOL_NAMES: &[&str] = &[
     "spawn_subagent",
     "read_artifact",
     "recall_vault",
-    crate::search::WEB_SEARCH_TOOL,
     crate::schedules::SCHEDULE_WAKEUP_TOOL,
     crate::schedules::LIST_SCHEDULES_TOOL,
     crate::schedules::CANCEL_SCHEDULE_TOOL,
@@ -1849,19 +1848,16 @@ impl BorrilRuntime {
             .resolve_model(Some(&model.provider), &model.model)
             .capabilities
             .web_search;
+        let backend = self.inner.search_backend.read().await.clone();
         if native && let Some(provider) = self.inner.get_provider(&model.provider).await {
             return Some(crate::search::WebSearchHandler::Native {
                 provider,
                 model: model.clone(),
                 pricing: self.inner.pricing.clone(),
+                fallback: backend,
             });
         }
-        self.inner
-            .search_backend
-            .read()
-            .await
-            .clone()
-            .map(crate::search::WebSearchHandler::Backend)
+        backend.map(crate::search::WebSearchHandler::Backend)
     }
 
     pub async fn register_template(&self, template: TemplateSpec) -> Result<(), RuntimeError> {
@@ -1980,6 +1976,14 @@ impl BorrilRuntime {
             .tools
             .iter()
             .any(|t| t.name == crate::search::WEB_SEARCH_TOOL)
+            && !builtins.contains_key(crate::search::WEB_SEARCH_TOOL)
+            && !self
+                .inner
+                .tools
+                .read()
+                .await
+                .handlers
+                .contains_key(crate::search::WEB_SEARCH_TOOL)
         {
             match self
                 .web_search_handler(&template.model_policy.primary)

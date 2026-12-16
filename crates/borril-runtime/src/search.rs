@@ -117,8 +117,23 @@ pub(crate) enum WebSearchHandler {
         provider: Arc<dyn ModelProvider>,
         model: ModelRef,
         pricing: Arc<PricingRegistry>,
+        fallback: Option<Arc<dyn SearchBackend>>,
     },
     Backend(Arc<dyn SearchBackend>),
+}
+
+async fn run_backend(
+    backend: &dyn SearchBackend,
+    query: &SearchQuery,
+    cancel: CancellationToken,
+) -> ToolExecutionOutcome {
+    match backend.search(query, cancel).await {
+        Ok(results) => ok(json!({
+            "query": query.query,
+            "results": results.hits,
+        })),
+        Err(message) => error(format!("the search failed: {message}")),
+    }
 }
 
 fn parse_query(args: &Value) -> Result<SearchQuery, String> {
@@ -188,17 +203,14 @@ impl ToolHandler for WebSearchHandler {
             Err(message) => return error(message),
         };
         match self {
-            Self::Backend(backend) => match backend.search(&query, ctx.cancel.clone()).await {
-                Ok(results) => ok(json!({
-                    "query": query.query,
-                    "results": results.hits,
-                })),
-                Err(message) => error(format!("the search failed: {message}")),
-            },
+            Self::Backend(backend) => {
+                run_backend(backend.as_ref(), &query, ctx.cancel.clone()).await
+            }
             Self::Native {
                 provider,
                 model,
                 pricing,
+                fallback,
             } => {
                 let gate = SpendGate {
                     budget: ctx.tree_budget.clone(),
@@ -235,6 +247,7 @@ impl ToolHandler for WebSearchHandler {
                 };
                 match provider.web_search(request, ctx.cancel.clone()).await {
                     Ok(found) => {
+                        let empty = found.answer.trim().is_empty();
                         let tokens = pricing.calculate(&model.provider, &model.model, &found.usage);
                         let searches = u64::from(found.searches) * NATIVE_SEARCH_MICRODOLLARS;
                         held.settle(
@@ -242,12 +255,27 @@ impl ToolHandler for WebSearchHandler {
                                 .unwrap_or(0)
                                 .saturating_add(searches),
                         );
+                        if empty {
+                            return error("the search returned no answer; try a narrower query");
+                        }
                         let sources: Vec<SearchSource> = found.sources;
                         ok(json!({
                             "query": query.query,
                             "answer": found.answer,
                             "sources": sources,
                         }))
+                    }
+                    Err(borril_providers::ProviderError::InvalidRequest { detail })
+                        if fallback.is_some() =>
+                    {
+                        held.release();
+                        tracing::warn!(
+                            model = %model.model,
+                            %detail,
+                            "the provider refused a web search; the search backend runs it"
+                        );
+                        let backend = fallback.as_ref().expect("checked above");
+                        run_backend(backend.as_ref(), &query, ctx.cancel.clone()).await
                     }
                     Err(err) => {
                         if matches!(
