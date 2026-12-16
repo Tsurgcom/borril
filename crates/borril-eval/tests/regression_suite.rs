@@ -2444,7 +2444,7 @@ async fn run_case_27_neg_poison_pill_crash_loop_dead_letter() -> CaseReport {
 
         let next_boot = format!("boot-{}", cycle + 1);
         let reaped = store
-            .reap_orphaned_leases(&next_boot, base_ts + 35_000)
+            .reap_orphaned_leases(&next_boot, base_ts + 35_000, false)
             .await
             .unwrap();
         assert_eq!(reaped, vec![id.canonical()]);
