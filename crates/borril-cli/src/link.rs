@@ -64,14 +64,17 @@ impl Backend {
     pub fn session(&self, template_id: &str, user: String) -> Link {
         match self {
             Self::Local(rt) => {
-                let session = rt.session(template_id, user);
+                let label = terminal_label(&user);
+                let session = rt.session(template_id, user).with_label(label.clone());
                 Link {
                     id: session.instance_id().clone(),
+                    label,
                     inner: Inner::Local(rt.clone(), session),
                 }
             }
             Self::Remote(remote) => Link {
                 id: InstanceId::new(template_id, user),
+                label: remote.label.clone(),
                 inner: Inner::Remote(remote.clone()),
             },
         }
@@ -90,6 +93,7 @@ impl Backend {
 #[derive(Clone)]
 pub struct Link {
     id: InstanceId,
+    label: String,
     inner: Inner,
 }
 
@@ -107,6 +111,11 @@ impl Link {
     /// The conversation's instance.
     pub fn instance_id(&self) -> &InstanceId {
         &self.id
+    }
+
+    /// The name other terminals see when this one answers a question.
+    pub fn label(&self) -> &str {
+        &self.label
     }
 
     /// Every event of the conversation from now on, whatever started it.
@@ -529,11 +538,6 @@ impl Remote {
     /// Cancelled when the attached process goes away.
     pub fn gone(&self) -> CancellationToken {
         self.gone.clone()
-    }
-
-    /// The name other terminals see when this one answers a question.
-    pub fn label(&self) -> &str {
-        &self.label
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {

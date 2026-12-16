@@ -1166,10 +1166,7 @@ impl<W: Write> Ui<W> {
     }
 
     fn own_label(&self) -> Option<&str> {
-        self.backend
-            .as_ref()
-            .and_then(Backend::remote)
-            .map(|r| r.label())
+        self.session.as_ref().map(Link::label)
     }
 
     async fn render(&mut self, event: AgentEvent) {

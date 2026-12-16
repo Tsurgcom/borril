@@ -374,6 +374,8 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
             text_reply("Hello from A."),
             tool_use("c1", "wipe", {"target": "cache"}),
             text_reply("Wiped."),
+            tool_use("c2", "wipe", {"target": "logs"}),
+            text_reply("Wiped the logs."),
             text_reply("Still here."),
         ]
         path = self.write_agent()
@@ -402,9 +404,17 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         b.send("y\r")
         await b.expect("Wiped.")
         await a.expect("approved by")
-        await a.expect("Wiped.")
+        await a.idle("Wiped.")
+        await b.idle("Wiped.")
+
+        b.send("and the logs\r")
+        await a.expect("approve?", after="Wiped.")
+        await b.expect("approve?", after="and the logs")
         a.send("y\r")
-        await a.expect("session $", after="Wiped.")
+        await b.expect("approved by", after="and the logs")
+        await a.idle("Wiped the logs.")
+        await b.idle("Wiped the logs.")
+        self.assertNotIn("approved by", a.text().split("Wiped.")[-1])
 
         a.send("/exit\r")
         self.assertEqual(a.wait(), 0)
@@ -413,7 +423,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await b.expect("Still here.")
         b.send("/exit\r")
         self.assertEqual(b.wait(), 0)
-        self.assertEqual(len(self.mock.seen_bodies), 4)
+        self.assertEqual(len(self.mock.seen_bodies), 6)
 
     async def test_an_attached_repl_takes_over_a_turn_its_owner_left(self) -> None:
         self.mock._responses[:] = [
