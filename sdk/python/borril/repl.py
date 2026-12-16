@@ -86,6 +86,15 @@ def _add_cost(total: Cost, extra: Optional[Cost]) -> Cost:
 
 
 class Repl:
+    """An interactive terminal loop that talks to an `Agent` in one session.
+
+    `run` prints a banner, reads messages, streams each reply with
+    `TerminalPrinter`, and handles slash commands such as `/model`, `/history`,
+    `/undo` and `/redo`. When a turn suspends for approval, the REPL asks on
+    the terminal whether to approve, reject or edit the tool arguments. It
+    tracks cumulative usage, cost and turn count across the session.
+    """
+
     def __init__(
         self,
         agent: "Agent",
@@ -97,6 +106,19 @@ class Repl:
         out: Optional[TextIO] = None,
         input_fn: Callable[[str], str] = input,
     ) -> None:
+        """Creates a REPL for an agent and opens its session.
+
+        Args:
+            agent: The agent to send turns to.
+            session: Session key to use. Defaults to a fresh random key, so the
+                REPL starts a new conversation each time.
+            reasoning: Whether to stream the model's reasoning summaries.
+            tools: Whether to show tool calls and their results.
+            usage: Whether to show token usage and cost after each turn.
+            out: Text stream to write output to. Defaults to standard output.
+            input_fn: Callable that takes a prompt and returns one input line.
+                Defaults to the built-in `input`.
+        """
         self.agent = agent
         self.session: "Session" = agent.session(session or self._fresh_key())
         self.printer = TerminalPrinter(
@@ -144,12 +166,29 @@ class Repl:
             return "\n".join(lines)
 
     def banner(self) -> None:
+        """Writes the startup banner to the REPL's output.
+
+        The banner shows the agent's model, the session key, the names of the
+        agent's tools, and the keyboard shortcuts for help, interrupting and
+        exiting.
+        """
         tools = ", ".join(t.name for t in self.agent.tools) or "none"
         self._say(f"borril · {self.agent.model} · session {self.session.key}", _BOLD)
         self._say(f"tools: {tools}", _DIM)
         self._say("/help for commands · Ctrl-C interrupts · Ctrl-D exits", _DIM)
 
     async def run(self) -> None:
+        """Runs the interactive loop until the user exits.
+
+        Prints the banner, then reads messages and runs them through `send`.
+        Lines starting with `/` run REPL commands instead. A line ending in
+        `\\` continues on the next line. The loop ends on `/exit`, `/quit`,
+        Ctrl-D or end of input. Ctrl-C during a running turn interrupts it.
+
+        Raises:
+            BorrilRpcError: A command's daemon request failed, such as
+                fetching history.
+        """
         with contextlib.suppress(ImportError):
             importlib.import_module("readline")
         self.banner()
@@ -297,6 +336,26 @@ class Repl:
         print_history(self.printer, entries)
 
     async def send(self, message: Any) -> Optional[TurnReply]:
+        """Sends a message in the current session and streams the turn.
+
+        If the turn suspends for approval, prompts on the terminal for a
+        decision and resumes the turn until it finishes, fails or the user
+        rejects it.
+
+        Args:
+            message: Message content passed to `Session.stream`, such as text
+                or a list of content parts.
+
+        Returns:
+            The completed turn's reply, or `None` when the turn failed,
+            was interrupted, or was rejected at an approval prompt. Failed
+            and interrupted turns still count toward the REPL's usage totals.
+
+        Raises:
+            Exception: Any error from streaming or resuming the turn that is
+                not a turn failure, cancellation or suspension, such as a
+                `BorrilRpcError`.
+        """
         session = self.session
         outcome = await self._turn(lambda: session.stream(message))
         while isinstance(outcome, Suspended):

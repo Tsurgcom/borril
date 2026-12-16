@@ -37,6 +37,20 @@ class Profile(str, Enum):
 
 
 def limit_to_wire(name: str, value: Any, *, minimum: int = 0) -> Any:
+    """Validates an integer limit and converts it to its wire form.
+
+    Args:
+        name: Parameter name used in error messages.
+        value: An integer, `UNLIMITED`, or `None`.
+        minimum: Smallest accepted integer value.
+
+    Returns:
+        The integer, `"unlimited"`, or `None`.
+
+    Raises:
+        TypeError: The value is not an int, `UNLIMITED`, or `None`.
+        ValueError: The integer is below `minimum`.
+    """
     if value is None:
         return None
     if isinstance(value, Unlimited):
@@ -49,6 +63,19 @@ def limit_to_wire(name: str, value: Any, *, minimum: int = 0) -> Any:
 
 
 def fraction_to_wire(name: str, value: Any) -> Any:
+    """Converts a fraction from 0 to 1 to wire permille, or `None`.
+
+    Args:
+        name: Parameter name used in error messages.
+        value: A fraction between 0 and 1 inclusive, or `None`.
+
+    Returns:
+        The value in thousandths as an integer, or `None`.
+
+    Raises:
+        TypeError: The value is not a number or `None`.
+        ValueError: The value is outside 0 through 1.
+    """
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -59,18 +86,56 @@ def fraction_to_wire(name: str, value: Any) -> Any:
 
 
 def allowance_to_wire(name: str, value: Any) -> Any:
+    """Converts a dollar allowance to microdollars, rejecting `UNLIMITED`.
+
+    Args:
+        name: Parameter name used in error messages.
+        value: A non-negative number of dollars, or `None`.
+
+    Returns:
+        The amount in microdollars as an integer, or `None`.
+
+    Raises:
+        TypeError: The value is `UNLIMITED` or not a number or `None`.
+        ValueError: The value is negative or not finite.
+    """
     if isinstance(value, Unlimited):
         raise TypeError(f"{name} must be a number of dollars or None, not UNLIMITED")
     return usd_to_wire(name, value)
 
 
 def steps_to_wire(name: str, value: Any) -> Any:
+    """Converts a step limit to the wire, rejecting `UNLIMITED`.
+
+    Args:
+        name: Parameter name used in error messages.
+        value: A non-negative integer, or `None`.
+
+    Returns:
+        The integer, or `None`.
+
+    Raises:
+        TypeError: The value is `UNLIMITED` or not an int or `None`.
+        ValueError: The integer is negative.
+    """
     if isinstance(value, Unlimited):
         raise TypeError(f"{name} must be an int or None, not UNLIMITED")
     return limit_to_wire(name, value)
 
 
 def switch_to_wire(name: str, value: Any) -> Any:
+    """Validates an optional boolean switch for the wire.
+
+    Args:
+        name: Parameter name used in error messages.
+        value: `True`, `False`, or `None`.
+
+    Returns:
+        The value unchanged.
+
+    Raises:
+        TypeError: The value is not a bool or `None`.
+    """
     if value is None or isinstance(value, bool):
         return value
     raise TypeError(f"{name} must be True, False or None")
@@ -79,6 +144,17 @@ def switch_to_wire(name: str, value: Any) -> Any:
 def wrap_up_to_wire(
     warning_at: Any, allowance_usd: Any, steps: Any, notice_amounts: Any
 ) -> dict[str, Any]:
+    """Builds the wire fields for the wrap-up settings.
+
+    Args:
+        warning_at: Fraction of the budget at which to warn, from 0 to 1.
+        allowance_usd: Dollar allowance for continuing after the budget, or `None`.
+        steps: Number of wrap-up steps, or `None`.
+        notice_amounts: Whether to append amounts to notices, or `None`.
+
+    Returns:
+        Wire field names mapped to their validated values.
+    """
     return {
         "wrap_up_warning_permille": fraction_to_wire("wrap_up_warning_at", warning_at),
         "wrap_up_allowance_microdollars": allowance_to_wire(
@@ -92,6 +168,19 @@ def wrap_up_to_wire(
 
 
 def usd_to_wire(name: str, value: Any) -> Any:
+    """Converts a dollar amount to wire microdollars, or `UNLIMITED` to `"unlimited"`.
+
+    Args:
+        name: Parameter name used in error messages.
+        value: A non-negative number of dollars, `UNLIMITED`, or `None`.
+
+    Returns:
+        The amount in microdollars as an integer, `"unlimited"`, or `None`.
+
+    Raises:
+        TypeError: The value is not a number, `UNLIMITED`, or `None`.
+        ValueError: The value is negative or not finite.
+    """
     if value is None:
         return None
     if isinstance(value, Unlimited):

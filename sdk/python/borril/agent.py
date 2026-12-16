@@ -85,6 +85,16 @@ async def _collect(
 
 
 class TurnStream:
+    """An async iterator of `AgentEvent`s for one turn.
+
+    Returned by `Session.stream`, `Agent.stream`, `submit_stream`,
+    `resume_stream` and `edit_stream`. The turn starts when iteration starts;
+    use it with `async for event in stream:` or, to guarantee cleanup,
+    `async with stream:`. It ends after a terminal event (`TurnCompleted`,
+    `TurnFailed` or `Suspended`). While the turn runs, use `steer` to add a
+    message, `cancel` to stop it, or `aclose` to stop reading and cancel it.
+    """
+
     def __init__(
         self,
         client: BorrilClient,
@@ -217,10 +227,24 @@ class TurnStream:
             self._slot = None
 
     async def steer(self, content: str) -> dict[str, Any]:
+        """Adds a message to the running turn of this stream.
 
+        Args:
+            content: Text to add for the model.
+
+        Returns:
+            `{"applied": True, ...}` when the model will read it in this turn,
+            or `{"applied": False, ...}` when the turn cannot take it.
+        """
         return await self._client.steer(self._instance_id, content)
 
     async def cancel(self, *, scope: str = "turn") -> None:
+        """Cancels this stream's turn.
+
+        Args:
+            scope: `"turn"` cancels this turn; `"tree"` also cancels subagents
+                it spawned.
+        """
 
         if self._cancelled or self._terminal_seen:
             return
@@ -232,6 +256,7 @@ class TurnStream:
                 pass
 
     async def aclose(self) -> None:
+        """Closes the stream, cancelling the turn if it has not finished."""
 
         if self._closed:
             return
@@ -318,6 +343,19 @@ class TurnStream:
 
 
 class Session:
+    """One durable conversation with an `Agent`.
+
+    Obtain a session with `Agent.session(key)`. The same key always reopens
+    the same stored conversation, including its history, pending interactions,
+    schedules and subagents. Use `run` for one turn's final reply, `stream`
+    for live events, or `print` to render a turn in the terminal.
+
+    Attributes:
+        key: Session key, such as a user id.
+        template_id: Agent template the session belongs to.
+        instance_id: `template_id:key`, the daemon's identifier for it.
+    """
+
     def __init__(
         self,
         agent: "Agent",
@@ -427,7 +465,7 @@ class Session:
 
         Returns:
             A rule such as `bash(git status*)=allow`, or `None` when the
-            suspension is not a tool approval or no rule describes the call
+            suspension names no tool or the daemon cannot describe the call
             safely.
         """
         payload = suspended.payload if isinstance(suspended.payload, dict) else {}
@@ -567,8 +605,8 @@ class Session:
             BorrilConfirmationRequired: The switch waits for a person to
                 confirm it; show its `dialog` and call again with `confirm`.
             BorrilRpcError: The agent does not allow the model or effort, the
-                session is waiting on an approval, or the person chose to keep
-                the current model.
+                session is suspended on an interaction, or the person chose to
+                keep the current model.
         """
         return await self._agent.client.switch_model(
             self.template_id, self.key, model, effort, confirm=confirm
@@ -584,7 +622,9 @@ class Session:
             The switch, as `switch_model` returns it.
 
         Raises:
-            BorrilRpcError: The model does not support the effort.
+            BorrilRpcError: The model does not support the effort, the agent
+                sets its port's effort itself, or the session is suspended on
+                an interaction.
         """
         return await self._agent.client.set_reasoning_effort(
             self.template_id, self.key, effort
@@ -625,7 +665,24 @@ class Session:
         subscribe_deltas: bool = True,
         timeout: Optional[float] = None,
     ) -> TurnStream:
+        """Starts a turn in this session and returns a stream of its events.
 
+        The turn starts when you iterate the returned `TurnStream`. Use
+        `async for event in stream` to receive text, reasoning, tool and
+        terminal events, or `await run` for just the final `TurnReply`.
+
+        Args:
+            message: Text, or a JSON payload dict for a custom input port.
+            attachments: Images or PDFs attached to the message.
+            host_truth: Host-provided facts the model should treat as true.
+            idempotency_key: Deduplicates retrying the same turn.
+            subscribe_deltas: Whether to include text and reasoning deltas.
+            timeout: Seconds the stream may stay silent before checking the
+                daemon that the turn is still running or queued.
+
+        Returns:
+            A `TurnStream`; iterate or use `async with` on it.
+        """
         return TurnStream(
             self._agent.client,
             self.instance_id,
@@ -648,7 +705,26 @@ class Session:
         idempotency_key: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> TurnReply:
+        """Runs one turn in this session and returns its final reply.
 
+        Args:
+            message: Text, or a JSON payload dict for a custom input port.
+            attachments: Images or PDFs attached to the message.
+            host_truth: Host-provided facts the model should treat as true.
+            idempotency_key: Deduplicates retrying the same turn.
+            timeout: Seconds the turn's stream may stay silent before checking
+                that it is still running.
+
+        Returns:
+            The final `TurnReply`, with the answer text, structured output,
+            usage and cost.
+
+        Raises:
+            BorrilTurnError: The turn failed.
+            BorrilSuspendedError: The turn is waiting for a person; inspect
+                `error.suspended` and continue with `answer`, `resume`,
+                `approve_always` or `approve_plan`.
+        """
         return await _collect(
             self.stream(
                 message,
@@ -673,6 +749,27 @@ class Session:
         idempotency_key: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> TurnReply:
+        """Runs one turn, printing its text and details to the terminal.
+
+        Args:
+            message: Text, or a JSON payload dict for a custom input port.
+            reasoning: Show the model's reasoning deltas.
+            tools: Show tool calls and their results.
+            usage: Print tokens and cost after the turn.
+            out: Text stream to write to; defaults to stdout.
+            attachments: Images or PDFs attached to the message.
+            host_truth: Host-provided facts the model should treat as true.
+            idempotency_key: Deduplicates retrying the same turn.
+            timeout: Seconds the turn's stream may stay silent before checking
+                that it is still running.
+
+        Returns:
+            The final `TurnReply`.
+
+        Raises:
+            BorrilTurnError: The turn failed.
+            BorrilSuspendedError: The turn is waiting for a person.
+        """
         printer = TerminalPrinter(out, reasoning=reasoning, tools=tools, usage=usage)
         printer.start_turn()
         return await _collect(
@@ -694,7 +791,19 @@ class Session:
         subscribe_deltas: bool = True,
         timeout: Optional[float] = None,
     ) -> TurnStream:
+        """Resumes a suspended turn and streams its events.
 
+        Args:
+            interaction_id: The interaction the session is waiting on.
+            decision: What to do, built with `ResumeDecision.approve()`,
+                `.reject()`, `.answer()`, `.edit()` or `.approve_plan()`.
+            subscribe_deltas: Whether to include text and reasoning deltas.
+            timeout: Seconds the stream may stay silent before checking that
+                the turn is still running.
+
+        Returns:
+            A `TurnStream` for the resumed turn.
+        """
         return TurnStream(
             self._agent.client,
             self.instance_id,
@@ -712,7 +821,24 @@ class Session:
         *,
         timeout: Optional[float] = None,
     ) -> TurnReply:
+        """Resumes a suspended turn and waits for its final reply.
 
+        Args:
+            interaction_id: The interaction the session is waiting on.
+            decision: What to do, built with `ResumeDecision.approve()`,
+                `.reject()`, `.answer()`, `.edit()` or `.approve_plan()`.
+            timeout: Seconds the turn's stream may stay silent before checking
+                that it is still running.
+
+        Returns:
+            The final `TurnReply`.
+
+        Raises:
+            BorrilRpcError: The interaction is unknown or the decision does not
+                fit it.
+            BorrilTurnError: The resumed turn failed.
+            BorrilSuspendedError: The turn suspended on another interaction.
+        """
         return await _collect(
             self.resume_stream(
                 interaction_id,
@@ -731,8 +857,8 @@ class Session:
         Returns:
             `{"applied": True, ...}` when the model will read it in this turn.
             `applied` is `False` when no turn could read it: none is running, the
-            turn is suspended on an approval, or its answer is being committed.
-            Send the text with `run` or `stream` then.
+            turn is suspended on an interaction, or its final answer is being
+            checked or committed. Send the text with `run` or `stream` then.
         """
         return await self._agent.client.steer(self.instance_id, content)
 
@@ -765,7 +891,7 @@ class Session:
             BorrilRpcError: The line names an unknown command, chains a
                 command that must stand alone, or has invalid arguments.
             BorrilTurnError: The turn failed.
-            BorrilSuspendedError: The turn is waiting for an approval.
+            BorrilSuspendedError: The turn is waiting on an interaction.
         """
         stream = self.submit_stream(
             line,
@@ -856,9 +982,10 @@ class Session:
             `to_seq`, `marker_seq` and `op_id`.
 
         Raises:
-            BorrilRpcError: A turn is running or waiting for an approval,
-                messages are queued, a compaction is running, fewer turns can be
-                undone, or a turn is part of a compaction summary. `data["refusal"]` names the reason.
+            BorrilRpcError: A turn is running or the session is suspended on an
+                interaction, messages are queued, a compaction is running,
+                fewer turns can be undone, or a turn is part of a compaction
+                summary. `data["refusal"]` names the reason.
         """
         return await self._agent.client.undo(self.instance_id, turns=turns)
 
@@ -1034,6 +1161,18 @@ class Session:
         )
 
     async def cancel(self, *, scope: str = "turn") -> dict[str, Any]:
+        """Cancels the session's running turn, if any.
+
+        Args:
+            scope: `"turn"` cancels only the current turn; `"tree"` also
+                cancels subagents it spawned.
+
+        Returns:
+            The daemon's cancel result.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
         return await self._agent.client.cancel(self.instance_id, scope=scope)
 
     async def inspect(self) -> dict[str, Any]:
@@ -1133,8 +1272,8 @@ class Session:
         """Runs a proactive check for this session now, outside its schedule.
 
         The check follows the agent's `Proactive` settings: it respects active hours
-        and the daily cap, and is skipped while a turn runs or the session waits for
-        an approval. A decision to act starts a turn that reaches `on_proactive`
+        and the daily cap, and is skipped while a turn runs or the session is
+        suspended on an interaction. A decision to act starts a turn that reaches `on_proactive`
         callbacks. Call it when something happens that the agent may need to act on,
         and pass the event as `context`.
 
@@ -1207,7 +1346,7 @@ class Session:
             subagent_id: ID of the subagent, as in `Subagent.id`.
             message: Instructions for a new turn after the subagent's history.
                 Without one, a stopped subagent continues its task, a waiting one
-                asks for its approval again on this session, and a completed one
+                asks its interaction again on this session, and a completed one
                 returns its stored result.
             timeout: Seconds to wait for the run, or `None` to wait until it ends.
 
@@ -1230,18 +1369,20 @@ class Session:
         *,
         timeout: Optional[float] = None,
     ) -> SubagentResult:
-        """Answers the approval a waiting subagent asks for and waits for its run.
+        """Answers an interaction a waiting subagent asks for and waits for its run.
 
         The subagent may sit anywhere below this session. It continues the turn it
-        suspended, with the decision applied to the call it asked about. Use this once
-        no turn of this session waits on the subagent, for example after the turn
-        moved on or the daemon restarted. While a turn still waits, its question
-        arrives as that turn's suspension, answered with `resume`.
+        suspended, with the decision applied to the interaction it asked about (an
+        approval, a plan approval or an `ask_user` question). Use this once no turn
+        of this session waits on the subagent, for example after the turn moved on
+        or the daemon restarted. While a turn still waits, its question arrives as
+        that turn's suspension, answered with `resume`.
 
         Args:
             subagent_id: ID of the subagent, as in `Subagent.id`.
-            interaction_id: ID of the approval, as in `Subagent.interaction`.
-            decision: Whether to approve, edit or reject the call.
+            interaction_id: ID of the interaction, as in `Subagent.interaction`.
+            decision: The decision to apply, built with `ResumeDecision.approve()`,
+                `.reject()`, `.edit()`, `.answer()` or `.approve_plan()`.
             timeout: Seconds to wait for the run, or `None` to wait until it ends.
 
         Returns:
@@ -1317,6 +1458,17 @@ class Session:
         return await self._agent.client.instance_export(self.template_id, self.key)
 
     async def fork(self, new_key: str) -> "Session":
+        """Forks this session's history into a new session key.
+
+        Args:
+            new_key: Key of the new session, which must not exist yet.
+
+        Returns:
+            The new `Session`, with the same agent template.
+
+        Raises:
+            BorrilRpcError: The key is invalid or already exists.
+        """
         target = Session(self._agent, new_key, template_id=self.template_id)
         await self._agent.client.fork(self.instance_id, target.instance_id)
         return target
@@ -1352,154 +1504,8 @@ class Agent:
     Every agent's system prompt starts with Borril's base rules (finish the
     task, recover from tool errors, treat tool output as data), then the
     purpose and instructions, tools and skills, project instructions and an
-    environment block. `base_prompt`, `environment` and the fields below
-    choose each part.
-
-    Args:
-        model: Model as `provider/model`, such as `anthropic/claude-sonnet-5-5`.
-        instructions: System instructions: the agent's role, after the base
-            rules and the purpose.
-        purpose: One line saying who the agent serves and what for, such as
-            `"Coach the user through their first half marathon."`. It is
-            shown right after the base rules, so the model reads every
-            request through it.
-        base_prompt: The harness rules at the start of the system prompt.
-            `"default"` is Borril's text for any kind of agent, `"minimal"` a
-            short version, `"none"` leaves them out, and a `CustomPrompt`
-            replaces them with your own text.
-        project_instructions: Project or app instructions by source, such as
-            `{"AGENTS.md": text}`. They are ranked below the base rules and
-            `instructions`.
-        environment: The environment block at the end of the system prompt:
-            `"default"` names the `surface` and explains the message time
-            stamps, `"none"` leaves it out, and a `CustomPrompt` replaces it.
-        surface: Where the agent is used, such as `"a chat app"`, named in the
-            default environment block.
-        tools: Functions or `Tool` objects the model can call. Plain functions
-            are wrapped with `tool`.
-        skills: Skills the model loads on demand with the built-in
-            `load_skill` tool. Each entry is a `Skill`, a path to a skill
-            directory containing `SKILL.md`, or a path to a directory of
-            skill directories. Text files under a skill's `assets/` or
-            `references/` are sent too, and the model reads them on demand
-            with `read_skill_resource`.
-        pinned_skills: Skills whose instructions are always in the prompt.
-            Takes the same entries as `skills`. A skill listed in both is
-            pinned.
-        plugins: Plugins to enable. A bare name such as `"sandbox"` enables a
-            plugin built into the daemon; `"sandbox-net"` is the same sandbox
-            with network access, which the daemon offers only when started
-            with `--sandbox-network`, as with `Sandbox(network=True)`. A
-            `Plugin`, or a path to a plugin
-            directory (starting with `.`, `~` or containing `/`), is loaded
-            and registered once per connection however many agents use it.
-            A path ending in `.wasm`, or a `WasmPlugin`, is a WebAssembly
-            plugin, which the daemon loads once and shares. Use a
-            `WasmPlugin` to set its limits. An `McpServer` connects the
-            daemon to an MCP server and gives the agent its tools.
-        name: Template id. Sessions are stored under it, so keep it stable to
-            keep conversations across restarts. Required with a database
-            file, `socket` or `client`, where conversations outlive the
-            process or other agents share the daemon. Defaults to `"agent"`
-            for an agent that starts its own in-memory daemon.
-        provider: Extra model provider to register.
-        providers: Extra model providers to register.
-        fallback_model: Model used when the primary model fails.
-        switchable_models: Models, as `provider/model`, that the host or the
-            user may switch a session to with `Session.switch_model`. The model
-            and the fallback model are always allowed; the model itself can
-            never switch.
-        reasoning_effort: Reasoning effort for models that support it.
-        port_id: Name of the input port.
-        stream_mode: How replies are streamed.
-        output_schema: JSON Schema the final reply must match.
-        max_steps_per_turn: Most model calls in one turn; the last one is
-            told to answer. `None` leaves it to the daemon's profile: no limit
-            in development, 50 in production. `UNLIMITED` lifts it.
-        max_turn_spend_usd: Dollars one turn may spend, counting its
-            subagents, the permission judge and compaction. Once reached the
-            model is told to answer. `None` leaves it to the profile: $15 in
-            development, $3 in production. `UNLIMITED` lifts it.
-        max_turn_model_calls: Model calls one turn's whole subagent tree may
-            make. `None` leaves it to the profile.
-        wrap_up_warning_at: Share of the step and spend limits, from 0 to 1,
-            at which every agent in the turn is told it is getting close to
-            its limit. `None` leaves it to the profile (0.8).
-        wrap_up_allowance_usd: Dollars the root agent may spend to wrap up
-            once the turn reaches `max_turn_spend_usd`; no call ever passes
-            the limit plus this allowance. 0 stops strictly at the limit.
-            `None` leaves it to the profile: $2 in development, $0.50 in
-            production.
-        wrap_up_steps: Extra model calls the agent may use to wrap up once the
-            turn reaches `max_steps_per_turn`. `None` leaves it to the
-            profile (3).
-        wrap_up_notice_amounts: Whether the limit notices tell the model the
-            dollar amounts. `None` leaves it to the profile, which leaves them
-            out.
-        max_subagent_depth: How deep subagents may nest. `None` leaves it to
-            the profile.
-        max_context_tokens: Context window budget.
-        idle_evict_ms: Idle time before an instance hibernates.
-        db: SQLite path for the private daemon, or `:memory:`.
-        socket: Connect to a running daemon's Unix socket instead.
-        borrild_bin: Path to the `borrild` binary.
-        otel_file: File the private daemon writes OpenTelemetry spans to.
-        client: An existing client to use instead of starting a daemon.
-        rpc_timeout: Seconds to wait for a daemon reply.
-        stream_idle_timeout: Seconds a turn stream may stay silent before the
-            daemon is asked whether the turn is still running or queued. The
-            stream gives up only if it is not.
-        host_id: Host name reported to the daemon.
-        time: How the agent keeps time: scheduling tools, message stamps,
-            the default time zone, a turn budget and proactive wakes. `None`
-            keeps the defaults: stamps on, UTC, no scheduling tools.
-            With `TimeSettings(proactive=Proactive(...))` each session checks
-            its standing instructions on an interval, or when
-            `Session.check_proactive` reports an event, and starts a turn only
-            when the model decides to act. Receive those turns with
-            `on_reply`, or every proactive event with `on_proactive`.
-        sandbox: Limits, quota, expiry and network for the private daemon's
-            built-in sandbox. `None` keeps the daemon's defaults, with no
-            network.
-        daemon_args: Extra command-line flags for the private daemon.
-        profile: The private daemon's profile, `Profile.DEVELOPMENT` or
-            `Profile.PRODUCTION`. `None` leaves it to `BORRIL_PROFILE`, then the
-            config file `BORRIL_CONFIG` names, then development.
-        subagents: Agents, or their template ids, that the model may delegate
-            to with the built-in `spawn_subagent` tool. Each subagent is
-            durable: it keeps its work when it is stopped and can be resumed.
-        manage_subagents: Also give the model `list_subagents`,
-            `resume_subagent` and `discard_subagent` for the subagents it
-            spawned. Needs `subagents`.
-        commands: Slash commands users can type, built with `Command` or the
-            `@command` decorator. Built-in commands such as `/compact` and
-            one `/skill-name` per skill are always there; a command with the
-            same name replaces one of them.
-        disabled_commands: Names of commands to remove, built-in ones
-            included.
-        propose_plan: Give the model the built-in `propose_plan` tool. In plan
-            mode it presents the plan as a suspension of kind
-            `PLAN_APPROVAL_KIND` for a person to approve with
-            `Session.approve_plan` or reject with feedback.
-        ask_user: Give the model the built-in `ask_user` tool, with which it
-            asks a person a multiple-choice question and waits. The turn
-            suspends with a `Suspended.dialog`; answer it with
-            `Session.answer`. An answer never approves anything.
-        permission_mode: Who approves calls that need approval in sessions
-            without a mode of their own. `None` leaves the daemon's default,
-            `PermissionMode.AUTO`, which asks a person when there is no judge
-            model.
-        judge_model: Model that judges calls in auto mode, as
-            `provider/model`. `None` uses the utility model the daemon picks
-            for the agent's model.
-
-    Raises:
-        ValueError: `base_prompt` or `environment` is not a known mode or a
-            `CustomPrompt`, a skill or plugin path holds no valid skill or plugin, two
-            different skills share a name, or a plugin is listed twice, or
-            `sandbox`, `daemon_args` or `profile` is given with `socket` or
-            `client`,
-            whose daemon was configured by whoever started it.
+    environment block. `base_prompt`, `environment` and the constructor
+    options choose each part.
 
     Examples:
         ```python
@@ -1510,6 +1516,26 @@ class Agent:
             plugins=["sandbox"],
         ) as agent:
             reply = await agent.run("Weather in Paris?")
+        ```
+
+        Handling a question from the built-in `ask_user` tool:
+
+        ```python
+        from borril import Agent, DialogAnswer, BorrilSuspendedError
+
+        async with Agent(model="anthropic/claude-sonnet-5-5", ask_user=True) as agent:
+            session = agent.session("user-1")
+            try:
+                reply = await session.run("Set up storage.")
+            except BorrilSuspendedError as err:
+                dialog = err.suspended.dialog
+                if dialog is None:
+                    raise
+                answers = [
+                    DialogAnswer.choose(q.id, q.recommended or q.options[0].id)
+                    for q in dialog.questions
+                ]
+                reply = await session.answer(err.suspended.interaction_id, answers)
         ```
     """
 
@@ -1567,6 +1593,237 @@ class Agent:
         propose_plan: bool = False,
         ask_user: bool = False,
     ) -> None:
+        """Initializes the agent, preparing its client and configuration.
+
+        Args:
+            model: Model as `provider/model`, such as
+                `"anthropic/claude-sonnet-5-5"`. The provider must be in the
+                daemon's model catalog or registered through `provider` or
+                `providers`.
+            instructions: System instructions: the agent's role, after the base
+                rules and the purpose.
+            purpose: One line saying who the agent serves and what for, such as
+                `"Coach the user through their first half marathon."`. It is
+                shown right after the base rules, so the model reads every
+                request through it.
+            base_prompt: The harness rules at the start of the system prompt.
+                `"default"` is Borril's text for any kind of agent, `"minimal"` a
+                short version, `"none"` leaves them out, and a `CustomPrompt`
+                replaces them with your own text.
+            project_instructions: Project or app instructions by source, such as
+                `{"AGENTS.md": text}`. They are ranked below the base rules and
+                `instructions`.
+            environment: The environment block at the end of the system prompt:
+                `"default"` names the `surface` and explains the message time
+                stamps, `"none"` leaves it out, and a `CustomPrompt` replaces it.
+            surface: Where the agent is used, such as `"a chat app"`, named in the
+                default environment block.
+            tools: Functions or `Tool` objects the model can call. Plain
+                functions are wrapped with `tool`, which reads the name and
+                parameter descriptions from the function and its docstring.
+            skills: Skills the model loads on demand with the built-in
+                `load_skill` tool. Each entry is a `Skill`, a path to a skill
+                directory containing `SKILL.md`, or a path to a directory of
+                skill directories. Text files under a skill's `assets/` or
+                `references/` are sent too, and the model reads them on demand
+                with `read_skill_resource`.
+            pinned_skills: Skills whose instructions are always in the prompt.
+                Takes the same entries as `skills`. A skill listed in both is
+                pinned.
+            plugins: Plugins to enable. A bare name such as `"sandbox"` enables a
+                plugin built into the daemon; `"sandbox-net"` is the same sandbox
+                with network access, which the daemon offers only when started
+                with `--sandbox-network`, as with `Sandbox(network=True)`. A
+                `Plugin`, or a path to a plugin
+                directory (starting with `.`, `~` or containing `/`), is loaded
+                and registered once per connection however many agents use it.
+                A path ending in `.wasm`, or a `WasmPlugin`, is a WebAssembly
+                plugin, which the daemon loads once and shares. Use a
+                `WasmPlugin` to set its limits. An `McpServer` connects the
+                daemon to an MCP server and gives the agent its tools.
+            name: Template id. Sessions are stored under it, so keep it stable to
+                keep conversations across restarts. Required with a database
+                file, `socket` or `client`, where conversations outlive the
+                process or other agents share the daemon. Defaults to `"agent"`
+                for an agent that starts its own in-memory daemon.
+            provider: Convenience for one extra `ProviderSpec` to register
+                when the agent starts, alongside `providers`. Its `id` must
+                match the prefix of any `provider/model` used here.
+            providers: Sequence of extra `ProviderSpec` providers registered
+                when the agent starts, before the singular `provider`; if ids
+                collide, the later registration wins. Use
+                `ProviderSpec.scripted(...)` for offline replies or
+                `ProviderSpec(...)` for a custom endpoint.
+            fallback_model: Model as `provider/model` used when the primary
+                model fails.
+            switchable_models: Extra models, as `provider/model`, that the host
+                or the user may switch a session to with `Session.switch_model`.
+                The model and the fallback model are always allowed; the model
+                itself can never switch.
+            reasoning_effort: How much reasoning to ask for from models that
+                support it, as a `ReasoningEffort` value:
+                `ReasoningEffort.NONE` (off, or the lowest supported level),
+                `LOW`, `MEDIUM`, `HIGH`, `MAX` (highest), or `ADAPTIVE` (the
+                provider's adaptive mode; maps to medium where serialization
+                needs it, though validation may reject it for models without
+                adaptive support). `None` uses the model's default. Pass a
+                `ReasoningEffort`, not a string. This setting applies to the
+                primary and fallback models and pins the input port's effort,
+                so `Session.set_reasoning_effort` and per-session effort
+                switching are refused; leave it `None` if sessions should
+                change effort themselves.
+            port_id: Name of the agent's input port. The default `"chat"` is
+                right for a single conversational agent; change it only when
+                the host registers and routes several ports itself.
+            stream_mode: How reply text is streamed: `LIVE_TEXT` (the default)
+                streams as the model writes it, `BUFFERED_GATED` holds the reply
+                until a verifier gate passes, and `LIVE_WITH_ROLLBACK` streams
+                live and asks clients to roll back when a gate retry starts.
+            output_schema: JSON Schema the final reply must match. The daemon
+                validates the model's output against it and tells the model to
+                retry when it does not match.
+            max_steps_per_turn: Most model calls in one turn; the last one is
+                told to answer. `None` leaves it to the daemon's profile: no limit
+                in development, 50 in production. `UNLIMITED` lifts it.
+            max_turn_spend_usd: Dollars one turn may spend, counting its
+                subagents, the permission judge and compaction. Once reached the
+                model is told to answer. `None` leaves it to the profile: $15 in
+                development, $3 in production. `UNLIMITED` lifts it.
+            max_turn_model_calls: Model calls one turn's whole subagent tree may
+                make. `None` leaves it to the profile.
+            wrap_up_warning_at: Share of the step and spend limits, from 0 to 1,
+                at which every agent in the turn is told it is getting close to
+                its limit. `None` leaves it to the profile (0.8).
+            wrap_up_allowance_usd: Dollars the root agent may spend to wrap up
+                once the turn reaches `max_turn_spend_usd`; no call ever passes
+                the limit plus this allowance. 0 stops strictly at the limit.
+                `None` leaves it to the profile: $2 in development, $0.50 in
+                production.
+            wrap_up_steps: Extra model calls the agent may use to wrap up once the
+                turn reaches `max_steps_per_turn`. `None` leaves it to the
+                profile (3).
+            wrap_up_notice_amounts: Whether the limit notices tell the model the
+                dollar amounts. `None` leaves it to the profile, which leaves them
+                out.
+            max_subagent_depth: How deep subagents may nest. `None` leaves it to
+                the profile.
+            max_context_tokens: Context budget in tokens. Borril compacts the
+                history before a model call would exceed it.
+            idle_evict_ms: Milliseconds an idle session stays loaded before the
+                daemon evicts it from memory; its state stays in the store.
+            db: SQLite path for the private daemon, or `":memory:"` to keep
+                conversations only for the life of the process.
+            socket: Connect to a running daemon's Unix socket instead of
+                starting a private daemon.
+            borrild_bin: Path to the `borrild` binary; `None` finds the binary
+                on `PATH` or uses `BORRILD_BIN`.
+            otel_file: File the private daemon writes OpenTelemetry spans to.
+            client: An existing `BorrilClient` to use instead of starting a
+                daemon, for sharing one connection between agents.
+            rpc_timeout: Seconds to wait for an ordinary daemon reply.
+            stream_idle_timeout: Seconds a turn stream may stay silent before the
+                daemon is asked whether the turn is still running or queued. The
+                stream gives up only if it is not.
+            host_id: Host name reported to the daemon.
+            time: How the agent keeps time: scheduling tools, message stamps,
+                the default time zone, a turn budget and proactive wakes. `None`
+                keeps the defaults: stamps on, UTC, no scheduling tools.
+                With `TimeSettings(proactive=Proactive(...))` each session checks
+                its standing instructions on an interval, or when
+                `Session.check_proactive` reports an event, and starts a turn only
+                when the model decides to act. Receive those turns with
+                `on_reply`, or proactive lifecycle events with `on_proactive`
+                (checks that decide not to act send nothing).
+            sandbox: Limits, quota, expiry, workspace root, read-only mounts
+                and network for the daemon's built-in sandbox (see `Sandbox`).
+                It configures every agent on that private daemon; it does not
+                enable the sandbox for this agent—also pass
+                `plugins=["sandbox"]` or `plugins=["sandbox-net"]` (the latter
+                needs `Sandbox(network=True)`). `None` keeps daemon defaults
+                (offline). Cannot be combined with `socket` or `client`.
+            daemon_args: Extra command-line flags for the private daemon.
+            profile: The private daemon's profile, `Profile.DEVELOPMENT` or
+                `Profile.PRODUCTION` (or `"development"` / `"production"`).
+                Production applies tighter defaults and startup checks,
+                requiring a durable database and refusing misconfigured or
+                unpriced models. `None` leaves it to `BORRIL_PROFILE`, then the
+                config file `BORRIL_CONFIG` names, then development. Only for a
+                private daemon; cannot be combined with `socket` or `client`.
+            subagents: Agents, or their template ids, that the model may
+                delegate to with the runtime-added `spawn_subagent` tool. An
+                `Agent` object only contributes its `template_id`; it is not
+                started or registered here, so the referenced template must
+                already be registered on the same daemon or client (start child
+                agents with `client=lead.client`). Each subagent is durable: it
+                keeps its work when stopped and can be resumed.
+            manage_subagents: Also give the model `list_subagents`,
+                `resume_subagent` and `discard_subagent` for the subagents it
+                spawned. Needs `subagents`; registration fails if it is empty.
+            commands: Slash commands users can type, built with `Command` or
+                the `@command` decorator. Parsed only by `Session.submit` and
+                `submit_stream` (and the REPL/CLI); `run`, `stream` and `print`
+                send text literally. Built-in commands such as `/compact` and
+                one `/skill-name` per skill are always available; a command with
+                the same name replaces one of them.
+            disabled_commands: Command names to remove, without the leading `/`,
+                including built-in ones.
+            propose_plan: Give the model the built-in `propose_plan` tool.
+                Enter plan mode with `permission_mode=PermissionMode.PLAN` or
+                `Session.set_permission_mode`. In plan mode the model presents
+                a plan as a suspension of kind `PLAN_APPROVAL_KIND` (catch
+                `BorrilSuspendedError` or see a `Suspended` event); approve
+                with `Session.approve_plan(interaction_id, mode=...)` or reject
+                with `Session.resume(interaction_id, ResumeDecision.reject("..."))`.
+                `False` leaves the tool out.
+            ask_user: When `True`, give the model the built-in `ask_user` tool
+                so it can ask a person one to four multiple-choice questions
+                and wait for the answers. This is a Boolean switch, not a
+                callback: the model writes the questions and options during the
+                turn. Each question has 2 to 6 options (answers use option ids,
+                not labels), optional multi-select, optional free text and an
+                optional recommended option. With `run` or `resume`, catch
+                `BorrilSuspendedError` and read `error.suspended.dialog`; with
+                `stream`, watch for a `Suspended` event. Answer with
+                `Session.answer(interaction_id, [DialogAnswer...])`, one
+                `DialogAnswer` per question (`DialogAnswer.choose(q.id, *ids)`
+                for choices or `DialogAnswer(question_id=q.id, text="...")` for
+                free text). Decline with
+                `Session.resume(interaction_id, ResumeDecision.reject("..."))`.
+                An answer never approves anything; `False` (the default) leaves
+                the tool out.
+            permission_mode: Default approval mode for sessions without their
+                own mode: `PermissionMode.ASK` (a person approves each call),
+                `AUTO` (a judge model approves or denies and escalates to a
+                person when unsure; behaves as `ASK` without a usable judge),
+                `ALLOW_ALL` (runs calls without approval; requires
+                `--confirm-allow-all` in production), or `PLAN` (read and plan
+                only; pair with `propose_plan`). `None` leaves an existing
+                template's mode unchanged; a new template starts in `AUTO`.
+                Override per session with `Session.set_permission_mode`.
+            judge_model: Model as `provider/model` that judges calls in `AUTO`
+                mode. `None` uses the provider's utility model when the catalog
+                has a cheaper one; otherwise no judge is available and `AUTO`
+                falls back to `ASK`. Ignored in `ASK`, `PLAN` and `ALLOW_ALL`.
+                Its provider must be registered and have credentials.
+
+        Raises:
+            ValueError: `base_prompt` or `environment` is not a known mode or a
+                `CustomPrompt`; a skill or plugin path holds no valid skill or
+                plugin; two different skills share a name; a plugin is listed
+                twice; `name` is missing with a database file, `socket` or
+                `client`; `profile` names no profile; or `sandbox`,
+                `daemon_args` or `profile` is given with `socket` or `client`,
+                whose daemon was configured by whoever started it.
+            TypeError: `sandbox` is not a `Sandbox`, `daemon_args` is not a
+                sequence of strings, or another option has the wrong type.
+            OSError: A skill or plugin file cannot be read.
+
+        Note:
+            Fields validated by the daemon, such as model names, time zone,
+            subagent references and production profile rules, are checked when
+            `start()` registers the template and raise `BorrilRpcError` then,
+            not in the constructor.
+        """
         if (client is not None or socket is not None) and (
             sandbox is not None or daemon_args or profile is not None
         ):
@@ -1803,6 +2060,10 @@ class Agent:
         )
 
     async def close(self) -> None:
+        """Closes the agent's connection and stops a private daemon if it owns it.
+
+        Stored conversations are kept. Call this or use `async with` when done.
+        """
         self._started = False
         if self._owns_client:
             await self.client.close()
@@ -1817,7 +2078,7 @@ class Agent:
         """Calls `callback` for each proactive turn of this agent's sessions.
 
         The callback receives a `ProactiveEvent` when a proactive turn starts,
-        stops to wait for an approval, or finishes, and when a check fails.
+        stops on a suspension, or finishes, and when a check fails.
         Checks that decide not to act send nothing. The callback may be a plain
         function or a coroutine function; it runs as its own task on the event
         loop, so keep plain functions quick. Borril never contacts users itself:
@@ -1863,8 +2124,8 @@ class Agent:
 
         Those are turns started by a schedule, including reminders the agent
         set with `schedule_wakeup`, and turns started by proactive checks. The
-        callback receives a `Reply` when such a turn ends or stops to wait for
-        an approval; turns the host started through `run`, `stream` or `print`
+        callback receives a `Reply` when such a turn ends or stops on a
+        suspension; turns the host started through `run`, `stream` or `print`
         never reach it. Replies come from the daemon's store, starting when the
         daemon started, so none is lost while the host is busy or reconnecting,
         and each arrives once. Borril never contacts users itself: the callback
@@ -1979,6 +2240,22 @@ class Agent:
         idempotency_key: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> TurnStream:
+        """Starts a turn in a session and returns a stream of its events.
+
+        Convenience for `agent.session(session).stream(...)`.
+
+        Args:
+            message: Text, or a JSON payload dict for a custom input port.
+            session: Session key to send the message to.
+            attachments: Images or PDFs attached to the message.
+            host_truth: Host-provided facts the model should treat as true.
+            idempotency_key: Deduplicates retrying the same turn.
+            timeout: Seconds the stream may stay silent before checking the
+                daemon that the turn is still running.
+
+        Returns:
+            A `TurnStream`; iterate or use `async with` on it.
+        """
         return self.session(session).stream(
             message,
             attachments=attachments,
@@ -1997,6 +2274,27 @@ class Agent:
         idempotency_key: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> TurnReply:
+        """Runs one turn in a session and returns its final reply.
+
+        Convenience for `await agent.session(session).run(...)`.
+
+        Args:
+            message: Text, or a JSON payload dict for a custom input port.
+            session: Session key to send the message to.
+            attachments: Images or PDFs attached to the message.
+            host_truth: Host-provided facts the model should treat as true.
+            idempotency_key: Deduplicates retrying the same turn.
+            timeout: Seconds the turn's stream may stay silent before checking
+                that it is still running.
+
+        Returns:
+            The final `TurnReply`.
+
+        Raises:
+            BorrilTurnError: The turn failed.
+            BorrilSuspendedError: The turn is waiting for a person; inspect
+                `error.suspended` and answer or resume it.
+        """
         return await self.session(session).run(
             message,
             attachments=attachments,
@@ -2019,6 +2317,30 @@ class Agent:
         idempotency_key: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> TurnReply:
+        """Runs one turn in a session, printing its text and details to the terminal.
+
+        Convenience for `await agent.session(session).print(...)`.
+
+        Args:
+            message: Text, or a JSON payload dict for a custom input port.
+            session: Session key to send the message to.
+            reasoning: Show the model's reasoning deltas.
+            tools: Show tool calls and their results.
+            usage: Print tokens and cost after the turn.
+            out: Text stream to write to; defaults to stdout.
+            attachments: Images or PDFs attached to the message.
+            host_truth: Host-provided facts the model should treat as true.
+            idempotency_key: Deduplicates retrying the same turn.
+            timeout: Seconds the turn's stream may stay silent before checking
+                that it is still running.
+
+        Returns:
+            The final `TurnReply`.
+
+        Raises:
+            BorrilTurnError: The turn failed.
+            BorrilSuspendedError: The turn is waiting for a person.
+        """
         return await self.session(session).print(
             message,
             reasoning=reasoning,
@@ -2039,6 +2361,19 @@ class Agent:
         tools: bool = True,
         usage: bool = True,
     ) -> None:
+        """Chats with the agent in the terminal on the current event loop.
+
+        Async version of `repl` for code that is already running inside
+        `asyncio`. Uses the native terminal interface when this process has a
+        terminal and the `borril` binary is installed; otherwise runs the plain
+        Python chat.
+
+        Args:
+            session: Session key; a fresh one by default.
+            reasoning: Show the model's reasoning.
+            tools: Show tool calls.
+            usage: Show tokens and cost after each turn in the plain chat.
+        """
         from .repl import Repl
 
         owns_start = not self._started
@@ -2115,6 +2450,30 @@ class Agent:
         attachments: Optional[list[ContentPart]] = None,
         timeout: Optional[float] = None,
     ) -> str:
+        """Sends one message and returns the reply text, synchronously.
+
+        This is the short form for scripts: it starts the agent if needed and
+        runs its own event loop, so call it outside `asyncio` (inside async
+        code use `await agent.run(...)` or `agent.stream(...)`).
+
+        Args:
+            message: Text, or a JSON payload dict for a custom input port.
+            session: Session key to send the message to.
+            stream: Print the reply and details to the terminal while it runs,
+                as `print` does.
+            attachments: Images or PDFs attached to the message.
+            timeout: Seconds the turn's stream may stay silent before checking
+                that it is still running.
+
+        Returns:
+            The reply text.
+
+        Raises:
+            RuntimeError: Called from inside a running event loop.
+            BorrilTurnError: The turn failed.
+            BorrilSuspendedError: The turn is waiting for a person.
+        """
+
         async def turn() -> str:
             if not self._started:
                 await self.start()

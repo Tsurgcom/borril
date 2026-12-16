@@ -8,6 +8,7 @@ Interval = Union[timedelta, float, int]
 
 
 def _interval_ms(value: Interval, name: str) -> int:
+    """Converts a timedelta or number of seconds to non-negative milliseconds."""
     if isinstance(value, timedelta):
         ms = round(value.total_seconds() * 1000)
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -22,6 +23,22 @@ def _interval_ms(value: Interval, name: str) -> int:
 def schedule_timing(
     at: Optional[datetime], delay: Optional[Interval], every: Optional[Interval]
 ) -> dict[str, int]:
+    """Builds the wire timing fields for a schedule request.
+
+    Args:
+        at: Absolute time to fire, or `None`.
+        delay: Delay before firing, as a timedelta or seconds, or `None`.
+        every: Repeat interval, as a timedelta or seconds, or `None`.
+
+    Returns:
+        Wire timing field names mapped to milliseconds.
+
+    Raises:
+        ValueError: No timing was given, both `at` and `delay` were given, or an
+            interval is negative.
+        TypeError: `at` is not a datetime or an interval is not a timedelta or
+            number of seconds.
+    """
     if at is not None and delay is not None:
         raise ValueError("give at most one of `at` and `delay`")
     if at is None and delay is None and every is None:

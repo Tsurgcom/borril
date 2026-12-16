@@ -560,6 +560,15 @@ class Tool:
         return self.permission is Permission.ASK
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Calls the wrapped function directly with the given arguments.
+
+        Args:
+            *args: Positional arguments passed to the wrapped function.
+            **kwargs: Keyword arguments passed to the wrapped function.
+
+        Returns:
+            The wrapped function's return value.
+        """
         return self.fn(*args, **kwargs)
 
     async def invoke(self, ctx: Any, args: dict[str, Any]) -> Any:

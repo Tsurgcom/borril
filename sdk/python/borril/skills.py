@@ -84,6 +84,7 @@ class Skill:
     resources: Mapping[str, str] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
+        """Validates the fields and sorts the resources by path."""
         for field_name in ("name", "description", "instructions"):
             if not str(getattr(self, field_name)).strip():
                 raise ValueError(f"skill {field_name} must not be empty")
@@ -222,6 +223,7 @@ class Skill:
 
 
 def _read_resources(skill_dir: Path) -> dict[str, str]:
+    """Reads the text resources under a skill's resource directories."""
     resources: dict[str, str] = {}
     total = 0
 
@@ -286,6 +288,23 @@ def _read_resources(skill_dir: Path) -> dict[str, str]:
 def resolve_skills(
     available: Iterable[SkillSource], pinned: Iterable[SkillSource] = ()
 ) -> tuple[list[Skill], list[Skill]]:
+    """Resolves skill objects and paths into available and pinned skills.
+
+    Pinned skills are resolved first, so an available skill with the same name
+    must be identical to the pinned one.
+
+    Args:
+        available: Skills or paths of skills the model can load on demand.
+        pinned: Skills or paths of skills always included in the prompt.
+
+    Returns:
+        A tuple of the available skills and the pinned skills.
+
+    Raises:
+        ValueError: No skill is found at a path, a skill is invalid, or two
+            different skills share a name.
+        TypeError: A source is not a `Skill` or a path.
+    """
     pinned_skills = _dedupe(_expand(pinned), {})
     seen = {skill.name: skill for skill in pinned_skills}
     available_skills = _dedupe(_expand(available), seen)
@@ -293,6 +312,7 @@ def resolve_skills(
 
 
 def _expand(sources: Iterable[SkillSource]) -> list[Skill]:
+    """Expands skill objects and paths, including a single non-list source."""
     if isinstance(sources, (str, os.PathLike, Skill)):
         sources = [sources]
     out: list[Skill] = []
@@ -307,6 +327,7 @@ def _expand(sources: Iterable[SkillSource]) -> list[Skill]:
 
 
 def _dedupe(skills: list[Skill], seen: dict[str, Skill]) -> list[Skill]:
+    """Drops repeated skills, rejecting different skills with the same name."""
     out: list[Skill] = []
     for skill in skills:
         existing = seen.get(skill.name)
@@ -319,6 +340,7 @@ def _dedupe(skills: list[Skill], seen: dict[str, Skill]) -> list[Skill]:
 
 
 def _split_frontmatter(source: str, file: Path) -> tuple[dict[str, str], str]:
+    """Splits a skill file into its parsed frontmatter and body text."""
     lines = source.removeprefix("﻿").splitlines(keepends=True)
     if not lines or lines[0].rstrip("\r\n") != "---":
         raise ValueError(f"{file}: expected YAML frontmatter starting with ---")
@@ -331,6 +353,7 @@ def _split_frontmatter(source: str, file: Path) -> tuple[dict[str, str], str]:
 
 
 def _parse_frontmatter(lines: list[str], file: Path) -> dict[str, str]:
+    """Parses the limited YAML frontmatter supported for skills."""
     entries: list[tuple[str, list[str]]] = []
     for raw in lines:
         line = raw.rstrip("\r\n")
@@ -354,6 +377,7 @@ def _parse_frontmatter(lines: list[str], file: Path) -> dict[str, str]:
 
 
 def _scalar(parts: list[str]) -> str:
+    """Joins one frontmatter value from its lines, unquoting and dropping comments."""
     if parts and re.fullmatch(r"[|>][+-]?", parts[0]):
         return " ".join(parts[1:])
     text = " ".join(parts)

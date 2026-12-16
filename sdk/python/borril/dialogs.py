@@ -4,6 +4,9 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 ASK_USER_TOOL = "ask_user"
+"""Name of the built-in `ask_user` tool: the model writes one to four
+multiple-choice questions and the turn suspends until a person answers with
+`Session.answer` or declines."""
 ASK_USER_KIND = "ask_user"
 TOOL_APPROVAL_KIND = "tool_approval"
 APPROVAL_QUESTION = "decision"
@@ -220,8 +223,8 @@ def interaction_dialog(
 
     A question from `ask_user` carries its dialog. A tool approval offers
     approve, approve and allow similar calls, and reject with a reason; a plan
-    approval offers approve and keep planning with feedback. A judge's wait
-    or a host hook's own question has none.
+    approval offers approve and keep planning with feedback. A host hook's own
+    question or any other interaction kind has none.
 
     Args:
         kind: The interaction's kind.

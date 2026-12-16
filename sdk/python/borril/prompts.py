@@ -29,6 +29,7 @@ PromptChoice = Union[str, CustomPrompt]
 
 
 def _choice_to_wire(name: str, value: PromptChoice, modes: tuple[str, ...]) -> Any:
+    """Converts a named prompt mode or custom prompt to its wire form."""
     if isinstance(value, CustomPrompt):
         return {"custom": value.text}
     if isinstance(value, str) and value in modes:
@@ -47,6 +48,23 @@ def prompt_to_wire(
     environment: PromptChoice = "default",
     surface: Optional[str] = None,
 ) -> dict[str, Any]:
+    """Builds the wire fields for an agent's prompt configuration.
+
+    Default choices are omitted so the daemon applies its own defaults.
+
+    Args:
+        base_prompt: Built-in base prompt mode or custom text.
+        purpose: What the agent is for, shown in its prompt, or `None`.
+        project_instructions: Project instruction texts keyed by source path.
+        environment: Built-in environment prompt mode or custom text.
+        surface: Named interface surface, such as `"cli"`, or `None`.
+
+    Returns:
+        Wire field names mapped to their configured values.
+
+    Raises:
+        ValueError: A prompt choice is not a known mode or `CustomPrompt`.
+    """
     wire: dict[str, Any] = {}
     base = _choice_to_wire("base_prompt", base_prompt, BASE_PROMPT_MODES)
     if base != "default":

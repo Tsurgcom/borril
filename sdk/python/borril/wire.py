@@ -12,10 +12,22 @@ _HEADER_STRUCT = struct.Struct(">I")
 
 
 class WireError(RuntimeError):
-    pass
+    """Raised when a wire frame is malformed, too large, or truncated."""
 
 
 async def read_frame(reader: asyncio.StreamReader) -> Optional[dict[str, Any]]:
+    """Reads one length-prefixed JSON frame from a stream.
+
+    Args:
+        reader: Stream to read the frame header and body from.
+
+    Returns:
+        The decoded payload, or `None` on a clean end of stream before a header.
+
+    Raises:
+        WireError: The stream ends mid-frame, the length is zero or too large,
+            or the body is not valid UTF-8 JSON.
+    """
 
     try:
         header = await reader.readexactly(4)
@@ -39,6 +51,17 @@ async def read_frame(reader: asyncio.StreamReader) -> Optional[dict[str, Any]]:
 
 
 def encode_frame(payload: dict[str, Any]) -> bytes:
+    """Encodes a payload as a length-prefixed compact JSON frame.
+
+    Args:
+        payload: JSON-serializable dictionary to send.
+
+    Returns:
+        The four-byte big-endian length followed by the UTF-8 JSON body.
+
+    Raises:
+        WireError: The encoded body exceeds `MAX_FRAME_BYTES`.
+    """
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     if len(raw) > MAX_FRAME_BYTES:
         raise WireError(
@@ -52,6 +75,16 @@ async def write_frame(
     lock: asyncio.Lock,
     payload: dict[str, Any],
 ) -> None:
+    """Encodes a frame and writes it under the stream's lock.
+
+    Args:
+        writer: Stream to write the frame to.
+        lock: Lock serializing writes to the stream.
+        payload: JSON-serializable dictionary to send.
+
+    Raises:
+        WireError: The encoded body exceeds `MAX_FRAME_BYTES`.
+    """
     encoded = encode_frame(payload)
     async with lock:
         writer.write(encoded)

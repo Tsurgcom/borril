@@ -29,15 +29,44 @@ from .timekeeping import TimeSettings
 
 
 class Concurrency(str, Enum):
+    """How a tool call may run alongside other calls at the same time.
+
+    Attributes:
+        READ_ONLY_PARALLEL: May run alongside other read-only calls. This is
+            the default for tools.
+        EXCLUSIVE: Runs alone, with no other call running concurrently.
+    """
+
     READ_ONLY_PARALLEL = "read_only_parallel"
     EXCLUSIVE = "exclusive"
 
     @staticmethod
     def resource_keyed(key: str) -> dict[str, str]:
+        """Returns a concurrency value that serialises calls sharing `key`.
+
+        Calls with the same key run one at a time; calls with different keys
+        may run alongside each other.
+
+        Args:
+            key: The resource name to lock, such as a file path or user id.
+
+        Returns:
+            A wire concurrency value to pass as a tool's `concurrency`.
+        """
         return {"resource_keyed": key}
 
 
 class Trust(str, Enum):
+    """How the model should treat the results of a tool's calls.
+
+    Attributes:
+        TRUSTED: Results are ordinary tool output from the application.
+        UNTRUSTED_EXTERNAL: Results carry outside content, such as web pages
+            or subagent replies. The model sees them marked as untrusted data
+            and the permission judge never sees them; reading them never
+            changes a later permission decision.
+    """
+
     TRUSTED = "trusted"
     UNTRUSTED_EXTERNAL = "untrusted_external"
 
@@ -46,16 +75,19 @@ class Permission(str, Enum):
     """When a tool's calls need someone's approval before they run.
 
     Calls that need approval are decided by the session's `PermissionMode`.
-    A tool that writes memory must use `ASK_IF_MUTATING` or `ASK` with an
-    exclusive or resource-keyed concurrency, so its writes are judged too.
+    A tool that writes memory must be declared mutating with an `EXCLUSIVE`
+    or `resource_keyed` concurrency and use `ASK_IF_MUTATING` or `ASK`, so its
+    writes are reviewed too; the daemon refuses a memory write from a call
+    that was not reviewed or allowed.
 
     Attributes:
         ALLOW: Runs without approval in every mode but plan, where a
-            mutating call is still refused.
+            mutating call is still refused. Checks that always ask, such as
+            sending a recorded secret off the machine, still ask a person.
         ASK_IF_MUTATING: Needs approval when the tool is not read-only. The
             default.
-        ASK: Needs approval for every call. In auto mode a person answers,
-            never the judge.
+        ASK: Needs approval for every call except in `PermissionMode.ALLOW_ALL`.
+            In auto mode a person answers, never the judge.
     """
 
     ALLOW = "allow"
@@ -75,13 +107,18 @@ class PermissionMode(str, Enum):
     """Who approves a session's calls that need approval. Only the host sets it.
 
     Attributes:
-        ASK: A person approves each call.
-        AUTO: A judge model approves or denies each call and asks a person
-            when unsure. Without a judge model it behaves as `ASK`.
-        ALLOW_ALL: Every call runs without approval.
-        PLAN: The agent reads and plans without changing anything. Calls
-            that would change files or other state are refused, and the
-            model can only propose its plan for a person to approve.
+        ASK: A person approves each call that needs approval.
+        AUTO: A judge model approves or denies each call that needs approval
+            and asks a person when unsure. Without a judge model it behaves
+            as `ASK`.
+        ALLOW_ALL: Runs calls without a person or the judge. Checks that
+            always ask, such as sending a recorded secret off the machine,
+            still ask a person.
+        PLAN: The agent reads, searches and proposes without changing
+            anything. Calls that would change files or other state are
+            refused unless the tool declares that it keeps plan mode's
+            promise itself, and the model can only propose its plan for a
+            person to approve.
     """
 
     ASK = "ask"
@@ -119,6 +156,16 @@ class ScopedRule:
 
 
 class StreamMode(str, Enum):
+    """How a port streams reply text to the host.
+
+    Attributes:
+        LIVE_TEXT: Streams text deltas live as the model writes them.
+        BUFFERED_GATED: Holds the draft reply until the port's verifier gate
+            passes, then commits it as one piece.
+        LIVE_WITH_ROLLBACK: Streams live and emits a stream reset when the
+            verifier gate rejects a draft and starts a retry.
+    """
+
     LIVE_TEXT = "LiveText"
     BUFFERED_GATED = "BufferedGated"
     LIVE_WITH_ROLLBACK = "LiveWithRollback"
@@ -216,11 +263,26 @@ class CompactionReport(TypedDict, total=False):
 
 
 class OnSteerPolicy(str, Enum):
+    """What happens to a suspended turn when a new steering message arrives.
+
+    Attributes:
+        KEEP: Keeps the turn suspended and leaves the interaction waiting.
+        CANCEL: Cancels the suspended turn when a steering message arrives.
+    """
+
     CANCEL = "Cancel"
     KEEP = "Keep"
 
 
 class BorrilRpcError(RuntimeError):
+    """An error reply from the daemon.
+
+    Attributes:
+        code: JSON-RPC error code.
+        message: Human-readable error message.
+        data: Structured error data, or `None`.
+    """
+
     def __init__(self, code: int, message: str, data: Any = None) -> None:
         super().__init__(f"Borril RPC error {code}: {message}")
         self.code = code
@@ -293,6 +355,17 @@ class BorrilConfirmationRequired(BorrilRpcError):
 
 
 def rpc_error(code: int, message: str, data: Any = None) -> BorrilRpcError:
+    """Builds the exception for an error reply from the daemon.
+
+    Args:
+        code: JSON-RPC error code.
+        message: Human-readable error message.
+        data: Structured error data, or `None`.
+
+    Returns:
+        A `BorrilDailyLimitError`, `BorrilConfirmationRequired` or
+        `BorrilRpcError` matching `code`.
+    """
     if code == DAILY_SPEND_LIMIT_CODE and isinstance(data, dict):
         return BorrilDailyLimitError(message, data)
     if code == CONFIRMATION_REQUIRED_CODE and isinstance(data, dict):
@@ -324,6 +397,14 @@ class DailySpend:
 
     @classmethod
     def from_wire(cls, raw: dict[str, Any]) -> "DailySpend":
+        """Builds a `DailySpend` from the daemon's wire dictionary.
+
+        Args:
+            raw: The spend object from the daemon.
+
+        Returns:
+            The parsed spend.
+        """
         cap = raw.get("cap_microdollars")
         resets = raw.get("resets_in_ms")
         return cls(
@@ -337,6 +418,15 @@ class DailySpend:
 
 
 class BorrilTurnError(RuntimeError):
+    """A turn failed.
+
+    Attributes:
+        failed: The `TurnFailed` event with the failure details.
+        code: Stable failure code.
+        detail: Human-readable failure detail.
+        turn_id: The failed turn.
+    """
+
     def __init__(self, failed: TurnFailed) -> None:
         super().__init__(f"Turn failed ({failed.code}): {failed.detail}")
         self.failed = failed
@@ -346,6 +436,21 @@ class BorrilTurnError(RuntimeError):
 
 
 class BorrilSuspendedError(RuntimeError):
+    """A turn suspended waiting for a person or host to answer an interaction.
+
+    For an `ask_user` question, display `suspended.dialog` and answer with
+    `Session.answer(interaction_id, [DialogAnswer...])`. Tool and plan
+    approvals use the same exception.
+
+    Attributes:
+        suspended: The `Suspended` event, including its `dialog` property.
+        interaction_id: The interaction to pass to `Session.answer` or `resume`.
+        kind: Interaction kind, such as `"ask_user"` or `"tool_approval"`.
+        prompt: Human-readable prompt.
+        payload: Structured interaction payload from the daemon.
+        turn_id: The suspended turn.
+    """
+
     def __init__(self, suspended: Suspended) -> None:
         super().__init__(
             f"Turn suspended on interaction '{suspended.interaction_id}' ({suspended.kind}): {suspended.prompt}"
@@ -359,6 +464,25 @@ class BorrilSuspendedError(RuntimeError):
 
 
 class ReasoningEffort(str, Enum):
+    """How much reasoning a model should do on a call.
+
+    Provider adapters translate these values to the levels a model supports.
+    `NONE` asks for reasoning off, or the lowest supported level on models that
+    cannot turn it off. `ADAPTIVE` selects a provider's adaptive thinking mode
+    and maps to medium where adaptive thinking is unsupported. `MAX` requests
+    the highest supported level, mapped where needed (for example to `xhigh`
+    on OpenAI Responses and `high` on OpenAI-compatible chat).
+
+    Attributes:
+        NONE: No reasoning, or the lowest reasoning level the model supports.
+        LOW: Low reasoning effort.
+        MEDIUM: Medium reasoning effort.
+        HIGH: High reasoning effort.
+        MAX: Highest reasoning effort.
+        ADAPTIVE: Let the provider adapt the effort; maps to medium where
+            unsupported.
+    """
+
     NONE = "none"
     LOW = "low"
     MEDIUM = "medium"
@@ -369,6 +493,19 @@ class ReasoningEffort(str, Enum):
 
 @dataclass(frozen=True)
 class ContentPart:
+    """One text, image or document part of a user message.
+
+    Usually built with the factory classmethods rather than directly.
+
+    Attributes:
+        type: Part kind: `"text"`, `"image"` or `"document"`.
+        text: The text for a `"text"` part.
+        media_type: MIME type for an image or document, such as `"image/png"`
+            or `"application/pdf"`.
+        data_or_url: For an image or document, a URL or base64-encoded data.
+        filename: Optional file name for a document part, kept on the wire.
+    """
+
     type: str
     text: Optional[str] = None
     media_type: Optional[str] = None
@@ -377,16 +514,43 @@ class ContentPart:
 
     @classmethod
     def from_text(cls, text: str) -> "ContentPart":
+        """Returns a text part for a message.
+
+        Args:
+            text: The text to include.
+
+        Returns:
+            A text `ContentPart`.
+        """
         return cls(type="text", text=text)
 
     @classmethod
     def image_url(cls, url: str, media_type: str = "image/png") -> "ContentPart":
+        """Returns an image part pointing at a URL.
+
+        Args:
+            url: URL of the image.
+            media_type: MIME type of the image. Defaults to `"image/png"`.
+
+        Returns:
+            An image `ContentPart`.
+        """
         return cls(type="image", media_type=media_type, data_or_url=url)
 
     @classmethod
     def image_file(
         cls, path: str | Path, media_type: Optional[str] = None
     ) -> "ContentPart":
+        """Returns an image part that embeds a local file as base64 data.
+
+        Args:
+            path: Path to the image file to read.
+            media_type: MIME type of the image. When `None`, guessed from the
+                file extension, falling back to `"image/png"`.
+
+        Returns:
+            An image `ContentPart` holding the file's base64 bytes.
+        """
         p = Path(path)
         mt = media_type or mimetypes.guess_type(str(p))[0] or "image/png"
         b64 = base64.b64encode(p.read_bytes()).decode("ascii")
@@ -394,6 +558,15 @@ class ContentPart:
 
     @classmethod
     def pdf_file(cls, path: str | Path) -> "ContentPart":
+        """Returns a PDF document part that embeds a local file as base64 data.
+
+        Args:
+            path: Path to the PDF file to read. Its file name is kept as the
+                part's `filename`.
+
+        Returns:
+            A document `ContentPart` with media type `"application/pdf"`.
+        """
         p = Path(path)
         b64 = base64.b64encode(p.read_bytes()).decode("ascii")
         return cls(
@@ -404,6 +577,12 @@ class ContentPart:
         )
 
     def to_wire(self) -> dict[str, Any]:
+        """Returns this part as the wire dictionary sent to the daemon.
+
+        Returns:
+            A dictionary with the part's type and fields, filling in default
+            media types and empty text or data when unset.
+        """
         if self.type == "text":
             return {"type": "text", "text": self.text or ""}
         if self.type == "image":
@@ -424,11 +603,27 @@ class ContentPart:
 
 @dataclass(frozen=True)
 class ModelRef:
+    """A provider, model and optional reasoning effort.
+
+    Attributes:
+        provider: Provider id, the part before the `/` in `"provider/model"`,
+            such as `"anthropic"`.
+        model: Model name within the provider, such as `"claude-sonnet-5-5"`.
+        reasoning_effort: Reasoning effort to request from this model, or
+            `None` to use the model's default.
+    """
+
     provider: str
     model: str
     reasoning_effort: Optional[ReasoningEffort] = None
 
     def to_wire(self) -> dict[str, Any]:
+        """Returns this model reference as the wire dictionary sent to the daemon.
+
+        Returns:
+            A dictionary with `provider` and `model`, plus `reasoning_effort`
+            when set.
+        """
         out: dict[str, Any] = {"provider": self.provider, "model": self.model}
         if self.reasoning_effort is not None:
             out["reasoning_effort"] = self.reasoning_effort.value
@@ -454,6 +649,12 @@ class ModelPolicy:
     fallback: Optional[ModelRef] = None
 
     def to_wire(self) -> dict[str, Any]:
+        """Returns this model policy as the wire dictionary sent to the daemon.
+
+        Returns:
+            A dictionary with `primary`, plus `utility` and `fallback` when
+            set.
+        """
         out: dict[str, Any] = {"primary": self.primary.to_wire()}
         if self.utility is not None:
             out["utility"] = self.utility.to_wire()
@@ -464,6 +665,19 @@ class ModelPolicy:
 
 @dataclass(frozen=True)
 class ModelPricing:
+    """A model's prices in US dollars per million tokens.
+
+    Attributes:
+        input_per_mtok_usd: Price per million uncached input tokens.
+        cached_read_per_mtok_usd: Price per million input tokens read from the
+            prompt cache.
+        cache_write_per_mtok_usd: Price per million input tokens written to
+            the prompt cache.
+        output_per_mtok_usd: Price per million output tokens.
+        reasoning_per_mtok_usd: Price per million reasoning tokens when billed
+            above the output rate; `None` bills them at the output rate.
+    """
+
     input_per_mtok_usd: float
     cached_read_per_mtok_usd: float
     cache_write_per_mtok_usd: float
@@ -471,6 +685,12 @@ class ModelPricing:
     reasoning_per_mtok_usd: Optional[float] = None
 
     def to_wire(self) -> dict[str, Any]:
+        """Returns these prices as the wire dictionary sent to the daemon.
+
+        Returns:
+            A dictionary of per-million-token USD prices, including
+            `reasoning_per_mtok_usd` only when set.
+        """
         out: dict[str, Any] = {
             "input_per_mtok_usd": self.input_per_mtok_usd,
             "cached_read_per_mtok_usd": self.cached_read_per_mtok_usd,
@@ -484,6 +704,42 @@ class ModelPricing:
 
 @dataclass(frozen=True)
 class ProviderSpec:
+    """A model provider the daemon registers and uses for model calls.
+
+    Pass it to `Agent(provider=...)`, `Agent(providers=...)`, or
+    `BorrilClient.register_provider`. For offline replies, build one with
+    `ProviderSpec.scripted`.
+
+    Attributes:
+        id: Provider id, the part before the `/` in `"provider/model"`, such
+            as `"anthropic"` or `"local"`.
+        kind: Adapter to use: `"anthropic"`, `"openai"`,
+            `"openai_responses"`, `"openai_chat"`, `"gemini"`, `"deepseek"`,
+            `"openrouter"`, `"llama_cpp"`, `"ollama"`, `"openai_compat"`, or
+            `"scripted"`.
+        base_url: Base URL of the provider API. Required for `openai_compat`;
+            optional overrides exist for the built-in adapters, and
+            `llama_cpp` and `ollama` have local defaults.
+        api_key: Literal API key sent to the provider. Mutually exclusive with
+            `api_key_env`; required for Anthropic and OpenAI adapters unless
+            `api_key_env` is set.
+        api_key_env: Name of an environment variable the daemon reads the API
+            key from. The variable must be in the daemon's allowed provider
+            env allowlist; `None` uses `api_key` instead.
+        max_tokens: Maximum output tokens requested per model call, or `None`
+            for the adapter's or model catalog's default.
+        extra_headers: Extra HTTP headers, as `(name, value)` pairs, added to
+            every request.
+        extra_body: Extra JSON fields merged into every request body by
+            adapters that support them.
+        pricing: Map of model name or prefix pattern to `ModelPricing`,
+            registered when the provider is registered. Patterns match
+            case-insensitively against `provider:model` or `model`.
+        replies: Raw scripted replies when `kind="scripted"`: each entry is
+            `{"text": "..."}` or `{"tool_calls": [{"name": ..., "args": {...}}]}`.
+            Prefer `ProviderSpec.scripted` to build these.
+    """
+
     id: str
     kind: str
     base_url: Optional[str] = None
@@ -539,6 +795,12 @@ class ProviderSpec:
         return cls(id=id, kind="scripted", replies=wire)
 
     def to_wire(self) -> dict[str, Any]:
+        """Returns this provider spec as the wire dictionary sent to the daemon.
+
+        Returns:
+            A dictionary with `id` and `kind`, plus every set option and
+            non-empty collection, with pricing converted to wire form.
+        """
         out: dict[str, Any] = {"id": self.id, "kind": self.kind}
         if self.replies:
             out["replies"] = self.replies
@@ -574,6 +836,24 @@ def _extract_json_schema(schema: Any) -> Optional[dict[str, Any]]:
 
 @dataclass(frozen=True)
 class Port:
+    """An input port of an agent template and how its replies are handled.
+
+    Attributes:
+        id: Port name, such as `"chat"` or `"solve"`. Must match the template
+            port id used when routing messages and registering gates.
+        stream_mode: How reply text is streamed to the host.
+        output_schema: JSON Schema the final reply must match, as a dict or a
+            Pydantic-style model exposing `model_json_schema` or `schema`, or
+            `None` for unstructured text.
+        has_verifier_gate: Whether a host gate handler checks each draft reply
+            before it becomes final. Requires a `@gate(template_id, port_id)`
+            handler when the template is registered.
+        max_gate_retries: How many extra model attempts are allowed after a
+            retryable gate failure.
+        reasoning_effort: Reasoning effort override for calls on this port, or
+            `None` to use the primary model's effort.
+    """
+
     id: str
     stream_mode: StreamMode = StreamMode.LIVE_TEXT
     output_schema: Any = None
@@ -582,6 +862,12 @@ class Port:
     reasoning_effort: Optional[ReasoningEffort] = None
 
     def to_wire(self) -> dict[str, Any]:
+        """Returns this port as the wire dictionary sent to the daemon.
+
+        Returns:
+            A dictionary with the port id, extracted JSON Schema, stream mode,
+            gate settings and optional reasoning effort.
+        """
         out: dict[str, Any] = {
             "id": self.id,
             "output_schema": _extract_json_schema(self.output_schema),
@@ -651,6 +937,7 @@ class BudgetPolicy:
     idle_compaction_min_tokens: Optional[int] = 100_000
 
     def to_wire(self) -> dict[str, Any]:
+        """Returns these limits and settings as the daemon's wire dictionary."""
         wrap_up = wrap_up_to_wire(
             self.wrap_up_warning_at,
             self.wrap_up_allowance_usd,
@@ -681,11 +968,20 @@ class BudgetPolicy:
 
 @dataclass(frozen=True)
 class CoreProfileSlot:
+    """One named slot in an agent's core profile.
+
+    Attributes:
+        name: Slot name, unique within the schema.
+        max_entries: Most entries the slot may hold.
+        max_entry_chars: Character limit for each entry.
+    """
+
     name: str
     max_entries: int = 8
     max_entry_chars: int = 240
 
     def to_wire(self) -> dict[str, Any]:
+        """Returns this slot as the daemon's wire dictionary."""
         return {
             "name": self.name,
             "max_entries": self.max_entries,
@@ -695,10 +991,18 @@ class CoreProfileSlot:
 
 @dataclass(frozen=True)
 class CoreProfileSchema:
+    """The layout and limits of an agent's core profile.
+
+    Attributes:
+        max_total_chars: Total character budget across all slots.
+        slots: Named slots the profile may fill.
+    """
+
     max_total_chars: int = 3200
     slots: list[CoreProfileSlot] = field(default_factory=list)
 
     def to_wire(self) -> dict[str, Any]:
+        """Returns this schema as the daemon's wire dictionary."""
         return {
             "max_total_chars": self.max_total_chars,
             "slots": [s.to_wire() for s in self.slots],
@@ -707,6 +1011,11 @@ class CoreProfileSchema:
 
 @dataclass(frozen=True)
 class Template:
+    """A low-level agent template description sent to the daemon.
+
+    Most applications use `Agent(...)` instead of building a `Template`.
+    """
+
     id: str
     persona: str
     model_policy: ModelPolicy
@@ -735,6 +1044,17 @@ class Template:
     surface: Optional[str] = None
 
     def to_wire(self, resolved_tools: Optional[list[str]] = None) -> dict[str, Any]:
+        """Returns this template as the wire dictionary sent to the daemon.
+
+        Args:
+            resolved_tools: Tool names to send as `allowed_tools`. When
+                `None`, the template's `allowed_tools` entries are converted
+                to strings.
+
+        Returns:
+            The template dictionary, with its model policy, ports, policies,
+            skills and prompt fields converted to their wire forms.
+        """
         wire_tools = (
             resolved_tools
             if resolved_tools is not None
@@ -781,6 +1101,16 @@ class Template:
 
 @dataclass(frozen=True)
 class SuspendResult:
+    """Returned by `ToolContext.suspend` to pause a tool for a host interaction.
+
+    Attributes:
+        interaction_id: ID for the interaction; generated when omitted.
+        kind: Host-defined interaction kind.
+        prompt: Human-readable prompt for the host or person.
+        payload: Structured payload for the interaction.
+        on_steer: Whether a steering message keeps or cancels the suspension.
+    """
+
     interaction_id: str
     kind: str
     prompt: str
@@ -788,6 +1118,7 @@ class SuspendResult:
     on_steer: OnSteerPolicy = OnSteerPolicy.KEEP
 
     def to_wire(self) -> dict[str, Any]:
+        """Returns this suspension as the daemon's wire dictionary."""
         return {
             "kind": "suspend",
             "interaction": {
@@ -802,6 +1133,15 @@ class SuspendResult:
 
 @dataclass(frozen=True)
 class GateResult:
+    """The verdict a verifier gate returns for a draft reply.
+
+    Attributes:
+        passed: Whether the draft is accepted.
+        normalized_output: Replacement output when the gate normalized it.
+        diagnostics: Why the gate rejected the draft.
+        retryable: Whether a rejection allows another model attempt.
+    """
+
     passed: bool
     normalized_output: Any = None
     diagnostics: str = ""
@@ -809,13 +1149,31 @@ class GateResult:
 
     @classmethod
     def pass_(cls, normalized_output: Any = None) -> "GateResult":
+        """Returns a passing verdict, optionally with normalized output.
+
+        Args:
+            normalized_output: Replacement output, or `None` to keep the draft.
+
+        Returns:
+            A passing `GateResult`.
+        """
         return cls(passed=True, normalized_output=normalized_output)
 
     @classmethod
     def fail(cls, diagnostics: str, *, retryable: bool = True) -> "GateResult":
+        """Returns a failing verdict with feedback for the model.
+
+        Args:
+            diagnostics: Feedback explaining why the draft failed.
+            retryable: Whether the daemon may retry the model call.
+
+        Returns:
+            A failing `GateResult`.
+        """
         return cls(passed=False, diagnostics=diagnostics, retryable=retryable)
 
     def to_wire(self) -> dict[str, Any]:
+        """Returns this verdict as the daemon's wire dictionary."""
         if self.passed:
             out: dict[str, Any] = {"verdict": "pass"}
             if self.normalized_output is not None:
@@ -830,6 +1188,21 @@ class GateResult:
 
 @dataclass(frozen=True)
 class ResumeDecision:
+    """What a host decides for a suspended turn, passed to `Session.resume`.
+
+    Prefer the classmethods `approve`, `reject`, `edit`, `answer` and
+    `approve_plan` over constructing this directly.
+
+    Attributes:
+        kind: Decision kind: `"approve"`, `"reject"`, `"edit"`, `"answer"` or
+            `"approve_plan"`.
+        edited_args: Replacement tool arguments for an `"edit"` decision.
+        source: Who made the decision, usually `"user"`.
+        reason: Rejection reason sent back to the model.
+        mode: Permission mode after `approve_plan`, or `None` for the default.
+        answers: Dialog answers for an `"answer"` decision.
+    """
+
     kind: str
     edited_args: Any = None
     source: str = "user"
@@ -855,10 +1228,28 @@ class ResumeDecision:
 
     @classmethod
     def approve(cls) -> "ResumeDecision":
+        """Approves the pending tool call once.
+
+        Returns:
+            The decision to pass to `Session.resume`.
+
+        Examples:
+            ```python
+            await session.resume(interaction_id, ResumeDecision.approve())
+            ```
+        """
         return cls(kind="approve")
 
     @classmethod
     def edit(cls, edited_args: Any) -> "ResumeDecision":
+        """Approves the pending tool call with edited arguments.
+
+        Args:
+            edited_args: Replacement arguments to run the tool with.
+
+        Returns:
+            The decision to pass to `Session.resume`.
+        """
         return cls(kind="edit", edited_args=edited_args)
 
     @classmethod
@@ -876,9 +1267,19 @@ class ResumeDecision:
 
     @classmethod
     def reject(cls, reason: str, *, source: str = "user") -> "ResumeDecision":
+        """Rejects the pending tool call or question with a reason.
+
+        Args:
+            reason: Explanation the model reads in the tool result.
+            source: Who rejected it, usually `"user"`.
+
+        Returns:
+            The decision to pass to `Session.resume`.
+        """
         return cls(kind="reject", reason=reason, source=source)
 
     def to_wire(self) -> dict[str, Any]:
+        """Returns this decision as the daemon's wire dictionary."""
         if self.kind == "approve":
             return {"kind": "approve"}
         if self.kind == "edit":
@@ -948,7 +1349,22 @@ class ToolContext:
         interaction_id: Optional[str] = None,
         on_steer: OnSteerPolicy = OnSteerPolicy.KEEP,
     ) -> SuspendResult:
+        """Suspends the running tool call on a host interaction.
 
+        The tool returns this result to pause its call until the host or a
+        person responds; the turn becomes suspended like a tool approval.
+
+        Args:
+            kind: Interaction kind understood by the host.
+            prompt: Human-readable prompt for the host or person.
+            payload: Structured payload for the interaction.
+            interaction_id: Explicit interaction id; a random id is generated
+                when omitted.
+            on_steer: Whether a steering message keeps or cancels the wait.
+
+        Returns:
+            The `SuspendResult` to return from the tool.
+        """
         return SuspendResult(
             interaction_id=interaction_id or f"int_{uuid.uuid4().hex}",
             kind=kind,
@@ -960,6 +1376,16 @@ class ToolContext:
 
 @dataclass(frozen=True)
 class GateContext:
+    """Context passed to a host verifier gate handler.
+
+    Attributes:
+        gate_id: Id of the pending gate call.
+        instance_id: The agent instance whose reply is being gated.
+        turn_id: The turn being gated.
+        port_id: Port whose verifier gate is running.
+        attempt: Verification attempt number, starting at 1.
+    """
+
     gate_id: str
     instance_id: str
     turn_id: str
@@ -969,6 +1395,11 @@ class GateContext:
 
 @dataclass(frozen=True)
 class BorrilEvent:
+    """A low-level event from the daemon's `BorrilClient.events_since` stream.
+
+    Higher-level users receive `AgentEvent` objects from `Session.stream`.
+    """
+
     type: str
     instance_id: str
     turn_id: str
@@ -976,10 +1407,12 @@ class BorrilEvent:
 
     @property
     def event_seq(self) -> int:
+        """Position of the event in its instance's stream."""
         return int(self.data.get("event_seq", 0) or 0)
 
     @property
     def text_delta(self) -> Optional[str]:
+        """The answer text delta when this is a `stream.delta` event, else `None`."""
         if self.type == "stream.delta":
             val = self.data.get("text_delta")
             return val if isinstance(val, str) else None
@@ -987,6 +1420,7 @@ class BorrilEvent:
 
     @property
     def reasoning_delta(self) -> Optional[str]:
+        """The reasoning delta when this is a `stream.reasoning_delta`, else `None`."""
         if self.type == "stream.reasoning_delta":
             val = self.data.get("reasoning_delta")
             return val if isinstance(val, str) else None
@@ -994,16 +1428,19 @@ class BorrilEvent:
 
     @property
     def cost(self) -> Optional[dict[str, Any]]:
+        """The event's cost dictionary, when it carries one."""
         val = self.data.get("cost")
         return val if isinstance(val, dict) else None
 
     @property
     def usage(self) -> Optional[dict[str, Any]]:
+        """The event's usage dictionary, when it carries one."""
         val = self.data.get("usage")
         return val if isinstance(val, dict) else None
 
     @property
     def is_terminal(self) -> bool:
+        """Whether this event ends a turn."""
         return self.type in (
             "turn.completed",
             "turn.suspended",

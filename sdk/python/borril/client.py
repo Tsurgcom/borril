@@ -318,6 +318,23 @@ class ToolGroup:
 
 
 class BorrilClient:
+    """A connection to a `borrild` daemon.
+
+    Most applications use `Agent`, which starts or shares a client and
+    registers its agent. Use `BorrilClient` directly to register providers,
+    templates, tools, gates and hooks, dispatch turns, subscribe to events
+    and inspect what the daemon stores. Create one with
+    `BorrilClient.local()` for a private daemon, `BorrilClient.connect_uds()`
+    or `attach()` for a running one, or construct it with a socket path, then
+    connect with `async with` or `await connect()`.
+
+    Examples:
+        ```python
+        async with BorrilClient.local() as client:
+            stats = await client.daemon_stats()
+        ```
+    """
+
     def __init__(
         self,
         socket: Optional[str] = None,
@@ -492,7 +509,35 @@ class BorrilClient:
         stream_idle_timeout: Optional[float] = 120.0,
         ordered_requests: bool = False,
     ) -> "BorrilClient":
+        """Creates a client that connects to a running `borrild` Unix socket.
 
+        The client is not connected until `await connect()` or `async with`.
+        With `socket_path` omitted it uses `BORRIL_SOCKET`, else
+        `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/<uid>/borril.sock`.
+
+        Args:
+            socket_path: The daemon's Unix socket path, or `None` for the
+                default socket.
+            host_id: Name the client gives the daemon.
+            role: `"host"`, `"client"` or `"observer"`; `None` picks `"host"`
+                when tools, templates, hooks or other definitions were added
+                to the client, else `"observer"`.
+            takeover: Replace another active host connection instead of
+                failing the handshake.
+            auto_reconnect: Reconnect and resubscribe after a lost socket
+                while subscribers or callbacks are registered.
+            rpc_timeout: Seconds to wait for each daemon reply.
+            stream_idle_timeout: Seconds a turn stream may stay silent before
+                checking whether its turn is still running or queued.
+            ordered_requests: Handle daemon requests one at a time, in order.
+
+        Returns:
+            A client that is not connected yet.
+
+        Raises:
+            RuntimeError: At connect time, when no socket path was given and
+                no default socket path can be found.
+        """
         return cls(
             socket=str(socket_path) if socket_path is not None else None,
             host_id=host_id,
@@ -505,7 +550,16 @@ class BorrilClient:
         )
 
     def tool_group(self, prefix: str) -> ToolGroup:
+        """Returns a group that registers tools under a shared name prefix.
 
+        Each tool in the group is named `<prefix>_<name>`.
+
+        Args:
+            prefix: The name prefix; trailing `_` and `.` are stripped.
+
+        Returns:
+            A new `ToolGroup` bound to this client.
+        """
         return ToolGroup(self, prefix)
 
     async def __aenter__(self) -> "BorrilClient":
@@ -548,9 +602,23 @@ class BorrilClient:
                     )
 
     def add_provider(self, spec: ProviderSpec) -> None:
+        """Queues a provider to register with the daemon on connect.
+
+        Replaces any provider already added under the same `spec.id`.
+
+        Args:
+            spec: The provider to register.
+        """
         self._providers[spec.id] = spec
 
     def add_pricing(self, model_pattern: str, pricing: ModelPricing) -> None:
+        """Queues model prices to register with the daemon on connect.
+
+        Args:
+            model_pattern: A model name, `provider:model` or prefix pattern;
+                matching ignores case and a trailing `*`.
+            pricing: Prices per million tokens.
+        """
         self._pricing[model_pattern] = pricing
 
     def add_skill(self, skill: Skill) -> None:
@@ -584,10 +652,32 @@ class BorrilClient:
             self._skills[sk.name] = sk
 
     def add_template(self, template: Template) -> None:
+        """Queues an agent template to register with the daemon on connect.
+
+        Replaces any template added before under the same `template.id`. A
+        port with `has_verifier_gate=True` needs a matching `@gate` handler
+        when the client connects.
+
+        Args:
+            template: The template to register.
+        """
         self._templates[template.id] = template
 
     def add_tool(self, tool_or_fn: Tool | Callable[..., Any]) -> Tool:
+        """Adds a tool to the client so it is registered with the daemon on connect.
 
+        A plain function is wrapped with `Tool`. Replaces any tool already
+        added under the same name.
+
+        Args:
+            tool_or_fn: A `Tool` or a function to wrap.
+
+        Returns:
+            The `Tool` added.
+
+        Raises:
+            ValueError: A tool option is invalid.
+        """
         t = tool_or_fn if isinstance(tool_or_fn, Tool) else Tool(tool_or_fn)
         self._tools[t.name] = t
         return t
@@ -642,6 +732,21 @@ class BorrilClient:
         template_id: str,
         port_id: str,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """Registers a verifier gate handler for a template port.
+
+        Use it as a decorator on a function that takes a `GateContext` and
+        the draft output. The template's port must set
+        `has_verifier_gate=True`. A handler may be sync or async and returns a
+        `GateResult`, a verdict dict with `"verdict"`, or any other value to
+        accept the draft with that value as `normalized_output`.
+
+        Args:
+            template_id: Template the port belongs to.
+            port_id: Port whose drafts the gate checks.
+
+        Returns:
+            A decorator that registers the handler and returns it unchanged.
+        """
 
         def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
             self._gates[f"{template_id}:{port_id}"] = fn
@@ -656,7 +761,33 @@ class BorrilClient:
         timeout_ms: Optional[int] = None,
         on_error: Optional[str] = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """Registers a hook handler that the daemon runs during turns.
 
+        Use it as a decorator on a function taking one hook input dictionary.
+        The handler may be sync or async. Valid hooks are
+        `before_provider_request`, `before_tool`, `after_tool`, `on_yield`,
+        `before_compact` and `after_compact`. `before_tool` returns an action
+        such as `{"action": "allow"}`, `{"action": "edit_args", "args": ...}`,
+        `{"action": "deny", "reason": ...}` or `{"action": "suspend", ...}`;
+        `before_provider_request` returns request overrides such as
+        `extra_body`, `extra_headers`, `reasoning_effort` and
+        `max_output_tokens`, or `None`.
+
+        Args:
+            hook_name: Name of the hook; one of the six supported hooks.
+            timeout_ms: Milliseconds the daemon waits for this hook before
+                treating it as failed; `None` keeps the default timeout.
+            on_error: What the daemon does when the handler fails or times
+                out: `"deny"` or `"allow"`. `"deny"` is the default for
+                `before_tool` and `"allow"` for the other hooks.
+
+        Returns:
+            A decorator that registers the handler and returns it unchanged.
+
+        Raises:
+            ValueError: `hook_name` is unknown, or `on_error` is not `"deny"`
+                or `"allow"`.
+        """
         if hook_name not in VALID_HOOK_NAMES:
             raise ValueError(
                 f"unknown hook '{hook_name}'; expected one of {sorted(VALID_HOOK_NAMES)}"
@@ -892,7 +1023,34 @@ class BorrilClient:
         return hello
 
     async def connect(self) -> dict[str, Any]:
+        """Connects to the daemon and registers this client's queued definitions.
 
+        Closes any existing connection first, starts a private `borrild` when
+        the client was created with `local()`, or connects to the Unix socket.
+        It then performs the protocol handshake and, when the role is
+        `"host"`, registers added providers, pricing, skills, tools, plugins,
+        MCP servers, templates and hooks. Handshake details are stored on
+        `daemon_boot_id`, `conn_id`, `reaped_orphans`, `server_capabilities`
+        and `negotiated_protocol_version`.
+
+        Returns:
+            The daemon's handshake reply, with the negotiated
+            `protocol_version`, `host_id`, `role`, `conn_id`,
+            `daemon_boot_id`, `event_log`, `reaped_orphans` and
+            `capabilities`.
+
+        Raises:
+            ValueError: A template port has `has_verifier_gate=True` without
+                a matching `@gate` handler.
+            PermissionError: The socket or the daemon on it belongs to another
+                user.
+            BorrilRpcError: The daemon rejected the handshake or a
+                registration, such as when another host is active without
+                `takeover`.
+            OSError: The socket cannot be reached.
+            RuntimeError: No default socket path was found or the managed
+                daemon did not start.
+        """
         if self._writer is not None:
             await self.close()
 
@@ -991,7 +1149,18 @@ class BorrilClient:
                 self.add_plugin(fresh_plugin)
 
     async def close(self, *, drain_timeout: float = 2.0) -> None:
+        """Closes the connection and stops a managed daemon.
 
+        Cancels in-flight host callbacks and tool, gate and hook handlers,
+        waits up to `drain_timeout` seconds for them to finish, stops the
+        reader, fails pending requests and subscribers with `ConnectionError`,
+        and stops a private `borrild` process started by `local()`. Safe to
+        call more than once.
+
+        Args:
+            drain_timeout: Seconds to wait for cancelled callbacks before
+                closing the transport.
+        """
         async with self._close_lock:
             self._closing = True
 
@@ -1084,12 +1253,38 @@ class BorrilClient:
                 self._stderr_task = None
 
     async def register_provider(self, spec: ProviderSpec) -> dict[str, Any]:
+        """Registers a provider with the connected daemon and keeps it for reconnects.
+
+        Args:
+            spec: The provider to register.
+
+        Returns:
+            The daemon's reply, with `ok`, `id` and `kind`.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the provider, for example an
+                unknown kind, a missing API key, a disallowed environment
+                variable or invalid scripted replies.
+        """
         self._providers[spec.id] = spec
         return await self._rpc("registry.register_provider", spec.to_wire())
 
     async def register_pricing(
         self, model_pattern: str, pricing: ModelPricing
     ) -> dict[str, Any]:
+        """Registers model prices on the connected daemon and keeps them for reconnects.
+
+        Args:
+            model_pattern: A model name, `provider:model` or prefix pattern;
+                matching ignores case and a trailing `*`.
+            pricing: Prices per million tokens.
+
+        Returns:
+            The daemon's reply, with `ok` and `model_pattern`.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
         self._pricing[model_pattern] = pricing
         return await self._rpc(
             "registry.register_pricing",
@@ -1123,6 +1318,22 @@ class BorrilClient:
     async def register_tool(
         self, tool_or_fn: Tool | Callable[..., Any]
     ) -> dict[str, Any]:
+        """Registers a host tool on the connected daemon.
+
+        Adds the tool to the client as `add_tool` does, then sends its
+        definition so the daemon can invoke it on this connection.
+
+        Args:
+            tool_or_fn: A `Tool` or a function to wrap.
+
+        Returns:
+            The daemon's reply, with `ok` and the tool's `name`.
+
+        Raises:
+            ValueError: A tool option is invalid.
+            BorrilRpcError: The daemon rejected the tool or this connection
+                cannot register tools.
+        """
         tool_obj = self.add_tool(tool_or_fn)
         return await self._send_register_tool(tool_obj)
 
@@ -1226,6 +1437,28 @@ class BorrilClient:
         wasm.name = reply["name"]
 
     async def register_template(self, template: Template) -> dict[str, Any]:
+        """Registers an agent template on the connected daemon.
+
+        Replaces any template with the same id. A template is an immutable
+        snapshot: new sessions use the new registration, while loaded sessions
+        keep the snapshot they started with until they hibernate. Allowed
+        tools given as `ToolGroup`, `Tool`, callable or name are resolved to
+        tool names.
+
+        Args:
+            template: The template to register.
+
+        Returns:
+            The daemon's reply, with `ok` and the template's `id`.
+
+        Raises:
+            ValueError: A port has `has_verifier_gate=True` without a
+                matching `@gate` handler.
+            TypeError: An `allowed_tools` entry is unsupported.
+            BorrilRpcError: The daemon rejected the template, for example
+                because it names an unregistered tool, skill or mount, or
+                this connection cannot register templates.
+        """
         self._validate_template_gates(template)
         self._templates[template.id] = template
         resolved = self._resolve_template_tools(template)
@@ -1493,7 +1726,27 @@ class BorrilClient:
         hook_timeouts_ms: Optional[dict[str, int]] = None,
         on_error: Optional[dict[str, str]] = None,
     ) -> dict[str, Any]:
+        """Registers this client's hook handlers on the connected daemon.
 
+        Args:
+            hooks: Hook names to enable; `None` enables every hook registered
+                with `@hook`.
+            timeout_ms: Default milliseconds the daemon waits for each hook
+                handler; `None` uses the client's default of 15000.
+            hook_timeouts_ms: Per-hook timeout overrides in milliseconds,
+                merged with timeouts set in `@hook`.
+            on_error: Per-hook failure policy, `"deny"` or `"allow"`, merged
+                with policies set in `@hook`.
+
+        Returns:
+            The daemon's reply, with `ok`, the sorted `hooks` list and the
+            default `timeout_ms`.
+
+        Raises:
+            ValueError: A hook name is not one of the supported hooks.
+            BorrilRpcError: The daemon rejected the registration, for example
+                an invalid policy or a connection that cannot register hooks.
+        """
         hook_names = sorted(self._hooks.keys()) if hooks is None else list(hooks)
         for name in hook_names:
             if name not in VALID_HOOK_NAMES:
@@ -1531,11 +1784,38 @@ class BorrilClient:
         )
 
     async def daemon_stats(self) -> dict[str, Any]:
+        """Returns runtime statistics of the connected daemon.
+
+        Returns:
+            The daemon's reply, with `status` (`"ok"` or `"draining"`),
+            `profile`, `version`, `protocol_version`, `daemon_boot_id`, `pid`,
+            `uptime_ms`, `connected_peers`, `callback_peer_id`,
+            `resident_instances`, `active_turns`, `active_subagents`,
+            `pending_host_callbacks`, `reaped_orphans`, `active_hooks` and
+            `registered_counts`.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
         return await self._rpc("daemon.stats", {})
 
     async def registry_list(
         self, *, include: Optional[list[str]] = None
     ) -> dict[str, Any]:
+        """Lists what the connected daemon has registered.
+
+        Args:
+            include: Section names to include, or `None` for all standard
+                sections. Sections are `providers`, `skills`, `tools`,
+                `mounts`, `templates`, `plugins`, `pricing` and `hooks`;
+                `catalog` adds the model catalog providers.
+
+        Returns:
+            A dictionary keyed by section name with lists of entries.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
         params: dict[str, Any] = {}
         if include is not None:
             params["include"] = include
@@ -1550,6 +1830,23 @@ class BorrilClient:
         limit: int = 100,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
+        """Lists stored sessions, most recently active first.
+
+        Args:
+            template_id: Only sessions of this template.
+            lifecycle: Only sessions in this lifecycle, such as `"active"` or
+                `"hibernated"`.
+            resident_only: Only sessions currently loaded in memory.
+            limit: Most sessions to return.
+            offset: Number of sessions to skip.
+
+        Returns:
+            Each session's inspection dictionary, as `inspect` reports under
+            `instance`.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
         params: dict[str, Any] = {
             "resident_only": resident_only,
             "limit": limit,
@@ -1569,6 +1866,23 @@ class BorrilClient:
         after_seq: int = 0,
         limit: int = 100,
     ) -> dict[str, Any]:
+        """Returns a session's stored history entries after a position.
+
+        Clients and observers receive user messages and steers with
+        credentials masked.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            after_seq: Return entries after this history position.
+            limit: Most entries to return.
+
+        Returns:
+            `{"entries": [...], "latest_seq": int}`.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request, for example an
+                invalid instance id.
+        """
         return await self._rpc(
             "instance.history",
             {"instance_id": instance_id, "after_seq": after_seq, "limit": limit},
@@ -1586,6 +1900,29 @@ class BorrilClient:
         after_id: Optional[int] = None,
         limit: int = 100,
     ) -> dict[str, Any]:
+        """Queries stored model-call traces.
+
+        Args:
+            instance_id: Only traces of this instance.
+            root_turn_id: Only traces of this root turn, subagents included.
+            turn_id: Only traces of this turn.
+            event_type: Only traces of this event type.
+            since_ms: Only traces created at or after this epoch time in
+                milliseconds.
+            until_ms: Only traces created at or before this epoch time in
+                milliseconds.
+            after_id: Only traces with an id greater than this, for paging.
+            limit: Most traces to return.
+
+        Returns:
+            `{"traces": [...], "next_after_id": int | None}` where each trace
+            has its id, instance and turn ids, step index, event type,
+            provider, model, token counts, cost, latency, payload and creation
+            time.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
         params: dict[str, Any] = {"limit": limit}
         for k, v in (
             ("instance_id", instance_id),
@@ -1610,6 +1947,27 @@ class BorrilClient:
         until_ms: Optional[int] = None,
         group_by: Optional[str] = None,
     ) -> dict[str, Any]:
+        """Summarizes model usage and cost from stored traces.
+
+        Args:
+            instance_id: Only usage of this instance.
+            template_id: Only usage of sessions of this template.
+            root_turn_id: Only usage of this root turn, subagents included.
+            since_ms: Only usage created at or after this epoch time in
+                milliseconds.
+            until_ms: Only usage created at or before this epoch time in
+                milliseconds.
+            group_by: Group breakdown dimension: `"model"`, `"provider"` or
+                `"instance"`.
+
+        Returns:
+            Totals with `total_calls`, token counts, `cache_hit_rate`,
+            `avg_latency_ms`, `cost_microdollars` and `total_cost_usd`, and
+            `groups` with the same metrics per key when `group_by` is set.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
         params: dict[str, Any] = {}
         for k, v in (
             ("instance_id", instance_id),
@@ -1630,6 +1988,22 @@ class BorrilClient:
         byte_offset: int = 0,
         max_bytes: int = 1024 * 1024,
     ) -> dict[str, Any]:
+        """Returns one stored artifact, or a byte range of its content.
+
+        Args:
+            artifact_id: Id of the artifact.
+            byte_offset: Byte offset in the content to start at.
+            max_bytes: Most content bytes to return.
+
+        Returns:
+            `{"found": False, "artifact": None}` when there is no such
+            artifact, else `{"found": True, "artifact": {...}}` with the
+            artifact's metadata and `content`, `byte_offset`, `truncated` and
+            `next_offset`.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
         return await self._rpc(
             "artifact.get",
             {
@@ -1646,6 +2020,20 @@ class BorrilClient:
         turn_id: Optional[str] = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
+        """Lists the artifacts stored for a session.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            turn_id: Only artifacts of this turn.
+            limit: Most artifacts to return.
+
+        Returns:
+            Each artifact's summary dictionary with its ids, content type,
+            byte length, sha256 and creation time.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
         params: dict[str, Any] = {"instance_id": instance_id, "limit": limit}
         if turn_id is not None:
             params["turn_id"] = turn_id
@@ -1653,6 +2041,18 @@ class BorrilClient:
         return list(res.get("artifacts", []))
 
     async def prewarm(self, instance_id: str) -> dict[str, Any]:
+        """Loads a session into memory ahead of its first message.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+
+        Returns:
+            The daemon's reply, with `status` set to `"ready"`.
+
+        Raises:
+            BorrilRpcError: The instance id is invalid or the session could
+                not be loaded.
+        """
         return await self._rpc("instance.prewarm", {"instance_id": instance_id})
 
     async def dispatch(
@@ -1667,6 +2067,32 @@ class BorrilClient:
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
     ) -> str:
+        """Queues a message for a session's input port and returns its turn id.
+
+        The turn runs asynchronously; follow its events with a subscription,
+        `dispatch_stream` or `wait_turn`.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            port: The template's input port.
+            payload: The message or structured input payload.
+            attachments: Images, PDFs or text files sent with the message.
+            host_truth: Host-provided facts the model should treat as true.
+            idempotency_key: Deduplicates retries of the same message.
+            subscribe_deltas: Also forward text and reasoning deltas.
+            stream_id: Send the turn's events to this stream id, or `None` to
+                deliver them to all of this client's subscribers for the
+                instance.
+
+        Returns:
+            The new turn's id.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the dispatch, for example an
+                invalid instance id, a conflicting idempotency key or a
+                session being deleted.
+            BorrilDailyLimitError: The user reached their daily spend cap.
+        """
         params: dict[str, Any] = {
             "instance_id": instance_id,
             "port_id": port,
@@ -1916,6 +2342,29 @@ class BorrilClient:
         until_terminal: bool = False,
         stream_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        """Subscribes to a session's events on the connected daemon.
+
+        Creates a daemon subscription whose events are forwarded on this
+        connection, optionally tagged with `stream_id`; call `unsubscribe`
+        with the returned `subscription_id` when done.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            after_seq: Replay stored events after this sequence number first;
+                `0` starts from the beginning.
+            turn_id: Only events of this turn.
+            subscribe_deltas: Also forward text and reasoning deltas.
+            until_terminal: Stop after the first turn ends or suspends.
+            stream_id: Stream that receives the events, or `None`.
+
+        Returns:
+            The daemon's reply, with `subscription_id`, `instance_id`,
+            `after_seq`, `latest_seq` and `active_turn_id`.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request or the instance
+                id is invalid.
+        """
         params: dict[str, Any] = {
             "instance_id": instance_id,
             "after_seq": after_seq,
@@ -1968,6 +2417,18 @@ class BorrilClient:
                     pass
 
     async def unsubscribe(self, subscription_id: str) -> dict[str, Any]:
+        """Cancels a subscription created by `subscribe`.
+
+        Args:
+            subscription_id: The subscription id returned by `subscribe`.
+
+        Returns:
+            The daemon's reply, with `ok` and `removed`; `removed` is `False`
+            when no subscription with that id belongs to this connection.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
         return await self._rpc(
             "instance.unsubscribe", {"subscription_id": subscription_id}
         )
@@ -2071,6 +2532,35 @@ class BorrilClient:
         subscribe_deltas: bool = True,
         idle_timeout: Optional[float] = None,
     ) -> AsyncIterator[BorrilEvent]:
+        """Dispatches a message and yields the events of its turn.
+
+        Registers a temporary subscription, dispatches with
+        `subscribe_deltas` and yields `BorrilEvent`s for the new turn until a
+        terminal event (`is_terminal`). The subscription is removed when the
+        stream ends or closes.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            port: The template's input port.
+            payload: The message or structured input payload.
+            attachments: Images, PDFs or text files sent with the message.
+            host_truth: Host-provided facts the model should treat as true.
+            idempotency_key: Deduplicates retries of the same message.
+            subscribe_deltas: Also yield text and reasoning deltas.
+            idle_timeout: Seconds without an event before checking whether
+                the turn still runs or is queued; defaults to the client's
+                `stream_idle_timeout`.
+
+        Yields:
+            Each `BorrilEvent` of the turn, including its terminal event.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the dispatch.
+            BorrilDailyLimitError: The user reached their daily spend cap.
+            TimeoutError: The stream was idle and the turn is no longer
+                running or queued.
+            ConnectionError: The connection closed before the turn completed.
+        """
 
         slot = _SubscriberSlot(queue=asyncio.Queue(maxsize=self.stream_queue_size))
         self._subscribe_slot(instance_id, slot)
@@ -2114,6 +2604,26 @@ class BorrilClient:
         poll_interval: float = 0.2,
         timeout: float = 120.0,
     ) -> dict[str, Any]:
+        """Waits for a turn to finish or suspend by polling its stored events.
+
+        Polls `events_since` from `after_seq` until it finds a stored
+        `TurnFinished` or `TurnSuspended` event for `turn_id`.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            turn_id: The turn to wait for.
+            after_seq: Only scan events after this sequence number.
+            poll_interval: Seconds between polls.
+            timeout: Seconds to wait before giving up.
+
+        Returns:
+            The stored event record for the turn's terminal or suspension
+            event.
+
+        Raises:
+            TimeoutError: No such event was stored within `timeout` seconds.
+            BorrilRpcError: The daemon rejected a poll request.
+        """
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
@@ -2135,12 +2645,43 @@ class BorrilClient:
             await asyncio.sleep(poll_interval)
 
     async def steer(self, instance_id: str, content: str) -> dict[str, Any]:
+        """Adds a message to a running turn.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            content: The message for the model.
+
+        Returns:
+            The daemon's reply: `{"action": ..., "applied": bool}`. `applied`
+            is `True` when the model will read the message in the current
+            turn, and `False` when no turn could take it, such as when none is
+            running or the turn is suspended.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
         return await self._rpc(
             "instance.steer",
             {"instance_id": instance_id, "content": content},
         )
 
     async def cancel(self, instance_id: str, *, scope: str = "turn") -> dict[str, Any]:
+        """Cancels a session's running turn.
+
+        Also cancels pending host callbacks for the instance.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            scope: `"turn"` cancels the current turn; `"tree"` also cancels
+                subagents it spawned.
+
+        Returns:
+            The daemon's reply, with `status` set to `"cancelling"` when the
+            session was resident or `"idle"` otherwise.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
         return await self._rpc(
             "instance.cancel",
             {"instance_id": instance_id, "scope": scope},
@@ -2155,6 +2696,25 @@ class BorrilClient:
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        """Answers a suspended interaction and lets the turn continue.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            interaction_id: The interaction the session is suspended on.
+            decision: What to do, built with `ResumeDecision.approve()`,
+                `.reject()`, `.edit()`, `.answer()` or `.approve_plan()`.
+            subscribe_deltas: Also forward text and reasoning deltas.
+            stream_id: Send the resumed turn's events to this stream id, or
+                `None` to deliver them to all of this client's subscribers
+                for the instance.
+
+        Returns:
+            The daemon's reply, with `ok` and the resumed turn's `turn_id`.
+
+        Raises:
+            BorrilRpcError: The interaction is unknown or the decision does
+                not fit it.
+        """
         params: dict[str, Any] = {
             "instance_id": instance_id,
             "interaction_id": interaction_id,
@@ -2174,6 +2734,33 @@ class BorrilClient:
         subscribe_deltas: bool = True,
         idle_timeout: Optional[float] = None,
     ) -> AsyncIterator[BorrilEvent]:
+        """Resumes a suspended turn and yields the events of its resumed turn.
+
+        Registers a temporary subscription, calls `resume` and yields the
+        resumed turn's `BorrilEvent`s until a terminal event. The subscription
+        is removed when the stream ends or closes.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            interaction_id: The interaction the session is suspended on.
+            decision: What to do, built with `ResumeDecision.approve()`,
+                `.reject()`, `.edit()`, `.answer()` or `.approve_plan()`.
+            subscribe_deltas: Also yield text and reasoning deltas.
+            idle_timeout: Seconds without an event before checking whether
+                the turn still runs or is queued; defaults to the client's
+                `stream_idle_timeout`.
+
+        Yields:
+            Each `BorrilEvent` of the resumed turn, including its terminal
+            event.
+
+        Raises:
+            BorrilRpcError: The interaction is unknown or the decision does
+                not fit it.
+            TimeoutError: The stream was idle and the turn is no longer
+                running or queued.
+            ConnectionError: The connection closed before the turn completed.
+        """
 
         slot = _SubscriberSlot(queue=asyncio.Queue(maxsize=self.stream_queue_size))
         self._subscribe_slot(instance_id, slot)
@@ -2211,6 +2798,21 @@ class BorrilClient:
     async def fork(
         self, source_instance_id: str, target_instance_id: str
     ) -> dict[str, Any]:
+        """Copies a session's stored state and history into a new session.
+
+        Args:
+            source_instance_id: Instance to copy from, as `template_id:key`.
+            target_instance_id: New instance, as `template_id:key`; it must
+                not exist yet.
+
+        Returns:
+            The daemon's reply, `{"ok": True}`.
+
+        Raises:
+            BorrilRpcError: The source is missing, has an actively running
+                turn or is being deleted, the target already exists, or an
+                instance id is invalid.
+        """
         return await self._rpc(
             "instance.fork",
             {
@@ -2225,12 +2827,46 @@ class BorrilClient:
         after_seq: int = 0,
         limit: int = 100,
     ) -> dict[str, Any]:
+        """Returns a session's durable events after a sequence number.
+
+        Durable events include turn endings, suspensions, undo/redo and
+        failed proactive checks.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            after_seq: Return events with a sequence number greater than this.
+            limit: Most events to return.
+
+        Returns:
+            `{"events": [...], "latest_seq": int}`. Each record has
+            `instance_id`, `event_seq`, `turn_id`, `event` and
+            `created_at_ms`; failed proactive checks are marked
+            `"proactive": True`.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
         return await self._rpc(
             "instance.events_since",
             {"instance_id": instance_id, "after_seq": after_seq, "limit": limit},
         )
 
     async def inspect(self, instance_id: str) -> dict[str, Any]:
+        """Reads a session's state without loading it into memory.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+
+        Returns:
+            `{"found": bool, "instance": {...}, "active_subagents": int}`.
+            `instance` is `None` when nothing is stored; otherwise it holds
+            the session's lifecycle, residency, active turn, suspended
+            interaction, usage, context, model and other state fields.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request, for example an
+                invalid instance id.
+        """
         return await self._rpc("instance.inspect", {"instance_id": instance_id})
 
     async def _turn_in_progress(self, instance_id: str) -> bool:
@@ -3128,6 +3764,21 @@ class BorrilClient:
         port_id: str,
         payload: Any,
     ) -> str:
+        """Sends a message from one agent instance to another's input port.
+
+        Args:
+            from_instance_id: Sending instance, as `template_id:key`.
+            target_instance_id: Receiving instance, as `template_id:key`.
+            port_id: The target template's input port.
+            payload: The message or structured input payload.
+
+        Returns:
+            The turn id queued on the target instance.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request, for example an
+                invalid instance id or an instance being deleted.
+        """
         res = await self._rpc(
             "bus.send",
             {
@@ -3151,6 +3802,26 @@ class BorrilClient:
         created_at_ms: int = 0,
         namespace: str | None = None,
     ) -> dict[str, Any]:
+        """Stores or replaces a memory entry in a session's vault.
+
+        Args:
+            entry_id: Id of the entry.
+            instance_id: Instance as `template_id:key`.
+            content: Text to store and make searchable.
+            source_turn_id: Turn the memory came from.
+            category: Memory category, such as `"episodic"`.
+            confidence: Confidence from 0 to 1.
+            created_at_ms: Creation time in epoch milliseconds.
+            namespace: Vault namespace; defaults to `vault:<instance_id>`,
+                or `instance_id` itself when it already starts with `vault:`.
+
+        Returns:
+            The daemon's reply, with `ok` and the entry's `id`.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the entry, for example an
+                invalid namespace or a session being deleted.
+        """
         resolved_ns = (
             namespace
             if namespace is not None
@@ -3181,6 +3852,24 @@ class BorrilClient:
         query: str,
         limit: int = 10,
     ) -> list[dict[str, Any]]:
+        """Searches a session's vault for memories matching a query.
+
+        Args:
+            instance_id: Instance as `template_id:key`; searches its
+                `vault:<instance_id>` namespace.
+            query: Search text.
+            limit: Most entries to return.
+
+        Returns:
+            Matching entries, ranked by relevance and citations, each with
+            `id`, `namespace`, `category`, `content`, `source_turn_id`,
+            `confidence`, `citation_count`, `last_cited_at_ms` and
+            `created_at_ms`.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request, for example an
+                invalid instance id.
+        """
         res = await self._rpc(
             "vault.recall",
             {"instance_id": instance_id, "query": query, "limit": limit},
@@ -3188,6 +3877,19 @@ class BorrilClient:
         return list(res.get("entries", []))
 
     async def vault_record_citation(self, entry_id: str) -> dict[str, Any]:
+        """Records that a vault memory was cited, incrementing its citation count.
+
+        Also sets the entry's `last_cited_at_ms` to the current time.
+
+        Args:
+            entry_id: Id of the vault entry.
+
+        Returns:
+            The daemon's reply, `{"ok": True}`.
+
+        Raises:
+            BorrilRpcError: The daemon rejected the request.
+        """
         return await self._rpc("vault.record_citation", {"entry_id": entry_id})
 
     def _subscribe_slot(self, instance_id: str, slot: _SubscriberSlot) -> None:

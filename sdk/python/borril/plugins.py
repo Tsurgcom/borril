@@ -404,6 +404,12 @@ class McpServer:
         return f"mcp-{self.name}"
 
     def to_wire(self) -> dict[str, Any]:
+        """Returns the `registry.register_mount` parameters for this server.
+
+        Returns:
+            The server's wire parameters, including its transport, tools,
+            trust level and either the `command` or `url` settings.
+        """
         wire: dict[str, Any] = {
             "id": self.name,
             "transport": "stdio" if self.command is not None else "http",
@@ -428,6 +434,22 @@ class McpServer:
 def resolve_plugins(
     entries: Sequence[PluginSource],
 ) -> list[str | Plugin | WasmPlugin | McpServer]:
+    """Resolves plugin names, paths and plugin objects into plugin entries.
+
+    A path ending in `.wasm` becomes a `WasmPlugin`, a path or path-like
+    object that points at a plugin directory becomes a `Plugin` loaded from
+    it, and other strings are kept as built-in plugin names.
+
+    Args:
+        entries: Plugin entries, or a single entry.
+
+    Returns:
+        The resolved entries, ready to register with the daemon.
+
+    Raises:
+        TypeError: An entry is not a plugin name, path or plugin object.
+        ValueError: A plugin is listed more than once.
+    """
     if isinstance(entries, (str, os.PathLike, Plugin, WasmPlugin, McpServer)):
         entries = [entries]
     out: list[str | Plugin | WasmPlugin | McpServer] = []

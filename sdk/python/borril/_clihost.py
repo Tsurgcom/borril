@@ -33,6 +33,8 @@ _NATIVE_MAGIC = (
 
 
 class _UsageError(Exception):
+    """A user-facing error from loading or configuring the agent file."""
+
     def __init__(self, message: str) -> None:
         super().__init__(message)
         self.message = message
@@ -40,12 +42,15 @@ class _UsageError(Exception):
 
 @dataclasses.dataclass
 class _Loaded:
+    """An agent found in the user's file, with the name and path it came from."""
+
     agent: Agent
     name: str
     path: Path
 
 
 def _find_agent(target: str, name: Optional[str] = None) -> _Loaded:
+    """Loads a Python file and returns the Agent it names or defines."""
     path_text, _, attr = target.partition(":")
     if name and attr and name != attr:
         raise _UsageError(f"{target} and --agent {name} name different agents")
@@ -84,6 +89,7 @@ def _find_agent(target: str, name: Optional[str] = None) -> _Loaded:
 
 
 def _resolve_db(flag: Optional[str]) -> tuple[Optional[str], str]:
+    """Resolves the database path from the flag, environment, or agent default."""
     if flag:
         return flag, "--db"
     env = os.environ.get("BORRIL_DB", "").strip()
@@ -93,6 +99,7 @@ def _resolve_db(flag: Optional[str]) -> tuple[Optional[str], str]:
 
 
 def _check_db_path(db: str) -> Optional[str]:
+    """Returns a problem with the database path, or `None` when it is usable."""
     if db == ":memory:":
         return None
     parent = Path(db).expanduser().resolve().parent
@@ -104,6 +111,7 @@ def _check_db_path(db: str) -> Optional[str]:
 
 
 def _default_user() -> Optional[str]:
+    """Returns the login name from `USER` or `LOGNAME`, or `None`."""
     for name in ("USER", "LOGNAME"):
         value = os.environ.get(name, "").strip()
         if value:
@@ -118,6 +126,7 @@ def _prepare(
     model: Optional[str],
     default_db: Optional[str] = None,
 ) -> Optional[str]:
+    """Applies command-line overrides to a loaded agent and returns its db path."""
     agent = loaded.agent
     if not agent._named:
         agent.template_id = _slugify(f"{loaded.path.stem}_{loaded.name}")
@@ -152,6 +161,7 @@ def _prepare(
 
 
 def _write_line(fd: int, payload: dict[str, Any]) -> None:
+    """Writes one JSON line to a file descriptor, looping until all bytes are sent."""
     data = (json.dumps(payload) + "\n").encode()
     while data:
         written = os.write(fd, data)
@@ -159,6 +169,7 @@ def _write_line(fd: int, payload: dict[str, Any]) -> None:
 
 
 def _is_native(path: Path) -> bool:
+    """Returns whether the file starts with a known native executable magic number."""
     try:
         with path.open("rb") as f:
             return f.read(4) in _NATIVE_MAGIC
@@ -249,6 +260,7 @@ async def serve(agent: Any, read_fd: int, write_fd: int) -> None:
 
 
 def _take_stdio() -> tuple[int, int]:
+    """Reserves stdin and stdout for the protocol and redirects them away."""
     read_fd = os.dup(0)
     write_fd = os.dup(1)
     devnull = os.open(os.devnull, os.O_RDONLY)
@@ -259,6 +271,7 @@ def _take_stdio() -> tuple[int, int]:
 
 
 def _line_repl(args: argparse.Namespace) -> int:
+    """Runs the agent's plain input chat in this process and returns its exit status."""
     session = args.session or _default_user()
     if not session:
         sys.stderr.write(

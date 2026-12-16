@@ -38,6 +38,14 @@ _CONTROL = re.compile(
 
 
 def strip_controls(text: str) -> str:
+    """Removes terminal escape sequences and control characters from text.
+
+    Args:
+        text: Text to clean before printing or displaying.
+
+    Returns:
+        The text without escape sequences or control characters.
+    """
     return _CONTROL.sub("", _ESCAPE_SEQUENCE.sub("", text))
 
 
@@ -66,6 +74,17 @@ def _short(value: Any, limit: int) -> str:
 
 
 def format_call(name: str, args: dict[str, Any], limit: int = 120) -> str:
+    """Formats a tool call as a short, single-line string for display.
+
+    Args:
+        name: Name of the tool.
+        args: Tool arguments to show as `key=value` pairs.
+        limit: Maximum length of the returned string before truncation.
+
+    Returns:
+        The formatted call, with long arguments and output shortened by `…`
+        and control characters removed.
+    """
     parts = [f"{k}={_short(_json(v), 60)}" for k, v in args.items()]
     return _short(f"{name}({', '.join(parts)})", limit)
 
@@ -76,6 +95,15 @@ def _full_call(name: str, args: dict[str, Any]) -> str:
 
 
 def format_usage(usage: Optional[Usage], cost: Optional[Cost]) -> str:
+    """Formats token counts and cost as a one-line usage summary.
+
+    Args:
+        usage: Token counts to show, or `None` to omit them.
+        cost: Cost to show when pricing is known, or `None` to omit it.
+
+    Returns:
+        The usage summary, or an empty string when there is nothing to show.
+    """
     bits: list[str] = []
     if usage is not None:
         bits.append(f"{usage.input_tokens:,} in")
@@ -90,6 +118,14 @@ def format_usage(usage: Optional[Usage], cost: Optional[Cost]) -> str:
 
 
 class TerminalPrinter:
+    """Renders agent events to a text stream as a terminal-friendly transcript.
+
+    Pass an `AgentEvent` to `handle` to show streamed reasoning and answer
+    text, tool calls and results, retries, failures and suspensions. Use
+    `start_turn` before each turn and `style` or `line` to print your own
+    lines in the same format.
+    """
+
     def __init__(
         self,
         out: Optional[TextIO] = None,
@@ -109,11 +145,26 @@ class TerminalPrinter:
         self._text_seen = False
 
     def style(self, text: str, *codes: str) -> str:
+        """Wraps text in ANSI style codes when color output is enabled.
+
+        Args:
+            text: Text to style.
+            *codes: ANSI escape sequences to apply, such as dim or bold.
+
+        Returns:
+            The styled text, or `text` unchanged when color is off or no codes
+            are given.
+        """
         if not self.color or not codes:
             return text
         return "".join(codes) + text + _RESET
 
     def write(self, text: str) -> None:
+        """Writes text to the output stream without adding a newline.
+
+        Args:
+            text: Text to write; an empty string is ignored.
+        """
         if not text:
             return
         self.out.write(text)
@@ -121,11 +172,17 @@ class TerminalPrinter:
         self._at_line_start = text.endswith("\n")
 
     def line(self, text: str = "") -> None:
+        """Writes a complete line, finishing any partial line first.
+
+        Args:
+            text: Text for the line; omit for a blank line.
+        """
         self.end_line()
         self.write(text + "\n")
         self._mode = None
 
     def end_line(self) -> None:
+        """Ends the current line with a newline if text is still open on it."""
         if not self._at_line_start:
             self.write("\n")
 
@@ -137,10 +194,18 @@ class TerminalPrinter:
             self._mode = mode
 
     def start_turn(self) -> None:
+        """Resets per-turn display state before a new turn begins."""
         self._mode = None
         self._text_seen = False
 
     def handle(self, event: AgentEvent) -> None:
+        """Prints an agent event according to the printer's options.
+
+        Args:
+            event: The event to render. Text and reasoning deltas stream in
+                place; tool calls, results, retries and terminals appear as
+                lines. Events the printer does not display are ignored.
+        """
         if isinstance(event, ReasoningDelta):
             if self.reasoning and event.text:
                 self._enter("reasoning")
@@ -194,6 +259,16 @@ class TerminalPrinter:
 
 
 def describe_suspension(event: Suspended) -> str:
+    """Returns a short human-readable prompt for a suspended turn.
+
+    Args:
+        event: The suspension to describe, including its kind, prompt and
+            payload.
+
+    Returns:
+        Text such as an approval question, the prompt, or a generic note that
+        the interaction awaits a decision.
+    """
     payload = event.payload if isinstance(event.payload, dict) else {}
     tool_name = payload.get("tool") or payload.get("tool_name")
     args = payload.get("args")
@@ -220,6 +295,16 @@ def _user_text(payload: Any) -> str:
 
 
 def print_history(printer: TerminalPrinter, entries: list[dict[str, Any]]) -> None:
+    """Prints stored session history entries through a terminal printer.
+
+    Renders user messages, assistant text and tool calls, tool results and
+    system notices, marking interrupted turns and separating turns with a
+    blank line.
+
+    Args:
+        printer: Printer whose style and line methods format the output.
+        entries: History entries as returned by `Session.history`, in order.
+    """
     last_turn: Optional[str] = None
     for entry in entries:
         kind = entry.get("kind")
