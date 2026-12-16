@@ -49,6 +49,15 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
    - Themes and keybindings that the user configures.
    - UI blocks that plugins add.
 
+## Agent
+
+What remains of the agent itself after its first slice, beyond the foundations above:
+- headless JSON output that streams events, not only the one-turn report;
+- subagents for exploration, once measured to help;
+- custom commands, skills and hooks loaded from the user's and the project's directories;
+- background-process notices, themes, keybindings and a full-screen view in the agent's interface;
+- a live comparison run against other coding agents on multi-step tasks.
+
 ## Why
 
 A harness is only as good as the best agent built on it. Building the most demanding kind of agent on the public API finds the gaps a developer would otherwise hit first, and fixing them in Borril helps every embedder.

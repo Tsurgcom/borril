@@ -472,6 +472,25 @@ Markdown uses pulldown-cmark and highlighting uses syntect with its pure-Rust re
 
 A personal agent is useful only if it remembers, so the database lives in a fixed per-user place rather than the working directory, and opening the login name's agent by default means every `borril chat` continues the same conversation. Failing early on missing credentials gives an actionable message instead of a provider error mid-turn.
 
+## `borril agent` is a coding agent defined in its own crate
+
+`borril-agent` holds only the agent's definition: its prompt, the plugins and built-in tools it enables (`coding`, `web`, `ask_user`, `propose_plan`, `web_search` and the MCP servers in `borril.toml`), its default permission rules and its settings. It depends on `borril-runtime` and `borril-plugins` alone, and `borril-cli` hosts it as `borril agent`, opening it the way `chat` opens the personal agent: a terminal attaches when another process owns the project's agent and otherwise runs it and serves the attach socket. The crate is published, after `borril-plugins` and before `borril-cli`, because the published CLI depends on it.
+
+The project is the top of the git work tree that holds the current directory, found as the nearest directory with a `.git` entry, else the directory itself. It keys the database through `project_db_path`, so each user has one conversation per project outside the work tree, and it bounds the file tools. Settings come from the `[agent]` table of the file `BORRIL_CONFIG` names and from flags, never from a file in the project.
+
+| Calls | Default |
+|---|---|
+| read, glob, grep and list inside the project | run |
+| reads outside the project | ask |
+| write, edit and multi_edit inside the project | ask, or run in `accept-edits` |
+| writes outside the project, `bash` | ask |
+| read, grep, edit and multi_edit of `**/.env*`, `**/*.pem`, `**/*.key`, `~/.ssh/**`, `~/.aws/**`, `~/.gnupg/**`, `~/.netrc` and credential files | denied, or ask with `secret_reads = "ask"` |
+| a fetch of a private address, a call that would send a secret | ask in every mode |
+
+The agent's modes map onto Borril's: `ask` is `ask`, `accept-edits` is `ask` plus developer allow rules for the edit tools on `**`, `auto`, `allow-all` and `plan` are themselves. `bash` runs in bubblewrap by default with the project writable and the network on, and the banner and `borril doctor` say plainly when it does not.
+
+The agent is the most demanding host Borril has, so building it on the public API alone is what finds the gaps an embedder would hit; a crate of its own keeps it from reaching into private APIs, and keeps the interface in the CLI, which a dependency the other way would turn into a cycle. The git top level is the unit people mean by "this project": opening the agent from `src/` should continue the same conversation as from the root, and a directory outside any repository is still a project. A repository's own files are written by whoever published it, so a `borril.toml` inside a cloned project that could allow commands or start MCP servers would hand a stranger the user's machine; only the user's own configuration loosens the defaults. Reading and searching are how a coding agent understands a project and change nothing, so they run; edits and commands change the user's real files, so a person sees them unless they chose a looser mode. Secrets are denied rather than asked for because nearly no coding task needs one and an approval a person gives without reading would hand one to the model; a deny rule wins wherever it is, so the user relaxes it through `[agent]` rather than with an allow rule. The network stays on in the sandbox because builds fetch dependencies and every command already asks in the default mode; the sandbox's job is to keep a command from writing outside the project.
+
 ## In the CLI an agent is a definition and a user
 
 `borril repl`, `run` and `chat` open the agent of one definition (a Python or JSON file, or the personal preset) for one user, the instance key, and that agent keeps one continuous conversation that compaction shortens and nothing restarts. The user is `--user ID`, else the login name from `USER` or `LOGNAME`. The CLI hides the runtime's `/new` and `/fork` and has no `/sessions` or `/resume`; `/clear` asks for confirmation, then deletes that user's conversation and memory, and the same agent continues empty. Opening an agent shows its last few exchanges, a marker when earlier history was summarized, any pending approval, and a header naming the agent, the user, where the user came from and the database. Conversations stored under older keys, such as `default`, are not migrated and stay reachable with `--user`.
