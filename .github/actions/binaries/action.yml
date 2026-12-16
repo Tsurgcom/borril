@@ -1,0 +1,57 @@
+name: Borril binaries
+description: Cross-build borril and borrild for one architecture and upload the archive as an artifact.
+
+inputs:
+  arch:
+    description: amd64 or arm64
+    required: true
+  tag:
+    description: The release tag the archive is named after, such as v0.2 or v0.2.85f1279
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Use the persistent buildx builder
+      shell: bash
+      run: |
+        docker buildx inspect borril >/dev/null 2>&1 \
+          || docker buildx create --name borril --driver docker-container
+        docker buildx inspect --bootstrap borril >/dev/null
+
+    - name: Build borrild and borril in Docker
+      shell: bash
+      env:
+        ARCH: ${{ inputs.arch }}
+      run: |
+        rm -rf "$RUNNER_TEMP/bin-$ARCH"
+        docker buildx build \
+          --builder borril \
+          --file deploy/Dockerfile \
+          --platform "linux/$ARCH" \
+          --target binaries \
+          --output "type=local,dest=$RUNNER_TEMP/bin-$ARCH" \
+          .
+
+    - name: Package the archive
+      shell: bash
+      env:
+        ARCH: ${{ inputs.arch }}
+        TAG: ${{ inputs.tag }}
+      run: |
+        name="borril-$TAG-linux-$ARCH"
+        rm -rf "$RUNNER_TEMP/stage-$ARCH" "$RUNNER_TEMP/dist-$ARCH"
+        mkdir -p "$RUNNER_TEMP/stage-$ARCH/$name/bin" "$RUNNER_TEMP/dist-$ARCH"
+        find "$RUNNER_TEMP/bin-$ARCH" -maxdepth 1 -type f -exec install -m 0755 {} "$RUNNER_TEMP/stage-$ARCH/$name/bin/" \;
+        test -x "$RUNNER_TEMP/stage-$ARCH/$name/bin/borril"
+        test -x "$RUNNER_TEMP/stage-$ARCH/$name/bin/borrild"
+        cp LICENSE README.md "$RUNNER_TEMP/stage-$ARCH/$name/"
+        tar -C "$RUNNER_TEMP/stage-$ARCH" --owner=0 --group=0 --numeric-owner -czf "$RUNNER_TEMP/dist-$ARCH/$name.tar.gz" "$name"
+        echo "DIST_DIR=$RUNNER_TEMP/dist-$ARCH" >> "$GITHUB_ENV"
+
+    - name: Upload the archive
+      uses: actions/upload-artifact@v7
+      with:
+        name: binaries-${{ inputs.arch }}
+        path: ${{ env.DIST_DIR }}/*
+        if-no-files-found: error

@@ -67,7 +67,7 @@ FROM scratch AS binaries
 COPY --from=build /bin-out/ /
 
 FROM ${RUNTIME_IMAGE} AS runtime
-ARG VERSION=0.1.0
+ARG VERSION=unknown
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="borrild" \
       org.opencontainers.image.version="${VERSION}" \

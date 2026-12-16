@@ -1,0 +1,194 @@
+name: Master pre-release
+
+on:
+  workflow_run:
+    workflows: [Borril CI]
+    types: [completed]
+    branches: [master]
+
+concurrency:
+  group: prerelease
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/tsurgcom/borrild
+  KEEP: "10"
+
+jobs:
+  gate:
+    name: Name the pre-release
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'master' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    outputs:
+      sha: ${{ steps.name.outputs.sha }}
+      short: ${{ steps.name.outputs.short }}
+      tag: ${{ steps.name.outputs.tag }}
+      version: ${{ steps.name.outputs.version }}
+    steps:
+      - name: Checkout the commit CI passed
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Name the tag after the version and commit
+        id: name
+        run: |
+          version="$(.github/scripts/check-versions.sh)"
+          sha="$(git rev-parse HEAD)"
+          short="$(git rev-parse --short=7 HEAD)"
+          minor="$(cut -d. -f1-2 <<<"$version")"
+          {
+            echo "sha=$sha"
+            echo "short=$short"
+            echo "tag=v$minor.$short"
+            echo "version=$version-$short"
+          } >> "$GITHUB_OUTPUT"
+
+  binaries:
+    name: Binaries (${{ matrix.arch }})
+    needs: gate
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout the commit CI passed
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          clean: false
+
+      - name: Build and package
+        uses: ./.github/actions/binaries
+        with:
+          arch: ${{ matrix.arch }}
+          tag: ${{ needs.gate.outputs.tag }}
+
+  image:
+    name: Image (${{ matrix.arch }})
+    needs: gate
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout the commit CI passed
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          clean: false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        uses: ./.github/actions/image
+        with:
+          arch: ${{ matrix.arch }}
+          version: ${{ needs.gate.outputs.version }}
+          revision: ${{ needs.gate.outputs.sha }}
+          image: ${{ env.IMAGE }}
+
+  image-manifest:
+    name: Image manifest and signature
+    needs: [gate, image]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Clear digests from earlier runs
+        run: rm -rf digests
+
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digests
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag the image edge and sha
+        id: manifest
+        env:
+          SHORT: ${{ needs.gate.outputs.short }}
+        run: |
+          sources=()
+          for digest in digests/*; do
+            sources+=("$IMAGE@sha256:$(basename "$digest")")
+          done
+          docker buildx imagetools create -t "$IMAGE:sha-$SHORT" -t "$IMAGE:edge" "${sources[@]}"
+          digest="$(docker buildx imagetools inspect "$IMAGE:sha-$SHORT" --format '{{json .Manifest}}' | jq -r .digest)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v4
+
+      - name: Sign the image keylessly
+        env:
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+
+  github-release:
+    name: GitHub pre-release
+    needs: [gate, binaries, image-manifest]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout the commit CI passed
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+
+      - name: Clear assets from earlier runs
+        run: rm -rf "$RUNNER_TEMP/assets"
+
+      - name: Download binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binaries-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/assets
+
+      - name: Add the install scripts and checksums
+        run: |
+          cp scripts/install.sh scripts/uninstall.sh "$RUNNER_TEMP/assets/"
+          cd "$RUNNER_TEMP/assets"
+          sha256sum -- *.tar.gz install.sh uninstall.sh > SHA256SUMS
+          sha256sum --check SHA256SUMS
+
+      - name: Publish the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: .github/scripts/github-release.sh publish "$TAG" "$SHA" "Borril $TAG (master)" prerelease "$RUNNER_TEMP/assets"
+
+      - name: Keep only the newest master pre-releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/github-release.sh prune "$KEEP"

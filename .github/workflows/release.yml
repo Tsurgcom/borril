@@ -2,11 +2,11 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - release
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 permissions:
@@ -19,55 +19,48 @@ env:
 
 jobs:
   gate:
-    name: Check the tag is a release
+    name: Check the version is new
     runs-on: [self-hosted, linux, x64, sheath, borril]
     outputs:
       version: ${{ steps.version.outputs.version }}
       minor: ${{ steps.version.outputs.minor }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
-      - name: Require the tagged commit on origin/release
-        run: |
-          git fetch --no-tags origin +refs/heads/release:refs/remotes/origin/release
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/release; then
-            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on the release branch; refusing to publish"
-            exit 1
-          fi
-
-      - name: Require the tag to match the package versions
+      - name: Require matching versions with patch 0
         id: version
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::tag $GITHUB_REF_NAME is not vX.Y.Z"
+          version="$(.github/scripts/check-versions.sh)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.0$ ]]; then
+            echo "::error::release versions are X.Y.0 and tagged vX.Y; Cargo.toml and sdk/python/pyproject.toml say $version"
             exit 1
           fi
-          cargo_version="$(cargo metadata --no-deps --format-version 1 --locked \
-            | jq -r '.packages[] | select(.name == "borrild") | .version')"
-          python_version="$(sed -n 's/^version = "\(.*\)"/\1/p' sdk/python/pyproject.toml | head -n1)"
-          for found in "$cargo_version" "$python_version"; do
-            if [ "$found" != "$version" ]; then
-              echo "::error::tag $version does not match package version $found"
-              exit 1
-            fi
-          done
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "minor=${version%.*}" >> "$GITHUB_OUTPUT"
+          minor="${version%.0}"
+          {
+            echo "version=$version"
+            echo "minor=$minor"
+            echo "tag=v$minor"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Refuse a tag or release that already exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: .github/scripts/github-release.sh absent "$TAG"
+
+  ci:
+    name: CI
+    needs: gate
+    uses: ./.github/workflows/ci.yml
 
   binaries:
     name: Binaries (${{ matrix.arch }})
-    needs: gate
+    needs: [gate, ci]
     strategy:
       matrix:
-        include:
-          - arch: amd64
-            target: x86_64-unknown-linux-gnu
-          - arch: arm64
-            target: aarch64-unknown-linux-gnu
+        arch: [amd64, arm64]
     runs-on: [self-hosted, linux, x64, sheath, borril]
     timeout-minutes: 90
     steps:
@@ -76,51 +69,15 @@ jobs:
         with:
           clean: false
 
-      - name: Use the persistent buildx builder
-        run: |
-          docker buildx inspect borril >/dev/null 2>&1 \
-            || docker buildx create --name borril --driver docker-container
-          docker buildx inspect --bootstrap borril >/dev/null
-
-      - name: Build borrild and borril in Docker
-        env:
-          ARCH: ${{ matrix.arch }}
-        run: |
-          rm -rf "$RUNNER_TEMP/bin-$ARCH"
-          docker buildx build \
-            --builder borril \
-            --file deploy/Dockerfile \
-            --platform "linux/$ARCH" \
-            --target binaries \
-            --output "type=local,dest=$RUNNER_TEMP/bin-$ARCH" \
-            .
-
-      - name: Package binaries
-        env:
-          ARCH: ${{ matrix.arch }}
-          VERSION: ${{ needs.gate.outputs.version }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          rm -rf dist stage
-          mkdir -p dist
-          for bin in borrild borril; do
-            name="$bin-$VERSION-$TARGET"
-            mkdir -p "stage/$name"
-            cp "$RUNNER_TEMP/bin-$ARCH/$bin" LICENSE README.md "stage/$name/"
-            tar -C stage -czf "dist/$name.tar.gz" "$name"
-          done
-          (cd dist && sha256sum ./*.tar.gz > "SHA256SUMS-$TARGET")
-
-      - name: Upload binaries
-        uses: actions/upload-artifact@v7
+      - name: Build and package
+        uses: ./.github/actions/binaries
         with:
-          name: binaries-${{ matrix.arch }}
-          path: dist/*
-          if-no-files-found: error
+          arch: ${{ matrix.arch }}
+          tag: ${{ needs.gate.outputs.tag }}
 
   image:
     name: Image (${{ matrix.arch }})
-    needs: gate
+    needs: [gate, ci]
     environment: release
     permissions:
       contents: read
@@ -130,19 +87,11 @@ jobs:
         arch: [amd64, arm64]
     runs-on: [self-hosted, linux, x64, sheath, borril]
     timeout-minutes: 90
-    env:
-      BUILDER: borril
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           clean: false
-
-      - name: Use the persistent buildx builder
-        run: |
-          docker buildx inspect "$BUILDER" >/dev/null 2>&1 \
-            || docker buildx create --name "$BUILDER" --driver docker-container
-          docker buildx inspect --bootstrap "$BUILDER" >/dev/null
 
       - name: Log in to GHCR
         uses: docker/login-action@v4
@@ -152,41 +101,12 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push by digest
-        id: build
-        env:
-          ARCH: ${{ matrix.arch }}
-          VERSION: ${{ needs.gate.outputs.version }}
-          SOURCE: https://github.com/${{ github.repository }}
-        run: |
-          metadata="$RUNNER_TEMP/metadata-$ARCH.json"
-          docker buildx build \
-            --builder "$BUILDER" \
-            --file deploy/Dockerfile \
-            --platform "linux/$ARCH" \
-            --build-arg "VERSION=$VERSION" \
-            --build-arg "REVISION=$GITHUB_SHA" \
-            --label "org.opencontainers.image.source=$SOURCE" \
-            --provenance mode=max \
-            --sbom true \
-            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
-            --metadata-file "$metadata" \
-            .
-          echo "digest=$(jq -r '."containerimage.digest"' "$metadata")" >> "$GITHUB_OUTPUT"
-
-      - name: Record the digest
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          rm -rf digests
-          mkdir -p digests
-          touch "digests/${DIGEST#sha256:}"
-
-      - name: Upload the digest
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/image
         with:
-          name: digest-${{ matrix.arch }}
-          path: digests/*
-          if-no-files-found: error
+          arch: ${{ matrix.arch }}
+          version: ${{ needs.gate.outputs.version }}
+          revision: ${{ github.sha }}
+          image: ${{ env.IMAGE }}
 
   image-manifest:
     name: Image manifest and signature
@@ -215,20 +135,26 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Refuse to move an existing version tag
+        env:
+          MINOR: ${{ needs.gate.outputs.minor }}
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$MINOR" >/dev/null 2>&1; then
+            echo "::error::$IMAGE:$MINOR already exists. Releases are immutable: bump the version and push again."
+            exit 1
+          fi
+
       - name: Create the multi-arch manifest
         id: manifest
         env:
-          VERSION: ${{ needs.gate.outputs.version }}
           MINOR: ${{ needs.gate.outputs.minor }}
         run: |
           sources=()
           for digest in digests/*; do
             sources+=("$IMAGE@sha256:$(basename "$digest")")
           done
-          docker buildx imagetools create \
-            -t "$IMAGE:$VERSION" -t "$IMAGE:$MINOR" -t "$IMAGE:latest" \
-            "${sources[@]}"
-          digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+          docker buildx imagetools create -t "$IMAGE:$MINOR" -t "$IMAGE:latest" "${sources[@]}"
+          digest="$(docker buildx imagetools inspect "$IMAGE:$MINOR" --format '{{json .Manifest}}' | jq -r .digest)"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Install cosign
@@ -247,34 +173,36 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Clear binaries from earlier runs
-        run: rm -rf dist
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Clear assets from earlier runs
+        run: rm -rf "$RUNNER_TEMP/assets"
 
       - name: Download binaries
         uses: actions/download-artifact@v8
         with:
           pattern: binaries-*
           merge-multiple: true
-          path: dist
+          path: ${{ runner.temp }}/assets
 
-      - name: Combine checksums
+      - name: Add the install scripts and checksums
         run: |
-          cat dist/SHA256SUMS-* > dist/SHA256SUMS
-          rm dist/SHA256SUMS-*
-          (cd dist && sha256sum --check SHA256SUMS)
+          cp scripts/install.sh scripts/uninstall.sh "$RUNNER_TEMP/assets/"
+          cd "$RUNNER_TEMP/assets"
+          sha256sum -- *.tar.gz install.sh uninstall.sh > SHA256SUMS
+          sha256sum --check SHA256SUMS
 
       - name: Publish the release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: Borril ${{ needs.gate.outputs.version }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: .github/scripts/github-release.sh publish "$TAG" "$GITHUB_SHA" "Borril $VERSION" release "$RUNNER_TEMP/assets"
 
   python-build:
     name: Python SDK build
-    needs: gate
+    needs: [gate, ci]
     runs-on: [self-hosted, linux, x64, sheath, borril]
     steps:
       - name: Checkout repository

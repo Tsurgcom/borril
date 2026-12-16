@@ -4,8 +4,8 @@ on:
   push:
     branches:
       - master
-      - release
   pull_request:
+  workflow_call:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -21,6 +21,27 @@ env:
   UV_PYTHON: "3.12"
 
 jobs:
+  versions:
+    name: Versions agree
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Check the Cargo and Python versions match
+        run: .github/scripts/check-versions.sh
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.12.5"
+
+      - name: Check the install scripts with shellcheck
+        run: |
+          uvx --from shellcheck-py==0.12.0.1 shellcheck -s sh scripts/install.sh scripts/uninstall.sh
+          uvx --from shellcheck-py==0.12.0.1 shellcheck .github/scripts/*.sh
+
   borril-ci:
     name: Borril Rust & Python CI
     runs-on: [self-hosted, linux, x64, sheath, borril]

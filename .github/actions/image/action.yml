@@ -1,0 +1,61 @@
+name: Borril image by digest
+description: Build the borrild image for one architecture, push it by digest with provenance and an SBOM, and upload the digest as an artifact. Log in to GHCR first.
+
+inputs:
+  arch:
+    description: amd64 or arm64
+    required: true
+  version:
+    description: The version label baked into the image
+    required: true
+  revision:
+    description: The commit the image is built from
+    required: true
+  image:
+    description: The image name without a tag
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Use the persistent buildx builder
+      shell: bash
+      run: |
+        docker buildx inspect borril >/dev/null 2>&1 \
+          || docker buildx create --name borril --driver docker-container
+        docker buildx inspect --bootstrap borril >/dev/null
+
+    - name: Build and push by digest
+      shell: bash
+      env:
+        ARCH: ${{ inputs.arch }}
+        VERSION: ${{ inputs.version }}
+        REVISION: ${{ inputs.revision }}
+        IMAGE: ${{ inputs.image }}
+        SOURCE: ${{ github.server_url }}/${{ github.repository }}
+      run: |
+        metadata="$RUNNER_TEMP/metadata-$ARCH.json"
+        docker buildx build \
+          --builder borril \
+          --file deploy/Dockerfile \
+          --platform "linux/$ARCH" \
+          --build-arg "VERSION=$VERSION" \
+          --build-arg "REVISION=$REVISION" \
+          --label "org.opencontainers.image.source=$SOURCE" \
+          --provenance mode=max \
+          --sbom true \
+          --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
+          --metadata-file "$metadata" \
+          .
+        digest="$(jq -r '."containerimage.digest"' "$metadata")"
+        rm -rf "$RUNNER_TEMP/digests-$ARCH"
+        mkdir -p "$RUNNER_TEMP/digests-$ARCH"
+        touch "$RUNNER_TEMP/digests-$ARCH/${digest#sha256:}"
+        echo "DIGEST_DIR=$RUNNER_TEMP/digests-$ARCH" >> "$GITHUB_ENV"
+
+    - name: Upload the digest
+      uses: actions/upload-artifact@v7
+      with:
+        name: digest-${{ inputs.arch }}
+        path: ${{ env.DIGEST_DIR }}/*
+        if-no-files-found: error
