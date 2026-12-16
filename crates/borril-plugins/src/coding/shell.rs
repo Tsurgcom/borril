@@ -55,6 +55,51 @@ impl OsSandbox {
         self.writable.push(path.into());
         self
     }
+
+    /// Checks that bubblewrap is installed and can create a sandbox here, and returns the
+    /// `bwrap` it found.
+    ///
+    /// `bash` runs this check before its first command; a host calls it to tell the user
+    /// up front whether commands will be sandboxed.
+    ///
+    /// # Errors
+    ///
+    /// Returns why commands would run without the sandbox: `bwrap` is missing, can't start,
+    /// or can't create the namespaces it needs.
+    pub async fn check(&self) -> Result<PathBuf, String> {
+        let Some(bwrap) = find_on_path(&self.bwrap) else {
+            return Err(format!(
+                "bubblewrap was not found at '{}'; install it (apt install bubblewrap, \
+                 dnf install bubblewrap or pacman -S bubblewrap)",
+                self.bwrap.display()
+            ));
+        };
+        let probe = tokio::process::Command::new(&bwrap)
+            .args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--unshare-pid",
+                "true",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output();
+        match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
+            Ok(Ok(out)) if out.status.success() => Ok(bwrap),
+            Ok(Ok(out)) => Err(format!(
+                "bubblewrap could not create a sandbox ({}); it needs unprivileged user \
+                 namespaces",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Ok(Err(e)) => Err(format!("bubblewrap could not start: {e}")),
+            Err(_) => Err("bubblewrap did not start in time".into()),
+        }
+    }
 }
 
 impl Default for OsSandbox {
@@ -188,43 +233,7 @@ impl Shell {
     }
 
     async fn probe(&self, sandbox: &OsSandbox) -> Result<PathBuf, String> {
-        self.probed
-            .get_or_init(|| async {
-                let Some(bwrap) = find_on_path(&sandbox.bwrap) else {
-                    return Err(format!(
-                        "bubblewrap was not found at '{}'; install it (apt install bubblewrap, \
-                         dnf install bubblewrap or pacman -S bubblewrap)",
-                        sandbox.bwrap.display()
-                    ));
-                };
-                let probe = tokio::process::Command::new(&bwrap)
-                    .args([
-                        "--ro-bind",
-                        "/",
-                        "/",
-                        "--dev",
-                        "/dev",
-                        "--unshare-pid",
-                        "true",
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true)
-                    .output();
-                match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
-                    Ok(Ok(out)) if out.status.success() => Ok(bwrap),
-                    Ok(Ok(out)) => Err(format!(
-                        "bubblewrap could not create a sandbox ({}); it needs unprivileged user \
-                         namespaces",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    )),
-                    Ok(Err(e)) => Err(format!("bubblewrap could not start: {e}")),
-                    Err(_) => Err("bubblewrap did not start in time".into()),
-                }
-            })
-            .await
-            .clone()
+        self.probed.get_or_init(|| sandbox.check()).await.clone()
     }
 
     async fn command(
