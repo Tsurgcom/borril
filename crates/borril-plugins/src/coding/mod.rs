@@ -24,6 +24,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const CALL_MARGIN: Duration = Duration::from_secs(5);
+const SNAPSHOT_LIMIT: Duration = Duration::from_secs(600);
+
+fn snapshot_limit<A>(
+    tool: borril_runtime::FnTool<A>,
+    limit: Option<Duration>,
+) -> borril_runtime::FnTool<A> {
+    match limit {
+        Some(limit) => tool.timeout(limit),
+        None => tool,
+    }
+}
 
 /// Read a text file in the project. Returns numbered lines (`line_number<TAB>text`), from
 /// `offset` for up to `limit` lines, and `next_offset` when the file goes on. A file is read
@@ -452,6 +463,14 @@ impl Plugin for CodingPlugin {
             store
         });
         *self.store.lock().unwrap_or_else(|e| e.into_inner()) = store.clone();
+        let file_limit = store.as_ref().map(|_| SNAPSHOT_LIMIT);
+        if let Some(store) = store.clone() {
+            std::thread::spawn(move || {
+                if let Err(e) = store.warm() {
+                    tracing::warn!(error = %e, "file checkpoints could not take their baseline");
+                }
+            });
+        }
         if let Some(store) = &store {
             let listing = checkpoints::StoreCheckpoints {
                 store: store.clone(),
@@ -490,7 +509,7 @@ impl Plugin for CodingPlugin {
 
         let cp = store.clone();
         let p = project.clone();
-        plugin.tool(
+        plugin.tool(snapshot_limit(
             tool_fn("write", move |args: WriteArgs, cx: ToolCx| {
                 let cp = cp.clone();
                 let p = p.clone();
@@ -506,11 +525,12 @@ impl Plugin for CodingPlugin {
             .mutating()
             .permission(Permission::AskIfMutating)
             .rule_subject(path_subject(&root, "path", true, ask_outside)),
-        );
+            file_limit,
+        ));
 
         let cp = store.clone();
         let p = project.clone();
-        plugin.tool(
+        plugin.tool(snapshot_limit(
             tool_fn("edit", move |args: EditArgs, cx: ToolCx| {
                 let cp = cp.clone();
                 let p = p.clone();
@@ -531,11 +551,12 @@ impl Plugin for CodingPlugin {
             .mutating()
             .permission(Permission::AskIfMutating)
             .rule_subject(path_subject(&root, "path", true, ask_outside)),
-        );
+            file_limit,
+        ));
 
         let cp = store.clone();
         let p = project.clone();
-        plugin.tool(
+        plugin.tool(snapshot_limit(
             tool_fn("multi_edit", move |args: MultiEditArgs, cx: ToolCx| {
                 let cp = cp.clone();
                 let p = p.clone();
@@ -551,7 +572,8 @@ impl Plugin for CodingPlugin {
             .mutating()
             .permission(Permission::AskIfMutating)
             .rule_subject(path_subject(&root, "path", true, ask_outside)),
-        );
+            file_limit,
+        ));
 
         let p = project.clone();
         plugin.tool(
@@ -639,7 +661,7 @@ impl Plugin for CodingPlugin {
             .mutating()
             .permission(Permission::AskIfMutating)
             .trust(TrustLevel::UntrustedExternal)
-            .timeout(call_limit)
+            .timeout(call_limit + file_limit.unwrap_or_default())
             .rule_subject(RuleSubject::Command {
                 arg: "command".into(),
             }),

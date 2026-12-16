@@ -4,6 +4,7 @@ use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
 use borril_runtime::{
     CheckpointError, CheckpointTarget, FileChange, FileChangeKind, RestorePlan, RestoreRequest,
+    SkipReason,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -611,5 +612,138 @@ async fn a_stale_index_lock_left_by_a_killed_snapshot_is_cleared() {
     agent.session.undo(1).await.unwrap();
     assert!(agent.restore(&[]).await.applied);
     assert_eq!(dir.get("a.txt").unwrap(), "1\n");
+    agent.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_agents_database_and_the_checkpoint_store_are_never_snapshotted_or_restored() {
+    let dir = TempDir::new();
+    for (name, text) in [
+        (".agent.db", "db0"),
+        (".agent.db-wal", "wal0"),
+        (".agent.db-shm", "shm0"),
+        (".agent.db.lock", "lock0"),
+    ] {
+        dir.put(name, text);
+    }
+    let agent = Agent::new(
+        CodingPlugin::new(dir.proj()).checkpoints(
+            Checkpoints::new(dir.proj().join(".agent.db.checkpoints"))
+                .exclude(dir.proj().join(".agent.db")),
+        ),
+        vec![vec![(
+            "b",
+            "bash",
+            json!({ "command": "echo db1 > .agent.db && echo wal1 > .agent.db-wal && echo x > x.txt" }),
+        )]],
+    )
+    .await;
+    agent.turn().await;
+    let listed = agent.session.checkpoints().await.unwrap();
+    assert_eq!(listed[0].changed, ["x.txt"]);
+    agent.session.undo(1).await.unwrap();
+    let plan = agent.restore(&[]).await;
+    assert_eq!(plan.changes, [change("x.txt", FileChangeKind::Delete)]);
+    assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    assert_eq!(dir.get(".agent.db").unwrap(), "db1\n");
+    assert_eq!(dir.get(".agent.db-wal").unwrap(), "wal1\n");
+    assert_eq!(dir.get(".agent.db-shm").unwrap(), "shm0");
+    assert!(dir.proj().join(".agent.db.checkpoints").is_dir());
+    agent.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn edits_the_user_makes_while_a_turn_waits_for_approval_are_conflicts() {
+    let dir = TempDir::new();
+    dir.put("a.txt", "a0\n");
+    dir.put("b.txt", "b0\n");
+    let script: Vec<Vec<ProviderEvent>> = vec![
+        turn(&[("w", "write", json!({ "path": "a.txt", "content": "a1\n" }))]).remove(0),
+        turn(&[(
+            "e",
+            "edit",
+            json!({ "path": "b.txt", "old_string": "b0", "new_string": "b1" }),
+        )])
+        .remove(0),
+        turn(&[]).remove(0),
+    ];
+    let rt = BorrilRuntime::builder()
+        .provider(Arc::new(ScriptedProvider::new("mock", script)))
+        .plugin(plugin(&dir))
+        .agent(AgentDef::new("coder").model("mock/m1").plugin("coding"))
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("coder", PermissionMode::Ask)
+        .unwrap();
+    let session = rt.session("coder", "ada");
+    session
+        .add_permission_rule(RuleScope::Conversation, "write(a.txt)".parse().unwrap())
+        .await
+        .unwrap();
+    let waiting = session.run("work").await.unwrap();
+    let TurnOutcome::Suspended { interaction, .. } = waiting.outcome else {
+        panic!("expected an approval, got {:?}", waiting.outcome);
+    };
+    assert_eq!(dir.get("a.txt").unwrap(), "a1\n");
+    dir.put("a.txt", "a-user\n");
+    let done = session
+        .approve(interaction.interaction_id)
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    assert!(matches!(done.outcome, TurnOutcome::Completed { .. }));
+    assert_eq!(dir.get("b.txt").unwrap(), "b1\n");
+    session.undo(1).await.unwrap();
+    let plan = session
+        .restore_files(RestoreRequest {
+            dry_run: true,
+            ..RestoreRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(plan.conflicts, ["a.txt"]);
+    assert_eq!(plan.changes, [change("b.txt", FileChangeKind::Modify)]);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn nested_repositories_are_reported_as_not_restored() {
+    let dir = TempDir::new();
+    dir.put("top.txt", "0\n");
+    dir.put("lib/c.txt", "c0\n");
+    git(&dir.proj().join("lib"), &["init", "--quiet"]);
+    git(&dir.proj().join("lib"), &["add", "-A"]);
+    git(
+        &dir.proj().join("lib"),
+        &["commit", "--quiet", "-m", "init"],
+    );
+    dir.put("scratch/s.txt", "s0\n");
+    git(&dir.proj().join("scratch"), &["init", "--quiet"]);
+    let agent = Agent::new(
+        plugin(&dir),
+        vec![vec![(
+            "b",
+            "bash",
+            json!({ "command": "echo 1 > top.txt && echo c1 > lib/c.txt && echo s1 > scratch/s.txt" }),
+        )]],
+    )
+    .await;
+    agent.turn().await;
+    agent.session.undo(1).await.unwrap();
+    let plan = agent.plan().await;
+    assert_eq!(plan.changes, [change("top.txt", FileChangeKind::Modify)]);
+    let nested: Vec<&str> = plan
+        .skipped
+        .iter()
+        .filter(|s| s.reason == SkipReason::NestedRepository)
+        .map(|s| s.path.as_str())
+        .collect();
+    assert_eq!(nested, ["lib", "scratch"]);
+    assert!(agent.restore(&[]).await.applied);
+    assert_eq!(dir.get("top.txt").unwrap(), "0\n");
+    assert_eq!(dir.get("lib/c.txt").unwrap(), "c1\n");
     agent.rt.shutdown().await;
 }

@@ -3,7 +3,7 @@ use borril_kernel::InstanceId;
 use borril_runtime::{
     AfterTurnInput, CheckpointError, CheckpointInfo, CheckpointSide, CheckpointTarget, FileChange,
     FileChangeKind, FileCheckpoints, HeadMoveInput, HeadMoveKind, HookHandler, RestorePlan,
-    RestoreRequest,
+    RestoreRequest, SkipReason, SkippedPath, SuspendInput,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,6 +36,7 @@ pub struct Checkpoints {
     max_turns: usize,
     max_bytes: u64,
     max_file_bytes: u64,
+    exclude: Vec<PathBuf>,
 }
 
 impl Checkpoints {
@@ -48,7 +49,17 @@ impl Checkpoints {
             max_turns: 100,
             max_bytes: 2 << 30,
             max_file_bytes: 10 << 20,
+            exclude: Vec::new(),
         }
+    }
+
+    /// Never snapshots or restores `path`, or any path in the project that begins with it,
+    /// whatever `.gitignore` says. Give a database file to keep it and its `-wal`, `-shm`,
+    /// `-journal` and `.lock` files out, since restoring a live database corrupts it. The
+    /// checkpoint directory is always left out.
+    pub fn exclude(mut self, path: impl Into<PathBuf>) -> Self {
+        self.exclude.push(path.into());
+        self
     }
 
     /// Sets the `git` program to run. Defaults to `git` on `PATH`.
@@ -86,6 +97,8 @@ enum Kind {
     After,
     Mark,
     Restore,
+    Pause,
+    Resume,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,6 +110,27 @@ struct Point {
     at_ms: u64,
     #[serde(default)]
     excluded: Vec<String>,
+    #[serde(default)]
+    nested: Vec<String>,
+}
+
+impl Point {
+    fn taken(turn_id: &str, kind: Kind, snap: Snap) -> Self {
+        Self {
+            turn_id: turn_id.to_owned(),
+            kind,
+            tree: Some(snap.tree),
+            at_ms: now_ms(),
+            excluded: snap.excluded,
+            nested: snap.nested,
+        }
+    }
+}
+
+struct Snap {
+    tree: String,
+    excluded: Vec<String>,
+    nested: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -126,6 +160,7 @@ pub(crate) struct Store {
     settings: Checkpoints,
     root: PathBuf,
     repo: PathBuf,
+    private: Vec<String>,
     ready: OnceLock<Result<(), String>>,
     lock: Mutex<()>,
 }
@@ -160,6 +195,38 @@ fn exclude_pattern(path: &str) -> Option<String> {
     Some(out)
 }
 
+fn relative_prefix(root: &Path, path: &Path) -> Option<String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path).ok()?
+    };
+    let real = match (absolute.parent(), absolute.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .map(|p| p.join(name))
+            .unwrap_or(absolute.clone()),
+        _ => absolute,
+    };
+    let rel = real.strip_prefix(root).ok()?;
+    let text = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    (!text.is_empty()).then_some(text)
+}
+
+fn nested_from_stderr(stderr: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("error: '")?
+                .strip_suffix("' does not have a commit checked out")
+                .map(|p| p.trim_end_matches('/').to_owned())
+        })
+        .collect()
+}
+
 fn safe_relative(path: &str) -> bool {
     !path.is_empty()
         && Path::new(path)
@@ -172,10 +239,17 @@ impl Store {
         let repo = settings
             .dir
             .join(hash16(root.as_os_str().as_encoded_bytes()));
+        let private = settings
+            .exclude
+            .iter()
+            .chain(std::iter::once(&settings.dir))
+            .filter_map(|path| relative_prefix(root, path))
+            .collect();
         Self {
             settings,
             root: root.to_path_buf(),
             repo,
+            private,
             ready: OnceLock::new(),
             lock: Mutex::new(()),
         }
@@ -204,6 +278,7 @@ impl Store {
             "core.logAllRefUpdates=false",
             "core.quotePath=false",
             "core.symlinks=true",
+            "advice.addEmbeddedRepo=false",
             "gc.auto=0",
             "maintenance.auto=false",
         ] {
@@ -228,12 +303,12 @@ impl Store {
         Ok(out.stdout)
     }
 
-    fn add_all(&self) -> Result<(), String> {
+    fn add_all(&self) -> Result<Vec<String>, String> {
         let args = ["add", "--all", "--ignore-errors", "--", "."];
         for attempt in 0..2 {
             let out = self.run(&args, None)?;
             if out.status.code() != Some(128) {
-                return Ok(());
+                return Ok(nested_from_stderr(&out.stderr));
             }
             let lock = self.repo.join("index.lock");
             let stale = std::fs::metadata(&lock)
@@ -248,7 +323,11 @@ impl Store {
                 ));
             }
         }
-        Ok(())
+        Ok(Vec::new())
+    }
+
+    fn is_private(&self, path: &str) -> bool {
+        self.private.iter().any(|p| path.starts_with(p.as_str()))
     }
 
     fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<std::process::Output, String> {
@@ -370,14 +449,21 @@ impl Store {
         Ok(())
     }
 
-    fn snapshot(&self) -> Result<(String, Vec<String>), String> {
+    fn snapshot(&self) -> Result<Snap, String> {
         let info = self.repo.join("info");
         std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
         std::fs::write(info.join("attributes"), NEUTRAL_ATTRIBUTES).map_err(|e| e.to_string())?;
-        let user_exclude =
+        let mut base_exclude =
             std::fs::read_to_string(self.root.join(".git/info/exclude")).unwrap_or_default();
+        base_exclude.push('\n');
+        for prefix in &self.private {
+            if let Some(pattern) = exclude_pattern(prefix) {
+                base_exclude.push_str(&pattern);
+                base_exclude.push_str("*\n");
+            }
+        }
         let exclude = info.join("exclude");
-        std::fs::write(&exclude, &user_exclude).map_err(|e| e.to_string())?;
+        std::fs::write(&exclude, &base_exclude).map_err(|e| e.to_string())?;
         let listed = self.git(
             &[
                 "ls-files",
@@ -399,9 +485,19 @@ impl Store {
             }
         }
         let large: Vec<String> = large.into_iter().collect();
+        let mut drop: Vec<String> = large.clone();
+        if !self.private.is_empty() {
+            let staged = self.git(&["ls-files", "-z", "--cached"], None)?;
+            drop.extend(
+                staged
+                    .split(|b| *b == 0)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .filter(|p| self.is_private(p)),
+            );
+        }
         if !large.is_empty() {
-            let mut text = user_exclude;
-            text.push('\n');
+            let mut text = base_exclude;
             for path in &large {
                 if let Some(pattern) = exclude_pattern(path) {
                     text.push_str(&pattern);
@@ -409,8 +505,10 @@ impl Store {
                 }
             }
             std::fs::write(&exclude, text).map_err(|e| e.to_string())?;
+        }
+        if !drop.is_empty() {
             let mut list = Vec::new();
-            for path in &large {
+            for path in &drop {
                 list.extend_from_slice(path.as_bytes());
                 list.push(0);
             }
@@ -426,14 +524,35 @@ impl Store {
                 Some(&list),
             )?;
         }
-        self.add_all()?;
+        let mut nested = self.add_all()?;
         let tree = String::from_utf8_lossy(&self.git(&["write-tree"], None)?)
             .trim()
             .to_owned();
         if tree.is_empty() {
             return Err("git write-tree returned nothing".into());
         }
-        Ok((tree, large))
+        let stage = self.git(&["ls-files", "-z", "--stage"], None)?;
+        for record in stage.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            let record = String::from_utf8_lossy(record);
+            if let Some((meta, path)) = record.split_once('\t')
+                && meta.starts_with(GITLINK)
+            {
+                nested.push(path.to_owned());
+            }
+        }
+        nested.sort();
+        nested.dedup();
+        Ok(Snap {
+            tree,
+            excluded: large,
+            nested,
+        })
+    }
+
+    pub(crate) fn warm(&self) -> Result<(), String> {
+        self.ensure_ready()?;
+        let _guard = self.guard();
+        self.snapshot().map(|_| ())
     }
 
     fn diff(&self, from: &str, to: &str) -> Result<Vec<Entry>, String> {
@@ -483,15 +602,33 @@ impl Store {
         {
             return Ok(());
         }
-        let (tree, excluded) = self.snapshot()?;
-        meta.points.push(Point {
-            turn_id: turn_id.to_owned(),
-            kind: Kind::Before,
-            tree: Some(tree),
-            at_ms: now_ms(),
-            excluded,
-        });
+        let snap = self.snapshot()?;
+        meta.points.push(Point::taken(turn_id, Kind::Before, snap));
         meta.head = None;
+        self.save(instance, &meta)
+    }
+
+    fn waiting(&self, instance: &str, turn_id: &str, kind: Kind) -> Result<(), String> {
+        if !self.meta_path(instance).exists() {
+            return Ok(());
+        }
+        self.ensure_ready()?;
+        let _guard = self.guard();
+        let mut meta = self.load(instance)?;
+        let open = meta
+            .points
+            .iter()
+            .rev()
+            .find(|p| p.turn_id == turn_id && p.tree.is_some())
+            .is_some_and(|p| match kind {
+                Kind::Pause => matches!(p.kind, Kind::Before | Kind::Resume),
+                _ => p.kind == Kind::Pause,
+            });
+        if !open {
+            return Ok(());
+        }
+        let snap = self.snapshot()?;
+        meta.points.push(Point::taken(turn_id, kind, snap));
         self.save(instance, &meta)
     }
 
@@ -510,14 +647,8 @@ impl Store {
             meta.points.iter().any(|p| p.turn_id == turn_id),
         );
         if has_before && !has_after {
-            let (tree, excluded) = self.snapshot()?;
-            meta.points.push(Point {
-                turn_id: turn_id.to_owned(),
-                kind: Kind::After,
-                tree: Some(tree),
-                at_ms: now_ms(),
-                excluded,
-            });
+            let snap = self.snapshot()?;
+            meta.points.push(Point::taken(turn_id, Kind::After, snap));
         } else if !has_any {
             meta.points.push(Point {
                 turn_id: turn_id.to_owned(),
@@ -525,6 +656,7 @@ impl Store {
                 tree: None,
                 at_ms: now_ms(),
                 excluded: Vec::new(),
+                nested: Vec::new(),
             });
         } else {
             return Ok(());
@@ -750,7 +882,9 @@ impl Store {
             .ok_or_else(|| CheckpointError::NotFound("this conversation, which has none".into()))?;
         let start = Self::resolve(&meta, &target)?;
         let target_tree = meta.points[start].tree.clone().unwrap_or_default();
-        let (current, current_excluded) = self.snapshot().map_err(failed)?;
+        let now = self.snapshot().map_err(failed)?;
+        let current = now.tree.clone();
+        let current_excluded = now.excluded.clone();
 
         let points: Vec<&Point> = meta.points[start..]
             .iter()
@@ -761,11 +895,12 @@ impl Store {
         let mut skip: BTreeSet<String> = current_excluded.into_iter().collect();
         for pair in points.windows(2) {
             let (a, b) = (pair[0], pair[1]);
+            let opens = matches!(a.kind, Kind::Before | Kind::Resume);
             let segment = if b.kind == Kind::Restore
-                || (a.kind == Kind::Before && b.kind == Kind::After && a.turn_id == b.turn_id)
+                || (opens && matches!(b.kind, Kind::After | Kind::Pause) && a.turn_id == b.turn_id)
             {
                 Segment::Agent
-            } else if a.kind == Kind::Before {
+            } else if opens {
                 Segment::Both
             } else {
                 Segment::User
@@ -790,7 +925,7 @@ impl Store {
             let paths = self
                 .changed_paths(last.tree.as_deref().unwrap_or_default(), &current)
                 .map_err(failed)?;
-            if last.kind == Kind::Before {
+            if matches!(last.kind, Kind::Before | Kind::Resume) {
                 agent.extend(paths.iter().cloned());
             }
             user.extend(paths);
@@ -802,6 +937,7 @@ impl Store {
         let mut conflicts = Vec::new();
         for entry in self.diff(&current, &target_tree).map_err(failed)? {
             if skip.contains(&entry.path)
+                || self.is_private(&entry.path)
                 || entry.src_mode == GITLINK
                 || entry.dst_mode == GITLINK
                 || !agent.contains(&entry.path)
@@ -824,10 +960,31 @@ impl Store {
             });
             planned.push(entry);
         }
+        let mut skipped: Vec<SkippedPath> = Vec::new();
+        let nested: BTreeSet<&String> = points
+            .iter()
+            .flat_map(|p| p.nested.iter())
+            .chain(now.nested.iter())
+            .collect();
+        for path in nested {
+            skipped.push(SkippedPath {
+                path: path.clone(),
+                reason: SkipReason::NestedRepository,
+            });
+        }
+        for path in &skip {
+            if !self.is_private(path) {
+                skipped.push(SkippedPath {
+                    path: path.clone(),
+                    reason: SkipReason::TooLarge,
+                });
+            }
+        }
         let mut plan = RestorePlan {
             target: target.clone(),
             changes,
             conflicts,
+            skipped,
             applied: false,
         };
         if request.dry_run || !plan.conflicts.is_empty() || planned.is_empty() {
@@ -839,14 +996,9 @@ impl Store {
                 errors.push(format!("{}: {e}", entry.path));
             }
         }
-        let (tree, excluded) = self.snapshot().map_err(failed)?;
-        meta.points.push(Point {
-            turn_id: target.turn_id.clone(),
-            kind: Kind::Restore,
-            tree: Some(tree),
-            at_ms: now_ms(),
-            excluded,
-        });
+        let snap = self.snapshot().map_err(failed)?;
+        meta.points
+            .push(Point::taken(&target.turn_id, Kind::Restore, snap));
         meta.head = Some(target);
         self.save(instance, &meta).map_err(failed)?;
         if !errors.is_empty() {
@@ -936,6 +1088,28 @@ impl HookHandler for CheckpointHooks {
                 .await;
         if let Ok(Err(e)) = result {
             tracing::warn!(error = %e, "file checkpoint after the turn was not taken");
+        }
+    }
+
+    async fn after_suspend(&self, input: SuspendInput) {
+        let store = self.store.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            store.waiting(&input.instance_id, &input.turn_id, Kind::Pause)
+        })
+        .await;
+        if let Ok(Err(e)) = result {
+            tracing::warn!(error = %e, "file checkpoint at the suspension was not taken");
+        }
+    }
+
+    async fn before_resume(&self, input: SuspendInput) {
+        let store = self.store.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            store.waiting(&input.instance_id, &input.turn_id, Kind::Resume)
+        })
+        .await;
+        if let Ok(Err(e)) = result {
+            tracing::warn!(error = %e, "file checkpoint at the resumption was not taken");
         }
     }
 
