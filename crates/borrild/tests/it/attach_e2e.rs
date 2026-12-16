@@ -1,5 +1,6 @@
 use borril_kernel::{BudgetPolicy, StopReason, TokenUsage};
 use borril_providers::{ProviderEvent, ScriptedProvider};
+use borril_runtime::ScheduleAt;
 use borril_runtime::prelude::*;
 use borrild::wire::{RpcError, WireFrame, read_frame, write_frame};
 use borrild::{DaemonConfig, attach};
@@ -176,6 +177,7 @@ struct Owner {
     >,
     socket: PathBuf,
     dir: PathBuf,
+    runtime: BorrilRuntime,
     shutdown: CancellationToken,
     served: tokio::task::JoinHandle<()>,
 }
@@ -213,6 +215,7 @@ impl Owner {
             .build()
             .await
             .unwrap();
+        let runtime = rt.clone();
         let config = DaemonConfig {
             attach_socket: Some(socket.clone()),
             ..DaemonConfig::default()
@@ -257,6 +260,7 @@ impl Owner {
             host,
             socket,
             dir,
+            runtime,
             shutdown,
             served,
         }
@@ -365,6 +369,60 @@ async fn an_attached_client_sees_every_event_of_a_turn_it_did_not_start() {
     let compacted = b.until_event("compaction").await;
     assert!(compacted["new_checkpoint_seq"].as_u64().unwrap() > 0);
 
+    owner.stop().await;
+}
+
+#[tokio::test]
+async fn work_no_client_started_reaches_an_attached_client() {
+    let owner = Owner::start(
+        vec![
+            answer("First long answer about orbits and energy conservation in detail."),
+            answer("<summary>Orbits.</summary>"),
+            answer("Good morning."),
+        ],
+        "allow",
+    )
+    .await;
+    let mut b = owner.client("observer", "watcher").await;
+    b.rpc("instance.watch", json!({"instance_id": "tiny:u1"}))
+        .await
+        .unwrap();
+    let session = owner.runtime.session("tiny", "u1");
+    session.send("Explain orbits").await.unwrap();
+    b.until_event("turn_finished").await;
+    let before = b.notes.len();
+
+    let due = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 3_600_000;
+    session
+        .schedule_once(ScheduleAt::EpochMs(due), "wake up")
+        .await
+        .unwrap();
+    assert_eq!(owner.runtime.sweep_schedules_at(due).await, 1);
+    let woke = b
+        .until(|m, p| {
+            m == "agent.event"
+                && p["event"]["type"] == "message_end"
+                && p["event"]["text"] == "Good morning."
+        })
+        .await;
+    let turn = woke["event"]["turn_id"].as_str().unwrap().to_string();
+    b.until(|m, p| {
+        m == "agent.event"
+            && p["event"]["type"] == "turn_finished"
+            && p["event"]["turn_id"] == turn.as_str()
+    })
+    .await;
+    let kinds: Vec<&str> = b.notes[before..]
+        .iter()
+        .map(|(_, p)| p["event"]["type"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(kinds.first(), Some(&"turn_started"), "{kinds:?}");
+    assert!(kinds.contains(&"compaction_started"), "{kinds:?}");
+    assert!(kinds.contains(&"compaction"), "{kinds:?}");
     owner.stop().await;
 }
 
