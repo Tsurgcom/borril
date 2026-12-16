@@ -16,6 +16,12 @@ While the repository is private, anonymous downloads fail and the script needs y
 gh release download --repo Tsurgcom/borril --pattern install.sh --output - | sh
 ```
 
+Before the first stable release there is no `latest` release, so take the script from `master` and install the newest `master` build:
+
+```sh
+gh api -H 'Accept: application/vnd.github.raw' repos/Tsurgcom/borril/contents/scripts/install.sh | sh -s -- --channel main
+```
+
 Every release carries its own `install.sh` and `uninstall.sh`. Releases are tagged `vX.Y`. Each commit on `master` that passes CI is also published as a pre-release tagged `vX.Y.<commit>`, and the newest ten are kept. Pass options after `sh -s --`:
 
 ```sh
