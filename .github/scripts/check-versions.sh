@@ -14,7 +14,7 @@ lock_version="$(sed -n '/^name = "borril"$/{n;s/^version = "\(.*\)"$/\1/p;}' sdk
 
 failed=0
 fail() {
-	echo "::error::$1"
+	echo "::error::$1" >&2
 	failed=1
 }
 

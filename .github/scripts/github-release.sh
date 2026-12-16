@@ -74,9 +74,8 @@ publish() {
 		absent "$tag"
 	fi
 	body="$(jq -n --arg tag "$tag" --arg sha "$sha" --arg title "$title" --argjson pre "$pre" \
-		--arg latest "$latest" \
 		'{tag_name: $tag, target_commitish: $sha, name: $title, draft: true, prerelease: $pre,
-		  make_latest: $latest, generate_release_notes: true}')"
+		  generate_release_notes: true}')"
 	id="$(call POST "$api/repos/$repo/releases" --data "$body" | jq -r .id)"
 	echo "created draft release $id for $tag"
 	for file in "$dir"/*; do
@@ -89,7 +88,8 @@ publish() {
 		echo "::error::$tag appeared while the release was being prepared; the draft was deleted"
 		return 1
 	fi
-	call PATCH "$api/repos/$repo/releases/$id" --data '{"draft": false}' >/dev/null
+	call PATCH "$api/repos/$repo/releases/$id" \
+		--data "$(jq -n --arg latest "$latest" '{draft: false, make_latest: $latest}')" >/dev/null
 	echo "published $tag at $sha"
 }
 
@@ -103,7 +103,7 @@ prune() {
 	done
 	jq -r --arg re "$prerelease_tag" --argjson keep "$keep" '
 		[.[] | select(.prerelease == true and .draft == false and (.tag_name | test($re)))]
-		| sort_by(.created_at) | reverse | .[$keep:][] | "\(.id) \(.tag_name)"' <<<"$all" |
+		| sort_by(.published_at) | reverse | .[$keep:][] | "\(.id) \(.tag_name)"' <<<"$all" |
 		while read -r id tag; do
 			call DELETE "$api/repos/$repo/releases/$id" >/dev/null
 			call DELETE "$api/repos/$repo/git/refs/tags/$tag" >/dev/null || true

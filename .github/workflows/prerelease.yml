@@ -36,13 +36,14 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+          clean: false
 
       - name: Name the tag after the version and commit
         id: name
         run: |
           version="$(.github/scripts/check-versions.sh)"
           sha="$(git rev-parse HEAD)"
-          short="$(git rev-parse --short=7 HEAD)"
+          short="${sha:0:7}"
           minor="$(cut -d. -f1-2 <<<"$version")"
           {
             echo "sha=$sha"
@@ -163,6 +164,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.gate.outputs.sha }}
+          clean: false
 
       - name: Clear assets from earlier runs
         run: rm -rf "$RUNNER_TEMP/assets"

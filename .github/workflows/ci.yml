@@ -28,6 +28,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          clean: false
 
       - name: Check the Cargo and Python versions match
         run: .github/scripts/check-versions.sh
