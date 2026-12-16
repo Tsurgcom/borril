@@ -433,6 +433,9 @@ impl RuntimeBuilder {
         register_attached_tools(&rt, &mut agents).await?;
 
         register_plugins(&rt, self.plugins).await?;
+        if let Some(file) = &self.config_file {
+            rt.connect_mcp_servers(&file.mcp_servers(profile)).await?;
+        }
 
         for (key, gate) in self.gates {
             rt.register_gate(key, gate).await;

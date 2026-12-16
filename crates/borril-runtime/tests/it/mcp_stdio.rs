@@ -266,3 +266,67 @@ async fn oversized_stdio_frame_closes_the_transport_and_the_next_call_reconnects
     assert_seen_result(&provider, "after reconnect");
     mcp.close();
 }
+
+#[tokio::test]
+async fn config_file_servers_become_plugins_and_unreachable_optional_ones_have_no_tools() {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mcp_stdio_server.py"
+    );
+    let raw = format!(
+        r#"
+[mcp.fixture]
+command = "python3"
+args = ["{script}", "normal"]
+tools = {{ echo = "read" }}
+
+[mcp.gone]
+command = "/nonexistent/borril-mcp-server"
+tools = {{ echo = "read" }}
+required = false
+"#
+    );
+    let file =
+        borril_runtime::ConfigFile::parse(std::path::Path::new("borril.toml"), &raw).unwrap();
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            tool_call(
+                "e",
+                "mcp__fixture__echo",
+                json!({"value": "from the config file"}),
+            ),
+            complete(),
+        ],
+    ));
+    let runtime = BorrilRuntime::builder()
+        .config_file(file.clone())
+        .provider(provider.clone())
+        .agent(
+            AgentDef::new("demo")
+                .model("mock/script")
+                .plugin("mcp-fixture")
+                .plugin("mcp-gone"),
+        )
+        .build()
+        .await
+        .unwrap();
+    let result = runtime.session("demo", "run").run("echo").await.unwrap();
+    assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+    assert_seen_result(&provider, "from the config file");
+    let plugins = runtime.list_plugins().await;
+    let gone = plugins.iter().find(|p| p.name == "mcp-gone").unwrap();
+    assert!(gone.tools.is_empty());
+
+    let required = raw.replace("required = false", "required = true");
+    let file =
+        borril_runtime::ConfigFile::parse(std::path::Path::new("borril.toml"), &required).unwrap();
+    let error = BorrilRuntime::builder()
+        .config_file(file)
+        .provider(Arc::new(ScriptedProvider::new("mock", vec![])))
+        .build()
+        .await
+        .err()
+        .expect("a required server that is down stops startup");
+    assert!(error.to_string().contains("MCP server 'gone'"), "{error}");
+}

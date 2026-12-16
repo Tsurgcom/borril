@@ -640,6 +640,66 @@ impl Plugin for McpClient {
     }
 }
 
+struct UnavailableServer {
+    name: String,
+}
+
+impl Plugin for UnavailableServer {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        "An MCP server that could not be reached at startup."
+    }
+
+    fn register(&self, _plugin: &mut PluginRegistrar) {}
+}
+
+impl BorrilRuntime {
+    /// Connects the MCP servers a config file names and registers each as a plugin named
+    /// `mcp-NAME`, which agents enable with [`AgentDef::plugin`](crate::AgentDef::plugin).
+    ///
+    /// A server marked `required = false` that can't be reached is registered with no tools
+    /// and a warning is logged, so agents that enable it still load.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`](crate::RuntimeError::Validation) naming the
+    /// server when a required one can't be reached or its configuration is wrong.
+    pub async fn connect_mcp_servers(
+        &self,
+        servers: &[crate::config_file::ConfigMcpServer],
+    ) -> Result<Vec<McpClient>, crate::RuntimeError> {
+        let mut clients = Vec::new();
+        for server in servers {
+            let config = server
+                .to_config()
+                .map_err(crate::RuntimeError::Validation)?;
+            match McpClient::connect(config).await {
+                Ok(client) => {
+                    self.register_plugin(client.clone()).await?;
+                    clients.push(client);
+                }
+                Err(error) if !server.required => {
+                    tracing::warn!("MCP server '{}' is unavailable: {error}", server.name);
+                    self.register_plugin(UnavailableServer {
+                        name: format!("mcp-{}", server.name),
+                    })
+                    .await?;
+                }
+                Err(error) => {
+                    return Err(crate::RuntimeError::Validation(format!(
+                        "MCP server '{}': {error}",
+                        server.name
+                    )));
+                }
+            }
+        }
+        Ok(clients)
+    }
+}
+
 fn select_tools(
     config: &McpServerConfig,
     listed: Vec<RemoteTool>,

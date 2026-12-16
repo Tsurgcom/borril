@@ -62,7 +62,9 @@ pub use compaction::{
     CompactionReport, CompactionStatus, CompactionSummaryOutput, deterministic_fallback_digest,
     run_compaction_summary,
 };
-pub use config_file::{CONFIG_ENV, ConfigError, ConfigFile, PROFILE_ENV, resolve_profile};
+pub use config_file::{
+    CONFIG_ENV, ConfigError, ConfigFile, ConfigMcpServer, PROFILE_ENV, resolve_profile,
+};
 pub use context::ActorContext;
 pub use events::{AgentEvent, GapChannel, SequencedAgentEvent, ToolProgress};
 pub use fn_tool::{FnTool, tool_fn};

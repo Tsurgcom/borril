@@ -517,6 +517,11 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
         builtin_plugins.coding_checkpoints = db.default_checkpoints_dir();
     }
     crate::register_builtin_plugins(&runtime, &builtin_plugins).await?;
+    if let Some(file) = &prepared.config_file {
+        runtime
+            .connect_mcp_servers(&file.mcp_servers(prepared.profile))
+            .await?;
+    }
     daemon_cfg.sandbox_root = builtin_plugins
         .sandbox_enabled
         .then(|| sandbox_root.clone());
