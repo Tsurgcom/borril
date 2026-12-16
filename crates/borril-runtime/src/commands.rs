@@ -82,6 +82,7 @@ pub(crate) enum CommandAction {
     Ui,
     Session(SessionAction),
     Prompt(String),
+    Template(String),
     Skill(String),
     Handler(Arc<dyn ToolHandler>),
     HostTool(String),
@@ -163,6 +164,40 @@ impl Command {
         );
         command.info.args_schema = text_schema("text", "The message to send.");
         command.info.arg_hint = Some("[message]".into());
+        command
+    }
+
+    /// Sends `template` as the message, with the rest of the line filled in.
+    ///
+    /// `$ARGUMENTS` becomes the whole rest of the line and `$1` to `$9` its words, where a
+    /// word in double quotes may hold spaces. When the template names neither, a non-empty
+    /// rest of the line is added after it as `ARGUMENTS: ...`. The command is listed as a
+    /// prompt command and may follow other prompt and skill commands, but takes the rest of
+    /// the line itself.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::{AgentDef, Command};
+    ///
+    /// let agent = AgentDef::new("assistant")
+    ///     .model("anthropic/claude-sonnet-5-5")
+    ///     .command(Command::template("git:commit", "Commit the work", "Commit with message $1."));
+    /// # let _ = agent;
+    /// ```
+    pub fn template(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        template: impl Into<String>,
+    ) -> Self {
+        let mut command = Self::new(
+            &name.into(),
+            &description.into(),
+            CommandKind::Prompt,
+            CommandAction::Template(template.into()),
+        );
+        command.info.args_schema = text_schema("text", "The arguments.");
+        command.info.arg_hint = Some("[arguments]".into());
         command
     }
 
@@ -258,9 +293,75 @@ pub(crate) fn valid_command_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_' || b == b'.'
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b':')
         })
         && name.as_bytes()[0].is_ascii_alphanumeric()
+}
+
+/// Returns the names of Borril's built-in slash commands, which every agent has unless its
+/// host disables them.
+pub fn builtin_command_names() -> Vec<String> {
+    builtins().into_iter().map(|c| c.info.name).collect()
+}
+
+fn words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    for c in text.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+pub(crate) fn expand_template(template: &str, rest: &str) -> String {
+    let rest = rest.trim();
+    let words = words(rest);
+    let mut out = String::with_capacity(template.len() + rest.len());
+    let mut used = false;
+    let mut tail = template;
+    while let Some(at) = tail.find('$') {
+        out.push_str(&tail[..at]);
+        let after = &tail[at + 1..];
+        if let Some(next) = after.strip_prefix("ARGUMENTS") {
+            out.push_str(rest);
+            used = true;
+            tail = next;
+        } else if let Some(digit) = after.chars().next().filter(|c| ('1'..='9').contains(c)) {
+            let index = digit as usize - '1' as usize;
+            out.push_str(words.get(index).map_or("", String::as_str));
+            used = true;
+            tail = &after[1..];
+        } else {
+            out.push('$');
+            tail = after;
+        }
+    }
+    out.push_str(tail);
+    if !used && !rest.is_empty() {
+        out.push_str("\n\nARGUMENTS: ");
+        out.push_str(rest);
+    }
+    out
 }
 
 fn builtin(name: &str, description: &str, kind: CommandKind, action: CommandAction) -> Command {
@@ -600,6 +701,12 @@ pub(crate) fn parse_input(
             break;
         };
         match &command.action {
+            CommandAction::Template(template) => {
+                return Ok(ParsedInput::Message {
+                    text: expand_template(template, rest),
+                    preamble,
+                });
+            }
             CommandAction::Prompt(instructions) => preamble.push(InputPreamble {
                 text: instructions.clone(),
                 loaded_skill: None,
@@ -743,7 +850,7 @@ impl BorrilRuntime {
         };
         let handler = match command.action {
             CommandAction::Ui => return Ok(outcome),
-            CommandAction::Prompt(_) | CommandAction::Skill(_) => {
+            CommandAction::Prompt(_) | CommandAction::Template(_) | CommandAction::Skill(_) => {
                 return Err(RuntimeError::Validation(format!(
                     "/{name} sends a message; submit it as a line instead"
                 )));

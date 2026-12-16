@@ -65,7 +65,7 @@ pub use checkpoints::{
 };
 pub use commands::{
     Command, CommandInfo, CommandKind, CommandOutcome, CommandSet, CommandSource, ParsedInput,
-    Submitted,
+    Submitted, builtin_command_names,
 };
 pub use compaction::{
     CompactionReport, CompactionStatus, CompactionSummaryOutput, deterministic_fallback_digest,

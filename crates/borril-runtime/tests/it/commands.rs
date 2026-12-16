@@ -65,6 +65,12 @@ fn agent() -> AgentDef {
             "Review code",
             "Review this for bugs.",
         ))
+        .command(Command::template(
+            "git:commit",
+            "Commit the work",
+            "Commit with message $1 then say $ARGUMENTS.",
+        ))
+        .command(Command::template("plain", "No placeholders", "Tidy up."))
         .disable_command("fork")
         .time(TimeSettings {
             proactive: Some(ProactiveSettings::on_demand("Watch for events.")),
@@ -183,6 +189,36 @@ async fn prompt_and_skill_commands_chain_and_session_commands_stand_alone() {
     assert_eq!(provider.seen_requests().len(), 2);
     assert_eq!(turn(&session, "/etc/hosts is a path").await, "path");
     assert!(request(&provider, 2).contains("/etc/hosts is a path"));
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn template_commands_fill_in_the_rest_of_the_line_as_the_message() {
+    let (rt, provider) = runtime(memory(), vec![text("one"), text("two"), text("three")]).await;
+    let commands = rt.commands("assistant").await.unwrap();
+    let commit = commands.iter().find(|c| c.name == "git:commit").unwrap();
+    assert_eq!(commit.kind, CommandKind::Prompt);
+    assert!(borril_runtime::builtin_command_names().contains(&"compact".to_string()));
+    let session = rt.session("assistant", "templates");
+    assert_eq!(
+        turn(&session, "/git:commit \"fix the bug\" now").await,
+        "one"
+    );
+    let first = request(&provider, 0);
+    assert!(
+        first.contains("Commit with message fix the bug then say \\\"fix the bug\\\" now."),
+        "{first}"
+    );
+    assert!(!first.contains("git:commit"));
+    assert_eq!(turn(&session, "/review /plain carefully").await, "two");
+    let second = request(&provider, 1);
+    assert!(second.contains("Review this for bugs."));
+    assert!(
+        second.contains("Tidy up.\\n\\nARGUMENTS: carefully"),
+        "{second}"
+    );
+    assert_eq!(turn(&session, "/plain").await, "three");
+    assert_eq!(request(&provider, 2).matches("ARGUMENTS").count(), 1);
     rt.shutdown().await;
 }
 
