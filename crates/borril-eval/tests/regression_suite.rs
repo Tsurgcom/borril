@@ -475,9 +475,10 @@ async fn run_case_05_pos_artifact_spill_and_read_artifact_tool() -> CaseReport {
                     .find_map(|b| match b {
                         ProjectedBlock::ToolResult {
                             call_id, content, ..
-                        } if call_id == "c_read_art" => {
-                            content.get("content").and_then(|v| v.as_str())
-                        }
+                        } if call_id == "c_read_art" => borril_kernel::unmark_untrusted(content)
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
                         _ => None,
                     })
                     .expect("expected read_artifact content");

@@ -549,7 +549,7 @@ impl BorrilReadArtifactHandler {
                 "required": ["artifact_id"]
             }),
             concurrency: ConcurrencyClass::ReadOnlyParallel,
-            trust: TrustLevel::Trusted,
+            trust: TrustLevel::UntrustedExternal,
             deferred: false,
         }
     }
@@ -612,7 +612,7 @@ impl ToolHandler for BorrilReadArtifactHandler {
                     content: out,
                     raw_byte_len,
                     profile_patch: None,
-                    trust: TrustLevel::Trusted,
+                    trust: TrustLevel::UntrustedExternal,
                 }
             }
             Ok(None) => ToolExecutionOutcome::Error {
