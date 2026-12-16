@@ -43,10 +43,6 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
 2. **Events a rich client needs, whatever started the work.** Live events reach attached clients for every turn and every compaction, not only for turns a wire client dispatched.
    - Idle, background and manual compaction, and scheduled and proactive turns, are relayed too.
    - An in-process session can subscribe to its events outside a turn.
-3. **Built-in prompts: the environment.** The layered prompt has a place for project instructions and the environment; these fill it.
-   - The coding plugin loads `AGENTS.md` and `CLAUDE.md` as project instructions.
-   - Its environment block adds the working directory, OS and git state, placed for the prompt cache.
-   - An agent with time stamps off, and a subagent working from an unstamped brief, gets the date and time zone once per epoch, frozen so the prompt cache holds.
 4. **One agent, many terminals.**
    - A coding agent's database lives with the project, giving one conversation per user per project.
    - A second terminal, or the terminal and a running app, can attach to the process that holds the database instead of failing on its lock. Roles are defined for who answers approvals.
