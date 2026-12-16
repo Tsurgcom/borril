@@ -14,7 +14,9 @@ default = []
 postgres = ["borrild/postgres"]
 
 [dependencies]
+borril-agent = { path = "../borril-agent", version = "0.2.0" }
 borril-kernel = { path = "../borril-kernel", version = "0.2.0" }
+borril-plugins = { path = "../borril-plugins", version = "0.2.0" }
 borril-runtime = { path = "../borril-runtime", version = "0.2.0" }
 borrild = { path = "../borrild", version = "0.2.0" }
 base64 = "0.22"

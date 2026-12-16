@@ -1,8 +1,8 @@
 use borril_cli::agent_file;
 use borril_cli::agents;
 use borril_cli::cli::{
-    AgentArgs, AgentRef, AgentsCommand, AttachArgs, ChatArgs, Cli, Command, DisplayArgs,
-    DoctorArgs, HistoryArgs, ListArgs, ReplArgs, RunArgs, Source, TurnArgs, UserArgs,
+    AgentArgs, AgentRef, AgentsCommand, AttachArgs, ChatArgs, Cli, CodingArgs, Command,
+    DisplayArgs, DoctorArgs, HistoryArgs, ListArgs, ReplArgs, RunArgs, Source, TurnArgs, UserArgs,
 };
 use borril_cli::history;
 use borril_cli::host::{PythonHost, PythonTarget, attach, find_python};
@@ -148,6 +148,16 @@ enum Target {
         model: String,
         db: String,
     },
+    Coding(Box<Coding>),
+}
+
+#[derive(Clone)]
+struct Coding {
+    root: PathBuf,
+    db: String,
+    config: borril_agent::AgentConfig,
+    model: String,
+    plan: bool,
 }
 
 const CHAT_MODEL: &str = "anthropic/claude-sonnet-5-5";
@@ -310,15 +320,21 @@ fn target(
     ))
 }
 
-async fn local_runtime(db: Option<String>) -> Result<Launched, String> {
-    open_local(db).await.map_err(|e| e.to_string())
+async fn local_runtime(db: Option<String>, coding: bool) -> Result<Launched, String> {
+    open_local(db, coding).await.map_err(|e| e.to_string())
 }
 
-async fn open_local(db: Option<String>) -> Result<Launched, Box<dyn std::error::Error>> {
-    let opts = DaemonOptions {
+async fn open_local(
+    db: Option<String>,
+    coding: bool,
+) -> Result<Launched, Box<dyn std::error::Error>> {
+    let mut opts = DaemonOptions {
         db: Some(db.unwrap_or_else(|| ":memory:".to_string())),
         ..DaemonOptions::default()
     };
+    if coding {
+        opts.builtin_plugins.sandbox_enabled = false;
+    }
     launch(opts).await
 }
 
@@ -356,12 +372,13 @@ async fn own_or_attach(
     who: &Who,
     attach: bool,
 ) -> Result<Result<Launched, (Started, HostLink)>, String> {
+    let coding = template_id == borril_agent::AGENT_ID;
     if !attach {
-        return local_runtime(Some(db.to_string())).await.map(Ok);
+        return local_runtime(Some(db.to_string()), coding).await.map(Ok);
     }
     let label = terminal_label(&who.user);
     match open_or_attach(db, !who.writable, &label, || {
-        open_local(Some(db.to_string()))
+        open_local(Some(db.to_string()), coding)
     })
     .await?
     {
@@ -415,19 +432,26 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
             }
             Ok(owner(launched, template_id, who))
         }
+        Target::Coding(coding) => {
+            let launched =
+                match own_or_attach(&coding.db, borril_agent::AGENT_ID, &who, attach).await? {
+                    Ok(launched) => launched,
+                    Err(attached) => return Ok(attached),
+                };
+            if let Err(e) = register_coding(&launched, &coding, &who).await {
+                Started::Local(Box::new(launched), None).stop().await;
+                return Err(e);
+            }
+            Ok(owner(launched, borril_agent::AGENT_ID.into(), who))
+        }
         Target::Personal { model, db } => {
             let launched = match own_or_attach(&db, "chat", &who, attach).await? {
                 Ok(launched) => launched,
                 Err(attached) => return Ok(attached),
             };
-            let provider = model.split_once('/').map_or("", |(p, _)| p);
-            if !launched.env_providers.iter().any(|p| p == provider) {
+            if let Some(e) = missing_credentials(&launched, &model) {
                 Started::Local(Box::new(launched), None).stop().await;
-                return Err(format!(
-                    "no credentials for the {provider:?} provider of {model}; set its API key \
-                     (for Anthropic, ANTHROPIC_API_KEY) or choose another with --model or \
-                     BORRIL_MODEL. `borril doctor` lists the providers it found"
-                ));
+                return Err(e);
             }
             let agent = AgentDef::personal("chat").model(model);
             if let Err(e) = launched.runtime.register_agent(agent).await {
@@ -437,6 +461,184 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
             Ok(owner(launched, "chat".into(), who))
         }
     }
+}
+
+fn missing_credentials(launched: &Launched, model: &str) -> Option<String> {
+    let provider = model.split_once('/').map_or("", |(p, _)| p);
+    (!launched.env_providers.iter().any(|p| p == provider)).then(|| {
+        format!(
+            "no credentials for the {provider:?} provider of {model}; set its API key \
+             (for Anthropic, ANTHROPIC_API_KEY) or choose another with --model or \
+             BORRIL_MODEL. `borril doctor` lists the providers it found"
+        )
+    })
+}
+
+async fn register_coding(launched: &Launched, coding: &Coding, who: &Who) -> Result<(), String> {
+    if let Some(e) = missing_credentials(launched, &coding.model) {
+        return Err(e);
+    }
+    let file = launched.prepared.config_file.as_ref();
+    let profile = launched.prepared.profile;
+    let checkpoints = match &launched.db {
+        borrild::StoreLocation::Sqlite(path) => path
+            .parent()
+            .map(|dir| borril_plugins::Checkpoints::new(dir.join("checkpoints")).exclude(path)),
+        _ => None,
+    };
+    let rt = &launched.runtime;
+    rt.register_plugin(borril_agent::coding_plugin(
+        &coding.root,
+        &coding.config,
+        checkpoints,
+    ))
+    .await
+    .map_err(|e| e.to_string())?;
+    let mcp: Vec<String> = file
+        .map(|f| f.mcp_servers(profile))
+        .unwrap_or_default()
+        .iter()
+        .map(|server| format!("mcp-{}", server.name))
+        .collect();
+    rt.register_agent(borril_agent::definition(
+        &coding.config,
+        &coding.model,
+        &mcp,
+    ))
+    .await
+    .map_err(|e| e.to_string())?;
+    rt.set_template_permission_mode(borril_agent::AGENT_ID, coding.config.mode.permission_mode())
+        .map_err(|e| e.to_string())?;
+    let user = file
+        .map(|f| f.permission_rules(profile).to_vec())
+        .unwrap_or_default();
+    rt.set_developer_permission_rules(borril_agent::developer_rules(&user, &coding.config));
+    if coding.plan {
+        let id = borril_kernel::InstanceId::new(borril_agent::AGENT_ID, &who.user);
+        rt.set_permission_mode(&id, Some(borril_runtime::PermissionMode::Plan))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn coding_config(args: &CodingArgs) -> Result<borril_agent::AgentConfig, String> {
+    let file = borril_runtime::ConfigFile::from_env().map_err(|e| e.to_string())?;
+    let mut config = match &file {
+        Some(file) => borril_agent::AgentConfig::from_table(&file.agent)
+            .map_err(|e| format!("{}: {e}", file.path.display()))?,
+        None => borril_agent::AgentConfig::default(),
+    };
+    if let Some(model) = &args.model {
+        config.model = Some(model.clone());
+    }
+    if let Some(effort) = &args.effort {
+        config.effort = Some(borril_agent::parse_effort(effort)?);
+    }
+    if let Some(mode) = &args.mode {
+        config.mode = mode.parse()?;
+    }
+    if args.no_sandbox {
+        config.sandbox = false;
+    }
+    Ok(config)
+}
+
+fn coding_target(args: &CodingArgs) -> Result<Target, String> {
+    let config = coding_config(args)?;
+    let model = config
+        .model
+        .clone()
+        .or_else(|| env_var("BORRIL_MODEL").filter(|m| !m.is_empty()))
+        .unwrap_or_else(|| borril_agent::DEFAULT_MODEL.to_string());
+    if !model.contains('/') {
+        return Err(format!("the model must be provider/model, got {model:?}"));
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?;
+    let root = borril_agent::project_root(&cwd)
+        .map_err(|e| format!("cannot resolve {}: {e}", cwd.display()))?;
+    let db = if args.who.temp {
+        ":memory:".to_string()
+    } else {
+        let db = match &args.db {
+            Some(db) => PathBuf::from(db),
+            None => borrild::attach::project_db_path(&root, env_var)?,
+        };
+        if let Some(dir) = db.parent() {
+            private_dir(dir)?;
+        }
+        db.to_string_lossy().into_owned()
+    };
+    Ok(Target::Coding(Box::new(Coding {
+        root,
+        db,
+        config,
+        model,
+        plan: args.plan || args.mode.as_deref() == Some("plan"),
+    })))
+}
+
+async fn sandbox_notice(config: &borril_agent::AgentConfig) -> String {
+    let network = if config.sandbox_network {
+        "network on"
+    } else {
+        "no network"
+    };
+    match borril_agent::os_sandbox(config) {
+        None => "⚠ bash is NOT sandboxed: commands can read and write whatever you can \
+                 (turned off by --no-sandbox or [agent] sandbox = false)"
+            .into(),
+        Some(sandbox) => match sandbox.check().await {
+            Ok(_) => format!(
+                "bash is sandboxed by bubblewrap: commands can write only the project ({network})"
+            ),
+            Err(why) => format!(
+                "⚠ bash is NOT sandboxed: commands can read and write whatever you can ({why})"
+            ),
+        },
+    }
+}
+
+async fn cmd_agent(args: CodingArgs) -> ExitCode {
+    let who = match who_of(&args.who) {
+        Ok(w) => w,
+        Err(e) => return usage_error(&e),
+    };
+    let target = match coding_target(&args) {
+        Ok(t) => t,
+        Err(e) => return usage_error(&e),
+    };
+    let one_turn = args.message.is_some()
+        || args.turn.json
+        || args.turn.approve
+        || args.turn.reject.is_some()
+        || !args.turn.answer.is_empty()
+        || !args.turn.answer_text.is_empty()
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal();
+    if one_turn {
+        let turn = match OneTurn::new(args.message, &args.turn, &args.display) {
+            Ok(turn) => turn,
+            Err(e) => return usage_error(&e),
+        };
+        return run_target(target, who, turn).await;
+    }
+    let Target::Coding(coding) = &target else {
+        return usage_error("not the coding agent");
+    };
+    let notices = vec![
+        format!(
+            "project {} · mode {}",
+            clean_line(&coding.root.display().to_string()),
+            if coding.plan {
+                "plan"
+            } else {
+                coding.config.mode.name()
+            }
+        ),
+        sandbox_notice(&coding.config).await,
+    ];
+    exit_code(interactive_until_exit(target, who, &args.display, "agent".into(), notices).await)
 }
 
 async fn cmd_chat(args: ChatArgs) -> ExitCode {
@@ -463,7 +665,7 @@ async fn cmd_chat(args: ChatArgs) -> ExitCode {
         };
         return run_target(target, who, turn).await;
     }
-    exit_code(interactive_until_exit(target, who, &args.display, "chat".into()).await)
+    exit_code(interactive_until_exit(target, who, &args.display, "chat".into(), Vec::new()).await)
 }
 
 async fn interactive_until_exit(
@@ -471,10 +673,11 @@ async fn interactive_until_exit(
     who: Who,
     display: &DisplayArgs,
     label: String,
+    notices: Vec<String>,
 ) -> Result<i32, String> {
     loop {
         let (started, link) = start(target.clone(), who.clone(), true).await?;
-        let code = interactive(link, display.into(), label.clone()).await;
+        let code = interactive(link, display.into(), label.clone(), notices.clone()).await;
         started.stop().await;
         if code != Ok(ui::OWNER_GONE) {
             return code;
@@ -489,7 +692,12 @@ fn label(file: &str) -> String {
     clean_line(&name)
 }
 
-async fn interactive(link: HostLink, display: Display, label: String) -> Result<i32, String> {
+async fn interactive(
+    link: HostLink,
+    display: Display,
+    label: String,
+    notices: Vec<String>,
+) -> Result<i32, String> {
     let stdout = std::io::stdout();
     if !std::io::stdin().is_terminal() || !stdout.is_terminal() {
         return Err(
@@ -506,6 +714,7 @@ async fn interactive(link: HostLink, display: Display, label: String) -> Result<
         output,
         theme: Theme::default(),
         label,
+        notices,
     };
     let guard = RawTerminal::enter().map_err(|e| format!("cannot use the terminal: {e}"))?;
     let signalled = async {
@@ -564,7 +773,8 @@ async fn cmd_repl(args: ReplArgs) -> ExitCode {
         creation_hint(fresh, &args.file);
         return code;
     }
-    let code = interactive_until_exit(target, who, &args.display, label(&args.file)).await;
+    let code =
+        interactive_until_exit(target, who, &args.display, label(&args.file), Vec::new()).await;
     creation_hint(fresh, &args.file);
     exit_code(code)
 }
@@ -575,7 +785,13 @@ async fn cmd_attach(args: AttachArgs) -> ExitCode {
         Ok(v) => v,
         Err(e) => return usage_error(&format!("cannot use the host's pipes: {e}")),
     };
-    let code = interactive(link, (&args.display).into(), clean_line(&args.label)).await;
+    let code = interactive(
+        link,
+        (&args.display).into(),
+        clean_line(&args.label),
+        Vec::new(),
+    )
+    .await;
     shutdown.cancel();
     exit_code(code)
 }
@@ -1389,6 +1605,17 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
             "bwrap is not on PATH, so the sandbox plugin cannot run commands",
         );
     }
+    let agent_bash = match borril_plugins::OsSandbox::new().check().await {
+        Ok(_) => json!({ "sandboxed": true }),
+        Err(why) => {
+            doctor.check(
+                "warn",
+                "agent bash",
+                format!("borril agent runs bash without a sandbox: {why}"),
+            );
+            json!({ "sandboxed": false, "reason": why })
+        }
+    };
     let report = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "protocol_version": borrild::wire::PROTOCOL_VERSION,
@@ -1397,6 +1624,7 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
         "providers": providers,
         "db": { "path": db, "source": db_source, "schema": schema },
         "sandbox": { "bwrap": bwrap.map(|p| p.display().to_string()) },
+        "agent_bash": agent_bash,
     });
     (report, doctor)
 }
@@ -1467,6 +1695,17 @@ fn format_doctor(report: &Value) -> String {
         match &report["sandbox"]["bwrap"] {
             Value::String(p) => format!("bwrap at {}", clean_line(p)),
             _ => "bwrap not found".into(),
+        }
+    ));
+    lines.push(format!(
+        "  agent bash {}",
+        if report["agent_bash"]["sandboxed"] == true {
+            "sandboxed by bubblewrap: borril agent's commands can write only the project".into()
+        } else {
+            format!(
+                "NOT sandboxed: borril agent's commands can read and write whatever you can ({})",
+                clean_line(report["agent_bash"]["reason"].as_str().unwrap_or("unknown"))
+            )
         }
     ));
     if let Some(limits) = profile["limits"].as_array() {
@@ -1594,6 +1833,7 @@ fn main() -> ExitCode {
             Command::Repl(args) => cmd_repl(args).await,
             Command::Run(args) => cmd_run(args).await,
             Command::Chat(args) => cmd_chat(args).await,
+            Command::Agent(args) => cmd_agent(args).await,
             Command::Attach(args) => cmd_attach(args).await,
             Command::Doctor(args) => cmd_doctor(args).await,
             Command::Agents(command) => cmd_agents(command).await,

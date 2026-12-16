@@ -269,7 +269,9 @@ name = "borril-cli"
 version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
+ "borril-agent",
  "borril-kernel",
+ "borril-plugins",
  "borril-providers",
  "borril-runtime",
  "borrild",

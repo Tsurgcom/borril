@@ -25,6 +25,17 @@ Unless the agent names its own database or --db is given, a file agent keeps its
 STEM.borril.db beside the file, or in $BORRIL_HOME/STEM.borril.db when BORRIL_HOME is set.
 Keep it out of git with a `*.borril.db*` line in .gitignore.";
 
+const AGENT_MODES: &str = "\
+Modes of borril agent:
+  ask           reads and searches in the project run; edits, commands, writes outside the
+                project and reads outside it ask (the default)
+  accept-edits  as ask, and edits inside the project run too
+  auto          a judge model decides what ask would put to you
+  allow-all     everything runs, except what a rule asks for, a fetch of a private address
+                and a call that would send a secret
+  plan          reads and proposes a plan; nothing changes until you approve it
+In every mode, secret files such as .env and ~/.ssh are refused unless [agent] says otherwise.";
+
 /// The `borril` command line.
 #[derive(Debug, Parser)]
 #[command(
@@ -71,6 +82,21 @@ pub enum Command {
         after_help = EXIT_STATUS
     )]
     Chat(ChatArgs),
+    /// Run the coding agent in this project
+    #[command(
+        long_about = "Run the coding agent in the project the current directory belongs to: \
+            the top of its git work tree, else the directory itself.\n\n\
+            In a terminal this opens the agent; when another terminal already runs it for \
+            this project, this one attaches. With -m, piped input or --approve/--reject it \
+            runs one turn and exits, and fails at once while another process holds the \
+            project.\n\n\
+            Each user has one conversation per project, kept under $BORRIL_HOME/projects, \
+            else $XDG_DATA_HOME/borril/projects, else ~/.local/share/borril/projects. \
+            Settings come from the [agent] table of the file BORRIL_CONFIG names, then \
+            these flags.",
+        after_help = AGENT_MODES
+    )]
+    Agent(CodingArgs),
     /// Inspect the agents a database holds, without changing anything
     #[command(
         subcommand,
@@ -124,6 +150,42 @@ pub struct ChatArgs {
     #[arg(long, value_name = "PROVIDER/MODEL")]
     pub model: Option<String>,
     /// Database to keep the conversation in (default: the chat database)
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    pub db: Option<String>,
+    /// One-turn options.
+    #[command(flatten)]
+    pub turn: TurnArgs,
+    /// Display options.
+    #[command(flatten)]
+    pub display: DisplayArgs,
+}
+
+/// Flags of `borril agent`.
+#[derive(Debug, Args)]
+pub struct CodingArgs {
+    /// Send MESSAGE as one turn and exit
+    #[arg(short, long, value_name = "MESSAGE", allow_hyphen_values = true)]
+    pub message: Option<String>,
+    /// Whose agent to open.
+    #[command(flatten)]
+    pub who: UserArgs,
+    /// Model as provider/model (default: [agent] model, else $BORRIL_MODEL, else
+    /// anthropic/claude-sonnet-5-5)
+    #[arg(long, value_name = "PROVIDER/MODEL")]
+    pub model: Option<String>,
+    /// Reasoning effort: none, low, medium, high, max or adaptive
+    #[arg(long, value_name = "EFFORT")]
+    pub effort: Option<String>,
+    /// What runs without asking: ask, accept-edits, auto, allow-all or plan (default: ask)
+    #[arg(long, value_name = "MODE")]
+    pub mode: Option<String>,
+    /// Start in plan mode: read and propose, change nothing until a plan is approved
+    #[arg(long)]
+    pub plan: bool,
+    /// Run bash without the bubblewrap sandbox
+    #[arg(long)]
+    pub no_sandbox: bool,
+    /// Database to keep the conversation in (default: the project's)
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
     pub db: Option<String>,
     /// One-turn options.
@@ -382,6 +444,42 @@ mod tests {
             ErrorKind::UnknownArgument
         );
         assert_eq!(kind(&["list"]), ErrorKind::InvalidSubcommand);
+        assert_eq!(kind(&["agent", "list"]), ErrorKind::UnknownArgument);
+        assert_eq!(kind(&["agent", "hello"]), ErrorKind::UnknownArgument);
+        assert_eq!(
+            kind(&["agent", "fix", "the", "bug"]),
+            ErrorKind::UnknownArgument
+        );
+    }
+
+    #[test]
+    fn the_agent_takes_its_own_flags() {
+        let Command::Agent(agent) = parse(&[
+            "agent",
+            "-m",
+            "fix it",
+            "--model",
+            "openai/gpt-5",
+            "--effort",
+            "high",
+            "--plan",
+            "--user",
+            "bob",
+            "--write",
+            "--mode",
+            "accept-edits",
+            "--no-sandbox",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("not agent");
+        };
+        assert_eq!(agent.message.as_deref(), Some("fix it"));
+        assert_eq!(agent.effort.as_deref(), Some("high"));
+        assert!(agent.plan && agent.no_sandbox && agent.who.write);
+        assert_eq!(agent.mode.as_deref(), Some("accept-edits"));
+        assert_eq!(kind(&["agent", "--agent", "x"]), ErrorKind::UnknownArgument);
     }
 
     #[test]

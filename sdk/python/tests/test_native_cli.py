@@ -1071,6 +1071,136 @@ class TestChat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(term.wait(), 0)
 
 
+@unittest.skipIf(CLI_BIN is None, "build the native CLI: cargo build --bin borril")
+class TestCodingAgent(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        base = Path(self.dir.name)
+        self.home = base / "home"
+        self.project = base / "project"
+        (self.project / "src").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        self.notes = self.project / "notes.txt"
+        self.notes.write_text("before\n")
+        self.mock = MockSseServer(
+            [
+                tool_use("r1", "read", {"path": "notes.txt"}),
+                text_reply("The notes say before."),
+                tool_use(
+                    "e1",
+                    "edit",
+                    {
+                        "path": "notes.txt",
+                        "old_string": "before",
+                        "new_string": "after",
+                    },
+                ),
+                text_reply("Edited the notes."),
+                tool_use("b1", "bash", {"command": "cat notes.txt"}),
+                text_reply("Ran it."),
+                text_reply("Hello from the second terminal."),
+                text_reply("One shot done."),
+            ]
+        )
+        await self.mock.start()
+
+    async def asyncTearDown(self) -> None:
+        await self.mock.stop()
+        self.dir.cleanup()
+
+    def env(self) -> dict[str, str]:
+        env = _chat_env(str(self.home), self.mock.base_url)
+        env["XDG_CONFIG_HOME"] = str(Path(self.dir.name) / "config")
+        env.pop("BORRIL_CONFIG", None)
+        env["NO_COLOR"] = "1"
+        return env
+
+    async def test_the_agent_reads_edits_runs_undoes_attaches_and_runs_once(
+        self,
+    ) -> None:
+        argv = [str(CLI_BIN), "agent", "--no-sandbox"]
+        cwd = str(self.project / "src")
+        a = Pty(argv, self.env(), cwd)
+        await a.expect("(login name)")
+        await a.expect("mode ask")
+        await a.expect("bash is NOT sandboxed")
+        self.assertIn(f"project {self.project.resolve()}", a.text())
+
+        a.send("what do the notes say?\r")
+        await a.idle("The notes say before.")
+        self.assertIn("read notes.txt", a.text())
+        self.assertNotIn("approve?", a.text())
+
+        a.send("change the notes\r")
+        await a.expect("approve?", after="change the notes")
+        asked = a.text().split("change the notes")[-1]
+        self.assertIn("- before", asked)
+        self.assertIn("+ after", asked)
+        self.assertEqual(self.notes.read_text(), "before\n")
+        a.send("y\r")
+        await a.idle("Edited the notes.")
+        self.assertEqual(self.notes.read_text(), "after\n")
+
+        a.send("show the file\r")
+        await a.expect("approve?", after="show the file")
+        a.send("y\r")
+        await a.idle("Ran it.")
+        self.assertIn("cat notes.txt", a.text().split("show the file")[-1])
+
+        a.send("/undo 2\r")
+        await a.expect("~ notes.txt")
+        await a.expect("also restore 1 file? [y/N]")
+        a.send("y\r")
+        await a.expect("restored 1 file")
+        self.assertEqual(self.notes.read_text(), "before\n")
+
+        b = Pty(argv, self.env(), str(self.project))
+        await b.expect("attached: another process holds this agent")
+        await b.expect("the process that owns this agent decides")
+        b.send("hello\r")
+        await b.idle("Hello from the second terminal.")
+        await a.idle("Hello from the second terminal.")
+        b.send("/exit\r")
+        self.assertEqual(b.wait(), 0)
+        a.send("/exit\r")
+        self.assertEqual(a.wait(), 0)
+
+        once = await asyncio.to_thread(
+            subprocess.run,
+            [*argv, "-m", "summarise the notes"],
+            env=self.env(),
+            cwd=str(self.project),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(once.returncode, 0, once.stderr)
+        self.assertIn("One shot done.", once.stdout)
+        system = json.dumps(self.mock.seen_bodies[-1])
+        self.assertIn("coding agent in a terminal", system)
+        self.assertIn("Hello from the second terminal.", system)
+        dbs = list((self.home / "projects").glob("project-*/agent.borril.db"))
+        self.assertEqual(len(dbs), 1, dbs)
+        self.assertEqual(subprocess.run(
+            ["git", "status", "--porcelain"], cwd=self.project, capture_output=True, text=True
+        ).stdout.strip(), "?? notes.txt")
+
+    async def test_a_stray_word_is_a_usage_error(self) -> None:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [str(CLI_BIN), "agent", "list"],
+            env=self.env(),
+            cwd=str(self.project),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.mock.seen_bodies, [])
+
+
 class TestHandover(unittest.TestCase):
     def test_the_lookup_never_returns_the_python_script(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

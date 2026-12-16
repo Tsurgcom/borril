@@ -106,6 +106,9 @@ pub struct UiOptions {
     pub theme: Theme,
     /// What the interface is attached to, for the banner, such as `agent.py`.
     pub label: String,
+    /// Lines the banner shows under the header when this terminal runs the agent, such as
+    /// whether commands are sandboxed. An attached terminal says the owner decides instead.
+    pub notices: Vec<String>,
 }
 
 /// An answer to a suspended turn.
@@ -1174,6 +1177,22 @@ impl<W: Write> Ui<W> {
                  approvals and answers are shared with every terminal",
                 Tone::Notice,
             );
+        }
+        if attached && !self.opts.notices.is_empty() {
+            self.say(
+                "the process that owns this agent decides its tools and whether bash is \
+                 sandboxed; its terminal shows how",
+                Tone::Dim,
+            );
+        } else {
+            for line in self.opts.notices.clone() {
+                let tone = if line.starts_with('⚠') {
+                    Tone::Notice
+                } else {
+                    Tone::Dim
+                };
+                self.say(line, tone);
+            }
         }
         self.say(
             "/help lists commands · @ attaches a file · Ctrl-G opens $EDITOR · Ctrl-D exits",
