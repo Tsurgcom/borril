@@ -2,6 +2,36 @@
 
 Borril is a harness for developers building AI agents into their own applications. It has a durable Rust runtime with typed tools and streaming model adapters, a local daemon, and a Python SDK.
 
+## Install
+
+`install.sh` puts `borril` and `borrild` for Linux on amd64 or arm64 in `~/.local/bin`, after checking them against the release's `SHA256SUMS`:
+
+```sh
+curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh
+```
+
+While the repository is private, anonymous downloads fail and the script needs your GitHub credentials: a logged-in `gh`, `GITHUB_TOKEN` or `GH_TOKEN`, or git's credential helper for github.com. Fetch the script with `gh` too:
+
+```sh
+gh release download --repo Tsurgcom/borril --pattern install.sh --output - | sh
+```
+
+Every release carries its own `install.sh` and `uninstall.sh`. Releases are tagged `vX.Y`. Each commit on `master` that passes CI is also published as a pre-release tagged `vX.Y.<commit>`, and the newest ten are kept. Pass options after `sh -s --`:
+
+```sh
+... | sh -s -- --channel main          # the newest master build
+... | sh -s -- --version v0.2          # exactly this release
+... | sh -s -- --prefix /usr/local/bin
+```
+
+The same settings can come from `BORRIL_CHANNEL`, `BORRIL_VERSION`, `BORRIL_REPO` and `BORRIL_PREFIX`. `uninstall.sh` removes exactly the files the installer recorded and keeps your data; `--purge` also deletes Borril's data directories after asking:
+
+```sh
+gh release download --repo Tsurgcom/borril --pattern uninstall.sh --output - | sh
+```
+
+The `borrild` image is `ghcr.io/tsurgcom/borrild`, tagged `X.Y` and `latest` for releases, and `edge` and `sha-<commit>` for `master`.
+
 ## Try it
 
 ```sh
