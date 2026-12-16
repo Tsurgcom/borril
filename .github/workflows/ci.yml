@@ -119,6 +119,7 @@ jobs:
 
   image:
     name: Image build (${{ matrix.arch }})
+    if: github.event_name == 'pull_request'
     strategy:
       fail-fast: false
       matrix:

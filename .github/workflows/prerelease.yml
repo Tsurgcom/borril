@@ -52,29 +52,8 @@ jobs:
             echo "version=$version-$short"
           } >> "$GITHUB_OUTPUT"
 
-  binaries:
-    name: Binaries (${{ matrix.arch }})
-    needs: gate
-    strategy:
-      matrix:
-        arch: [amd64, arm64]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
-    timeout-minutes: 90
-    steps:
-      - name: Checkout the commit CI passed
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.gate.outputs.sha }}
-          clean: false
-
-      - name: Build and package
-        uses: ./.github/actions/binaries
-        with:
-          arch: ${{ matrix.arch }}
-          tag: ${{ needs.gate.outputs.tag }}
-
-  image:
-    name: Image (${{ matrix.arch }})
+  build:
+    name: Image and binaries (${{ matrix.arch }})
     needs: gate
     permissions:
       contents: read
@@ -98,7 +77,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push by digest
+      - name: Build and push the image by digest
         uses: ./.github/actions/image
         with:
           arch: ${{ matrix.arch }}
@@ -106,9 +85,15 @@ jobs:
           revision: ${{ needs.gate.outputs.sha }}
           image: ${{ env.IMAGE }}
 
+      - name: Package the binaries from the same build
+        uses: ./.github/actions/binaries
+        with:
+          arch: ${{ matrix.arch }}
+          tag: ${{ needs.gate.outputs.tag }}
+
   image-manifest:
     name: Image manifest and signature
-    needs: [gate, image]
+    needs: [gate, build]
     runs-on: [self-hosted, linux, x64, sheath, borril]
     permissions:
       contents: read
@@ -155,7 +140,7 @@ jobs:
 
   github-release:
     name: GitHub pre-release
-    needs: [gate, binaries, image-manifest]
+    needs: [gate, build, image-manifest]
     runs-on: [self-hosted, linux, x64, sheath, borril]
     permissions:
       contents: write
