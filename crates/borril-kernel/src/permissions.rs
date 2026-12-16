@@ -1,5 +1,6 @@
 use crate::rules::{
-    PermissionRule, RuleSubject, RuleVerdict, ScopedRule, evaluate_rules, outside_root_asks,
+    PermissionRule, RuleScope, RuleSubject, RuleVerdict, ScopedRule, evaluate_rules,
+    outside_root_asks,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -80,6 +81,22 @@ impl PermissionSettings {
             self.home.as_deref(),
         )
     }
+
+    fn developer_allows(&self, tool_name: &str, args: &Value) -> bool {
+        let developer: Vec<ScopedRule> = self
+            .rules
+            .iter()
+            .filter(|r| r.scope == RuleScope::Developer)
+            .cloned()
+            .collect();
+        evaluate_rules(
+            &developer,
+            tool_name,
+            args,
+            self.subjects.get(tool_name),
+            self.home.as_deref(),
+        ) == RuleVerdict::Allow
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,9 +130,11 @@ pub fn decide(
         return Decision::RunApproved;
     }
     match verdict {
-        RuleVerdict::Allow => return Decision::RunApproved,
+        RuleVerdict::Allow if !tainted || settings.developer_allows(tool_name, args) => {
+            return Decision::RunApproved;
+        }
         RuleVerdict::Ask => return Decision::Ask,
-        RuleVerdict::None | RuleVerdict::Deny(_) => {}
+        RuleVerdict::Allow | RuleVerdict::None | RuleVerdict::Deny(_) => {}
     }
     if outside_root_asks(
         settings.subjects.get(tool_name),

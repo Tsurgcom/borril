@@ -1140,3 +1140,26 @@ fn a_rule_on_another_value_leaves_the_mode_in_charge() {
     let effects = persist_suspension(&mut state, &effects);
     assert_eq!(judge_request(&effects).tool_name, "send_email");
 }
+
+#[test]
+fn a_chat_allow_rule_does_not_carry_a_tainted_call_past_the_judge() {
+    let mut state = instance(PermissionMode::Auto, true);
+    with_rules(&mut state, &["send_email(x)"]);
+    for rule in &mut state.permissions.rules {
+        rule.scope = RuleScope::Conversation;
+    }
+    let request = start(&mut state, "t0", "send it");
+    let effects = call_tools(&mut state, request, &[("s0", "send_email")]);
+    assert!(executed(&effects)[0].approved);
+
+    let mut state = instance(PermissionMode::Auto, true);
+    with_rules(&mut state, &["send_email(x)"]);
+    for rule in &mut state.permissions.rules {
+        rule.scope = RuleScope::Conversation;
+    }
+    let request = read_untrusted_page(&mut state);
+    let effects = call_tools(&mut state, request, &[("s1", "send_email")]);
+    assert!(executed(&effects).is_empty());
+    let effects = persist_suspension(&mut state, &effects);
+    assert_eq!(judge_request(&effects).tool_name, "send_email");
+}
