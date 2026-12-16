@@ -163,7 +163,12 @@ fn summary_horizon(state: &InstanceState) -> u64 {
 
 fn visible_turns(state: &InstanceState) -> Vec<(String, u64)> {
     let mut turns: Vec<(String, u64)> = Vec::new();
-    for entry in state.frame.entries() {
+    for entry in state
+        .frame
+        .entries()
+        .iter()
+        .filter(|e| !matches!(e.kind, FrameEntryKind::EpochContext { .. }))
+    {
         if turns.last().is_none_or(|(id, _)| *id != entry.turn_id) {
             turns.push((entry.turn_id.clone(), entry.seq));
         }

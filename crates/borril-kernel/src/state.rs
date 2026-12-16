@@ -542,9 +542,7 @@ impl InstanceState {
     /// Returns whether no message has started a turn in the current epoch, counting messages a
     /// head move hides.
     pub fn epoch_is_fresh(&self) -> bool {
-        !self.frame.entries().iter().any(|e| {
-            e.seq > self.checkpoint_seq && matches!(e.kind, FrameEntryKind::UserInput { .. })
-        })
+        !self.frame.has_user_input_after(self.checkpoint_seq)
     }
 
     /// Returns whether the current epoch still needs its session context, which the runtime

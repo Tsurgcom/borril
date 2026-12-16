@@ -173,7 +173,7 @@ pub(crate) fn add_project_instructions(prompt: &mut PromptLayers, source: &str, 
 
 pub(crate) fn add_plugin_environment(prompt: &mut PromptLayers, text: &str) {
     let text = text.trim();
-    if text.is_empty() || prompt.environment.lines().any(|line| line == text) {
+    if text.is_empty() || format!("\n{}\n", prompt.environment).contains(&format!("\n{text}\n")) {
         return;
     }
     if !prompt.environment.is_empty() {
@@ -205,5 +205,22 @@ pub(crate) async fn epoch_facts(
         now_ms,
         zone: crate::time::zone_offset_at(timezone, now_ms),
         environment,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_environment_lines_are_added_once() {
+        let mut prompt = PromptLayers {
+            environment: "Surface: a terminal".into(),
+            ..Default::default()
+        };
+        let block = "Working directory: /p\nPlatform: linux (x86_64)\nShell: bash";
+        add_plugin_environment(&mut prompt, block);
+        add_plugin_environment(&mut prompt, block);
+        assert_eq!(prompt.environment, format!("Surface: a terminal\n{block}"));
     }
 }

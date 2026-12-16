@@ -6505,3 +6505,70 @@ fn a_stamped_agent_gets_only_the_environment_and_an_old_epoch_gets_nothing() {
         "an epoch that began without a context keeps its prefix until it is compacted"
     );
 }
+
+fn head_move(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
+    step(state, event)
+}
+
+fn undo(turns: u32) -> KernelEvent {
+    KernelEvent::UndoRequested {
+        op_id: format!("undo-{turns}"),
+        turns,
+        queued_messages: 0,
+        now_ms: MONDAY_9AM,
+    }
+}
+
+#[test]
+fn the_kept_session_context_is_not_a_turn_and_redo_keeps_the_order() {
+    let mut state = unstamped_instance(false, false);
+    run_turn(
+        &mut state,
+        "t1",
+        MONDAY_9AM,
+        Some(facts(MONDAY_9AM, "Git: on branch main.")),
+    );
+    run_turn(&mut state, "t2", MONDAY_9AM, None);
+    let before: Vec<u64> = state.frame.entries().iter().map(|e| e.seq).collect();
+
+    let effects = head_move(&mut state, undo(2));
+    assert!(
+        effects
+            .iter()
+            .all(|e| !matches!(e, Effect::HeadMoveRefused { .. })),
+        "{effects:?}"
+    );
+    assert_eq!(state.frame.epoch_context(0), Some(FROZEN));
+    let effects = head_move(&mut state, undo(1));
+    assert!(
+        matches!(effects.as_slice(), [Effect::HeadMoveRefused { .. }]),
+        "with every turn undone, the kept context is not a turn to undo: {effects:?}"
+    );
+    assert!(!state.needs_epoch_context());
+
+    head_move(
+        &mut state,
+        KernelEvent::RedoRequested {
+            op_id: "redo".into(),
+            queued_messages: 0,
+            now_ms: MONDAY_9AM,
+        },
+    );
+    let after: Vec<u64> = state.frame.entries().iter().map(|e| e.seq).collect();
+    assert_eq!(before, after, "redo puts the entries back in order");
+
+    let mut old = unstamped_instance(false, false);
+    run_turn(&mut old, "t1", MONDAY_9AM, None);
+    head_move(&mut old, undo(1));
+    assert!(
+        !old.needs_epoch_context(),
+        "an epoch whose turns are all undone is not a fresh one"
+    );
+    let request = run_turn(
+        &mut old,
+        "t2",
+        MONDAY_9AM,
+        Some(facts(MONDAY_9AM, "Git: x.")),
+    );
+    assert_eq!(request.layer2_session_context, None);
+}

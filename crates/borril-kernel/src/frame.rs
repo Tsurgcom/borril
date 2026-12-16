@@ -361,6 +361,19 @@ impl FrameLog {
         self.next_seq.saturating_sub(1)
     }
 
+    /// Returns whether a message after `checkpoint_seq` started a turn, counting messages a
+    /// head move hides that redo can still bring back.
+    pub fn has_user_input_after(&self, checkpoint_seq: u64) -> bool {
+        self.entries
+            .iter()
+            .chain(
+                self.redo_stack
+                    .iter()
+                    .flat_map(|stash| stash.entries.iter()),
+            )
+            .any(|e| e.seq > checkpoint_seq && matches!(e.kind, FrameEntryKind::UserInput { .. }))
+    }
+
     /// Returns the session context frozen for the epoch after `checkpoint_seq`, whether or not
     /// a head move hides the entry that holds it.
     pub fn epoch_context(&self, checkpoint_seq: u64) -> Option<&str> {

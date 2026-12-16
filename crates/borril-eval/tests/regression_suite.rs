@@ -4158,11 +4158,10 @@ async fn the_frozen_date_keeps_the_prefix_across_turns_restart_undo_and_compacti
         vec![
             RecordingProvider::text_turn("third answer"),
             RecordingProvider::text_turn("answer after undo"),
-            RecordingProvider::text_turn("another answer"),
-            RecordingProvider::text_turn("<summary>The user asked about mechanics.</summary>"),
-            RecordingProvider::text_turn("answer after compaction"),
         ],
     ));
+    let (store_again, template_again, critic_again) =
+        (store.clone(), template.clone(), critic.clone());
     let rt2 = BorrilRuntime::new(store, OutputHygiene::default());
     rt2.register_provider(restarted.clone()).await;
     rt2.register_provider(child.clone()).await;
@@ -4186,25 +4185,50 @@ async fn the_frozen_date_keeps_the_prefix_across_turns_restart_undo_and_compacti
         "undoing the first turn keeps the context it froze"
     );
 
-    ask(&rt2, &id, "a follow-up").await;
-    let report = rt2.compact(&id, None).await.unwrap();
+    rt2.shutdown().await;
+
+    let third = Arc::new(RecordingProvider::new(
+        "primary",
+        vec![
+            RecordingProvider::text_turn("another answer"),
+            RecordingProvider::text_turn("<summary>The user asked about mechanics.</summary>"),
+            RecordingProvider::text_turn("answer after compaction"),
+        ],
+    ));
+    let rt3 = BorrilRuntime::new(store_again, OutputHygiene::default());
+    rt3.register_provider(third.clone()).await;
+    rt3.register_provider(child.clone()).await;
+    rt3.register_template(template_again).await.unwrap();
+    rt3.register_template(critic_again).await.unwrap();
+    ask(&rt3, &id, "a follow-up").await;
+    let after_second_restart = third.seen_requests().remove(0);
+    assert_eq!(session_context(&after_second_restart), frozen);
+    let across = [after_undo.clone(), after_second_restart];
+    assert!(validate_prefix_stability(&across).is_empty());
+    let history = [render_for_prefix_check(&across[0])];
+    let errors = validate_wire_prefix(&history, &render_for_prefix_check(&across[1]));
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let report = rt3.compact(&id, None).await.unwrap();
     assert!(report.checkpoint_seq > 0, "{report:?}");
-    ask(&rt2, &id, "after compaction").await;
-    let seen = restarted.seen_requests();
+    ask(&rt3, &id, "after compaction").await;
+    let seen = third.seen_requests();
     let after_compaction = seen.last().unwrap();
     assert!(after_compaction.compaction_summary.is_some());
     assert!(session_context(after_compaction).contains("\nDate: "));
-    assert!(
-        restarted.wire_violations().is_empty(),
-        "{:?}",
-        restarted.wire_violations()
-    );
-    assert!(
-        restarted.prefix_violations().is_empty(),
-        "{:?}",
-        restarted.prefix_violations()
-    );
-    rt2.shutdown().await;
+    for provider in [&restarted, &third] {
+        assert!(
+            provider.wire_violations().is_empty(),
+            "{:?}",
+            provider.wire_violations()
+        );
+        assert!(
+            provider.prefix_violations().is_empty(),
+            "{:?}",
+            provider.prefix_violations()
+        );
+    }
+    rt3.shutdown().await;
 }
 
 fn render_layer2_for_check(request: &ProjectedRequest) -> Option<String> {
