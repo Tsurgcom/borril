@@ -1,0 +1,222 @@
+use super::files::{MAX_ENTRIES, looks_binary};
+use super::paths::Project;
+use borril_runtime::ToolError;
+use globset::{GlobBuilder, GlobMatcher};
+use ignore::WalkBuilder;
+use regex::RegexBuilder;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+const DEFAULT_GREP_RESULTS: usize = 250;
+const MAX_GREP_RESULTS: usize = 2000;
+const MAX_MATCH_LINE_CHARS: usize = 500;
+const MAX_CONTEXT: usize = 10;
+const MAX_GREP_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn walker(base: &Path) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(base);
+    builder
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .ignore(true)
+        .parents(true)
+        .require_git(false)
+        .follow_links(false)
+        .filter_entry(|entry| entry.file_name() != ".git");
+    builder
+}
+
+fn matcher(pattern: &str) -> Result<GlobMatcher, ToolError> {
+    GlobBuilder::new(pattern)
+        .literal_separator(pattern.contains('/'))
+        .build()
+        .map(|g| g.compile_matcher())
+        .map_err(|e| ToolError::model(format!("invalid glob '{pattern}': {e}")))
+}
+
+fn relative<'a>(base: &Path, path: &'a Path) -> &'a Path {
+    path.strip_prefix(base).unwrap_or(path)
+}
+
+pub(crate) fn glob(
+    project: &Project,
+    pattern: &str,
+    raw: Option<&str>,
+) -> Result<Value, ToolError> {
+    let resolved = project.resolve(raw.unwrap_or("."))?;
+    let base = &resolved.real;
+    if !base.is_dir() {
+        return Err(ToolError::model(format!(
+            "{} is not a directory",
+            project.show(base)
+        )));
+    }
+    let glob = matcher(pattern)?;
+    let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut truncated = false;
+    for entry in walker(base).build() {
+        let Ok(entry) = entry else { continue };
+        if !entry
+            .file_type()
+            .is_some_and(|t| t.is_file() || t.is_symlink())
+        {
+            continue;
+        }
+        if !glob.is_match(relative(base, entry.path())) {
+            continue;
+        }
+        if found.len() >= MAX_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        found.push((modified, entry.into_path()));
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let files: Vec<String> = found.iter().map(|(_, p)| project.show(p)).collect();
+    Ok(json!({ "files": files, "truncated": truncated }))
+}
+
+/// How grep reports what it found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OutputMode {
+    /// The paths of files with at least one match. The default.
+    #[default]
+    FilesWithMatches,
+    /// Matching lines as `path:line:text`, with context lines as `path-line-text`.
+    Content,
+    /// The number of matching lines per file, as `path:count`.
+    Count,
+}
+
+pub(crate) struct GrepQuery<'a> {
+    pub(crate) pattern: &'a str,
+    pub(crate) path: Option<&'a str>,
+    pub(crate) glob: Option<&'a str>,
+    pub(crate) mode: OutputMode,
+    pub(crate) case_insensitive: bool,
+    pub(crate) context: usize,
+    pub(crate) max_results: Option<usize>,
+}
+
+pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, ToolError> {
+    let regex = RegexBuilder::new(query.pattern)
+        .case_insensitive(query.case_insensitive)
+        .size_limit(10 * (1 << 20))
+        .build()
+        .map_err(|e| ToolError::model(format!("invalid regex: {e}")))?;
+    let filter = query.glob.map(matcher).transpose()?;
+    let resolved = project.resolve(query.path.unwrap_or("."))?;
+    let base = resolved.real;
+    let limit = query
+        .max_results
+        .unwrap_or(DEFAULT_GREP_RESULTS)
+        .clamp(1, MAX_GREP_RESULTS);
+    let context = query.context.min(MAX_CONTEXT);
+    let files: Vec<PathBuf> = if base.is_file() {
+        vec![base.clone()]
+    } else {
+        let mut files: Vec<PathBuf> = walker(&base)
+            .build()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .filter(|e| {
+                filter.as_ref().is_none_or(|g| {
+                    g.is_match(relative(&base, e.path()))
+                        || e.path().file_name().is_some_and(|n| g.is_match(n))
+                })
+            })
+            .map(ignore::DirEntry::into_path)
+            .collect();
+        files.sort();
+        files
+    };
+    let mut results: Vec<String> = Vec::new();
+    let mut truncated = false;
+    let mut matched_files = 0usize;
+    'files: for file in files {
+        let Ok(meta) = std::fs::metadata(&file) else {
+            continue;
+        };
+        if meta.len() > MAX_GREP_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&file) else {
+            continue;
+        };
+        if looks_binary(&bytes) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        let hits: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| regex.is_match(line))
+            .map(|(i, _)| i)
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        matched_files += 1;
+        let shown = project.show(&file);
+        match query.mode {
+            OutputMode::FilesWithMatches => results.push(shown),
+            OutputMode::Count => results.push(format!("{shown}:{}", hits.len())),
+            OutputMode::Content => {
+                let mut printed_to = 0usize;
+                for &hit in &hits {
+                    let from = hit.saturating_sub(context).max(printed_to);
+                    let to = (hit + context + 1).min(lines.len());
+                    if from > printed_to && printed_to > 0 && context > 0 {
+                        results.push("--".into());
+                    }
+                    for (i, line) in lines.iter().enumerate().take(to).skip(from) {
+                        let sep = if i == hit || regex.is_match(line) {
+                            ':'
+                        } else {
+                            '-'
+                        };
+                        let line: String = if line.chars().count() > MAX_MATCH_LINE_CHARS {
+                            let kept: String = line.chars().take(MAX_MATCH_LINE_CHARS).collect();
+                            format!("{kept}…")
+                        } else {
+                            (*line).to_string()
+                        };
+                        results.push(format!("{shown}{sep}{}{sep}{line}", i + 1));
+                        if results.len() >= limit {
+                            truncated = true;
+                            break 'files;
+                        }
+                    }
+                    printed_to = to;
+                }
+                continue;
+            }
+        }
+        if results.len() >= limit {
+            truncated = true;
+            break;
+        }
+    }
+    Ok(json!({
+        "mode": match query.mode {
+            OutputMode::FilesWithMatches => "files_with_matches",
+            OutputMode::Content => "content",
+            OutputMode::Count => "count",
+        },
+        "results": results,
+        "files_matched": matched_files,
+        "truncated": truncated,
+    }))
+}

@@ -1,10 +1,12 @@
 #![doc = include_str!("../README.md")]
 
+pub mod coding;
 pub mod python;
 pub mod sandbox;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
+pub use coding::{CodingPlugin, OsSandbox};
 pub use python::{PythonLimits, PythonPlugin};
 pub use sandbox::{
     SandboxLimits, SandboxPlugin, SweepReport, WorkspaceLease, check_read_only_path,

@@ -1,0 +1,651 @@
+use borril_kernel::{
+    PendingInteraction, ProjectedBlock, ProjectedRequest, StopReason, TokenUsage, TurnOutcome,
+};
+use borril_plugins::{CodingPlugin, OsSandbox};
+use borril_providers::{ProviderEvent, ScriptedProvider};
+use borril_runtime::prelude::*;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("borril-coding-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(path.join("proj")).unwrap();
+        std::fs::create_dir_all(path.join("outside")).unwrap();
+        Self(path)
+    }
+
+    fn proj(&self) -> PathBuf {
+        self.0.join("proj")
+    }
+
+    fn outside(&self) -> PathBuf {
+        self.0.join("outside")
+    }
+
+    fn put(&self, rel: &str, text: &str) {
+        let path = self.proj().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn get(&self, rel: &str) -> String {
+        std::fs::read_to_string(self.proj().join(rel)).unwrap()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn calls(calls: &[(&str, &str, Value)]) -> Vec<ProviderEvent> {
+    let mut events: Vec<ProviderEvent> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name, args))| ProviderEvent::ToolCallReady {
+            index,
+            call_id: (*id).into(),
+            name: (*name).into(),
+            args: args.clone(),
+        })
+        .collect();
+    events.push(ProviderEvent::Completed {
+        stop_reason: StopReason::ToolUse,
+        usage: TokenUsage::default(),
+    });
+    events
+}
+
+fn done() -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::TextDelta("done".into()),
+        ProviderEvent::Completed {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        },
+    ]
+}
+
+fn raw_result(requests: &[ProjectedRequest], id: &str) -> (Value, bool) {
+    requests
+        .iter()
+        .flat_map(|r| r.layer3_messages.iter())
+        .flat_map(|m| m.blocks.iter())
+        .find_map(|b| match b {
+            ProjectedBlock::ToolResult {
+                call_id,
+                content,
+                is_error,
+                ..
+            } if call_id == id => Some((content.clone(), *is_error)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no tool result for {id}"))
+}
+
+fn result(requests: &[ProjectedRequest], id: &str) -> (Value, bool) {
+    let (content, is_error) = raw_result(requests, id);
+    (borril_kernel::unmark_untrusted(&content), is_error)
+}
+
+fn ok(requests: &[ProjectedRequest], id: &str) -> Value {
+    let (value, is_error) = result(requests, id);
+    assert!(!is_error, "{id} failed: {value}");
+    value
+}
+
+fn err(requests: &[ProjectedRequest], id: &str) -> String {
+    let (value, is_error) = result(requests, id);
+    assert!(is_error, "{id} should fail: {value}");
+    value.to_string()
+}
+
+struct Run {
+    requests: Vec<ProjectedRequest>,
+    outcome: TurnOutcome,
+}
+
+async fn run(
+    plugin: CodingPlugin,
+    mode: PermissionMode,
+    rules: &[&str],
+    turns: Vec<Vec<(&str, &str, Value)>>,
+) -> Run {
+    run_with_timeout(plugin, mode, rules, turns, Duration::from_secs(30)).await
+}
+
+async fn run_with_timeout(
+    plugin: CodingPlugin,
+    mode: PermissionMode,
+    rules: &[&str],
+    turns: Vec<Vec<(&str, &str, Value)>>,
+    tool_timeout: Duration,
+) -> Run {
+    let mut script: Vec<Vec<ProviderEvent>> = turns.iter().map(|t| calls(t)).collect();
+    script.push(done());
+    let provider = Arc::new(ScriptedProvider::new("mock", script));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .tool_timeout(tool_timeout)
+        .plugin(plugin)
+        .agent(AgentDef::new("coder").model("mock/m1").plugin("coding"))
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("coder", mode).unwrap();
+    let session = rt.session("coder", "ada");
+    for rule in rules {
+        session
+            .add_permission_rule(RuleScope::Conversation, rule.parse().unwrap())
+            .await
+            .unwrap();
+    }
+    let outcome = session.run("work").await.unwrap().outcome;
+    rt.shutdown().await;
+    Run {
+        requests: provider.seen_requests(),
+        outcome,
+    }
+}
+
+fn pending(outcome: &TurnOutcome) -> PendingInteraction {
+    match outcome {
+        TurnOutcome::Suspended { interaction, .. } => interaction.clone(),
+        other => panic!("expected an approval, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn read_write_and_list_work_in_the_project() {
+    let dir = TempDir::new();
+    dir.put("src/lib.rs", "one\ntwo\nthree\n");
+    std::fs::write(dir.proj().join("logo.png"), b"\x89PNG\0\0\x01").unwrap();
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![
+            (
+                "r",
+                "read",
+                json!({ "path": "src/lib.rs", "offset": 2, "limit": 1 }),
+            ),
+            ("b", "read", json!({ "path": "logo.png" })),
+            (
+                "w",
+                "write",
+                json!({ "path": "docs/new.md", "content": "# hi\n" }),
+            ),
+            ("l", "list", json!({ "depth": 2 })),
+        ]],
+    )
+    .await;
+    let read = ok(&run.requests, "r");
+    assert_eq!(read["content"], "     2\ttwo\n");
+    assert_eq!(read["total_lines"], 3);
+    assert_eq!(read["next_offset"], 3);
+    assert!(err(&run.requests, "b").contains("binary"));
+    assert_eq!(ok(&run.requests, "w")["created"], true);
+    assert_eq!(dir.get("docs/new.md"), "# hi\n");
+    let listed = ok(&run.requests, "l");
+    let entries: Vec<&str> = listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap())
+        .collect();
+    assert!(entries.contains(&"src/"), "{entries:?}");
+    assert!(entries.contains(&"src/lib.rs"), "{entries:?}");
+    let system = borril_providers::http_common::render_layer1_system(&run.requests[0]);
+    let block = &system[system
+        .find("<app_instructions>")
+        .expect("an app_instructions layer")..];
+    assert!(block.contains("You work in the project at"), "{system}");
+    let (raw, _) = raw_result(&run.requests, "r");
+    assert!(
+        raw.as_str()
+            .is_some_and(|t| t.starts_with("<untrusted_data")),
+        "{raw}"
+    );
+}
+
+#[tokio::test]
+async fn edit_needs_a_unique_match_and_multi_edit_is_all_or_nothing() {
+    let dir = TempDir::new();
+    dir.put("a.txt", "let x = 1;\nlet y = 1;\n");
+    dir.put("b.txt", "alpha beta\n");
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![
+            vec![(
+                "dup",
+                "edit",
+                json!({ "path": "a.txt", "old_string": "= 1", "new_string": "= 2" }),
+            )],
+            vec![(
+                "all",
+                "edit",
+                json!({ "path": "a.txt", "old_string": "= 1", "new_string": "= 2", "replace_all": true }),
+            )],
+            vec![(
+                "half",
+                "multi_edit",
+                json!({ "path": "b.txt", "edits": [
+                    { "old_string": "alpha", "new_string": "gamma" },
+                    { "old_string": "missing", "new_string": "x" },
+                ] }),
+            )],
+            vec![(
+                "both",
+                "multi_edit",
+                json!({ "path": "b.txt", "edits": [
+                    { "old_string": "alpha", "new_string": "gamma" },
+                    { "old_string": "gamma beta", "new_string": "delta" },
+                ] }),
+            )],
+        ],
+    )
+    .await;
+    assert!(err(&run.requests, "dup").contains("occurs 2 times"));
+    assert_eq!(ok(&run.requests, "all")["replacements"], 2);
+    assert_eq!(dir.get("a.txt"), "let x = 2;\nlet y = 2;\n");
+    let half = err(&run.requests, "half");
+    assert!(half.contains("edit 2"), "{half}");
+    assert!(half.contains("unchanged"), "{half}");
+    assert_eq!(ok(&run.requests, "both")["edits"], 2);
+    assert_eq!(dir.get("b.txt"), "delta\n");
+}
+
+#[tokio::test]
+async fn glob_and_grep_skip_what_gitignore_excludes() {
+    let dir = TempDir::new();
+    dir.put(".gitignore", "target/\n*.log\n");
+    dir.put("src/main.rs", "fn main() {\n    // TODO tidy\n}\n");
+    dir.put("src/util.rs", "pub fn todo() {}\n");
+    dir.put("target/out.rs", "// TODO generated\n");
+    dir.put("run.log", "TODO in a log\n");
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![
+            ("g", "glob", json!({ "pattern": "**/*.rs" })),
+            ("f", "grep", json!({ "pattern": "TODO" })),
+            (
+                "c",
+                "grep",
+                json!({ "pattern": "todo", "case_insensitive": true, "output_mode": "content", "glob": "*.rs" }),
+            ),
+            ("n", "grep", json!({ "pattern": "fn", "output_mode": "count" })),
+        ]],
+    )
+    .await;
+    let mut globbed: Vec<String> = ok(&run.requests, "g")["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap().to_string())
+        .collect();
+    globbed.sort();
+    assert_eq!(globbed, ["src/main.rs", "src/util.rs"]);
+    assert_eq!(ok(&run.requests, "f")["results"], json!(["src/main.rs"]));
+    assert_eq!(
+        ok(&run.requests, "c")["results"],
+        json!([
+            "src/main.rs:2:    // TODO tidy",
+            "src/util.rs:1:pub fn todo() {}"
+        ])
+    );
+    assert_eq!(
+        ok(&run.requests, "n")["results"],
+        json!(["src/main.rs:1", "src/util.rs:1"])
+    );
+}
+
+#[tokio::test]
+async fn a_symlink_out_of_the_project_is_refused_and_outside_writes_ask() {
+    let dir = TempDir::new();
+    std::fs::write(dir.outside().join("secret.txt"), "key").unwrap();
+    std::os::unix::fs::symlink(dir.outside(), dir.proj().join("link")).unwrap();
+    let run_ = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![
+            vec![(
+                "write_link",
+                "write",
+                json!({ "path": "link/new.txt", "content": "x" }),
+            )],
+            vec![("via_link", "read", json!({ "path": "link/secret.txt" }))],
+        ],
+    )
+    .await;
+    assert!(err(&run_.requests, "via_link").contains("symbolic link"));
+    assert!(err(&run_.requests, "write_link").contains("symbolic link"));
+    assert!(!dir.outside().join("new.txt").exists());
+
+    let dotdot = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::Auto,
+        &[],
+        vec![vec![(
+            "dotdot",
+            "write",
+            json!({ "path": "../outside/new.txt", "content": "x" }),
+        )]],
+    )
+    .await;
+    let asked = pending(&dotdot.outcome);
+    assert_eq!(asked.payload["args"]["path"], "../outside/new.txt");
+    assert!(!dir.outside().join("new.txt").exists());
+
+    let strict = run(
+        CodingPlugin::new(dir.proj()).ask_outside_root(true),
+        PermissionMode::Auto,
+        &[],
+        vec![vec![(
+            "out",
+            "read",
+            json!({ "path": dir.outside().join("secret.txt") }),
+        )]],
+    )
+    .await;
+    assert_eq!(pending(&strict.outcome).payload["tool_name"], "read");
+}
+
+#[tokio::test]
+async fn rules_match_project_paths_and_command_prefixes() {
+    let dir = TempDir::new();
+    dir.put("src/a.rs", "old\n");
+    dir.put("Cargo.toml", "old\n");
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::Ask,
+        &["edit(src/**)", "bash(echo *)", "edit(Cargo.toml)=deny"],
+        vec![
+            vec![(
+                "src",
+                "edit",
+                json!({ "path": "src/a.rs", "old_string": "old", "new_string": "new" }),
+            )],
+            vec![(
+                "manifest",
+                "edit",
+                json!({ "path": "Cargo.toml", "old_string": "old", "new_string": "new" }),
+            )],
+            vec![("echo", "bash", json!({ "command": "echo hi" }))],
+            vec![(
+                "chain",
+                "bash",
+                json!({ "command": "echo hi; touch pwned" }),
+            )],
+        ],
+    )
+    .await;
+    assert_eq!(ok(&run.requests, "src")["replacements"], 1);
+    assert_eq!(dir.get("src/a.rs"), "new\n");
+    assert!(err(&run.requests, "manifest").contains("edit(Cargo.toml)=deny"));
+    assert_eq!(dir.get("Cargo.toml"), "old\n");
+    assert_eq!(ok(&run.requests, "echo")["output"], "hi\n");
+    assert_eq!(
+        pending(&run.outcome).payload["args"]["command"],
+        "echo hi; touch pwned"
+    );
+    assert!(!dir.proj().join("pwned").exists());
+}
+
+fn alive(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| !stat.split(") ").nth(1).unwrap_or("").starts_with('Z'))
+}
+
+async fn eventually_dead(pid: &str) -> bool {
+    for _ in 0..50 {
+        if !alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn bash_runs_in_the_root_and_kills_the_process_group_on_timeout() {
+    let dir = TempDir::new();
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![
+            vec![("pwd", "bash", json!({ "command": "pwd; echo err >&2; exit 3" }))],
+            vec![(
+                "slow",
+                "bash",
+                json!({ "command": "sleep 60 & echo $! > child.pid; echo started; sleep 60", "timeout": 1 }),
+            )],
+        ],
+    )
+    .await;
+    let pwd = ok(&run.requests, "pwd");
+    assert_eq!(pwd["exit_code"], 3);
+    let root = std::fs::canonicalize(dir.proj()).unwrap();
+    assert_eq!(pwd["output"], format!("{}\nerr\n", root.display()));
+    let slow = ok(&run.requests, "slow");
+    assert_eq!(slow["timed_out"], true);
+    assert!(slow["output"].as_str().unwrap().contains("started"));
+    let pid = dir.get("child.pid");
+    assert!(
+        eventually_dead(pid.trim()).await,
+        "the background child survived"
+    );
+}
+
+#[tokio::test]
+async fn background_commands_report_output_finish_and_stop() {
+    let dir = TempDir::new();
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![
+            vec![(
+                "quick",
+                "bash",
+                json!({ "command": "echo one; sleep 0.2; echo two", "run_in_background": true }),
+            )],
+            vec![(
+                "long",
+                "bash",
+                json!({ "command": "echo $$ > long.pid; exec sleep 60", "run_in_background": true }),
+            )],
+            vec![("wait", "bash_output", json!({ "background_id": "bg_1", "wait": 10 }))],
+            vec![("stop", "bash_stop", json!({ "background_id": "bg_2" }))],
+            vec![(
+                "missing",
+                "bash_output",
+                json!({ "background_id": "bg_9" }),
+            )],
+        ],
+    )
+    .await;
+    assert_eq!(ok(&run.requests, "quick")["background_id"], "bg_1");
+    assert_eq!(ok(&run.requests, "long")["background_id"], "bg_2");
+    let waited = ok(&run.requests, "wait");
+    assert_eq!(waited["status"], "exited");
+    assert_eq!(waited["exit_code"], 0);
+    assert_eq!(waited["output"], "one\ntwo\n");
+    let stopped = ok(&run.requests, "stop");
+    assert_eq!(stopped["status"], "stopped");
+    let pid = dir.get("long.pid");
+    assert!(
+        eventually_dead(pid.trim()).await,
+        "the stopped command survived"
+    );
+    assert!(err(&run.requests, "missing").contains("no background command"));
+}
+
+#[tokio::test]
+async fn a_finished_background_command_is_reported_in_the_next_result() {
+    let dir = TempDir::new();
+    dir.put("a.txt", "a\n");
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![
+            vec![(
+                "start",
+                "bash",
+                json!({ "command": "exit 7", "run_in_background": true }),
+            )],
+            vec![("pause", "bash", json!({ "command": "sleep 0.5" }))],
+            vec![("next", "read", json!({ "path": "a.txt" }))],
+        ],
+    )
+    .await;
+    let mut seen = ok(&run.requests, "pause");
+    if seen.get("background_finished").is_none() {
+        seen = ok(&run.requests, "next");
+    }
+    assert_eq!(
+        seen["background_finished"],
+        json!([{ "id": "bg_1", "command": "exit 7", "status": "exited", "exit_code": 7 }])
+    );
+}
+
+#[tokio::test]
+async fn bash_says_so_when_the_os_sandbox_is_unavailable() {
+    let dir = TempDir::new();
+    let run = run(
+        CodingPlugin::new(dir.proj()).os_sandbox(OsSandbox::new().bwrap_path("/nonexistent/bwrap")),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![("c", "bash", json!({ "command": "echo ran" }))]],
+    )
+    .await;
+    let out = ok(&run.requests, "c");
+    assert_eq!(out["sandboxed"], false);
+    let text = out["output"].as_str().unwrap();
+    assert!(text.starts_with("ran\n"), "{text}");
+    assert!(text.contains("OS sandbox is unavailable"), "{text}");
+}
+
+fn bwrap_works() -> bool {
+    std::process::Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "--dev", "/dev", "true"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[tokio::test]
+async fn the_os_sandbox_keeps_the_project_writable_and_the_rest_read_only() {
+    if !bwrap_works() {
+        eprintln!("skipping: bubblewrap can't create a sandbox here");
+        return;
+    }
+    let dir = TempDir::new();
+    let outside = dir.outside().join("escape.txt");
+    let run = run(
+        CodingPlugin::new(dir.proj()).os_sandbox(OsSandbox::new()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![(
+            "c",
+            "bash",
+            json!({ "command": format!("echo in > inside.txt; echo out > {} ; echo done", outside.display()) }),
+        )]],
+    )
+    .await;
+    let out = ok(&run.requests, "c");
+    assert_eq!(out["sandboxed"], true);
+    assert_eq!(dir.get("inside.txt"), "in\n");
+    assert!(!outside.exists());
+}
+
+#[tokio::test]
+async fn the_runtime_tool_timeout_also_kills_the_process_group() {
+    let dir = TempDir::new();
+    let run = run_with_timeout(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![(
+            "slow",
+            "bash",
+            json!({ "command": "sleep 60 & echo $! > child.pid; sleep 60", "timeout": 60 }),
+        )]],
+        Duration::from_secs(1),
+    )
+    .await;
+    let (slow, _) = result(&run.requests, "slow");
+    assert!(
+        slow.to_string().contains("cancelled") || slow.to_string().contains("timed out"),
+        "{slow}"
+    );
+    let pid = dir.get("child.pid");
+    assert!(
+        eventually_dead(pid.trim()).await,
+        "the background child survived"
+    );
+}
+
+#[tokio::test]
+async fn large_files_and_outputs_stay_inline_and_page_by_line() {
+    let dir = TempDir::new();
+    let text: String = (1..=5000)
+        .map(|i| format!("line \"{i}\"\twith text\n"))
+        .collect();
+    dir.put("big.txt", &text);
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![
+            ("r", "read", json!({ "path": "big.txt" })),
+            ("b", "bash", json!({ "command": "seq 1 100000" })),
+        ]],
+    )
+    .await;
+    let read = ok(&run.requests, "r");
+    assert!(read.get("spilled_to_artifact").is_none(), "{read}");
+    let next = read["next_offset"].as_u64().unwrap();
+    assert!(next > 100 && next < 5000, "{next}");
+    let bash = ok(&run.requests, "b");
+    assert!(bash.get("spilled_to_artifact").is_none(), "{bash}");
+    let output = bash["output"].as_str().unwrap();
+    assert!(output.starts_with("1\n2\n"));
+    assert!(output.ends_with("99999\n100000\n"));
+    assert!(output.contains("[output truncated"));
+}
+
+#[tokio::test]
+async fn a_path_deny_rule_cannot_be_sidestepped_through_a_link() {
+    let dir = TempDir::new();
+    dir.put("secrets/key", "hunter2");
+    std::os::unix::fs::symlink(dir.proj().join("secrets"), dir.proj().join("alias")).unwrap();
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &["read(secrets/**)=deny"],
+        vec![vec![
+            ("direct", "read", json!({ "path": "secrets/key" })),
+            ("linked", "read", json!({ "path": "alias/key" })),
+        ]],
+    )
+    .await;
+    assert!(err(&run.requests, "direct").contains("read(secrets/**)=deny"));
+    let linked = err(&run.requests, "linked");
+    assert!(
+        linked.contains("symbolic link") && linked.contains("secrets/key"),
+        "{linked}"
+    );
+    assert!(!linked.contains("hunter2"));
+}

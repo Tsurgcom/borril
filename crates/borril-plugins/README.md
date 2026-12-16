@@ -17,11 +17,20 @@ let builder = BorrilRuntime::builder()
     );
 ```
 
-`borrild` registers every plugin in this crate, and hosts in other languages enable them by
+`borrild` registers every plugin in this crate (`coding` only when started with
+`--coding-root DIR`), and hosts in other languages enable them by
 name, for example `Agent(plugins=["sandbox"])` in Python.
 
 ## Plugins
 
+- `coding` ([`CodingPlugin`]): project tools for a coding agent on the host's own files:
+  `read`, `write`, `edit`, `multi_edit`, `glob`, `grep` and `list`, which respect
+  `.gitignore`, and `bash` with timeouts, process-group kill and background commands
+  (`bash_output`, `bash_stop`). Bound to a project root the host chooses. Each tool declares
+  its path or command so permission rules such as `edit(src/**)` or `bash(cargo test*)` match
+  it, writes outside the root ask, paths through symbolic links are refused, and file and
+  command output is untrusted. [`OsSandbox`] optionally runs `bash` in bubblewrap with the
+  project writable, as a second layer behind the permission rules.
 - `python` ([`PythonPlugin`]): a lightweight sandboxed Python interpreter for calculations,
   data processing and short scripts, with no filesystem, network or host access. See
   [The Python interpreter](#the-python-interpreter).
