@@ -7,8 +7,8 @@ use crate::status::{LiveTool, Meter, Status, status_line};
 use borril_kernel::{PendingInteraction, PermissionMode, ResumeDecision, RuleScope, TurnOutcome};
 use borril_runtime::{
     AgentEvent, BorrilRuntime, CheckpointError, CheckpointTarget, CommandInfo, CommandKind,
-    CommandOutcome, FileChangeKind, RestorePlan, RestoreRequest, RuntimeError, Session,
-    SessionInput, SkipReason, TurnStream,
+    CommandOutcome, CommandSource, FileChangeKind, RestorePlan, RestoreRequest, RuntimeError,
+    Session, SessionInput, SkipReason, TurnStream,
 };
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
@@ -762,17 +762,21 @@ impl<W: Write> Ui<W> {
                 arg_hint: None,
                 ..c.clone()
             });
-        let plan = clear.clone().map(|c| CommandInfo {
+        let plan = CommandInfo {
             name: "plan".into(),
             description: "Toggle plan mode: the agent reads and plans without changing anything"
                 .into(),
-            ..c
-        });
+            kind: CommandKind::Ui,
+            source: CommandSource::Builtin,
+            plugin: None,
+            args_schema: json!({ "type": "object", "properties": {} }),
+            arg_hint: None,
+        };
         let commands: Vec<CommandInfo> = commands
             .into_iter()
             .filter(|c| !HIDDEN_COMMANDS.contains(&c.name.as_str()))
             .chain(clear)
-            .chain(plan)
+            .chain(std::iter::once(plan))
             .collect();
         self.editor.set_commands(
             commands
@@ -964,6 +968,17 @@ impl<W: Write> Ui<W> {
         true
     }
 
+    async fn sync_plan(&mut self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let plan = session.permission_mode().await.ok() == Some(PermissionMode::Plan);
+        if self.plan && !plan {
+            self.say("plan mode off", Tone::Dim);
+        }
+        self.plan = plan;
+    }
+
     async fn toggle_plan(&mut self) {
         let Some(session) = self.session.clone() else {
             return;
@@ -1139,10 +1154,6 @@ impl<W: Write> Ui<W> {
                 match self.approver.decide(&interaction, &line) {
                     Ok(decision) => {
                         self.mode = Mode::Normal;
-                        if is_plan_approval(&interaction) && matches!(decision, Decision::Approve) {
-                            self.plan = false;
-                            self.say("plan approved: plan mode off", Tone::Dim);
-                        }
                         if let Some(session) = self.session.clone() {
                             self.queue_job(Job::Resume(session, interaction.clone(), decision));
                         }
@@ -1402,7 +1413,10 @@ impl<W: Write> Ui<W> {
 
     async fn on_done(&mut self, done: Done) {
         match done {
-            Done::Turn(stream) => self.add_turn(stream),
+            Done::Turn(stream) => {
+                self.add_turn(stream);
+                self.sync_plan().await;
+            }
             Done::Failed(error) => self.say(format!("✗ {}", clean_line(&error)), Tone::Error),
             Done::Command(outcome) => self.on_outcome(outcome).await,
             Done::RestorePlan(Ok(plan))
