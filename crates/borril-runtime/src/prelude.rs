@@ -10,7 +10,7 @@ pub use crate::store::sqlite::SqliteStore;
 pub use crate::store::{GcStats, RetentionPolicy, SqliteOptions, SqliteSynchronous};
 pub use crate::tools::OutputHygiene;
 pub use crate::typed_tool::{
-    Permission, ProgressSink, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
+    NoticeSink, Permission, ProgressSink, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
 };
 pub use async_trait::async_trait;
 pub use borril_kernel::{

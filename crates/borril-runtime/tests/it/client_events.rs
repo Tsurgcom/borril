@@ -270,3 +270,38 @@ async fn tool_arguments_stream_before_the_call_starts_and_never_run() {
     let second = usage_events[1].2.expect("usage carries the context");
     assert_eq!(second.tokens, 1_230);
 }
+
+#[tokio::test]
+async fn a_host_notice_to_an_idle_instance_reaches_the_next_turn_as_a_system_notice() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![answer("First."), answer("Second.")],
+    ));
+    let rt = runtime(provider.clone()).await;
+    let session = rt.session("coder", "u4");
+    session.run("hello").await.unwrap();
+    rt.notify(session.instance_id(), "NOTICE_JOB_DONE: the build finished")
+        .await
+        .unwrap();
+    let entries = rt
+        .list_frame_entries(session.instance_id(), 0, 100)
+        .await
+        .unwrap();
+    assert!(entries.iter().any(|e| matches!(&e.kind,
+        FrameEntryKind::SystemNotice { text } if text.starts_with("NOTICE_JOB_DONE") && !e.metadata.is_steer)));
+    assert_eq!(provider.seen_requests().len(), 1, "a notice starts no turn");
+
+    session.run("and now?").await.unwrap();
+    let requests = provider.seen_requests();
+    let last = requests.last().unwrap();
+    let message = last
+        .layer3_messages
+        .iter()
+        .find(|m| {
+            serde_json::to_string(m)
+                .unwrap()
+                .contains("NOTICE_JOB_DONE")
+        })
+        .expect("the next turn reads the notice");
+    assert_ne!(message.role, borril_kernel::ProjectedRole::User);
+}

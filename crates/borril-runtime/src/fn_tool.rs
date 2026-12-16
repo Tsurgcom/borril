@@ -26,6 +26,7 @@ pub struct FnTool<A> {
     deferred: bool,
     speculative_safe: bool,
     rule_subject: Option<RuleSubject>,
+    timeout: Option<std::time::Duration>,
     handler: Handler<A>,
 }
 
@@ -40,6 +41,7 @@ impl<A> Clone for FnTool<A> {
             deferred: self.deferred,
             speculative_safe: self.speculative_safe,
             rule_subject: self.rule_subject.clone(),
+            timeout: self.timeout,
             handler: self.handler.clone(),
         }
     }
@@ -174,6 +176,7 @@ where
         deferred: false,
         speculative_safe: false,
         rule_subject: None,
+        timeout: None,
         handler,
     }
 }
@@ -244,6 +247,14 @@ impl<A> FnTool<A> {
         self.rule_subject = Some(subject);
         self
     }
+
+    /// Declares the longest a call may run, in place of the runtime's
+    /// [`tool_timeout`](crate::RuntimeBuilder::tool_timeout) and capped at its
+    /// [`max_tool_timeout`](crate::RuntimeBuilder::max_tool_timeout).
+    pub fn timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
 }
 
 #[async_trait]
@@ -283,6 +294,10 @@ where
 
     fn rule_subject(&self) -> Option<RuleSubject> {
         self.rule_subject.clone()
+    }
+
+    fn timeout(&self) -> Option<std::time::Duration> {
+        self.timeout
     }
 
     async fn call(&self, args: A, cx: ToolCx) -> Result<ToolOutput, ToolError> {

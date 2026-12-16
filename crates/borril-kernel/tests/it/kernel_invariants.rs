@@ -6047,7 +6047,7 @@ fn finished_details(effects: &[Effect]) -> Option<serde_json::Value> {
 }
 
 #[test]
-fn invariant_16_tool_details_reach_the_host_and_history_but_never_the_model() {
+fn invariant_19_tool_details_reach_the_host_and_history_but_never_the_model() {
     let details = json!([
         ToolDetail::Diff {
             path: "src/lib.rs".into(),
@@ -6107,7 +6107,7 @@ fn invariant_16_tool_details_reach_the_host_and_history_but_never_the_model() {
 }
 
 #[test]
-fn invariant_16b_details_over_the_cap_become_one_truncated_detail() {
+fn invariant_19b_details_over_the_cap_become_one_truncated_detail() {
     let big = json!({"type": "diff", "path": "a", "diff": "x".repeat(MAX_TOOL_DETAILS_BYTES)});
     let original = tool_details_len(&big) as u64;
     let mut s = new_instance(100, false);
@@ -6135,4 +6135,127 @@ fn invariant_16b_details_over_the_cap_become_one_truncated_detail() {
             duration_ms: Some(12),
         }]
     );
+}
+
+fn notice(text: &str) -> KernelEvent {
+    KernelEvent::NoticeArrived(HostNotice::new(text, 5))
+}
+
+fn requests_of(effects: &[Effect]) -> Vec<&ProjectedRequest> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::CallModel { request, .. } => Some(request),
+            _ => None,
+        })
+        .collect()
+}
+
+fn notice_role(request: &ProjectedRequest, text: &str) -> Option<ProjectedRole> {
+    request
+        .layer3_messages
+        .iter()
+        .find(|m| serde_json::to_string(m).unwrap().contains(text))
+        .map(|m| m.role)
+}
+
+#[test]
+fn invariant_19c_a_notice_in_a_running_turn_reaches_its_next_model_call_as_a_system_notice() {
+    let mut s = new_instance(100, false);
+    let e = step(&mut s, pop(sample_envelope("t1", "ask")));
+    let request_id = first_call_model_id(&e);
+    assert!(step(&mut s, notice("NOTICE_ONE")).is_empty());
+    let e = step(
+        &mut s,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id,
+            response: tool_response(vec![PendingToolCall::new("r", "check_sympy", json!({}))]),
+        },
+    );
+    let b = first_batch_id(&e);
+    step(&mut s, KernelEvent::ToolCallsPersisted { batch_id: b });
+    let e = step(
+        &mut s,
+        KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
+            batch_id: b,
+            call_id: "r".into(),
+            outcome: ToolExecutionOutcome::Ok {
+                details: None,
+                content: json!("x = 2"),
+                raw_byte_len: 7,
+                profile_patch: None,
+                trust: TrustLevel::Trusted,
+            },
+        },
+    );
+    let persisted = e.iter().any(|x| {
+        matches!(x, Effect::PersistFrameAppend { entries, .. }
+            if entries.iter().any(|en| matches!(&en.kind, FrameEntryKind::SystemNotice { text } if text == "NOTICE_ONE") && !en.metadata.is_steer))
+    });
+    assert!(
+        persisted,
+        "the notice is written before the next call: {e:?}"
+    );
+    let requests = requests_of(&e);
+    assert_eq!(requests.len(), 1);
+    let role = notice_role(requests[0], "NOTICE_ONE").expect("the model reads the notice");
+    assert_ne!(
+        role,
+        ProjectedRole::User,
+        "a notice never reads as the user"
+    );
+
+    let request_id = first_call_model_id(&e);
+    step(&mut s, notice("NOTICE_LATE"));
+    step(
+        &mut s,
+        KernelEvent::ModelCompleted {
+            now_ms: 2_000,
+            request_id,
+            response: text_response("done"),
+        },
+    );
+    let e = step(
+        &mut s,
+        KernelEvent::TurnCommitted {
+            turn_id: "t1".into(),
+            now_ms: 3_000,
+        },
+    );
+    assert!(
+        e.iter().any(|x| matches!(x, Effect::PersistFrameAppend { entries, .. }
+            if entries.iter().any(|en| matches!(&en.kind, FrameEntryKind::SystemNotice { text } if text == "NOTICE_LATE")))),
+        "a notice that missed the turn's last call is kept when the turn ends: {e:?}"
+    );
+    assert!(s.pending_notices.is_empty());
+}
+
+#[test]
+fn invariant_19d_an_idle_notice_is_stored_at_once_never_starts_a_turn_and_is_cut_to_size() {
+    let mut s = new_instance(100, false);
+    complete_turn(&mut s, "t1", "first");
+    let e = step(&mut s, notice("NOTICE_IDLE"));
+    assert!(requests_of(&e).is_empty(), "a notice starts no turn");
+    assert!(s.active_turn.is_none());
+    let [Effect::PersistFrameAppend { entries, .. }] = e.as_slice() else {
+        panic!("{e:?}")
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].turn_id, "t1");
+
+    let e = step(&mut s, pop(sample_envelope("t2", "ask")));
+    let requests = requests_of(&e);
+    let role = notice_role(requests[0], "NOTICE_IDLE").expect("the next turn reads it");
+    assert_ne!(role, ProjectedRole::User);
+
+    let mut empty = new_instance(100, false);
+    assert!(step(&mut empty, notice("NOTICE_FIRST")).is_empty());
+    let e = step(&mut empty, pop(sample_envelope("t1", "ask")));
+    assert!(notice_role(requests_of(&e)[0], "NOTICE_FIRST").is_some());
+
+    let long = HostNotice::new("é".repeat(MAX_HOST_NOTICE_BYTES), 0);
+    assert!(long.text.len() <= MAX_HOST_NOTICE_BYTES);
+    assert!(long.text.chars().all(|c| c == 'é'));
 }

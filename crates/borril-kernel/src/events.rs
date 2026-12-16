@@ -5,9 +5,9 @@ use crate::rewind::{HeadMoveRefusal, HeadMoveReport};
 use crate::state::{PendingToolCall, SuspendedSnapshot};
 use crate::time::ZoneOffset;
 use crate::types::{
-    CancelReason, CompactionReason, ConcurrencyClass, CoreProfile, Envelope, InstanceId,
-    PendingInteraction, ProfilePatch, ReasoningBlock, ResumeDecision, SteerMessage, StopReason,
-    TokenUsage, TrustLevel, TurnOutcome,
+    CancelReason, CompactionReason, ConcurrencyClass, CoreProfile, Envelope, HostNotice,
+    InstanceId, PendingInteraction, ProfilePatch, ReasoningBlock, ResumeDecision, SteerMessage,
+    StopReason, TokenUsage, TrustLevel, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -173,6 +173,11 @@ pub enum KernelEvent {
         turn_spent_before_microdollars: u64,
     },
     SteeringArrived(SteerMessage),
+    /// A notice from the host, such as a plugin reporting that background work finished.
+    ///
+    /// The model reads it as a system notice, never as a user message, at its next call: in
+    /// the running turn, or in the next turn when the instance is idle.
+    NoticeArrived(HostNotice),
     /// Steers a previous owner accepted for `turn_id` and persisted but never wrote to history.
     SteersRecovered {
         turn_id: String,

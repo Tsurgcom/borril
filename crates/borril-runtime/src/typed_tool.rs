@@ -87,6 +87,8 @@ pub struct ToolCx {
     pub cancel: CancellationToken,
     /// Sends progress updates to the host while the tool runs.
     pub progress: ProgressSink,
+    /// Sends notices the model reads at its next call, even after this call has returned.
+    pub notices: NoticeSink,
     /// The permission rules in effect for the session when the call started, in the order
     /// they are tried.
     pub permission_rules: Arc<Vec<ScopedRule>>,
@@ -413,6 +415,15 @@ pub trait Tool: Send + Sync + 'static {
         None
     }
 
+    /// Returns the longest a call may run, or `None` to use the runtime's
+    /// [`tool_timeout`](crate::RuntimeBuilder::tool_timeout).
+    ///
+    /// The runtime caps the declared time at its
+    /// [`max_tool_timeout`](crate::RuntimeBuilder::max_tool_timeout).
+    fn timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Returns the JSON schema of the arguments, as built by [`args_schema`].
     fn parameters(&self) -> Value {
         args_schema::<Self::Args>().0
@@ -455,6 +466,10 @@ impl<T: Tool> Tool for Arc<T> {
 
     fn rule_subject(&self) -> Option<RuleSubject> {
         self.as_ref().rule_subject()
+    }
+
+    fn timeout(&self) -> Option<std::time::Duration> {
+        self.as_ref().timeout()
     }
 
     fn parameters(&self) -> Value {
@@ -516,11 +531,62 @@ pub type ToolProgressCallback = Arc<dyn Fn(&str, &str, &str, ToolProgress) + Sen
 
 pub type RulesSource = Arc<dyn Fn(&InstanceId) -> Vec<ScopedRule> + Send + Sync>;
 
+pub type NoticeCallback = Arc<dyn Fn(&InstanceId, String) + Send + Sync>;
+
+/// Sends notices to the instance whose model made a tool call, for it to read later.
+///
+/// A tool keeps a clone to report work that ends after the call returned, such as a
+/// background command finishing. See [`BorrilRuntime::notify`](crate::BorrilRuntime::notify)
+/// for when the model reads a notice.
+#[derive(Clone)]
+pub struct NoticeSink {
+    instance: InstanceId,
+    send: Option<NoticeCallback>,
+}
+
+impl std::fmt::Debug for NoticeSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NoticeSink")
+            .field("instance", &self.instance)
+            .field("connected", &self.send.is_some())
+            .finish()
+    }
+}
+
+impl NoticeSink {
+    /// Creates a sink that delivers through `send`.
+    pub fn new(instance: InstanceId, send: NoticeCallback) -> Self {
+        Self {
+            instance,
+            send: Some(send),
+        }
+    }
+
+    /// Creates a sink that drops every notice.
+    pub fn noop(instance: InstanceId) -> Self {
+        Self {
+            instance,
+            send: None,
+        }
+    }
+
+    /// Sends a notice for the model to read as a system notice at its next call.
+    ///
+    /// Delivery is asynchronous and best-effort. Keep the text short and free of untrusted
+    /// content such as command output: the model reads a notice as the host speaking.
+    pub fn send(&self, text: impl Into<String>) {
+        if let Some(send) = &self.send {
+            send(&self.instance, text.into());
+        }
+    }
+}
+
 pub struct TypedToolAdapter<T: Tool> {
     tool: Arc<T>,
     schema: Value,
     progress_sink: Option<ToolProgressCallback>,
     rules: Option<RulesSource>,
+    notices: Option<NoticeCallback>,
 }
 
 impl<T: Tool> TypedToolAdapter<T> {
@@ -531,11 +597,17 @@ impl<T: Tool> TypedToolAdapter<T> {
             schema,
             progress_sink: None,
             rules: None,
+            notices: None,
         }
     }
 
     pub fn with_rules_source(mut self, source: RulesSource) -> Self {
         self.rules = Some(source);
+        self
+    }
+
+    pub fn with_notice_sink(mut self, send: NoticeCallback) -> Self {
+        self.notices = Some(send);
         self
     }
 
@@ -560,6 +632,10 @@ impl<T: Tool> TypedToolAdapter<T> {
 
 #[async_trait]
 impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
+    fn timeout(&self) -> Option<std::time::Duration> {
+        self.tool.timeout()
+    }
+
     async fn execute(
         &self,
         ctx: &ActorContext,
@@ -604,6 +680,10 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
             session: ctx.root_instance_id.clone(),
             cancel: ctx.cancel.clone(),
             progress,
+            notices: match &self.notices {
+                Some(send) => NoticeSink::new(ctx.instance_id.clone(), send.clone()),
+                None => NoticeSink::noop(ctx.instance_id.clone()),
+            },
             permission_rules: Arc::new(
                 self.rules
                     .as_ref()

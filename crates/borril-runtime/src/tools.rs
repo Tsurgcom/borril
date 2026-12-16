@@ -33,6 +33,25 @@ pub trait ToolHandler: Send + Sync {
         args: Value,
         approved: bool,
     ) -> ToolExecutionOutcome;
+
+    /// Returns the longest a call may run, or `None` to use the runtime's
+    /// [`tool_timeout`](crate::RuntimeBuilder::tool_timeout).
+    ///
+    /// The runtime caps a declared limit at its
+    /// [`max_tool_timeout`](crate::RuntimeBuilder::max_tool_timeout).
+    fn timeout(&self) -> Option<Duration> {
+        None
+    }
+}
+
+pub(crate) fn call_timeout(
+    handler: &dyn ToolHandler,
+    default: Duration,
+    max: Duration,
+) -> Duration {
+    handler
+        .timeout()
+        .map_or(default, |declared| declared.min(max))
 }
 
 #[async_trait]
@@ -1026,12 +1045,14 @@ fn safe_utf8_suffix(s: &str, max_bytes: usize) -> &str {
 const TOOL_CANCEL_GRACE: Duration = Duration::from_millis(350);
 
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_MAX_TOOL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_MAX_TOOL_ERROR_BYTES: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub struct ToolBatchOptions {
     pub tool_timeout: Duration,
+    pub max_tool_timeout: Duration,
     pub hook_timeout: Duration,
     pub max_error_bytes: usize,
     pub tool_specs: HashMap<String, ToolSpec>,
@@ -1046,6 +1067,7 @@ impl Default for ToolBatchOptions {
     fn default() -> Self {
         Self {
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
+            max_tool_timeout: DEFAULT_MAX_TOOL_TIMEOUT,
             hook_timeout: DEFAULT_HOOK_TIMEOUT,
             max_error_bytes: DEFAULT_MAX_TOOL_ERROR_BYTES,
             tool_specs: HashMap::new(),
@@ -1416,13 +1438,14 @@ async fn run_single_tool_call(
     let outcome = match pre_outcome {
         Some(intercepted) => intercepted,
         None => {
+            let limit = call_timeout(handler.as_ref(), opts.tool_timeout, opts.max_tool_timeout);
             let raw = run_cancellable_tool_with_timeout(
                 handler,
                 &call_ctx,
                 effective_args.clone(),
                 call.approved,
                 &call.tool_name,
-                opts.tool_timeout,
+                limit,
             )
             .await;
 

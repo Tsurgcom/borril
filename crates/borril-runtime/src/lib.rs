@@ -42,9 +42,10 @@ pub use actor::{
 };
 pub use agent_def::{AgentDef, DEFAULT_PORT_ID};
 pub use borril_kernel::{
-    ActiveHours, ClockTime, HeadMoveRefusal, HeadMoveReport, JudgeDecision, JudgeVerdict, Limit,
-    MAX_TOOL_DETAILS_BYTES, PermissionMode, PermissionRule, ProactiveSettings, RuleAction,
-    RuleScope, RuleSubject, ScopedRule, TimeSettings, ToolDetail, UndoneSideEffect,
+    ActiveHours, ClockTime, HeadMoveRefusal, HeadMoveReport, HostNotice, JudgeDecision,
+    JudgeVerdict, Limit, MAX_HOST_NOTICE_BYTES, MAX_TOOL_DETAILS_BYTES, PermissionMode,
+    PermissionRule, ProactiveSettings, RuleAction, RuleScope, RuleSubject, ScopedRule,
+    TimeSettings, ToolDetail, UndoneSideEffect,
 };
 pub use builder::RuntimeBuilder;
 pub use commands::{
@@ -117,6 +118,7 @@ pub use tools::{
     run_cancellable_tool, run_cancellable_tool_with_timeout,
 };
 pub use typed_tool::{
-    IntoToolOutput, Permission, ProgressSink, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
-    ToolRegistrationMeta, TypedToolAdapter, args_schema, tool_spec_of,
+    IntoToolOutput, NoticeSink, Permission, ProgressSink, Tool, ToolCx, ToolEffect, ToolError,
+    ToolOutput, ToolProgressCallback, ToolRegistrationMeta, TypedToolAdapter, args_schema,
+    tool_spec_of,
 };

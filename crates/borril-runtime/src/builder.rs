@@ -213,6 +213,16 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Sets the longest a tool that declares its own timeout may run. Defaults to 30 minutes.
+    ///
+    /// A tool without its own timeout runs for at most [`tool_timeout`](Self::tool_timeout).
+    /// A tool that declares one, such as a shell whose commands may run for minutes, runs
+    /// for its declared time, capped at this.
+    pub fn max_tool_timeout(mut self, timeout: Duration) -> Self {
+        self.config.max_tool_timeout = timeout;
+        self
+    }
+
     pub fn hook_timeout(mut self, timeout: Duration) -> Self {
         self.config.hook_timeout = timeout;
         self

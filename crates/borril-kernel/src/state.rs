@@ -3,9 +3,9 @@ use crate::frame::{FrameEntryKind, FrameLog};
 use crate::guardrails::GuardrailState;
 use crate::permissions::{JudgeDecision, PermissionSettings};
 use crate::types::{
-    CompactionReason, ContextFragment, CoreProfile, DenialSource, InstanceId, PendingInteraction,
-    ProfilePatch, ReasoningBlock, SenderRef, SteerMessage, TemplateSpec, TokenUsage, TrustLevel,
-    TurnOutcome,
+    CompactionReason, ContextFragment, CoreProfile, DenialSource, HostNotice, InstanceId,
+    PendingInteraction, ProfilePatch, ReasoningBlock, SenderRef, SteerMessage, TemplateSpec,
+    TokenUsage, TrustLevel, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -366,6 +366,7 @@ pub struct InstanceState {
     pub active_turn: Option<TurnState>,
     pub suspended: Option<SuspendedSnapshot>,
     pub pending_steers: VecDeque<SteerMessage>,
+    pub pending_notices: VecDeque<HostNotice>,
     pub idle_since_ms: Option<u64>,
     pub tree_budget: Arc<ExecutionTreeBudget>,
     pub is_child_subagent: bool,
@@ -424,6 +425,7 @@ impl InstanceState {
             active_turn: None,
             suspended: None,
             pending_steers: VecDeque::new(),
+            pending_notices: VecDeque::new(),
             idle_since_ms: None,
             tree_budget,
             is_child_subagent,

@@ -57,6 +57,7 @@ pub struct RuntimeConfig {
     pub speculative_execution: bool,
     pub scrub_tags: Vec<String>,
     pub tool_timeout: Duration,
+    pub max_tool_timeout: Duration,
     pub hook_timeout: Duration,
     pub hitl_proxy_timeout: Duration,
     pub limits: crate::profile::EffectiveLimits,
@@ -76,6 +77,7 @@ impl Default for RuntimeConfig {
             speculative_execution: false,
             scrub_tags: Vec::new(),
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
+            max_tool_timeout: crate::tools::DEFAULT_MAX_TOOL_TIMEOUT,
             hook_timeout: DEFAULT_HOOK_TIMEOUT,
             hitl_proxy_timeout: Duration::from_secs(300),
             limits: crate::profile::EffectiveLimits::default(),
@@ -1311,6 +1313,14 @@ impl BorrilRuntime {
         cfg.tool_timeout = timeout;
     }
 
+    /// Sets the longest a tool that declares its own timeout may run.
+    ///
+    /// See [`RuntimeBuilder::max_tool_timeout`].
+    pub fn set_max_tool_timeout(&self, timeout: Duration) {
+        let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.max_tool_timeout = timeout;
+    }
+
     pub fn set_hook_timeout(&self, timeout: Duration) {
         let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.hook_timeout = timeout;
@@ -1429,45 +1439,69 @@ impl BorrilRuntime {
         Arc::new(self.typed_adapter(tool))
     }
 
-    fn typed_adapter<T: Tool>(&self, tool: T) -> TypedToolAdapter<T> {
+    /// Returns a callback that shows a tool call's progress to the instance's subscribers as
+    /// [`AgentEvent::ToolCallProgress`].
+    ///
+    /// Typed tools get this through [`ToolCx::progress`]. A raw [`ToolHandler`], such as a
+    /// bridge to tools in another process, calls it with the turn, call id and tool name.
+    pub fn tool_progress_callback(&self) -> crate::typed_tool::ToolProgressCallback {
         let residents = self.inner.residents.clone();
+        Arc::new(move |turn_id, call_id, tool_name, progress| {
+            let residents = residents.clone();
+            let turn_id = turn_id.to_string();
+            let call_id = call_id.to_string();
+            let tool_name = tool_name.to_string();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let map = residents.read().await;
+                    for entry in map.values() {
+                        let is_match = entry
+                            .live_turn
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            .is_some_and(|t| t.turn_id == turn_id);
+                        if is_match {
+                            entry.events.emit_agent_event(AgentEvent::ToolCallProgress {
+                                turn_id: turn_id.clone(),
+                                item_id: format!("tool_{call_id}"),
+                                call_id: call_id.clone(),
+                                tool_name: tool_name.clone(),
+                                progress: progress.clone(),
+                            });
+                            break;
+                        }
+                    }
+                });
+            }
+        })
+    }
+
+    fn typed_adapter<T: Tool>(&self, tool: T) -> TypedToolAdapter<T> {
         let inner = Arc::downgrade(&self.inner);
+        let notify_inner = inner.clone();
         TypedToolAdapter::new(tool)
+            .with_notice_sink(Arc::new(move |instance, text| {
+                let Some(inner) = notify_inner.upgrade() else {
+                    return;
+                };
+                let instance = instance.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let rt = BorrilRuntime { inner };
+                        if let Err(e) = rt.notify(&instance, text).await {
+                            tracing::warn!(instance_id = %instance.canonical(), "could not deliver a notice: {e}");
+                        }
+                    });
+                }
+            }))
             .with_rules_source(Arc::new(move |session| {
                 inner
                     .upgrade()
                     .map(|inner| inner.rules_now(session))
                     .unwrap_or_default()
             }))
-            .with_progress_callback(Arc::new(move |turn_id, call_id, tool_name, progress| {
-                let residents = residents.clone();
-                let turn_id = turn_id.to_string();
-                let call_id = call_id.to_string();
-                let tool_name = tool_name.to_string();
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let map = residents.read().await;
-                        for entry in map.values() {
-                            let is_match = entry
-                                .live_turn
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .as_ref()
-                                .is_some_and(|t| t.turn_id == turn_id);
-                            if is_match {
-                                entry.events.emit_agent_event(AgentEvent::ToolCallProgress {
-                                    turn_id: turn_id.clone(),
-                                    item_id: format!("tool_{call_id}"),
-                                    call_id: call_id.clone(),
-                                    tool_name: tool_name.clone(),
-                                    progress: progress.clone(),
-                                });
-                                break;
-                            }
-                        }
-                    });
-                }
-            }))
+            .with_progress_callback(self.tool_progress_callback())
     }
 
     pub(crate) async fn registered_tool_meta(&self) -> HashMap<String, ToolRegistrationMeta> {
@@ -2561,6 +2595,38 @@ impl BorrilRuntime {
             })
             .await?;
         Ok(rx.await.unwrap_or(false))
+    }
+
+    /// Adds a notice to the instance's history for the model to read as a system notice.
+    ///
+    /// Use it to tell the model about something that happened outside its calls, such as
+    /// background work finishing. The model reads the notice at its next call: in the running
+    /// turn, or at the start of the next turn when the instance is idle. A notice never starts
+    /// a turn, never reads as a message from the user, and is cut to
+    /// [`MAX_HOST_NOTICE_BYTES`](borril_kernel::MAX_HOST_NOTICE_BYTES). A notice that arrives
+    /// while a turn runs is kept in memory until that turn's next model call or its end, so a
+    /// crash in between loses it. Returns once the notice is stored or queued.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the instance cannot be loaded.
+    pub async fn notify(
+        &self,
+        instance_id: &InstanceId,
+        text: impl Into<String>,
+    ) -> Result<(), RuntimeError> {
+        let notice = borril_kernel::HostNotice::new(text, now_epoch_ms());
+        let (tx, rx) = oneshot::channel();
+        let reply: crate::actor::SteerReply = Arc::new(StdMutex::new(Some(tx)));
+        self.inner
+            .send_command_with_retry(instance_id, move |guard| ActorCommand::Notice {
+                notice: notice.clone(),
+                reply: reply.clone(),
+                _residency_guard: guard,
+            })
+            .await?;
+        let _ = rx.await;
+        Ok(())
     }
 
     /// Replaces the instance's older history with a summary now, instead of waiting for the

@@ -493,6 +493,11 @@ pub enum ActorCommand {
         reply: SteerReply,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
+    Notice {
+        notice: borril_kernel::HostNotice,
+        reply: SteerReply,
+        _residency_guard: OwnedRwLockReadGuard<()>,
+    },
     Compact {
         instructions: Option<String>,
         reply: CompactReply,
@@ -2209,6 +2214,28 @@ async fn handle_actor_command(
             )
             .await
         }
+        ActorCommand::Notice { notice, reply, .. } => {
+            let effects = borril_kernel::step(state, KernelEvent::NoticeArrived(notice));
+            let done = drive_effects(
+                state,
+                effects,
+                handles,
+                residency_gate,
+                kernel_bridge_tx,
+                internal_tx,
+                exec,
+                provider_session,
+                fallback_session,
+                cleanup,
+                cmd_rx,
+                false,
+            )
+            .await;
+            if let Some(sender) = take_reply(&reply) {
+                let _ = sender.send(true);
+            }
+            done
+        }
         ActorCommand::HeadMove { request, reply, .. } => {
             let Some(sender) = take_reply(&reply) else {
                 return false;
@@ -3706,6 +3733,7 @@ async fn drive_effects(
                     tool_permissions: policies.permissions.clone(),
                     scrub_tags: cfg.scrub_tags,
                     tool_timeout: cfg.tool_timeout,
+                    max_tool_timeout: cfg.max_tool_timeout,
                     hook_timeout: cfg.hook_timeout,
                     max_error_bytes: cfg.max_tool_error_bytes,
                     output_emitted: output_emitted.clone(),
@@ -4137,6 +4165,7 @@ pub(crate) fn tool_batch_options(
 ) -> ToolBatchOptions {
     ToolBatchOptions {
         tool_timeout: cfg.tool_timeout,
+        max_tool_timeout: cfg.max_tool_timeout,
         hook_timeout: cfg.hook_timeout,
         max_error_bytes: cfg.max_tool_error_bytes,
         tool_specs: policies
@@ -4410,6 +4439,7 @@ pub(crate) struct ModelStreamParams {
     pub tool_permissions: HashMap<String, Permission>,
     pub scrub_tags: Vec<String>,
     pub tool_timeout: Duration,
+    pub max_tool_timeout: Duration,
     pub hook_timeout: Duration,
     pub max_error_bytes: usize,
     pub output_emitted: Arc<AtomicBool>,
@@ -4456,6 +4486,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             tool_permissions,
             scrub_tags,
             tool_timeout,
+            max_tool_timeout,
             hook_timeout,
             max_error_bytes,
             output_emitted,
@@ -4856,13 +4887,18 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                         let spec_telemetry = telemetry.clone();
                         let handle = tokio::spawn(async move {
                             let tool_start_ns = now_unix_nano();
+                            let limit = crate::tools::call_timeout(
+                                handler.as_ref(),
+                                tool_timeout,
+                                max_tool_timeout,
+                            );
                             let raw = run_cancellable_tool_with_timeout(
                                 handler,
                                 &spec_ctx,
                                 spec_args,
                                 false,
                                 &spec_tool_name,
-                                tool_timeout,
+                                limit,
                             )
                             .await;
                             let sanitized = match raw {

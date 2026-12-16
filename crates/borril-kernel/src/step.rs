@@ -35,6 +35,7 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
         state.lifecycle = LifecycleState::Evicted;
         state.active_turn = None;
         state.pending_steers.clear();
+        state.pending_notices.clear();
         return vec![Effect::AbortOnFenceLost];
     }
 
@@ -56,6 +57,7 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             handle_mailbox_pop(state, envelope, now_ms, zone, turn_started_at_ms)
         }
         KernelEvent::SteeringArrived(steer) => handle_steering(state, steer),
+        KernelEvent::NoticeArrived(notice) => handle_notice(state, notice),
         KernelEvent::SteersRecovered { turn_id, steers } => {
             handle_steers_recovered(state, turn_id, steers)
         }
@@ -903,7 +905,33 @@ fn drain_steers_into_frame(state: &mut InstanceState, turn_id: &str) -> Vec<Fram
         ));
         state.history_version += 1;
     }
+    while let Some(notice) = state.pending_notices.pop_front() {
+        entries.push(state.frame.push(
+            turn_id.to_string(),
+            FrameEntryKind::SystemNotice { text: notice.text },
+            EntryMetadata {
+                timestamp_ms: Some(notice.timestamp_ms),
+                ..Default::default()
+            },
+        ));
+        state.history_version += 1;
+    }
     entries
+}
+
+fn handle_notice(state: &mut InstanceState, notice: crate::types::HostNotice) -> Vec<Effect> {
+    state.pending_notices.push_back(notice);
+    if state.active_turn.is_some() || state.suspended.is_some() {
+        return Vec::new();
+    }
+    let Some(turn_id) = state.frame.entries().last().map(|e| e.turn_id.clone()) else {
+        return Vec::new();
+    };
+    let entries = drain_steers_into_frame(state, &turn_id);
+    vec![Effect::PersistFrameAppend {
+        fence: state.fence,
+        entries,
+    }]
 }
 
 fn handle_steers_recovered(

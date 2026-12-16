@@ -2452,6 +2452,7 @@ impl ChildLoop {
                         tool_permissions: policies.permissions.clone(),
                         scrub_tags: self.config.scrub_tags.clone(),
                         tool_timeout: self.config.tool_timeout,
+                        max_tool_timeout: self.config.max_tool_timeout,
                         hook_timeout: self.config.hook_timeout,
                         max_error_bytes: self.config.max_tool_error_bytes,
                         output_emitted: output_emitted.clone(),

@@ -640,6 +640,34 @@ pub struct SteerMessage {
     pub seq: u64,
 }
 
+/// A notice the host adds to an instance's history for the model to read as a system notice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostNotice {
+    /// The notice text.
+    pub text: String,
+    /// When the notice arrived, in milliseconds since the Unix epoch.
+    pub timestamp_ms: u64,
+}
+
+/// The longest notice text, in bytes, a host can add. Longer text is cut at a character
+/// boundary.
+pub const MAX_HOST_NOTICE_BYTES: usize = 2048;
+
+impl HostNotice {
+    /// Creates a notice, cutting text longer than [`MAX_HOST_NOTICE_BYTES`].
+    pub fn new(text: impl Into<String>, timestamp_ms: u64) -> Self {
+        let mut text = text.into();
+        if text.len() > MAX_HOST_NOTICE_BYTES {
+            let mut cut = MAX_HOST_NOTICE_BYTES;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+        }
+        Self { text, timestamp_ms }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OnSteerPolicy {
     Cancel,

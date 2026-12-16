@@ -61,9 +61,9 @@ pub use tool_call::{
 pub use types::{
     BudgetPolicy, CancelReason, CancelScope, CompactionReason, ConcurrencyClass, ContentPart,
     ContextFragment, CoreProfile, CoreProfileSchema, CoreProfileSlotSpec, DenialSource, Envelope,
-    FailureCode, FragmentKind, FragmentRole, InputPreamble, InstanceId, InstructionBlock,
-    InstructionSource, ModelPolicy, ModelRef, OnSteerPolicy, PendingInteraction, PortSpec,
-    ProfilePatch, PromptLayers, ReasoningBlock, ReasoningEffort, ResumeDecision, SenderRef,
-    SkillSummary, SpawnMode, SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage,
-    ToolSpec, TrustLevel, TurnOutcome,
+    FailureCode, FragmentKind, FragmentRole, HostNotice, InputPreamble, InstanceId,
+    InstructionBlock, InstructionSource, MAX_HOST_NOTICE_BYTES, ModelPolicy, ModelRef,
+    OnSteerPolicy, PendingInteraction, PortSpec, ProfilePatch, PromptLayers, ReasoningBlock,
+    ReasoningEffort, ResumeDecision, SenderRef, SkillSummary, SpawnMode, SteerMessage, StopReason,
+    StreamMode, TemplateSpec, TokenUsage, ToolSpec, TrustLevel, TurnOutcome,
 };
