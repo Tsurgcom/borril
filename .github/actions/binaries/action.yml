@@ -12,6 +12,9 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Use a clean build context
+      uses: ./.github/actions/build-context
+
     - name: Use the persistent buildx builder
       shell: bash
       run: |
@@ -27,11 +30,11 @@ runs:
         rm -rf "$RUNNER_TEMP/bin-$ARCH"
         docker buildx build \
           --builder borril \
-          --file deploy/Dockerfile \
+          --file "$BUILD_CONTEXT/deploy/Dockerfile" \
           --platform "linux/$ARCH" \
           --target binaries \
           --output "type=local,dest=$RUNNER_TEMP/bin-$ARCH" \
-          .
+          "$BUILD_CONTEXT"
 
     - name: Package the archive
       shell: bash

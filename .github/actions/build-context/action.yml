@@ -1,0 +1,14 @@
+name: Clean build context
+description: Export the checked-out commit's tracked files into a fresh directory and set BUILD_CONTEXT to it, so every Docker build of one commit gets the same context and reuses the builder's layer cache.
+
+runs:
+  using: composite
+  steps:
+    - name: Export the commit's tracked files
+      shell: bash
+      run: |
+        ctx="$RUNNER_TEMP/build-context-$(git rev-parse HEAD)"
+        rm -rf "$ctx"
+        mkdir -p "$ctx"
+        git archive --format=tar HEAD | tar -x -C "$ctx"
+        echo "BUILD_CONTEXT=$ctx" >> "$GITHUB_ENV"

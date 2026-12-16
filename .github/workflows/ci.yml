@@ -137,17 +137,20 @@ jobs:
             || docker buildx create --name borril --driver docker-container
           docker buildx inspect --bootstrap borril >/dev/null
 
+      - name: Use a clean build context
+        uses: ./.github/actions/build-context
+
       - name: Build borrild image without pushing
         env:
           ARCH: ${{ matrix.arch }}
         run: >-
           docker buildx build
           --builder borril
-          --file deploy/Dockerfile
+          --file "$BUILD_CONTEXT/deploy/Dockerfile"
           --platform "linux/$ARCH"
           --build-arg "REVISION=$GITHUB_SHA"
           --tag "borril/borrild:ci-$ARCH"
-          .
+          "$BUILD_CONTEXT"
 
   deploy-config:
     name: Deployment config checks
