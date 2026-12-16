@@ -80,6 +80,8 @@ pub struct ExecutableToolCall {
     pub approved: bool,
     #[serde(default)]
     pub reviewed: bool,
+    #[serde(default)]
+    pub plan_mode: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

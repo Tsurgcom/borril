@@ -675,7 +675,7 @@ impl Session {
     ) -> Result<TurnStream, RuntimeError> {
         let (turn_id, sub) = self
             .runtime
-            .resume_agent_events(&self.instance_id, interaction_id, decision)
+            .resume_agent_events(&self.instance_id, interaction_id, decision, None)
             .await?;
         Ok(TurnStream::new(
             self.runtime.clone(),
@@ -690,6 +690,40 @@ impl Session {
         interaction_id: impl Into<String>,
     ) -> Result<TurnStream, RuntimeError> {
         self.resume(interaction_id, ResumeDecision::Approve).await
+    }
+
+    /// Approves the plan the model presented with `propose_plan`, ends plan mode and lets
+    /// the turn go on in `mode`, or with `None` in the template's mode (`ask` when that is
+    /// plan).
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`BorrilRuntime::approve_plan`] returns.
+    pub async fn approve_plan(
+        &self,
+        interaction_id: impl Into<String>,
+        mode: Option<borril_kernel::PermissionMode>,
+    ) -> Result<TurnStream, RuntimeError> {
+        if mode == Some(borril_kernel::PermissionMode::Plan) {
+            return Err(RuntimeError::Validation(
+                "approving a plan leaves plan mode; choose another mode".into(),
+            ));
+        }
+        let (turn_id, sub) = self
+            .runtime
+            .resume_agent_events(
+                &self.instance_id,
+                interaction_id,
+                ResumeDecision::Approve,
+                Some(mode),
+            )
+            .await?;
+        Ok(TurnStream::new(
+            self.runtime.clone(),
+            self.instance_id.clone(),
+            turn_id,
+            sub,
+        ))
     }
 
     pub async fn approve_for_session(

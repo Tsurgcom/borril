@@ -330,3 +330,61 @@ required = false
         .expect("a required server that is down stops startup");
     assert!(error.to_string().contains("MCP server 'gone'"), "{error}");
 }
+
+#[tokio::test]
+async fn plan_mode_runs_read_only_mcp_tools_and_refuses_the_rest() {
+    let mcp = McpClient::connect(
+        config("normal")
+            .trusted(true)
+            .allow_tool("echo", McpToolPolicy::read_only())
+            .allow_tool("save", McpToolPolicy::default()),
+    )
+    .await
+    .unwrap();
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            tool_call(
+                "read",
+                "mcp__fixture__echo",
+                json!({"value":"planning read"}),
+            ),
+            tool_call("write", "mcp__fixture__save", json!({"value":"plan write"})),
+            complete(),
+        ],
+    ));
+    let runtime = mcp
+        .add_to_builder(BorrilRuntime::builder())
+        .provider(provider.clone())
+        .agent(
+            AgentDef::new("demo")
+                .model("mock/script")
+                .tools(["mcp__fixture__echo", "mcp__fixture__save"]),
+        )
+        .build()
+        .await
+        .unwrap();
+    runtime.set_developer_permission_rules(vec!["mcp__fixture__save".parse().unwrap()]);
+    let session = runtime.session("demo", "run");
+    session
+        .set_permission_mode(Some(borril_runtime::PermissionMode::Plan))
+        .await
+        .unwrap();
+    let result = session.run("plan via MCP").await.unwrap();
+    assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+    assert_seen_result(&provider, "planning read");
+    assert_seen_result(&provider, borril_kernel::PLAN_MODE_REFUSAL);
+    let saved = provider
+        .seen_requests()
+        .iter()
+        .flat_map(|request| request.layer3_messages.clone())
+        .flat_map(|message| message.blocks)
+        .any(|block| match block {
+            ProjectedBlock::ToolResult { content, .. } => {
+                content.to_string().contains("plan write")
+            }
+            _ => false,
+        });
+    assert!(!saved, "the mutating MCP tool never ran");
+    mcp.close();
+}

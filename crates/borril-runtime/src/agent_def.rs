@@ -370,6 +370,7 @@ impl AgentDef {
             spec: Some(spec.clone()),
             permission: tool.permission(),
             speculative_safe: tool.speculative_safe(),
+            runs_in_plan_mode: tool.runs_in_plan_mode(),
             rule_subject: tool.rule_subject(),
         };
         let tool = Arc::new(tool);
@@ -755,6 +756,8 @@ impl AgentDef {
                 tools.push(crate::tools::BorrilVaultRecallHandler::tool_spec());
             } else if name == crate::search::WEB_SEARCH_TOOL {
                 tools.push(crate::search::tool_spec());
+            } else if name == crate::plan::PROPOSE_PLAN_TOOL {
+                tools.push(crate::plan::tool_spec());
             } else {
                 return Err(RuntimeError::Validation(format!(
                     "agent '{}' references unknown tool '{name}' (register it with .tool(...) or pass .tool_spec(...))",

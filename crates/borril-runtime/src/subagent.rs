@@ -40,6 +40,7 @@ pub const LIST_SUBAGENTS_TOOL: &str = "list_subagents";
 pub const RESUME_SUBAGENT_TOOL: &str = "resume_subagent";
 /// Name of the built-in tool a parent uses to delete a subagent and its work.
 pub const DISCARD_SUBAGENT_TOOL: &str = "discard_subagent";
+pub(crate) const PLAN_SAFE_TOOLS: &[&str] = &["spawn_subagent", RESUME_SUBAGENT_TOOL];
 /// Longest message, in characters, that may be sent when a subagent is resumed.
 pub const MAX_SUBAGENT_MESSAGE_CHARS: usize = 4_000;
 /// Most subagents `list_subagents` shows, newest first.
@@ -2006,6 +2007,7 @@ impl ChildLoop {
         cancel: CancellationToken,
     ) -> ActorContext {
         ActorContext {
+            plan_mode: false,
             template_generation: self.template_generation,
             instance_id: self.instance_id.clone(),
             root_instance_id: self.driver.root_instance_id.clone(),
@@ -2067,6 +2069,7 @@ impl ChildLoop {
                 .map(|(name, subject)| (name.clone(), subject.clone()))
                 .collect(),
             home: crate::permissions::home_dir(),
+            plan_safe: policies.plan_safe.iter().cloned().collect(),
         };
     }
 

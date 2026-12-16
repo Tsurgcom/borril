@@ -965,6 +965,7 @@ async fn e2e_subagent_cleanroom_warmfork_narrowing_budget_and_hitl_proxying() {
     let parent_id = InstanceId::new("tutor", "parent_warm_1");
     rt.prewarm(&parent_id).await.unwrap();
     let synth_ctx = ActorContext {
+        plan_mode: false,
         template_generation: 0,
         instance_id: parent_id.clone(),
         root_instance_id: parent_id.clone(),
@@ -994,6 +995,7 @@ async fn e2e_subagent_cleanroom_warmfork_narrowing_budget_and_hitl_proxying() {
     ));
 
     let deep_ctx = ActorContext {
+        plan_mode: false,
         template_generation: 0,
         depth: 2,
         ..synth_ctx.clone()
@@ -1017,6 +1019,7 @@ async fn e2e_subagent_cleanroom_warmfork_narrowing_budget_and_hitl_proxying() {
 
     let tiny_budget = Arc::new(ExecutionTreeBudget::new(1));
     let tiny_ctx = ActorContext {
+        plan_mode: false,
         template_generation: 0,
         tree_budget: tiny_budget.clone(),
         ..synth_ctx
@@ -1233,6 +1236,7 @@ async fn e2e_subagent_batch_prefix_cache_gate_staggers_siblings_until_leader_ttf
 
     let batch_parent_id = InstanceId::new("tutor", "batch_parent");
     let parent_ctx = ActorContext {
+        plan_mode: false,
         template_generation: 0,
         instance_id: batch_parent_id.clone(),
         root_instance_id: batch_parent_id,

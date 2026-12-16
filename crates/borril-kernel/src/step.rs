@@ -10,7 +10,8 @@ use crate::frame::{
 };
 use crate::guardrails::{OutcomeObservation, PreExecVerdict, ResultStubDecision};
 use crate::permissions::{
-    Decision, InputOrigin, JudgeDecision, JudgeRequest, JudgeVerdict, PermissionMode, decide,
+    Decision, InputOrigin, JudgeDecision, JudgeRequest, JudgeVerdict, PLAN_MODE_REFUSAL,
+    PermissionMode, decide,
 };
 use crate::rewind;
 use crate::state::{
@@ -919,6 +920,40 @@ fn drain_steers_into_frame(state: &mut InstanceState, turn_id: &str) -> Vec<Fram
     entries
 }
 
+pub const PLAN_MODE_ON_NOTICE: &str = "Plan mode is on. You can read, search and run commands that change nothing, but calls that would change files or other state are refused. Investigate, then write a plan of the changes you would make. When it is ready, present it with propose_plan if you have that tool, or else in your answer. Only a person can end plan mode.";
+
+pub const PLAN_MODE_OFF_NOTICE: &str = "Plan mode is off. Calls that change files and other state run again under the usual permissions.";
+
+fn plan_mode_notice(state: &mut InstanceState, turn_id: &str) -> Option<FrameEntry> {
+    let on = state.permissions.effective_mode() == PermissionMode::Plan;
+    let last_on = state
+        .frame
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| match &e.kind {
+            FrameEntryKind::SystemNotice { text } if text == PLAN_MODE_ON_NOTICE => Some(true),
+            FrameEntryKind::SystemNotice { text } if text == PLAN_MODE_OFF_NOTICE => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    if on == last_on {
+        return None;
+    }
+    let text = if on {
+        PLAN_MODE_ON_NOTICE
+    } else {
+        PLAN_MODE_OFF_NOTICE
+    };
+    let entry = state.frame.push(
+        turn_id.to_string(),
+        FrameEntryKind::SystemNotice { text: text.into() },
+        EntryMetadata::default(),
+    );
+    state.history_version += 1;
+    Some(entry)
+}
+
 fn handle_notice(state: &mut InstanceState, notice: crate::types::HostNotice) -> Vec<Effect> {
     state.pending_notices.push_back(notice);
     if state.active_turn.is_some() || state.suspended.is_some() {
@@ -1100,7 +1135,8 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         return fail_active_turn(state, FailureCode::Cancelled, CHILD_STOPPED_AT_CAP);
     }
 
-    let steer_entries = drain_steers_into_frame(state, &turn_id);
+    let mut steer_entries = drain_steers_into_frame(state, &turn_id);
+    steer_entries.extend(plan_mode_notice(state, &turn_id));
     if !steer_entries.is_empty() {
         effects.push(Effect::PersistFrameAppend {
             fence: state.fence,
@@ -1973,19 +2009,25 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
         }
     }
 
-    let review: Vec<ExecutableToolCall> = if state.permissions.review_calls {
-        slots
-            .iter()
-            .filter_map(|slot| match slot {
-                ToolCallSlot::Running(call) => resolve_call_policy(&state.template, call)
-                    .ok()
-                    .map(|resolved| resolved.into_executable(call)),
-                _ => None,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let review: Vec<ExecutableToolCall> =
+        if state.permissions.review_calls {
+            slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    ToolCallSlot::Running(call) => resolve_call_policy(&state.template, call)
+                        .ok()
+                        .map(|resolved| {
+                            resolved.into_executable(
+                                call,
+                                state.permissions.effective_mode() == PermissionMode::Plan,
+                            )
+                        }),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
     if !review.is_empty() {
         if let Some(turn) = state.active_turn.as_mut() {
             turn.activity_generation += 1;
@@ -2024,6 +2066,7 @@ fn decide_tool_calls(
         let turn = state.active_turn.as_ref().unwrap();
         (turn.turn_id.clone(), turn.tainted)
     };
+    let plan_mode = state.permissions.effective_mode() == PermissionMode::Plan;
     let mut slots = Vec::with_capacity(pending.len());
     let mut to_execute = Vec::new();
     let mut effects = Vec::new();
@@ -2089,6 +2132,20 @@ fn decide_tool_calls(
                 }));
                 continue;
             }
+            Decision::PlanRefused => {
+                let len = PLAN_MODE_REFUSAL.len();
+                slots.push(ToolCallSlot::Settled(ToolCallResult {
+                    details: None,
+                    call_id: call.call_id,
+                    tool_name: call.tool_name,
+                    content: json!({ "error": PLAN_MODE_REFUSAL }),
+                    is_error: true,
+                    trust: TrustLevel::Trusted,
+                    denial_source: Some(DenialSource::Policy),
+                    raw_byte_len: len,
+                }));
+                continue;
+            }
             Decision::Run => {}
             Decision::RunApproved => call.approved = true,
             Decision::Ask => {
@@ -2122,7 +2179,7 @@ fn decide_tool_calls(
             call_id: call.call_id.clone(),
             tool_name: resolved.name.clone(),
         }));
-        to_execute.push(resolved.into_executable(&call));
+        to_execute.push(resolved.into_executable(&call, plan_mode));
         slots.push(ToolCallSlot::Running(call));
     }
 
@@ -3032,6 +3089,7 @@ fn resume_suspended(
     let mut turn = TurnState::from_snapshot(&snapshot);
     turn.start_clock(now_ms);
     let mut resume_call: Option<ExecutableToolCall> = None;
+    let plan_mode = state.permissions.effective_mode() == PermissionMode::Plan;
 
     if let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase {
         for slot in slots.iter_mut() {
@@ -3044,7 +3102,8 @@ fn resume_suspended(
                         approved_call.approved = true;
                         match resolve_call_policy(&state.template, &approved_call) {
                             Ok(resolved) => {
-                                resume_call = Some(resolved.into_executable(&approved_call));
+                                resume_call =
+                                    Some(resolved.into_executable(&approved_call, plan_mode));
                                 *slot = ToolCallSlot::Running(approved_call);
                             }
                             Err(msg) => *slot = bridge_error_slot(approved_call, msg),
@@ -3066,7 +3125,8 @@ fn resume_suspended(
                         edited_call.reviewed_args = None;
                         match resolve_call_policy(&state.template, &edited_call) {
                             Ok(resolved) => {
-                                resume_call = Some(resolved.into_executable(&edited_call));
+                                resume_call =
+                                    Some(resolved.into_executable(&edited_call, plan_mode));
                                 *slot = ToolCallSlot::Running(edited_call);
                             }
                             Err(msg) => *slot = bridge_error_slot(edited_call, msg),
@@ -3959,8 +4019,9 @@ struct ResolvedCallPolicy {
 }
 
 impl ResolvedCallPolicy {
-    fn into_executable(self, call: &PendingToolCall) -> ExecutableToolCall {
+    fn into_executable(self, call: &PendingToolCall, plan_mode: bool) -> ExecutableToolCall {
         ExecutableToolCall {
+            plan_mode,
             call_id: call.call_id.clone(),
             tool_name: self.name,
             args: self.args,

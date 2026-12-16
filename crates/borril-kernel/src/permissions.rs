@@ -13,6 +13,7 @@ pub enum PermissionMode {
     #[default]
     Auto,
     Ask,
+    Plan,
 }
 
 impl PermissionMode {
@@ -21,6 +22,7 @@ impl PermissionMode {
             Self::AllowAll => 0,
             Self::Auto => 1,
             Self::Ask => 2,
+            Self::Plan => 3,
         }
     }
 
@@ -58,6 +60,8 @@ pub struct PermissionSettings {
     pub subjects: BTreeMap<String, RuleSubject>,
     #[serde(default)]
     pub home: Option<String>,
+    #[serde(default)]
+    pub plan_safe: BTreeSet<String>,
 }
 
 impl PermissionSettings {
@@ -106,7 +110,10 @@ pub enum Decision {
     Judge,
     Ask,
     Deny(PermissionRule),
+    PlanRefused,
 }
+
+pub const PLAN_MODE_REFUSAL: &str = "Not run: plan mode is on, and this call could change files or other state. Describe the change in your plan instead.";
 
 impl Decision {
     pub fn denial_message(rule: &PermissionRule) -> String {
@@ -125,6 +132,15 @@ pub fn decide(
     let verdict = settings.rule_verdict(tool_name, args);
     if let RuleVerdict::Deny(rule) = verdict {
         return Decision::Deny(rule);
+    }
+    if settings.effective_mode() == PermissionMode::Plan && mutating {
+        if !settings.plan_safe.contains(tool_name) {
+            return Decision::PlanRefused;
+        }
+        return match verdict {
+            RuleVerdict::Ask if !approved => Decision::Ask,
+            _ => Decision::Run,
+        };
     }
     if approved {
         return Decision::RunApproved;
@@ -162,7 +178,7 @@ pub fn decide(
         PermissionMode::AllowAll => Decision::RunApproved,
         _ if policy == Permission::Ask => Decision::Ask,
         PermissionMode::Auto => Decision::Judge,
-        PermissionMode::Ask => Decision::Ask,
+        PermissionMode::Ask | PermissionMode::Plan => Decision::Ask,
     }
 }
 

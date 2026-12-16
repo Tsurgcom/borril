@@ -103,6 +103,10 @@ pub struct ToolCx {
     /// yes; it should remember what it asked about, because an approval given before the
     /// call ran sets this too.
     pub approved: bool,
+    /// Whether the call runs in plan mode. A tool declared with
+    /// [`FnTool::runs_in_plan_mode`](crate::FnTool::runs_in_plan_mode) must then change
+    /// nothing, or suspend to ask a person first.
+    pub plan_mode: bool,
 }
 
 impl ToolCx {
@@ -420,6 +424,13 @@ pub trait Tool: Send + Sync + 'static {
         false
     }
 
+    /// Returns whether the tool keeps plan mode's promise itself: with
+    /// [`ToolCx::plan_mode`] set it changes nothing, or suspends to ask a person first. Plan
+    /// mode refuses the calls of mutating tools that return `false`.
+    fn runs_in_plan_mode(&self) -> bool {
+        false
+    }
+
     /// Returns the argument that permission rule patterns match, or `None` when rules on the
     /// tool can only name the tool.
     fn rule_subject(&self) -> Option<RuleSubject> {
@@ -475,6 +486,10 @@ impl<T: Tool> Tool for Arc<T> {
         self.as_ref().speculative_safe()
     }
 
+    fn runs_in_plan_mode(&self) -> bool {
+        self.as_ref().runs_in_plan_mode()
+    }
+
     fn rule_subject(&self) -> Option<RuleSubject> {
         self.as_ref().rule_subject()
     }
@@ -524,6 +539,7 @@ pub struct ToolRegistrationMeta {
     pub spec: Option<ToolSpec>,
     pub permission: Permission,
     pub speculative_safe: bool,
+    pub runs_in_plan_mode: bool,
     pub rule_subject: Option<RuleSubject>,
 }
 
@@ -533,6 +549,7 @@ impl Default for ToolRegistrationMeta {
             spec: None,
             permission: Permission::Allow,
             speculative_safe: false,
+            runs_in_plan_mode: false,
             rule_subject: None,
         }
     }
@@ -636,6 +653,7 @@ impl<T: Tool> TypedToolAdapter<T> {
             spec: Some(self.spec()),
             permission: self.tool.permission(),
             speculative_safe: self.tool.speculative_safe(),
+            runs_in_plan_mode: self.tool.runs_in_plan_mode(),
             rule_subject: self.tool.rule_subject(),
         }
     }
@@ -704,6 +722,7 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
                     .unwrap_or_default(),
             ),
             approved,
+            plan_mode: ctx.plan_mode,
         };
 
         let res = self.tool.call(typed_args, cx).await;

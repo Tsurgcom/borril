@@ -1680,6 +1680,13 @@ async fn permission_modes_are_stored_and_cleared<B: ConformanceBackend>(
     let inspected = store.inspect_instance(&id).await.unwrap().unwrap();
     assert_eq!(inspected.permission_mode, Some(PermissionMode::AllowAll));
     store
+        .set_instance_permission_mode(&id, Some(PermissionMode::Plan), 5)
+        .await
+        .unwrap();
+    let store = restart(backend, store, location).await;
+    let inspected = store.inspect_instance(&id).await.unwrap().unwrap();
+    assert_eq!(inspected.permission_mode, Some(PermissionMode::Plan));
+    store
         .set_instance_permission_mode(&id, None, 5)
         .await
         .unwrap();

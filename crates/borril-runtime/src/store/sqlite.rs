@@ -1814,7 +1814,7 @@ pub(super) fn model_override_text(model: Option<&ModelRef>) -> Option<String> {
 }
 
 pub(super) fn parse_permission_mode(raw: &str) -> Option<PermissionMode> {
-    serde_json::from_value(Value::String(raw.to_string())).ok()
+    Some(serde_json::from_value(Value::String(raw.to_string())).unwrap_or(PermissionMode::Ask))
 }
 
 pub(super) fn permission_mode_text(mode: PermissionMode) -> String {
@@ -5061,6 +5061,39 @@ mod tests {
             timestamp_ms: ts,
             preamble: Vec::new(),
             provenance: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_stored_permission_mode_reads_as_ask_never_as_the_template_mode() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("assistant", "ada");
+        store
+            .set_instance_permission_mode(&id, Some(PermissionMode::Plan), 1)
+            .await
+            .unwrap();
+        let inspected = store.inspect_instance(&id).await.unwrap().unwrap();
+        assert_eq!(inspected.permission_mode, Some(PermissionMode::Plan));
+        for stored in ["read_only_v2", ""] {
+            let stored = stored.to_string();
+            store
+                .run_blocking(move |conn| {
+                    conn.execute("UPDATE instances SET permission_mode = ?1", [stored])
+                        .map_err(map_sql_err)
+                })
+                .await
+                .unwrap();
+            let inspected = store.inspect_instance(&id).await.unwrap().unwrap();
+            assert_eq!(inspected.permission_mode, Some(PermissionMode::Ask));
+            let lease = store
+                .claim_and_hydrate(&id, "boot", 30_000, 2)
+                .await
+                .unwrap();
+            assert_eq!(lease.permission_mode, Some(PermissionMode::Ask));
+            store
+                .release_lease_fenced(&id, lease.fence, "hibernated", 3)
+                .await
+                .unwrap();
         }
     }
 

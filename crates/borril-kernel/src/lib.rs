@@ -35,8 +35,8 @@ pub use guardrails::{
 };
 pub use limit::{Limit, LimitValue};
 pub use permissions::{
-    Decision, InputOrigin, JudgeDecision, JudgeRequest, JudgeVerdict, Permission, PermissionMode,
-    PermissionSettings, Provenance, decide,
+    Decision, InputOrigin, JudgeDecision, JudgeRequest, JudgeVerdict, PLAN_MODE_REFUSAL,
+    Permission, PermissionMode, PermissionSettings, Provenance, decide,
 };
 pub use rewind::{HeadMoveRefusal, HeadMoveReport, UndoneSideEffect};
 pub use rules::{
@@ -49,7 +49,8 @@ pub use state::{
     TurnPhase, TurnState, apply_host_truth_diff,
 };
 pub use step::{
-    BUDGET_EXHAUSTED_CLOSING, JUDGE_INTERACTION_KIND, WRAP_UP_NOTICE, WRAP_UP_WARNING_NOTICE, step,
+    BUDGET_EXHAUSTED_CLOSING, JUDGE_INTERACTION_KIND, PLAN_MODE_OFF_NOTICE, PLAN_MODE_ON_NOTICE,
+    WRAP_UP_NOTICE, WRAP_UP_WARNING_NOTICE, step,
 };
 pub use time::{
     ActiveHours, ClockTime, DEFAULT_PROACTIVE_MAX_PER_DAY, MIN_PROACTIVE_INTERVAL,

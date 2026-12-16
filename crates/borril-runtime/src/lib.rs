@@ -16,6 +16,7 @@ mod judge;
 pub mod mcp;
 pub mod models;
 pub mod permissions;
+pub mod plan;
 pub mod plugin;
 mod policy;
 pub mod prelude;
@@ -46,9 +47,9 @@ pub use actor::{
 pub use agent_def::{AgentDef, DEFAULT_PORT_ID};
 pub use borril_kernel::{
     ActiveHours, ClockTime, HeadMoveRefusal, HeadMoveReport, HostNotice, JudgeDecision,
-    JudgeVerdict, Limit, MAX_HOST_NOTICE_BYTES, MAX_TOOL_DETAILS_BYTES, PermissionMode,
-    PermissionRule, ProactiveSettings, RuleAction, RuleScope, RuleSubject, ScopedRule,
-    TimeSettings, ToolDetail, UndoneSideEffect,
+    JudgeVerdict, Limit, MAX_HOST_NOTICE_BYTES, MAX_TOOL_DETAILS_BYTES, PLAN_MODE_OFF_NOTICE,
+    PLAN_MODE_ON_NOTICE, PLAN_MODE_REFUSAL, PermissionMode, PermissionRule, ProactiveSettings,
+    RuleAction, RuleScope, RuleSubject, ScopedRule, TimeSettings, ToolDetail, UndoneSideEffect,
 };
 pub use builder::RuntimeBuilder;
 pub use checkpoints::{
@@ -77,6 +78,7 @@ pub use hooks::{
 pub use mcp::{McpClient, McpError, McpServerConfig, McpToolPolicy, McpTransport};
 pub use models::{AllowedModel, ModelStatus, ModelSwitch};
 pub use permissions::TemplatePermissions;
+pub use plan::{MAX_PLAN_BYTES, PLAN_APPROVAL_KIND, PROPOSE_PLAN_TOOL};
 pub use plugin::{Plugin, PluginInfo, PluginRegistrar};
 pub use proactive::{
     MAX_PROACTIVE_CONTEXT_CHARS, PROACTIVE_CHECK_MAX_OUTPUT_TOKENS, ProactiveEvent,

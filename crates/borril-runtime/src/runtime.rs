@@ -106,6 +106,7 @@ pub(crate) const RESERVED_TOOL_NAMES: &[&str] = &[
     crate::subagent::LIST_SUBAGENTS_TOOL,
     crate::subagent::RESUME_SUBAGENT_TOOL,
     crate::subagent::DISCARD_SUBAGENT_TOOL,
+    crate::plan::PROPOSE_PLAN_TOOL,
 ];
 
 pub(crate) struct TemplateEntry {
@@ -1998,6 +1999,17 @@ impl BorrilRuntime {
             }
         }
 
+        if template
+            .tools
+            .iter()
+            .any(|t| t.name == crate::plan::PROPOSE_PLAN_TOOL)
+        {
+            builtins.insert(
+                crate::plan::PROPOSE_PLAN_TOOL.into(),
+                Arc::new(crate::plan::ProposePlanHandler),
+            );
+        }
+
         let resource_paths: HashMap<String, Vec<String>> = skill_resources
             .iter()
             .map(|(id, files)| (id.clone(), files.keys().cloned().collect()))
@@ -2611,6 +2623,7 @@ impl BorrilRuntime {
         instance_id: &InstanceId,
         interaction_id: impl Into<String>,
         decision: ResumeDecision,
+        plan_exit: Option<Option<PermissionMode>>,
     ) -> Result<(String, AgentEventSubscription), RuntimeError> {
         let interaction_id = interaction_id.into();
         let proxy_key = (instance_id.canonical(), interaction_id.clone());
@@ -2651,6 +2664,8 @@ impl BorrilRuntime {
                 interaction_id,
             });
         }
+        self.settle_plan_approval(instance_id, &info, &decision, plan_exit)
+            .await?;
 
         let (tx, guard, _live, agent_events) = self
             .inner
@@ -3050,7 +3065,92 @@ impl BorrilRuntime {
         interaction_id: impl Into<String>,
         decision: ResumeDecision,
     ) -> Result<ResumeHandle, RuntimeError> {
-        let interaction_id = interaction_id.into();
+        self.resume_inner(instance_id, interaction_id.into(), decision, None)
+            .await
+    }
+
+    /// Approves a plan the model presented with `propose_plan`, ends plan mode and lets the
+    /// turn go on.
+    ///
+    /// The session moves to `mode`, or with `None` follows its template again, or `ask` when
+    /// the template's own mode is plan. Only a host or a person can end plan mode this way;
+    /// the model can't. An ordinary approval of the plan does the same as `None`, and a
+    /// rejection keeps plan mode and gives the model the reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::InvalidResume`] when the session is not waiting on that plan
+    /// approval, [`RuntimeError::Validation`] when `mode` is plan, or `allow_all` in
+    /// production without confirmation, and the errors of
+    /// [`set_permission_mode`](Self::set_permission_mode).
+    pub async fn approve_plan(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: impl Into<String>,
+        mode: Option<PermissionMode>,
+    ) -> Result<ResumeHandle, RuntimeError> {
+        if mode == Some(PermissionMode::Plan) {
+            return Err(RuntimeError::Validation(
+                "approving a plan leaves plan mode; choose another mode".into(),
+            ));
+        }
+        self.resume_inner(
+            instance_id,
+            interaction_id.into(),
+            ResumeDecision::Approve,
+            Some(mode),
+        )
+        .await
+    }
+
+    async fn settle_plan_approval(
+        &self,
+        instance_id: &InstanceId,
+        info: &crate::store::InstanceInspection,
+        decision: &ResumeDecision,
+        plan_exit: Option<Option<PermissionMode>>,
+    ) -> Result<(), RuntimeError> {
+        let Some(interaction) = info.suspended_interaction.as_ref() else {
+            return Ok(());
+        };
+        let plan_approval = interaction.kind == crate::plan::PLAN_APPROVAL_KIND;
+        if plan_exit.is_some() && !plan_approval {
+            return Err(RuntimeError::InvalidResume {
+                instance_id: instance_id.canonical(),
+                interaction_id: interaction.interaction_id.clone(),
+            });
+        }
+        if plan_approval && !matches!(decision, ResumeDecision::Reject { .. }) {
+            self.leave_plan_mode(instance_id, plan_exit.flatten())
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn leave_plan_mode(
+        &self,
+        instance_id: &InstanceId,
+        mode: Option<PermissionMode>,
+    ) -> Result<(), RuntimeError> {
+        let mode = match mode {
+            Some(mode) => Some(mode),
+            None if self.template_permission_mode(&instance_id.template_id)
+                == PermissionMode::Plan =>
+            {
+                Some(PermissionMode::Ask)
+            }
+            None => None,
+        };
+        self.set_permission_mode(instance_id, mode).await
+    }
+
+    async fn resume_inner(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: String,
+        decision: ResumeDecision,
+        plan_exit: Option<Option<PermissionMode>>,
+    ) -> Result<ResumeHandle, RuntimeError> {
         let proxy_key = (instance_id.canonical(), interaction_id.clone());
 
         let proxied_entry = {
@@ -3092,6 +3192,8 @@ impl BorrilRuntime {
                 interaction_id,
             });
         }
+        self.settle_plan_approval(instance_id, &info, &decision, plan_exit)
+            .await?;
 
         let iid_clone = interaction_id.clone();
         let events = self
@@ -3555,6 +3657,7 @@ mod snapshot_tests {
 
         assert_eq!(policies.permission("act"), Permission::Ask);
         let ctx = ActorContext {
+            plan_mode: false,
             template_generation: 0,
             instance_id: InstanceId::new("t", "k"),
             root_instance_id: InstanceId::new("t", "k"),

@@ -2076,6 +2076,7 @@ async fn m8_subagent_fanout_cap_and_hitl_proxy_timeout() {
         .unwrap();
 
     let parent_ctx = ActorContext {
+        plan_mode: false,
         template_generation: 0,
         instance_id: InstanceId::new("parent", "root-1"),
         root_instance_id: InstanceId::new("parent", "root-1"),
@@ -2583,6 +2584,7 @@ async fn c3_and_m9_virtual_time_tool_timeout_and_cancel_scope_tree_vs_turn() {
 
     let root_id = InstanceId::new("root", "scope-test");
     let parent_ctx = ActorContext {
+        plan_mode: false,
         template_generation: 0,
         instance_id: root_id.clone(),
         root_instance_id: root_id.clone(),

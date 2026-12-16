@@ -1167,3 +1167,163 @@ fn a_chat_allow_rule_does_not_carry_a_tainted_call_past_the_judge() {
     let effects = persist_suspension(&mut state, &effects);
     assert_eq!(judge_request(&effects).tool_name, "send_email");
 }
+
+fn plan_notices(state: &InstanceState) -> Vec<bool> {
+    state
+        .frame
+        .entries()
+        .iter()
+        .filter_map(|e| match &e.kind {
+            FrameEntryKind::SystemNotice { text } if text == PLAN_MODE_ON_NOTICE => Some(true),
+            FrameEntryKind::SystemNotice { text } if text == PLAN_MODE_OFF_NOTICE => Some(false),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn plan_mode_refuses_mutating_calls_whatever_allows_them() {
+    for policy in [
+        Permission::Allow,
+        Permission::AskIfMutating,
+        Permission::Ask,
+    ] {
+        for scope in [RuleScope::Conversation, RuleScope::Developer] {
+            let mut settings = PermissionSettings {
+                mode: PermissionMode::Plan,
+                judge_available: true,
+                ..Default::default()
+            };
+            settings.tools.insert("t".into(), policy);
+            settings.rules.push(ScopedRule {
+                scope,
+                rule: "t".parse().unwrap(),
+            });
+            settings.session_grants.insert("t".into());
+            for tainted in [false, true] {
+                for approved in [false, true] {
+                    assert_eq!(
+                        decide(&settings, "t", &Value::Null, true, tainted, approved),
+                        Decision::PlanRefused,
+                        "{policy:?} {scope:?} tainted={tainted} approved={approved}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_deny_rule_still_wins_in_plan_mode() {
+    let mut settings = PermissionSettings {
+        mode: PermissionMode::Plan,
+        ..Default::default()
+    };
+    settings.rules.push(ScopedRule {
+        scope: RuleScope::Conversation,
+        rule: "t=deny".parse().unwrap(),
+    });
+    for mutating in [false, true] {
+        assert!(matches!(
+            decide(&settings, "t", &Value::Null, mutating, false, false),
+            Decision::Deny(_)
+        ));
+    }
+    settings.plan_safe.insert("t".into());
+    assert!(matches!(
+        decide(&settings, "t", &Value::Null, true, false, true),
+        Decision::Deny(_)
+    ));
+}
+
+#[test]
+fn plan_mode_reads_like_ask_and_never_approves_a_plan_safe_tool_by_rule() {
+    use Permission::{Allow, Ask, AskIfMutating};
+    let mut settings = PermissionSettings {
+        mode: PermissionMode::Plan,
+        judge_available: true,
+        ..Default::default()
+    };
+    for (policy, want) in [
+        (Allow, Decision::Run),
+        (AskIfMutating, Decision::Run),
+        (Ask, Decision::Ask),
+    ] {
+        settings.tools.insert("read".into(), policy);
+        assert_eq!(
+            decide(&settings, "read", &Value::Null, false, true, false),
+            want
+        );
+    }
+
+    settings.plan_safe.insert("bash".into());
+    settings.tools.insert("bash".into(), AskIfMutating);
+    assert_eq!(
+        decide(&settings, "bash", &Value::Null, true, true, false),
+        Decision::Run
+    );
+    settings.session_grants.insert("bash".into());
+    settings.rules.push(ScopedRule {
+        scope: RuleScope::Developer,
+        rule: "bash".parse().unwrap(),
+    });
+    assert_eq!(
+        decide(&settings, "bash", &Value::Null, true, false, false),
+        Decision::Run,
+        "an allow rule or a grant never marks a plan-mode call approved"
+    );
+    settings.rules = vec![ScopedRule {
+        scope: RuleScope::Conversation,
+        rule: "bash=ask".parse().unwrap(),
+    }];
+    assert_eq!(
+        decide(&settings, "bash", &Value::Null, true, false, false),
+        Decision::Ask
+    );
+    assert_eq!(
+        decide(&settings, "bash", &Value::Null, true, false, true),
+        Decision::Run
+    );
+}
+
+#[test]
+fn plan_mode_is_the_strictest_mode() {
+    use PermissionMode::*;
+    for other in [AllowAll, Auto, Ask, Plan] {
+        assert_eq!(Plan.stricter(other), Plan);
+        assert_eq!(other.stricter(Plan), Plan);
+    }
+    assert_eq!(serde_json::to_value(Plan).unwrap(), json!("plan"));
+}
+
+#[test]
+fn a_refused_call_settles_as_an_error_and_the_model_hears_when_plan_mode_starts_and_ends() {
+    let mut state = instance(PermissionMode::Plan, true);
+    state.permissions.plan_safe.insert("send_email".into());
+    let request = start(&mut state, "t0", "plan the change");
+    assert_eq!(plan_notices(&state), vec![true]);
+
+    let effects = call_tools(
+        &mut state,
+        request,
+        &[("w1", "write_note"), ("s1", "send_email"), ("l1", "lookup")],
+    );
+    let ran = executed(&effects);
+    let names: Vec<&str> = ran.iter().map(|c| c.tool_name.as_str()).collect();
+    assert_eq!(names, vec!["send_email", "lookup"]);
+    assert!(ran.iter().all(|c| c.plan_mode && !c.approved));
+    finish(&mut state, "s1", ok(json!("ok"), TrustLevel::Trusted));
+    let effects = finish(&mut state, "l1", ok(json!("ok"), TrustLevel::Trusted));
+    let refused = last_tool_result(&state, "w1");
+    assert!(refused.is_error);
+    assert_eq!(refused.content["error"], PLAN_MODE_REFUSAL);
+    let request = model_request(&effects);
+    assert_eq!(plan_notices(&state), vec![true], "told once per change");
+
+    state.permissions.mode = PermissionMode::Ask;
+    let effects = call_tools(&mut state, request, &[("l2", "lookup")]);
+    assert!(executed(&effects).iter().all(|c| !c.plan_mode));
+    let effects = finish(&mut state, "l2", ok(json!("ok"), TrustLevel::Trusted));
+    model_request(&effects);
+    assert_eq!(plan_notices(&state), vec![true, false]);
+}

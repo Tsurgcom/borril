@@ -25,6 +25,7 @@ pub struct FnTool<A> {
     permission: Permission,
     deferred: bool,
     speculative_safe: bool,
+    runs_in_plan_mode: bool,
     rule_subject: Option<RuleSubject>,
     timeout: Option<std::time::Duration>,
     handler: Handler<A>,
@@ -40,6 +41,7 @@ impl<A> Clone for FnTool<A> {
             permission: self.permission,
             deferred: self.deferred,
             speculative_safe: self.speculative_safe,
+            runs_in_plan_mode: self.runs_in_plan_mode,
             rule_subject: self.rule_subject.clone(),
             timeout: self.timeout,
             handler: self.handler.clone(),
@@ -175,6 +177,7 @@ where
         permission: Permission::Allow,
         deferred: false,
         speculative_safe: false,
+        runs_in_plan_mode: false,
         rule_subject: None,
         timeout: None,
         handler,
@@ -241,6 +244,19 @@ impl<A> FnTool<A> {
         self
     }
 
+    /// Declares that the tool keeps plan mode's promise itself, so plan mode runs its calls
+    /// instead of refusing them.
+    ///
+    /// When [`ToolCx::plan_mode`](crate::ToolCx::plan_mode) is set, the tool must change
+    /// nothing, or suspend with [`ToolError::suspend`](crate::ToolError::suspend) to ask a
+    /// person first. In plan mode, allow rules and session grants never approve its calls, so
+    /// [`ToolCx::approved`](crate::ToolCx::approved) is set only by a person's or the host's
+    /// answer. Only mutating tools need it: read-only tools run in plan mode anyway.
+    pub fn runs_in_plan_mode(mut self) -> Self {
+        self.runs_in_plan_mode = true;
+        self
+    }
+
     /// Declares the argument that permission rule patterns match, such as the path in
     /// `edit(src/**)` or the command in `bash(git status*)`.
     pub fn rule_subject(mut self, subject: RuleSubject) -> Self {
@@ -290,6 +306,10 @@ where
 
     fn speculative_safe(&self) -> bool {
         self.speculative_safe
+    }
+
+    fn runs_in_plan_mode(&self) -> bool {
+        self.runs_in_plan_mode
     }
 
     fn rule_subject(&self) -> Option<RuleSubject> {

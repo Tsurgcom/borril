@@ -1346,6 +1346,7 @@ async fn run_single_tool_call(
     let started = Instant::now();
     let start_ns = now_unix_nano();
     call_ctx.tool_call_id = Some(call.call_id.clone());
+    call_ctx.plan_mode = call.plan_mode;
     let item_id = format!("tool_{}", call.call_id);
 
     let redacted_initial_args = hygiene.redact_value(call.args.clone());

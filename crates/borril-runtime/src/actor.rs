@@ -664,7 +664,20 @@ async fn refresh_tool_policies(
         .is_none_or(|(seen, _)| *seen != generation)
     {
         step_tools(state, handles, exec).await;
+        return;
     }
+    let own = *handles
+        .permission_mode
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    state.permissions.mode = match own {
+        Some(mode) => mode,
+        None => handles
+            .runtime
+            .upgrade()
+            .map(|rt| rt.template_permissions(&state.template.id).mode)
+            .unwrap_or(state.permissions.mode),
+    };
 }
 
 async fn refresh_permissions(
@@ -713,6 +726,7 @@ async fn refresh_permissions(
             .map(|(name, subject)| (name.clone(), subject.clone()))
             .collect(),
         home: crate::permissions::home_dir(),
+        plan_safe: policies.plan_safe.iter().cloned().collect(),
     };
 }
 
@@ -729,7 +743,9 @@ pub(crate) fn recheck_permissions(
 ) {
     let mut run = Vec::with_capacity(calls.len());
     let mut refused = Vec::new();
-    for call in calls {
+    let plan_mode = settings.effective_mode() == borril_kernel::PermissionMode::Plan;
+    for mut call in calls {
+        call.plan_mode = plan_mode;
         let decision = borril_kernel::decide(
             settings,
             &call.tool_name,
@@ -742,6 +758,9 @@ pub(crate) fn recheck_permissions(
             borril_kernel::Decision::Run | borril_kernel::Decision::RunApproved => run.push(call),
             borril_kernel::Decision::Deny(rule) => {
                 refused.push((call.call_id, borril_kernel::Decision::denial_message(&rule)))
+            }
+            borril_kernel::Decision::PlanRefused => {
+                refused.push((call.call_id, borril_kernel::PLAN_MODE_REFUSAL.into()))
             }
             _ => refused.push((call.call_id, PERMISSION_CHANGED.into())),
         }
@@ -2095,6 +2114,7 @@ async fn start_mailbox_turn(
         state.tree_budget = fresh_turn_tree_budget(&state.template);
     }
     let zone = inbound_zone(state, handles, item.envelope.timestamp_ms);
+    refresh_tool_policies(state, handles, exec).await;
     let effects = borril_kernel::step(
         state,
         KernelEvent::MailboxPop {
@@ -2144,6 +2164,7 @@ async fn handle_actor_command(
     cleanup: &mut ResidentPanicCleanup,
     cmd_rx: &mut mpsc::Receiver<ActorCommand>,
 ) -> bool {
+    refresh_tool_policies(state, handles, exec).await;
     match cmd {
         ActorCommand::MailboxWake { .. } => {
             if state.active_turn.is_none()
@@ -4075,6 +4096,7 @@ async fn drive_effects(
                     .map(|t| t.step_index)
                     .unwrap_or(0);
                 let ctx = ActorContext {
+                    plan_mode: false,
                     template_generation: handles.template.generation,
                     instance_id: state.id.clone(),
                     root_instance_id: state.id.clone(),
@@ -4158,6 +4180,7 @@ async fn drive_effects(
                     .or_else(|| handles.gates.get(&port_id))
                     .cloned();
                 let ctx = ActorContext {
+                    plan_mode: false,
                     template_generation: handles.template.generation,
                     instance_id: state.id.clone(),
                     root_instance_id: state.id.clone(),
@@ -5103,6 +5126,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                             .insert(call_id.clone())
                     {
                         let spec_ctx = ActorContext {
+                            plan_mode: false,
                             template_generation,
                             instance_id: instance_id.clone(),
                             root_instance_id: root_instance_id.clone(),

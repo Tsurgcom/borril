@@ -17,4 +17,7 @@ pub struct ActorContext {
     ///
     /// See [`BorrilRuntime::template_generation`](crate::BorrilRuntime::template_generation).
     pub template_generation: u64,
+    /// Whether the call runs in plan mode, where a tool declared with
+    /// [`FnTool::runs_in_plan_mode`](crate::FnTool::runs_in_plan_mode) must change nothing.
+    pub plan_mode: bool,
 }

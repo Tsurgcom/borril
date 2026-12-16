@@ -9,6 +9,7 @@ use std::sync::Arc;
 pub(crate) struct PinnedTool {
     pub(crate) permission: Permission,
     pub(crate) speculative_safe: bool,
+    pub(crate) runs_in_plan_mode: bool,
     pub(crate) rule_subject: Option<RuleSubject>,
 }
 
@@ -21,12 +22,14 @@ pub(crate) fn pin_tools(entry: &TemplateEntry, globals: &GlobalTools) -> PinnedT
             PinnedTool {
                 permission: m.permission,
                 speculative_safe: m.speculative_safe,
+                runs_in_plan_mode: m.runs_in_plan_mode,
                 rule_subject: m.rule_subject.clone(),
             }
         } else if let Some(m) = globals.meta.get(&spec.name) {
             PinnedTool {
                 permission: m.permission,
                 speculative_safe: m.speculative_safe,
+                runs_in_plan_mode: m.runs_in_plan_mode,
                 rule_subject: m.rule_subject.clone(),
             }
         } else {
@@ -41,6 +44,7 @@ pub(crate) struct ToolPolicies {
     pub(crate) template: Arc<TemplateSpec>,
     pub(crate) permissions: HashMap<String, Permission>,
     pub(crate) speculative_safe: HashSet<String>,
+    pub(crate) plan_safe: HashSet<String>,
     pub(crate) schema_conflicts: HashMap<String, String>,
     pub(crate) identities: HashMap<String, String>,
     pub(crate) subjects: HashMap<String, RuleSubject>,
@@ -127,18 +131,33 @@ pub(crate) fn tool_policies(
     let mut changed = false;
     let mut permissions = HashMap::new();
     let mut speculative_safe = HashSet::new();
+    let mut plan_safe = HashSet::new();
     let mut schema_conflicts = HashMap::new();
     let mut identities = HashMap::new();
     let mut subjects = HashMap::new();
     for spec in &base.tools {
         let mut effective = spec.clone();
-        let (mut permission, mut safe, mut subject) = pinned
+        let builtin = !pinned.contains_key(&spec.name) && !globals.meta.contains_key(&spec.name);
+        let (mut permission, mut safe, mut in_plan, mut subject) = pinned
             .get(&spec.name)
-            .map(|p| (p.permission, p.speculative_safe, p.rule_subject.clone()))
-            .unwrap_or((Permission::Allow, false, None));
+            .map(|p| {
+                (
+                    p.permission,
+                    p.speculative_safe,
+                    p.runs_in_plan_mode,
+                    p.rule_subject.clone(),
+                )
+            })
+            .unwrap_or((
+                Permission::Allow,
+                false,
+                builtin && crate::subagent::PLAN_SAFE_TOOLS.contains(&spec.name.as_str()),
+                None,
+            ));
         if let Some(global) = globals.meta.get(&spec.name) {
             permission = stricter_permission(permission, global.permission);
             safe &= global.speculative_safe;
+            in_plan &= global.runs_in_plan_mode;
             if subject.is_none() {
                 subject.clone_from(&global.rule_subject);
             }
@@ -162,6 +181,7 @@ pub(crate) fn tool_policies(
             if let Some(newer) = entry.plugin_tool_meta.get(&spec.name) {
                 permission = stricter_permission(permission, newer.permission);
                 safe &= newer.speculative_safe;
+                in_plan &= newer.runs_in_plan_mode;
                 if subject.is_none() {
                     subject.clone_from(&newer.rule_subject);
                 }
@@ -169,6 +189,9 @@ pub(crate) fn tool_policies(
         }
         if safe && !schema_conflicts.contains_key(&spec.name) {
             speculative_safe.insert(spec.name.clone());
+        }
+        if in_plan {
+            plan_safe.insert(spec.name.clone());
         }
         if permission != Permission::Allow {
             permissions.insert(spec.name.clone(), permission);
@@ -194,6 +217,7 @@ pub(crate) fn tool_policies(
         template,
         permissions,
         speculative_safe,
+        plan_safe,
         schema_conflicts,
         identities,
         subjects,
