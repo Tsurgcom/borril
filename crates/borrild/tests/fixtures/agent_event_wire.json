@@ -1,0 +1,245 @@
+{
+  "compaction": {
+    "degraded": false,
+    "new_checkpoint_seq": 7,
+    "reason": "manual",
+    "summary_chars": 120,
+    "turn_id": "t1",
+    "type": "compaction"
+  },
+  "compaction_failed": {
+    "detail": "declined",
+    "reason": "idle",
+    "turn_id": "",
+    "type": "compaction_failed"
+  },
+  "compaction_started": {
+    "reason": "threshold",
+    "turn_id": "t1",
+    "type": "compaction_started"
+  },
+  "gap": {
+    "channel": "events",
+    "missed": 3,
+    "type": "gap"
+  },
+  "interaction_answered": {
+    "approved": true,
+    "by": "left terminal",
+    "interaction_id": "i1",
+    "turn_id": "t1",
+    "type": "interaction_answered"
+  },
+  "message_delta": {
+    "delta": "Hel",
+    "item_id": "m1",
+    "stream_gen": 0,
+    "turn_id": "t1",
+    "type": "message_delta"
+  },
+  "message_end": {
+    "item_id": "m1",
+    "stream_gen": 0,
+    "text": "Hello",
+    "turn_id": "t1",
+    "type": "message_end"
+  },
+  "message_start": {
+    "item_id": "m1",
+    "stream_gen": 0,
+    "turn_id": "t1",
+    "type": "message_start"
+  },
+  "permission_mode_changed": {
+    "mode": "plan",
+    "type": "permission_mode_changed"
+  },
+  "reasoning_delta": {
+    "delta": "Think",
+    "item_id": "r1",
+    "stream_gen": 0,
+    "turn_id": "t1",
+    "type": "reasoning_delta"
+  },
+  "retrying": {
+    "attempt": 1,
+    "delay_ms": 500,
+    "reason": "overloaded",
+    "turn_id": "t1",
+    "type": "retrying"
+  },
+  "stream_reset": {
+    "reason": "retry",
+    "stream_gen": 1,
+    "turn_id": "t1",
+    "type": "stream_reset"
+  },
+  "subagent_progress": {
+    "status": "running",
+    "subagent_id": "s1",
+    "turn_id": "t1",
+    "type": "subagent_progress"
+  },
+  "suspended": {
+    "interaction": {
+      "interaction_id": "i1",
+      "kind": "approval",
+      "on_steer": "Keep",
+      "payload": {
+        "call_id": "c1"
+      },
+      "prompt": "May I?"
+    },
+    "turn_id": "t1",
+    "type": "suspended"
+  },
+  "tool_call_args_delta": {
+    "call_id": "c1",
+    "delta": "{\"pa",
+    "index": 0,
+    "stream_gen": 0,
+    "tool_name": "read",
+    "turn_id": "t1",
+    "type": "tool_call_args_delta"
+  },
+  "tool_call_finished": {
+    "call_id": "c1",
+    "details": [
+      {
+        "kind": "file",
+        "path": "a.txt"
+      }
+    ],
+    "duration_ms": 12,
+    "is_error": false,
+    "item_id": "tool_c1",
+    "result": "contents",
+    "tool_name": "read",
+    "turn_id": "t1",
+    "type": "tool_call_finished"
+  },
+  "tool_call_progress": {
+    "call_id": "c1",
+    "item_id": "tool_c1",
+    "progress": {
+      "data": null,
+      "message": "half way"
+    },
+    "tool_name": "read",
+    "turn_id": "t1",
+    "type": "tool_call_progress"
+  },
+  "tool_call_started": {
+    "args": {
+      "path": "a.txt"
+    },
+    "call_id": "c1",
+    "item_id": "tool_c1",
+    "tool_name": "read",
+    "turn_id": "t1",
+    "type": "tool_call_started"
+  },
+  "tool_judged": {
+    "call_id": "c1",
+    "decision": {
+      "host_attached": true,
+      "reason": "the user asked for it",
+      "verdict": "approve"
+    },
+    "tool_name": "write",
+    "turn_id": "t1",
+    "type": "tool_judged"
+  },
+  "turn_finished": {
+    "outcome": {
+      "Completed": {
+        "output": "Hello",
+        "usage": {
+          "cache_write_tokens": 0,
+          "cached_read_tokens": 0,
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "reasoning_tokens": 0
+        }
+      }
+    },
+    "turn_id": "t1",
+    "type": "turn_finished"
+  },
+  "turn_started": {
+    "port_id": "chat",
+    "turn_id": "t1",
+    "type": "turn_started"
+  },
+  "turns_redone": {
+    "report": {
+      "from_seq": 3,
+      "marker_seq": 9,
+      "op_id": "op1",
+      "side_effects": [],
+      "to_seq": 8,
+      "turn_ids": [
+        "t1"
+      ]
+    },
+    "type": "turns_redone"
+  },
+  "turns_undone": {
+    "report": {
+      "from_seq": 3,
+      "marker_seq": 9,
+      "op_id": "op1",
+      "side_effects": [],
+      "to_seq": 8,
+      "turn_ids": [
+        "t1"
+      ]
+    },
+    "type": "turns_undone"
+  },
+  "usage": {
+    "context": {
+      "compaction_threshold": 800,
+      "context_window": 1000,
+      "tokens": 100
+    },
+    "cost_usd": 0.5,
+    "model": "model",
+    "provider": "scripted",
+    "step_index": 0,
+    "turn_id": "t1",
+    "turn_spend": {
+      "allowance_microdollars": 0,
+      "cap_microdollars": null,
+      "ceiling_microdollars": null,
+      "reserved_microdollars": 0,
+      "spent_microdollars": 0,
+      "wrapping_up": false
+    },
+    "type": "usage",
+    "usage": {
+      "cache_write_tokens": 0,
+      "cached_read_tokens": 0,
+      "input_tokens": 10,
+      "output_tokens": 5,
+      "reasoning_tokens": 0
+    }
+  },
+  "user_message": {
+    "attachments": [
+      {
+        "filename": "shot.png",
+        "kind": "image",
+        "media_type": "image/png"
+      }
+    ],
+    "source": {
+      "by": "left terminal",
+      "kind": "host"
+    },
+    "steer": false,
+    "text": "Fix the bug",
+    "turn_id": "t1",
+    "type": "user_message"
+  }
+}

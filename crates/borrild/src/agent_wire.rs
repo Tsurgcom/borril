@@ -1,0 +1,484 @@
+//! What of an instance's [`AgentEvent`]s the `agent.event` notification carries.
+//!
+//! Every wire client, observers included, is shown no more than the `turn.*` and `tool.*`
+//! notifications showed the host, and text that came from another connection is cleaned
+//! before it reaches anyone's terminal.
+
+use borril_kernel::{JUDGE_INTERACTION_KIND, PendingInteraction, TurnOutcome};
+use borril_runtime::{AgentEvent, MessageSource};
+
+/// The most characters of a client's label that other clients are shown.
+pub(crate) const MAX_LABEL_CHARS: usize = 64;
+
+/// Returns the event as wire clients may see it, or `None` when they must not see it.
+///
+/// A judge's wait is the instance's own state, never a question for a person, so neither
+/// its suspension nor a turn that ends on it is relayed. Labels and message text that
+/// another connection wrote lose their control characters, and labels are capped at
+/// [`MAX_LABEL_CHARS`].
+pub(crate) fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
+    match event {
+        AgentEvent::Suspended {
+            ref interaction, ..
+        } if is_judge_wait(interaction) => None,
+        AgentEvent::TurnFinished {
+            outcome: TurnOutcome::Suspended {
+                ref interaction, ..
+            },
+            ..
+        } if is_judge_wait(interaction) => None,
+        AgentEvent::InteractionAnswered {
+            turn_id,
+            interaction_id,
+            approved,
+            by,
+        } => Some(AgentEvent::InteractionAnswered {
+            turn_id,
+            interaction_id,
+            approved,
+            by: by.map(|by| clean_label(&by)),
+        }),
+        AgentEvent::UserMessage {
+            turn_id,
+            text,
+            attachments,
+            source,
+            steer,
+        } => Some(AgentEvent::UserMessage {
+            turn_id,
+            text: strip_controls(&text, true),
+            attachments,
+            source: match source {
+                MessageSource::Host { by } => MessageSource::Host {
+                    by: by.map(|by| clean_label(&by)),
+                },
+                MessageSource::Agent { from } => MessageSource::Agent {
+                    from: clean_label(&from),
+                },
+                other @ (MessageSource::Schedule | MessageSource::Proactive) => other,
+            },
+            steer,
+        }),
+        event @ (AgentEvent::TurnStarted { .. }
+        | AgentEvent::MessageStart { .. }
+        | AgentEvent::MessageDelta { .. }
+        | AgentEvent::MessageEnd { .. }
+        | AgentEvent::ReasoningDelta { .. }
+        | AgentEvent::ToolCallArgsDelta { .. }
+        | AgentEvent::ToolCallStarted { .. }
+        | AgentEvent::ToolCallProgress { .. }
+        | AgentEvent::ToolCallFinished { .. }
+        | AgentEvent::Usage { .. }
+        | AgentEvent::Retrying { .. }
+        | AgentEvent::CompactionStarted { .. }
+        | AgentEvent::Compaction { .. }
+        | AgentEvent::CompactionFailed { .. }
+        | AgentEvent::SubagentProgress { .. }
+        | AgentEvent::StreamReset { .. }
+        | AgentEvent::Suspended { .. }
+        | AgentEvent::ToolJudged { .. }
+        | AgentEvent::TurnFinished { .. }
+        | AgentEvent::Gap { .. }
+        | AgentEvent::TurnsUndone { .. }
+        | AgentEvent::TurnsRedone { .. }
+        | AgentEvent::PermissionModeChanged { .. }) => Some(event),
+    }
+}
+
+fn is_judge_wait(interaction: &PendingInteraction) -> bool {
+    interaction.kind == JUDGE_INTERACTION_KIND
+}
+
+/// Cleans a label another connection chose: one line with no control characters, at most
+/// [`MAX_LABEL_CHARS`] characters.
+pub(crate) fn clean_label(label: &str) -> String {
+    strip_controls(label, false)
+        .chars()
+        .take(MAX_LABEL_CHARS)
+        .collect()
+}
+
+fn strip_controls(text: &str, keep_lines: bool) -> String {
+    text.chars()
+        .filter(|&c| match c {
+            '\n' | '\t' => keep_lines,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' => false,
+            c => !c.is_control(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use borril_kernel::state::ContextUsage;
+    use borril_kernel::{
+        CompactionReason, HeadMoveReport, JudgeDecision, JudgeVerdict, OnSteerPolicy,
+        PermissionMode, TokenUsage,
+    };
+    use borril_runtime::{AttachmentSummary, GapChannel, ToolProgress, TurnSpend};
+    use serde_json::{Value, json};
+
+    const GOLDENS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/agent_event_wire.json"
+    );
+
+    fn interaction(kind: &str) -> PendingInteraction {
+        PendingInteraction {
+            interaction_id: "i1".into(),
+            kind: kind.into(),
+            prompt: "May I?".into(),
+            payload: json!({ "call_id": "c1" }),
+            on_steer: OnSteerPolicy::Keep,
+        }
+    }
+
+    fn usage() -> TokenUsage {
+        TokenUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..TokenUsage::default()
+        }
+    }
+
+    fn report() -> HeadMoveReport {
+        HeadMoveReport {
+            op_id: "op1".into(),
+            marker_seq: 9,
+            from_seq: 3,
+            to_seq: 8,
+            turn_ids: vec!["t1".into()],
+            side_effects: vec![],
+        }
+    }
+
+    fn every_variant() -> Vec<(&'static str, AgentEvent)> {
+        let t = || "t1".to_string();
+        vec![
+            (
+                "turn_started",
+                AgentEvent::TurnStarted {
+                    turn_id: t(),
+                    port_id: "chat".into(),
+                },
+            ),
+            (
+                "message_start",
+                AgentEvent::MessageStart {
+                    turn_id: t(),
+                    item_id: "m1".into(),
+                    stream_gen: 0,
+                },
+            ),
+            (
+                "message_delta",
+                AgentEvent::MessageDelta {
+                    turn_id: t(),
+                    item_id: "m1".into(),
+                    stream_gen: 0,
+                    delta: "Hel".into(),
+                },
+            ),
+            (
+                "message_end",
+                AgentEvent::MessageEnd {
+                    turn_id: t(),
+                    item_id: "m1".into(),
+                    stream_gen: 0,
+                    text: "Hello".into(),
+                },
+            ),
+            (
+                "reasoning_delta",
+                AgentEvent::ReasoningDelta {
+                    turn_id: t(),
+                    item_id: "r1".into(),
+                    stream_gen: 0,
+                    delta: "Think".into(),
+                },
+            ),
+            (
+                "tool_call_args_delta",
+                AgentEvent::ToolCallArgsDelta {
+                    turn_id: t(),
+                    call_id: "c1".into(),
+                    tool_name: "read".into(),
+                    index: 0,
+                    stream_gen: 0,
+                    delta: "{\"pa".into(),
+                },
+            ),
+            (
+                "tool_call_started",
+                AgentEvent::ToolCallStarted {
+                    turn_id: t(),
+                    item_id: "tool_c1".into(),
+                    call_id: "c1".into(),
+                    tool_name: "read".into(),
+                    args: json!({ "path": "a.txt" }),
+                },
+            ),
+            (
+                "tool_call_progress",
+                AgentEvent::ToolCallProgress {
+                    turn_id: t(),
+                    item_id: "tool_c1".into(),
+                    call_id: "c1".into(),
+                    tool_name: "read".into(),
+                    progress: ToolProgress::text("half way"),
+                },
+            ),
+            (
+                "tool_call_finished",
+                AgentEvent::ToolCallFinished {
+                    turn_id: t(),
+                    item_id: "tool_c1".into(),
+                    call_id: "c1".into(),
+                    tool_name: "read".into(),
+                    result: json!("contents"),
+                    is_error: false,
+                    duration_ms: 12,
+                    details: Some(json!([{ "kind": "file", "path": "a.txt" }])),
+                },
+            ),
+            (
+                "usage",
+                AgentEvent::Usage {
+                    turn_id: t(),
+                    step_index: 0,
+                    provider: "scripted".into(),
+                    model: "model".into(),
+                    usage: usage(),
+                    cost_usd: 0.5,
+                    turn_spend: TurnSpend::default(),
+                    context: Some(ContextUsage {
+                        tokens: 100,
+                        compaction_threshold: 800,
+                        context_window: 1000,
+                    }),
+                },
+            ),
+            (
+                "retrying",
+                AgentEvent::Retrying {
+                    turn_id: t(),
+                    attempt: 1,
+                    delay_ms: 500,
+                    reason: "overloaded".into(),
+                },
+            ),
+            (
+                "compaction_started",
+                AgentEvent::CompactionStarted {
+                    turn_id: t(),
+                    reason: CompactionReason::Threshold,
+                },
+            ),
+            (
+                "compaction",
+                AgentEvent::Compaction {
+                    turn_id: t(),
+                    reason: CompactionReason::Manual,
+                    new_checkpoint_seq: 7,
+                    degraded: false,
+                    summary_chars: 120,
+                },
+            ),
+            (
+                "compaction_failed",
+                AgentEvent::CompactionFailed {
+                    turn_id: String::new(),
+                    reason: CompactionReason::Idle,
+                    detail: "declined".into(),
+                },
+            ),
+            (
+                "subagent_progress",
+                AgentEvent::SubagentProgress {
+                    turn_id: t(),
+                    subagent_id: "s1".into(),
+                    status: "running".into(),
+                },
+            ),
+            (
+                "stream_reset",
+                AgentEvent::StreamReset {
+                    turn_id: t(),
+                    stream_gen: 1,
+                    reason: "retry".into(),
+                },
+            ),
+            (
+                "suspended",
+                AgentEvent::Suspended {
+                    turn_id: t(),
+                    interaction: interaction("approval"),
+                },
+            ),
+            (
+                "tool_judged",
+                AgentEvent::ToolJudged {
+                    turn_id: t(),
+                    call_id: "c1".into(),
+                    tool_name: "write".into(),
+                    decision: JudgeDecision {
+                        verdict: JudgeVerdict::Approve,
+                        reason: "the user asked for it".into(),
+                        host_attached: true,
+                    },
+                },
+            ),
+            (
+                "turn_finished",
+                AgentEvent::TurnFinished {
+                    turn_id: t(),
+                    outcome: TurnOutcome::Completed {
+                        output: json!("Hello"),
+                        usage: usage(),
+                    },
+                },
+            ),
+            (
+                "gap",
+                AgentEvent::Gap {
+                    missed: 3,
+                    channel: GapChannel::Events,
+                },
+            ),
+            ("turns_undone", AgentEvent::TurnsUndone { report: report() }),
+            ("turns_redone", AgentEvent::TurnsRedone { report: report() }),
+            (
+                "interaction_answered",
+                AgentEvent::InteractionAnswered {
+                    turn_id: t(),
+                    interaction_id: "i1".into(),
+                    approved: true,
+                    by: Some("left terminal".into()),
+                },
+            ),
+            (
+                "permission_mode_changed",
+                AgentEvent::PermissionModeChanged {
+                    mode: PermissionMode::Plan,
+                },
+            ),
+            (
+                "user_message",
+                AgentEvent::UserMessage {
+                    turn_id: t(),
+                    text: "Fix the bug".into(),
+                    attachments: vec![AttachmentSummary {
+                        kind: "image".into(),
+                        media_type: Some("image/png".into()),
+                        filename: Some("shot.png".into()),
+                    }],
+                    source: MessageSource::Host {
+                        by: Some("left terminal".into()),
+                    },
+                    steer: false,
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_relayed_variant_keeps_its_wire_shape() {
+        let actual: serde_json::Map<String, Value> = every_variant()
+            .into_iter()
+            .map(|(name, event)| {
+                let relayed = wire_agent_event(event).expect("relayed");
+                (name.to_string(), serde_json::to_value(relayed).unwrap())
+            })
+            .collect();
+        let actual = Value::Object(actual);
+        if std::env::var_os("BORRIL_BLESS").is_some() {
+            std::fs::write(
+                GOLDENS,
+                serde_json::to_string_pretty(&actual).unwrap() + "\n",
+            )
+            .unwrap();
+        }
+        let expected: Value = serde_json::from_str(
+            &std::fs::read_to_string(GOLDENS)
+                .expect("run with BORRIL_BLESS=1 to write the goldens"),
+        )
+        .unwrap();
+        assert_eq!(
+            actual, expected,
+            "an AgentEvent's wire shape changed: if that is deliberate, rerun with \
+             BORRIL_BLESS=1 and update the Python SDK and the CLI"
+        );
+    }
+
+    #[test]
+    fn a_judge_wait_never_reaches_a_wire_client() {
+        assert!(
+            wire_agent_event(AgentEvent::Suspended {
+                turn_id: "t1".into(),
+                interaction: interaction(JUDGE_INTERACTION_KIND),
+            })
+            .is_none()
+        );
+        assert!(
+            wire_agent_event(AgentEvent::TurnFinished {
+                turn_id: "t1".into(),
+                outcome: TurnOutcome::Suspended {
+                    interaction: interaction(JUDGE_INTERACTION_KIND),
+                    usage: usage(),
+                },
+            })
+            .is_none()
+        );
+        assert!(
+            wire_agent_event(AgentEvent::Suspended {
+                turn_id: "t1".into(),
+                interaction: interaction("approval"),
+            })
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn labels_and_text_from_other_connections_lose_their_escapes() {
+        let label = format!(
+            "\u{1b}]0;pwned\u{7}\u{1b}[2J\u{202e}evil{}",
+            "x".repeat(100)
+        );
+        let Some(AgentEvent::InteractionAnswered { by: Some(by), .. }) =
+            wire_agent_event(AgentEvent::InteractionAnswered {
+                turn_id: "t1".into(),
+                interaction_id: "i1".into(),
+                approved: true,
+                by: Some(label.clone()),
+            })
+        else {
+            panic!("relayed");
+        };
+        assert!(
+            by.chars().all(|c| !c.is_control() && c != '\u{202e}'),
+            "{by:?}"
+        );
+        assert_eq!(by.chars().count(), MAX_LABEL_CHARS);
+
+        let Some(AgentEvent::UserMessage { text, source, .. }) =
+            wire_agent_event(AgentEvent::UserMessage {
+                turn_id: "t1".into(),
+                text: "line one\n\tline two\u{1b}[31m\u{9b}red".into(),
+                attachments: vec![],
+                source: MessageSource::Agent {
+                    from: format!("{label}\nnext"),
+                },
+                steer: true,
+            })
+        else {
+            panic!("relayed");
+        };
+        assert_eq!(text, "line one\n\tline two[31mred");
+        let MessageSource::Agent { from } = source else {
+            panic!("{source:?}");
+        };
+        assert!(from.chars().all(|c| !c.is_control()), "{from:?}");
+        assert!(from.chars().count() <= MAX_LABEL_CHARS);
+    }
+}

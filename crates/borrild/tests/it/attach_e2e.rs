@@ -387,6 +387,32 @@ async fn an_attached_client_sees_every_event_of_a_turn_it_did_not_start() {
 }
 
 #[tokio::test]
+async fn a_label_or_message_from_another_client_cannot_drive_a_terminal() {
+    let owner = Owner::start(vec![answer("Hi.")], "allow").await;
+    let mut watcher = owner.client("observer", "watcher").await;
+    watcher
+        .rpc("instance.watch", json!({"instance_id": "tiny:u1"}))
+        .await
+        .unwrap();
+    let label = format!("\u{1b}]0;owned\u{7}\u{1b}[2J{}", "x".repeat(100));
+    let mut sender = owner.client("client", &label).await;
+    sender
+        .rpc(
+            "instance.dispatch",
+            json!({"instance_id": "tiny:u1", "port_id": "ask",
+                   "payload": {"message": "hello\u{1b}[31m\nthere"}}),
+        )
+        .await
+        .unwrap();
+    let message = watcher.until_event("user_message").await;
+    let by = message["source"]["by"].as_str().unwrap();
+    assert!(by.chars().all(|c| !c.is_control()), "{by:?}");
+    assert_eq!(by.chars().count(), 64);
+    assert_eq!(message["text"], "hello[31m\nthere");
+    owner.stop().await;
+}
+
+#[tokio::test]
 async fn work_no_client_started_reaches_an_attached_client() {
     let owner = Owner::start(
         vec![

@@ -1,3 +1,4 @@
+mod agent_wire;
 pub mod attach;
 pub mod bridge;
 pub mod db;

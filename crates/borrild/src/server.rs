@@ -1362,8 +1362,8 @@ async fn handle_hello(
     session.rich_events.store(rich_events, Ordering::Release);
     *session.label.lock().unwrap_or_else(|e| e.into_inner()) = p
         .label
-        .map(|label| label.chars().filter(|c| !c.is_control()).take(80).collect())
-        .filter(|label: &String| !label.trim().is_empty());
+        .map(|label| crate::agent_wire::clean_label(&label))
+        .filter(|label| !label.trim().is_empty());
     let role = role.as_str();
 
     session
@@ -5758,7 +5758,10 @@ async fn forward_rich_events(
             biased;
             () = &mut cancelled => return,
             received = fanout_rx.recv() => match received {
-                Ok(FanoutEvent::Rich { event, .. }) => event,
+                Ok(FanoutEvent::Rich { event, .. }) => match crate::agent_wire::wire_agent_event(event) {
+                    Some(event) => event,
+                    None => continue,
+                },
                 Ok(FanoutEvent::StreamLost { .. }) | Err(broadcast::error::RecvError::Closed) => {
                     return;
                 }
