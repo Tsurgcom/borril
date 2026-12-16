@@ -870,7 +870,7 @@ async fn p0_4_subscriber_lag_emits_gap_and_delivers_terminal_via_outbox() {
     .unwrap();
     assert_eq!(sub["ok"], true);
 
-    let tx = state.stream_hub.get_or_create_sender("lag:u1").await;
+    let tx = state.stream_hub.sender("lag:u1").await.unwrap();
     for i in 0..700u64 {
         let _ = tx.send(borrild::server::FanoutEvent::Delta {
             instance_id: "lag:u1".into(),
@@ -1005,10 +1005,7 @@ async fn subscription_catches_new_outbox_records_without_a_turn_pump() {
             if method == "turn.completed" && params["event_seq"] == 2
                 && params["output"] == "committed autonomously"));
 
-    let tx = state
-        .stream_hub
-        .get_or_create_sender(&inst.canonical())
-        .await;
+    let tx = state.stream_hub.sender(&inst.canonical()).await.unwrap();
     tx.send(borrild::server::FanoutEvent::Host {
         instance_id: inst.canonical(),
         turn_id: turn.into(),

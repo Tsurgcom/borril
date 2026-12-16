@@ -333,6 +333,11 @@ pub enum FanoutEvent {
         skipped: u64,
         event_seq: u64,
     },
+    Rich {
+        instance_id: String,
+        event: AgentEvent,
+        stream_seq: u64,
+    },
     StreamLost {
         instance_id: String,
         turn_id: Option<String>,
@@ -340,6 +345,7 @@ pub enum FanoutEvent {
     },
 }
 
+/// The live events of each instance someone is following, fed by one pump per instance.
 pub struct InstanceStreamHub {
     channels: RwLock<HashMap<String, broadcast::Sender<FanoutEvent>>>,
 }
@@ -357,18 +363,24 @@ impl InstanceStreamHub {
         }
     }
 
-    pub async fn get_or_create_sender(&self, instance_id: &str) -> broadcast::Sender<FanoutEvent> {
-        if let Some(tx) = self.channels.read().await.get(instance_id).cloned() {
-            return tx;
-        }
-        let mut map = self.channels.write().await;
-        map.entry(instance_id.to_string())
-            .or_insert_with(|| broadcast::channel(512).0)
-            .clone()
+    /// The channel of an instance someone follows, to inject events into in tests.
+    #[doc(hidden)]
+    pub async fn sender(&self, instance_id: &str) -> Option<broadcast::Sender<FanoutEvent>> {
+        self.channels.read().await.get(instance_id).cloned()
     }
 
-    pub async fn subscribe(&self, instance_id: &str) -> broadcast::Receiver<FanoutEvent> {
-        self.get_or_create_sender(instance_id).await.subscribe()
+    async fn retire(&self, instance_id: &str, tx: &broadcast::Sender<FanoutEvent>) -> bool {
+        if tx.receiver_count() > 0 {
+            return false;
+        }
+        let mut map = self.channels.write().await;
+        if tx.receiver_count() > 0 {
+            return false;
+        }
+        if map.get(instance_id).is_some_and(|t| t.same_channel(tx)) {
+            map.remove(instance_id);
+        }
+        true
     }
 }
 
@@ -435,6 +447,35 @@ impl DaemonState {
             proactive_wake: Notify::new(),
             registry_write_pause: Default::default(),
         }
+    }
+
+    /// Follows an instance's live events, starting its pump when nobody followed it yet.
+    pub(crate) async fn follow(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+    ) -> broadcast::Receiver<FanoutEvent> {
+        let key = instance_id.canonical();
+        if let Some(tx) = self.stream_hub.channels.read().await.get(&key) {
+            return tx.subscribe();
+        }
+        let mut map = self.stream_hub.channels.write().await;
+        if let Some(tx) = map.get(&key) {
+            return tx.subscribe();
+        }
+        let (tx, rx) = broadcast::channel(512);
+        map.insert(key.clone(), tx.clone());
+        drop(map);
+        let events = self.runtime.subscribe_instance(instance_id);
+        let initial_durable_seq = self
+            .runtime
+            .inspect(instance_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|i| i.latest_event_seq)
+            .unwrap_or(0);
+        spawn_instance_pump(self.clone(), key, tx, initial_durable_seq, events);
+        rx
     }
 
     pub async fn install_hook_router(&self) {
@@ -555,7 +596,6 @@ enum PostReplyForward {
         subscribe_deltas: bool,
         fanout_rx: broadcast::Receiver<FanoutEvent>,
         initial_durable_seq: u64,
-        pump_events: Option<Box<EventSubscription>>,
     },
     ReplayTerminal {
         conn_id: u64,
@@ -3073,7 +3113,7 @@ async fn handle_dispatch(
         .map(|i| i.latest_event_seq)
         .unwrap_or(0);
 
-    let fanout_rx = state.stream_hub.subscribe(&id.canonical()).await;
+    let fanout_rx = state.follow(&id).await;
 
     let handle = match state
         .runtime
@@ -3136,11 +3176,6 @@ async fn handle_dispatch(
         subscribe_deltas: p.subscribe_deltas,
         fanout_rx,
         initial_durable_seq,
-        pump_events: if handle.deduplicated {
-            None
-        } else {
-            Some(Box::new(handle.events))
-        },
     };
     (Ok(reply), Some(fwd))
 }
@@ -4004,7 +4039,7 @@ async fn handle_instance_edit(
         .flatten()
         .map(|i| i.latest_event_seq)
         .unwrap_or(0);
-    let fanout_rx = state.stream_hub.subscribe(&id.canonical()).await;
+    let fanout_rx = state.follow(&id).await;
     let handle = match state
         .runtime
         .edit(
@@ -4033,7 +4068,6 @@ async fn handle_instance_edit(
         subscribe_deltas: p.subscribe_deltas,
         fanout_rx,
         initial_durable_seq,
-        pump_events: Some(Box::new(handle.dispatch.events)),
     };
     (Ok(reply), Some(fwd))
 }
@@ -4146,7 +4180,7 @@ async fn handle_resume(
         .map(|i| i.latest_event_seq)
         .unwrap_or(0);
 
-    let fanout_rx = state.stream_hub.subscribe(&id.canonical()).await;
+    let fanout_rx = state.follow(&id).await;
 
     let resumed = match plan_mode {
         Some(mode) => {
@@ -4185,7 +4219,6 @@ async fn handle_resume(
         subscribe_deltas: p.subscribe_deltas,
         fanout_rx,
         initial_durable_seq,
-        pump_events: Some(Box::new(handle.events)),
     };
     (Ok(reply), Some(fwd))
 }
@@ -4219,7 +4252,7 @@ async fn handle_subscribe(
         Err(e) => return (Err(RpcError::invalid_params(e)), None),
     };
 
-    let fanout_rx = state.stream_hub.subscribe(&id.canonical()).await;
+    let fanout_rx = state.follow(&id).await;
 
     let info = state.runtime.inspect(&id).await.ok().flatten();
     let latest_seq = info.as_ref().map(|i| i.latest_event_seq).unwrap_or(0);
@@ -4829,36 +4862,39 @@ fn is_wire_agent_event(event: &SequencedAgentEvent) -> bool {
     )
 }
 
-fn spawn_turn_pump(
+const PUMP_IDLE_CHECK: Duration = Duration::from_secs(1);
+
+fn spawn_instance_pump(
     state: Arc<DaemonState>,
     instance_id: String,
-    filter_turn_id: Option<String>,
+    tx: broadcast::Sender<FanoutEvent>,
     initial_durable_seq: u64,
     events: EventSubscription,
 ) {
     let tasks = state.tasks.clone();
     let shutdown = state.daemon_shutdown.clone();
     tasks.spawn(async move {
-        let tx = state.stream_hub.get_or_create_sender(&instance_id).await;
         let parsed_id = parse_instance_id(&instance_id).ok();
         let mut reader = LagAwareReader::new(events);
         let mut durable_seq = initial_durable_seq;
-        let mut saw_terminal = false;
+        let mut idle_check = tokio::time::interval(PUMP_IDLE_CHECK);
+        idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             let item = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
+                _ = idle_check.tick() => {
+                    if state.stream_hub.retire(&instance_id, &tx).await {
+                        return;
+                    }
+                    continue;
+                }
                 it = reader.recv() => it,
             };
 
             match item {
                 RawStreamItem::Delta(d) => {
-                    if let Some(ref want) = filter_turn_id
-                        && *want != d.turn_id
-                    {
-                        continue;
-                    }
                     let _ = tx.send(FanoutEvent::Delta {
                         instance_id: instance_id.clone(),
                         turn_id: d.turn_id,
@@ -4871,11 +4907,6 @@ fn spawn_turn_pump(
                 }
                 RawStreamItem::Host(h) => {
                     let ev_turn_id = host_event_turn_id(&h.event).to_string();
-                    if let Some(ref want) = filter_turn_id
-                        && *want != ev_turn_id
-                    {
-                        continue;
-                    }
                     let is_terminal = matches!(
                         h.event,
                         HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
@@ -4890,9 +4921,6 @@ fn spawn_turn_pump(
                     {
                         durable_seq = rec.event_seq;
                     }
-                    if is_terminal {
-                        saw_terminal = true;
-                    }
                     let _ = tx.send(FanoutEvent::Host {
                         instance_id: instance_id.clone(),
                         turn_id: ev_turn_id,
@@ -4900,21 +4928,17 @@ fn spawn_turn_pump(
                         stream_seq: h.seq,
                         event_seq: durable_seq,
                     });
-                    if is_terminal {
-                        break;
-                    }
                 }
                 RawStreamItem::Agent(e) => {
+                    let _ = tx.send(FanoutEvent::Rich {
+                        instance_id: instance_id.clone(),
+                        event: e.event.clone(),
+                        stream_seq: e.seq,
+                    });
                     if !is_wire_agent_event(&e) {
                         continue;
                     }
                     let turn_id = e.event.turn_id().unwrap_or_default().to_string();
-                    if let Some(ref want) = filter_turn_id
-                        && !turn_id.is_empty()
-                        && *want != turn_id
-                    {
-                        continue;
-                    }
                     let _ = tx.send(FanoutEvent::Agent {
                         instance_id: instance_id.clone(),
                         turn_id,
@@ -4926,7 +4950,7 @@ fn spawn_turn_pump(
                 RawStreamItem::AgentLagged(skipped) => {
                     let _ = tx.send(FanoutEvent::Gap {
                         instance_id: instance_id.clone(),
-                        turn_id: filter_turn_id.clone(),
+                        turn_id: None,
                         kind: "events",
                         skipped,
                         event_seq: durable_seq,
@@ -4935,7 +4959,7 @@ fn spawn_turn_pump(
                 RawStreamItem::DeltaLagged(skipped) => {
                     let _ = tx.send(FanoutEvent::Gap {
                         instance_id: instance_id.clone(),
-                        turn_id: filter_turn_id.clone(),
+                        turn_id: None,
                         kind: "delta",
                         skipped,
                         event_seq: durable_seq,
@@ -4944,7 +4968,7 @@ fn spawn_turn_pump(
                 RawStreamItem::HostLagged(skipped) => {
                     let _ = tx.send(FanoutEvent::Gap {
                         instance_id: instance_id.clone(),
-                        turn_id: filter_turn_id.clone(),
+                        turn_id: None,
                         kind: "host",
                         skipped,
                         event_seq: durable_seq,
@@ -4954,15 +4978,6 @@ fn spawn_turn_pump(
                     {
                         for rec in missed {
                             durable_seq = durable_seq.max(rec.event_seq);
-                            if let Some(ref want) = filter_turn_id
-                                && *want != rec.turn_id
-                            {
-                                continue;
-                            }
-                            let is_term = matches!(
-                                rec.event,
-                                HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
-                            );
                             let _ = tx.send(FanoutEvent::Host {
                                 instance_id: instance_id.clone(),
                                 turn_id: rec.turn_id,
@@ -4970,41 +4985,22 @@ fn spawn_turn_pump(
                                 stream_seq: 0,
                                 event_seq: rec.event_seq,
                             });
-                            if is_term {
-                                saw_terminal = true;
-                                break;
-                            }
-                        }
-                        if saw_terminal {
-                            break;
                         }
                     }
                 }
-                RawStreamItem::Closed => {
-                    break;
-                }
+                RawStreamItem::Closed => break,
+            }
+            if tx.receiver_count() == 0 && state.stream_hub.retire(&instance_id, &tx).await {
+                return;
             }
         }
 
-        if !saw_terminal {
-            if let (Some(id), Some(want)) = (parsed_id.as_ref(), filter_turn_id.as_deref())
-                && let Some((ev_seq, term_ev)) = state.find_terminal_event_for_turn(id, want).await
-            {
-                let _ = tx.send(FanoutEvent::Host {
-                    instance_id: instance_id.clone(),
-                    turn_id: want.to_string(),
-                    event: term_ev,
-                    stream_seq: 0,
-                    event_seq: ev_seq,
-                });
-                return;
-            }
-            let _ = tx.send(FanoutEvent::StreamLost {
-                instance_id,
-                turn_id: filter_turn_id,
-                resume_from_seq: durable_seq,
-            });
-        }
+        state.stream_hub.channels.write().await.remove(&instance_id);
+        let _ = tx.send(FanoutEvent::StreamLost {
+            instance_id,
+            turn_id: None,
+            resume_from_seq: durable_seq,
+        });
     });
 }
 
@@ -5046,17 +5042,7 @@ fn spawn_event_forwarder(
                 subscribe_deltas,
                 fanout_rx,
                 initial_durable_seq,
-                pump_events,
             } => {
-                if let Some(events) = pump_events {
-                    spawn_turn_pump(
-                        state.clone(),
-                        instance_id.clone(),
-                        filter_turn_id.clone(),
-                        initial_durable_seq,
-                        *events,
-                    );
-                }
                 forward_fanout_to_peer(
                     state,
                     StreamPeer { conn_id, stream_id },
@@ -5184,6 +5170,7 @@ async fn forward_fanout_to_peer(
         };
 
         match recv_res {
+            Ok(FanoutEvent::Rich { .. }) => {}
             Ok(FanoutEvent::Delta {
                 instance_id: ev_inst,
                 turn_id,
