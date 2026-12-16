@@ -8,6 +8,7 @@ members = [
     "crates/borril-plugins/tests/fixtures/probe",
     "crates/borril-plugin-guest",
     "crates/borrild",
+    "crates/borril-agent",
     "crates/borril-cli",
     "crates/borril-eval",
     "examples/wasm-plugins/unit-convert",

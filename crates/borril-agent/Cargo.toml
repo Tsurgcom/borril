@@ -1,0 +1,19 @@
+[package]
+name = "borril-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The borril agent: a coding agent's prompt, tools, permission defaults and settings, built on the Borril runtime"
+
+[dependencies]
+borril-runtime = { path = "../borril-runtime", version = "0.2.0" }
+borril-plugins = { path = "../borril-plugins", version = "0.2.0", default-features = false }
+serde_json.workspace = true
+
+[dev-dependencies]
+borril-kernel = { path = "../borril-kernel" }
+borril-providers = { path = "../borril-providers" }
+tokio = { workspace = true, features = ["test-util"] }
+uuid.workspace = true
+async-trait.workspace = true
+tokio-util.workspace = true

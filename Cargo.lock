@@ -250,6 +250,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "borril-agent"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "borril-kernel",
+ "borril-plugins",
+ "borril-providers",
+ "borril-runtime",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "borril-cli"
 version = "0.2.0"
 dependencies = [

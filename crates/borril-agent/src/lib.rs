@@ -1,0 +1,466 @@
+//! The borril agent: a coding agent that works in a project on the user's own machine.
+//!
+//! This crate holds only the agent's definition: its prompt, the plugins and tools it uses,
+//! its default permission rules and the settings it reads from the `[agent]` table of
+//! `borril.toml` and from flags. A host, such as the `borril agent` command, opens the
+//! database, registers the plugins and the definition, and draws the interface.
+//!
+//! # Examples
+//!
+//! ```
+//! use borril_agent::{AgentConfig, definition};
+//!
+//! let config = AgentConfig::default();
+//! let agent = definition(&config, "anthropic/claude-sonnet-5-5", &[]);
+//! assert_eq!(agent.id(), borril_agent::AGENT_ID);
+//! ```
+
+use borril_plugins::{Checkpoints, CodingPlugin, OsSandbox};
+use borril_runtime::search::WEB_SEARCH_TOOL;
+use borril_runtime::{
+    ASK_USER_TOOL, AgentDef, PROPOSE_PLAN_TOOL, PermissionMode, PermissionRule, ReasoningEffort,
+    RuleAction,
+};
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+/// The template id of the agent. Each project has its own database, so one id is enough.
+pub const AGENT_ID: &str = "agent";
+
+/// The model the agent runs on when neither a flag, `BORRIL_MODEL` nor `borril.toml` names
+/// one.
+pub const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-5-5";
+
+/// One line saying whom the agent serves and what for.
+pub const PURPOSE: &str = include_str!("../prompts/purpose.md");
+
+/// The agent's own instructions, after Borril's base rules and the purpose.
+pub const INSTRUCTIONS: &str = include_str!("../prompts/coding.md");
+
+/// Files whose contents are secret by default: read, search and edit refuse them, and values
+/// read from them are checked for in every call that sends data off the machine.
+pub const SECRET_PATHS: &[&str] = &[
+    "**/.env*",
+    "**/*.pem",
+    "**/*.key",
+    "~/.ssh/**",
+    "~/.aws/**",
+    "~/.gnupg/**",
+    "~/.netrc",
+    "~/.docker/config.json",
+    "~/.config/gh/hosts.yml",
+];
+
+/// The file tools that reveal what a file holds, which the secret rules cover.
+pub const SECRET_TOOLS: &[&str] = &["read", "grep", "edit", "multi_edit"];
+
+/// The file tools that change files, which `accept-edits` allows inside the project.
+pub const EDIT_TOOLS: &[&str] = &["write", "edit", "multi_edit"];
+
+/// How much the agent may do without asking.
+///
+/// Each mode maps onto one of Borril's permission modes, plus rules for `accept-edits`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// Reading and searching inside the project run; edits, commands and writes outside the
+    /// project ask. Borril's `ask` mode.
+    #[default]
+    Ask,
+    /// As `ask`, but writes and edits inside the project run without asking.
+    AcceptEdits,
+    /// A judge model decides the calls `ask` would put to a person. Borril's `auto` mode.
+    Auto,
+    /// Everything runs without asking except what a rule asks for, a fetch of a private
+    /// address and a call that sends a secret. Borril's `allow_all` mode.
+    AllowAll,
+    /// The agent reads and proposes a plan, and changes nothing. Borril's `plan` mode.
+    Plan,
+}
+
+impl Mode {
+    /// Returns the Borril permission mode this mode runs in.
+    pub fn permission_mode(self) -> PermissionMode {
+        match self {
+            Self::Ask | Self::AcceptEdits => PermissionMode::Ask,
+            Self::Auto => PermissionMode::Auto,
+            Self::AllowAll => PermissionMode::AllowAll,
+            Self::Plan => PermissionMode::Plan,
+        }
+    }
+
+    /// Returns the name the mode is written as: `ask`, `accept-edits`, `auto`, `allow-all`
+    /// or `plan`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::AcceptEdits => "accept-edits",
+            Self::Auto => "auto",
+            Self::AllowAll => "allow-all",
+            Self::Plan => "plan",
+        }
+    }
+}
+
+impl FromStr for Mode {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.trim() {
+            "ask" => Ok(Self::Ask),
+            "accept-edits" => Ok(Self::AcceptEdits),
+            "auto" => Ok(Self::Auto),
+            "allow-all" => Ok(Self::AllowAll),
+            "plan" => Ok(Self::Plan),
+            other => Err(format!(
+                "unknown mode {other:?}; expected ask, accept-edits, auto, allow-all or plan"
+            )),
+        }
+    }
+}
+
+/// What the secret rules do with a read of a secret file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecretReads {
+    /// Refuse it.
+    #[default]
+    Deny,
+    /// Ask a person first.
+    Ask,
+}
+
+/// The agent's settings: the `[agent]` table of `borril.toml`, then flags.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentConfig {
+    /// The model as `provider/model`, if one is chosen.
+    pub model: Option<String>,
+    /// The reasoning effort, if one is chosen.
+    pub effort: Option<ReasoningEffort>,
+    /// How much runs without asking.
+    pub mode: Mode,
+    /// Files whose contents are secret.
+    pub secret_paths: Vec<String>,
+    /// Whether reading a secret file is refused or asks.
+    pub secret_reads: SecretReads,
+    /// Whether `bash` runs in bubblewrap, with only the project and
+    /// [`writable_paths`](Self::writable_paths) writable.
+    pub sandbox: bool,
+    /// Whether sandboxed commands may use the network.
+    pub sandbox_network: bool,
+    /// More paths sandboxed commands may write, such as a build cache.
+    pub writable_paths: Vec<PathBuf>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            model: None,
+            effort: None,
+            mode: Mode::Ask,
+            secret_paths: SECRET_PATHS.iter().map(|p| (*p).to_string()).collect(),
+            secret_reads: SecretReads::Deny,
+            sandbox: true,
+            sandbox_network: true,
+            writable_paths: Vec::new(),
+        }
+    }
+}
+
+const KEYS: &[&str] = &[
+    "model",
+    "effort",
+    "mode",
+    "secret_paths",
+    "secret_reads",
+    "sandbox",
+    "sandbox_network",
+    "writable_paths",
+];
+
+fn text<'a>(key: &str, value: &'a Value) -> Result<&'a str, String> {
+    value
+        .as_str()
+        .ok_or_else(|| format!("agent.{key} must be a string"))
+}
+
+fn list(key: &str, value: &Value) -> Result<Vec<String>, String> {
+    value
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .ok_or_else(|| format!("agent.{key} must be a list of strings"))
+}
+
+/// Parses a reasoning effort: `none`, `low`, `medium`, `high`, `max` or `adaptive`.
+///
+/// # Errors
+///
+/// Returns a message naming the accepted values.
+pub fn parse_effort(raw: &str) -> Result<ReasoningEffort, String> {
+    serde_json::from_value(Value::String(raw.trim().to_ascii_lowercase())).map_err(|_| {
+        format!("unknown effort {raw:?}; expected none, low, medium, high, max or adaptive")
+    })
+}
+
+impl AgentConfig {
+    /// Reads the `[agent]` table of `borril.toml` over the defaults.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong: an unknown key, a wrong type or an unknown value. A typo is
+    /// an error rather than ignored, because an ignored `mode` or `secret_paths` would
+    /// silently change what runs without asking.
+    pub fn from_table(table: &Map<String, Value>) -> Result<Self, String> {
+        let mut config = Self::default();
+        for (key, value) in table {
+            match key.as_str() {
+                "model" => config.model = Some(text(key, value)?.to_string()),
+                "effort" => config.effort = Some(parse_effort(text(key, value)?)?),
+                "mode" => config.mode = text(key, value)?.parse()?,
+                "secret_paths" => config.secret_paths = list(key, value)?,
+                "secret_reads" => {
+                    config.secret_reads = match text(key, value)? {
+                        "deny" => SecretReads::Deny,
+                        "ask" => SecretReads::Ask,
+                        other => {
+                            return Err(format!(
+                                "agent.secret_reads must be \"deny\" or \"ask\", got {other:?}"
+                            ));
+                        }
+                    }
+                }
+                "sandbox" | "sandbox_network" => {
+                    let on = value
+                        .as_bool()
+                        .ok_or_else(|| format!("agent.{key} must be true or false"))?;
+                    if key == "sandbox" {
+                        config.sandbox = on;
+                    } else {
+                        config.sandbox_network = on;
+                    }
+                }
+                "writable_paths" => {
+                    config.writable_paths =
+                        list(key, value)?.into_iter().map(PathBuf::from).collect();
+                }
+                other => {
+                    return Err(format!(
+                        "unknown key 'agent.{other}'; expected one of {}",
+                        KEYS.join(", ")
+                    ));
+                }
+            }
+        }
+        Ok(config)
+    }
+}
+
+/// Returns the project a directory belongs to: the top of the git work tree that holds
+/// `cwd`, found as the nearest directory with a `.git` entry, else `cwd` itself, with
+/// links resolved.
+///
+/// The project root keys the agent's database, so each project has its own conversation,
+/// and bounds the file tools: reads outside it ask and writes outside it always ask.
+///
+/// # Errors
+///
+/// Returns an error when `cwd` can't be resolved.
+pub fn project_root(cwd: &Path) -> std::io::Result<PathBuf> {
+    let start = std::fs::canonicalize(cwd)?;
+    Ok(start
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(&start)
+        .to_path_buf())
+}
+
+/// Returns the agent's definition on `model`, enabling `extra_plugins` as well, such as the
+/// `mcp-NAME` plugins of the MCP servers in `borril.toml`.
+pub fn definition(config: &AgentConfig, model: &str, extra_plugins: &[String]) -> AgentDef {
+    let mut agent = AgentDef::new(AGENT_ID)
+        .model(model)
+        .purpose(PURPOSE.trim())
+        .instructions(INSTRUCTIONS.trim())
+        .surface("a terminal on the user's computer")
+        .plugin("coding")
+        .plugin("web")
+        .tools([ASK_USER_TOOL, PROPOSE_PLAN_TOOL, WEB_SEARCH_TOOL])
+        .switchable_to_every_model();
+    if let Some(effort) = config.effort {
+        agent = agent.reasoning_effort(effort);
+    }
+    for plugin in extra_plugins {
+        agent = agent.plugin(plugin.clone());
+    }
+    agent
+}
+
+/// Returns the agent's default rules for `config`: what `accept-edits` allows, then the
+/// secret rules.
+pub fn default_rules(config: &AgentConfig) -> Vec<PermissionRule> {
+    let mut rules = Vec::new();
+    if config.mode == Mode::AcceptEdits {
+        for tool in EDIT_TOOLS {
+            rules.push(PermissionRule::with_pattern(*tool, "**", RuleAction::Allow));
+        }
+    }
+    let action = match config.secret_reads {
+        SecretReads::Deny => RuleAction::Deny,
+        SecretReads::Ask => RuleAction::Ask,
+    };
+    for pattern in &config.secret_paths {
+        for tool in SECRET_TOOLS {
+            rules.push(PermissionRule::with_pattern(*tool, pattern.clone(), action));
+        }
+    }
+    rules
+}
+
+/// Returns the developer rules the runtime applies: the user's own from `borril.toml`
+/// first, so they decide before the defaults, then [`default_rules`].
+///
+/// A deny rule wins wherever it is, so a secret is opened up through
+/// [`AgentConfig::secret_paths`] or [`AgentConfig::secret_reads`], not by an allow rule.
+pub fn developer_rules(user: &[PermissionRule], config: &AgentConfig) -> Vec<PermissionRule> {
+    let mut rules = user.to_vec();
+    rules.extend(default_rules(config));
+    rules
+}
+
+/// Returns the bubblewrap sandbox `bash` runs in, or `None` when the config turns it off.
+pub fn os_sandbox(config: &AgentConfig) -> Option<OsSandbox> {
+    config.sandbox.then(|| {
+        config.writable_paths.iter().fold(
+            OsSandbox::new().network(config.sandbox_network),
+            |sandbox, path| sandbox.writable_path(path),
+        )
+    })
+}
+
+/// Returns the project tools for `root`: reads outside the project ask, secret files are
+/// marked, `bash` runs in the sandbox the config asks for, and file checkpoints are kept in
+/// `checkpoints` when given.
+pub fn coding_plugin(
+    root: &Path,
+    config: &AgentConfig,
+    checkpoints: Option<Checkpoints>,
+) -> CodingPlugin {
+    let mut plugin = CodingPlugin::new(root).ask_outside_root(true);
+    for pattern in &config.secret_paths {
+        plugin = plugin.secret_path(pattern.clone());
+    }
+    if let Some(sandbox) = os_sandbox(config) {
+        plugin = plugin.os_sandbox(sandbox);
+    }
+    if let Some(checkpoints) = checkpoints {
+        plugin = plugin.checkpoints(checkpoints);
+    }
+    plugin
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn table(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn the_table_sets_model_effort_mode_and_secrets() {
+        let config = AgentConfig::from_table(&table(json!({
+            "model": "openai/gpt-5",
+            "effort": "high",
+            "mode": "accept-edits",
+            "secret_paths": ["secrets/**"],
+            "secret_reads": "ask",
+            "sandbox": false,
+        })))
+        .unwrap();
+        assert_eq!(config.model.as_deref(), Some("openai/gpt-5"));
+        assert_eq!(config.effort, Some(ReasoningEffort::High));
+        assert_eq!(config.mode, Mode::AcceptEdits);
+        assert_eq!(config.secret_paths, ["secrets/**"]);
+        assert_eq!(config.secret_reads, SecretReads::Ask);
+        assert!(!config.sandbox && os_sandbox(&config).is_none());
+        for bad in [
+            json!({ "mood": "ask" }),
+            json!({ "mode": "yolo" }),
+            json!({ "effort": "extreme" }),
+            json!({ "sandbox": "yes" }),
+            json!({ "secret_reads": "allow" }),
+            json!({ "secret_paths": "x" }),
+        ] {
+            assert!(
+                AgentConfig::from_table(&table(bad.clone())).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn modes_map_onto_borril_modes() {
+        for (name, mode, borril) in [
+            ("ask", Mode::Ask, PermissionMode::Ask),
+            ("accept-edits", Mode::AcceptEdits, PermissionMode::Ask),
+            ("auto", Mode::Auto, PermissionMode::Auto),
+            ("allow-all", Mode::AllowAll, PermissionMode::AllowAll),
+            ("plan", Mode::Plan, PermissionMode::Plan),
+        ] {
+            assert_eq!(name.parse::<Mode>().unwrap(), mode);
+            assert_eq!(mode.name(), name);
+            assert_eq!(mode.permission_mode(), borril);
+        }
+    }
+
+    #[test]
+    fn user_rules_come_before_the_defaults() {
+        let user = vec![PermissionRule::parse("bash(cargo test*)").unwrap()];
+        let config = AgentConfig {
+            mode: Mode::AcceptEdits,
+            ..AgentConfig::default()
+        };
+        let rules: Vec<String> = developer_rules(&user, &config)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(rules[0], "bash(cargo test*)=allow");
+        assert_eq!(rules[1], "write(**)=allow");
+        assert!(rules.contains(&"read(**/.env*)=deny".to_string()));
+        assert!(rules.contains(&"grep(~/.ssh/**)=deny".to_string()));
+        let plain: Vec<String> = default_rules(&AgentConfig::default())
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(!plain.iter().any(|r| r.starts_with("write")));
+    }
+
+    #[test]
+    fn the_project_root_is_the_git_top_level_else_the_directory() {
+        let base = std::env::temp_dir().join(format!("borril_agent_root_{}", std::process::id()));
+        let repo = base.join("repo");
+        let deep = repo.join("src").join("deep");
+        let loose = base.join("loose");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(&loose).unwrap();
+        let repo = std::fs::canonicalize(&repo).unwrap();
+        assert_eq!(project_root(&deep).unwrap(), repo);
+        assert_eq!(project_root(&repo).unwrap(), repo);
+        assert_eq!(
+            project_root(&loose).unwrap(),
+            std::fs::canonicalize(&loose).unwrap()
+        );
+        std::fs::write(deep.join(".git"), "gitdir: elsewhere").unwrap();
+        assert_eq!(
+            project_root(&deep).unwrap(),
+            std::fs::canonicalize(&deep).unwrap()
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+}
