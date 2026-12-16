@@ -13,6 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 enum Mode {
     Modern,
     Legacy,
+    LegacyRpcError,
     Redirect,
 }
 
@@ -211,7 +212,12 @@ async fn serve(
             let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
             respond(&mut stream, "200 OK", &[json_type], &reply.to_string()).await;
         }
-        Mode::Legacy => {
+        Mode::Legacy | Mode::LegacyRpcError => {
+            if method == "server/discover" && mode == Mode::LegacyRpcError {
+                let error = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}});
+                respond(&mut stream, "200 OK", &[json_type], &error.to_string()).await;
+                return Some(());
+            }
             if method == "server/discover" {
                 respond(&mut stream, "400 Bad Request", &[], "").await;
                 return Some(());
@@ -460,4 +466,21 @@ async fn closed_client_fails_calls_cleanly() {
     client.close();
     let (results, _) = run_calls(&client, vec![("mcp__web__echo", json!({"value": "x"}))]).await;
     assert!(results.join("\n").contains("MCP connection is closed"));
+}
+
+#[tokio::test]
+async fn a_legacy_server_that_answers_discover_with_an_error_falls_back() {
+    let server = Server::start(Mode::LegacyRpcError).await;
+    let client = McpClient::connect(
+        McpServerConfig::http("old", &server.url).allow_tool("echo", McpToolPolicy::read_only()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        server
+            .seen()
+            .iter()
+            .any(|s| s.body["method"] == "initialize")
+    );
+    client.close();
 }

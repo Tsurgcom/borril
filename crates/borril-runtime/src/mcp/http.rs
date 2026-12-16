@@ -95,7 +95,35 @@ impl HttpSession {
             .and_then(|m| m.pointer("/error/code"))
             .and_then(Value::as_i64)
             .filter(|code| MODERN_ERRORS.contains(code));
-        if reply.status.is_success() {
+        let legacy_error = reply.status.is_success()
+            && modern_error.is_none()
+            && reply
+                .message
+                .as_ref()
+                .is_some_and(|m| m.get("error").is_some());
+        if let Some(code) = modern_error {
+            let supported: Vec<String> = reply
+                .message
+                .as_ref()
+                .and_then(|m| m.pointer("/error/data/supported"))
+                .and_then(Value::as_array)
+                .map(|v| {
+                    v.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if code != -32022
+                || !supported
+                    .iter()
+                    .any(|v| LEGACY_VERSIONS.contains(&v.as_str()))
+            {
+                return Err(response_value(reply.message.unwrap_or(Value::Null))
+                    .err()
+                    .unwrap_or_else(|| protocol("server rejected server/discover")));
+            }
+        } else if reply.status.is_success() && !legacy_error {
             let result = response_value(
                 reply
                     .message
@@ -120,32 +148,12 @@ impl HttpSession {
                     "server supports none of Borril's protocol versions: {versions:?}"
                 )));
             }
-        } else if let Some(code) = modern_error {
-            let supported: Vec<String> = reply
-                .message
-                .as_ref()
-                .and_then(|m| m.pointer("/error/data/supported"))
-                .and_then(Value::as_array)
-                .map(|v| {
-                    v.iter()
-                        .filter_map(Value::as_str)
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if code != -32022
-                || !supported
-                    .iter()
-                    .any(|v| LEGACY_VERSIONS.contains(&v.as_str()))
-            {
-                return Err(response_value(reply.message.unwrap_or(Value::Null))
-                    .err()
-                    .unwrap_or_else(|| protocol("server rejected server/discover")));
-            }
-        } else if !matches!(
-            reply.status,
-            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-        ) {
+        } else if !legacy_error
+            && !matches!(
+                reply.status,
+                StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            )
+        {
             return Err(status_error(reply.status, reply.message.as_ref()));
         }
         session.era = Era::Legacy;
