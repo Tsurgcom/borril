@@ -437,6 +437,26 @@ async fn a_spilled_artifact_keeps_its_sources_trust_and_reading_it_taints_only_t
     }
     assert!(by_source[&false].trusted);
     assert!(!by_source[&true].trusted);
+    let entries = rt
+        .list_frame_entries(session.instance_id(), 0, 100)
+        .await
+        .unwrap();
+    let mut noted: Vec<String> = entries
+        .iter()
+        .filter_map(|e| e.metadata.tool_details.as_ref())
+        .flat_map(ToolDetail::parse_all)
+        .filter_map(|d| match d {
+            ToolDetail::Truncated {
+                original_bytes,
+                artifact_id: Some(id),
+            } if original_bytes > 512 => Some(id),
+            _ => None,
+        })
+        .collect();
+    noted.sort();
+    let mut stored: Vec<String> = by_source.values().map(|a| a.artifact_id.clone()).collect();
+    stored.sort();
+    assert_eq!(noted, stored, "a spilled result tells the UI where it went");
 
     rt.shutdown().await;
 

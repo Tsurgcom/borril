@@ -6,7 +6,7 @@ use crate::actor::{
 use crate::builder::RuntimeBuilder;
 use crate::compaction::CompactionReport;
 use crate::context::ActorContext;
-use crate::events::AgentEvent;
+use crate::events::{AgentEvent, ToolProgress};
 use crate::hooks::{HookHandler, HookSlot};
 use crate::permissions::TemplatePermissions;
 use crate::plugin::{LoadedPlugin, Plugin, PluginInfo, expand_plugins, load_plugin};
@@ -247,6 +247,7 @@ pub(crate) struct RuntimeInner {
     pub(crate) boot_id: String,
     config: Arc<StdMutex<RuntimeConfig>>,
     pub(crate) hygiene: Arc<OutputHygiene>,
+    pub(crate) parked_notices: StdMutex<HashMap<String, Vec<borril_kernel::HostNotice>>>,
     pub(crate) pricing: Arc<PricingRegistry>,
     pub(crate) telemetry: TelemetryExporter,
     pub(crate) hooks: Arc<RwLock<Option<Arc<dyn HookHandler>>>>,
@@ -278,6 +279,34 @@ pub(crate) struct RuntimeInner {
 }
 
 impl RuntimeInner {
+    pub(crate) fn park_notices(
+        &self,
+        instance: &InstanceId,
+        notices: impl IntoIterator<Item = borril_kernel::HostNotice>,
+    ) {
+        let notices: Vec<_> = notices.into_iter().collect();
+        if notices.is_empty() {
+            return;
+        }
+        self.parked_notices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(instance.canonical())
+            .or_default()
+            .extend(notices);
+    }
+
+    pub(crate) fn take_parked_notices(
+        &self,
+        instance: &InstanceId,
+    ) -> Vec<borril_kernel::HostNotice> {
+        self.parked_notices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&instance.canonical())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn config_snapshot(&self) -> RuntimeConfig {
         self.config
             .lock()
@@ -1120,6 +1149,7 @@ impl BorrilRuntime {
                     boot_id: Uuid::new_v4().to_string(),
                     config: Arc::new(StdMutex::new(config)),
                     hygiene: Arc::new(hygiene),
+                    parked_notices: StdMutex::new(HashMap::new()),
                     pricing: Arc::new(pricing),
                     telemetry,
                     hooks: Arc::new(RwLock::new(None)),
@@ -1444,9 +1474,15 @@ impl BorrilRuntime {
     ///
     /// Typed tools get this through [`ToolCx::progress`]. A raw [`ToolHandler`], such as a
     /// bridge to tools in another process, calls it with the turn, call id and tool name.
+    /// Secrets the runtime's output hygiene knows are redacted from the message and data.
     pub fn tool_progress_callback(&self) -> crate::typed_tool::ToolProgressCallback {
         let residents = self.inner.residents.clone();
+        let hygiene = self.inner.hygiene.clone();
         Arc::new(move |turn_id, call_id, tool_name, progress| {
+            let progress = ToolProgress {
+                message: progress.message.map(|m| hygiene.redact_str(&m)),
+                data: hygiene.redact_value(progress.data),
+            };
             let residents = residents.clone();
             let turn_id = turn_id.to_string();
             let call_id = call_id.to_string();
@@ -2604,8 +2640,9 @@ impl BorrilRuntime {
     /// turn, or at the start of the next turn when the instance is idle. A notice never starts
     /// a turn, never reads as a message from the user, and is cut to
     /// [`MAX_HOST_NOTICE_BYTES`](borril_kernel::MAX_HOST_NOTICE_BYTES). A notice that arrives
-    /// while a turn runs is kept in memory until that turn's next model call or its end, so a
-    /// crash in between loses it. Returns once the notice is stored or queued.
+    /// while a turn runs or waits on an approval is kept in this runtime's memory, also while
+    /// the waiting instance hibernates, until a model call reads it or the turn ends, so a
+    /// restart in between loses it. Returns once the notice is stored or queued.
     ///
     /// # Errors
     ///

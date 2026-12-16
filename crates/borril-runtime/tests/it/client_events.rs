@@ -305,3 +305,101 @@ async fn a_host_notice_to_an_idle_instance_reaches_the_next_turn_as_a_system_not
         .expect("the next turn reads the notice");
     assert_ne!(message.role, borril_kernel::ProjectedRole::User);
 }
+
+#[tokio::test]
+async fn a_notice_to_a_turn_waiting_on_approval_survives_its_eviction_and_reaches_the_resumed_call()
+{
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            ScriptedProvider::tool_calls([("deploy", json!({}))]),
+            answer("Deployed."),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .tool(
+            tool_fn("deploy", |_: Value, _cx| async move { Ok("deployed") })
+                .mutating()
+                .permission(Permission::Ask),
+        )
+        .agent(
+            AgentDef::new("ops")
+                .model("mock/demo-1")
+                .tools(["deploy"])
+                .budget_policy(borril_kernel::BudgetPolicy {
+                    idle_evict_ms: 50,
+                    ..Default::default()
+                }),
+        )
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("ops", "u5");
+    let outcome = session.run("ship it").await.unwrap().outcome;
+    let TurnOutcome::Suspended { interaction, .. } = outcome else {
+        panic!("expected an approval, got {outcome:?}");
+    };
+    rt.notify(session.instance_id(), "NOTICE_WHILE_WAITING")
+        .await
+        .unwrap();
+    let mut evicted = false;
+    for _ in 0..100 {
+        let insp = rt.inspect(session.instance_id()).await.unwrap().unwrap();
+        if !insp.resident {
+            evicted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(evicted, "the waiting instance hibernates again");
+    let mut stream = session.approve(interaction.interaction_id).await.unwrap();
+    while stream.next().await.is_some() {}
+    let requests = provider.seen_requests();
+    assert_eq!(requests.len(), 2);
+    let message = requests[1]
+        .layer3_messages
+        .iter()
+        .find(|m| {
+            serde_json::to_string(m)
+                .unwrap()
+                .contains("NOTICE_WHILE_WAITING")
+        })
+        .expect("the resumed call reads the notice");
+    assert_ne!(message.role, borril_kernel::ProjectedRole::User);
+}
+
+#[tokio::test]
+async fn tool_progress_is_redacted_like_tool_output() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            ScriptedProvider::tool_calls([("login", json!({}))]),
+            answer("Logged in."),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider)
+        .hygiene(borril_runtime::OutputHygiene {
+            secret_values: vec!["sk-progress-secret".into()],
+            ..Default::default()
+        })
+        .tool(tool_fn("login", |_: Value, cx: ToolCx| async move {
+            cx.progress.send_text("using sk-progress-secret now");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Ok("ok")
+        }))
+        .agent(AgentDef::new("ops").model("mock/demo-1").tools(["login"]))
+        .build()
+        .await
+        .unwrap();
+    let mut stream = rt.session("ops", "u6").send("log in").await.unwrap();
+    let mut shown = Vec::new();
+    while let Some(event) = stream.next().await {
+        if let AgentEvent::ToolCallProgress { progress, .. } = event {
+            shown.push(progress.message.unwrap_or_default());
+        }
+    }
+    assert_eq!(shown.len(), 1);
+    assert!(!shown[0].contains("sk-progress-secret"), "{shown:?}");
+}

@@ -1413,6 +1413,33 @@ async fn run_instance_actor_inner(
         }
     }
 
+    let parked = handles
+        .runtime
+        .upgrade()
+        .map(|rt| rt.take_parked_notices(&state.id))
+        .unwrap_or_default();
+    for notice in parked {
+        let effects = borril_kernel::step(&mut state, KernelEvent::NoticeArrived(notice));
+        if drive_effects(
+            &mut state,
+            effects,
+            &handles,
+            &residency_gate,
+            &kernel_bridge_tx,
+            &internal_tx,
+            &mut exec,
+            &provider_session,
+            &fallback_session,
+            cleanup,
+            &mut cmd_rx,
+            false,
+        )
+        .await
+        {
+            return;
+        }
+    }
+
     if state.lifecycle == LifecycleState::Active && state.active_turn.is_none() {
         match retry_store_op(|| handles.store.pop_mailbox_fenced(&state.id, state.fence)).await {
             Ok(Some(item)) => {
@@ -4000,6 +4027,7 @@ async fn drive_effects(
             Effect::SuspendAndEvict { .. } => {
                 exec.cancel_all_inflight().await;
                 if let Some(rt) = handles.runtime.upgrade() {
+                    rt.park_notices(&state.id, state.pending_notices.drain(..));
                     let _inst_lock = rt.acquire_instance_lock(&state.id).await;
                     cleanup.remove_now().await;
                     drop(_inst_lock);
@@ -4018,6 +4046,7 @@ async fn drive_effects(
                         .is_some_and(|rt| rt.is_shutting_down());
 
                 let inst_lock = if let Some(rt) = handles.runtime.upgrade() {
+                    rt.park_notices(&state.id, state.pending_notices.drain(..));
                     Some(rt.acquire_instance_lock(&state.id).await)
                 } else {
                     None
@@ -4929,6 +4958,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                                             now_epoch_ms(),
                                         )
                                         .await;
+                                    let details = crate::tools::note_spill(details, &clean);
                                     ToolExecutionOutcome::Ok {
                                         details,
                                         content: clean,

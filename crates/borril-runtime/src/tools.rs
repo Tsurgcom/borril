@@ -44,6 +44,28 @@ pub trait ToolHandler: Send + Sync {
     }
 }
 
+pub(crate) fn note_spill(details: Option<Value>, content: &Value) -> Option<Value> {
+    let Some(artifact_id) = content.get("spilled_to_artifact").and_then(Value::as_str) else {
+        return details;
+    };
+    let detail = borril_kernel::ToolDetail::Truncated {
+        original_bytes: content
+            .get("original_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        artifact_id: Some(artifact_id.to_string()),
+    }
+    .to_value();
+    Some(match details {
+        None | Some(Value::Null) => detail,
+        Some(Value::Array(mut items)) => {
+            items.push(detail);
+            Value::Array(items)
+        }
+        Some(other) => Value::Array(vec![other, detail]),
+    })
+}
+
 pub(crate) fn call_timeout(
     handler: &dyn ToolHandler,
     default: Duration,
@@ -1506,6 +1528,7 @@ async fn run_single_tool_call(
             let details = hygiene
                 .sanitize_details(store.as_ref(), &call_ctx, details, source_trust, now_ms)
                 .await;
+            let details = note_spill(details, &clean_val);
             ToolExecutionOutcome::Ok {
                 details,
                 content: clean_val,
