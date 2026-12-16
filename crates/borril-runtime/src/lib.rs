@@ -20,6 +20,7 @@ pub mod prelude;
 pub mod proactive;
 mod production;
 pub mod profile;
+pub mod prompts;
 pub mod runtime;
 pub mod schedules;
 pub mod schema;
@@ -73,6 +74,7 @@ pub use profile::{
     DEFAULT_LIMITS, EffectiveLimits, LimitKind, LimitName, LimitOverrides, LimitSource, Profile,
     format_usd, fraction_to_permille, usd_to_micro,
 };
+pub use prompts::{BasePrompt, EnvironmentPrompt, ProjectInstructions, PromptSettings};
 pub use runtime::{
     BorrilRuntime, DispatchHandle, EditHandle, ProviderSummary, ResumeHandle, RuntimeConfig,
     RuntimeError,

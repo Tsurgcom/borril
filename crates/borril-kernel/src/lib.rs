@@ -23,7 +23,8 @@ pub use frame::{
     BudgetNotice, EntryMetadata, FrameEntry, FrameEntryKind, FrameLog, HiddenRanges,
     ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole, RedoStash, WRAPPER_TAGS,
     compute_host_truth_diff, deterministic_repair_id, estimate_static_overhead_tokens,
-    neutralise_wrapper_tags, project_request, select_compaction_cut, unmark_untrusted,
+    neutralise_wrapper_tags, project_request, select_compaction_cut, system_notice,
+    unmark_untrusted,
 };
 pub use guardrails::{
     GuardrailConfig, GuardrailState, OutcomeObservation, OutcomeReport, PreExecVerdict,
@@ -53,8 +54,9 @@ pub use tool_call::{
 pub use types::{
     BudgetPolicy, CancelReason, CancelScope, CompactionReason, ConcurrencyClass, ContentPart,
     ContextFragment, CoreProfile, CoreProfileSchema, CoreProfileSlotSpec, DenialSource, Envelope,
-    FailureCode, FragmentKind, FragmentRole, InputPreamble, InstanceId, ModelPolicy, ModelRef,
-    OnSteerPolicy, PendingInteraction, PortSpec, ProfilePatch, ReasoningBlock, ReasoningEffort,
-    ResumeDecision, SenderRef, SkillSummary, SpawnMode, SteerMessage, StopReason, StreamMode,
-    TemplateSpec, TokenUsage, ToolSpec, TrustLevel, TurnOutcome,
+    FailureCode, FragmentKind, FragmentRole, InputPreamble, InstanceId, InstructionBlock,
+    InstructionSource, ModelPolicy, ModelRef, OnSteerPolicy, PendingInteraction, PortSpec,
+    ProfilePatch, PromptLayers, ReasoningBlock, ReasoningEffort, ResumeDecision, SenderRef,
+    SkillSummary, SpawnMode, SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage,
+    ToolSpec, TrustLevel, TurnOutcome,
 };

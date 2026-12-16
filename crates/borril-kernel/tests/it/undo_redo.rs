@@ -57,6 +57,7 @@ fn template() -> Arc<TemplateSpec> {
         auto_recall_limit: 5,
         background_review: false,
         time: TimeSettings::default(),
+        prompt: Default::default(),
     })
 }
 

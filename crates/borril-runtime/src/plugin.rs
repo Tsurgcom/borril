@@ -122,6 +122,7 @@ pub struct PluginRegistrar {
     pinned_skills: Vec<SkillSummary>,
     skill_resources: SkillResources,
     instructions: Vec<String>,
+    project_instructions: Vec<crate::ProjectInstructions>,
     hooks: Vec<Arc<dyn HookHandler>>,
     commands: Vec<crate::Command>,
     errors: Vec<String>,
@@ -226,11 +227,32 @@ impl PluginRegistrar {
         self
     }
 
-    /// Appends text to the instructions of every agent that enables the plugin.
+    /// Adds instructions to the system prompt of every agent that enables the plugin.
+    ///
+    /// They appear in a `<plugin>` block ranked below the base rules and the agent's own
+    /// instructions.
     pub fn instructions(&mut self, text: impl Into<String>) -> &mut Self {
         let text = text.into();
         if !text.trim().is_empty() {
             self.instructions.push(text.trim().to_owned());
+        }
+        self
+    }
+
+    /// Adds project or app instructions, such as the contents of an `AGENTS.md` file, to every
+    /// agent that enables the plugin.
+    ///
+    /// They appear in the agent's system prompt under `source`, ranked below the base rules and
+    /// the agent's own instructions. Text that is empty or only whitespace is ignored.
+    pub fn project_instructions(
+        &mut self,
+        source: impl Into<String>,
+        text: impl Into<String>,
+    ) -> &mut Self {
+        let text = text.into();
+        if !text.trim().is_empty() {
+            self.project_instructions
+                .push(crate::ProjectInstructions::new(source, text));
         }
         self
     }
@@ -261,7 +283,7 @@ pub struct PluginInfo {
     pub tools: Vec<String>,
     /// IDs of the plugin's skills, pinned ones included.
     pub skills: Vec<String>,
-    /// Instruction fragment appended to each enabling agent's instructions.
+    /// Instructions added to the system prompt of each enabling agent.
     pub instructions: String,
     /// Whether the plugin installs hooks.
     pub hooks: bool,
@@ -282,6 +304,7 @@ pub(crate) struct LoadedPlugin {
     pub(crate) skill_resources: SkillResources,
     pub(crate) hooks: Option<Arc<dyn HookHandler>>,
     pub(crate) commands: Vec<crate::Command>,
+    pub(crate) project_instructions: Vec<crate::ProjectInstructions>,
     pub(crate) plugin: Arc<dyn Plugin>,
 }
 
@@ -401,6 +424,7 @@ pub(crate) fn load_plugin(
         skill_resources: registrar.skill_resources,
         hooks,
         commands: registrar.commands,
+        project_instructions: registrar.project_instructions,
         plugin,
     })
 }
@@ -409,10 +433,6 @@ pub(crate) struct PluginExpansion {
     pub(crate) handlers: BTreeMap<String, Arc<dyn ToolHandler>>,
     pub(crate) meta: BTreeMap<String, (Permission, bool)>,
     pub(crate) hooks: Option<Arc<dyn HookHandler>>,
-}
-
-pub(crate) fn plugin_instruction_block(name: &str, instructions: &str) -> String {
-    format!("<plugin name=\"{name}\">\n{instructions}\n</plugin>")
 }
 
 pub(crate) fn expand_plugins(
@@ -486,14 +506,17 @@ pub(crate) fn expand_plugins(
         for (skill_id, resources) in &plugin.skill_resources {
             skill_resources.insert(skill_id.clone(), resources.clone());
         }
-        if !plugin.info.instructions.is_empty() {
-            let block = plugin_instruction_block(pname, &plugin.info.instructions);
-            if !template.persona.contains(&block) {
-                if !template.persona.is_empty() {
-                    template.persona.push_str("\n\n");
-                }
-                template.persona.push_str(&block);
-            }
+        crate::prompts::add_plugin_instructions(
+            &mut template.prompt,
+            pname,
+            &plugin.info.instructions,
+        );
+        for block in &plugin.project_instructions {
+            crate::prompts::add_project_instructions(
+                &mut template.prompt,
+                &block.source,
+                &block.text,
+            );
         }
         if let Some(h) = &plugin.hooks {
             hooks.push(h.clone());

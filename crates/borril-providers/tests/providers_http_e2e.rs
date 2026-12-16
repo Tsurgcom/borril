@@ -96,6 +96,7 @@ fn sample_projected_request() -> ProjectedRequest {
             },
         ],
         estimated_input_tokens: 120,
+        layer1_prompt: Default::default(),
     }
 }
 
@@ -492,7 +493,7 @@ fn anthropic_c3_system_placement_and_empty_text_filtering_and_tool_id_normalizat
     assert_eq!(opus_msgs[1]["role"], "system");
     assert_eq!(
         opus_msgs[1]["content"][0]["text"],
-        "Previous turn interrupted."
+        "<system_notice>\nPrevious turn interrupted.\n</system_notice>"
     );
     assert_eq!(opus_msgs[2]["role"], "assistant");
     assert_eq!(opus_msgs[2]["content"][0]["id"], "call_bad_id_99");

@@ -323,10 +323,15 @@ async fn templates_enable_builtin_and_host_plugins_by_name() {
             "{expected} missing from {names:?}"
         );
     }
-    assert!(first.layer1_persona.starts_with("Code well."));
-    assert!(first.layer1_persona.contains("<plugin name=\"sandbox\">"));
-    assert!(first.layer1_persona.contains("NOTES-INSTRUCTIONS"));
-    assert!(!first.layer1_persona.contains("NOTE-BODY"));
+    assert_eq!(first.layer1_persona, "Code well.");
+    assert!(
+        borril_providers::http_common::render_layer1_system(first)
+            .contains("<plugin name=\"sandbox\">")
+    );
+    assert!(
+        borril_providers::http_common::render_layer1_system(first).contains("NOTES-INSTRUCTIONS")
+    );
+    assert!(!borril_providers::http_common::render_layer1_system(first).contains("NOTE-BODY"));
 
     assert!(!tool_result(&requests, "c_write").1);
     assert_eq!(tool_result(&requests, "c_note"), (json!("noted"), false));

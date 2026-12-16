@@ -169,8 +169,9 @@ async fn builtin_python_plugin_runs_with_configured_limits() {
     let result = tool_result(&requests, "calc");
     assert_eq!(result["result"], "42", "{result}");
     assert!(
-        requests[0].layer1_persona.contains("recurse 77 levels"),
+        borril_providers::http_common::render_layer1_system(&requests[0])
+            .contains("recurse 77 levels"),
         "{}",
-        requests[0].layer1_persona
+        borril_providers::http_common::render_layer1_system(&requests[0])
     );
 }

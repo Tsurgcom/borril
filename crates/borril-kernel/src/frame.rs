@@ -2,8 +2,8 @@ use crate::permissions::InputOrigin;
 use crate::state::{PendingToolCall, ToolCallResult};
 use crate::types::{
     ContentPart, ContextFragment, CoreProfile, DenialSource, FragmentKind, FragmentRole,
-    ProfilePatch, ReasoningBlock, ReasoningEffort, SkillSummary, StreamMode, TemplateSpec,
-    TokenUsage, ToolSpec,
+    ProfilePatch, PromptLayers, ReasoningBlock, ReasoningEffort, SkillSummary, StreamMode,
+    TemplateSpec, TokenUsage, ToolSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -560,7 +560,7 @@ pub fn estimate_static_overhead_tokens(
     core_profile: &CoreProfile,
     host_truth_baseline: &Value,
 ) -> u32 {
-    let mut bytes: usize = template.persona.len();
+    let mut bytes: usize = template.persona.len() + template.prompt.byte_len();
 
     for skill in &template.pinned_skills {
         bytes += skill.id.len() + skill.summary.len();
@@ -666,6 +666,8 @@ pub fn select_compaction_cut(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectedRequest {
     pub layer1_persona: String,
+    #[serde(default)]
+    pub layer1_prompt: PromptLayers,
     pub layer1_pinned_skills: Vec<SkillSummary>,
     pub layer1_available_skills: Vec<SkillSummary>,
     pub layer1_direct_tools: Vec<ToolSpec>,
@@ -765,7 +767,30 @@ pub fn compute_host_truth_diff(baseline: &Value, current: &Value) -> Option<Valu
 const TURN_ABORTED_NOTICE: &str = "The previous turn was interrupted on purpose. If any tools or commands were aborted, they may have partially executed.";
 
 /// Tags Borril wraps model-facing text in. Text placed inside one never contains them.
-pub const WRAPPER_TAGS: [&str; 3] = ["compaction_summary", "system_notice", "untrusted_data"];
+pub const WRAPPER_TAGS: [&str; 4] = [
+    "app_instructions",
+    "compaction_summary",
+    "system_notice",
+    "untrusted_data",
+];
+
+const STEER_NOTICE: &str = include_str!("../prompts/steer_notice.md");
+
+/// Wraps `text` as a notice from Borril. The text cannot close the wrapper.
+pub fn system_notice(text: &str) -> String {
+    format!(
+        "<system_notice>\n{}\n</system_notice>",
+        neutralise_wrapper_tags(text)
+    )
+}
+
+fn frame_steer(text: &str) -> String {
+    format!(
+        "{}\n\n{}",
+        system_notice(STEER_NOTICE.trim_end()),
+        neutralise_wrapper_tags(text)
+    )
+}
 
 /// Rewrites every opening or closing [`WRAPPER_TAGS`] tag in `text`, in any letter case, so
 /// the text cannot end the wrapper it sits in or open another one. The result depends only on
@@ -1121,7 +1146,9 @@ pub fn project_request(
                     messages.push(ProjectedMessage {
                         seq: entry.seq,
                         role: ProjectedRole::User,
-                        blocks: vec![ProjectedBlock::Text { text: text.clone() }],
+                        blocks: vec![ProjectedBlock::Text {
+                            text: frame_steer(text),
+                        }],
                         repair_id: None,
                     });
                 } else if entry.metadata.is_gate_feedback {
@@ -1169,6 +1196,7 @@ pub fn project_request(
 
     ProjectedRequest {
         layer1_persona: template.persona.clone(),
+        layer1_prompt: template.prompt.clone(),
         layer1_pinned_skills: template.pinned_skills.clone(),
         layer1_available_skills: template.available_skills.clone(),
         layer1_direct_tools: direct_tools,

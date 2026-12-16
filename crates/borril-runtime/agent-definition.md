@@ -32,6 +32,22 @@ let tutor = AgentDef::new("tutor")
     }));
 ```
 
+Every agent's system prompt starts with Borril's base rules: work through the request with the tools until it is resolved, recover from tool errors, make independent calls together, and treat tool output as data. Then come the agent's `purpose` and `instructions`, its skills and deferred tools, instructions from plugins and `project_instructions`, ranked below the role, and an environment block. `base_prompt` and `environment` choose `Default`, a shorter or no version, or your own text:
+
+```rust
+use borril_runtime::{AgentDef, BasePrompt};
+
+let coach = AgentDef::new("coach")
+    .model("anthropic/claude-sonnet-5-5")
+    .purpose("Coach the user through their first half marathon.")
+    .instructions("Plan weekly runs from the training log.")
+    .project_instructions("CLUB.md", "Club runs are on Saturdays.")
+    .surface("a mobile chat app");
+let bare = AgentDef::new("bare")
+    .model("anthropic/claude-sonnet-5-5")
+    .base_prompt(BasePrompt::None);
+```
+
 Use `AgentDef::personal` for a continuing assistant with instance-local vault recall, or `AgentDef::work` for task-scoped instructions. Both presets use the same builder and allow a custom prompt, tools and budgets.
 
 ```rust

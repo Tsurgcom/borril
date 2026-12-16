@@ -7,7 +7,7 @@ import re
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Optional, Sequence, TextIO
+from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence, TextIO
 
 from .client import (
     BorrilClient,
@@ -27,6 +27,7 @@ from .events import (
 )
 from .limits import Limit, MoneyLimit, Profile
 from .plugins import Plugin, PluginSource, WasmPlugin, resolve_plugins
+from .prompts import PromptChoice, prompt_to_wire
 from .sandbox import Sandbox
 from .schedules import Interval, Schedule
 from .skills import Skill, SkillSource, resolve_skills
@@ -1076,9 +1077,32 @@ class Agent:
     `session(key)`, `run`, `stream` or `ask`. Each session key is one durable
     conversation.
 
+    Every agent's system prompt starts with Borril's base rules (finish the
+    task, recover from tool errors, treat tool output as data), then the
+    purpose and instructions, tools and skills, project instructions and an
+    environment block. `base_prompt`, `environment` and the fields below
+    choose each part.
+
     Args:
         model: Model as `provider/model`, such as `anthropic/claude-sonnet-5-5`.
-        instructions: System instructions.
+        instructions: System instructions: the agent's role, after the base
+            rules and the purpose.
+        purpose: One line saying who the agent serves and what for, such as
+            `"Coach the user through their first half marathon."`. It is
+            shown right after the base rules, so the model reads every
+            request through it.
+        base_prompt: The harness rules at the start of the system prompt.
+            `"default"` is Borril's text for any kind of agent, `"minimal"` a
+            short version, `"none"` leaves them out, and a `CustomPrompt`
+            replaces them with your own text.
+        project_instructions: Project or app instructions by source, such as
+            `{"AGENTS.md": text}`. They are ranked below the base rules and
+            `instructions`.
+        environment: The environment block at the end of the system prompt:
+            `"default"` names the `surface` and explains the message time
+            stamps, `"none"` leaves it out, and a `CustomPrompt` replaces it.
+        surface: Where the agent is used, such as `"a chat app"`, named in the
+            default environment block.
         tools: Functions or `Tool` objects the model can call. Plain functions
             are wrapped with `tool`.
         skills: Skills the model loads on demand with the built-in
@@ -1185,7 +1209,8 @@ class Agent:
             for the agent's model.
 
     Raises:
-        ValueError: A skill or plugin path holds no valid skill or plugin, two
+        ValueError: `base_prompt` or `environment` is not a known mode or a
+            `CustomPrompt`, a skill or plugin path holds no valid skill or plugin, two
             different skills share a name, or a plugin is listed twice, or
             `sandbox`, `daemon_args` or `profile` is given with `socket` or
             `client`,
@@ -1208,6 +1233,11 @@ class Agent:
         *,
         model: str,
         instructions: str = "",
+        purpose: Optional[str] = None,
+        base_prompt: PromptChoice = "default",
+        project_instructions: Optional[Mapping[str, str]] = None,
+        environment: PromptChoice = "default",
+        surface: Optional[str] = None,
         tools: Sequence[Tool | Callable[..., Any]] = (),
         skills: Sequence[SkillSource] = (),
         pinned_skills: Sequence[SkillSource] = (),
@@ -1258,6 +1288,12 @@ class Agent:
             )
         self.model = model
         self.instructions = instructions
+        self.purpose = purpose
+        self.base_prompt = base_prompt
+        self.project_instructions = dict(project_instructions or {})
+        self.environment = environment
+        self.surface = surface
+        prompt_to_wire(base_prompt=base_prompt, environment=environment)
         self.tools: list[Tool] = [t if isinstance(t, Tool) else Tool(t) for t in tools]
         self._skill_sources = _source_list(skills)
         self._pinned_skill_sources = _source_list(pinned_skills)
@@ -1453,6 +1489,11 @@ class Agent:
             disabled_commands=self.disabled_commands,
             permission_mode=self.permission_mode,
             judge_model=self.judge_model,
+            purpose=self.purpose,
+            base_prompt=self.base_prompt,
+            project_instructions=self.project_instructions,
+            environment=self.environment,
+            surface=self.surface,
         )
 
     async def _model_template(self, model: str) -> str:

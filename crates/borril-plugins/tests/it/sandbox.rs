@@ -163,8 +163,7 @@ async fn file_tools_work_inside_the_workspace() {
     let bash = tools.iter().find(|t| t.name == "bash").unwrap();
     assert_eq!(bash.trust, TrustLevel::Trusted);
     assert!(
-        requests[0]
-            .layer1_persona
+        borril_providers::http_common::render_layer1_system(&requests[0])
             .contains("<plugin name=\"sandbox\">")
     );
 }
@@ -414,7 +413,10 @@ async fn bash_results_are_untrusted_when_the_network_is_on() {
         .find(|t| t.name == "bash")
         .unwrap();
     assert_eq!(bash.trust, TrustLevel::UntrustedExternal);
-    assert!(request.layer1_persona.contains("can use the network"));
+    assert!(
+        borril_providers::http_common::render_layer1_system(request)
+            .contains("can use the network")
+    );
     rt.shutdown().await;
 }
 
@@ -491,7 +493,7 @@ async fn bash_stops_a_cpu_burning_loop_at_its_cpu_limit() {
     );
     assert!(output.contains(&(1u64 << 30).to_string()), "{output}");
 
-    let persona = &requests[0].layer1_persona;
+    let persona = &borril_providers::http_common::render_layer1_system(&requests[0]);
     assert!(
         persona.contains("1 seconds of CPU time per process"),
         "{persona}"
@@ -1032,9 +1034,15 @@ async fn templates_choose_the_network_by_enabling_a_variant() {
             .trust
     };
     assert_eq!(bash_trust(&requests[0]), TrustLevel::Trusted);
-    assert!(requests[0].layer1_persona.contains("no network access"));
+    assert!(
+        borril_providers::http_common::render_layer1_system(&requests[0])
+            .contains("no network access")
+    );
     assert_eq!(bash_trust(&requests[1]), TrustLevel::UntrustedExternal);
-    assert!(requests[1].layer1_persona.contains("can use the network"));
+    assert!(
+        borril_providers::http_common::render_layer1_system(&requests[1])
+            .contains("can use the network")
+    );
 
     rt.shutdown().await;
 

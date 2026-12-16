@@ -5,7 +5,7 @@ use std::path::Path;
 
 /// Reads an agent from a JSON file, for running it without Python.
 ///
-/// The file holds `name`, `model` and optionally `instructions`, `skills` (directories
+/// The file holds `name`, `model` and optionally `purpose`, `instructions`, `skills` (directories
 /// of skill folders, relative to the file), `plugins` (built-in plugin names such as
 /// `sandbox`) and `max_steps`.
 ///
@@ -49,6 +49,9 @@ pub fn parse(text: &str, base: &Path) -> Result<AgentDef, String> {
         return Err(format!("'model' must be provider/model, got '{model}'"));
     }
     let mut agent = AgentDef::new(name).model(model);
+    if let Some(purpose) = field("purpose") {
+        agent = agent.purpose(purpose);
+    }
     if let Some(instructions) = field("instructions") {
         agent = agent.instructions(instructions);
     }

@@ -68,6 +68,7 @@ pub(crate) fn judge_projection(request: &JudgeRequest) -> ProjectedRequest {
     }
     ProjectedRequest {
         layer1_persona: JUDGE_PERSONA.into(),
+        layer1_prompt: Default::default(),
         layer1_pinned_skills: Vec::new(),
         layer1_available_skills: Vec::new(),
         layer1_direct_tools: Vec::new(),

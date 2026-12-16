@@ -134,11 +134,12 @@ async fn runs_python_and_returns_result_and_output() {
         .expect("python tool is registered");
     assert_eq!(python.trust, TrustLevel::Trusted);
     assert!(
-        requests[0]
-            .layer1_persona
+        borril_providers::http_common::render_layer1_system(&requests[0])
             .contains("<plugin name=\"python\">")
     );
-    assert!(requests[0].layer1_persona.contains("no filesystem"));
+    assert!(
+        borril_providers::http_common::render_layer1_system(&requests[0]).contains("no filesystem")
+    );
 }
 
 #[tokio::test]

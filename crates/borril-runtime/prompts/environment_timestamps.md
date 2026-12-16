@@ -1,0 +1,1 @@
+A message that starts a turn may begin with a bracketed stamp giving its date, weekday, local time and time zone, and the time since the previous message. Use the latest stamp whenever the date or time matters.

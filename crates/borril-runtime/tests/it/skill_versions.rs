@@ -253,7 +253,7 @@ async fn a_new_plugin_version_reaches_new_snapshots_and_never_rewrites_history()
     let second_turn = &requests[requests.len() - 3..];
     for request in second_turn {
         assert_eq!(pinned(request), "STYLE-v1");
-        assert!(request.layer1_persona.contains("NOTES-v1"));
+        assert!(borril_providers::http_common::render_layer1_system(request).contains("NOTES-v1"));
     }
     let last_running = second_turn[2].clone();
     assert_eq!(loaded(&last_running, "c2"), "GUIDE-v1");
@@ -265,7 +265,7 @@ async fn a_new_plugin_version_reaches_new_snapshots_and_never_rewrites_history()
     rt.session("writer", "carol").run("go").await.unwrap();
     let carol = scripted.seen_requests().pop().unwrap();
     assert_eq!(pinned(&carol), "STYLE-v2");
-    assert!(carol.layer1_persona.contains("NOTES-v2"));
+    assert!(borril_providers::http_common::render_layer1_system(&carol).contains("NOTES-v2"));
 
     tokio::time::timeout(Duration::from_secs(5), async {
         while rt.is_resident(alice.instance_id()).await {
@@ -281,7 +281,7 @@ async fn a_new_plugin_version_reaches_new_snapshots_and_never_rewrites_history()
     let requests = scripted.seen_requests();
     let reloaded = &requests[requests.len() - 2];
     assert_eq!(pinned(reloaded), "STYLE-v2");
-    assert!(reloaded.layer1_persona.contains("NOTES-v2"));
+    assert!(borril_providers::http_common::render_layer1_system(reloaded).contains("NOTES-v2"));
     assert!(
         reloaded
             .layer3_messages

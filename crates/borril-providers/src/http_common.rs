@@ -1,6 +1,8 @@
 use crate::sse::{SseEvent, SseParser};
 use crate::{ProviderError, ProviderEvent, ProviderEventStream};
-use borril_kernel::{ContextFragment, FragmentKind, ProjectedRequest, StopReason, TokenUsage};
+use borril_kernel::{
+    ContextFragment, FragmentKind, InstructionSource, ProjectedRequest, StopReason, TokenUsage,
+};
 use futures::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
@@ -450,7 +452,19 @@ pub fn format_value_text(val: &Value) -> String {
     }
 }
 
+/// Whether a fragment is a notice from Borril, which renders inside a `<system_notice>` wrapper.
+pub fn is_system_notice(frag: &ContextFragment) -> bool {
+    match &frag.kind {
+        FragmentKind::TurnAborted | FragmentKind::GateFeedback => true,
+        FragmentKind::Custom(kind) => kind == "system_notice",
+        _ => false,
+    }
+}
+
 pub fn render_fragment_text(frag: &ContextFragment) -> String {
+    if is_system_notice(frag) {
+        return borril_kernel::system_notice(&frag.text);
+    }
     match frag.kind {
         FragmentKind::HostTruthDiff => format!("Updated host state: {}", frag.text),
         FragmentKind::ProfileUpdate => format!("Core profile updated: {}", frag.text),
@@ -458,10 +472,13 @@ pub fn render_fragment_text(frag: &ContextFragment) -> String {
         | FragmentKind::GateFeedback
         | FragmentKind::VaultRecall
         | FragmentKind::CompactionSummary
-        | FragmentKind::CurrentTime
         | FragmentKind::Custom(_) => frag.text.clone(),
     }
 }
+
+const COMPACTION_NOTICE: &str = include_str!("../prompts/compaction_notice.md");
+const OUTPUT_SCHEMA_NOTE: &str = include_str!("../prompts/output_schema.md");
+const APP_INSTRUCTIONS_NOTE: &str = include_str!("../prompts/app_instructions.md");
 
 pub fn render_compaction_summary(summary: &str) -> Option<String> {
     let trimmed = summary.trim();
@@ -469,14 +486,36 @@ pub fn render_compaction_summary(summary: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "<compaction_summary>\n{}\n</compaction_summary>",
+        "{}\n\n<compaction_summary>\n{}\n</compaction_summary>",
+        borril_kernel::system_notice(COMPACTION_NOTICE.trim_end()),
         borril_kernel::neutralise_wrapper_tags(trimmed)
     ))
 }
 
+fn push_section(out: &mut String, section: &str) {
+    if section.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(section);
+}
+
 pub fn render_layer1_system(req: &ProjectedRequest) -> String {
+    let prompt = &req.layer1_prompt;
     let mut out = String::new();
-    out.push_str(&req.layer1_persona);
+    push_section(&mut out, prompt.base.trim_end());
+    if let Some(purpose) = prompt.purpose.as_deref().map(str::trim)
+        && !purpose.is_empty()
+    {
+        push_section(&mut out, &format!("Your purpose: {purpose}"));
+    }
+    if out.is_empty() {
+        out.push_str(&req.layer1_persona);
+    } else {
+        push_section(&mut out, &req.layer1_persona);
+    }
 
     if !req.layer1_pinned_skills.is_empty() {
         out.push_str("\n\n<pinned_skills>\n");
@@ -511,11 +550,46 @@ pub fn render_layer1_system(req: &ProjectedRequest) -> String {
 
     if let Some(schema) = &req.layer1_output_schema {
         out.push_str("\n\n<port_output_schema>\n");
+        out.push_str(OUTPUT_SCHEMA_NOTE.trim_end());
+        out.push('\n');
         out.push_str(&serde_json::to_string(schema).unwrap_or_default());
         out.push_str("\n</port_output_schema>");
     }
 
+    if !prompt.app_instructions.is_empty() {
+        let mut block = String::from("<app_instructions>\n");
+        block.push_str(APP_INSTRUCTIONS_NOTE.trim_end());
+        for item in &prompt.app_instructions {
+            let (tag, attr) = match item.kind {
+                InstructionSource::Plugin => ("plugin", "name"),
+                InstructionSource::Project => ("project_instructions", "source"),
+            };
+            block.push_str(&format!(
+                "\n<{tag} {attr}=\"{}\">\n{}\n</{tag}>",
+                escape_attr(&item.source),
+                borril_kernel::neutralise_wrapper_tags(item.text.trim_end())
+            ));
+        }
+        block.push_str("\n</app_instructions>");
+        push_section(&mut out, &block);
+    }
+
+    let environment = prompt.environment.trim_end();
+    if !environment.is_empty() {
+        push_section(
+            &mut out,
+            &format!("<environment>\n{environment}\n</environment>"),
+        );
+    }
+
     out
+}
+
+fn escape_attr(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
 }
 
 pub fn render_user_message_text(val: &Value) -> String {

@@ -440,15 +440,15 @@ async fn a_changed_host_plugin_is_a_new_version_for_templates_registered_after_i
     scripted.push_script(text("old"));
     conn.run("noter:u1", "go").await;
     let old = scripted.seen_requests().pop().unwrap();
-    assert!(old.layer1_persona.contains("NOTES-v1"));
+    assert!(borril_providers::http_common::render_layer1_system(&old).contains("NOTES-v1"));
     assert_eq!(pinned(&old), "TIPS-v1");
 
     conn.rpc("template.upsert", upsert).await.unwrap();
     scripted.push_script(text("new"));
     conn.run("noter:u2", "go").await;
     let new = scripted.seen_requests().pop().unwrap();
-    assert!(new.layer1_persona.contains("NOTES-v2"));
-    assert!(!new.layer1_persona.contains("NOTES-v1"));
+    assert!(borril_providers::http_common::render_layer1_system(&new).contains("NOTES-v2"));
+    assert!(!borril_providers::http_common::render_layer1_system(&new).contains("NOTES-v1"));
     assert_eq!(pinned(&new), "TIPS-v2");
 
     let listed = conn

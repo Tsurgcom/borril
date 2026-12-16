@@ -207,6 +207,7 @@ pub async fn run_compaction_summary(
         let estimated_input_tokens = (prompt_body.len() as u32).div_ceil(4).saturating_add(64);
         let request = ProjectedRequest {
             layer1_persona: COMPACTION_SYSTEM_PROMPT.to_string(),
+            layer1_prompt: Default::default(),
             layer1_pinned_skills: Vec::new(),
             layer1_available_skills: Vec::new(),
             layer1_direct_tools: Vec::new(),
@@ -639,6 +640,7 @@ mod tests {
     fn conversation_request() -> ProjectedRequest {
         ProjectedRequest {
             layer1_persona: "Tutor".into(),
+            layer1_prompt: Default::default(),
             layer1_pinned_skills: Vec::new(),
             layer1_available_skills: Vec::new(),
             layer1_direct_tools: Vec::new(),

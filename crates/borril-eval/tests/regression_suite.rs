@@ -56,6 +56,7 @@ fn base_template(provider_id: &str) -> TemplateSpec {
         auto_recall_limit: 5,
         background_review: false,
         time: borril_kernel::TimeSettings::default(),
+        prompt: PromptLayers::default(),
     }
 }
 
@@ -3186,20 +3187,21 @@ async fn ci_full_regression_suite_100_percent_gate() {
     suite.push(run_case_31_pos_prompt_cache_survives_every_turn_shape().await);
     suite.push(run_case_32_pos_background_compaction_reuses_the_cache().await);
     suite.push(run_case_33_pos_idle_compaction_reuses_the_cache_after_hibernation().await);
+    suite.push(run_case_34_pos_turn_persists_after_tool_results_and_errors().await);
 
-    assert_eq!(suite.total_count(), 33);
-    assert_eq!(suite.passed_count(), 33);
+    assert_eq!(suite.total_count(), 34);
+    assert_eq!(suite.passed_count(), 34);
     assert_eq!(suite.failed_count(), 0);
     assert_eq!(suite.exit_code(), 0);
 
     let md = suite.to_markdown_table();
-    assert!(md.contains("33/33 passed (100.0%)"));
+    assert!(md.contains("34/34 passed (100.0%)"));
     assert!(md.contains("pos_basic_completion"));
     assert!(md.contains("pos_turn_aborted_fragment_projected"));
 
     let json_report = suite.to_json();
-    assert_eq!(json_report["total"], 33);
-    assert_eq!(json_report["passed"], 33);
+    assert_eq!(json_report["total"], 34);
+    assert_eq!(json_report["passed"], 34);
     assert_eq!(json_report["failed"], 0);
     assert_eq!(json_report["exit_code"], 0);
 }
@@ -3471,6 +3473,7 @@ fn meta_wire_validator_and_prefix_stability_catch_violations() {
         compaction_summary: summary.map(ToOwned::to_owned),
         layer3_messages: messages,
         estimated_input_tokens: 10,
+        layer1_prompt: Default::default(),
     };
 
     let bad_h2 = base_req(
@@ -3749,6 +3752,185 @@ async fn run_case_30_pos_deferred_tool_bridge() -> CaseReport {
 #[tokio::test]
 async fn eval_30_pos_deferred_tool_bridge() {
     assert_case_passed(run_case_30_pos_deferred_tool_bridge().await);
+}
+
+const COACH_PURPOSE: &str = "Coach the user through their first half marathon.";
+
+fn coach_template() -> TemplateSpec {
+    let log_spec = |name: &str, description: &str| ToolSpec {
+        name: name.into(),
+        description: description.into(),
+        params_schema: json!({"type": "object"}),
+        concurrency: ConcurrencyClass::ReadOnlyParallel,
+        trust: TrustLevel::Trusted,
+        deferred: false,
+    };
+    AgentDef::new("coach")
+        .model("primary/mock-primary")
+        .purpose(COACH_PURPOSE)
+        .instructions("Plan the week's runs from the user's training log.")
+        .tool_spec(log_spec("read_log", "Read the user's training log"))
+        .tool_spec(log_spec("read_plan", "Read the current training plan"))
+        .into_template_spec(&std::collections::HashMap::new(), None)
+        .unwrap()
+}
+
+async fn run_case_34_pos_turn_persists_after_tool_results_and_errors() -> CaseReport {
+    let started = Instant::now();
+    const EXTRA_CALLS: usize = 22;
+    let expects = EvalExpects {
+        outcome_kind: Some("completed".into()),
+        response_contains: vec!["Your plan for the week".into()],
+        tools_used: vec!["read_log".into(), "read_plan".into()],
+        exact_tool_calls: Some(2 + EXTRA_CALLS),
+        ..Default::default()
+    };
+
+    let mut scripts = vec![
+        RecordingProvider::tool_call_turn(vec![("c_log".into(), "read_log".into(), json!({}))]),
+        RecordingProvider::tool_call_turn(vec![("c_plan".into(), "read_plan".into(), json!({}))]),
+    ];
+    for n in 0..EXTRA_CALLS {
+        scripts.push(RecordingProvider::tool_call_turn(vec![(
+            format!("c_more_{n}"),
+            "read_log".into(),
+            json!({"week": n}),
+        )]));
+    }
+    scripts.push(RecordingProvider::text_turn(
+        "Your plan for the week is ready.",
+    ));
+    let primary = Arc::new(RecordingProvider::new("primary", scripts));
+
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let log = RecordingToolLog::new();
+    let rt = BorrilRuntime::new(store.clone(), OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    rt.register_tool(
+        "read_log",
+        Arc::new(RecordingTool::static_ok(
+            "read_log",
+            json!({"runs": ["5k easy", "8k tempo"]}),
+            log.clone(),
+        )),
+    )
+    .await;
+    rt.register_tool(
+        "read_plan",
+        Arc::new(RecordingTool::from_fn(
+            "read_plan",
+            log.clone(),
+            |_ctx, _args, _approved| ToolExecutionOutcome::Error {
+                message: "plan store is unavailable".into(),
+            },
+        )),
+    )
+    .await;
+    let template = coach_template();
+    assert!(
+        template.budget_policy.max_steps_per_turn.value().is_none(),
+        "the development profile sets no step limit"
+    );
+    rt.register_template(template).await.unwrap();
+
+    let id = InstanceId::new("coach", "eval-34");
+    let (_, mut rx) = rt
+        .dispatch(&id, "ask", json!({"q": "Plan my week"}), None, None)
+        .await
+        .unwrap();
+    let cap = collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+    let record = build_run_record(&rt, &id, &cap, &primary, None, Some(&log))
+        .await
+        .unwrap();
+
+    let requests = primary.seen_requests();
+    assert_eq!(
+        requests.len(),
+        3 + EXTRA_CALLS,
+        "every tool result, the error included, leads to another model call"
+    );
+    let after_error = &requests[2];
+    let error_result = after_error
+        .layer3_messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .find_map(|b| match b {
+            ProjectedBlock::ToolResult {
+                call_id, is_error, ..
+            } if call_id == "c_plan" => Some(*is_error),
+            _ => None,
+        });
+    assert_eq!(
+        error_result,
+        Some(true),
+        "the tool error goes back to the model"
+    );
+
+    let system = borril_providers::http_common::render_layer1_system(&requests[0]);
+    let base = BasePrompt::Default.text().trim_end();
+    assert!(
+        system.starts_with(base),
+        "the system prompt starts with the base rules"
+    );
+    assert!(system.contains("Keep going until the request is resolved."));
+    assert!(system.contains(&format!("Your purpose: {COACH_PURPOSE}")));
+    for req in &requests[1..] {
+        assert_eq!(
+            borril_providers::http_common::render_layer1_system(req),
+            system,
+            "the system prompt is byte-identical on every call"
+        );
+    }
+    assert!(
+        primary.wire_violations().is_empty(),
+        "{:?}",
+        primary.wire_violations()
+    );
+    assert!(
+        primary.prefix_violations().is_empty(),
+        "{:?}",
+        primary.prefix_violations()
+    );
+
+    rt.shutdown().await;
+    let restarted = Arc::new(RecordingProvider::new(
+        "primary",
+        vec![RecordingProvider::text_turn("Rest day.")],
+    ));
+    let rt2 = BorrilRuntime::new(store, OutputHygiene::default());
+    rt2.register_provider(restarted.clone()).await;
+    rt2.register_template(coach_template()).await.unwrap();
+    let (_, mut rx2) = rt2
+        .dispatch(&id, "ask", json!({"q": "And tomorrow?"}), None, None)
+        .await
+        .unwrap();
+    collect_turn_events(&mut rx2, TEST_TIMEOUT).await.unwrap();
+    let after_restart = restarted.seen_requests().remove(0);
+    assert_eq!(
+        borril_providers::http_common::render_layer1_system(&after_restart),
+        system,
+        "the system prompt is byte-identical after a restart"
+    );
+    let across = [requests.last().unwrap().clone(), after_restart];
+    let errors = validate_prefix_stability(&across);
+    assert!(errors.is_empty(), "{errors:?}");
+    let history = [render_for_prefix_check(&across[0])];
+    let errors = validate_wire_prefix(&history, &render_for_prefix_check(&across[1]));
+    assert!(errors.is_empty(), "{errors:?}");
+    rt2.shutdown().await;
+
+    grade_case(
+        "pos_turn_persists_after_tool_results_and_errors",
+        "A role-only agent keeps calling the model after tool results and errors, with no step limit in development, under a system prompt holding the base rules and its purpose",
+        &expects,
+        record,
+        started,
+    )
+}
+
+#[tokio::test]
+async fn eval_34_pos_turn_persists_after_tool_results_and_errors() {
+    assert_case_passed(run_case_34_pos_turn_persists_after_tool_results_and_errors().await);
 }
 
 fn request_texts(req: &ProjectedRequest) -> Vec<String> {

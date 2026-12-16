@@ -179,7 +179,6 @@ pub enum FragmentKind {
     ProfileUpdate,
     VaultRecall,
     CompactionSummary,
-    CurrentTime,
     Custom(String),
 }
 
@@ -528,6 +527,57 @@ pub struct TemplateSpec {
     pub background_review: bool,
     #[serde(default)]
     pub time: crate::time::TimeSettings,
+    #[serde(default, skip_serializing_if = "PromptLayers::is_empty")]
+    pub prompt: PromptLayers,
+}
+
+/// The built-in parts of an agent's system prompt, resolved to text when the template is
+/// registered. Empty parts are left out, so a default value renders the persona alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptLayers {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_instructions: Vec<InstructionBlock>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub environment: String,
+}
+
+impl PromptLayers {
+    pub fn is_empty(&self) -> bool {
+        self.base.is_empty()
+            && self.purpose.is_none()
+            && self.app_instructions.is_empty()
+            && self.environment.is_empty()
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.base.len()
+            + self.purpose.as_ref().map_or(0, String::len)
+            + self
+                .app_instructions
+                .iter()
+                .map(|b| b.source.len() + b.text.len() + 48)
+                .sum::<usize>()
+            + self.environment.len()
+    }
+}
+
+/// Instructions from a plugin or from a project file, ranked below the base rules and the role.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstructionBlock {
+    pub kind: InstructionSource,
+    pub source: String,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionSource {
+    Plugin,
+    Project,
 }
 
 impl TemplateSpec {

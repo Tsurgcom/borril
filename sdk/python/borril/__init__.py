@@ -22,6 +22,7 @@ from .events import (
 from .limits import UNLIMITED, Profile, Unlimited
 from .plugins import Plugin, WasmPlugin
 from .proactive import ProactiveEvent
+from .prompts import CustomPrompt
 from .repl import Repl
 from .replies import Reply
 from .sandbox import Sandbox
@@ -71,6 +72,7 @@ __all__ = [
     "AgentEvent",
     "BorrilClient",
     "BorrilEvent",
+    "CustomPrompt",
     "BorrilDailyLimitError",
     "BorrilRpcError",
     "BorrilSuspendedError",

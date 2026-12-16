@@ -58,16 +58,10 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
    - MCP gains the streamable HTTP transport and loading from `borril.toml`.
    - The daemon's MCP mounts, which are stored and validated but never connected, are either wired up or removed.
 7. **Events a rich client needs.** Tool-call arguments stream as they are generated. Tool progress, per-call usage and cost, compaction and provider retries reach the wire as well as the in-process event stream.
-8. **Built-in prompts.**
-   - Every agent gets a layered system prompt:
-     - a harness base covering identity, purpose first, persistence, tool errors, parallel calls, when to ask, and untrusted data;
-     - the developer's role and purpose;
-     - tools and skills;
-     - project instructions (`AGENTS.md`, `CLAUDE.md`), ranked below safety rules;
-     - environment (date, cwd, OS, git state), placed for the prompt cache;
-     - fixed, unforgeable notices.
-   - Developers can choose default, minimal, none or their own text for each layer.
-   - The text is original, written from patterns in harnesses whose licences we checked. Leaked prompts are never used.
+8. **Built-in prompts: the environment.** The layered prompt has a place for project instructions and the environment; these fill it.
+   - The coding plugin loads `AGENTS.md` and `CLAUDE.md` as project instructions.
+   - Its environment block adds the working directory, OS and git state, placed for the prompt cache.
+   - An agent with time stamps off, and a subagent working from an unstamped brief, gets the date and time zone once per epoch, frozen so the prompt cache holds.
 9. **One agent, many terminals.**
    - A coding agent's database lives with the project, giving one conversation per user per project.
    - A second terminal, or the terminal and a running app, can attach to the process that holds the database instead of failing on its lock. Roles are defined for who answers approvals.
@@ -93,5 +87,4 @@ The agent runs on the user's real machine, not in a container. Approvals, permis
 
 - Each foundation above is in Borril with tests, documented for embedders, and recorded in design.md where it changes a decision.
 - The agent is built on the public API only. Any private access it needs is first turned into a public API.
-- A scripted eval case pins the harness side of persistence: a turn continues after a tool result or error, and the first request carries the base prompt and the agent's purpose.
 - A live comparison run, which is never part of the gate, shows the agent finishing multi-step coding tasks and a general agent, like the fitness coach that gave up, staying on its purpose.

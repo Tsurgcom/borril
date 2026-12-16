@@ -142,6 +142,7 @@ mod tests {
             id: "t".into(),
             version: "1".into(),
             persona: String::new(),
+            prompt: Default::default(),
             model_policy: ModelPolicy {
                 primary: ModelRef {
                     provider: "p".into(),

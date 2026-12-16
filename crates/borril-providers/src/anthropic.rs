@@ -2,10 +2,10 @@ use crate::catalog::{ModelCatalog, ModelInfo};
 use crate::http_common::{
     HttpTransportConfig, MAX_IMAGE_BYTES, PreparedImage, SseDialectHandler, StreamControl,
     build_auth_header_value, classify_http_error, classify_stream_error, drive_sse_stream,
-    format_value_text, insert_header_pairs, prepare_image_block, prepare_strict_json_schema,
-    read_error_body, redact_headers, redact_secret, render_compaction_summary,
-    render_fragment_text, render_layer1_system, render_layer2_epoch, send_post_json,
-    strip_data_url_base64, truncated_tool_args, try_build_http_client,
+    format_value_text, insert_header_pairs, is_system_notice, prepare_image_block,
+    prepare_strict_json_schema, read_error_body, redact_headers, redact_secret,
+    render_compaction_summary, render_fragment_text, render_layer1_system, render_layer2_epoch,
+    send_post_json, strip_data_url_base64, truncated_tool_args, try_build_http_client,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -555,13 +555,17 @@ fn last_message_role(out: &[Value]) -> Option<&str> {
 }
 
 struct NoticeQueue {
-    pending: Vec<String>,
+    pending: Vec<(String, bool)>,
     mid_convo_system: bool,
 }
 
 impl NoticeQueue {
     fn push(&mut self, text: &str) {
-        self.pending.push(text.to_string());
+        self.pending.push((text.to_string(), false));
+    }
+
+    fn push_wrapped(&mut self, text: &str) {
+        self.pending.push((text.to_string(), true));
     }
 
     fn before_user_content(&mut self, out: &mut Vec<Value>) {
@@ -578,20 +582,19 @@ impl NoticeQueue {
         if self.mid_convo_system && last_message_role(out) == Some("user") {
             let blocks = texts
                 .into_iter()
-                .map(|text| json!({ "type": "text", "text": text }))
+                .map(|(text, _)| json!({ "type": "text", "text": text }))
                 .collect();
             push_anthropic_message(out, "system", blocks);
         } else {
             let blocks = texts
                 .into_iter()
-                .map(|text| {
-                    json!({
-                        "type": "text",
-                        "text": format!(
-                            "<system_notice>\n{}\n</system_notice>",
-                            borril_kernel::neutralise_wrapper_tags(&text)
-                        ),
-                    })
+                .map(|(text, wrapped)| {
+                    let text = if wrapped {
+                        text
+                    } else {
+                        borril_kernel::system_notice(&text)
+                    };
+                    json!({ "type": "text", "text": text })
                 })
                 .collect();
             push_anthropic_message(out, "user", blocks);
@@ -774,6 +777,11 @@ fn build_anthropic_messages(req: &ProjectedRequest, supports_mid_convo_system: b
                         continue;
                     }
                     match frag.role {
+                        FragmentRole::System | FragmentRole::Developer
+                            if is_system_notice(frag) =>
+                        {
+                            notices.push_wrapped(&text)
+                        }
                         FragmentRole::System | FragmentRole::Developer => notices.push(&text),
                         FragmentRole::User => {
                             notices.before_user_content(&mut out);

@@ -17,6 +17,7 @@ from .limits import (
     usd_to_wire,
     wrap_up_to_wire,
 )
+from .prompts import PromptChoice, prompt_to_wire
 from .skills import Skill
 from .timekeeping import TimeSettings
 
@@ -641,6 +642,11 @@ class Template:
     background_review: bool = False
     time: Optional[TimeSettings] = None
     plugins: list[str] = field(default_factory=list)
+    purpose: Optional[str] = None
+    base_prompt: PromptChoice = "default"
+    project_instructions: Optional[dict[str, str]] = None
+    environment: PromptChoice = "default"
+    surface: Optional[str] = None
 
     def to_wire(self, resolved_tools: Optional[list[str]] = None) -> dict[str, Any]:
         wire_tools = (
@@ -675,6 +681,15 @@ class Template:
             wire["plugins"] = list(self.plugins)
         if self.manage_subagents:
             wire["manage_subagents"] = True
+        wire.update(
+            prompt_to_wire(
+                base_prompt=self.base_prompt,
+                purpose=self.purpose,
+                project_instructions=self.project_instructions,
+                environment=self.environment,
+                surface=self.surface,
+            )
+        )
         return wire
 
 

@@ -1,4 +1,7 @@
-use borril_kernel::{ProjectedBlock, ProjectedRequest, SkillSummary, StopReason, TokenUsage};
+use borril_kernel::{
+    InstructionBlock, InstructionSource, ProjectedBlock, ProjectedRequest, SkillSummary,
+    StopReason, TokenUsage,
+};
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
 use borril_runtime::skills::FileSkillCatalog;
@@ -192,9 +195,14 @@ async fn a_plugin_is_enabled_only_for_agents_that_name_it() {
     let gamer = &requests[0];
     assert!(tool_names(gamer).contains(&"roll".to_string()));
     assert!(tool_names(gamer).contains(&"read_skill_resource".to_string()));
+    assert_eq!(gamer.layer1_persona, "Be fun.");
     assert_eq!(
-        gamer.layer1_persona,
-        "Be fun.\n\n<plugin name=\"dice\">\nDICE-INSTRUCTIONS: roll when asked.\n</plugin>"
+        gamer.layer1_prompt.app_instructions,
+        [InstructionBlock {
+            kind: InstructionSource::Plugin,
+            source: "dice".into(),
+            text: "DICE-INSTRUCTIONS: roll when asked.".into(),
+        }]
     );
     assert!(
         gamer
@@ -216,7 +224,7 @@ async fn a_plugin_is_enabled_only_for_agents_that_name_it() {
     let plain = requests.last().unwrap();
     assert!(!tool_names(plain).contains(&"roll".to_string()));
     assert!(plain.layer1_available_skills.is_empty());
-    assert!(!plain.layer1_persona.contains("DICE"));
+    assert!(plain.layer1_prompt.app_instructions.is_empty());
 
     rt.shutdown().await;
 }
@@ -482,7 +490,12 @@ async fn templates_enabling_plugins_reject_conflicting_tools_and_skills() {
         .find(|t| t.id == "both")
         .unwrap();
     assert_eq!(
-        registered.persona.matches("<plugin name=\"dice\">").count(),
+        registered
+            .prompt
+            .app_instructions
+            .iter()
+            .filter(|block| block.source == "dice")
+            .count(),
         1
     );
     rt.shutdown().await;

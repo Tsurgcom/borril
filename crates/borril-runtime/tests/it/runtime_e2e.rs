@@ -150,6 +150,7 @@ fn build_template() -> TemplateSpec {
         auto_recall_limit: 5,
         background_review: false,
         time: borril_kernel::TimeSettings::default(),
+        prompt: Default::default(),
     }
 }
 
@@ -652,6 +653,7 @@ fn build_critic_template(provider_id: &str) -> TemplateSpec {
         auto_recall_limit: 5,
         background_review: false,
         time: borril_kernel::TimeSettings::default(),
+        prompt: Default::default(),
     }
 }
 
@@ -2684,7 +2686,7 @@ async fn e2e_hooks_on_yield_continuation_same_turn_and_compact_hooks() {
     assert_eq!(
         last_msg.blocks,
         vec![ProjectedBlock::Text {
-            text: "Verify SI units and finalize.".into()
+            text: "<system_notice>\nThe message below arrived while you were working. Fold it into the task you are on rather than starting over, unless it asks you to stop or to do something else.\n</system_notice>\n\nVerify SI units and finalize.".into()
         }]
     );
 

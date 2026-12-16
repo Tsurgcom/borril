@@ -1534,7 +1534,7 @@ fn handle_model_completed(
             let notice = state.frame.push(
                 turn_id,
                 FrameEntryKind::SystemNotice {
-                    text: "Previous response hit max output length mid-tool-call; truncated tool calls were quarantined and NOT executed. Re-issue concise tool calls or answer directly.".to_string(),
+                    text: "Your previous response reached the output length limit in the middle of a tool call. The cut-off tool calls were not run. Make the calls again with shorter arguments, or answer directly.".to_string(),
                 },
                 EntryMetadata::default(),
             );
@@ -1583,7 +1583,7 @@ fn handle_model_completed(
             entries.push(state.frame.push(
                 turn_id,
                 FrameEntryKind::SystemNotice {
-                    text: "Previous response hit max output length and was truncated. Provide a concise, complete final answer.".to_string(),
+                    text: "Your previous response reached the output length limit and was cut off. Give a shorter, complete final answer.".to_string(),
                 },
                 EntryMetadata::default(),
             ));
@@ -1881,7 +1881,9 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
 
     for call in calls {
         if let Some(reason) = call.invalid_args_reason() {
-            let msg = format!("Invalid tool arguments: {reason}");
+            let msg = format!(
+                "Invalid tool arguments: {reason}. Fix the arguments and call the tool again."
+            );
             let len = msg.len();
             slots.push(ToolCallSlot::Settled(ToolCallResult {
                 call_id: call.call_id,
@@ -3132,7 +3134,7 @@ fn handle_port_gate_result(
                     turn_id,
                     FrameEntryKind::SystemNotice {
                         text: format!(
-                            "VerifierGate rejected your draft output on port '{port_id}': {diagnostics}. Fix the issues and try again."
+                            "Your answer on port '{port_id}' failed the application's check: {diagnostics}. Fix the issues and answer again."
                         ),
                     },
                     EntryMetadata {
@@ -3369,7 +3371,7 @@ fn handle_model_failed(
             let tomb = state.frame.push(
                 turn_id.clone(),
                 FrameEntryKind::SystemNotice {
-                    text: "REPETITION_LOOP_INTERRUPTED".to_string(),
+                    text: "Your previous reply was stopped because it kept repeating itself, and the turn ended there. Don't repeat it: answer the next message afresh.".to_string(),
                 },
                 EntryMetadata {
                     interrupted: true,

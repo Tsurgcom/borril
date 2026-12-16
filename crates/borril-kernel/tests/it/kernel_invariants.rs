@@ -103,6 +103,7 @@ fn sample_template() -> Arc<TemplateSpec> {
         auto_recall_limit: 5,
         background_review: false,
         time: TimeSettings::default(),
+        prompt: Default::default(),
     })
 }
 
@@ -1519,7 +1520,7 @@ fn invariant_12_typed_projected_blocks_fragments_turn_aborted_and_append_only() 
     assert_eq!(
         proj.layer3_messages[5].blocks,
         vec![ProjectedBlock::Text {
-            text: "Keep it brief".into()
+            text: "<system_notice>\nThe message below arrived while you were working. Fold it into the task you are on rather than starting over, unless it asks you to stop or to do something else.\n</system_notice>\n\nKeep it brief".into()
         }]
     );
     assert!(matches!(

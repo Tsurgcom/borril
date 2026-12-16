@@ -261,8 +261,7 @@ async fn limits_from_flags_reach_sandboxed_commands() {
     let fill = tool_result(&requests, "fill");
     assert_eq!(fill["workspace"]["over_quota"], true, "{fill}");
     assert!(
-        requests[0]
-            .layer1_persona
+        borril_providers::http_common::render_layer1_system(&requests[0])
             .contains("at most 3 seconds of CPU time per process, 128 MiB of memory")
     );
     let _ = std::fs::remove_dir_all(&root);

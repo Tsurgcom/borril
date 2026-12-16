@@ -13,7 +13,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Optional, Sequence
+from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
 
 from .commands import HANDLER_TOOL_PREFIX, Command, CommandInfo, CommandResult
 from .limits import (
@@ -26,6 +26,7 @@ from .limits import (
 )
 from .plugins import Plugin, WasmPlugin
 from .proactive import ProactiveEvent
+from .prompts import PromptChoice, prompt_to_wire
 from .replies import Reply
 from .sandbox import Sandbox
 from .schedules import Interval, Schedule, schedule_timing
@@ -1134,6 +1135,11 @@ class BorrilClient:
         disabled_commands: Optional[list[str]] = None,
         permission_mode: Optional[PermissionMode] = None,
         judge_model: Optional[str] = None,
+        purpose: Optional[str] = None,
+        base_prompt: PromptChoice = "default",
+        project_instructions: Optional[Mapping[str, str]] = None,
+        environment: PromptChoice = "default",
+        surface: Optional[str] = None,
     ) -> dict[str, Any]:
         """Creates or replaces a template from a model and a list of tools.
 
@@ -1196,13 +1202,25 @@ class BorrilClient:
             judge_model: Model that judges calls in auto mode, as
                 `provider/model`. `None` keeps the current one, which starts
                 as the template's utility model.
+            purpose: One line saying who the agent serves and what for,
+                shown right after the base rules.
+            base_prompt: The harness rules at the start of the system prompt:
+                `"default"`, `"minimal"`, `"none"` or a `CustomPrompt`.
+            project_instructions: Project or app instructions by source, such
+                as `{"AGENTS.md": text}`, ranked below the base rules and
+                `instructions`.
+            environment: The environment block at the end of the system
+                prompt: `"default"`, `"none"` or a `CustomPrompt`.
+            surface: Where the agent is used, such as `"a chat app"`, named in
+                the default environment block.
 
         Returns:
             The daemon's reply.
 
         Raises:
             ValueError: Two handler commands' names differ only in `-`, `_`
-                or `.`.
+                or `.`, or `base_prompt` or `environment` is not a known mode
+                or a `CustomPrompt`.
             BorrilRpcError: The daemon rejected the template, for example
                 because it names an unregistered tool or skill.
         """
@@ -1236,6 +1254,15 @@ class BorrilClient:
             "version": version,
         }
         params.update({k: v for k, v in skill_names.items() if v})
+        params.update(
+            prompt_to_wire(
+                base_prompt=base_prompt,
+                purpose=purpose,
+                project_instructions=project_instructions,
+                environment=environment,
+                surface=surface,
+            )
+        )
         plugin_names: list[str] = []
         for entry in plugins or []:
             if isinstance(entry, Plugin):

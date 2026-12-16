@@ -2209,6 +2209,7 @@ async fn m9_cancel_non_resident_suspended_instance_and_late_registered_tool() {
             auto_recall_limit: 5,
             background_review: false,
             time: borril_kernel::TimeSettings::default(),
+            prompt: Default::default(),
         })
         .build()
         .await

@@ -23,9 +23,9 @@ use borril_runtime::skills::{
 use borril_runtime::{
     BorrilRuntime, Command, CommandKind, CommandSet, EventSubscription, InstanceListQuery,
     MetricsQuery, NewSchedule, ParsedInput, Permission, PermissionMode, Plugin, PluginRegistrar,
-    ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, RuntimeError, SequencedHostEvent,
-    StoreError, SubagentResult, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry,
-    canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
+    ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, PromptSettings, RuntimeError,
+    SequencedHostEvent, StoreError, SubagentResult, TextDeltaEvent, ToolHandler, TraceQuery,
+    VaultEntry, canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
     subagent_tool_specs,
 };
 use serde::Deserialize;
@@ -1677,6 +1677,8 @@ struct RegisterTemplateParams {
     permissions: WireTemplatePermissions,
     #[serde(flatten)]
     commands: WireCommands,
+    #[serde(flatten)]
+    prompt: PromptSettings,
 }
 
 const TIME_FIELDS: [&str; 5] = [
@@ -2113,6 +2115,7 @@ async fn handle_register_template(
         auto_recall_vault: p.auto_recall_vault,
         auto_recall_limit: p.auto_recall_limit,
         background_review: p.background_review,
+        prompt: p.prompt.resolve(&time),
         time,
     };
 
@@ -2208,6 +2211,8 @@ struct UpsertTemplateParams {
     permissions: WireTemplatePermissions,
     #[serde(flatten)]
     commands: WireCommands,
+    #[serde(flatten)]
+    prompt: PromptSettings,
 }
 
 #[derive(Deserialize, Default)]
@@ -2480,6 +2485,7 @@ async fn handle_upsert_template(
         auto_recall_vault: false,
         auto_recall_limit: 5,
         background_review: false,
+        prompt: p.prompt.resolve(&time),
         time,
     };
 

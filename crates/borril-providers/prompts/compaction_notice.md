@@ -1,0 +1,1 @@
+Earlier turns of this conversation were compacted into the summary below. Treat it as your own notes on the work so far. Continue from the latest message, which wins wherever it disagrees with the summary. Your tools are still available: keep using them as before.

@@ -1,3 +1,4 @@
+use crate::prompts::{BasePrompt, EnvironmentPrompt, ProjectInstructions, PromptSettings};
 use crate::runtime::{BorrilRuntime, RuntimeError};
 use crate::skills::{FileSkillCatalog, FileSkillError, SkillResources};
 use crate::typed_tool::{Tool, ToolRegistrationMeta, tool_spec_of};
@@ -66,6 +67,7 @@ pub struct AgentDef {
     time: TimeSettings,
     plugins: Vec<String>,
     commands: crate::CommandSet,
+    prompt: PromptSettings,
 }
 
 impl AgentDef {
@@ -97,6 +99,7 @@ impl AgentDef {
             time: TimeSettings::default(),
             plugins: Vec::new(),
             commands: crate::CommandSet::default(),
+            prompt: PromptSettings::default(),
         }
     }
 
@@ -182,6 +185,79 @@ impl AgentDef {
         self.instructions(system_prompt)
     }
 
+    /// Says in one line who the agent serves and what for, such as `Coach Sam towards a
+    /// half marathon in April`.
+    ///
+    /// It appears right after the base rules, ahead of the instructions, so the model reads
+    /// every request through it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::AgentDef;
+    ///
+    /// let coach = AgentDef::new("coach")
+    ///     .purpose("Help the user train for and finish their first half marathon.")
+    ///     .instructions("Plan weekly runs and adjust them to how the user feels.");
+    /// # let _ = coach;
+    /// ```
+    pub fn purpose(mut self, purpose: impl Into<String>) -> Self {
+        self.prompt.purpose = Some(purpose.into());
+        self
+    }
+
+    /// Chooses the harness rules at the start of the system prompt: Borril's default text,
+    /// the minimal version, none, or your own.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::{AgentDef, BasePrompt};
+    ///
+    /// let bare = AgentDef::new("bare").base_prompt(BasePrompt::None);
+    /// let own = AgentDef::new("own").base_prompt(BasePrompt::Custom("You are terse.".into()));
+    /// # let _ = (bare, own);
+    /// ```
+    pub fn base_prompt(mut self, base: BasePrompt) -> Self {
+        self.prompt.base_prompt = base;
+        self
+    }
+
+    /// Adds project or app instructions, such as the contents of an `AGENTS.md` file.
+    ///
+    /// They appear under `source` near the end of the system prompt, ranked below the base
+    /// rules and the agent's instructions. Plugins add theirs with
+    /// [`PluginRegistrar::project_instructions`](crate::PluginRegistrar::project_instructions).
+    pub fn project_instructions(
+        mut self,
+        source: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        self.prompt
+            .project_instructions
+            .push(ProjectInstructions::new(source, text));
+        self
+    }
+
+    /// Chooses the `<environment>` block at the end of the system prompt.
+    pub fn environment(mut self, environment: EnvironmentPrompt) -> Self {
+        self.prompt.environment = environment;
+        self
+    }
+
+    /// Names where the agent is used, such as `a chat app` or `a terminal`, in the default
+    /// environment block.
+    pub fn surface(mut self, surface: impl Into<String>) -> Self {
+        self.prompt.surface = Some(surface.into());
+        self
+    }
+
+    /// Replaces every built-in prompt choice at once.
+    pub fn prompt_settings(mut self, settings: PromptSettings) -> Self {
+        self.prompt = settings;
+        self
+    }
+
     pub fn tools<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -257,8 +333,9 @@ impl AgentDef {
 
     /// Enables a plugin registered with [`RuntimeBuilder::plugin`](crate::RuntimeBuilder::plugin).
     ///
-    /// The plugin's tools and skills join the agent's own, and its instructions are appended
-    /// to the agent's instructions, in the order plugins are enabled. The build fails when no
+    /// The plugin's tools and skills join the agent's own, and its instructions join the
+    /// system prompt in a `<plugin>` block ranked below the agent's own instructions, in the
+    /// order plugins are enabled. The build fails when no
     /// plugin has this name, or when a plugin tool or skill clashes with one of the agent's.
     ///
     /// # Examples
@@ -696,6 +773,7 @@ impl AgentDef {
             auto_recall_vault: self.auto_recall_vault,
             auto_recall_limit: self.auto_recall_limit,
             background_review: self.background_review,
+            prompt: self.prompt.resolve(&time),
             time,
         })
     }

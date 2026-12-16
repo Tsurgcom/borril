@@ -13,6 +13,7 @@ mod pg_support;
 mod plugins;
 mod postgres_store;
 mod proactive;
+mod prompts;
 mod recovery;
 mod registry_snapshots;
 mod registry_tightening;
