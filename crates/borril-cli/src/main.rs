@@ -195,7 +195,7 @@ struct ProjectHooks {
 
 impl ProjectHooks {
     fn new(root: &Path, extensions: &Extensions) -> Self {
-        let digest = hooks_digest(&extensions.project.hooks);
+        let digest = hooks_digest(&extensions.project.hooks, root);
         let store = trust_store_path(env_var).ok().map(HookTrust::new);
         let answer = store.as_ref().and_then(|s| s.answer(root, &digest));
         Self {
@@ -586,6 +586,7 @@ async fn register_coding(
             coding.config.hooks.clone(),
             coding.extensions.project.hooks.clone(),
             coding.hooks.trusted.clone(),
+            coding.hooks.digest.clone(),
             notices.clone(),
         );
         rt.set_hook_timeout(hooks.time_budget());

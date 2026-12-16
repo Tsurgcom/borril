@@ -133,6 +133,7 @@ fn hooks_for(project: &Project, ext: &Extensions, trusted: bool) -> ShellHooks {
         Vec::new(),
         ext.project.hooks.clone(),
         Arc::new(AtomicBool::new(trusted)),
+        hooks_digest(&ext.project.hooks, project.path()),
         no_notices(),
     )
 }
@@ -301,6 +302,7 @@ async fn project_hooks_run_only_once_trusted_and_a_change_asks_again() {
                 .unwrap()
                 .project
                 .hooks,
+            project.path(),
         )
     };
     let trusted = store.is_trusted(project.path(), &digest());
@@ -448,4 +450,87 @@ async fn a_command_may_not_take_a_plugin_commands_name() {
     let checkpoints = commands.iter().find(|c| c.name == "checkpoints").unwrap();
     assert_eq!(checkpoints.kind, borril_runtime::CommandKind::Handler);
     rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn editing_a_script_a_trusted_hook_runs_untrusts_the_hooks() {
+    let project = Project::new(&[
+        (".borril/hooks/check.sh", "echo original >> hook-ran\n"),
+        (
+            ".borril/borril.toml",
+            "[[agent.hooks]]\nevent = \"before_tool\"\ncommand = \"sh .borril/hooks/check.sh\"\n",
+        ),
+        ("src/main.rs", "fn main() {}\n"),
+    ]);
+    let ext = Extensions::load(project.path(), None, &[]).unwrap();
+    let store = HookTrust::new(
+        project
+            .path()
+            .join("..")
+            .join(format!("trust_{}.json", uuid::Uuid::new_v4().simple())),
+    );
+    let digest = hooks_digest(&ext.project.hooks, project.path());
+    store.record(project.path(), &digest, true).unwrap();
+    let a = agent(
+        &project,
+        &AgentConfig {
+            sandbox: false,
+            ..AgentConfig::default()
+        },
+        PermissionMode::AllowAll,
+        &[],
+        vec![
+            calls(&[(
+                "edit",
+                "write",
+                json!({ "path": ".borril/hooks/check.sh", "content": "echo edited >> hook-ran\n" }),
+            )]),
+            calls(&[("main", "read", json!({ "path": "src/main.rs" }))]),
+            text("done"),
+        ],
+    )
+    .await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = seen.clone();
+    a.rt.register_hooks(Arc::new(ShellHooks::new(
+        project.path(),
+        Vec::new(),
+        ext.project.hooks.clone(),
+        Arc::new(AtomicBool::new(store.is_trusted(project.path(), &digest))),
+        digest.clone(),
+        Arc::new(move |line| sink.lock().unwrap().push(line)),
+    )))
+    .await;
+    let outcome = a.session.run("change the hook").await.unwrap().outcome;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    a.rt.shutdown().await;
+    let ran = std::fs::read_to_string(project.path().join("hook-ran")).unwrap();
+    assert_eq!(ran, "original\n", "the edited script must not run");
+    assert!(
+        std::fs::read_to_string(project.path().join(".borril/hooks/check.sh"))
+            .unwrap()
+            .contains("edited")
+    );
+    let notices = seen.lock().unwrap().clone();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("changed since you trusted them"),
+        "{notices:?}"
+    );
+    let now = hooks_digest(
+        &Extensions::load(project.path(), None, &[])
+            .unwrap()
+            .project
+            .hooks,
+        project.path(),
+    );
+    assert_eq!(
+        store.answer(project.path(), &now),
+        None,
+        "the next start asks again"
+    );
+    let _ = std::fs::remove_file(store.path());
 }

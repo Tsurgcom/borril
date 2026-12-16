@@ -159,15 +159,73 @@ pub fn parse_hooks(value: &Value) -> Result<Vec<HookDef>, String> {
     Ok(hooks)
 }
 
-/// Returns a digest of hook definitions, which changes when any event, matcher, command or
-/// timeout changes.
-pub fn hooks_digest(hooks: &[HookDef]) -> String {
+/// Returns a digest of hook definitions and of the project files they run, which changes
+/// when any event, matcher, command or timeout changes, or when a file inside `root` that a
+/// command names is created, changed or removed.
+pub fn hooks_digest(hooks: &[HookDef], root: &Path) -> String {
     let canonical: Vec<Value> = hooks
         .iter()
-        .map(|h| json!([h.event.name(), h.matcher, h.command, h.timeout.as_secs()]))
+        .map(|h| {
+            json!([
+                h.event.name(),
+                h.matcher,
+                h.command,
+                h.timeout.as_secs(),
+                named_files(&h.command, root)
+            ])
+        })
         .collect();
     let digest = Sha256::digest(Value::Array(canonical).to_string().as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn named_files(command: &str, root: &Path) -> Vec<Value> {
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    let mut inputs = Vec::new();
+    let mut output_next = false;
+    for word in command.split_whitespace() {
+        if std::mem::take(&mut output_next) {
+            continue;
+        }
+        let (read, writes) = match word.split_once('>') {
+            Some((read, target)) => (read, Some(target)),
+            None => (word, None),
+        };
+        inputs.push(read);
+        if writes.is_some_and(|t| t.trim_start_matches(['>', '&', '|']).is_empty()) {
+            output_next = true;
+        }
+    }
+    let tokens = inputs
+        .into_iter()
+        .flat_map(|w| w.split(|c: char| ";&|()<'\"`=".contains(c)))
+        .filter(|t| !t.is_empty());
+    for token in tokens {
+        let token = token.strip_prefix("./").unwrap_or(token);
+        let path = root.join(token);
+        let Ok(resolved) = std::fs::canonicalize(&path) else {
+            if token.contains('/') {
+                files.push(json!([token, Value::Null]));
+            }
+            continue;
+        };
+        if !resolved.starts_with(&root) || !resolved.is_file() {
+            continue;
+        }
+        let digest = std::fs::read(&resolved)
+            .map(|bytes| {
+                Sha256::digest(&bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        files.push(json!([token, digest]));
+    }
+    files
 }
 
 /// The user's answers about projects' hooks, kept in one file outside every project.
@@ -270,6 +328,7 @@ pub struct ShellHooks {
     user: Vec<HookDef>,
     project: Vec<HookDef>,
     project_trusted: Arc<AtomicBool>,
+    trusted_digest: String,
     notices: HookNotices,
 }
 
@@ -281,11 +340,17 @@ struct Ran {
 
 impl ShellHooks {
     /// Runs `user` hooks, then `project` hooks while `project_trusted` is set, in `root`.
+    ///
+    /// `trusted_digest` is the [`hooks_digest`] the user trusted or was shown. Before each
+    /// event the project's hooks are checked against it again, so once a file they run
+    /// changes, such as a script the agent edited, they stop running until the user trusts
+    /// them again.
     pub fn new(
         root: impl Into<PathBuf>,
         user: Vec<HookDef>,
         project: Vec<HookDef>,
         project_trusted: Arc<AtomicBool>,
+        trusted_digest: String,
         notices: HookNotices,
     ) -> Self {
         Self {
@@ -293,8 +358,26 @@ impl ShellHooks {
             user,
             project,
             project_trusted,
+            trusted_digest,
             notices,
         }
+    }
+
+    fn project_runs(&self) -> bool {
+        if self.project.is_empty() || !self.project_trusted.load(Ordering::SeqCst) {
+            return false;
+        }
+        if hooks_digest(&self.project, &self.root) == self.trusted_digest {
+            return true;
+        }
+        if self.project_trusted.swap(false, Ordering::SeqCst) {
+            (self.notices)(
+                "⚠ the project's hooks or a file they run changed since you trusted them, so \
+                 they are skipped; restart borril agent to review them"
+                    .into(),
+            );
+        }
+        false
     }
 
     /// Returns how long the runtime must let one event's hooks run: the sum of the longest
@@ -308,7 +391,7 @@ impl ShellHooks {
     }
 
     fn active(&self, event: HookEvent, tool: Option<&str>) -> Vec<&HookDef> {
-        let project = self.project_trusted.load(Ordering::SeqCst);
+        let project = self.project_runs();
         self.user
             .iter()
             .chain(self.project.iter().filter(|_| project))
@@ -554,16 +637,52 @@ mod tests {
 
     #[test]
     fn the_digest_follows_every_field() {
+        let root = Path::new("/nonexistent");
         let base = parse_hooks(&json!([{ "event": "before_tool", "command": "a" }])).unwrap();
-        let digest = hooks_digest(&base);
-        assert_eq!(digest, hooks_digest(&base.clone()));
+        let digest = hooks_digest(&base, root);
+        assert_eq!(digest, hooks_digest(&base.clone(), root));
         for changed in [
             json!([{ "event": "after_tool", "command": "a" }]),
             json!([{ "event": "before_tool", "command": "b" }]),
             json!([{ "event": "before_tool", "command": "a", "matcher": "bash" }]),
             json!([{ "event": "before_tool", "command": "a", "timeout": 1 }]),
         ] {
-            assert_ne!(digest, hooks_digest(&parse_hooks(&changed).unwrap()));
+            assert_ne!(digest, hooks_digest(&parse_hooks(&changed).unwrap(), root));
         }
+    }
+
+    #[test]
+    fn the_digest_follows_the_project_files_a_command_names() {
+        let root = std::env::temp_dir().join(format!("borril_digest_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/lint.sh"), "echo one").unwrap();
+        std::fs::write(root.join("check.py"), "print(1)").unwrap();
+        let hooks = parse_hooks(&json!([
+            { "event": "before_tool", "command": "sh ./scripts/lint.sh && python3 check.py" },
+            { "event": "after_tool", "command": "sh .borril/hooks/later.sh" },
+        ]))
+        .unwrap();
+        let before = hooks_digest(&hooks, &root);
+        assert_eq!(before, hooks_digest(&hooks, &root));
+        std::fs::write(root.join("scripts/lint.sh"), "echo two").unwrap();
+        let edited = hooks_digest(&hooks, &root);
+        assert_ne!(before, edited);
+        std::fs::write(root.join("check.py"), "print(2)").unwrap();
+        let python = hooks_digest(&hooks, &root);
+        assert_ne!(edited, python);
+        std::fs::create_dir_all(root.join(".borril/hooks")).unwrap();
+        std::fs::write(root.join(".borril/hooks/later.sh"), "true").unwrap();
+        let created = hooks_digest(&hooks, &root);
+        assert_ne!(python, created);
+        let writes = parse_hooks(&json!([
+            { "event": "after_turn", "command": "cat > out.json; echo x >> log 2>err" },
+        ]))
+        .unwrap();
+        let quiet = hooks_digest(&writes, &root);
+        for file in ["out.json", "log", "err"] {
+            std::fs::write(root.join(file), "written").unwrap();
+        }
+        assert_eq!(quiet, hooks_digest(&writes, &root));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
