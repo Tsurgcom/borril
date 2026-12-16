@@ -1184,6 +1184,15 @@ class TestCodingAgent(unittest.IsolatedAsyncioTestCase):
         a.send("/exit\r")
         self.assertEqual(a.wait(), 0)
 
+        p = Pty([*argv, "--plan"], self.env(), str(self.project))
+        await p.expect("mode plan")
+        p.send("/exit\r")
+        self.assertEqual(p.wait(), 0)
+        q = Pty(argv, self.env(), str(self.project))
+        await q.expect("mode plan")
+        q.send("/exit\r")
+        self.assertEqual(q.wait(), 0)
+
         once = await asyncio.to_thread(
             subprocess.run,
             [*argv, "-m", "summarise the notes"],
