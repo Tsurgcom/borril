@@ -114,7 +114,8 @@ CREATE TABLE artifacts (
     byte_len      BIGINT NOT NULL,
     sha256        TEXT NOT NULL,
     content       BYTEA NOT NULL,
-    created_at_ms BIGINT NOT NULL
+    created_at_ms BIGINT NOT NULL,
+    trusted       BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 CREATE INDEX idx_artifacts_inst ON artifacts (instance_id, created_at_ms DESC);
@@ -225,6 +226,10 @@ CREATE TABLE IF NOT EXISTS spend_caps (
 CREATE INDEX IF NOT EXISTS idx_traces_spend ON traces (instance_id, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_instances_key
     ON instances ((substr(instance_id, length(template_id) + 2)));
+"#;
+
+const SCHEMA_V18: &str = r#"
+ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS trusted BOOLEAN NOT NULL DEFAULT FALSE;
 "#;
 
 pub(super) enum Migration<'a> {
@@ -347,6 +352,9 @@ pub(super) async fn migrate(
     }
     if current < 17 {
         tx.batch_execute(SCHEMA_V17).await.map_err(map_pg_err)?;
+    }
+    if current < 18 {
+        tx.batch_execute(SCHEMA_V18).await.map_err(map_pg_err)?;
     }
     if let Some(step) = injected_step
         && current < SCHEMA_VERSION

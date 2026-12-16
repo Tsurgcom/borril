@@ -91,7 +91,7 @@ async fn runtime(
                 .budget_policy(borril_kernel::BudgetPolicy {
                     compact_keep_recent_tokens: 50,
                     compact_ahead_percent: 0,
-                    max_steps_per_turn: 20,
+                    max_steps_per_turn: borril_kernel::Limit::At(20),
                     ..borril_kernel::BudgetPolicy::default()
                 })
                 .tools(["write_note"])
@@ -120,6 +120,7 @@ async fn open(target: &str) -> Arc<dyn BorrilStore> {
                 PostgresOptions {
                     schema: Some(schema.into()),
                     max_connections: 4,
+                    ..PostgresOptions::default()
                 },
             )
             .await
@@ -139,7 +140,7 @@ fn main() {
     let target = std::env::args().nth(1).expect("PATH, pg:URL#schema or --policies");
     if target == "--policies" {
         let capped = borril_kernel::BudgetPolicy {
-            max_steps_per_turn: 20,
+            max_steps_per_turn: borril_kernel::Limit::At(20),
             ..borril_kernel::BudgetPolicy::default()
         };
         println!(

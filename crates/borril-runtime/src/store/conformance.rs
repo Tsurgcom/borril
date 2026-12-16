@@ -1852,6 +1852,10 @@ async fn artifacts_and_traces_are_listed_per_instance<B: ConformanceBackend>(
         store.load_artifact("a1").await.unwrap(),
         Some(turn_artifact(&id, "a1", "t1"))
     );
+    assert!(
+        !store.load_artifact("a2").await.unwrap().unwrap().trusted,
+        "an artifact remembers an untrusted source"
+    );
     assert!(store.load_artifact("missing").await.unwrap().is_none());
     assert_eq!(store.list_artifacts(&id, None, 10).await.unwrap().len(), 2);
     let in_turn = store.list_artifacts(&id, Some("t2"), 10).await.unwrap();
@@ -2667,6 +2671,7 @@ fn turn_artifact(instance: &InstanceId, id: &str, turn: &str) -> ArtifactRecord 
         sha256: "x".into(),
         content: "{}".into(),
         created_at_ms: 1,
+        trusted: id.ends_with('1'),
     }
 }
 

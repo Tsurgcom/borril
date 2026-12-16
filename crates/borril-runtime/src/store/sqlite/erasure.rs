@@ -530,7 +530,7 @@ fn artifacts(conn: &Connection, instance_id: &str) -> Result<Vec<ArtifactRecord>
     let mut stmt = conn
         .prepare_cached(
             "SELECT artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len,
-                    sha256, content, created_at_ms
+                    sha256, content, created_at_ms, trusted
              FROM artifacts WHERE instance_id = ?1 ORDER BY created_at_ms ASC, artifact_id ASC",
         )
         .map_err(map_sql_err)?;
@@ -545,6 +545,7 @@ fn artifacts(conn: &Connection, instance_id: &str) -> Result<Vec<ArtifactRecord>
             sha256: r.get(6)?,
             content: r.get(7)?,
             created_at_ms: r.get::<_, i64>(8)?.max(0) as u64,
+            trusted: r.get(9)?,
         })
     })
     .map_err(map_sql_err)?

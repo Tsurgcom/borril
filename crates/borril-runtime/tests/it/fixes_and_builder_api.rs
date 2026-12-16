@@ -2269,7 +2269,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
         uuid::Uuid::new_v4().simple()
     ));
     let store_full = SqliteStore::open_file(&tmp).unwrap();
-    assert_eq!(store_full.schema_version().await.unwrap(), 17);
+    assert_eq!(store_full.schema_version().await.unwrap(), 18);
     assert_eq!(store_full.synchronous_mode().await.unwrap(), 2);
     drop(store_full);
 
@@ -2280,6 +2280,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
     let id = InstanceId::new("a", "gc1");
     store_normal
         .store_artifact(&ArtifactRecord {
+            trusted: false,
             artifact_id: "art_old".into(),
             instance_id: id.canonical(),
             turn_id: "t1".into(),
@@ -2294,6 +2295,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
         .unwrap();
     store_normal
         .store_artifact(&ArtifactRecord {
+            trusted: false,
             artifact_id: "art_new".into(),
             instance_id: id.canonical(),
             turn_id: "t2".into(),

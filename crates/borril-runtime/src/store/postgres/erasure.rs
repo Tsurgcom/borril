@@ -477,7 +477,7 @@ fn export_one<'a, C: GenericClient + Sync>(
         let artifacts = client
             .query(
                 "SELECT artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len,
-                        sha256, content, created_at_ms
+                        sha256, content, created_at_ms, trusted
                  FROM artifacts WHERE instance_id = $1 ORDER BY created_at_ms ASC, artifact_id ASC",
                 &[&id],
             )

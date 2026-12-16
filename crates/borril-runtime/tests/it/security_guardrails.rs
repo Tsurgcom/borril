@@ -380,3 +380,115 @@ async fn vault_recall_never_returns_another_sessions_memories() {
         "alice recalls her own memory"
     );
 }
+
+#[derive(Deserialize, JsonSchema)]
+struct BigArgs {}
+
+#[tokio::test]
+async fn a_spilled_artifact_keeps_its_sources_trust_and_reading_it_taints_only_then() {
+    let big = |name: &'static str, marker: &'static str| {
+        tool_fn(name, move |_: BigArgs, _cx| async move {
+            Ok(serde_json::json!({ "body": marker.repeat(400) }))
+        })
+    };
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            ScriptedProvider::tool_calls([
+                ("local_report", serde_json::json!({})),
+                ("web_page", serde_json::json!({})),
+            ]),
+            completed_turn("Read both."),
+        ],
+    ));
+    let store = Arc::new(borril_runtime::SqliteStore::open_in_memory().unwrap());
+    let rt = BorrilRuntime::builder()
+        .store(store.clone())
+        .hygiene(OutputHygiene {
+            max_inline_bytes: 512,
+            secret_values: Vec::new(),
+        })
+        .provider(provider)
+        .tool(big("local_report", "TRUSTED "))
+        .tool(big("web_page", "UNTRUSTED ").untrusted())
+        .agent(
+            AgentDef::new("reader")
+                .model("mock/m1")
+                .tools(["local_report", "web_page"]),
+        )
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("reader", "u1");
+    session.run("read").await.unwrap();
+    let summaries = store
+        .list_artifacts(session.instance_id(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), 2);
+    let mut by_source = std::collections::HashMap::new();
+    for summary in summaries {
+        let art = store
+            .load_artifact(&summary.artifact_id)
+            .await
+            .unwrap()
+            .unwrap();
+        by_source.insert(art.content.contains("UNTRUSTED"), art);
+    }
+    assert!(by_source[&false].trusted);
+    assert!(!by_source[&true].trusted);
+
+    rt.shutdown().await;
+
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            ScriptedProvider::tool_calls([(
+                "read_artifact",
+                serde_json::json!({ "artifact_id": "art_local" }),
+            )]),
+            completed_turn("Local read."),
+            ScriptedProvider::tool_calls([(
+                "read_artifact",
+                serde_json::json!({ "artifact_id": "art_web" }),
+            )]),
+            completed_turn("Web read."),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .store(store.clone())
+        .provider(provider)
+        .agent(
+            AgentDef::new("reader")
+                .model("mock/m1")
+                .tools(["read_artifact"]),
+        )
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("reader", "u2");
+    for (id, trusted) in [("art_local", true), ("art_web", false)] {
+        store
+            .store_artifact(&borril_runtime::ArtifactRecord {
+                artifact_id: id.into(),
+                instance_id: session.instance_id().canonical(),
+                turn_id: "t0".into(),
+                bookmark_key: None,
+                content_type: "text/plain".into(),
+                byte_len: 5,
+                sha256: "x".into(),
+                content: "hello".into(),
+                created_at_ms: 1,
+                trusted,
+            })
+            .await
+            .unwrap();
+    }
+    session.run("read the local one").await.unwrap();
+    let insp = rt.inspect(session.instance_id()).await.unwrap().unwrap();
+    assert!(!insp.tainted, "a trusted artifact doesn't taint");
+    session.run("read the web one").await.unwrap();
+    let insp = rt.inspect(session.instance_id()).await.unwrap().unwrap();
+    assert!(insp.tainted, "an untrusted artifact taints");
+    rt.shutdown().await;
+}

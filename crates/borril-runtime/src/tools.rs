@@ -569,7 +569,7 @@ impl BorrilReadArtifactHandler {
                 "required": ["artifact_id"]
             }),
             concurrency: ConcurrencyClass::ReadOnlyParallel,
-            trust: TrustLevel::UntrustedExternal,
+            trust: TrustLevel::Trusted,
             deferred: false,
         }
     }
@@ -633,7 +633,11 @@ impl ToolHandler for BorrilReadArtifactHandler {
                     content: out,
                     raw_byte_len,
                     profile_patch: None,
-                    trust: TrustLevel::UntrustedExternal,
+                    trust: if art.trusted {
+                        TrustLevel::Trusted
+                    } else {
+                        TrustLevel::UntrustedExternal
+                    },
                 }
             }
             Ok(None) => ToolExecutionOutcome::Error {
@@ -860,6 +864,7 @@ impl OutputHygiene {
         ctx: &ActorContext,
         call_id: &str,
         value: Value,
+        source_trust: TrustLevel,
         now_ms: u64,
     ) -> (Value, usize) {
         let redacted_val = self.redact_value(value);
@@ -890,6 +895,7 @@ impl OutputHygiene {
                 sha256,
                 content: redacted_str.clone(),
                 created_at_ms: now_ms,
+                trusted: source_trust == TrustLevel::Trusted,
             })
             .await;
 
@@ -932,6 +938,7 @@ impl OutputHygiene {
         store: &dyn BorrilStore,
         ctx: &ActorContext,
         details: Option<Value>,
+        source_trust: TrustLevel,
         now_ms: u64,
     ) -> Option<Value> {
         let details = details.filter(|d| !d.is_null())?;
@@ -954,6 +961,7 @@ impl OutputHygiene {
                 sha256: format!("{:x}", hasher.finalize()),
                 content: redacted,
                 created_at_ms: now_ms,
+                trusted: source_trust == TrustLevel::Trusted,
             })
             .await
             .unwrap_or(false);
@@ -1484,11 +1492,19 @@ async fn run_single_tool_call(
             details,
             ..
         } => {
+            let source_trust = crate::policy::stricter_trust(trust, call.trust);
             let (clean_val, byte_len) = hygiene
-                .sanitize_and_maybe_spill(store.as_ref(), &call_ctx, &call.call_id, content, now_ms)
+                .sanitize_and_maybe_spill(
+                    store.as_ref(),
+                    &call_ctx,
+                    &call.call_id,
+                    content,
+                    source_trust,
+                    now_ms,
+                )
                 .await;
             let details = hygiene
-                .sanitize_details(store.as_ref(), &call_ctx, details, now_ms)
+                .sanitize_details(store.as_ref(), &call_ctx, details, source_trust, now_ms)
                 .await;
             ToolExecutionOutcome::Ok {
                 details,

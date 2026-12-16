@@ -33,7 +33,7 @@ use crate::store::{
     SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 17;
+pub(super) const SCHEMA_VERSION: i32 = 18;
 
 const EVENT_LOG_LOCK: i32 = 0x426f_7201;
 const SCHEDULE_LIMIT_LOCK: i32 = 0x426f_7202;
@@ -518,6 +518,7 @@ fn artifact_from_row(row: &Row) -> Result<ArtifactRecord, StoreError> {
         content: String::from_utf8(row.get(7))
             .map_err(|_| StoreError::Db("artifact content is not UTF-8".into()))?,
         created_at_ms: u64_of(row.get(8)),
+        trusted: row.get(9),
     })
 }
 
@@ -630,13 +631,13 @@ async fn insert_artifact(tx: &Transaction<'_>, art: &ArtifactRecord) -> Result<(
     }
     tx.execute(
         "INSERT INTO artifacts
-         (artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, content, created_at_ms)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         (artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, content, created_at_ms, trusted)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT (artifact_id) DO UPDATE SET
             instance_id = EXCLUDED.instance_id, turn_id = EXCLUDED.turn_id,
             bookmark_key = EXCLUDED.bookmark_key, content_type = EXCLUDED.content_type,
             byte_len = EXCLUDED.byte_len, sha256 = EXCLUDED.sha256, content = EXCLUDED.content,
-            created_at_ms = EXCLUDED.created_at_ms",
+            created_at_ms = EXCLUDED.created_at_ms, trusted = EXCLUDED.trusted",
         &[
             &art.artifact_id,
             &art.instance_id,
@@ -647,6 +648,7 @@ async fn insert_artifact(tx: &Transaction<'_>, art: &ArtifactRecord) -> Result<(
             &art.sha256,
             &art.content.as_bytes(),
             &(art.created_at_ms as i64),
+            &art.trusted,
         ],
     )
     .await
@@ -2029,7 +2031,7 @@ impl BorrilStore for PostgresStore {
         client
             .query_opt(
                 "SELECT artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len,
-                        sha256, content, created_at_ms
+                        sha256, content, created_at_ms, trusted
                  FROM artifacts WHERE artifact_id = $1",
                 &[&artifact_id],
             )

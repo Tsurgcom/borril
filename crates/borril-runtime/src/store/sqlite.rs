@@ -23,7 +23,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub(super) const SCHEMA_VERSION: i32 = 17;
+pub(super) const SCHEMA_VERSION: i32 = 18;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -147,7 +147,8 @@ CREATE TABLE IF NOT EXISTS artifacts (
     byte_len      INTEGER NOT NULL,
     sha256        TEXT NOT NULL,
     content       TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL
+    created_at_ms INTEGER NOT NULL,
+    trusted       INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_artifacts_inst ON artifacts (instance_id, created_at_ms DESC);
@@ -765,6 +766,10 @@ fn migrate(conn: &mut Connection, injected_step: Option<&str>) -> Result<(), Sto
         .map_err(map_sql_err)?;
     }
 
+    if current_version < 18 {
+        add_column_if_missing(&tx, "artifacts", "trusted", "INTEGER NOT NULL DEFAULT 0")?;
+    }
+
     if let Some(step) = injected_step {
         tx.execute_batch(step).map_err(map_sql_err)?;
     }
@@ -1193,8 +1198,8 @@ fn insert_vault_entry(conn: &Connection, entry: &VaultEntry) -> Result<(), Store
 fn insert_artifact(conn: &Connection, art: &ArtifactRecord) -> Result<(), StoreError> {
     conn.execute(
         "INSERT OR REPLACE INTO artifacts
-         (artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, content, created_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         (artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, content, created_at_ms, trusted)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             art.artifact_id,
             art.instance_id,
@@ -1205,6 +1210,7 @@ fn insert_artifact(conn: &Connection, art: &ArtifactRecord) -> Result<(), StoreE
             art.sha256,
             art.content,
             art.created_at_ms as i64,
+            art.trusted,
         ],
     )
     .map_err(map_sql_err)?;
@@ -2830,7 +2836,7 @@ impl BorrilStore for SqliteStore {
         let id = artifact_id.to_string();
         self.run_blocking(move |conn| {
             conn.query_row(
-                "SELECT artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, content, created_at_ms
+                "SELECT artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, content, created_at_ms, trusted
                  FROM artifacts WHERE artifact_id = ?1",
                 params![id],
                 |r| {
@@ -2844,6 +2850,7 @@ impl BorrilStore for SqliteStore {
                         sha256: r.get(6)?,
                         content: r.get(7)?,
                         created_at_ms: r.get::<_, i64>(8)? as u64,
+                        trusted: r.get(9)?,
                     })
                 },
             )
@@ -5790,6 +5797,7 @@ mod tests {
         for (id, artifact) in [(&root, "a"), (&child_id, "b"), (&grandchild_id, "c")] {
             store
                 .store_artifact(&ArtifactRecord {
+                    trusted: false,
                     artifact_id: format!("art_{key}_{artifact}"),
                     instance_id: id.canonical(),
                     turn_id: "t1".into(),
@@ -5964,6 +5972,7 @@ mod tests {
 
     fn turn_artifact(instance: &InstanceId, id: &str, turn: &str) -> ArtifactRecord {
         ArtifactRecord {
+            trusted: false,
             artifact_id: id.into(),
             instance_id: instance.canonical(),
             turn_id: turn.into(),

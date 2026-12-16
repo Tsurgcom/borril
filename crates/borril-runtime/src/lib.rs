@@ -112,10 +112,11 @@ pub use telemetry::{
 };
 pub use time::canonical_timezone;
 pub use tools::{
-    DEFAULT_HOOK_TIMEOUT, DEFAULT_MAX_TOOL_ERROR_BYTES, DEFAULT_TOOL_TIMEOUT, OutputHygiene,
-    ScopedToolRegistry, ToolBatchOptions, ToolHandler, VerifierGateHandler, execute_tool_batch,
-    execute_tool_batch_with_hooks, execute_tool_batch_with_options, json_shape,
-    run_cancellable_tool, run_cancellable_tool_with_timeout,
+    DEFAULT_HOOK_TIMEOUT, DEFAULT_MAX_TOOL_ERROR_BYTES, DEFAULT_MAX_TOOL_TIMEOUT,
+    DEFAULT_TOOL_TIMEOUT, OutputHygiene, ScopedToolRegistry, ToolBatchOptions, ToolHandler,
+    VerifierGateHandler, execute_tool_batch, execute_tool_batch_with_hooks,
+    execute_tool_batch_with_options, json_shape, run_cancellable_tool,
+    run_cancellable_tool_with_timeout,
 };
 pub use typed_tool::{
     IntoToolOutput, NoticeSink, Permission, ProgressSink, Tool, ToolCx, ToolEffect, ToolError,

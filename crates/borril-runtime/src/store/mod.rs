@@ -207,6 +207,10 @@ pub struct ArtifactRecord {
     pub sha256: String,
     pub content: String,
     pub created_at_ms: u64,
+    /// Whether the content came from a trusted source. Reading an untrusted artifact taints
+    /// the instance, as its source did.
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

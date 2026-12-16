@@ -10,6 +10,7 @@ pub const SCHEMA_STEPS: &[(i32, &str)] = &[
         17,
         "per-user daily spend caps, and indexes for spend by user and by subagent root",
     ),
+    (18, "whether each artifact's source was trusted"),
 ];
 
 /// The schema version this build reads and writes.

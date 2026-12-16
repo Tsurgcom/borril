@@ -4879,6 +4879,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                             tree_budget: tree_budget.clone(),
                             cancel: speculative_cancel.clone(),
                         };
+                        let spec_trust = spec.trust;
                         let spec_args = args.clone();
                         let spec_call_id = call_id.clone();
                         let spec_tool_name = name.clone();
@@ -4915,6 +4916,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                                             &spec_ctx,
                                             &spec_call_id,
                                             content,
+                                            crate::policy::stricter_trust(trust, spec_trust),
                                             now_epoch_ms(),
                                         )
                                         .await;
@@ -4923,6 +4925,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                                             spec_store.as_ref(),
                                             &spec_ctx,
                                             details,
+                                            crate::policy::stricter_trust(trust, spec_trust),
                                             now_epoch_ms(),
                                         )
                                         .await;

@@ -326,6 +326,7 @@ async fn writes_racing_a_deletion_leave_no_rows() {
                 for n in 0..20 {
                     let _ = a
                         .store_turn_artifact(&ArtifactRecord {
+                            trusted: false,
                             artifact_id: format!("{canonical}-a{n}"),
                             instance_id: canonical.clone(),
                             turn_id: "t1".into(),
@@ -362,6 +363,7 @@ async fn text_with_nul_bytes_round_trips_or_is_replaced() {
     let store = schema.open().await;
     store
         .store_artifact(&ArtifactRecord {
+            trusted: false,
             artifact_id: "nul".into(),
             instance_id: "assistant:nul".into(),
             turn_id: "t1".into(),
@@ -438,5 +440,5 @@ async fn a_second_owner_is_refused_and_errors_hide_the_password() {
         .unwrap()
         .to_string();
     assert!(!error.contains(secret), "{error}");
-    assert_eq!(schema.open().await.schema_version().await.unwrap(), 17);
+    assert_eq!(schema.open().await.schema_version().await.unwrap(), 18);
 }
