@@ -473,7 +473,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         b.send("/exit\r")
         self.assertEqual(b.wait(), 0)
 
-    async def test_a_tool_cut_off_by_a_killed_owner_needs_recovery(self) -> None:
+    async def test_a_tool_cut_off_by_a_killed_owner_is_never_run_again(self) -> None:
         self.mock._responses[:] = [
             tool_use("c1", "slow", {"seconds": 5}),
             text_reply("Back."),
@@ -494,9 +494,16 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         b.send("hello\r")
         await b.expect("Back.")
         self.assertEqual(len(self.mock.seen_bodies), 2)
-        replayed = json.dumps(self.mock.seen_bodies[1])
-        self.assertIn("c1", replayed)
-        self.assertNotIn("waited", replayed)
+        results = [
+            part
+            for message in self.mock.seen_bodies[1]["messages"]
+            for part in message["content"]
+            if isinstance(part, dict) and part.get("type") == "tool_result"
+        ]
+        self.assertEqual(len(results), 1, results)
+        self.assertEqual(results[0]["tool_use_id"], "c1")
+        self.assertTrue(results[0]["is_error"])
+        self.assertIn("interrupted", results[0]["content"])
         b.send("/exit\r")
         self.assertEqual(b.wait(), 0)
 
