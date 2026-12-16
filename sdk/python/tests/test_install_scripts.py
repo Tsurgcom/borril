@@ -118,6 +118,8 @@ class FakeGitHub:
                 "name": f"Borril {tag}",
                 "draft": False,
                 "prerelease": prerelease,
+                "created_at": "2026-01-01T00:00:00Z",
+                "published_at": f"2026-12-{len(self.releases) + 1:02d}T00:00:00Z",
                 "author": {"login": "bot", "id": 1},
                 "assets": entries,
             },
@@ -152,7 +154,8 @@ class FakeGitHub:
                         200, github.blobs[int(path[6:])], "application/octet-stream"
                     )
                 elif path == f"{base}?per_page=100":
-                    self.send(200, json.dumps(github.releases, indent=2).encode())
+                    listed = sorted(github.releases, key=lambda r: r["tag_name"])
+                    self.send(200, json.dumps(listed, indent=2).encode())
                 elif path == f"{base}/latest":
                     stable = [r for r in github.releases if not r["prerelease"]]
                     if stable:
@@ -330,6 +333,16 @@ class InstallScriptTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("gh auth login", result.stderr)
         self.assertFalse(self.prefix.exists())
+
+    def test_no_stable_release_points_at_the_main_channel(self) -> None:
+        self.github.releases = [r for r in self.github.releases if r["prerelease"]]
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--channel main", result.stderr)
+        self.github.require_token = True
+        result = self.install(GITHUB_TOKEN=TOKEN)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no stable release yet", result.stderr)
 
     def test_checksum_mismatch_installs_nothing(self) -> None:
         self.github.add_release("v0.3", prerelease=False, corrupt=True)

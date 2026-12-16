@@ -186,8 +186,16 @@ resolve_release() {
 		fetch_or_die "$api/repos/$repo/releases/tags/$version" "$tmp/release.json" \
 			application/vnd.github+json "release $version in $repo"
 	elif [ "$channel" = stable ]; then
-		fetch_or_die "$api/repos/$repo/releases/latest" "$tmp/release.json" \
-			application/vnd.github+json "latest stable release of $repo"
+		if ! fetch "$api/repos/$repo/releases/latest" "$tmp/release.json" application/vnd.github+json; then
+			if [ "$code" = 404 ] && [ -n "$token" ]; then
+				die "$repo has no stable release yet; install the newest master build with --channel main"
+			fi
+			if [ "$code" = 404 ]; then
+				die "found no stable release of $repo. If it has none yet, use --channel main; if it is private, log in with 'gh auth login', set GITHUB_TOKEN, or store github.com credentials in git"
+			fi
+			fetch_or_die "$api/repos/$repo/releases/latest" "$tmp/release.json" \
+				application/vnd.github+json "latest stable release of $repo"
+		fi
 	else
 		fetch_or_die "$api/repos/$repo/releases?per_page=100" "$tmp/releases.json" \
 			application/vnd.github+json "releases of $repo"
@@ -197,13 +205,16 @@ resolve_release() {
 			f == "tag_name" { tagof[r] = $2; if (!(r in order)) { order[r] = ++count; rel[count] = r } }
 			f == "prerelease" { pre[r] = $2 }
 			f == "draft" { draft[r] = $2 }
+			f == "published_at" { published[r] = $2 }
 			END {
+				best = ""
 				for (i = 1; i <= count; i++) {
 					r = rel[i]
 					if (pre[r] == "true" && draft[r] != "true" && tagof[r] ~ /^v[0-9]+\.[0-9]+\.[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/) {
-						print tagof[r]; exit
+						if (best == "" || published[r] > published[best]) best = r
 					}
 				}
+				if (best != "") print tagof[best]
 			}' "$tmp/releases.tsv")
 		[ -n "$pick" ] || die "$repo has no master pre-release"
 		fetch_or_die "$api/repos/$repo/releases/tags/$pick" "$tmp/release.json" \
