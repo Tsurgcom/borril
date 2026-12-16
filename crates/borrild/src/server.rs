@@ -939,7 +939,13 @@ fn handle_notification(state: &DaemonState, conn_id: u64, method: &str, params: 
     if method == "host.tool_heartbeat"
         && let Some(call_id) = params.get("call_id").and_then(|v| v.as_str())
     {
-        state.hub.record_tool_heartbeat(conn_id, call_id);
+        let progress_text = params
+            .get("progress_text")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        state
+            .hub
+            .record_tool_heartbeat(conn_id, call_id, progress_text);
     }
 }
 
@@ -1590,6 +1596,7 @@ async fn handle_register_tool(
     if let Some(mw) = p.max_wall_ms {
         tool.max_wall_ms = mw;
     }
+    tool.progress = Some(state.runtime.tool_progress_callback());
     let permission = p.permission.unwrap_or(if p.approval {
         Permission::Ask
     } else {

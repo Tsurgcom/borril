@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import unittest
 
@@ -15,6 +16,7 @@ from borril import (
     Retrying,
     ToolArgsDelta,
     ToolCall,
+    ToolContext,
     ToolProgress,
     ToolResult,
     parse_wire_event,
@@ -108,6 +110,48 @@ class TestClientEventsOverTheWire(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(stored[0]["metadata"]["tool_details"], DIFF)
         self.assertNotIn("DETAILS_MARKER", json.dumps(mock.seen_bodies))
+
+    async def test_heartbeat_text_from_a_host_tool_is_tool_progress(self) -> None:
+        @tool
+        async def build(ctx: ToolContext, target: str) -> str:
+            """Build a target.
+
+            Args:
+                target: What to build.
+            """
+            await ctx.heartbeat("compiling 3 of 7")
+            await asyncio.sleep(0.05)
+            return f"built {target}"
+
+        mock = MockSseServer(
+            [
+                streamed_tool_use("c1", "build", ['{"target": "app"}']),
+                text_reply("Built."),
+            ]
+        )
+        await mock.start()
+        try:
+            async with Agent(
+                name="builder",
+                model="anthropic_mock/claude-sonnet-5-5",
+                tools=[build],
+                provider=ProviderSpec(
+                    id="anthropic_mock",
+                    kind="anthropic",
+                    base_url=mock.base_url,
+                    api_key="sk-mock",
+                ),
+                borrild_bin=BORRILD_BIN,
+            ) as agent:
+                events = [ev async for ev in agent.session("u1").stream("Build it")]
+        finally:
+            await mock.stop()
+
+        progress = [ev for ev in events if isinstance(ev, ToolProgress)]
+        self.assertEqual(
+            [(p.call_id, p.name, p.message) for p in progress],
+            [("c1", "build", "compiling 3 of 7")],
+        )
 
 
 class TestParseNewEvents(unittest.TestCase):

@@ -73,6 +73,16 @@ impl Conn {
                 match read_frame(&mut self.reader).await.unwrap() {
                     WireFrame::Request { id, method, params } if method == "host.invoke_tool" => {
                         assert_eq!(params["tool_name"], "edit");
+                        write_frame(
+                            &mut self.writer,
+                            WireFrame::notification(
+                                "host.tool_heartbeat",
+                                json!({ "call_id": params["call_id"], "progress_text": "host is editing" }),
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                         let reply = json!({
                             "kind": "ok",
                             "content": "edited",
@@ -308,6 +318,12 @@ async fn rich_client_events_reach_the_wire_and_only_durable_ones_replay() {
             .iter()
             .any(|p| p["call_id"] == "c2" && p["message"] == "halfway there"),
         "{progress:?}"
+    );
+    assert!(
+        progress.iter().any(|p| p["call_id"] == "c1"
+            && p["tool_name"] == "edit"
+            && p["message"] == "host is editing"),
+        "a wire host tool's heartbeat text is tool progress: {progress:?}"
     );
 
     let usage = host.of("model.usage");

@@ -7,7 +7,7 @@ use borril_providers::ProviderRequestOverrides;
 use borril_runtime::{
     ActorContext, AfterCompactInput, AfterToolInput, BeforeCompactDecision, BeforeCompactInput,
     BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, HookHandler, OnYieldDecision,
-    OnYieldInput, ToolHandler, VerifierGateHandler,
+    OnYieldInput, ToolHandler, ToolProgress, ToolProgressCallback, VerifierGateHandler,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -116,7 +116,7 @@ struct PendingCallback {
 
 struct HeartbeatEntry {
     conn_id: u64,
-    tx: mpsc::Sender<()>,
+    tx: mpsc::Sender<Option<String>>,
 }
 
 pub struct PeerRpcHub {
@@ -427,7 +427,12 @@ impl PeerRpcHub {
         }
     }
 
-    pub fn record_tool_heartbeat(&self, conn_id: u64, call_id: &str) -> bool {
+    pub fn record_tool_heartbeat(
+        &self,
+        conn_id: u64,
+        call_id: &str,
+        progress_text: Option<String>,
+    ) -> bool {
         let guard = self
             .tool_heartbeats
             .lock()
@@ -435,7 +440,7 @@ impl PeerRpcHub {
         if let Some(entry) = guard.get(call_id)
             && entry.conn_id == conn_id
         {
-            let _ = entry.tx.try_send(());
+            let _ = entry.tx.try_send(progress_text);
             return true;
         }
         false
@@ -731,7 +736,7 @@ impl PeerRpcHub {
             .remove(rpc_id);
     }
 
-    fn register_heartbeat(&self, conn_id: u64, call_id: String) -> mpsc::Receiver<()> {
+    fn register_heartbeat(&self, conn_id: u64, call_id: String) -> mpsc::Receiver<Option<String>> {
         let (tx, rx) = mpsc::channel(16);
         self.tool_heartbeats
             .lock()
@@ -816,6 +821,7 @@ pub struct RemoteHostTool {
     pub timeout_ms: u64,
     pub max_wall_ms: u64,
     pub hub: Arc<PeerRpcHub>,
+    pub progress: Option<ToolProgressCallback>,
 }
 
 impl RemoteHostTool {
@@ -825,6 +831,7 @@ impl RemoteHostTool {
             timeout_ms,
             max_wall_ms: DEFAULT_MAX_WALL_MS.max(timeout_ms),
             hub,
+            progress: None,
         }
     }
 }
@@ -866,6 +873,14 @@ fn default_on_steer() -> OnSteerPolicy {
 
 #[async_trait]
 impl ToolHandler for RemoteHostTool {
+    fn timeout(&self) -> Option<Duration> {
+        let (_, max_wall_ms) = self
+            .hub
+            .tool_timeout(&self.tool_name)
+            .unwrap_or((self.timeout_ms, self.max_wall_ms));
+        Some(Duration::from_millis(max_wall_ms.max(100)) + CANCEL_GRACE_WINDOW)
+    }
+
     async fn execute(
         &self,
         ctx: &ActorContext,
@@ -1014,10 +1029,19 @@ impl ToolHandler for RemoteHostTool {
                     };
                 }
 
-                Some(()) = hb_rx.recv() => {
+                Some(progress_text) = hb_rx.recv() => {
                     liveness_deadline
                         .as_mut()
                         .reset(Instant::now() + timeout_dur);
+                    if let (Some(text), Some(progress)) = (progress_text, self.progress.as_ref()) {
+                        let model_call_id = ctx.tool_call_id.as_deref().unwrap_or(&call_id);
+                        progress(
+                            &ctx.turn_id,
+                            model_call_id,
+                            &self.tool_name,
+                            ToolProgress::text(text),
+                        );
+                    }
                 }
             }
         }
