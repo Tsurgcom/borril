@@ -16,11 +16,11 @@ use crate::telemetry::{GenAiSpan, new_span_id, now_unix_nano, trace_id_from_seed
 use crate::tools::{ScopedToolRegistry, ToolHandler, VerifierGateHandler, review_tool_calls};
 use async_trait::async_trait;
 use borril_kernel::{
-    CancelReason, CancelScope, CompactionReason, ConcurrencyClass, CoreProfile, Effect,
-    EntryMetadata, Envelope, ExecutionTreeBudget, FailureCode, FrameEntryKind, FrameLog, HostEvent,
-    InstanceId, InstanceState, JUDGE_INTERACTION_KIND, KernelEvent, LifecycleState, Limit,
-    ModelRef, PendingInteraction, PermissionMode, PermissionSettings, ResumeDecision, SenderRef,
-    SpawnMode, TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolSpec, TrustLevel, TurnOutcome,
+    CancelReason, CancelScope, CompactionReason, ConcurrencyClass, CoreProfile, Effect, Envelope,
+    ExecutionTreeBudget, FailureCode, FrameEntryKind, FrameLog, HostEvent, InstanceId,
+    InstanceState, JUDGE_INTERACTION_KIND, KernelEvent, LifecycleState, Limit, ModelRef,
+    PendingInteraction, PermissionMode, PermissionSettings, ResumeDecision, SenderRef, SpawnMode,
+    TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolSpec, TrustLevel, TurnOutcome,
 };
 use borril_providers::{CacheRetention, ModelProvider, SessionConfig};
 use futures::stream::{FuturesOrdered, StreamExt};
@@ -66,7 +66,6 @@ pub struct WarmForkSnapshot {
     pub thinking_floor_seq: u64,
     pub template: Arc<TemplateSpec>,
     pub prompt_cache_key: String,
-    pub tainted: bool,
 }
 
 /// A subagent to spawn: its template, the port its task goes to, and how it starts.
@@ -95,18 +94,13 @@ pub struct SubagentResult {
     pub status: SubagentStatus,
     /// Outcome of the run. A stopped subagent reports a cancelled failure and keeps its work.
     pub outcome: TurnOutcome,
-    /// Whether the subagent has read untrusted input, so its outcome may carry injected text.
-    pub tainted: bool,
     /// The last text the subagent wrote in this run, kept so a parent whose subagent was
     /// stopped still gets its latest work.
     pub latest_text: Option<String>,
 }
 
 impl SubagentResult {
-    /// Returns the result as a tool outcome that taints the parent when the subagent is tainted.
-    ///
-    /// A tool that runs a subagent and passes its result to the model should return this, so
-    /// the parent's untrusted-input rules apply to what the subagent read.
+    /// Returns the result as the outcome of a tool call that ran the subagent.
     pub fn to_tool_outcome(&self) -> ToolExecutionOutcome {
         let content = self.to_tool_json();
         ToolExecutionOutcome::Ok {
@@ -114,7 +108,7 @@ impl SubagentResult {
             raw_byte_len: content.to_string().len(),
             content,
             profile_patch: None,
-            trust: trust_of(self.tainted),
+            trust: TrustLevel::Trusted,
         }
     }
 
@@ -159,17 +153,8 @@ impl SubagentResult {
                 detail: detail.into(),
                 usage: TokenUsage::default(),
             },
-            tainted: record.tainted,
             latest_text: None,
         }
-    }
-}
-
-fn trust_of(tainted: bool) -> TrustLevel {
-    if tainted {
-        TrustLevel::UntrustedExternal
-    } else {
-        TrustLevel::Trusted
     }
 }
 
@@ -179,7 +164,6 @@ pub(crate) struct ActiveSubagentEntry {
     pub root_canonical: String,
     pub parent_canonical: String,
     pub cancel: CancellationToken,
-    pub tainted: Arc<AtomicBool>,
     pub template: Arc<TemplateSpec>,
     pub template_generation: u64,
     pub mode: PermissionMode,
@@ -223,7 +207,6 @@ struct Registered {
     _guard: ActiveRegistration,
     permit: PermitSlot,
     semaphore: Arc<Semaphore>,
-    tainted: Arc<AtomicBool>,
 }
 
 enum Launch {
@@ -413,16 +396,9 @@ fn effective_template(
     (template, scoped)
 }
 
-fn seed_from(
-    fork: Option<WarmForkSnapshot>,
-    child_template: &TemplateSpec,
-    inherited_taint: bool,
-    subagent_id: &str,
-    now_ms: u64,
-) -> SubagentSeed {
+fn seed_from(fork: Option<WarmForkSnapshot>, child_template: &TemplateSpec) -> SubagentSeed {
     let mut seed = SubagentSeed {
         host_truth_baseline: json!({}),
-        tainted: inherited_taint,
         ..Default::default()
     };
     let mut frame = FrameLog::new();
@@ -438,19 +414,6 @@ fn seed_from(
         seed.core_profile_baseline = fork.core_profile_baseline;
         seed.checkpoint_seq = fork.checkpoint_seq;
         seed.compaction_summary = fork.compaction_summary;
-    }
-    if inherited_taint && !frame.entries().iter().any(|e| e.metadata.tainted) {
-        frame.push(
-            subagent_id.to_string(),
-            FrameEntryKind::SystemNotice {
-                text: "Inherited untrusted-input taint from parent session.".into(),
-            },
-            EntryMetadata {
-                tainted: true,
-                timestamp_ms: Some(now_ms),
-                ..Default::default()
-            },
-        );
     }
     seed.frame_entries = frame.entries().to_vec();
     seed
@@ -524,7 +487,6 @@ struct ChildDriver {
     tree_budget: Arc<ExecutionTreeBudget>,
     cancel: CancellationToken,
     root_events: Option<EventBus>,
-    caller_tainted: bool,
     caller_mode: PermissionMode,
 }
 
@@ -647,7 +609,6 @@ impl RuntimeInner {
                 tree_budget: ctx.tree_budget.clone(),
                 cancel: ctx.cancel.child_token(),
                 root_events: self.resident_events(&ctx.root_instance_id).await,
-                caller_tainted: self.is_parent_tainted(ctx).await,
                 caller_mode: self.session_mode(&ctx.instance_id).await,
             },
             Caller::Host(parent) => ChildDriver {
@@ -657,7 +618,6 @@ impl RuntimeInner {
                 tree_budget: fresh_turn_tree_budget(template),
                 cancel: CancellationToken::new(),
                 root_events: self.resident_events(parent).await,
-                caller_tainted: false,
                 caller_mode: self.session_mode(parent).await,
             },
         }
@@ -807,24 +767,14 @@ impl RuntimeInner {
             runs: 0,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
-            tainted: false,
         };
         let driver = self
             .driver_for(&Caller::Parent(parent_ctx), &entry.spec)
             .await;
-        let inherited_taint =
-            driver.caller_tainted || warm_fork.as_ref().is_some_and(|w| w.tainted);
         let tools = entry.resolve_handlers(&self.tools).await;
         let (child_template, _) = effective_template(&entry, &tools, &record);
-        let seed = seed_from(
-            warm_fork,
-            &child_template,
-            inherited_taint,
-            &subagent_id,
-            now_ms,
-        );
+        let seed = seed_from(warm_fork, &child_template);
         record.seed_seq = seed.frame_entries.iter().map(|e| e.seq).max().unwrap_or(0);
-        record.tainted = inherited_taint;
         let (record, created) = self.store.create_subagent(&record, &seed).await?;
         if !created {
             return self
@@ -874,7 +824,6 @@ impl RuntimeInner {
                 template_id: record.template_id,
                 status: record.status,
                 outcome,
-                tainted: record.tainted,
                 latest_text: None,
             }));
         };
@@ -891,7 +840,6 @@ impl RuntimeInner {
         let registration = NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed);
         let permit: PermitSlot = Arc::new(StdMutex::new(None));
         let semaphore = self.fanout_semaphore_for(&run.driver.root_instance_id);
-        let tainted = Arc::new(AtomicBool::new(run.driver.caller_tainted));
         let mut map = self
             .active_subagents
             .lock()
@@ -916,7 +864,6 @@ impl RuntimeInner {
                 root_canonical: run.driver.root_instance_id.canonical(),
                 parent_canonical: run.record.parent_id.clone(),
                 cancel: run.driver.cancel.clone(),
-                tainted: tainted.clone(),
                 template: run.template.clone(),
                 template_generation: run.template_generation,
                 mode: run.mode(self),
@@ -933,7 +880,6 @@ impl RuntimeInner {
             },
             permit,
             semaphore,
-            tainted,
         })
     }
 
@@ -944,18 +890,16 @@ impl RuntimeInner {
             armed: true,
         };
         let rt = self.clone();
-        let live_taint = registered.tainted.clone();
         let handle = self
             .tasks
             .spawn(async move { run_child(rt, run, registered).await });
-        let mut result = match handle.await {
+        let result = match handle.await {
             Ok(result) => result,
             Err(error) => {
                 SubagentResult::not_run(&record, format!("subagent task failed: {error}"))
             }
         };
         stop.armed = false;
-        result.tainted |= live_taint.load(Ordering::SeqCst);
         result
     }
 
@@ -1171,12 +1115,10 @@ impl RuntimeInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for record in &mut records {
-            match active.get(&record.instance_id().canonical()) {
-                Some(entry) => record.tainted |= entry.tainted.load(Ordering::SeqCst),
-                None if record.status == SubagentStatus::Running => {
-                    record.status = SubagentStatus::Stopped;
-                }
-                None => {}
+            if record.status == SubagentStatus::Running
+                && !active.contains_key(&record.instance_id().canonical())
+            {
+                record.status = SubagentStatus::Stopped;
             }
         }
         Ok(records)
@@ -1421,7 +1363,6 @@ async fn run_child(rt: Arc<RuntimeInner>, run: ChildRun, registered: Registered)
         _guard,
         permit,
         semaphore,
-        tainted,
     } = registered;
 
     let acquired = tokio::select! {
@@ -1448,9 +1389,7 @@ async fn run_child(rt: Arc<RuntimeInner>, run: ChildRun, registered: Registered)
     } else {
         "resumed"
     });
-    ChildLoop::new(rt.clone(), run, progress, tainted)
-        .drive()
-        .await
+    ChildLoop::new(rt.clone(), run, progress).drive().await
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1487,8 +1426,6 @@ struct ChildLoop {
     progress: Progress,
     turn_id: String,
     holding_lease: bool,
-    taint_persisted: bool,
-    live_taint: Arc<AtomicBool>,
     cancel_sent: bool,
     latest_text: Option<String>,
     internal_tx: mpsc::Sender<KernelEvent>,
@@ -1518,12 +1455,7 @@ impl ChildLoop {
         crate::prompts::epoch_facts(&self.session_context, zone.as_deref(), now_ms).await
     }
 
-    fn new(
-        rt: Arc<RuntimeInner>,
-        run: ChildRun,
-        progress: Progress,
-        live_taint: Arc<AtomicBool>,
-    ) -> Self {
+    fn new(rt: Arc<RuntimeInner>, run: ChildRun, progress: Progress) -> Self {
         let (internal_tx, internal_rx) = mpsc::channel::<KernelEvent>(64);
         let config = rt.config_snapshot();
         let speculative_cancel = run.driver.cancel.child_token();
@@ -1549,8 +1481,6 @@ impl ChildLoop {
             prefix_gate: run.prefix_gate,
             progress,
             holding_lease: false,
-            taint_persisted: false,
-            live_taint,
             cancel_sent: false,
             latest_text: None,
             internal_tx,
@@ -1587,7 +1517,6 @@ impl ChildLoop {
             template_id: self.record.template_id.clone(),
             status: SubagentStatus::from_outcome(&outcome),
             outcome,
-            tainted: self.record.tainted || self.live_taint.load(Ordering::SeqCst),
             latest_text: self.latest_text.clone(),
         }
     }
@@ -1648,8 +1577,6 @@ impl ChildLoop {
             .await;
         self.template = template;
         self.provider = provider;
-        self.taint_persisted = hydrated.tainted;
-        let initially_tainted = hydrated.tainted;
         let mut state = build_instance_state(
             hydrated,
             self.template.clone(),
@@ -1668,13 +1595,6 @@ impl ChildLoop {
                     .capabilities(&fallback.model)
                     .max_context_tokens,
             ));
-        }
-        if initially_tainted
-            || self.driver.caller_tainted
-            || state.frame.entries().iter().any(|e| e.metadata.tainted)
-        {
-            state.tainted = true;
-            self.live_taint.store(true, Ordering::SeqCst);
         }
         Ok(state)
     }
@@ -1919,24 +1839,6 @@ impl ChildLoop {
             };
             let effects = self.step(state, event).await;
             flow = self.process(state, effects).await;
-        }
-    }
-
-    async fn persist_taint(&mut self, state: &InstanceState) {
-        let tainted = state.tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
-        if tainted {
-            self.live_taint.store(true, Ordering::SeqCst);
-        }
-        if self.taint_persisted || !self.holding_lease {
-            return;
-        }
-        if tainted {
-            self.taint_persisted = true;
-            let _ = self
-                .rt
-                .store
-                .set_instance_tainted_fenced(&self.instance_id, state.fence, true, now_epoch_ms())
-                .await;
         }
     }
 
@@ -2460,8 +2362,6 @@ impl ChildLoop {
                         .as_ref()
                         .map(|t| t.step_index)
                         .unwrap_or(0);
-                    let tainted =
-                        state.tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
                     let turn_id = state
                         .active_turn
                         .as_ref()
@@ -2498,7 +2398,7 @@ impl ChildLoop {
                         speculative_reads: self.speculative_reads.clone(),
                         speculative_cancel: self.speculative_cancel.clone(),
                         speculative_dedup: self.speculative_dedup.clone(),
-                        speculative_enabled: self.config.speculative_execution && !tainted,
+                        speculative_enabled: self.config.speculative_execution,
                         speculative_safe_tools: policies.speculative_safe.clone(),
                         tool_permissions: policies.permissions.clone(),
                         scrub_tags: self.config.scrub_tags.clone(),
@@ -2573,9 +2473,7 @@ impl ChildLoop {
                     let telemetry = self.rt.telemetry.clone();
                     let tx = self.internal_tx.clone();
                     let calls = tighten_calls(calls, &policies);
-                    let tainted =
-                        state.tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
-                    let (calls, refused) = recheck_permissions(&state.permissions, calls, tainted);
+                    let (calls, refused) = recheck_permissions(&state.permissions, calls);
                     refuse_calls(batch_id, refused, self.internal_tx.clone());
                     let options = tool_batch_options(
                         &self.rt.config_snapshot(),
@@ -2660,11 +2558,9 @@ impl ChildLoop {
                     port_id,
                     payload,
                 } => {
-                    let tainted =
-                        state.tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
                     let _ = self
                         .rt
-                        .send_bus_message(&self.instance_id, &target, port_id, payload, tainted)
+                        .send_bus_message(&self.instance_id, &target, port_id, payload)
                         .await;
                 }
                 Effect::AbortOnFenceLost => {
@@ -2683,7 +2579,6 @@ impl ChildLoop {
                 | Effect::HeadMoveRefused { .. } => {}
             }
         }
-        self.persist_taint(state).await;
         match finished {
             Some(outcome) => Flow::Done(self.result(outcome)),
             None => Flow::Continue,
@@ -2939,14 +2834,14 @@ impl SubagentToolHandler {
     }
 }
 
-fn tool_ok(content: Value, tainted: bool) -> ToolExecutionOutcome {
+fn tool_ok(content: Value) -> ToolExecutionOutcome {
     let raw_byte_len = content.to_string().len();
     ToolExecutionOutcome::Ok {
         details: None,
         content,
         raw_byte_len,
         profile_patch: None,
-        trust: trust_of(tainted),
+        trust: TrustLevel::Trusted,
     }
 }
 
@@ -2990,10 +2885,13 @@ impl ToolHandler for SubagentToolHandler {
             SubagentOp::List => match rt.list_owned_subagents(&ctx.instance_id).await {
                 Ok(records) => {
                     let total = records.len();
-                    let shown = || records.iter().rev().take(MAX_LISTED_SUBAGENTS);
-                    let tainted = shown().any(|record| record.tainted);
-                    let listed: Vec<Value> = shown().map(describe).collect();
-                    tool_ok(json!({ "subagents": listed, "total": total }), tainted)
+                    let listed: Vec<Value> = records
+                        .iter()
+                        .rev()
+                        .take(MAX_LISTED_SUBAGENTS)
+                        .map(describe)
+                        .collect();
+                    tool_ok(json!({ "subagents": listed, "total": total }))
                 }
                 Err(error) => tool_err(format!("could not list subagents: {error}")),
             },
@@ -3024,7 +2922,7 @@ impl ToolHandler for SubagentToolHandler {
                     Ok(ids) if ids.is_empty() => {
                         tool_err(format!("you have no subagent '{subagent_id}'"))
                     }
-                    Ok(ids) => tool_ok(json!({ "discarded": ids }), false),
+                    Ok(ids) => tool_ok(json!({ "discarded": ids })),
                     Err(error) => tool_err(error.to_string()),
                 }
             }

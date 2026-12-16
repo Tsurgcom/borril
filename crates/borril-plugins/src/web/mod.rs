@@ -28,8 +28,8 @@ struct FetchArgs {
 
 /// Web tools: `web_fetch`, which reads a page as text.
 ///
-/// Fetched content is untrusted, so reading it taints the instance and the model sees it
-/// inside an `untrusted_data` mark. The tool's rule subject is the URL's host, so rules such
+/// Fetched content is untrusted, so the model sees it inside an `untrusted_data` mark and the
+/// judge never sees it. The tool's rule subject is the URL's host, so rules such
 /// as `web_fetch(docs.rs)` or `web_fetch(evil.example)=deny` match its calls.
 ///
 /// A request to a loopback, private, link-local or otherwise internal address asks a person

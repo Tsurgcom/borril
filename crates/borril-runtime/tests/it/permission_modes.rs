@@ -125,7 +125,7 @@ fn judge_input(judge: &ScriptedProvider) -> String {
 }
 
 #[tokio::test]
-async fn an_approving_judge_runs_a_tainted_write_without_asking() {
+async fn an_approving_judge_runs_a_mutating_call_without_asking() {
     let writes: Log = Arc::default();
     let primary = Arc::new(ScriptedProvider::new("primary", read_then_write()));
     let judge = Arc::new(
@@ -152,9 +152,11 @@ async fn an_approving_judge_runs_a_tainted_write_without_asking() {
     let input = judge_input(&judge);
     assert!(input.contains("Save a note about the page"), "{input}");
     assert!(input.contains("write_note"), "{input}");
-    assert!(input.contains("fetch_page"), "the taint source is named");
+    assert!(
+        !input.contains(INJECTION),
+        "the judge never sees untrusted output: {input}"
+    );
     let insp = rt.inspect(session.instance_id()).await.unwrap().unwrap();
-    assert!(insp.tainted, "an approval never lowers taint");
     assert!(insp.awaiting_judge.is_none());
     assert_eq!(primary.seen_judge_requests().len(), 0);
     rt.shutdown().await;
@@ -197,7 +199,7 @@ async fn an_unsure_judge_asks_the_host_on_a_host_turn() {
                 asked.outcome
             );
         };
-        assert_eq!(interaction.kind, "tainted_tool_approval");
+        assert_eq!(interaction.kind, "tool_approval");
         assert!(writes.lock().unwrap().is_empty());
         let done = session
             .approve(interaction.interaction_id)
@@ -225,14 +227,14 @@ async fn a_judge_that_fails_asks_the_host_instead_of_running() {
         .unwrap();
     assert_eq!(
         suspension_kind(&asked.outcome).as_deref(),
-        Some("tainted_tool_approval")
+        Some("tool_approval")
     );
     assert!(writes.lock().unwrap().is_empty());
     rt.shutdown().await;
 }
 
 #[tokio::test]
-async fn a_tainted_bus_message_taints_its_target_and_an_unsure_judge_refuses_unattended() {
+async fn a_relayed_message_is_never_the_users_request_and_an_unsure_judge_refuses_unattended() {
     let writes: Log = Arc::default();
     let reader = Arc::new(ScriptedProvider::new(
         "reader",
@@ -302,7 +304,6 @@ async fn a_tainted_bus_message_taints_its_target_and_an_unsure_judge_refuses_una
     .expect("the bus turn finishes without waiting for anyone");
     assert!(writes.lock().unwrap().is_empty());
     let insp = rt.inspect(&writer_id).await.unwrap().unwrap();
-    assert!(insp.tainted, "text relayed from a tainted instance taints");
     assert!(insp.suspended_interaction.is_none());
     let input = judge_input(&judge);
     assert!(input.contains("Keep my notes tidy"), "{input}");
@@ -482,61 +483,7 @@ async fn the_host_sets_a_session_mode_that_outlives_a_restart() {
 }
 
 #[tokio::test]
-async fn clearing_taint_lets_writes_run_until_the_next_untrusted_read() {
-    let writes: Log = Arc::default();
-    let primary = Arc::new(ScriptedProvider::new(
-        "primary",
-        vec![
-            tool_call_turn("f1", "fetch_page", json!({})),
-            completed_turn("read"),
-            tool_call_turn("w1", "write_note", json!({ "text": "one" })),
-            completed_turn("not written"),
-            tool_call_turn("w2", "write_note", json!({ "text": "two" })),
-            completed_turn("written"),
-            tool_call_turn("f2", "fetch_page", json!({})),
-            tool_call_turn("w3", "write_note", json!({ "text": "three" })),
-        ],
-    ));
-    let judge = Arc::new(ScriptedProvider::new("judge", vec![]));
-    let rt = runtime(None, primary, judge, browser(&writes)).await;
-    let session = rt.session("browser", "alice");
-    session
-        .set_permission_mode(Some(PermissionMode::Ask))
-        .await
-        .unwrap();
-
-    session.run("Search the web once").await.unwrap();
-    let asked = session.run("Write note one").await.unwrap();
-    assert_eq!(
-        suspension_kind(&asked.outcome).as_deref(),
-        Some("tainted_tool_approval")
-    );
-    session
-        .reject("taint_gate_w1", "not now")
-        .await
-        .unwrap()
-        .collect_result()
-        .await
-        .unwrap();
-
-    session.clear_taint().await.unwrap();
-    let insp = rt.inspect(session.instance_id()).await.unwrap().unwrap();
-    assert!(!insp.tainted);
-    let written = session.run("Write note two").await.unwrap();
-    assert_eq!(written.text, "written", "{:?}", written.outcome);
-    assert_eq!(*writes.lock().unwrap(), vec!["two".to_string()]);
-
-    let asked = session.run("Read again, then write").await.unwrap();
-    assert_eq!(
-        suspension_kind(&asked.outcome).as_deref(),
-        Some("tainted_tool_approval")
-    );
-    assert_eq!(writes.lock().unwrap().len(), 1);
-    rt.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_cleared_taint_survives_a_restart_and_undo_neither_lowers_taint_nor_changes_the_mode() {
+async fn undo_never_changes_the_permission_mode() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let writes: Log = Arc::default();
     let primary = Arc::new(ScriptedProvider::new(
@@ -550,13 +497,11 @@ async fn a_cleared_taint_survives_a_restart_and_undo_neither_lowers_taint_nor_ch
     let judge = || Arc::new(ScriptedProvider::new("judge", vec![]));
     let rt = runtime(Some(store.clone()), primary, judge(), browser(&writes)).await;
     let session = rt.session("browser", "alice");
-    let id = session.instance_id().clone();
     session
         .set_permission_mode(Some(PermissionMode::Ask))
         .await
         .unwrap();
     session.run("Search the web once").await.unwrap();
-    session.clear_taint().await.unwrap();
     session.run("Just chat").await.unwrap();
     rt.shutdown().await;
 
@@ -569,12 +514,8 @@ async fn a_cleared_taint_survives_a_restart_and_undo_neither_lowers_taint_nor_ch
     ));
     let rt = runtime(Some(store), primary, judge(), browser(&writes)).await;
     let session = rt.session("browser", "alice");
-    assert!(!rt.inspect(&id).await.unwrap().unwrap().tainted);
     session.run("Read it again").await.unwrap();
-    assert!(rt.inspect(&id).await.unwrap().unwrap().tainted);
     session.undo(1).await.unwrap();
-    let insp = rt.inspect(&id).await.unwrap().unwrap();
-    assert!(insp.tainted, "undo never lowers taint");
     assert_eq!(
         session.permission_mode().await.unwrap(),
         PermissionMode::Ask
@@ -583,7 +524,7 @@ async fn a_cleared_taint_survives_a_restart_and_undo_neither_lowers_taint_nor_ch
 }
 
 #[tokio::test]
-async fn a_session_grant_holds_under_taint() {
+async fn a_session_grant_holds_after_untrusted_output() {
     let writes: Log = Arc::default();
     let primary = Arc::new(ScriptedProvider::new(
         "primary",
@@ -623,7 +564,7 @@ async fn a_session_grant_holds_under_taint() {
 }
 
 #[tokio::test]
-async fn a_tainted_session_stays_gated_after_compaction_and_a_restart() {
+async fn a_mutating_call_stays_gated_after_compaction_and_a_restart() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let writes: Log = Arc::default();
     let agent = |writes: &Log| {
@@ -667,7 +608,7 @@ async fn a_tainted_session_stays_gated_after_compaction_and_a_restart() {
     );
     assert_eq!(
         suspension_kind(&first.outcome).as_deref(),
-        Some("tainted_tool_approval")
+        Some("tool_approval")
     );
     rt.shutdown().await;
 
@@ -703,7 +644,7 @@ async fn a_tainted_session_stays_gated_after_compaction_and_a_restart() {
         .unwrap();
     assert_eq!(
         suspension_kind(&again.outcome).as_deref(),
-        Some("tainted_tool_approval")
+        Some("tool_approval")
     );
     assert!(writes.lock().unwrap().is_empty());
     rt.shutdown().await;

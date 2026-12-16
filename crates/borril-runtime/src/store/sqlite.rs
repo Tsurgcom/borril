@@ -23,7 +23,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub(super) const SCHEMA_VERSION: i32 = 18;
+pub(super) const SCHEMA_VERSION: i32 = 19;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -54,7 +54,6 @@ CREATE TABLE IF NOT EXISTS instances (
     core_profile_baseline_json TEXT,
     thinking_floor_seq      INTEGER NOT NULL DEFAULT 0,
     suspended_state_json    TEXT,
-    tainted                 INTEGER NOT NULL DEFAULT 0,
     last_active_at_ms       INTEGER NOT NULL,
     idle_compaction_due_at_ms     INTEGER,
     idle_compaction_cache_expires_at_ms INTEGER,
@@ -63,7 +62,6 @@ CREATE TABLE IF NOT EXISTS instances (
     timezone                TEXT,
     last_message_at_ms      INTEGER,
     permission_mode         TEXT,
-    taint_cleared_through_seq INTEGER NOT NULL DEFAULT 0,
     model_override          TEXT,
     updated_at_ms           INTEGER NOT NULL
 );
@@ -508,6 +506,18 @@ fn add_column_if_missing(
     Ok(())
 }
 
+fn drop_column_if_present(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    column: &str,
+) -> Result<(), StoreError> {
+    if table_has_column(tx, table, column)? {
+        tx.execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), [])
+            .map_err(map_sql_err)?;
+    }
+    Ok(())
+}
+
 fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     migrate(conn, None)
 }
@@ -770,6 +780,32 @@ fn migrate(conn: &mut Connection, injected_step: Option<&str>) -> Result<(), Sto
     if current_version < 18 {
         add_column_if_missing(&tx, "artifacts", "trusted", "INTEGER NOT NULL DEFAULT 0")?;
         add_column_if_missing(&tx, "instances", "model_override", "TEXT")?;
+    }
+
+    if current_version < 19 {
+        drop_column_if_present(&tx, "instances", "tainted")?;
+        drop_column_if_present(&tx, "instances", "taint_cleared_through_seq")?;
+        let suspended: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT instance_id, suspended_state_json FROM instances
+                     WHERE suspended_state_json IS NOT NULL",
+                )
+                .map_err(map_sql_err)?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(map_sql_err)?
+                .collect::<Result<_, _>>()
+                .map_err(map_sql_err)?
+        };
+        for (instance_id, stored) in suspended {
+            if let Some(rewritten) = crate::store::upgrade::suspension_without_taint(&stored)? {
+                tx.execute(
+                    "UPDATE instances SET suspended_state_json = ?2 WHERE instance_id = ?1",
+                    params![instance_id, rewritten],
+                )
+                .map_err(map_sql_err)?;
+            }
+        }
     }
 
     if let Some(step) = injected_step {
@@ -1061,9 +1097,6 @@ pub(super) const SUBAGENT_COLUMNS: &str =
      max_depth, prompt_cache_key, seed_seq, status, outcome_json, runs, created_at_ms,
      updated_at_ms";
 
-pub(super) const SUBAGENT_TAINT: &str = "COALESCE((SELECT tainted FROM instances
-     WHERE instances.instance_id = subagents.instance_id), 1)";
-
 pub(super) type SubagentRow = (
     SubagentRecord,
     String,
@@ -1095,7 +1128,6 @@ fn subagent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRow> {
             runs: row.get::<_, i64>(17)?.clamp(0, i64::from(u32::MAX)) as u32,
             created_at_ms: row.get::<_, i64>(18)?.max(0) as u64,
             updated_at_ms: row.get::<_, i64>(19)?.max(0) as u64,
-            tainted: row.get::<_, i64>(20)? != 0,
         },
         row.get(8)?,
         row.get(10)?,
@@ -1122,9 +1154,7 @@ fn load_subagent(
     subagent_id: &str,
 ) -> Result<Option<SubagentRecord>, StoreError> {
     conn.query_row(
-        &format!(
-            "SELECT {SUBAGENT_COLUMNS}, {SUBAGENT_TAINT} FROM subagents WHERE subagent_id = ?1"
-        ),
+        &format!("SELECT {SUBAGENT_COLUMNS} FROM subagents WHERE subagent_id = ?1"),
         params![subagent_id],
         subagent_from_row,
     )
@@ -1486,13 +1516,9 @@ fn insert_frame_rows(
     entries: &[FrameEntry],
     now_ms: u64,
     history_version: &mut u64,
-) -> Result<(u64, bool), StoreError> {
+) -> Result<u64, StoreError> {
     let mut max_seq = 0u64;
-    let mut any_tainted = false;
     for entry in entries {
-        if entry.metadata.tainted {
-            any_tainted = true;
-        }
         let kind_json = serde_json::to_string(&entry.kind)?;
         let meta_json = serde_json::to_string(&entry.metadata)?;
         tx.execute(
@@ -1527,7 +1553,7 @@ fn insert_frame_rows(
         max_seq = max_seq.max(entry.seq);
         *history_version += 1;
     }
-    Ok((max_seq, any_tainted))
+    Ok(max_seq)
 }
 
 pub(super) fn event_turn_id(ev: &HostEvent) -> &str {
@@ -1753,22 +1779,15 @@ fn load_inspection_for_row(
     let (
         idle_compaction_due_at_ms,
         idle_compaction_cache_expires_at_ms,
-        tainted,
         permission_mode,
         model_override,
-    ): (
-        Option<i64>,
-        Option<i64>,
-        bool,
-        Option<String>,
-        Option<String>,
-    ) = conn
+    ): (Option<i64>, Option<i64>, Option<String>, Option<String>) = conn
         .query_row(
-            "SELECT idle_compaction_due_at_ms, idle_compaction_cache_expires_at_ms, tainted,
+            "SELECT idle_compaction_due_at_ms, idle_compaction_cache_expires_at_ms,
                     permission_mode, model_override
              FROM instances WHERE instance_id = ?1",
             params![id_str],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .map_err(map_sql_err)?;
 
@@ -1798,7 +1817,6 @@ fn load_inspection_for_row(
         last_model_call_at_ms: last_call.map(|(_, at)| at),
         prompt_cache_expires_at_ms: None,
         context: None,
-        tainted,
         permission_mode: permission_mode.as_deref().and_then(parse_permission_mode),
         awaiting_judge,
         model_override: model_override.as_deref().and_then(parse_model_override),
@@ -1901,9 +1919,9 @@ impl BorrilStore for SqliteStore {
                 .query_row(
                     "SELECT template_id, fence, history_version, checkpoint_seq, compaction_summary,
                             host_truth_baseline, core_profile_json, suspended_state_json,
-                            tainted, core_profile_baseline_json, thinking_floor_seq,
+                            core_profile_baseline_json, thinking_floor_seq,
                             last_active_at_ms, timezone, last_message_at_ms,
-                            permission_mode, taint_cleared_through_seq, model_override
+                            permission_mode, model_override
                      FROM instances WHERE instance_id = ?1",
                     params![id_str],
                     |r| {
@@ -1917,16 +1935,14 @@ impl BorrilStore for SqliteStore {
                                 r.get::<_, String>(5)?,
                                 r.get::<_, String>(6)?,
                                 r.get::<_, Option<String>>(7)?,
-                                r.get::<_, i64>(8)? != 0,
                             ),
-                            r.get::<_, Option<String>>(9)?,
+                            r.get::<_, Option<String>>(8)?,
+                            r.get::<_, i64>(9)? as u64,
                             r.get::<_, i64>(10)? as u64,
-                            r.get::<_, i64>(11)? as u64,
-                            r.get::<_, Option<String>>(12)?,
-                            r.get::<_, Option<i64>>(13)?.map(|v| v as u64),
+                            r.get::<_, Option<String>>(11)?,
+                            r.get::<_, Option<i64>>(12)?.map(|v| v as u64),
+                            r.get::<_, Option<String>>(13)?,
                             r.get::<_, Option<String>>(14)?,
-                            r.get::<_, i64>(15)? as u64,
-                            r.get::<_, Option<String>>(16)?,
                         ))
                     },
                 )
@@ -1942,7 +1958,6 @@ impl BorrilStore for SqliteStore {
                     host_truth_str,
                     core_profile_str,
                     suspended_str,
-                    tainted,
                 ),
                 core_profile_baseline_str,
                 thinking_floor_seq,
@@ -1950,7 +1965,6 @@ impl BorrilStore for SqliteStore {
                 timezone,
                 last_message_at_ms,
                 permission_mode,
-                taint_cleared_through_seq,
                 model_override,
             ) = row;
 
@@ -2013,11 +2027,9 @@ impl BorrilStore for SqliteStore {
                 last_active_at_ms: Some(last_active_at_ms),
                 suspended,
                 frame_entries,
-                tainted,
                 timezone,
                 last_message_at_ms,
                 permission_mode: permission_mode.as_deref().and_then(parse_permission_mode),
-                taint_cleared_through_seq,
                 model_override: model_override.as_deref().and_then(parse_model_override),
             })
         })
@@ -2164,8 +2176,7 @@ impl BorrilStore for SqliteStore {
             let (mut next_event_seq, mut history_version) =
                 verify_active_fence(&tx, &id_str, expected_fence)?;
 
-            let (max_seq, any_tainted) =
-                insert_frame_rows(&tx, &id_str, &entries, now_ms, &mut history_version)?;
+            let max_seq = insert_frame_rows(&tx, &id_str, &entries, now_ms, &mut history_version)?;
             let last_message_at_ms = entries
                 .iter()
                 .filter(|e| matches!(e.kind, FrameEntryKind::UserInput { .. }))
@@ -2184,7 +2195,6 @@ impl BorrilStore for SqliteStore {
             insert_outbox_events(&tx, &id_str, &mut next_event_seq, &events, now_ms)?;
 
             let next_frame_seq = max_seq + 1;
-            let taint_inc: i64 = i64::from(any_tainted);
             tx.execute(
                 "UPDATE instances
                  SET next_frame_seq = MAX(next_frame_seq, ?2),
@@ -2192,8 +2202,7 @@ impl BorrilStore for SqliteStore {
                      history_version = ?4,
                      host_truth_baseline = COALESCE(?5, host_truth_baseline),
                      last_active_at_ms = ?6,
-                     updated_at_ms = ?6,
-                     tainted = MAX(tainted, ?8)
+                     updated_at_ms = ?6
                  WHERE instance_id = ?1 AND fence = ?7 AND lifecycle = 'active'",
                 params![
                     id_str,
@@ -2202,8 +2211,7 @@ impl BorrilStore for SqliteStore {
                     history_version as i64,
                     baseline_json,
                     now_ms as i64,
-                    expected_fence as i64,
-                    taint_inc
+                    expected_fence as i64
                 ],
             )
             .map_err(map_sql_err)?;
@@ -2252,7 +2260,7 @@ impl BorrilStore for SqliteStore {
                     pending,
                 });
             }
-            let (max_seq, _) =
+            let max_seq =
                 insert_frame_rows(&tx, &id_str, &entries, now_ms, &mut history_version)?;
             insert_outbox_events(
                 &tx,
@@ -3700,65 +3708,6 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
-    async fn set_instance_tainted_fenced(
-        &self,
-        instance_id: &InstanceId,
-        expected_fence: u64,
-        tainted: bool,
-        now_ms: u64,
-    ) -> Result<(), StoreError> {
-        let id_str = instance_id.canonical();
-        self.run_blocking(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_sql_err)?;
-            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
-            tx.execute(
-                "UPDATE instances
-                 SET tainted = ?2,
-                     updated_at_ms = ?3
-                 WHERE instance_id = ?1 AND fence = ?4 AND lifecycle = 'active'",
-                params![
-                    id_str,
-                    i64::from(tainted),
-                    now_ms as i64,
-                    expected_fence as i64
-                ],
-            )
-            .map_err(map_sql_err)?;
-            tx.commit().map_err(map_sql_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn clear_instance_taint_fenced(
-        &self,
-        instance_id: &InstanceId,
-        expected_fence: u64,
-        now_ms: u64,
-    ) -> Result<(), StoreError> {
-        let id_str = instance_id.canonical();
-        self.run_blocking(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_sql_err)?;
-            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
-            tx.execute(
-                "UPDATE instances
-                 SET tainted = 0,
-                     taint_cleared_through_seq = next_frame_seq - 1,
-                     updated_at_ms = ?2
-                 WHERE instance_id = ?1 AND fence = ?3 AND lifecycle = 'active'",
-                params![id_str, now_ms as i64, expected_fence as i64],
-            )
-            .map_err(map_sql_err)?;
-            tx.commit().map_err(map_sql_err)?;
-            Ok(())
-        })
-        .await
-    }
-
     async fn set_instance_model(
         &self,
         instance_id: &InstanceId,
@@ -4761,9 +4710,9 @@ impl BorrilStore for SqliteStore {
                 "INSERT INTO instances
                  (instance_id, template_id, lifecycle, fence, history_version, checkpoint_seq,
                   compaction_summary, next_frame_seq, next_event_seq, host_truth_baseline,
-                  core_profile_json, core_profile_baseline_json, thinking_floor_seq, tainted,
+                  core_profile_json, core_profile_baseline_json, thinking_floor_seq,
                   last_active_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, 'hibernated', 0, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                 VALUES (?1, ?2, 'hibernated', 0, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, ?11)",
                 params![
                     id_str,
                     record.template_id,
@@ -4778,7 +4727,6 @@ impl BorrilStore for SqliteStore {
                         .map(serde_json::to_string)
                         .transpose()?,
                     seed.thinking_floor_seq as i64,
-                    i64::from(seed.tainted),
                     record.created_at_ms as i64
                 ],
             )
@@ -4858,7 +4806,7 @@ impl BorrilStore for SqliteStore {
         self.run_blocking(move |conn| {
             let mut stmt = conn
                 .prepare(&format!(
-                    "SELECT {SUBAGENT_COLUMNS}, {SUBAGENT_TAINT} FROM subagents
+                    "SELECT {SUBAGENT_COLUMNS} FROM subagents
                      WHERE parent_id = ?1 ORDER BY created_at_ms ASC, subagent_id ASC"
                 ))
                 .map_err(map_sql_err)?;
@@ -5653,7 +5601,6 @@ mod tests {
             runs: 0,
             created_at_ms: 10,
             updated_at_ms: 10,
-            tainted: false,
         }
     }
 
@@ -5685,7 +5632,6 @@ mod tests {
         let seed = SubagentSeed {
             frame_entries: vec![timed_entry(1, 5, true), timed_entry(2, 6, false)],
             host_truth_baseline: json!({}),
-            tainted: true,
             ..Default::default()
         };
         let (stored, created) = store.create_subagent(&record, &seed).await.unwrap();
@@ -5708,7 +5654,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(claimed.frame_entries.len(), 2);
-        assert!(claimed.tainted);
         let outcome = TurnOutcome::Completed {
             output: json!("found it"),
             usage: TokenUsage::default(),

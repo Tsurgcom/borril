@@ -209,6 +209,10 @@ impl ToolOutput {
     }
 
     /// Asks for a change to the session's core profile.
+    ///
+    /// The change is kept only when the call was reviewed and approved, by the judge in
+    /// `auto` or a person in `ask`, or when the session runs in `allow_all`. A tool that
+    /// writes the profile is declared mutating and keeps its default permission.
     pub fn with_profile_patch(mut self, patch: ProfilePatch) -> Self {
         self.profile_patch = Some(patch);
         self
@@ -420,8 +424,9 @@ pub trait Tool: Send + Sync + 'static {
         TrustLevel::Trusted
     }
 
+    /// Returns when a call must wait for approval. Defaults to [`Permission::AskIfMutating`].
     fn permission(&self) -> Permission {
-        Permission::Allow
+        Permission::default()
     }
 
     fn deferred(&self) -> bool {
@@ -440,8 +445,8 @@ pub trait Tool: Send + Sync + 'static {
     }
 
     /// Returns whether a call can send data off the machine, such as a fetch, a search or a
-    /// call to a remote service. Once the conversation is tainted, such a call needs approval
-    /// like a mutating one.
+    /// call to a remote service. A call that carries a secret value the conversation read asks
+    /// a person first.
     fn sends_data(&self) -> bool {
         false
     }
@@ -553,7 +558,7 @@ pub(crate) fn extract_fatal_tool_error(outcome: &ToolExecutionOutcome) -> Option
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ToolRegistrationMeta {
     pub spec: Option<ToolSpec>,
     pub permission: Permission,
@@ -561,19 +566,6 @@ pub struct ToolRegistrationMeta {
     pub runs_in_plan_mode: bool,
     pub sends_data: bool,
     pub rule_subject: Option<RuleSubject>,
-}
-
-impl Default for ToolRegistrationMeta {
-    fn default() -> Self {
-        Self {
-            spec: None,
-            permission: Permission::Allow,
-            speculative_safe: false,
-            runs_in_plan_mode: false,
-            sends_data: false,
-            rule_subject: None,
-        }
-    }
 }
 
 pub type ToolProgressCallback = Arc<dyn Fn(&str, &str, &str, ToolProgress) + Send + Sync>;

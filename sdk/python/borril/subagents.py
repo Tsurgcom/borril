@@ -25,16 +25,12 @@ class SubagentResult:
             work kept), `"completed"` or `"failed"`.
         outcome: The run's outcome as the daemon sent it, keyed by `Completed`,
             `Failed`, `GateFailed` or `Suspended`, or `None` before the first run ends.
-        tainted: Whether the subagent has read untrusted input. Its output then
-            counts as untrusted in its parent, so the parent's mutating tools ask
-            for approval.
     """
 
     id: str
     template_id: str
     status: str
     outcome: Optional[dict[str, Any]] = None
-    tainted: bool = False
 
     @property
     def output(self) -> Any:
@@ -76,7 +72,6 @@ class SubagentResult:
             template_id=str(data.get("template_id", "")),
             status=str(data.get("status", "")),
             outcome=data.get("outcome"),
-            tainted=bool(data.get("tainted", False)),
         )
 
 
@@ -124,7 +119,6 @@ class Subagent(SubagentResult):
             template_id=str(data.get("template_id", "")),
             status=str(data.get("status", "")),
             outcome=data.get("outcome"),
-            tainted=bool(data.get("tainted", False)),
             task=data.get("task"),
             parent_id=str(data.get("parent_id", "")),
             depth=int(data.get("depth", 1)),

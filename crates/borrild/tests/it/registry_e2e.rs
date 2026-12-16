@@ -179,7 +179,7 @@ async fn an_upserted_template_applies_to_new_loads_while_running_turns_keep_thei
     let (mut conn, shutdown, sock) = start(provider.clone()).await;
     conn.rpc(
         "registry.register_tool",
-        json!({"name": "hold", "description": "Hold.", "concurrency": "exclusive", "trust": "trusted"}),
+        json!({"name": "hold", "description": "Hold.", "concurrency": "exclusive", "trust": "trusted", "permission": "allow"}),
     )
     .await
     .unwrap();
@@ -258,6 +258,7 @@ fn tool(name: &str, trust: &str, timeout_ms: u64) -> Value {
         "concurrency": "exclusive",
         "trust": trust,
         "timeout_ms": timeout_ms,
+        "permission": "allow",
     })
 }
 
@@ -274,7 +275,7 @@ async fn dispatch(conn: &mut Conn, instance_id: &str) -> String {
 }
 
 #[tokio::test]
-async fn a_host_tool_registered_again_as_untrusted_taints_the_running_instance() {
+async fn a_host_tool_registered_again_with_review_asks_in_the_running_instance() {
     let provider = Arc::new(ScriptedProvider::new(
         "scripted",
         vec![hold("c1"), hold("c2"), text("done")],
@@ -285,27 +286,26 @@ async fn a_host_tool_registered_again_as_untrusted_taints_the_running_instance()
         .unwrap();
     conn.rpc(
         "template.upsert",
-        json!({"id": "taint", "model": "scripted/m1", "tools": ["hold"]}),
+        json!({"id": "tighten", "model": "scripted/m1", "tools": ["hold"]}),
     )
     .await
     .unwrap();
-    dispatch(&mut conn, "taint:alice").await;
+    dispatch(&mut conn, "tighten:alice").await;
 
     tokio::time::timeout(Duration::from_secs(10), async {
         let (first, _) = conn.next_tool_call().await;
-        conn.rpc_during_turn(
-            "registry.register_tool",
-            tool("hold", "untrusted_external", 60_000),
-        )
-        .await;
-        conn.reply_tool(first, "untrusted output").await;
+        let mut reviewed = tool("hold", "trusted", 60_000);
+        reviewed["permission"] = json!("ask_if_mutating");
+        conn.rpc_during_turn("registry.register_tool", reviewed)
+            .await;
+        conn.reply_tool(first, "held").await;
         loop {
             match read_frame(&mut conn.reader).await.unwrap() {
                 WireFrame::Request { method, .. } if method == "host.invoke_tool" => {
-                    panic!("a mutating call ran without approval after untrusted output");
+                    panic!("a mutating call ran without the review its new registration asks for");
                 }
                 WireFrame::Notification { method, params } if method == "turn.suspended" => {
-                    assert_eq!(params["interaction"]["kind"], "tainted_tool_approval");
+                    assert_eq!(params["interaction"]["kind"], "tool_approval");
                     break;
                 }
                 WireFrame::Notification { method, params } if method == "turn.failed" => {
@@ -423,7 +423,7 @@ fn guarded(approval: bool) -> Value {
         "description": "Acts for the user.",
         "concurrency": "exclusive",
         "trust": "trusted",
-        "approval": approval,
+        "permission": if approval { "ask" } else { "allow" },
     })
 }
 

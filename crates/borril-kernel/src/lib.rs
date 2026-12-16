@@ -24,8 +24,7 @@ pub use details::{MAX_TOOL_DETAILS_BYTES, ToolDetail, cap_tool_details, tool_det
 pub use dialog::{
     ALWAYS_OPTION, APPROVAL_QUESTION, APPROVE_OPTION, ASK_USER_KIND, ApprovalChoice, Dialog,
     DialogAnswer, DialogOption, DialogQuestion, PLAN_APPROVAL_KIND, REJECT_OPTION,
-    TAINTED_TOOL_APPROVAL_KIND, TOOL_APPROVAL_KIND, approval_choice, check_resume,
-    interaction_dialog, is_approval_kind,
+    TOOL_APPROVAL_KIND, approval_choice, check_resume, interaction_dialog, is_approval_kind,
 };
 pub use events::{
     Effect, ExecutableToolCall, GateVerdict, HookVerdict, HostEvent, KernelEvent, ModelError,
@@ -64,8 +63,9 @@ pub use state::{
     TurnPhase, TurnState, apply_host_truth_diff,
 };
 pub use step::{
-    BUDGET_EXHAUSTED_CLOSING, JUDGE_INTERACTION_KIND, PLAN_MODE_OFF_NOTICE, PLAN_MODE_ON_NOTICE,
-    WRAP_UP_NOTICE, WRAP_UP_WARNING_NOTICE, step,
+    BUDGET_EXHAUSTED_CLOSING, BackgroundMemoryReview, JUDGE_INTERACTION_KIND, PLAN_MODE_OFF_NOTICE,
+    PLAN_MODE_ON_NOTICE, WRAP_UP_NOTICE, WRAP_UP_WARNING_NOTICE, background_memory_judge_request,
+    background_memory_review, host_requests, step,
 };
 pub use time::{
     ActiveHours, ClockTime, DEFAULT_PROACTIVE_MAX_PER_DAY, EpochFacts, MIN_PROACTIVE_INTERVAL,

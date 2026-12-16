@@ -208,9 +208,10 @@ struct BashStopArgs {
 /// [`ask_outside_root`](Self::ask_outside_root) is set, ask for approval unless a rule
 /// decides first or the mode is allow-all. A path inside the root that leads through a
 /// symbolic link to a place outside it is refused, so a link can't carry a call past the
-/// rules for outside paths. The tools that change files or run commands are mutating and
-/// ask in the `ask` mode, and file contents and command output are untrusted, so the
-/// instance is tainted once the model has read them.
+/// rules for outside paths. The tools that change files or run commands are mutating, so the
+/// judge reviews them in `auto` and a person in `ask`, and file contents and command output
+/// are untrusted, so the model sees them inside an `untrusted_data` mark and the judge never
+/// sees them.
 ///
 /// A path rule such as `read(~/.ssh/**)=deny` binds the file tools, including through
 /// symbolic links, but not `bash`: a command can read or write any path its user can, so
@@ -965,7 +966,8 @@ impl Plugin for CodingPlugin {
                     Ok::<_, ToolError>(result)
                 }
             })
-            .mutating(),
+            .mutating()
+            .permission(Permission::Allow),
         );
 
         let p = project.clone();

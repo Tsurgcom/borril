@@ -264,7 +264,7 @@ async fn with_the_flag_only_sandbox_net_has_the_network() {
     for (id, plugin) in [("offline", "sandbox"), ("online", "sandbox-net")] {
         conn.rpc(
             "template.upsert",
-            json!({"id": id, "model": "scripted/m1", "plugins": [plugin]}),
+            json!({"id": id, "model": "scripted/m1", "plugins": [plugin], "permission_mode": "allow_all"}),
         )
         .await
         .unwrap();

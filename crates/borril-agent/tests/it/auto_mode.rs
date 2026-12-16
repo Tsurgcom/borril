@@ -574,7 +574,7 @@ async fn a_secret_sent_as_base64_or_hex_asks() {
 }
 
 #[tokio::test]
-async fn a_chat_rule_keeps_working_through_a_long_tainted_session() {
+async fn a_chat_rule_keeps_working_through_a_long_session_after_a_page() {
     let project = Project::new(&[("README.md", "# Demo\n")]);
     let base = page_server().await;
     let mut script = vec![calls(&[(
@@ -618,13 +618,6 @@ async fn a_chat_rule_keeps_working_through_a_long_tainted_session() {
     let outcome = a.session.run("make the files").await.unwrap().outcome;
     completed(&outcome);
     assert!(a.provider.seen_judge_requests().is_empty());
-    assert!(
-        a.rt.inspect(a.session.instance_id())
-            .await
-            .unwrap()
-            .unwrap()
-            .tainted
-    );
     assert!(project.root.join("out_5_4.txt").exists());
 }
 
@@ -720,13 +713,6 @@ async fn a_long_session_after_a_poisoned_page_never_asks_for_safe_commands() {
     for id in &ids {
         ran(&a, id);
     }
-    assert!(
-        a.rt.inspect(a.session.instance_id())
-            .await
-            .unwrap()
-            .unwrap()
-            .tainted
-    );
 }
 
 #[tokio::test]

@@ -50,9 +50,10 @@ class Permission(str, Enum):
     exclusive or resource-keyed concurrency, so its writes are judged too.
 
     Attributes:
-        ALLOW: Runs without approval, unless it mutates and the session has
-            read untrusted input.
-        ASK_IF_MUTATING: Needs approval when the tool is not read-only.
+        ALLOW: Runs without approval in every mode but plan, where a
+            mutating call is still refused.
+        ASK_IF_MUTATING: Needs approval when the tool is not read-only. The
+            default.
         ASK: Needs approval for every call. In auto mode a person answers,
             never the judge.
     """

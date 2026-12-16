@@ -1194,15 +1194,6 @@ impl Session {
         self.runtime.permission_mode(&self.instance_id).await
     }
 
-    /// Clears this session's taint, so the untrusted input it has read so far stops counting.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`BorrilRuntime::clear_taint`].
-    pub async fn clear_taint(&self) -> Result<(), RuntimeError> {
-        self.runtime.clear_taint(&self.instance_id).await
-    }
-
     /// Runs a proactive check for this session now, outside its schedule.
     ///
     /// See [`BorrilRuntime::check_proactive`].

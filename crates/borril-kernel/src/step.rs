@@ -226,12 +226,7 @@ fn handle_mailbox_pop(
             ),
             usage: TokenUsage::default(),
         };
-        let mut turn = TurnState::new(
-            env.turn_id.clone(),
-            env.port_id.clone(),
-            env.sender,
-            state.tainted,
-        );
+        let mut turn = TurnState::new(env.turn_id.clone(), env.port_id.clone(), env.sender);
         turn.phase = TurnPhase::CommittingTurn {
             outcome: outcome.clone(),
         };
@@ -379,7 +374,6 @@ fn start_turn(
                 timestamp_ms: Some(env.timestamp_ms),
                 stamp,
                 previous_message_at_ms,
-                tainted: env.provenance.tainted,
                 origin,
                 ..Default::default()
             },
@@ -399,12 +393,7 @@ fn start_turn(
         port_id: env.port_id.clone(),
     }));
 
-    state.absorb_frame_taint();
-    if state.summary_tainted {
-        state.tainted = true;
-    }
-
-    let mut turn = TurnState::new(env.turn_id, env.port_id, env.sender, state.tainted);
+    let mut turn = TurnState::new(env.turn_id, env.port_id, env.sender);
     turn.start_clock(turn_started_at_ms.map_or(now_ms, |started| started.min(now_ms)));
     turn.observe_clock(now_ms);
     state.active_turn = Some(turn);
@@ -795,22 +784,11 @@ fn apply_compaction(
     epoch: Option<EpochFacts>,
 ) -> Vec<FrameEntry> {
     let old_checkpoint_seq = state.checkpoint_seq;
-    let slice_had_taint = state.frame.entries().iter().any(|e| {
-        e.seq > old_checkpoint_seq
-            && e.seq <= new_checkpoint_seq
-            && e.metadata.tainted
-            && e.seq > state.taint_cleared_through_seq
-    });
     let (host_truth_baseline, core_profile_baseline) =
         state.baselines_after_compaction(new_checkpoint_seq);
     state.host_truth_baseline = host_truth_baseline;
     state.core_profile_baseline = Some(core_profile_baseline);
     state.thinking_floor_seq = state.thinking_floor_seq.max(thinking_floor_seq);
-
-    if state.summary_tainted || slice_had_taint {
-        state.summary_tainted = true;
-        state.tainted = true;
-    }
 
     state.checkpoint_seq = new_checkpoint_seq;
     state.compaction_summary = Some(summary);
@@ -1122,13 +1100,6 @@ fn push_tool_result(
     interrupted: bool,
 ) -> FrameEntry {
     let tool_details = res.details.take();
-    let is_tainted = res.trust == TrustLevel::UntrustedExternal;
-    if is_tainted {
-        state.tainted = true;
-        if let Some(turn) = state.active_turn.as_mut() {
-            turn.tainted = true;
-        }
-    }
     let stamp = state.turn_budget_ms().and_then(|budget| {
         state
             .active_turn
@@ -1139,7 +1110,6 @@ fn push_tool_result(
         turn_id.to_string(),
         FrameEntryKind::ToolResult(res),
         EntryMetadata {
-            tainted: is_tainted,
             interrupted,
             stamp,
             tool_details,
@@ -2155,10 +2125,7 @@ fn decide_tool_calls(
     pending: Vec<ToolCallSlot>,
     reviews: Vec<ToolCallReview>,
 ) -> Vec<Effect> {
-    let (turn_id, turn_tainted) = {
-        let turn = state.active_turn.as_ref().unwrap();
-        (turn.turn_id.clone(), turn.tainted)
-    };
+    let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
     let plan_mode = state.permissions.effective_mode() == PermissionMode::Plan;
     let mut slots = Vec::with_capacity(pending.len());
     let mut to_execute = Vec::new();
@@ -2201,13 +2168,14 @@ fn decide_tool_calls(
                 continue;
             }
         };
-        let mutating = resolved.concurrency.is_mutating();
+        let known = state.template.tool(&resolved.name).is_some()
+            || state.permissions.tools.contains_key(&resolved.name);
+        let mutating = known && resolved.concurrency.is_mutating();
         match decide(
             &state.permissions,
             &resolved.name,
             &resolved.args,
             mutating,
-            turn_tainted,
             call.approved,
         ) {
             Decision::Deny(rule) => {
@@ -2242,12 +2210,7 @@ fn decide_tool_calls(
             Decision::Run => {}
             Decision::RunApproved => call.approved = true,
             Decision::Ask => {
-                let interaction = ask_interaction(
-                    &call.call_id,
-                    &resolved.name,
-                    &resolved.args,
-                    turn_tainted && mutating,
-                );
+                let interaction = ask_interaction(&call.call_id, &resolved.name, &resolved.args);
                 slots.push(ToolCallSlot::AwaitingResume { call, interaction });
                 continue;
             }
@@ -2265,7 +2228,6 @@ fn decide_tool_calls(
                     &resolved.name,
                     &resolved.args,
                     mutating,
-                    turn_tainted,
                 );
                 let interaction = judge_interaction(request);
                 slots.push(ToolCallSlot::AwaitingResume { call, interaction });
@@ -2376,14 +2338,6 @@ fn handle_tool_call_finished(
         turn.activity_generation += 1;
     }
     let allow_all = state.permissions.effective_mode() == PermissionMode::AllowAll;
-    if trust == TrustLevel::UntrustedExternal
-        && !matches!(outcome, ToolExecutionOutcome::Suspend { .. })
-    {
-        state.tainted = true;
-        if let Some(turn) = state.active_turn.as_mut() {
-            turn.tainted = true;
-        }
-    }
 
     match outcome {
         ToolExecutionOutcome::Suspend { interaction } => {
@@ -2425,11 +2379,7 @@ fn handle_tool_call_finished(
 
             if let Some(patch) = profile_patch {
                 if call.approved || allow_all {
-                    turn.approved_profile_patches
-                        .push(turn.pending_profile_patches.len());
-                    turn.pending_profile_patches.push(patch);
-                } else if !turn.tainted {
-                    turn.pending_profile_patches.push(patch);
+                    turn.profile_patches.push(patch);
                 } else {
                     final_content = json!({
                         "result": final_content,
@@ -2634,13 +2584,11 @@ fn try_settle_tool_batch(state: &mut InstanceState, batch_id: u64) -> Vec<Effect
             resume_point,
             batch_slots,
             step_index: turn.step_index,
-            tainted: turn.tainted,
             usage: turn.usage,
             sender: turn.sender.clone(),
             guardrails: turn.guardrails.clone(),
             using_fallback: turn.using_fallback,
-            pending_profile_patches: turn.pending_profile_patches.clone(),
-            approved_profile_patches: turn.approved_profile_patches.clone(),
+            pending_profile_patches: turn.profile_patches.clone(),
             pending_advisories: turn.pending_advisories.clone(),
             gate_retries: turn.gate_retries,
             truncation_retries: turn.truncation_retries,
@@ -2829,39 +2777,57 @@ fn handle_suspension_persisted(state: &mut InstanceState, interaction_id: String
 
 pub const JUDGE_INTERACTION_KIND: &str = "judge_tool_call";
 
-const MEMORY_WRITE_REFUSED: &str = "Not saved: this read-only tool tried to write memory while the session holds untrusted input. Memory writes need a tool declared mutating, so they are approved first.";
-
-const MEMORY_WRITES_DROPPED: &str = "Memory writes from this turn were not saved, because the turn read untrusted input after they were made and they were not approved.";
+const MEMORY_WRITE_REFUSED: &str = "Not saved: a memory write needs a call that was reviewed and approved first, and this one was not. A tool that writes memory must be declared mutating and keep a permission that reviews it; a tool set to allow cannot write memory outside allow_all.";
 
 const UNATTENDED_DENIAL: &str =
     "Not run: this call needs a person's approval and no one is available to give it.";
 
 const USER_REQUESTS_FOR_JUDGE: usize = 3;
 
-fn ask_interaction(
-    call_id: &str,
-    tool_name: &str,
-    args: &Value,
-    taint_gate: bool,
-) -> PendingInteraction {
-    if taint_gate {
-        PendingInteraction {
-            interaction_id: format!("taint_gate_{call_id}"),
-            kind: crate::dialog::TAINTED_TOOL_APPROVAL_KIND.into(),
-            prompt: format!(
-                "Approve side-effecting tool '{tool_name}' while session contains untrusted external input?"
-            ),
-            payload: json!({ "call_id": call_id, "tool_name": tool_name, "args": args }),
-            on_steer: OnSteerPolicy::Cancel,
-        }
-    } else {
-        PendingInteraction {
-            interaction_id: format!("approve_{call_id}"),
-            kind: crate::dialog::TOOL_APPROVAL_KIND.into(),
-            prompt: format!("Approve tool '{tool_name}'?"),
-            payload: json!({ "tool_name": tool_name, "call_id": call_id, "args": args }),
-            on_steer: OnSteerPolicy::Keep,
-        }
+const BACKGROUND_MEMORY_TOOL: &str = "save_background_memory";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundMemoryReview {
+    Keep,
+    Judge,
+    Drop,
+}
+
+pub fn background_memory_review(state: &InstanceState) -> BackgroundMemoryReview {
+    match state.permissions.effective_mode() {
+        PermissionMode::AllowAll => BackgroundMemoryReview::Keep,
+        PermissionMode::Auto => BackgroundMemoryReview::Judge,
+        PermissionMode::Ask | PermissionMode::Plan => BackgroundMemoryReview::Drop,
+    }
+}
+
+pub fn background_memory_judge_request(
+    user_requests: Vec<String>,
+    turn_id: &str,
+    index: usize,
+    category: &str,
+    content: &str,
+) -> JudgeRequest {
+    JudgeRequest {
+        interaction_id: format!("judge_memory_{turn_id}_{index}"),
+        turn_id: turn_id.to_string(),
+        call_id: format!("memory_{turn_id}_{index}"),
+        tool_name: BACKGROUND_MEMORY_TOOL.to_string(),
+        tool_description: "Saves a fact the agent drew from this conversation to the user's long-term memory, where later sessions recall it.".to_string(),
+        args: json!({ "category": category, "content": content }),
+        mutating: true,
+        user_requests,
+        attended: false,
+    }
+}
+
+fn ask_interaction(call_id: &str, tool_name: &str, args: &Value) -> PendingInteraction {
+    PendingInteraction {
+        interaction_id: format!("approve_{call_id}"),
+        kind: crate::dialog::TOOL_APPROVAL_KIND.into(),
+        prompt: format!("Approve tool '{tool_name}'?"),
+        payload: json!({ "tool_name": tool_name, "call_id": call_id, "args": args }),
+        on_steer: OnSteerPolicy::Keep,
     }
 }
 
@@ -2911,7 +2877,6 @@ fn judge_request(
     tool_name: &str,
     args: &Value,
     mutating: bool,
-    tainted: bool,
 ) -> JudgeRequest {
     JudgeRequest {
         interaction_id: format!("judge_{call_id}"),
@@ -2925,12 +2890,6 @@ fn judge_request(
             .unwrap_or_default(),
         args: args.clone(),
         mutating,
-        tainted,
-        taint_sources: if tainted {
-            taint_sources(state)
-        } else {
-            Vec::new()
-        },
         user_requests: host_requests(state),
         attended: turn_started_by_host(state, turn_id),
     }
@@ -2956,13 +2915,13 @@ fn payload_text(payload: &Value) -> String {
     }
 }
 
-fn host_requests(state: &InstanceState) -> Vec<String> {
+pub fn host_requests(state: &InstanceState) -> Vec<String> {
     let mut requests: Vec<String> = state
         .frame
         .entries()
         .iter()
         .rev()
-        .filter(|e| e.metadata.origin.is_host() && !e.metadata.tainted)
+        .filter(|e| e.metadata.origin.is_host())
         .filter_map(|e| match &e.kind {
             FrameEntryKind::UserInput { payload, .. } => Some(payload_text(payload)),
             FrameEntryKind::SystemNotice { text } if e.metadata.is_steer => Some(text.clone()),
@@ -2972,34 +2931,6 @@ fn host_requests(state: &InstanceState) -> Vec<String> {
         .collect();
     requests.reverse();
     requests
-}
-
-fn taint_sources(state: &InstanceState) -> Vec<String> {
-    let mut sources: Vec<String> = Vec::new();
-    if state.summary_tainted {
-        sources.push("earlier history that was compacted into a summary".into());
-    }
-    for entry in state.frame.entries().iter() {
-        if !entry.metadata.tainted || entry.seq <= state.taint_cleared_through_seq {
-            continue;
-        }
-        let source = match &entry.kind {
-            FrameEntryKind::ToolResult(result) => {
-                format!("output of the tool '{}'", result.tool_name)
-            }
-            FrameEntryKind::UserInput { .. } => {
-                "a message relayed from an agent that read untrusted input".to_string()
-            }
-            _ => "untrusted input".to_string(),
-        };
-        if !sources.contains(&source) {
-            sources.push(source);
-        }
-    }
-    if sources.is_empty() {
-        sources.push("untrusted input read earlier in this session".into());
-    }
-    sources
 }
 
 fn handle_judge_verdict(
@@ -3097,12 +3028,7 @@ fn escalate_to_host(state: &mut InstanceState) -> Option<SuspendedSnapshot> {
         return None;
     }
     let request = judge_request_of(snapshot)?;
-    let interaction = ask_interaction(
-        &request.call_id,
-        &request.tool_name,
-        &request.args,
-        request.tainted && request.mutating,
-    );
+    let interaction = ask_interaction(&request.call_id, &request.tool_name, &request.args);
     for slot in snapshot.batch_slots.iter_mut() {
         if let ToolCallSlot::AwaitingResume {
             call,
@@ -3199,9 +3125,6 @@ fn resume_suspended(
 
     state.lifecycle = LifecycleState::Active;
     state.idle_since_ms = None;
-    if snapshot.tainted {
-        state.tainted = true;
-    }
 
     let ResumePoint::ToolBatch {
         batch_id, call_id, ..
@@ -3474,36 +3397,13 @@ fn commit_verified_output(
     );
     state.history_version += 1;
 
-    let (usage, refused, patches) = {
+    let (usage, patches) = {
         let turn = state.active_turn.as_mut().unwrap();
-        let approved = std::mem::take(&mut turn.approved_profile_patches);
-        let pending = std::mem::take(&mut turn.pending_profile_patches);
-        let total = pending.len();
-        let patches: Vec<_> = if turn.tainted {
-            pending
-                .into_iter()
-                .enumerate()
-                .filter(|(idx, _)| approved.contains(idx))
-                .map(|(_, patch)| patch)
-                .collect()
-        } else {
-            pending
-        };
-        (turn.usage, total - patches.len(), patches)
+        (turn.usage, std::mem::take(&mut turn.profile_patches))
     };
 
     let mut applied_patches = Vec::new();
     let mut extra_entries = vec![entry];
-    if refused > 0 {
-        extra_entries.push(state.frame.push(
-            turn_id.clone(),
-            FrameEntryKind::SystemNotice {
-                text: MEMORY_WRITES_DROPPED.into(),
-            },
-            EntryMetadata::default(),
-        ));
-        state.history_version += 1;
-    }
     for patch in patches {
         if state
             .core_profile
@@ -3898,9 +3798,6 @@ fn cancel_suspended_turn(state: &mut InstanceState, detail: impl Into<String>) -
     };
     state.lifecycle = LifecycleState::Active;
     state.idle_since_ms = None;
-    if snapshot.tainted {
-        state.tainted = true;
-    }
 
     let turn_id = snapshot.turn_id.clone();
     state

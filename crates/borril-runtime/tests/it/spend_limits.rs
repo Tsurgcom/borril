@@ -538,10 +538,19 @@ async fn a_subagents_judge_spend_is_traced_under_its_root_turn() {
         .unwrap();
     rt.register_pricing("demo-1", pricing());
     rt.register_pricing("mini-1", pricing());
+    rt.set_template_permission_mode("boss", borril_kernel::PermissionMode::AllowAll)
+        .unwrap();
 
     let result = rt.session("boss", "alice").run("go").await.unwrap();
     assert_eq!(result.text, "boss done");
-    assert_eq!(judge.seen_judge_requests().len(), 1);
+    let judged = judge.seen_judge_requests();
+    assert_eq!(judged.len(), 1);
+    let shown = serde_json::to_string(&judged[0].layer3_messages).unwrap();
+    assert!(
+        shown.contains("(none: the user has not asked for anything in this session)"),
+        "a subagent's judge sees no user request, only the call: {shown}"
+    );
+    assert!(!shown.contains("Call write_note."), "{shown}");
     rt.shutdown().await;
 
     let all = store
@@ -894,6 +903,8 @@ async fn at_the_cap_a_subagent_stops_hands_back_its_latest_work_and_no_new_one_s
         .await
         .unwrap();
     rt.register_pricing("demo-1", steep_pricing());
+    rt.set_template_permission_mode("boss", borril_kernel::PermissionMode::AllowAll)
+        .unwrap();
 
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(20),

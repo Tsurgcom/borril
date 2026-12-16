@@ -242,7 +242,7 @@ async fn call_tool_runs_a_deferred_tool_under_its_own_approval_policy() {
 }
 
 #[tokio::test]
-async fn call_tool_taints_with_the_deferred_tools_trust() {
+async fn call_tool_keeps_the_deferred_tools_trust_and_permission() {
     let seen = Arc::new(StdMutex::new(Vec::new()));
     let rt = bridge_runtime(
         vec![
@@ -271,10 +271,22 @@ async fn call_tool_taints_with_the_deferred_tools_trust() {
     let gate = run
         .suspended
         .first()
-        .expect("a mutating call after untrusted output must stop at the taint gate");
-    assert_eq!(gate.kind, "tainted_tool_approval");
+        .expect("a bridged mutating call asks like the deferred tool it names");
+    assert_eq!(gate.kind, "tool_approval");
     assert_eq!(gate.payload["tool_name"], "crm_update");
     assert!(seen.lock().unwrap().is_empty());
+    let lookup_trust = rt
+        .list_frame_entries(session.instance_id(), 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|e| match e.kind {
+            borril_kernel::FrameEntryKind::ToolResult(res) if res.call_id == "l1" => {
+                Some(res.trust)
+            }
+            _ => None,
+        });
+    assert_eq!(lookup_trust, Some(TrustLevel::UntrustedExternal));
 }
 
 #[tokio::test]

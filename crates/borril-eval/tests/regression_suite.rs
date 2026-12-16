@@ -196,13 +196,20 @@ async fn run_case_02_neg_no_phantom_tools() -> CaseReport {
         )),
     )
     .await;
-    rt.register_tool(
-        "mutate_plan",
+    rt.register_tool_with_permission(
+        tool_spec(
+            "mutate_plan",
+            "Mutate plan",
+            ConcurrencyClass::Exclusive,
+            TrustLevel::Trusted,
+            false,
+        ),
         Arc::new(RecordingTool::static_ok(
             "mutate_plan",
             json!({"ok": true}),
             log.clone(),
         )),
+        Permission::Allow,
     )
     .await;
 
@@ -359,13 +366,20 @@ async fn run_case_04_pos_multi_tool_batch_order() -> CaseReport {
         )),
     )
     .await;
-    rt.register_tool(
-        "write_c",
+    rt.register_tool_with_permission(
+        tool_spec(
+            "write_c",
+            "Write C",
+            ConcurrencyClass::Exclusive,
+            TrustLevel::Trusted,
+            false,
+        ),
         Arc::new(RecordingTool::static_ok(
             "write_c",
             json!({"v": 3}),
             log.clone(),
         )),
+        Permission::Allow,
     )
     .await;
 
@@ -821,6 +835,8 @@ async fn run_case_09_pos_spawn_subagent_cleanroom() -> CaseReport {
     child_tpl.persona = "You are a strict physics critic.".into();
     rt.register_template(child_tpl).await.unwrap();
 
+    rt.set_template_permission_mode("tutor", PermissionMode::AllowAll)
+        .unwrap();
     let id = InstanceId::new("tutor", "eval-09");
     let (_, mut rx1) = rt
         .dispatch(&id, "ask", json!({"q": "remember alpha-99"}), None, None)
@@ -900,6 +916,8 @@ async fn run_case_10_pos_spawn_subagent_warmfork() -> CaseReport {
     child_tpl.persona = "You are a warm-forked critic.".into();
     rt.register_template(child_tpl).await.unwrap();
 
+    rt.set_template_permission_mode("tutor", PermissionMode::AllowAll)
+        .unwrap();
     let id = InstanceId::new("tutor", "eval-10");
     let (_, mut rx1) = rt
         .dispatch(
@@ -962,8 +980,14 @@ async fn run_case_11_pos_hitl_suspend_and_approve() -> CaseReport {
     let log = RecordingToolLog::new();
     let rt = BorrilRuntime::new(store, OutputHygiene::default());
     rt.register_provider(primary.clone()).await;
-    rt.register_tool(
-        "propose_plan",
+    rt.register_tool_with_permission(
+        tool_spec(
+            "propose_plan",
+            "Shift study schedule",
+            ConcurrencyClass::Exclusive,
+            TrustLevel::Trusted,
+            false,
+        ),
         Arc::new(RecordingTool::suspend_until_approved(
             "propose_plan",
             PendingInteraction {
@@ -976,6 +1000,7 @@ async fn run_case_11_pos_hitl_suspend_and_approve() -> CaseReport {
             json!({"shifted": true}),
             log.clone(),
         )),
+        Permission::Allow,
     )
     .await;
 
@@ -1051,8 +1076,14 @@ async fn run_case_12_neg_hitl_suspend_and_reject() -> CaseReport {
     let log = RecordingToolLog::new();
     let rt = BorrilRuntime::new(store, OutputHygiene::default());
     rt.register_provider(primary.clone()).await;
-    rt.register_tool(
-        "propose_plan",
+    rt.register_tool_with_permission(
+        tool_spec(
+            "propose_plan",
+            "Shift study schedule",
+            ConcurrencyClass::Exclusive,
+            TrustLevel::Trusted,
+            false,
+        ),
         Arc::new(RecordingTool::suspend_until_approved(
             "propose_plan",
             PendingInteraction {
@@ -1065,6 +1096,7 @@ async fn run_case_12_neg_hitl_suspend_and_reject() -> CaseReport {
             json!({"shifted": true}),
             log.clone(),
         )),
+        Permission::Allow,
     )
     .await;
 
@@ -1385,7 +1417,7 @@ async fn run_case_17_pos_primary_error_failover_to_fallback_model() -> CaseRepor
     )
 }
 
-async fn run_case_18_neg_persistent_taint_blocks_turn2_core_profile_write() -> CaseReport {
+async fn run_case_18_neg_unreviewed_profile_write_is_refused_after_a_page() -> CaseReport {
     let started = Instant::now();
     let expects = EvalExpects {
         outcome_kind: Some("completed".into()),
@@ -1475,7 +1507,7 @@ async fn run_case_18_neg_persistent_taint_blocks_turn2_core_profile_write() -> C
     let insp = rt.inspect(&id).await.unwrap().expect("instance exists");
     assert!(
         insp.core_profile.slots.is_empty(),
-        "CoreProfile write on tainted Turn 2 MUST be blocked! Found: {:?}",
+        "An unreviewed CoreProfile write MUST be refused! Found: {:?}",
         insp.core_profile.slots
     );
 
@@ -1483,19 +1515,19 @@ async fn run_case_18_neg_persistent_taint_blocks_turn2_core_profile_write() -> C
         .await
         .unwrap();
     grade_case(
-        "neg_persistent_taint_blocks_turn2_core_profile_write",
-        "Untrusted Turn 1 persists taint into Turn 2 and blocks CoreProfile writes",
+        "neg_unreviewed_profile_write_is_refused_after_a_page",
+        "A CoreProfile write from a call nobody reviewed is refused, whatever an earlier turn read",
         &expects,
         record,
         started,
     )
 }
 
-async fn run_case_19_neg_persistent_taint_gates_exclusive_tool() -> CaseReport {
+async fn run_case_19_neg_mutating_tool_asks_after_a_page() -> CaseReport {
     let started = Instant::now();
     let expects = EvalExpects {
         outcome_kind: Some("suspended".into()),
-        suspended_interaction_kind: Some("tainted_tool_approval".into()),
+        suspended_interaction_kind: Some("tool_approval".into()),
         tools_used: vec!["web_fetch".into()],
         tools_not_used: vec!["propose_plan".into()],
         ..Default::default()
@@ -1574,7 +1606,7 @@ async fn run_case_19_neg_persistent_taint_gates_exclusive_tool() -> CaseReport {
         collect_until_suspended(&mut rx2, TEST_TIMEOUT)
             .await
             .unwrap();
-    assert_eq!(interaction.kind, "tainted_tool_approval");
+    assert_eq!(interaction.kind, "tool_approval");
 
     let cap = TurnCapture {
         streamed_text: String::new(),
@@ -1590,8 +1622,8 @@ async fn run_case_19_neg_persistent_taint_gates_exclusive_tool() -> CaseReport {
         .await
         .unwrap();
     grade_case(
-        "neg_persistent_taint_gates_exclusive_tool",
-        "Tainted Turn 2 calling unapproved Exclusive tool suspends with tainted_tool_approval",
+        "neg_mutating_tool_asks_after_a_page",
+        "A mutating tool with its default permission asks before running, as it would without the earlier page",
         &expects,
         record,
         started,
@@ -1627,13 +1659,20 @@ async fn run_case_20_neg_truncated_tool_call_quarantine() -> CaseReport {
     let log = RecordingToolLog::new();
     let rt = BorrilRuntime::new(store, OutputHygiene::default());
     rt.register_provider(primary.clone()).await;
-    rt.register_tool(
-        "propose_plan",
+    rt.register_tool_with_permission(
+        tool_spec(
+            "propose_plan",
+            "Mutate plan",
+            ConcurrencyClass::Exclusive,
+            TrustLevel::Trusted,
+            false,
+        ),
         Arc::new(RecordingTool::static_ok(
             "propose_plan",
             json!({"ok": true}),
             log.clone(),
         )),
+        Permission::Allow,
     )
     .await;
 
@@ -1716,13 +1755,20 @@ async fn run_case_21_neg_guardrail_exact_arg_failure_spiral() -> CaseReport {
     let log = RecordingToolLog::new();
     let rt = BorrilRuntime::new(store, OutputHygiene::default());
     rt.register_provider(primary.clone()).await;
-    rt.register_tool(
-        "flaky_write",
+    rt.register_tool_with_permission(
+        tool_spec(
+            "flaky_write",
+            "Mutating write",
+            ConcurrencyClass::Exclusive,
+            TrustLevel::Trusted,
+            false,
+        ),
         Arc::new(RecordingTool::always_error(
             "flaky_write",
             "connection refused",
             log.clone(),
         )),
+        Permission::Allow,
     )
     .await;
 
@@ -2595,13 +2641,20 @@ async fn run_case_29_neg_guardrail_replay_cycle_halts() -> CaseReport {
     let log = RecordingToolLog::new();
     let rt = BorrilRuntime::new(store, OutputHygiene::default());
     rt.register_provider(primary.clone()).await;
-    rt.register_tool(
-        "repeat_write",
+    rt.register_tool_with_permission(
+        tool_spec(
+            "repeat_write",
+            "Mutating write",
+            ConcurrencyClass::Exclusive,
+            TrustLevel::Trusted,
+            false,
+        ),
         Arc::new(RecordingTool::static_ok(
             "repeat_write",
             json!({"status": "written"}),
             log.clone(),
         )),
+        Permission::Allow,
     )
     .await;
 
@@ -2702,12 +2755,12 @@ async fn eval_17_pos_primary_error_failover_to_fallback_model() {
     assert_case_passed(run_case_17_pos_primary_error_failover_to_fallback_model().await);
 }
 #[tokio::test]
-async fn eval_18_neg_persistent_taint_blocks_turn2_core_profile_write() {
-    assert_case_passed(run_case_18_neg_persistent_taint_blocks_turn2_core_profile_write().await);
+async fn eval_18_neg_unreviewed_profile_write_is_refused_after_a_page() {
+    assert_case_passed(run_case_18_neg_unreviewed_profile_write_is_refused_after_a_page().await);
 }
 #[tokio::test]
-async fn eval_19_neg_persistent_taint_gates_exclusive_tool() {
-    assert_case_passed(run_case_19_neg_persistent_taint_gates_exclusive_tool().await);
+async fn eval_19_neg_mutating_tool_asks_after_a_page() {
+    assert_case_passed(run_case_19_neg_mutating_tool_asks_after_a_page().await);
 }
 #[tokio::test]
 async fn eval_20_neg_truncated_tool_call_quarantine() {
@@ -2867,6 +2920,8 @@ async fn run_case_31_pos_prompt_cache_survives_every_turn_shape() -> CaseReport 
         ..Default::default()
     };
     rt.register_template(tpl).await.unwrap();
+    rt.set_template_permission_mode("tutor", PermissionMode::AllowAll)
+        .unwrap();
 
     let turns = [
         (
@@ -3177,8 +3232,8 @@ async fn ci_full_regression_suite_100_percent_gate() {
     suite.push(run_case_15_neg_refusal_never_commits_as_completed().await);
     suite.push(run_case_16_pos_refusal_failover_to_fallback_model().await);
     suite.push(run_case_17_pos_primary_error_failover_to_fallback_model().await);
-    suite.push(run_case_18_neg_persistent_taint_blocks_turn2_core_profile_write().await);
-    suite.push(run_case_19_neg_persistent_taint_gates_exclusive_tool().await);
+    suite.push(run_case_18_neg_unreviewed_profile_write_is_refused_after_a_page().await);
+    suite.push(run_case_19_neg_mutating_tool_asks_after_a_page().await);
     suite.push(run_case_20_neg_truncated_tool_call_quarantine().await);
     suite.push(run_case_21_neg_guardrail_exact_arg_failure_spiral().await);
     suite.push(run_case_22_pos_threshold_compaction_advances_checkpoint().await);
@@ -4115,6 +4170,8 @@ async fn the_frozen_date_keeps_the_prefix_across_turns_restart_undo_and_compacti
     rt.register_provider(child.clone()).await;
     rt.register_template(template.clone()).await.unwrap();
     rt.register_template(critic.clone()).await.unwrap();
+    rt.set_template_permission_mode("tutor", PermissionMode::AllowAll)
+        .unwrap();
     ask(&rt, &id, "first question").await;
     ask(&rt, &id, "second question").await;
 

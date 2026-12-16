@@ -1,12 +1,9 @@
-use crate::actor::ActorCommand;
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
 use borril_kernel::{
     InstanceId, ModelRef, PendingInteraction, PermissionMode, PermissionRule, RuleScope,
     RuleSubject, ScopedRule,
 };
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex as StdMutex};
-use tokio::sync::oneshot;
 
 /// The permission settings a host gives a template: its sessions' default mode and the model
 /// that judges calls in [`PermissionMode::Auto`].
@@ -142,34 +139,6 @@ impl BorrilRuntime {
             .await?
             .and_then(|inspection| inspection.permission_mode);
         Ok(own.unwrap_or_else(|| self.template_permission_mode(&instance_id.template_id)))
-    }
-
-    /// Clears the session's taint: the untrusted input it has read so far stops counting, so
-    /// mutating calls stop asking or being judged because of it.
-    ///
-    /// Only the host can clear taint. Untrusted input read afterwards taints the session again,
-    /// and undo never lowers taint.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError::UnknownTemplate`] if the session's template is not registered,
-    /// and [`RuntimeError::Store`] if the store rejects the write.
-    pub async fn clear_taint(&self, instance_id: &InstanceId) -> Result<(), RuntimeError> {
-        let (tx, rx) = oneshot::channel();
-        let reply = Arc::new(StdMutex::new(Some(tx)));
-        self.inner()
-            .send_command_with_retry(instance_id, move |guard| ActorCommand::ClearTaint {
-                reply: reply.clone(),
-                _residency_guard: guard,
-            })
-            .await?;
-        match rx.await {
-            Ok(result) => Ok(result?),
-            Err(_) => Err(RuntimeError::Validation(format!(
-                "instance '{}' was unloaded before its taint was cleared",
-                instance_id.canonical()
-            ))),
-        }
     }
 }
 

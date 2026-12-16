@@ -56,10 +56,7 @@ pub(crate) struct ToolPolicies {
 
 impl ToolPolicies {
     pub(crate) fn permission(&self, tool_name: &str) -> Permission {
-        self.permissions
-            .get(tool_name)
-            .copied()
-            .unwrap_or(Permission::Allow)
+        self.permissions.get(tool_name).copied().unwrap_or_default()
     }
 
     pub(crate) fn concurrency(&self, tool_name: &str) -> Option<&ConcurrencyClass> {
@@ -155,7 +152,7 @@ pub(crate) fn tool_policies(
                 )
             })
             .unwrap_or((
-                Permission::Allow,
+                Permission::default(),
                 false,
                 builtin && crate::subagent::PLAN_SAFE_TOOLS.contains(&spec.name.as_str()),
                 builtin && spec.name == crate::search::WEB_SEARCH_TOOL,
@@ -205,9 +202,7 @@ pub(crate) fn tool_policies(
         if sends {
             egress.insert(spec.name.clone());
         }
-        if permission != Permission::Allow {
-            permissions.insert(spec.name.clone(), permission);
-        }
+        permissions.insert(spec.name.clone(), permission);
         identities.insert(
             spec.name.clone(),
             identity(&effective, permission, subject.as_ref()),

@@ -14,6 +14,10 @@ pub const SCHEMA_STEPS: &[(i32, &str)] = &[
         18,
         "whether each artifact's source was trusted, and the model and reasoning effort the host or the user chose for each instance, and log entries that hold the session context frozen for each context epoch",
     ),
+    (
+        19,
+        "no instance taint: the taint columns are dropped, waiting approvals of tainted calls become ordinary tool approvals, and memory writes a tainted turn had not had approved are dropped from its suspension",
+    ),
 ];
 
 /// The schema version this build reads and writes.
@@ -71,4 +75,120 @@ pub struct UpgradeReport {
     pub backup: Option<PathBuf>,
     /// The upgrade steps that ran, oldest first.
     pub steps: Vec<String>,
+}
+
+const TAINTED_TOOL_APPROVAL_KIND: &str = "tainted_tool_approval";
+
+fn rename_tainted_approvals(value: &mut serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut changed = false;
+            if map.get("kind").and_then(serde_json::Value::as_str)
+                == Some(TAINTED_TOOL_APPROVAL_KIND)
+            {
+                map.insert(
+                    "kind".into(),
+                    borril_kernel::dialog::TOOL_APPROVAL_KIND.into(),
+                );
+                changed = true;
+            }
+            for item in map.values_mut() {
+                changed |= rename_tainted_approvals(item);
+            }
+            changed
+        }
+        serde_json::Value::Array(items) => items.iter_mut().fold(false, |changed, item| {
+            rename_tainted_approvals(item) | changed
+        }),
+        _ => false,
+    }
+}
+
+/// Rewrites a suspension stored before schema 19 without its taint, or returns `None` when it
+/// holds none.
+///
+/// A tainted turn's memory writes that were not approved are dropped, as that turn would have
+/// dropped them on commit, and a waiting approval of a tainted call becomes an ordinary tool
+/// approval under the same interaction ID.
+pub(crate) fn suspension_without_taint(stored: &str) -> Result<Option<String>, serde_json::Error> {
+    let mut snapshot: serde_json::Value = serde_json::from_str(stored)?;
+    let Some(map) = snapshot.as_object_mut() else {
+        return Ok(None);
+    };
+    let tainted = map.remove("tainted");
+    let approved = map.remove("approved_profile_patches");
+    let mut changed = tainted.is_some() || approved.is_some();
+    if tainted.and_then(|t| t.as_bool()) == Some(true) {
+        let approved: Vec<u64> = approved
+            .and_then(|a| serde_json::from_value(a).ok())
+            .unwrap_or_default();
+        if let Some(serde_json::Value::Array(patches)) = map.get_mut("pending_profile_patches") {
+            let kept = std::mem::take(patches)
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| approved.contains(&(*index as u64)))
+                .map(|(_, patch)| patch)
+                .collect();
+            *patches = kept;
+        }
+    }
+    changed |= rename_tainted_approvals(&mut snapshot);
+    if !changed {
+        return Ok(None);
+    }
+    serde_json::to_string(&snapshot).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::suspension_without_taint;
+    use serde_json::{Value, json};
+
+    fn upgraded(stored: Value) -> Value {
+        let text = suspension_without_taint(&stored.to_string())
+            .unwrap()
+            .expect("the suspension held taint");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn a_tainted_suspension_keeps_only_its_approved_memory_writes_and_asks_as_a_tool_approval() {
+        let stored = json!({
+            "tainted": true,
+            "approved_profile_patches": [1],
+            "pending_profile_patches": [{"slot": "facts", "op": "a"}, {"slot": "facts", "op": "b"}],
+            "interaction": {
+                "interaction_id": "taint_gate_c1",
+                "kind": "tainted_tool_approval",
+                "prompt": "Approve?",
+                "payload": {"tool_name": "write_note"},
+            },
+        });
+        let after = upgraded(stored);
+        assert!(after.get("tainted").is_none());
+        assert!(after.get("approved_profile_patches").is_none());
+        assert_eq!(
+            after["pending_profile_patches"],
+            json!([{"slot": "facts", "op": "b"}])
+        );
+        assert_eq!(after["interaction"]["kind"], json!("tool_approval"));
+        assert_eq!(
+            after["interaction"]["interaction_id"],
+            json!("taint_gate_c1")
+        );
+    }
+
+    #[test]
+    fn an_untainted_suspension_keeps_its_memory_writes_and_one_without_taint_is_left_alone() {
+        let after = upgraded(json!({
+            "tainted": false,
+            "pending_profile_patches": [{"slot": "facts", "op": "a"}],
+        }));
+        assert_eq!(
+            after,
+            json!({"pending_profile_patches": [{"slot": "facts", "op": "a"}]})
+        );
+        let clean = json!({"pending_profile_patches": []}).to_string();
+        assert_eq!(suspension_without_taint(&clean).unwrap(), None);
+    }
 }

@@ -540,17 +540,6 @@ impl BorrilStore for FaultyStore {
             .cancel_suspended_instance(instance_id, detail, now_ms)
             .await
     }
-    async fn set_instance_tainted_fenced(
-        &self,
-        instance_id: &InstanceId,
-        expected_fence: u64,
-        tainted: bool,
-        now_ms: u64,
-    ) -> Result<(), borril_runtime::store::StoreError> {
-        self.inner
-            .set_instance_tainted_fenced(instance_id, expected_fence, tainted, now_ms)
-            .await
-    }
     async fn insert_pending_steer_fenced(
         &self,
         instance_id: &InstanceId,
@@ -567,16 +556,6 @@ impl BorrilStore for FaultyStore {
         instance_id: &InstanceId,
     ) -> Result<Vec<(String, borril_kernel::SteerMessage)>, borril_runtime::store::StoreError> {
         self.inner.load_pending_steers(instance_id).await
-    }
-    async fn clear_instance_taint_fenced(
-        &self,
-        instance_id: &InstanceId,
-        expected_fence: u64,
-        now_ms: u64,
-    ) -> Result<(), borril_runtime::store::StoreError> {
-        self.inner
-            .clear_instance_taint_fenced(instance_id, expected_fence, now_ms)
-            .await
     }
     async fn set_instance_model(
         &self,
@@ -1395,7 +1374,7 @@ impl Tool for DangerousWriteTool {
 }
 
 #[tokio::test]
-async fn h6_tainted_parent_gates_spawn_subagent_and_child_inherits_taint() {
+async fn h6_a_spawn_and_the_childs_mutating_call_each_ask_first() {
     let write_calls = Arc::new(AtomicUsize::new(0));
     let parent_provider = Arc::new(ScriptedProvider::new(
         "parent",
@@ -1441,11 +1420,11 @@ async fn h6_tainted_parent_gates_spawn_subagent_and_child_inherits_taint() {
         .await
         .unwrap();
 
-    let session = rt.session("orchestrator", "u-taint");
+    let session = rt.session("orchestrator", "u-gate");
     let res1 = session.run("fetch and delegate").await.unwrap();
     let spawn_interaction_id = match res1.outcome {
         TurnOutcome::Suspended { interaction, .. } => {
-            assert_eq!(interaction.kind, "tainted_tool_approval");
+            assert_eq!(interaction.kind, "tool_approval");
             assert_eq!(interaction.payload["tool_name"], "spawn_subagent");
             interaction.interaction_id
         }
@@ -1457,13 +1436,13 @@ async fn h6_tainted_parent_gates_spawn_subagent_and_child_inherits_taint() {
     let mut child_interaction_id = None;
     while let Some(ev) = resumed_stream.next().await {
         if let AgentEvent::Suspended { interaction, .. } = ev {
-            assert_eq!(interaction.kind, "tainted_tool_approval");
+            assert_eq!(interaction.kind, "tool_approval");
             assert_eq!(interaction.payload["tool_name"], "dangerous_write");
             child_interaction_id = Some(interaction.interaction_id);
             break;
         }
     }
-    let child_iid = child_interaction_id.expect("child MUST suspend due to inherited taint!");
+    let child_iid = child_interaction_id.expect("the child asks before its mutating call");
     assert_eq!(
         write_calls.load(Ordering::SeqCst),
         0,
@@ -1896,6 +1875,9 @@ impl Tool for RecordingNamedTool {
     fn effect(&self) -> ToolEffect {
         self.effect.clone()
     }
+    fn permission(&self) -> Permission {
+        Permission::Allow
+    }
     async fn call(&self, _args: EmptyArgs, _cx: ToolCx) -> Result<ToolOutput, ToolError> {
         self.log.lock().unwrap().push(format!("exec:{}", self.name));
         Ok(ToolOutput::text("ok"))
@@ -2288,7 +2270,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
         uuid::Uuid::new_v4().simple()
     ));
     let store_full = SqliteStore::open_file(&tmp).unwrap();
-    assert_eq!(store_full.schema_version().await.unwrap(), 18);
+    assert_eq!(store_full.schema_version().await.unwrap(), 19);
     assert_eq!(store_full.synchronous_mode().await.unwrap(), 2);
     drop(store_full);
 

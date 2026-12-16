@@ -173,7 +173,7 @@ async fn a_masked_env_file_is_edited_without_losing_its_secret() {
 }
 
 #[tokio::test]
-async fn a_tainted_fetch_that_carries_an_approved_secret_asks_in_every_mode() {
+async fn a_fetch_after_reading_a_page_that_carries_an_approved_secret_asks_in_every_mode() {
     let encoded = "sk-test%2F0123456789%2Babcdef";
     for (mode, url) in [
         (
@@ -232,12 +232,6 @@ async fn a_tainted_fetch_that_carries_an_approved_secret_asks_in_every_mode() {
         assert_eq!(asked.payload["tool_name"], "web_fetch");
         assert_eq!(asked.payload["secret_source"], "API_KEY in .env");
         assert!(asked.prompt.contains("API_KEY in .env"), "{}", asked.prompt);
-        let inspected =
-            a.rt.inspect(a.session.instance_id())
-                .await
-                .unwrap()
-                .unwrap();
-        assert!(inspected.tainted);
         a.rt.shutdown().await;
     }
 }
@@ -331,12 +325,6 @@ async fn ordinary_fetches_and_searches_after_a_poisoned_page_never_ask() {
         let (content, failed) = result(&requests, id);
         assert!(!failed, "{id}: {content}");
     }
-    let inspected =
-        a.rt.inspect(a.session.instance_id())
-            .await
-            .unwrap()
-            .unwrap();
-    assert!(inspected.tainted);
 }
 
 async fn read_env_then(

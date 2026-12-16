@@ -5,7 +5,7 @@ from typing import Any, Optional
 
 ASK_USER_TOOL = "ask_user"
 ASK_USER_KIND = "ask_user"
-TOOL_APPROVAL_KINDS = ("tool_approval", "tainted_tool_approval")
+TOOL_APPROVAL_KIND = "tool_approval"
 APPROVAL_QUESTION = "decision"
 APPROVE_OPTION = "approve"
 ALWAYS_OPTION = "always"
@@ -240,7 +240,7 @@ def interaction_dialog(
             return None
         dialog = Dialog.from_wire(raw)
         return dialog if dialog.id == interaction_id else None
-    if kind in TOOL_APPROVAL_KINDS:
+    if kind == TOOL_APPROVAL_KIND:
         tool = payload.get("tool_name")
         tool = tool if isinstance(tool, str) else "the tool"
         return Dialog(

@@ -24,9 +24,9 @@ use borril_runtime::{
     AgentEvent, BorrilRuntime, Command, CommandKind, CommandSet, Confirmation, EventSubscription,
     InstanceListQuery, MetricsQuery, NewSchedule, ParsedInput, Permission, PermissionMode, Plugin,
     PluginRegistrar, ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, PromptSettings,
-    RuntimeError, SequencedAgentEvent, SequencedHostEvent, StoreError, SubagentResult,
-    TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry, canonical_timezone, is_proactive_turn,
-    is_scheduled_turn, scheduling_tool_specs, subagent_tool_specs,
+    RuntimeError, SequencedAgentEvent, SequencedHostEvent, StoreError, TextDeltaEvent, ToolHandler,
+    TraceQuery, VaultEntry, canonical_timezone, is_proactive_turn, is_scheduled_turn,
+    scheduling_tool_specs, subagent_tool_specs,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1216,7 +1216,6 @@ async fn handle_request(
         "instance.set_timezone" => (handle_set_timezone(state, params).await, None),
         "instance.set_permission_mode" => (handle_set_permission_mode(state, params).await, None),
         "instance.permission_mode" => (handle_permission_mode(state, params).await, None),
-        "instance.clear_taint" => (handle_clear_taint(state, params).await, None),
         "instance.add_permission_rule" => (handle_add_permission_rule(state, params).await, None),
         "instance.remove_permission_rule" => {
             (handle_remove_permission_rule(state, params).await, None)
@@ -1826,7 +1825,7 @@ async fn handle_register_tool(
     let permission = p.permission.unwrap_or(if p.approval {
         Permission::Ask
     } else {
-        Permission::Allow
+        Permission::default()
     });
     let settings = HostToolSettings {
         timeout_ms: tool.timeout_ms,
@@ -3598,12 +3597,6 @@ async fn handle_subagent_list(state: &DaemonState, params: Value) -> Result<Valu
     Ok(json!({ "subagents": subagents }))
 }
 
-fn subagent_result_to_wire(result: &SubagentResult) -> Value {
-    let mut out = result.to_tool_json();
-    out["tainted"] = json!(result.tainted);
-    out
-}
-
 async fn handle_subagent_resume(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
     let (p, id) = SubagentParams::parse(params)?;
     let result = state
@@ -3611,7 +3604,7 @@ async fn handle_subagent_resume(state: &DaemonState, params: Value) -> Result<Va
         .resume_subagent(&id, p.subagent_id()?, p.message.clone())
         .await
         .map_err(subagent_rpc_error)?;
-    Ok(subagent_result_to_wire(&result))
+    Ok(result.to_tool_json())
 }
 
 #[derive(Deserialize)]
@@ -3640,7 +3633,7 @@ async fn handle_subagent_answer(state: &DaemonState, params: Value) -> Result<Va
             RuntimeError::InvalidResume { .. } => RpcError::validation(e.to_string()),
             other => subagent_rpc_error(other),
         })?;
-    Ok(subagent_result_to_wire(&result))
+    Ok(result.to_tool_json())
 }
 
 async fn handle_subagent_stop(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
@@ -3732,16 +3725,6 @@ async fn handle_permission_mode(state: &DaemonState, params: Value) -> Result<Va
         .await
         .map_err(permission_rpc_error)?;
     Ok(json!({ "mode": mode }))
-}
-
-async fn handle_clear_taint(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let id = InstanceKeyParams::parse(params)?;
-    state
-        .runtime
-        .clear_taint(&id)
-        .await
-        .map_err(permission_rpc_error)?;
-    Ok(json!({ "ok": true }))
 }
 
 #[derive(Deserialize)]

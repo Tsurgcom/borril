@@ -6,7 +6,7 @@ from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 from test_schedules import text_sse
 from test_subagents import tool_use_sse
 
-from borril import Agent, ProviderSpec
+from borril import Agent, PermissionMode, ProviderSpec
 
 
 class TestErasure(unittest.IsolatedAsyncioTestCase):
@@ -38,6 +38,7 @@ class TestErasure(unittest.IsolatedAsyncioTestCase):
                 provider=provider,
                 borrild_bin=BORRILD_BIN,
                 subagents=["researcher"],
+                permission_mode=PermissionMode.ALLOW_ALL,
             ) as lead:
                 async with Agent(
                     model="anthropic_mock/claude-sonnet-5-5",

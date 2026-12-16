@@ -7,9 +7,8 @@ use tokio_postgres::{GenericClient, Transaction};
 
 use super::conn::map_pg_err;
 use super::{
-    SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, SUBAGENT_TAINT, TRACE_COLUMNS, artifact_from_row,
-    frame_from_row, lock_instances, schedule_from_row, subagent_from_row, trace_from_row, u64_of,
-    vault_from_row,
+    SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, TRACE_COLUMNS, artifact_from_row, frame_from_row,
+    lock_instances, schedule_from_row, subagent_from_row, trace_from_row, u64_of, vault_from_row,
 };
 use crate::store::{
     DurableEventRecord, ExportedInstanceState, ExportedMessage, ExportedSubagent, InstanceDeletion,
@@ -366,7 +365,7 @@ pub(super) async fn child_records<C: GenericClient>(
     client
         .query(
             &format!(
-                "SELECT {SUBAGENT_COLUMNS}, {SUBAGENT_TAINT} FROM subagents
+                "SELECT {SUBAGENT_COLUMNS} FROM subagents
                  WHERE parent_id = $1 ORDER BY created_at_ms ASC, subagent_id ASC"
             ),
             &[&parent_id],

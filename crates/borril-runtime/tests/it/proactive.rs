@@ -541,7 +541,7 @@ fn tool_spec(name: &str, trust: TrustLevel) -> ToolSpec {
         name: name.into(),
         description: name.into(),
         params_schema: json!({ "type": "object", "properties": {} }),
-        concurrency: ConcurrencyClass::Exclusive,
+        concurrency: ConcurrencyClass::ReadOnlyParallel,
         trust,
         deferred: false,
     }
@@ -603,7 +603,7 @@ async fn checks_skip_busy_and_suspended_instances_without_piling_up() {
     let suspended = session.run("Read the page").await.unwrap();
     let interaction = match suspended.outcome {
         TurnOutcome::Suspended { interaction, .. } => interaction,
-        other => panic!("expected a taint approval, got {other:?}"),
+        other => panic!("expected an approval of the wakeup, got {other:?}"),
     };
     rt.sweep_schedules_at(due + HOUR_MS).await;
     assert_eq!(
@@ -654,9 +654,11 @@ async fn checks_skip_busy_and_suspended_instances_without_piling_up() {
             ..
         } => {
             assert_eq!(suspended_turn, &turn_id);
-            assert_eq!(interaction.kind, "tainted_tool_approval");
+            assert_eq!(interaction.kind, "tool_approval");
         }
-        other => panic!("expected the tainted proactive turn to wait, got {other:?}"),
+        other => {
+            panic!("expected the proactive turn to wait for its wakeup approval, got {other:?}")
+        }
     }
 }
 
@@ -935,7 +937,7 @@ async fn repeating_firings_coalesce_while_one_is_still_queued() {
     let suspended = session.run("Read the page").await.unwrap();
     let interaction = match suspended.outcome {
         TurnOutcome::Suspended { interaction, .. } => interaction,
-        other => panic!("expected a taint approval, got {other:?}"),
+        other => panic!("expected an approval of the wakeup, got {other:?}"),
     };
 
     assert_eq!(rt.sweep_schedules_at(first).await, 1);

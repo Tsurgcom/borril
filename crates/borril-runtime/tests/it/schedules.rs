@@ -533,6 +533,8 @@ async fn agent_wakeups_are_bounded_and_fire_back_into_the_agent() {
         .build()
         .await
         .unwrap();
+    rt.set_template_permission_mode("assistant", borril_kernel::PermissionMode::AllowAll)
+        .unwrap();
     let session = rt.session("assistant", "planner");
     let id = session.instance_id().clone();
 
@@ -619,7 +621,7 @@ async fn agent_wakeups_are_bounded_and_fire_back_into_the_agent() {
 }
 
 #[tokio::test]
-async fn agent_cannot_cancel_host_schedules_and_tainted_agents_need_approval() {
+async fn agent_cannot_cancel_host_schedules_and_its_wakeups_are_reviewed() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let provider = Arc::new(ScriptedProvider::new("scripted", vec![]));
     let rt = BorrilRuntime::builder()
@@ -639,6 +641,10 @@ async fn agent_cannot_cancel_host_schedules_and_tainted_agents_need_approval() {
         .await
         .unwrap();
     let session = rt.session("assistant", "guarded");
+    session
+        .set_permission_mode(Some(borril_kernel::PermissionMode::AllowAll))
+        .await
+        .unwrap();
     let id = session.instance_id().clone();
     let host = session
         .schedule_once(Duration::from_secs(3600), "host reminder")
@@ -660,6 +666,10 @@ async fn agent_cannot_cancel_host_schedules_and_tainted_agents_need_approval() {
     assert!(cancel_err && cancelled.to_string().contains("set by the application"));
     assert_eq!(session.schedules().await.unwrap().len(), 1);
 
+    session
+        .set_permission_mode(Some(borril_kernel::PermissionMode::Ask))
+        .await
+        .unwrap();
     provider.push_script(tool_calls_turn(&[("c_fetch", "fetch_page", json!({}))]));
     provider.push_script(tool_calls_turn(&[(
         "c_wake",
@@ -669,10 +679,10 @@ async fn agent_cannot_cancel_host_schedules_and_tainted_agents_need_approval() {
     let reply = session.run("read the page").await.unwrap();
     match reply.outcome {
         TurnOutcome::Suspended { interaction, .. } => {
-            assert_eq!(interaction.kind, "tainted_tool_approval");
+            assert_eq!(interaction.kind, "tool_approval");
             assert_eq!(interaction.payload["tool_name"], "schedule_wakeup");
         }
-        other => panic!("expected a taint approval, got {other:?}"),
+        other => panic!("expected an approval of the wakeup, got {other:?}"),
     }
     assert_eq!(session.schedules().await.unwrap().len(), 1);
 }

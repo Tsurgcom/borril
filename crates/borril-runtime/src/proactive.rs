@@ -762,7 +762,6 @@ impl RuntimeInner {
             preamble: Vec::new(),
             provenance: borril_kernel::Provenance {
                 wake: true,
-                tainted: false,
                 by: None,
             },
         };

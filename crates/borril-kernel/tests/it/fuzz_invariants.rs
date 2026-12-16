@@ -228,7 +228,6 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
             false,
         );
 
-        let mut ever_tainted = false;
         let mut persisted_log: Vec<FrameEntry> = Vec::new();
         let mut persisted_batches: HashSet<u64> = HashSet::new();
         let mut seen_interactions: Vec<String> = Vec::new();
@@ -772,16 +771,6 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                 }
             }
 
-            if ever_tainted {
-                assert!(
-                    state.tainted,
-                    "seed={seed} step={step_num}: taint was lost without clear_taint()!"
-                );
-            }
-            if state.tainted {
-                ever_tainted = true;
-            }
-
             if state.suspended.is_some() {
                 assert_eq!(
                     state.lifecycle,
@@ -825,10 +814,12 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                             "seed={seed} step={step_num}: ExecuteToolBatch({batch_id}) emitted before ToolCallsPersisted!"
                         );
                         for c in calls {
-                            if state.tainted && c.concurrency.is_mutating() {
+                            if state.permissions.tool(&c.tool_name) != Permission::Allow
+                                && c.concurrency.is_mutating()
+                            {
                                 assert!(
                                     c.approved,
-                                    "seed={seed} step={step_num}: unapproved mutating tool '{}' executed while tainted!",
+                                    "seed={seed} step={step_num}: unapproved mutating tool '{}' executed without review!",
                                     c.tool_name
                                 );
                             }

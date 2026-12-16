@@ -113,8 +113,8 @@ pub struct McpServerConfig {
     pub request_timeout: Duration,
     /// The tools agents get, by the server's name for them.
     pub tools: BTreeMap<String, McpToolPolicy>,
-    /// Whether the server's output is trusted, so reading it doesn't taint the instance.
-    /// Defaults to false.
+    /// Whether the server's output is trusted, so the model sees it unmarked. Defaults to false,
+    /// which marks it as untrusted data.
     pub trusted: bool,
 }
 
@@ -198,7 +198,7 @@ impl McpServerConfig {
         self
     }
 
-    /// Marks the server's output as trusted, so reading it doesn't taint the instance.
+    /// Marks the server's output as trusted, so the model sees it unmarked.
     pub fn trusted(mut self, trusted: bool) -> Self {
         self.trusted = trusted;
         self

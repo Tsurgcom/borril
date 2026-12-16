@@ -226,6 +226,9 @@ impl Tool for Gate {
     fn effect(&self) -> ToolEffect {
         ToolEffect::Mutating
     }
+    fn permission(&self) -> Permission {
+        Permission::Allow
+    }
     async fn call(&self, _: EmptyArgs, cx: ToolCx) -> Result<ToolOutput, ToolError> {
         let _ = self.entered.send(());
         cx.cancel.cancelled().await;
@@ -305,7 +308,7 @@ async fn runtime_with_gate(
     janitor: Janitor,
     entered: mpsc::UnboundedSender<()>,
 ) -> BorrilRuntime {
-    BorrilRuntime::builder()
+    let rt = BorrilRuntime::builder()
         .store(store)
         .provider(Router::new(script))
         .hitl_timeout(Duration::from_millis(300))
@@ -359,7 +362,12 @@ async fn runtime_with_gate(
         )
         .build()
         .await
-        .unwrap()
+        .unwrap();
+    for template in ["lead", "chief"] {
+        rt.set_template_permission_mode(template, PermissionMode::AllowAll)
+            .unwrap();
+    }
+    rt
 }
 
 async fn remember(rt: &BorrilRuntime, instance: &InstanceId, fact: &str) {
@@ -381,7 +389,7 @@ async fn remember(rt: &BorrilRuntime, instance: &InstanceId, fact: &str) {
 async fn leave_a_waiting_subagent(session: &Session) -> String {
     let spawn_approval = match session.run("go").await.unwrap().outcome {
         TurnOutcome::Suspended { interaction, .. } => interaction.interaction_id,
-        other => panic!("expected the tainted spawn to need approval, got {other:?}"),
+        other => panic!("expected the spawn to need approval, got {other:?}"),
     };
     let proxied = session
         .approve(spawn_approval)
@@ -1067,18 +1075,6 @@ impl BorrilStore for LaggingStore {
             .await
     }
 
-    async fn set_instance_tainted_fenced(
-        &self,
-        instance_id: &InstanceId,
-        expected_fence: u64,
-        tainted: bool,
-        now_ms: u64,
-    ) -> Result<(), StoreError> {
-        self.inner
-            .set_instance_tainted_fenced(instance_id, expected_fence, tainted, now_ms)
-            .await
-    }
-
     async fn insert_pending_steer_fenced(
         &self,
         instance_id: &InstanceId,
@@ -1096,17 +1092,6 @@ impl BorrilStore for LaggingStore {
         instance_id: &InstanceId,
     ) -> Result<Vec<(String, borril_kernel::SteerMessage)>, borril_runtime::store::StoreError> {
         self.inner.load_pending_steers(instance_id).await
-    }
-
-    async fn clear_instance_taint_fenced(
-        &self,
-        instance_id: &InstanceId,
-        expected_fence: u64,
-        now_ms: u64,
-    ) -> Result<(), StoreError> {
-        self.inner
-            .clear_instance_taint_fenced(instance_id, expected_fence, now_ms)
-            .await
     }
 
     async fn set_instance_model(

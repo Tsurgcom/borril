@@ -23,10 +23,6 @@ pub const PLAN_APPROVAL_KIND: &str = "plan_approval";
 /// The [`PendingInteraction::kind`] of an ordinary tool approval.
 pub const TOOL_APPROVAL_KIND: &str = "tool_approval";
 
-/// The [`PendingInteraction::kind`] of an approval of a side-effecting call while the
-/// instance holds untrusted input.
-pub const TAINTED_TOOL_APPROVAL_KIND: &str = "tainted_tool_approval";
-
 /// The question id of the single question an approval dialog asks.
 pub const APPROVAL_QUESTION: &str = "decision";
 /// The option of an approval dialog that runs the call, or approves the plan, once.
@@ -356,7 +352,7 @@ pub fn interaction_dialog(interaction: &PendingInteraction) -> Option<Dialog> {
                 serde_json::from_value(interaction.payload.get("dialog")?.clone()).ok()?;
             (dialog.id == id && dialog.validate().is_ok()).then_some(dialog)
         }
-        TOOL_APPROVAL_KIND | TAINTED_TOOL_APPROVAL_KIND => {
+        TOOL_APPROVAL_KIND => {
             let tool = interaction
                 .payload
                 .get("tool_name")
@@ -466,10 +462,7 @@ pub fn approval_choice(
 /// Returns whether `kind` is a tool or plan approval, whose answer may run a call or end plan
 /// mode.
 pub fn is_approval_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        TOOL_APPROVAL_KIND | TAINTED_TOOL_APPROVAL_KIND | PLAN_APPROVAL_KIND
-    )
+    matches!(kind, TOOL_APPROVAL_KIND | PLAN_APPROVAL_KIND)
 }
 
 /// Checks that `decision` is one `interaction` takes.

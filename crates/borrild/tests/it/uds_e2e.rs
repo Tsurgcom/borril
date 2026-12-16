@@ -454,7 +454,8 @@ async fn uds_e2e_suspend_zero_ram_evict_and_resume_over_uds() {
             "name": "propose_shift",
             "description": "Shifts study schedule with learner approval",
             "concurrency": "exclusive",
-            "trust": "trusted"
+            "trust": "trusted",
+            "permission": "allow"
         }),
         &mut notes,
     )

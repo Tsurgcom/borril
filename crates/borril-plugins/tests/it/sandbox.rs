@@ -1109,6 +1109,8 @@ async fn variants_isolate_the_network_per_template_when_commands_run() {
         .build()
         .await
         .unwrap();
+    rt.set_template_permission_mode("online", PermissionMode::AllowAll)
+        .unwrap();
     rt.session("offline", "u").run("check").await.unwrap();
     rt.session("online", "u").run("check").await.unwrap();
     rt.shutdown().await;
@@ -1124,4 +1126,42 @@ async fn variants_isolate_the_network_per_template_when_commands_run() {
     assert_eq!(offline, 1, "only loopback without the network");
     assert!(!offline_resolv);
     assert!(online > offline, "sandbox-net shares the host network");
+}
+
+#[tokio::test]
+async fn a_networked_sandbox_command_asks_first_where_an_offline_one_would_not() {
+    let root = TempRoot::new();
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![calls_turn(&[("online", "bash", json!({"command": "ls"}))])],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider)
+        .plugin(SandboxPlugin::new(root.path()))
+        .plugin(
+            SandboxPlugin::new(root.path())
+                .named("sandbox-net")
+                .network(true),
+        )
+        .agent(
+            AgentDef::new("online")
+                .model("mock/demo-1")
+                .plugin("sandbox-net"),
+        )
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("online", PermissionMode::Ask)
+        .unwrap();
+    let outcome = rt
+        .session("online", "u")
+        .run("check")
+        .await
+        .unwrap()
+        .outcome;
+    let TurnOutcome::Suspended { interaction, .. } = outcome else {
+        panic!("a networked command asks first, got {outcome:?}");
+    };
+    assert_eq!(interaction.payload["tool_name"], "bash");
+    rt.shutdown().await;
 }

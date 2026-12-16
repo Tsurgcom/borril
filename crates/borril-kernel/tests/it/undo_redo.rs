@@ -760,65 +760,6 @@ fn undo_discards_an_unapplied_summary_that_saw_the_undone_turns() {
 }
 
 #[test]
-fn undo_never_lowers_taint() {
-    let mut log = Log::new();
-    let mut s = instance(false);
-    text_turn(&mut log, &mut s, "t1", 1_000, json!({}));
-    assert!(!s.tainted);
-    tool_turn(
-        &mut log,
-        &mut s,
-        "t2",
-        2_000,
-        "web_fetch",
-        TrustLevel::UntrustedExternal,
-        None,
-    );
-    assert!(s.tainted);
-    let e = undo(&mut s, 1);
-    log.record(&e);
-    assert!(s.frame.entries().iter().all(|e| !e.metadata.tainted));
-    assert!(s.tainted, "undo must not clear taint");
-    log.step(&mut s, pop(envelope("t3", "q t3", 3_000, json!({}))));
-    assert!(s.active_turn.as_ref().unwrap().tainted);
-
-    let mut rehydrated = instance(false);
-    rehydrated.frame = FrameLog::from_persisted(log.persisted.clone());
-    assert!(rehydrated.frame.last_tainted_seq() > 0);
-    step(
-        &mut rehydrated,
-        pop(envelope("t5", "q t5", 5_000, json!({}))),
-    );
-    assert!(rehydrated.tainted, "a restart after undo keeps the taint");
-}
-
-#[test]
-fn redo_and_edit_never_lower_taint() {
-    let mut log = Log::new();
-    let mut s = instance(false);
-    text_turn(&mut log, &mut s, "t1", 1_000, json!({}));
-    tool_turn(
-        &mut log,
-        &mut s,
-        "t2",
-        2_000,
-        "web_fetch",
-        TrustLevel::UntrustedExternal,
-        None,
-    );
-    undo(&mut s, 1);
-    redo(&mut s);
-    assert!(s.tainted, "redo must not clear taint");
-
-    let env = envelope("e2", "edited", 3_000, json!({}));
-    edit(&mut s, "t2", env.clone(), 0);
-    step(&mut s, pop(env));
-    assert!(s.frame.entries().iter().all(|e| !e.metadata.tainted));
-    assert!(s.tainted, "editing the tainting turn must not clear taint");
-    assert!(s.active_turn.as_ref().unwrap().tainted);
-}
-
-#[test]
 fn undoing_every_turn_keeps_the_frozen_host_truth_baseline() {
     let mut log = Log::new();
     let mut s = instance(false);
@@ -838,6 +779,7 @@ fn undoing_every_turn_keeps_the_frozen_host_truth_baseline() {
 fn undone_side_effects_are_reported_and_profile_writes_stay_visible() {
     let mut log = Log::new();
     let mut s = instance(false);
+    s.permissions.mode = PermissionMode::AllowAll;
     text_turn(&mut log, &mut s, "t1", 1_000, json!({}));
     let patch = ProfilePatch::Upsert {
         slot: "goals".into(),

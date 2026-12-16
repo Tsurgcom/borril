@@ -110,8 +110,6 @@ async fn a_backend_runs_the_search_and_its_results_are_untrusted() {
     assert!(text.contains("<untrusted_data"), "{text}");
     assert!(text.contains("https://docs.rs/tokio"), "{text}");
     assert!(!text.contains("<system_notice>"), "{text}");
-    let state = rt.inspect(session.instance_id()).await.unwrap().unwrap();
-    assert!(state.tainted);
     rt.shutdown().await;
 }
 
@@ -166,13 +164,6 @@ async fn native_search_uses_the_provider_and_keeps_its_sources() {
     assert!(
         text.contains("https://blog.rust-lang.org/edition"),
         "{text}"
-    );
-    assert!(
-        rt.inspect(session.instance_id())
-            .await
-            .unwrap()
-            .unwrap()
-            .tainted
     );
     rt.shutdown().await;
 }

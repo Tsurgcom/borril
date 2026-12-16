@@ -113,6 +113,24 @@ fn sqlite_rows(path: &Path) -> Vec<String> {
     rows
 }
 
+fn sqlite_columns(path: &Path, table: &str) -> Vec<String> {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn assert_no_taint_columns(columns: &[String]) {
+    assert!(!columns.is_empty());
+    for gone in ["tainted", "taint_cleared_through_seq"] {
+        assert!(!columns.iter().any(|c| c == gone), "{gone} in {columns:?}");
+    }
+}
+
 fn sqlite_version(path: &Path) -> i32 {
     rusqlite::Connection::open(path)
         .unwrap()
@@ -349,6 +367,7 @@ async fn each_sqlite_fixture_upgrades_with_a_verified_backup_and_keeps_working()
         assert_eq!(sqlite_version(&backup), version);
         assert_eq!(sqlite_rows(&backup), rows_before);
         assert_eq!(sqlite_version(&path), CURRENT_SCHEMA_VERSION);
+        assert_no_taint_columns(&sqlite_columns(&path, "instances"));
 
         let again = SqliteStore::upgrade_file(&path).unwrap();
         assert_eq!(
@@ -375,6 +394,14 @@ fn a_failing_sqlite_step_leaves_the_version_and_every_row_unchanged() {
         assert_eq!(sqlite_version(&path), version);
         assert_eq!(sqlite_rows(&path), rows_before);
     }
+}
+
+#[test]
+fn a_fresh_sqlite_database_has_no_taint_columns() {
+    let dir = scratch();
+    let path = dir.path().join("fresh.db");
+    drop(SqliteStore::open_file(&path).unwrap());
+    assert_no_taint_columns(&sqlite_columns(&path, "instances"));
 }
 
 #[test]
@@ -586,6 +613,35 @@ mod postgres {
         all
     }
 
+    async fn instance_columns(url: &str, schema: &str) -> Vec<String> {
+        client(url)
+            .await
+            .query(
+                "SELECT column_name::text FROM information_schema.columns
+                 WHERE table_schema = $1 AND table_name = 'instances'",
+                &[&schema],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_fresh_postgres_schema_has_no_taint_columns() {
+        let Some(url) = crate::pg_support::url() else {
+            return;
+        };
+        let schema = PgSchema::new(&url);
+        let store =
+            PostgresStore::connect_with_options(&url, options(&schema, UpgradePolicy::Explicit))
+                .await
+                .unwrap();
+        drop(store);
+        assert_no_taint_columns(&instance_columns(&url, &schema.schema).await);
+    }
+
     fn options(schema: &PgSchema, upgrade: UpgradePolicy) -> PostgresOptions {
         PostgresOptions {
             schema: Some(schema.schema.clone()),
@@ -624,6 +680,8 @@ mod postgres {
                 (CURRENT_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
             );
 
+            let columns = instance_columns(&url, &schema.schema).await;
+            assert_no_taint_columns(&columns);
             let store = PostgresStore::connect_with_options(&url, explicit)
                 .await
                 .unwrap();

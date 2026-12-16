@@ -148,7 +148,6 @@ fn pending(outcome: &TurnOutcome) -> PendingInteraction {
 }
 
 struct Agent {
-    rt: BorrilRuntime,
     provider: Arc<ScriptedProvider>,
     session: borril_runtime::Session,
 }
@@ -172,21 +171,7 @@ async fn agent(
     rt.set_template_permission_mode("reader", mode).unwrap();
     rt.set_developer_permission_rules(developer_rules.iter().map(|r| r.parse().unwrap()).collect());
     let session = rt.session("reader", "ada");
-    Agent {
-        rt,
-        provider,
-        session,
-    }
-}
-
-async fn tainted(agent: &Agent) -> bool {
-    agent
-        .rt
-        .inspect(agent.session.instance_id())
-        .await
-        .unwrap()
-        .unwrap()
-        .tainted
+    Agent { provider, session }
 }
 
 #[tokio::test]
@@ -233,7 +218,6 @@ async fn a_private_address_asks_even_in_allow_all_and_runs_once_approved() {
     );
     assert_eq!(raw.matches("</untrusted_data>").count(), 1, "{raw}");
     assert!(!raw.contains("<system_notice>"), "{raw}");
-    assert!(tainted(&a).await);
 }
 
 #[tokio::test]

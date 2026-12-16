@@ -276,7 +276,7 @@ pub struct TurnArgs {
             exits 3 as with --json. A run that fails before its turn prints \
             {\"type\":\"error\",\"message\":...} instead, with the usual exit status.\n\n\
             Example:\n\
-            {\"type\":\"start\",\"agent\":\"coder\",\"user\":\"ada\",\"model\":\"anthropic/claude-sonnet-4-5\",\"protocol_version\":\"0.14\",\"borril_version\":\"0.2.0\"}\n\
+            {\"type\":\"start\",\"agent\":\"coder\",\"user\":\"ada\",\"model\":\"anthropic/claude-sonnet-4-5\",\"protocol_version\":\"0.15\",\"borril_version\":\"0.2.0\"}\n\
             {\"type\":\"event\",\"event\":{\"type\":\"turn_started\",\"turn_id\":\"t1\",\"port_id\":\"chat\"}}\n\
             {\"type\":\"event\",\"event\":{\"type\":\"message_delta\",\"turn_id\":\"t1\",\"item_id\":\"m1\",\"stream_gen\":0,\"delta\":\"Hel\"}}\n\
             {\"type\":\"event\",\"event\":{\"type\":\"tool_call_started\",\"turn_id\":\"t1\",\"item_id\":\"tool_c1\",\"call_id\":\"c1\",\"tool_name\":\"read\",\"args\":{\"path\":\"a.txt\"}}}\n\

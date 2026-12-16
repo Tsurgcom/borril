@@ -233,6 +233,11 @@ ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS trusted BOOLEAN NOT NULL DEFAULT 
 ALTER TABLE instances ADD COLUMN IF NOT EXISTS model_override TEXT;
 "#;
 
+const SCHEMA_V19: &str = r#"
+ALTER TABLE instances DROP COLUMN IF EXISTS tainted;
+ALTER TABLE instances DROP COLUMN IF EXISTS taint_cleared_through_seq;
+"#;
+
 pub(super) enum Migration<'a> {
     NewOnly,
     Upgrade { injected_step: Option<&'a str> },
@@ -356,6 +361,28 @@ pub(super) async fn migrate(
     }
     if current < 18 {
         tx.batch_execute(SCHEMA_V18).await.map_err(map_pg_err)?;
+    }
+    if current < 19 {
+        tx.batch_execute(SCHEMA_V19).await.map_err(map_pg_err)?;
+        let suspended = tx
+            .query(
+                "SELECT instance_id, suspended_state_json FROM instances
+                 WHERE suspended_state_json IS NOT NULL",
+                &[],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        for row in suspended {
+            let instance_id: &str = row.get(0);
+            if let Some(rewritten) = crate::store::upgrade::suspension_without_taint(row.get(1))? {
+                tx.execute(
+                    "UPDATE instances SET suspended_state_json = $2 WHERE instance_id = $1",
+                    &[&instance_id, &rewritten],
+                )
+                .await
+                .map_err(map_pg_err)?;
+            }
+        }
     }
     if let Some(step) = injected_step
         && current < SCHEMA_VERSION

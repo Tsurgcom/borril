@@ -533,36 +533,6 @@ impl RuntimeInner {
             .insert(tool_name, identity);
     }
 
-    pub(crate) async fn is_parent_tainted(&self, parent_ctx: &ActorContext) -> bool {
-        let parent_key = parent_ctx.instance_id.canonical();
-        {
-            let map = self.residents.read().await;
-            if let Some(entry) = map.get(&parent_key)
-                && entry
-                    .live_turn
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .is_some_and(|t| t.tainted)
-            {
-                return true;
-            }
-        }
-        {
-            let guard = self
-                .active_subagents
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if guard
-                .get(&parent_key)
-                .is_some_and(|e| e.tainted.load(Ordering::SeqCst))
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     pub(crate) fn fanout_semaphore_for(&self, root_instance_id: &InstanceId) -> Arc<Semaphore> {
         let cap = self
             .config_snapshot()
@@ -720,48 +690,14 @@ impl RuntimeInner {
         target: InstanceId,
         port_id: String,
         payload: Value,
-        tainted: bool,
     ) {
         if self.is_shutting_down() {
             return;
         }
         let rt = self.clone();
         self.tasks.spawn(async move {
-            let _ = rt
-                .send_bus_message(&from, &target, port_id, payload, tainted)
-                .await;
+            let _ = rt.send_bus_message(&from, &target, port_id, payload).await;
         });
-    }
-
-    pub(crate) async fn is_instance_tainted(&self, id: &InstanceId) -> Result<bool, RuntimeError> {
-        let key = id.canonical();
-        {
-            let map = self.residents.read().await;
-            if let Some(entry) = map.get(&key)
-                && entry
-                    .live_turn
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .is_some_and(|t| t.tainted)
-            {
-                return Ok(true);
-            }
-        }
-        if self
-            .active_subagents
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .is_some_and(|e| e.tainted.load(Ordering::SeqCst))
-        {
-            return Ok(true);
-        }
-        Ok(self
-            .store
-            .inspect_instance(id)
-            .await?
-            .is_some_and(|inspection| inspection.tainted))
     }
 
     pub(crate) fn send_bus_message<'a>(
@@ -770,7 +706,6 @@ impl RuntimeInner {
         target: &'a InstanceId,
         port_id: impl Into<String>,
         payload: Value,
-        tainted: bool,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<String, RuntimeError>> + Send + 'a>,
     > {
@@ -789,11 +724,7 @@ impl RuntimeInner {
                 host_truth: None,
                 timestamp_ms: now_epoch_ms(),
                 preamble: Vec::new(),
-                provenance: borril_kernel::Provenance {
-                    wake: false,
-                    tainted,
-                    by: None,
-                },
+                provenance: borril_kernel::Provenance::default(),
             };
             let enq = self.enqueue_admitted(target, &env, None).await?;
             let is_res = self
@@ -1019,7 +950,6 @@ impl RuntimeInner {
         };
 
         self.reseed_secrets(instance_id, instance_id).await;
-        let initially_tainted = hydrated.tainted;
         let last_active_at_ms = hydrated.last_active_at_ms;
         let timezone = Arc::new(StdMutex::new(hydrated.timezone.clone()));
         let permission_mode = Arc::new(StdMutex::new(hydrated.permission_mode));
@@ -1104,7 +1034,6 @@ impl RuntimeInner {
             let _stopped_on_exit = stopped_on_exit;
             run_instance_actor(
                 state,
-                initially_tainted,
                 last_active_at_ms,
                 handles,
                 residency_gate,
@@ -2638,9 +2567,8 @@ impl BorrilRuntime {
         port_id: impl Into<String>,
         payload: Value,
     ) -> Result<String, RuntimeError> {
-        let tainted = self.inner.is_instance_tainted(from).await?;
         self.inner
-            .send_bus_message(from, target, port_id, payload, tainted)
+            .send_bus_message(from, target, port_id, payload)
             .await
     }
 
@@ -3067,8 +2995,7 @@ impl BorrilRuntime {
     /// The turns stay stored and hidden: the model no longer sees them, history leaves them
     /// out, and export marks them. Side effects they had stay, such as tools that ran, profile
     /// and memory writes, schedules and subagents. The report lists the tool calls and profile
-    /// writes so a UI can warn about them. Taint is never lowered. Subscribers get
-    /// `TurnsUndone`. [`redo`](Self::redo) brings the turns back until the next message.
+    /// writes so a UI can warn about them. Subscribers get `TurnsUndone`. [`redo`](Self::redo) brings the turns back until the next message.
     ///
     /// # Errors
     ///
@@ -3106,8 +3033,8 @@ impl BorrilRuntime {
     ///
     /// Hides the turn of `replaces_turn_id` and every turn after it, then runs `payload` as a
     /// new turn. The two happen in one write, so a crash or a concurrent message never leaves
-    /// one without the other. The hidden turns cannot be redone. Side effects and taint are
-    /// kept as with [`undo`](Self::undo).
+    /// one without the other. The hidden turns cannot be redone. Side effects are kept as
+    /// with [`undo`](Self::undo).
     ///
     /// # Errors
     ///

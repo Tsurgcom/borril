@@ -19,11 +19,10 @@ use tokio_postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
 
 use self::conn::{Pool, map_pg_err};
 use super::sqlite::{
-    INSTANCE_DATA_TABLES, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, SUBAGENT_TAINT,
-    SubagentRow, cap_from_sql, cap_to_sql, event_turn_id, interrupted_tool_outcome,
-    model_override_text, next_interval_fire, parse_model_override, parse_permission_mode,
-    parse_schedule_row, parse_subagent_row, permission_mode_text, resolve_mailbox_turn_id,
-    split_canonical,
+    INSTANCE_DATA_TABLES, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, SubagentRow,
+    cap_from_sql, cap_to_sql, event_turn_id, interrupted_tool_outcome, model_override_text,
+    next_interval_fire, parse_model_override, parse_permission_mode, parse_schedule_row,
+    parse_subagent_row, permission_mode_text, resolve_mailbox_turn_id, split_canonical,
 };
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
@@ -34,7 +33,7 @@ use crate::store::{
     SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 18;
+pub(super) const SCHEMA_VERSION: i32 = 19;
 
 const EVENT_LOG_LOCK: i32 = 0x426f_7201;
 const SCHEDULE_LIMIT_LOCK: i32 = 0x426f_7202;
@@ -483,7 +482,6 @@ fn subagent_from_row(row: &Row) -> Result<SubagentRecord, StoreError> {
             runs: clamp_u32(row.get(17)),
             created_at_ms: u64_of(row.get(18)),
             updated_at_ms: u64_of(row.get(19)),
-            tainted: row.get::<_, i64>(20) != 0,
         },
         row.get(8),
         row.get(10),
@@ -555,9 +553,7 @@ async fn load_subagent<C: GenericClient>(
 ) -> Result<Option<SubagentRecord>, StoreError> {
     client
         .query_opt(
-            &format!(
-                "SELECT {SUBAGENT_COLUMNS}, {SUBAGENT_TAINT} FROM subagents WHERE subagent_id = $1"
-            ),
+            &format!("SELECT {SUBAGENT_COLUMNS} FROM subagents WHERE subagent_id = $1"),
             &[&subagent_id],
         )
         .await
@@ -770,13 +766,11 @@ async fn insert_frame_rows(
     entries: &[FrameEntry],
     now_ms: u64,
     history_version: &mut u64,
-) -> Result<(u64, bool), StoreError> {
+) -> Result<u64, StoreError> {
     let mut max_seq = 0u64;
-    let mut any_tainted = false;
     let mut rows: BTreeMap<u64, (&str, String, String)> = BTreeMap::new();
     let mut tool_turns: Vec<String> = Vec::new();
     for entry in entries {
-        any_tainted |= entry.metadata.tainted;
         rows.insert(
             entry.seq,
             (
@@ -792,7 +786,7 @@ async fn insert_frame_rows(
         *history_version += 1;
     }
     if rows.is_empty() {
-        return Ok((max_seq, any_tainted));
+        return Ok(max_seq);
     }
     let mut seqs = Vec::with_capacity(rows.len());
     let mut turn_ids = Vec::with_capacity(rows.len());
@@ -837,7 +831,7 @@ async fn insert_frame_rows(
         .await
         .map_err(map_pg_err)?;
     }
-    Ok((max_seq, any_tainted))
+    Ok(max_seq)
 }
 
 async fn reconcile_queued_tool_intents(
@@ -1087,7 +1081,7 @@ async fn query_instance_metrics<C: GenericClient>(
 const INSPECTION_COLUMNS: &str = "instance_id, template_id, lifecycle, fence, history_version,
      checkpoint_seq, compaction_summary, core_profile_json, suspended_state_json,
      last_active_at_ms, next_event_seq, idle_compaction_due_at_ms,
-     idle_compaction_cache_expires_at_ms, tainted, permission_mode, model_override";
+     idle_compaction_cache_expires_at_ms, permission_mode, model_override";
 
 async fn load_inspection_for_row<C: GenericClient>(
     client: &C,
@@ -1145,13 +1139,12 @@ async fn load_inspection_for_row<C: GenericClient>(
         last_model_call_at_ms: last_call.map(|(_, at)| at),
         prompt_cache_expires_at_ms: None,
         context: None,
-        tainted: row.get::<_, i64>(13) != 0,
         permission_mode: row
-            .get::<_, Option<&str>>(14)
+            .get::<_, Option<&str>>(13)
             .and_then(parse_permission_mode),
         awaiting_judge,
         model_override: row
-            .get::<_, Option<&str>>(15)
+            .get::<_, Option<&str>>(14)
             .and_then(parse_model_override),
         model: None,
         instance_id: id_str,
@@ -1283,9 +1276,9 @@ impl BorrilStore for PostgresStore {
             .query_one(
                 "SELECT template_id, fence, history_version, checkpoint_seq, compaction_summary,
                         host_truth_baseline, core_profile_json, suspended_state_json,
-                        tainted, core_profile_baseline_json, thinking_floor_seq,
+                        core_profile_baseline_json, thinking_floor_seq,
                         last_active_at_ms, timezone, last_message_at_ms, permission_mode,
-                        taint_cleared_through_seq, model_override
+                        model_override
                  FROM instances WHERE instance_id = $1",
                 &[&id_str],
             )
@@ -1318,21 +1311,19 @@ impl BorrilStore for PostgresStore {
                 .get::<_, Option<&str>>(7)
                 .map(serde_json::from_str)
                 .transpose()?,
-            tainted: row.get::<_, i64>(8) != 0,
             core_profile_baseline: row
-                .get::<_, Option<&str>>(9)
+                .get::<_, Option<&str>>(8)
                 .map(serde_json::from_str)
                 .transpose()?,
-            thinking_floor_seq: u64_of(row.get(10)),
-            last_active_at_ms: Some(u64_of(row.get(11))),
-            timezone: row.get(12),
-            last_message_at_ms: row.get::<_, Option<i64>>(13).map(u64_of),
+            thinking_floor_seq: u64_of(row.get(9)),
+            last_active_at_ms: Some(u64_of(row.get(10))),
+            timezone: row.get(11),
+            last_message_at_ms: row.get::<_, Option<i64>>(12).map(u64_of),
             permission_mode: row
-                .get::<_, Option<&str>>(14)
+                .get::<_, Option<&str>>(13)
                 .and_then(parse_permission_mode),
-            taint_cleared_through_seq: u64_of(row.get(15)),
             model_override: row
-                .get::<_, Option<&str>>(16)
+                .get::<_, Option<&str>>(14)
                 .and_then(parse_model_override),
             frame_entries,
         })
@@ -1465,7 +1456,7 @@ impl BorrilStore for PostgresStore {
         let tx = client.transaction().await.map_err(map_pg_err)?;
         let (mut next_event_seq, mut history_version) =
             verify_active_fence(&tx, &id_str, expected_fence).await?;
-        let (max_seq, any_tainted) =
+        let max_seq =
             insert_frame_rows(&tx, &id_str, entries, now_ms, &mut history_version).await?;
         insert_outbox_events(&tx, &id_str, &mut next_event_seq, events, now_ms).await?;
         tx.execute(
@@ -1479,12 +1470,11 @@ impl BorrilStore for PostgresStore {
                          THEN host_truth_baseline ELSE $5::text END,
                      last_active_at_ms = $6,
                      updated_at_ms = $6,
-                     tainted = GREATEST(tainted, $8),
-                     last_message_at_ms = CASE WHEN $9::bigint IS NULL THEN last_message_at_ms
-                         ELSE GREATEST(COALESCE(last_message_at_ms, 0), $9::bigint) END,
+                     last_message_at_ms = CASE WHEN $8::bigint IS NULL THEN last_message_at_ms
+                         ELSE GREATEST(COALESCE(last_message_at_ms, 0), $8::bigint) END,
                      {}
                  WHERE instance_id = $1 AND fence = $7 AND lifecycle = 'active'",
-                lease_extension_sql(10, 11)
+                lease_extension_sql(9, 10)
             ),
             &[
                 &id_str,
@@ -1494,7 +1484,6 @@ impl BorrilStore for PostgresStore {
                 &baseline_json,
                 &(now_ms as i64),
                 &(expected_fence as i64),
-                &i64::from(any_tainted),
                 &last_message_at_ms,
                 &lease,
                 &renew_below,
@@ -1537,7 +1526,7 @@ impl BorrilStore for PostgresStore {
                 pending,
             });
         }
-        let (max_seq, _) =
+        let max_seq =
             insert_frame_rows(&tx, &id_str, entries, now_ms, &mut history_version).await?;
         insert_outbox_events(
             &tx,
@@ -1674,27 +1663,6 @@ impl BorrilStore for PostgresStore {
                 &(now_ms as i64),
                 &(expected_fence as i64),
             ],
-        )
-        .await
-        .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)
-    }
-
-    async fn clear_instance_taint_fenced(
-        &self,
-        instance_id: &InstanceId,
-        expected_fence: u64,
-        now_ms: u64,
-    ) -> Result<(), StoreError> {
-        let id_str = instance_id.canonical();
-        let mut client = self.pool.get().await?;
-        let tx = client.transaction().await.map_err(map_pg_err)?;
-        verify_active_fence(&tx, &id_str, expected_fence).await?;
-        tx.execute(
-            "UPDATE instances
-             SET tainted = 0, taint_cleared_through_seq = next_frame_seq - 1, updated_at_ms = $2
-             WHERE instance_id = $1 AND fence = $3 AND lifecycle = 'active'",
-            &[&id_str, &(now_ms as i64), &(expected_fence as i64)],
         )
         .await
         .map_err(map_pg_err)?;
@@ -2533,32 +2501,6 @@ impl BorrilStore for PostgresStore {
                 )
             })
             .collect())
-    }
-
-    async fn set_instance_tainted_fenced(
-        &self,
-        instance_id: &InstanceId,
-        expected_fence: u64,
-        tainted: bool,
-        now_ms: u64,
-    ) -> Result<(), StoreError> {
-        let id_str = instance_id.canonical();
-        let mut client = self.pool.get().await?;
-        let tx = client.transaction().await.map_err(map_pg_err)?;
-        verify_active_fence(&tx, &id_str, expected_fence).await?;
-        tx.execute(
-            "UPDATE instances SET tainted = $2, updated_at_ms = $3
-             WHERE instance_id = $1 AND fence = $4 AND lifecycle = 'active'",
-            &[
-                &id_str,
-                &i64::from(tainted),
-                &(now_ms as i64),
-                &(expected_fence as i64),
-            ],
-        )
-        .await
-        .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)
     }
 
     async fn arm_idle_compaction_fenced(
@@ -3454,9 +3396,9 @@ impl BorrilStore for PostgresStore {
             "INSERT INTO instances
              (instance_id, template_id, lifecycle, fence, history_version, checkpoint_seq,
               compaction_summary, next_frame_seq, next_event_seq, host_truth_baseline,
-              core_profile_json, core_profile_baseline_json, thinking_floor_seq, tainted,
+              core_profile_json, core_profile_baseline_json, thinking_floor_seq,
               last_active_at_ms, updated_at_ms)
-             VALUES ($1, $2, 'hibernated', 0, $3, $4, $5, $6, 1, $7, $8, $9, $10, $11, $12, $12)",
+             VALUES ($1, $2, 'hibernated', 0, $3, $4, $5, $6, 1, $7, $8, $9, $10, $11, $11)",
             &[
                 &id_str,
                 &record.template_id,
@@ -3468,7 +3410,6 @@ impl BorrilStore for PostgresStore {
                 &serde_json::to_string(&seed.core_profile)?,
                 &profile_baseline,
                 &(seed.thinking_floor_seq as i64),
-                &i64::from(seed.tainted),
                 &(record.created_at_ms as i64),
             ],
         )

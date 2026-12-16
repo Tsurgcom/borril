@@ -17,6 +17,7 @@ from borril import (
     GateResult,
     ModelPolicy,
     ModelRef,
+    Permission,
     Port,
     ProviderSpec,
     ReasoningEffort,
@@ -379,7 +380,11 @@ class TestBorrilPythonSdkE2E(unittest.IsolatedAsyncioTestCase):
 
             applied_shifts: list[int] = []
 
-            @borril.tool(concurrency=Concurrency.EXCLUSIVE, trust=Trust.TRUSTED)
+            @borril.tool(
+                concurrency=Concurrency.EXCLUSIVE,
+                trust=Trust.TRUSTED,
+                permission=Permission.ALLOW,
+            )
             async def propose_plan_change(
                 ctx: ToolContext, shift_weeks: int, reason: str
             ):

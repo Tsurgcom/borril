@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use borril_kernel::{ConcurrencyClass, ToolExecutionOutcome, ToolSpec, TrustLevel};
+use borril_kernel::{ConcurrencyClass, Permission, ToolExecutionOutcome, ToolSpec, TrustLevel};
 use borril_runtime::{ActorContext, Plugin, PluginRegistrar, ToolHandler};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -471,7 +471,7 @@ impl Plugin for WasmPlugin {
                 trust: TrustLevel::Trusted,
                 deferred: false,
             };
-            plugin.raw_tool(
+            plugin.raw_tool_with_permission(
                 spec,
                 Arc::new(WasmToolHandler {
                     compiled: self.compiled.clone(),
@@ -479,6 +479,7 @@ impl Plugin for WasmPlugin {
                     permits: permits.clone(),
                     tool: tool.name.clone(),
                 }),
+                Permission::Allow,
             );
         }
         plugin.instructions(self.compiled.manifest.instructions.clone());

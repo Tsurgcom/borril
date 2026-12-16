@@ -514,7 +514,6 @@ impl HeadMoveSnapshot {
     }
 }
 
-pub(crate) type ClearTaintReply = Arc<StdMutex<Option<oneshot::Sender<Result<(), StoreError>>>>>;
 pub(crate) type CompactReply =
     Arc<StdMutex<Option<oneshot::Sender<Result<CompactionReport, String>>>>>;
 
@@ -576,10 +575,6 @@ pub enum ActorCommand {
     },
     SnapshotForWarmFork {
         reply: oneshot::Sender<WarmForkSnapshot>,
-        _residency_guard: OwnedRwLockReadGuard<()>,
-    },
-    ClearTaint {
-        reply: ClearTaintReply,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
     SwitchModel {
@@ -792,7 +787,6 @@ pub(crate) const PERMISSION_CHANGED: &str =
 pub(crate) fn recheck_permissions(
     settings: &PermissionSettings,
     calls: Vec<borril_kernel::ExecutableToolCall>,
-    tainted: bool,
 ) -> (
     Vec<borril_kernel::ExecutableToolCall>,
     Vec<(String, String)>,
@@ -806,8 +800,7 @@ pub(crate) fn recheck_permissions(
             settings,
             &call.tool_name,
             &call.args,
-            call.concurrency.is_mutating(),
-            tainted,
+            settings.tools.contains_key(&call.tool_name) && call.concurrency.is_mutating(),
             call.approved,
         );
         match decision {
@@ -1060,7 +1053,6 @@ pub fn build_instance_state(
     }
     state.frame = FrameLog::from_persisted(hydrated.frame_entries);
     state.last_message_at_ms = hydrated.last_message_at_ms;
-    state.taint_cleared_through_seq = hydrated.taint_cleared_through_seq;
     state
 }
 
@@ -1265,7 +1257,6 @@ struct ActorExecutionState {
     turn_started_ms: Option<u64>,
     yield_continuations: u8,
     auto_recall_in_flight: bool,
-    instance_tainted: bool,
     pending_mailbox_item: Option<crate::store::QueuedMailboxItem>,
     pending_user_message: Option<AgentEvent>,
     pending_commands: std::collections::VecDeque<ActorCommand>,
@@ -1278,7 +1269,7 @@ struct ActorExecutionState {
 }
 
 impl ActorExecutionState {
-    fn new(initially_tainted: bool) -> Self {
+    fn new() -> Self {
         Self {
             active_stream: None,
             active_tool_cancel: None,
@@ -1300,7 +1291,6 @@ impl ActorExecutionState {
             yield_continuations: 0,
             auto_recall_in_flight: false,
             turn_spent_before_microdollars: 0,
-            instance_tainted: initially_tainted,
             pending_mailbox_item: None,
             pending_user_message: None,
             pending_commands: std::collections::VecDeque::new(),
@@ -1372,7 +1362,6 @@ impl ActorExecutionState {
 
 pub async fn run_instance_actor(
     state: InstanceState,
-    initially_tainted: bool,
     last_active_at_ms: Option<u64>,
     handles: ActorHandles,
     residency_gate: Arc<RwLock<()>>,
@@ -1399,7 +1388,6 @@ pub async fn run_instance_actor(
 
     let res = AssertUnwindSafe(run_instance_actor_inner(
         state,
-        initially_tainted,
         last_active_at_ms,
         handles,
         residency_gate,
@@ -1423,7 +1411,6 @@ pub async fn run_instance_actor(
 #[allow(clippy::too_many_arguments)]
 async fn run_instance_actor_inner(
     mut state: InstanceState,
-    initially_tainted: bool,
     last_active_at_ms: Option<u64>,
     handles: ActorHandles,
     residency_gate: Arc<RwLock<()>>,
@@ -1433,10 +1420,7 @@ async fn run_instance_actor_inner(
 ) {
     let (internal_tx, mut internal_rx) = mpsc::channel::<ActorInternalEvent>(64);
     let (kernel_bridge_tx, mut kernel_bridge_rx) = mpsc::channel::<KernelEvent>(64);
-    let mut exec = ActorExecutionState::new(
-        initially_tainted || state.tainted || state.frame_holds_uncleared_taint(),
-    );
-    state.tainted = exec.instance_tainted;
+    let mut exec = ActorExecutionState::new();
     if state
         .suspended
         .as_ref()
@@ -2007,29 +1991,8 @@ async fn run_instance_actor_inner(
             continue;
         };
 
-        let is_new_turn_event = matches!(
-            event,
-            KernelEvent::MailboxPop { .. } | KernelEvent::HostResume { .. }
-        );
         refresh_tool_policies(&mut state, &handles, &mut exec).await;
         let effects = borril_kernel::step(&mut state, event);
-
-        if is_new_turn_event && exec.instance_tainted {
-            state.tainted = true;
-            if let Some(turn) = state.active_turn.as_mut() {
-                turn.tainted = true;
-            }
-        }
-        if (state.tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted))
-            && !exec.instance_tainted
-        {
-            exec.instance_tainted = true;
-            state.tainted = true;
-            let _ = handles
-                .store
-                .set_instance_tainted_fenced(&state.id, state.fence, true, now_epoch_ms())
-                .await;
-        }
 
         sync_live_turn(&state, &handles.live_turn, exec.turn_started_ms);
         if drive_effects(
@@ -2221,11 +2184,6 @@ async fn start_mailbox_turn(
             ),
         },
     );
-    if exec.instance_tainted
-        && let Some(turn) = state.active_turn.as_mut()
-    {
-        turn.tainted = true;
-    }
     sync_live_turn(state, &handles.live_turn, exec.turn_started_ms);
     drive_effects(
         state,
@@ -2636,11 +2594,6 @@ async fn handle_actor_command(
                     now_ms: now_epoch_ms(),
                 },
             );
-            if exec.instance_tainted
-                && let Some(turn) = state.active_turn.as_mut()
-            {
-                turn.tainted = true;
-            }
             sync_live_turn(state, &handles.live_turn, exec.turn_started_ms);
             drive_effects(
                 state,
@@ -2894,21 +2847,6 @@ async fn handle_actor_command(
             }
             false
         }
-        ActorCommand::ClearTaint { reply, .. } => {
-            let result = handles
-                .store
-                .clear_instance_taint_fenced(&state.id, state.fence, now_epoch_ms())
-                .await;
-            if result.is_ok() {
-                state.clear_taint();
-                exec.instance_tainted = false;
-                sync_live_turn(state, &handles.live_turn, exec.turn_started_ms);
-            }
-            if let Some(sender) = reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = sender.send(result);
-            }
-            false
-        }
         ActorCommand::SwitchModel {
             choice,
             provider,
@@ -2963,8 +2901,6 @@ async fn handle_actor_command(
                 thinking_floor_seq: state.thinking_floor_seq,
                 template: handles.template.spec.clone(),
                 prompt_cache_key: state.id.canonical(),
-                tainted: exec.instance_tainted
-                    || state.active_turn.as_ref().is_some_and(|t| t.tainted),
             });
             false
         }
@@ -3218,7 +3154,6 @@ fn sync_live_turn(
         step_index: t.step_index,
         model_retries: t.model_retries,
         gate_retries: t.gate_retries,
-        tainted: t.tainted,
         usage: t.usage,
         started_at_ms: started_at_ms.unwrap_or_else(now_epoch_ms),
         spend: crate::store::TurnSpend::of(&state.tree_budget),
@@ -3249,9 +3184,6 @@ async fn drive_effects(
 
         match effect {
             Effect::PersistFrameAppend { fence, entries } => {
-                if entries.iter().any(|e| e.metadata.tainted) {
-                    exec.instance_tainted = true;
-                }
                 let res = retry_store_op(|| {
                     handles.store.append_frame_fenced(
                         &state.id,
@@ -3519,13 +3451,6 @@ async fn drive_effects(
                 ..
             } => {
                 let now = now_epoch_ms();
-                let turn_tainted = exec.instance_tainted
-                    || state
-                        .active_turn
-                        .as_ref()
-                        .map(|t| t.tainted)
-                        .unwrap_or(false)
-                    || state.frame_holds_uncleared_taint();
                 let turn_port_id = state
                     .active_turn
                     .as_ref()
@@ -3534,7 +3459,6 @@ async fn drive_effects(
                     .unwrap_or_default();
                 let should_spawn_review = state.template.background_review
                     && !state.is_child_subagent
-                    && !turn_tainted
                     && matches!(outcome, TurnOutcome::Completed { .. });
 
                 let res = retry_store_op(|| {
@@ -3573,7 +3497,8 @@ async fn drive_effects(
                                 turn_id.clone(),
                                 turn_port_id,
                                 review_cancel,
-                            );
+                            )
+                            .await;
                         }
                         run_after_turn_hook(handles, &state.id, &turn_id, &outcome).await;
                         KernelEvent::TurnCommitted {
@@ -4081,8 +4006,6 @@ async fn drive_effects(
                     .as_ref()
                     .map(|t| t.step_index)
                     .unwrap_or(0);
-                let turn_tainted =
-                    exec.instance_tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
 
                 let (dynamic_tools, policies) = step_tools(state, handles, exec).await;
                 let cfg = handles.config_snapshot();
@@ -4118,7 +4041,7 @@ async fn drive_effects(
                     speculative_reads: exec.speculative_reads.clone(),
                     speculative_cancel: exec.speculative_cancel.clone(),
                     speculative_dedup: exec.speculative_dedup.clone(),
-                    speculative_enabled: cfg.speculative_execution && !turn_tainted,
+                    speculative_enabled: cfg.speculative_execution,
                     speculative_safe_tools: policies.speculative_safe.clone(),
                     tool_permissions: policies.permissions.clone(),
                     scrub_tags: cfg.scrub_tags,
@@ -4247,9 +4170,7 @@ async fn drive_effects(
                 };
                 let (registry, policies) = step_tools(state, handles, exec).await;
                 let calls = tighten_calls(calls, &policies);
-                let tainted =
-                    exec.instance_tainted || state.active_turn.as_ref().is_some_and(|t| t.tainted);
-                let (calls, refused) = recheck_permissions(&state.permissions, calls, tainted);
+                let (calls, refused) = recheck_permissions(&state.permissions, calls);
                 refuse_calls(batch_id, refused, kernel_bridge_tx.clone());
                 let batch_opts = tool_batch_options(
                     &handles.config_snapshot(),
@@ -4377,12 +4298,9 @@ async fn drive_effects(
                 port_id,
                 payload,
             } => {
-                let tainted = exec.instance_tainted
-                    || state.tainted
-                    || state.active_turn.as_ref().is_some_and(|t| t.tainted);
                 if let Some(rt) = handles.runtime.upgrade() {
                     let from = state.id.clone();
-                    rt.spawn_tracked_bus_send(from, target, port_id, payload, tainted);
+                    rt.spawn_tracked_bus_send(from, target, port_id, payload);
                 } else {
                     let env = borril_kernel::Envelope {
                         turn_id: format!("bus_{}", uuid::Uuid::new_v4().simple()),
@@ -4393,11 +4311,7 @@ async fn drive_effects(
                         host_truth: None,
                         timestamp_ms: now_epoch_ms(),
                         preamble: Vec::new(),
-                        provenance: borril_kernel::Provenance {
-                            wake: false,
-                            tainted,
-                            by: None,
-                        },
+                        provenance: borril_kernel::Provenance::default(),
                     };
                     let _ = handles.store.enqueue_mailbox(&target, &env, None).await;
                 }
@@ -4627,7 +4541,7 @@ impl SpeculativeBatch {
     fn still_safe(&self, call: &borril_kernel::ExecutableToolCall) -> bool {
         call.concurrency.is_speculatively_pipelineable()
             && self.policies.speculative_safe.contains(&call.tool_name)
-            && self.policies.permission(&call.tool_name) == Permission::Allow
+            && self.policies.permission(&call.tool_name) != Permission::Ask
     }
 }
 
@@ -5275,13 +5189,10 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                             .await;
                     }
                     let has_hooks = hooks.snapshot().await.is_some();
-                    let policy = tool_permissions
-                        .get(&name)
-                        .copied()
-                        .unwrap_or(Permission::Allow);
+                    let policy = tool_permissions.get(&name).copied().unwrap_or_default();
                     if speculative_enabled
                         && !has_hooks
-                        && policy == Permission::Allow
+                        && policy != Permission::Ask
                         && name != "spawn_subagent"
                         && speculative_safe_tools.contains(&name)
                         && let Some(spec) = template.tool(&name)
@@ -6114,13 +6025,40 @@ fn proactive_request(
     }
 }
 
-fn spawn_background_review(
+async fn spawn_background_review(
     state: &InstanceState,
     handles: &ActorHandles,
     turn_id: String,
     port_id: String,
     cancel: CancellationToken,
 ) {
+    let review = borril_kernel::background_memory_review(state);
+    if review == borril_kernel::BackgroundMemoryReview::Drop {
+        return;
+    }
+    let judge = if review == borril_kernel::BackgroundMemoryReview::Judge {
+        let template = handles
+            .runtime
+            .upgrade()
+            .map(|rt| rt.template_permissions(&state.template.id))
+            .unwrap_or_default();
+        let Some(model) = judge_model(state, &template) else {
+            return;
+        };
+        let Some(provider) = registered_provider_for_id(&model.provider, handles).await else {
+            return;
+        };
+        Some((provider, model))
+    } else {
+        None
+    };
+    let user_requests = borril_kernel::host_requests(state);
+    let judge_gate = crate::spend_gate::SpendGate {
+        budget: state.tree_budget.clone(),
+        pricing: handles.pricing.clone(),
+        limit: SpendLimit::Cap,
+    };
+    let judge_guidance = handles.template.judge_guidance.clone();
     let instance_id = state.id.clone();
     let template = state.template.clone();
     let core_profile = state.epoch_core_profile().clone();
@@ -6238,9 +6176,31 @@ fn spawn_background_review(
 
         let memories = parse_review_memories(&collected);
         let namespace = format!("vault:{}", instance_id.canonical());
-        for (category, content) in memories {
+        for (index, (category, content)) in memories.into_iter().enumerate() {
             if cancel.is_cancelled() {
                 return;
+            }
+            if judge.is_some() {
+                let request = borril_kernel::background_memory_judge_request(
+                    user_requests.clone(),
+                    &turn_id,
+                    index,
+                    &category,
+                    &content,
+                );
+                let (decision, _) = crate::judge::judge_within_budget(
+                    judge.clone(),
+                    &store,
+                    &instance_id.canonical(),
+                    turn_id.clone(),
+                    &request,
+                    &judge_guidance,
+                    judge_gate.clone(),
+                )
+                .await;
+                if decision.verdict != borril_kernel::JudgeVerdict::Approve {
+                    continue;
+                }
             }
             let entry = VaultEntry {
                 id: format!("mem_{}", uuid::Uuid::new_v4().simple()),

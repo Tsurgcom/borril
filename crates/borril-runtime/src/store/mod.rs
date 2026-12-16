@@ -153,15 +153,11 @@ pub struct HydratedInstance {
     pub suspended: Option<SuspendedSnapshot>,
     pub frame_entries: Vec<FrameEntry>,
     #[serde(default)]
-    pub tainted: bool,
-    #[serde(default)]
     pub timezone: Option<String>,
     #[serde(default)]
     pub last_message_at_ms: Option<u64>,
     #[serde(default)]
     pub permission_mode: Option<PermissionMode>,
-    #[serde(default)]
-    pub taint_cleared_through_seq: u64,
     #[serde(default)]
     pub model_override: Option<borril_kernel::ModelRef>,
 }
@@ -209,8 +205,8 @@ pub struct ArtifactRecord {
     pub sha256: String,
     pub content: String,
     pub created_at_ms: u64,
-    /// Whether the content came from a trusted source. Reading an untrusted artifact taints
-    /// the instance, as its source did.
+    /// Whether the content came from a trusted source. Reading an untrusted artifact back
+    /// marks the result untrusted, as its source was.
     #[serde(default)]
     pub trusted: bool,
 }
@@ -321,7 +317,6 @@ pub struct LiveTurnStatus {
     pub step_index: u32,
     pub model_retries: u8,
     pub gate_retries: u8,
-    pub tainted: bool,
     pub usage: TokenUsage,
     pub started_at_ms: u64,
     #[serde(default)]
@@ -402,9 +397,6 @@ pub struct InstanceInspection {
     /// not loaded; it is measured again when the instance next loads.
     #[serde(default)]
     pub context: Option<borril_kernel::state::ContextUsage>,
-    /// Whether the session holds untrusted input the host has not cleared.
-    #[serde(default)]
-    pub tainted: bool,
     /// The permission mode the host set for this session, overriding the template default.
     #[serde(default)]
     pub permission_mode: Option<PermissionMode>,
@@ -610,11 +602,6 @@ pub struct SubagentRecord {
     pub created_at_ms: u64,
     /// When the record last changed, in milliseconds since the Unix epoch.
     pub updated_at_ms: u64,
-    /// Whether the subagent's instance has read untrusted input.
-    ///
-    /// Read from the instance, and ignored when the record is written.
-    #[serde(default)]
-    pub tainted: bool,
 }
 
 impl SubagentRecord {
@@ -634,7 +621,6 @@ pub struct SubagentSeed {
     pub core_profile: CoreProfile,
     pub core_profile_baseline: Option<CoreProfile>,
     pub thinking_floor_seq: u64,
-    pub tainted: bool,
 }
 
 /// What [`BorrilStore::delete_instance`] removed for an instance and the subagents it ran.
@@ -1006,30 +992,6 @@ pub trait BorrilStore: Send + Sync {
         &self,
         instance_id: &InstanceId,
     ) -> Result<Vec<(String, SteerMessage)>, StoreError>;
-
-    async fn set_instance_tainted_fenced(
-        &self,
-        instance_id: &InstanceId,
-        expected_fence: u64,
-        tainted: bool,
-        now_ms: u64,
-    ) -> Result<(), StoreError>;
-
-    /// Clears an instance's taint through its newest frame entry, fenced by its lease.
-    ///
-    /// Entries up to that point stop tainting the instance when it next loads; later untrusted
-    /// input taints it again.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::FenceLost`] when the lease moved on, or another [`StoreError`] when
-    /// the store cannot persist the change.
-    async fn clear_instance_taint_fenced(
-        &self,
-        instance_id: &InstanceId,
-        expected_fence: u64,
-        now_ms: u64,
-    ) -> Result<(), StoreError>;
 
     /// Stores or clears the permission mode a session runs in, overriding its template default.
     ///

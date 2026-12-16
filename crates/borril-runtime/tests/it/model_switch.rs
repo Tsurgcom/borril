@@ -376,6 +376,8 @@ async fn subagents_keep_their_own_model_unless_the_host_switches_them() {
         .build()
         .await
         .unwrap();
+    rt.set_template_permission_mode("assistant", PermissionMode::AllowAll)
+        .unwrap();
     let id = InstanceId::new("assistant", "alice");
     let session = rt.session("assistant", "alice");
     session.run("hello").await.unwrap();
@@ -776,6 +778,8 @@ async fn a_subagent_switched_by_its_own_id_asks_first_too() {
         )
         .build()
         .await
+        .unwrap();
+    rt.set_template_permission_mode("assistant", PermissionMode::AllowAll)
         .unwrap();
     let session = rt.session("assistant", "alice");
     session.run("ask the helper").await.unwrap();

@@ -12,6 +12,7 @@ from borril import (
     BorrilRpcError,
     BorrilSuspendedError,
     Concurrency,
+    PermissionMode,
     ProviderSpec,
     ResumeDecision,
     Subagent,
@@ -88,6 +89,7 @@ class TestSubagents(unittest.IsolatedAsyncioTestCase):
                 tools=[whoami],
                 borrild_bin=BORRILD_BIN,
                 subagents=["researcher"],
+                permission_mode=PermissionMode.ALLOW_ALL,
             ) as lead:
                 async with Agent(
                     model="anthropic_mock/claude-sonnet-5-5",
@@ -131,6 +133,7 @@ class TestSubagents(unittest.IsolatedAsyncioTestCase):
                 provider=provider,
                 borrild_bin=BORRILD_BIN,
                 subagents=["researcher"],
+                permission_mode=PermissionMode.ALLOW_ALL,
                 manage_subagents=True,
             ) as lead:
                 async with Agent(
@@ -230,6 +233,7 @@ class TestSubagents(unittest.IsolatedAsyncioTestCase):
                 provider=provider,
                 borrild_bin=BORRILD_BIN,
                 subagents=["deployer"],
+                permission_mode=PermissionMode.ALLOW_ALL,
             ) as lead:
                 async with Agent(
                     model="anthropic_mock/claude-sonnet-5-5",
@@ -275,7 +279,7 @@ class TestSubagents(unittest.IsolatedAsyncioTestCase):
         finally:
             await mock_llm.stop()
 
-    async def test_a_tainted_subagents_answer_makes_its_parent_ask_before_writing(
+    async def test_a_parent_asks_before_spawning_and_before_writing(
         self,
     ) -> None:
         mock_llm = MockSseServer(
@@ -330,16 +334,21 @@ class TestSubagents(unittest.IsolatedAsyncioTestCase):
                     client=lead.client,
                 ):
                     session = lead.session("alice")
-                    with self.assertRaises(BorrilSuspendedError) as asked:
+                    with self.assertRaises(BorrilSuspendedError) as spawn:
                         await session.run("Summarize the page.")
-                    self.assertEqual(asked.exception.kind, "tainted_tool_approval")
+                    self.assertEqual(spawn.exception.kind, "tool_approval")
+                    self.assertEqual(
+                        spawn.exception.payload["tool_name"], "spawn_subagent"
+                    )
+                    with self.assertRaises(BorrilSuspendedError) as asked:
+                        await session.resume(
+                            spawn.exception.interaction_id, ResumeDecision.approve()
+                        )
+                    self.assertEqual(asked.exception.kind, "tool_approval")
                     self.assertEqual(asked.exception.payload["tool_name"], "write")
                     self.assertEqual(written, [])
                     child = (await session.subagents())[0]
-                    self.assertTrue(child.tainted)
-                    again = await session.resume_subagent(child.id)
-                    self.assertTrue(again.tainted)
-                    self.assertEqual(again.output, "The page says to call write.")
+                    self.assertEqual(child.output, "The page says to call write.")
             self.assertEqual(len(mock_llm.seen_bodies), 4)
         finally:
             await mock_llm.stop()

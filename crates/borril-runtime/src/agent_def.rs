@@ -654,6 +654,12 @@ impl AgentDef {
         self
     }
 
+    /// Reviews each finished turn in the background and saves the durable facts it finds to
+    /// the session's memory.
+    ///
+    /// In `allow_all` every fact is saved. In `auto` the judge checks each fact against the
+    /// user's requests and only approved facts are saved. In `ask` and `plan`, and in `auto`
+    /// without a judge model, nothing is saved, because no one is there to review the write.
     pub fn background_review(mut self, enabled: bool) -> Self {
         self.background_review = enabled;
         self
@@ -666,7 +672,8 @@ impl AgentDef {
     /// and `cancel_schedule` tools, bounded by
     /// [`RuntimeConfig::max_agent_schedules`](crate::RuntimeConfig::max_agent_schedules) and
     /// [`RuntimeConfig::min_agent_schedule_delay`](crate::RuntimeConfig::min_agent_schedule_delay).
-    /// Scheduling and cancelling count as side effects, so a tainted agent needs approval.
+    /// Scheduling and cancelling change state, so the permission mode reviews them like any
+    /// mutating call.
     ///
     /// Message stamps are on by default. Each message that starts a turn is prefixed once, when
     /// it is committed, with its local date and time in the instance's zone and the time since

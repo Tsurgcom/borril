@@ -148,7 +148,6 @@ pub struct SuspendedSnapshot {
     pub resume_point: ResumePoint,
     pub batch_slots: Vec<ToolCallSlot>,
     pub step_index: u32,
-    pub tainted: bool,
     #[serde(default)]
     pub usage: TokenUsage,
     #[serde(default = "default_sender")]
@@ -159,8 +158,6 @@ pub struct SuspendedSnapshot {
     pub using_fallback: bool,
     #[serde(default)]
     pub pending_profile_patches: Vec<ProfilePatch>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub approved_profile_patches: Vec<usize>,
     #[serde(default)]
     pub pending_advisories: Vec<String>,
     #[serde(default)]
@@ -245,10 +242,8 @@ pub struct TurnState {
     pub model_retries: u8,
     pub truncation_retries: u8,
     pub activity_generation: u64,
-    pub tainted: bool,
     pub stream_gen: u64,
-    pub pending_profile_patches: Vec<ProfilePatch>,
-    pub approved_profile_patches: Vec<usize>,
+    pub profile_patches: Vec<ProfilePatch>,
     pub guardrails: GuardrailState,
     pub pending_advisories: Vec<String>,
     pub compactions_this_turn: u8,
@@ -263,7 +258,7 @@ pub struct TurnState {
 }
 
 impl TurnState {
-    pub fn new(turn_id: String, port_id: String, sender: SenderRef, tainted: bool) -> Self {
+    pub fn new(turn_id: String, port_id: String, sender: SenderRef) -> Self {
         Self {
             turn_id,
             port_id,
@@ -273,10 +268,8 @@ impl TurnState {
             model_retries: 0,
             truncation_retries: 0,
             activity_generation: 1,
-            tainted,
             stream_gen: 1,
-            pending_profile_patches: Vec::new(),
-            approved_profile_patches: Vec::new(),
+            profile_patches: Vec::new(),
             guardrails: GuardrailState::default(),
             pending_advisories: Vec::new(),
             compactions_this_turn: 0,
@@ -316,10 +309,8 @@ impl TurnState {
             model_retries: 0,
             truncation_retries: snapshot.truncation_retries,
             activity_generation: 1,
-            tainted: snapshot.tainted,
             stream_gen: snapshot.stream_gen.max(1),
-            pending_profile_patches: snapshot.pending_profile_patches.clone(),
-            approved_profile_patches: snapshot.approved_profile_patches.clone(),
+            profile_patches: snapshot.pending_profile_patches.clone(),
             guardrails: snapshot.guardrails.clone(),
             pending_advisories: snapshot.pending_advisories.clone(),
             compactions_this_turn: snapshot.compactions_this_turn,
@@ -376,9 +367,6 @@ pub struct InstanceState {
     pub is_child_subagent: bool,
     pub next_request_id: u64,
     pub next_batch_id: u64,
-    pub tainted: bool,
-    pub summary_tainted: bool,
-    pub taint_cleared_through_seq: u64,
     pub model_context_window: Option<u32>,
     pub(crate) fallback_model_context_window: Option<u32>,
     pub last_message_at_ms: Option<u64>,
@@ -435,9 +423,6 @@ impl InstanceState {
             is_child_subagent,
             next_request_id: 1,
             next_batch_id: 1,
-            tainted: false,
-            summary_tainted: false,
-            taint_cleared_through_seq: 0,
             model_context_window: None,
             fallback_model_context_window: None,
             last_message_at_ms: None,
@@ -455,15 +440,6 @@ impl InstanceState {
         let id = self.next_batch_id;
         self.next_batch_id += 1;
         id
-    }
-
-    pub fn clear_taint(&mut self) {
-        self.tainted = false;
-        self.summary_tainted = false;
-        self.taint_cleared_through_seq = self.frame.last_seq();
-        if let Some(turn) = self.active_turn.as_mut() {
-            turn.tainted = false;
-        }
     }
 
     pub fn set_model_context_window(&mut self, window: Option<u32>) {
@@ -530,16 +506,6 @@ impl InstanceState {
         if !self.is_child_subagent {
             self.tree_budget.reset();
         }
-    }
-
-    pub(crate) fn absorb_frame_taint(&mut self) {
-        if self.frame_holds_uncleared_taint() {
-            self.tainted = true;
-        }
-    }
-
-    pub fn frame_holds_uncleared_taint(&self) -> bool {
-        self.frame.last_tainted_seq() > self.taint_cleared_through_seq
     }
 
     /// Returns whether no message has started a turn in the current epoch, counting messages a

@@ -335,7 +335,7 @@ fn results(provider: &ScriptedProvider) -> Vec<String> {
         .unwrap_or_default()
 }
 
-async fn run_calls(client: &McpClient, calls: Vec<(&str, Value)>) -> (Vec<String>, bool) {
+async fn run_calls(client: &McpClient, calls: Vec<(&str, Value)>) -> Vec<String> {
     let mut script: Vec<Vec<ProviderEvent>> = calls
         .iter()
         .enumerate()
@@ -361,13 +361,7 @@ async fn run_calls(client: &McpClient, calls: Vec<(&str, Value)>) -> (Vec<String
         "{:?}",
         result.outcome
     );
-    let tainted = runtime
-        .inspect(session.instance_id())
-        .await
-        .unwrap()
-        .unwrap()
-        .tainted;
-    (results(&provider), tainted)
+    results(&provider)
 }
 
 #[tokio::test]
@@ -381,14 +375,13 @@ async fn modern_server_gets_request_metadata_and_its_output_is_untrusted() {
     .await
     .unwrap();
     assert_eq!(client.tool_specs()[0].name, "mcp__web__echo");
-    let (results, tainted) =
-        run_calls(&client, vec![("mcp__web__echo", json!({"value": "héllo"}))]).await;
+    let results = run_calls(&client, vec![("mcp__web__echo", json!({"value": "héllo"}))]).await;
     let text = results.join("\n");
     assert!(text.contains("<untrusted_data"), "{text}");
     assert!(text.contains("echo héllo name=echo"), "{text}");
     assert!(text.contains("param==?base64?aMOpbGxv?="), "{text}");
     assert!(text.contains("auth=Bearer secret-token"), "{text}");
-    assert!(tainted);
+    assert!(text.contains("<untrusted_data"), "{text}");
     assert!(
         server
             .seen()
@@ -414,7 +407,7 @@ async fn legacy_server_uses_a_session_reads_event_streams_and_starts_again_on_ex
     )
     .await
     .unwrap();
-    let (results, tainted) = run_calls(
+    let results = run_calls(
         &client,
         vec![
             ("mcp__old__echo", json!({"value": "one"})),
@@ -426,7 +419,6 @@ async fn legacy_server_uses_a_session_reads_event_streams_and_starts_again_on_ex
     assert!(text.contains("legacy one via session-1"), "{text}");
     assert!(text.contains("legacy two via session-3"), "{text}");
     assert!(!text.contains("<untrusted_data"), "{text}");
-    assert!(!tainted);
     let seen = server.seen();
     let calls: Vec<&Seen> = seen
         .iter()
@@ -464,7 +456,7 @@ async fn closed_client_fails_calls_cleanly() {
     .await
     .unwrap();
     client.close();
-    let (results, _) = run_calls(&client, vec![("mcp__web__echo", json!({"value": "x"}))]).await;
+    let results = run_calls(&client, vec![("mcp__web__echo", json!({"value": "x"}))]).await;
     assert!(results.join("\n").contains("MCP connection is closed"));
 }
 

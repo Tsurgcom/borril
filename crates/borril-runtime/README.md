@@ -112,14 +112,15 @@ let agent = AgentDef::new("on_call")
     );
 ```
 
-Which calls need approval is the tool's permission: `Allow` (the default), `AskIfMutating` or
+Which calls need approval is the tool's permission: `AskIfMutating` (the default), `Allow` or
 `Ask`. Who approves them is the session's permission mode, which only the host sets:
 `PermissionMode::Ask` asks a person, `Auto` (the default) asks the agent's utility model as a
 judge and asks a person when it is unsure, and `AllowAll` runs everything. Set it with
-`BorrilRuntime::set_template_permission_mode` or `Session::set_permission_mode`. Once a session
-has read output from an `.untrusted()` tool, its mutating calls need approval too, until the
-host calls `Session::clear_taint`. A tool that writes memory must be mutating, or its writes
-from a tainted turn are refused.
+`BorrilRuntime::set_template_permission_mode` or `Session::set_permission_mode`. What the
+conversation read earlier never changes the decision. Output of an `.untrusted()` tool reaches
+the model inside an `untrusted_data` mark and never reaches the judge. A tool that writes memory
+must be mutating and keep a permission that reviews it, or its writes are refused outside
+`AllowAll`.
 
 `AgentDef::with_tool` registers the tool and enables it for that agent. To share one tool
 between agents, register it once with `RuntimeBuilder::tool` and enable it by name with

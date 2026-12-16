@@ -152,7 +152,8 @@ async fn subagent_wire_methods_list_resume_stop_and_discard() {
                 "id": "boss",
                 "model": "scripted/m1",
                 "subagents": ["helper"],
-                "manage_subagents": true
+                "manage_subagents": true,
+                "permission_mode": "allow_all"
             }),
         )
         .await

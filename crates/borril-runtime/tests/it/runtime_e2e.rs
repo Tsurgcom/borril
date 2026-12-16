@@ -89,6 +89,23 @@ impl VerifierGateHandler for DagVerifierGate {
     }
 }
 
+async fn register_allowed(rt: &BorrilRuntime, name: &str, handler: Arc<dyn ToolHandler>) {
+    let spec = build_template()
+        .tools
+        .into_iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| ToolSpec {
+            name: name.into(),
+            description: "Spawns critic subagent".into(),
+            params_schema: json!({"type": "object"}),
+            concurrency: ConcurrencyClass::Exclusive,
+            trust: TrustLevel::Trusted,
+            deferred: false,
+        });
+    rt.register_tool_with_permission(spec, handler, Permission::Allow)
+        .await;
+}
+
 fn build_template() -> TemplateSpec {
     TemplateSpec {
         id: "tutor".into(),
@@ -220,7 +237,8 @@ async fn streaming_fence_scrubber_and_zero_ram_hibernation(store: Arc<dyn Borril
     rt.register_provider(provider.clone()).await;
     rt.register_tool("big_secret_read", Arc::new(BigSecretTool))
         .await;
-    rt.register_tool(
+    register_allowed(
+        &rt,
         "propose_plan",
         Arc::new(PlanApprovalTool {
             exec_count: Arc::new(AtomicUsize::new(0)),
@@ -294,7 +312,8 @@ async fn e2e_streaming_tool_pipelining_redacts_secrets_before_spilling_artifact(
     rt.register_provider(provider.clone()).await;
     rt.register_tool("big_secret_read", Arc::new(BigSecretTool))
         .await;
-    rt.register_tool(
+    register_allowed(
+        &rt,
         "propose_plan",
         Arc::new(PlanApprovalTool {
             exec_count: Arc::new(AtomicUsize::new(0)),
@@ -372,7 +391,8 @@ async fn e2e_mid_batch_suspend_evicts_to_zero_ram_and_resumes_cleanly() {
     rt.register_provider(provider).await;
     rt.register_tool("big_secret_read", Arc::new(BigSecretTool))
         .await;
-    rt.register_tool(
+    register_allowed(
+        &rt,
         "propose_plan",
         Arc::new(PlanApprovalTool {
             exec_count: exec_count.clone(),
@@ -441,7 +461,8 @@ async fn e2e_port_verifier_gate_retries_with_stream_reset_then_passes() {
     rt.register_provider(provider).await;
     rt.register_tool("big_secret_read", Arc::new(BigSecretTool))
         .await;
-    rt.register_tool(
+    register_allowed(
+        &rt,
         "propose_plan",
         Arc::new(PlanApprovalTool {
             exec_count: Arc::new(AtomicUsize::new(0)),
@@ -706,7 +727,8 @@ async fn e2e_persistent_provider_session_reuse_and_reset_on_transient_error() {
     rt.register_provider(provider.clone()).await;
     rt.register_tool("big_secret_read", Arc::new(BigSecretTool))
         .await;
-    rt.register_tool(
+    register_allowed(
+        &rt,
         "propose_plan",
         Arc::new(PlanApprovalTool {
             exec_count: Arc::new(AtomicUsize::new(0)),
@@ -774,7 +796,8 @@ async fn e2e_bus_auto_wakes_hibernated_target_instance() {
     rt.register_provider(provider).await;
     rt.register_tool("big_secret_read", Arc::new(BigSecretTool))
         .await;
-    rt.register_tool(
+    register_allowed(
+        &rt,
         "propose_plan",
         Arc::new(PlanApprovalTool {
             exec_count: Arc::new(AtomicUsize::new(0)),
@@ -933,14 +956,16 @@ async fn e2e_subagent_cleanroom_warmfork_narrowing_budget_and_hitl_proxying() {
     rt.register_provider(critic_provider.clone()).await;
     rt.register_tool("big_secret_read", Arc::new(BigSecretTool))
         .await;
-    rt.register_tool(
+    register_allowed(
+        &rt,
         "propose_plan",
         Arc::new(PlanApprovalTool {
             exec_count: plan_execs.clone(),
         }),
     )
     .await;
-    rt.register_tool(
+    register_allowed(
+        &rt,
         "spawn_critic",
         Arc::new(WarmForkCallerTool {
             runtime: rt.clone(),
@@ -1226,7 +1251,8 @@ async fn e2e_subagent_batch_prefix_cache_gate_staggers_siblings_until_leader_ttf
     rt.register_provider(stagger_prov).await;
     rt.register_tool("big_secret_read", Arc::new(BigSecretTool))
         .await;
-    rt.register_tool(
+    register_allowed(
+        &rt,
         "propose_plan",
         Arc::new(PlanApprovalTool {
             exec_count: Arc::new(AtomicUsize::new(0)),
@@ -1352,7 +1378,8 @@ async fn concurrent_cold_hydration_and_idempotent_dispatch_never_fail(store: Arc
     rt.register_provider(provider).await;
     rt.register_tool("big_secret_read", Arc::new(BigSecretTool))
         .await;
-    rt.register_tool(
+    register_allowed(
+        &rt,
         "propose_plan",
         Arc::new(PlanApprovalTool {
             exec_count: Arc::new(AtomicUsize::new(0)),
@@ -1426,7 +1453,8 @@ async fn e2e_true_awaited_drainage_evicts_idle_prewarmed_and_active_actors() {
     rt.register_provider(provider).await;
     rt.register_tool("big_secret_read", Arc::new(BigSecretTool))
         .await;
-    rt.register_tool(
+    register_allowed(
+        &rt,
         "propose_plan",
         Arc::new(PlanApprovalTool {
             exec_count: Arc::new(AtomicUsize::new(0)),
@@ -1499,7 +1527,8 @@ async fn e2e_suspended_turn_mailbox_settles_on_resume_and_never_resurrects() {
     rt.register_provider(provider).await;
     rt.register_tool("big_secret_read", Arc::new(BigSecretTool))
         .await;
-    rt.register_tool(
+    register_allowed(
+        &rt,
         "propose_plan",
         Arc::new(PlanApprovalTool {
             exec_count: exec_count.clone(),
@@ -2845,8 +2874,18 @@ async fn e2e_eve_auto_recall_outside_history_and_hermes_background_review() {
         ],
     ));
 
+    let judge = Arc::new(
+        ScriptedProvider::new("judge", vec![]).with_judge_scripts(vec![vec![
+            ProviderEvent::TextDelta("APPROVE the user asked to remember this".into()),
+            ProviderEvent::Completed {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]]),
+    );
     let rt = BorrilRuntime::new(store.clone(), OutputHygiene::default());
     rt.register_provider(primary.clone()).await;
+    rt.register_provider(judge.clone()).await;
 
     let mut tpl = build_template();
     tpl.tools.clear();
@@ -2857,7 +2896,11 @@ async fn e2e_eve_auto_recall_outside_history_and_hermes_background_review() {
             model: "mock-primary".into(),
             reasoning_effort: None,
         },
-        utility: None,
+        utility: Some(ModelRef {
+            provider: "judge".into(),
+            model: "mock-judge".into(),
+            reasoning_effort: None,
+        }),
         fallback: None,
         switchable: Vec::new(),
     };

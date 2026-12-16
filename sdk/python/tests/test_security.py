@@ -20,12 +20,11 @@ class TestTerminalSpoofing(unittest.TestCase):
         printer.handle(TurnCompleted(text=CLEAR_AND_FAKE_PROMPT))
         self.assertNotIn("\x1b", out.getvalue())
 
-    def test_a_taint_approval_shows_the_whole_call(self) -> None:
+    def test_a_tool_approval_shows_the_whole_call(self) -> None:
         event = Suspended(
-            interaction_id="taint_gate_g1",
-            kind="tainted_tool_approval",
-            prompt="Approve side-effecting tool 'http_get' while session contains "
-            "untrusted external input?",
+            interaction_id="approve_g1",
+            kind="tool_approval",
+            prompt="Approve tool 'http_get'?",
             payload={
                 "call_id": "g1",
                 "tool_name": "http_get",

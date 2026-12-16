@@ -518,6 +518,8 @@ async fn a_subagent_spawned_mid_turn_uses_the_parent_snapshot() {
         .build()
         .await
         .unwrap();
+    rt.set_template_permission_mode("boss", PermissionMode::AllowAll)
+        .unwrap();
 
     let stream = rt.session("boss", "alice").send("go").await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())

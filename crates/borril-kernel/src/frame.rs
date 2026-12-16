@@ -3,7 +3,7 @@ use crate::state::{PendingToolCall, ToolCallResult};
 use crate::types::{
     ContentPart, ContextFragment, CoreProfile, DenialSource, FragmentKind, FragmentRole,
     ProfilePatch, PromptLayers, ReasoningBlock, ReasoningEffort, SkillSummary, StreamMode,
-    TemplateSpec, TokenUsage, ToolSpec,
+    TemplateSpec, TokenUsage, ToolSpec, TrustLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -24,7 +24,6 @@ pub fn deterministic_repair_id(call_id: &str) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EntryMetadata {
-    pub tainted: bool,
     pub interrupted: bool,
     pub is_gate_feedback: bool,
     pub is_steer: bool,
@@ -197,7 +196,6 @@ pub struct FrameLog {
     entries: Arc<Vec<FrameEntry>>,
     next_seq: u64,
     usage_anchor: Option<UsageAnchor>,
-    last_tainted_seq: u64,
     redo_stack: Vec<RedoStash>,
     head_moved: bool,
 }
@@ -214,7 +212,6 @@ impl FrameLog {
             entries: Arc::new(Vec::new()),
             next_seq: 1,
             usage_anchor: None,
-            last_tainted_seq: 0,
             redo_stack: Vec::new(),
             head_moved: false,
         }
@@ -223,17 +220,10 @@ impl FrameLog {
     pub fn from_persisted(mut raw: Vec<FrameEntry>) -> Self {
         raw.sort_by_key(|e| e.seq);
         let max_seq = raw.iter().map(|e| e.seq).max().unwrap_or(0);
-        let last_tainted_seq = raw
-            .iter()
-            .filter(|e| e.metadata.tainted)
-            .map(|e| e.seq)
-            .max()
-            .unwrap_or(0);
         let mut log = Self {
             entries: Arc::new(Vec::with_capacity(raw.len())),
             next_seq: max_seq.saturating_add(1),
             usage_anchor: None,
-            last_tainted_seq,
             redo_stack: Vec::new(),
             head_moved: false,
         };
@@ -341,10 +331,6 @@ impl FrameLog {
         stash.entries
     }
 
-    pub fn last_tainted_seq(&self) -> u64 {
-        self.last_tainted_seq
-    }
-
     pub fn entries(&self) -> &[FrameEntry] {
         &self.entries
     }
@@ -398,9 +384,6 @@ impl FrameLog {
         let is_structural_edit = matches!(kind, FrameEntryKind::ContextEdit { .. });
         self.redo_stack.clear();
         self.head_moved = false;
-        if metadata.tainted {
-            self.last_tainted_seq = seq;
-        }
         let entry = FrameEntry {
             seq,
             turn_id: turn_id.into(),
@@ -1135,7 +1118,10 @@ pub fn project_request(
                     blocks: vec![ProjectedBlock::ToolResult {
                         call_id: res.call_id.clone(),
                         tool_name: res.tool_name.clone(),
-                        content: match (&entry.metadata.stamp, entry.metadata.tainted) {
+                        content: match (
+                            &entry.metadata.stamp,
+                            res.trust == TrustLevel::UntrustedExternal,
+                        ) {
                             (Some(note), true) => Value::String(format!(
                                 "{}\n\n{note}",
                                 value_text(&mark_untrusted(

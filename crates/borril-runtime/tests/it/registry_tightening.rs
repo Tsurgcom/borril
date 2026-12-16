@@ -103,7 +103,7 @@ async fn result_entry(rt: &BorrilRuntime, session: &Session, call_id: &str) -> (
         .into_iter()
         .find_map(|e| match e.kind {
             FrameEntryKind::ToolResult(res) if res.call_id == call_id => {
-                Some((res.content, e.metadata.tainted))
+                Some((res.content, res.trust == TrustLevel::UntrustedExternal))
             }
             _ => None,
         })
@@ -111,7 +111,7 @@ async fn result_entry(rt: &BorrilRuntime, session: &Session, call_id: &str) -> (
 }
 
 #[tokio::test]
-async fn a_tool_registered_again_as_untrusted_taints_a_loaded_instance() {
+async fn a_tool_registered_again_as_untrusted_marks_its_output_in_a_loaded_instance() {
     let provider = Arc::new(ScriptedProvider::new("mock", vec![]));
     let rt = BorrilRuntime::builder()
         .provider(provider.clone())
@@ -137,7 +137,7 @@ async fn a_tool_registered_again_as_untrusted_taints_a_loaded_instance() {
     assert!(matches!(second, TurnOutcome::Completed { .. }));
     assert!(
         result_entry(&rt, &session, "c2").await.1,
-        "output of a tool now registered as untrusted must taint the instance"
+        "output of a tool now registered as untrusted must be marked untrusted"
     );
     rt.shutdown().await;
 }
@@ -195,23 +195,21 @@ async fn a_tool_registered_again_with_new_parameters_fails_instead_of_running() 
 }
 
 #[tokio::test]
-async fn a_tool_that_becomes_mutating_needs_approval_while_tainted() {
+async fn a_tool_that_becomes_mutating_needs_approval() {
     let provider = Arc::new(ScriptedProvider::new("mock", vec![]));
     let rt = BorrilRuntime::builder()
         .provider(provider.clone())
-        .tool(tool_fn("web", page).untrusted())
         .tool(tool_fn("note", page))
         .agent(
             AgentDef::new("writer")
                 .model("mock/m1")
-                .tools(["web", "note"])
+                .tools(["note"])
                 .idle_evict(Duration::from_secs(600)),
         )
         .build()
         .await
         .unwrap();
     let session = rt.session("writer", "alice");
-    turn(&provider, &session, "c1", "web", json!({})).await;
     let read = turn(&provider, &session, "c2", "note", json!({})).await;
     assert!(matches!(read, TurnOutcome::Completed { .. }));
 
@@ -220,7 +218,7 @@ async fn a_tool_that_becomes_mutating_needs_approval_while_tainted() {
     let write = turn(&provider, &session, "c3", "note", json!({})).await;
     assert_eq!(
         suspended_kind(&write).map(|(kind, _)| kind),
-        Some("tainted_tool_approval"),
+        Some("tool_approval"),
         "got {write:?}"
     );
     rt.shutdown().await;

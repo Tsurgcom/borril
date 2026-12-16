@@ -46,49 +46,6 @@
   },
   {
     "dialog": {
-      "body": "",
-      "id": "taint_gate_c2",
-      "questions": [
-        {
-          "allow_free_text": true,
-          "id": "decision",
-          "multi_select": false,
-          "options": [
-            {
-              "description": "Run this call once.",
-              "id": "approve",
-              "label": "Approve"
-            },
-            {
-              "description": "Run it, and run matching calls in this conversation without asking.",
-              "id": "always",
-              "label": "Approve and allow similar calls"
-            },
-            {
-              "description": "Don't run it. Your words, if any, tell the model why.",
-              "id": "reject",
-              "label": "Reject"
-            }
-          ],
-          "text": "Run bash?"
-        }
-      ],
-      "title": "Approve side-effecting tool 'bash'?"
-    },
-    "interaction": {
-      "interaction_id": "taint_gate_c2",
-      "kind": "tainted_tool_approval",
-      "on_steer": "Cancel",
-      "payload": {
-        "args": {},
-        "call_id": "c2",
-        "tool_name": "bash"
-      },
-      "prompt": "Approve side-effecting tool 'bash'?"
-    }
-  },
-  {
-    "dialog": {
       "body": "1. Edit",
       "id": "plan_c3",
       "questions": [

@@ -1891,7 +1891,7 @@ mod tests {
     }
 
     #[test]
-    fn an_after_tool_hook_cannot_drop_a_results_taint() {
+    fn an_after_tool_hook_cannot_make_an_untrusted_result_trusted() {
         let raw = ok("injected", TrustLevel::UntrustedExternal);
         let rewritten = keep_untrusted(&raw, ok("redacted", TrustLevel::Trusted));
         assert_eq!(rewritten, ok("redacted", TrustLevel::UntrustedExternal));

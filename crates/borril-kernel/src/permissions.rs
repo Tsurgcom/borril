@@ -36,14 +36,21 @@ impl PermissionMode {
     }
 }
 
+/// When a tool's calls need approval before they run.
+///
+/// Who approves depends on the permission mode: the judge in `auto`, a person in `ask`, and
+/// nobody in `allow_all`. What the conversation read earlier never changes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Permission {
-    #[default]
+    /// Every call runs without review.
     #[serde(alias = "never")]
     Allow,
+    /// A mutating call is reviewed and a read-only call runs. The default.
+    #[default]
     #[serde(alias = "on_request")]
     AskIfMutating,
+    /// Every call asks a person, in every mode but `allow_all`.
     #[serde(alias = "always")]
     Ask,
 }
@@ -243,7 +250,6 @@ pub fn decide(
     tool_name: &str,
     args: &Value,
     mutating: bool,
-    tainted: bool,
     approved: bool,
 ) -> Decision {
     let verdict = settings.rule_verdict(tool_name, args);
@@ -320,7 +326,7 @@ pub fn decide(
     }
     let policy = settings.tool(tool_name);
     let needs_approval = match policy {
-        Permission::Allow => mutating && tainted,
+        Permission::Allow => false,
         Permission::AskIfMutating => mutating,
         Permission::Ask => true,
     };
@@ -362,8 +368,6 @@ pub struct JudgeRequest {
     pub tool_description: String,
     pub args: Value,
     pub mutating: bool,
-    pub tainted: bool,
-    pub taint_sources: Vec<String>,
     pub user_requests: Vec<String>,
     #[serde(default)]
     pub attended: bool,
@@ -388,7 +392,6 @@ impl InputOrigin {
 #[serde(default)]
 pub struct Provenance {
     pub wake: bool,
-    pub tainted: bool,
     /// The client that sent the message, such as an attached terminal, when it named itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,

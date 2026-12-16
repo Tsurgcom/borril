@@ -2831,24 +2831,6 @@ class BorrilClient:
             params["confirm"] = confirm.to_wire()
         return await self._rpc("instance.reset_model", params)
 
-    async def clear_taint(self, template_id: str, key: str) -> None:
-        """Clears a session's taint.
-
-        The untrusted input the session has read so far stops counting, so
-        its mutating calls stop needing approval because of it. Untrusted
-        input read afterwards taints it again. Undo never clears taint.
-
-        Args:
-            template_id: Template of the session.
-            key: Key of the session.
-
-        Raises:
-            BorrilRpcError: The template is unknown.
-        """
-        await self._rpc(
-            "instance.clear_taint", {"template_id": template_id, "key": key}
-        )
-
     async def instance_delete(self, template_id: str, key: str) -> dict[str, Any]:
         """Deletes everything stored for a session and its subagents.
 

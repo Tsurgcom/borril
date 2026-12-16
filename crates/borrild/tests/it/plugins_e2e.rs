@@ -170,7 +170,7 @@ async fn templates_enable_builtin_and_host_plugins_by_name() {
         json!({
             "name": "note_add", "description": "Add a note.",
             "params_schema": {"type": "object", "properties": {"text": {"type": "string"}}},
-            "concurrency": "exclusive", "trust": "trusted"
+            "concurrency": "exclusive", "trust": "trusted", "permission": "allow"
         }),
     )
     .await

@@ -176,7 +176,7 @@ where
         description: String::new(),
         effect: ToolEffect::ReadOnly,
         trust: TrustLevel::Trusted,
-        permission: Permission::Allow,
+        permission: Permission::default(),
         deferred: false,
         speculative_safe: false,
         runs_in_plan_mode: false,
@@ -205,8 +205,8 @@ impl<A> FnTool<A> {
         self.effect(ToolEffect::ReadOnly)
     }
 
-    /// Marks the tool as changing state, so its calls run one at a time and need approval while
-    /// the instance is tainted.
+    /// Marks the tool as changing state, so its calls run one at a time and, unless the tool's
+    /// permission is [`Permission::Allow`], need approval.
     pub fn mutating(self) -> Self {
         self.effect(ToolEffect::Mutating)
     }
@@ -216,7 +216,11 @@ impl<A> FnTool<A> {
         self.effect(ToolEffect::Keyed(key.into()))
     }
 
-    /// Sets when a call must wait for host approval before it runs.
+    /// Sets when a call must wait for approval before it runs.
+    ///
+    /// Defaults to [`Permission::AskIfMutating`]: a mutating call is reviewed by the judge,
+    /// a person or nobody, as the permission mode says. [`Permission::Allow`] runs every call
+    /// without review.
     pub fn permission(mut self, permission: Permission) -> Self {
         self.permission = permission;
         self
@@ -228,7 +232,8 @@ impl<A> FnTool<A> {
         self
     }
 
-    /// Marks the tool's output as untrusted external content, which taints the instance.
+    /// Marks the tool's output as untrusted external content, which the model sees marked as
+    /// data and the permission judge is never shown.
     pub fn untrusted(self) -> Self {
         self.trust(TrustLevel::UntrustedExternal)
     }
@@ -263,9 +268,8 @@ impl<A> FnTool<A> {
     /// Declares that a call can send data off the machine, such as a fetch, a search or a
     /// call to a remote service.
     ///
-    /// Once untrusted output has tainted the conversation, such a call needs approval like a
-    /// mutating one, and the permission mode decides who gives it, so text injected into
-    /// the context can't send what the agent read elsewhere to a place of its choosing.
+    /// A call that carries a secret value the conversation read asks a person first, in every
+    /// permission mode, so text injected into the context can't send a secret off the machine.
     pub fn sends_data(mut self) -> Self {
         self.sends_data = true;
         self

@@ -314,8 +314,8 @@ class McpServer:
     and its tools fail with an error the model reads until it is back.
     Only the tools named in `tools` are offered, as `mcp__NAME__TOOL`, so
     permission rules such as `"mcp__github__*=ask"` match them. Their
-    output is untrusted, and reading it taints the conversation, unless
-    `trusted` is true.
+    output is untrusted unless `trusted` is true: the model sees it inside an
+    `untrusted_data` mark and the judge never sees it.
 
     `Agent(plugins=[McpServer(...)])` registers the server and enables it;
     agents enable a server registered another way by its plugin name,

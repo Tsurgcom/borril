@@ -449,6 +449,8 @@ def _permission_of(
     permission: Permission | str | None, approval: Optional[bool]
 ) -> Permission:
     if permission is None:
+        if approval is None:
+            return Permission.ASK_IF_MUTATING
         return Permission.ASK if approval else Permission.ALLOW
     if isinstance(permission, Permission):
         return permission
@@ -487,7 +489,9 @@ class Tool:
         deferred: Hides the tool until the model finds it through tool search.
         timeout_ms: How long a call may run before it fails.
         permission: When a call needs approval, as a `Permission` or its
-            value. Defaults to `Permission.ALLOW`.
+            value. Defaults to `Permission.ASK_IF_MUTATING`, so a call of an
+            exclusive or resource-keyed tool is reviewed as the session's
+            mode says. `Permission.ALLOW` runs every call without review.
         approval: Older spelling of `permission`: `True` means
             `Permission.ASK` and `False` means `Permission.ALLOW`. Ignored
             when `permission` is given.
@@ -551,7 +555,9 @@ class Tool:
     @property
     def approval(self) -> bool:
         """Whether calls can need approval, for code written before `permission`."""
-        return self.permission is not Permission.ALLOW
+        if self.permission is Permission.ASK_IF_MUTATING:
+            return self.concurrency != Concurrency.READ_ONLY_PARALLEL.value
+        return self.permission is Permission.ASK
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.fn(*args, **kwargs)

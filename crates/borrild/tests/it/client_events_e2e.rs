@@ -245,7 +245,7 @@ async fn rich_client_events_reach_the_wire_and_only_durable_ones_replay() {
         json!({
             "name": "edit", "description": "Edit a file.",
             "params_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
-            "concurrency": "exclusive", "trust": "trusted"
+            "concurrency": "exclusive", "trust": "trusted", "permission": "allow"
         }),
     )
     .await

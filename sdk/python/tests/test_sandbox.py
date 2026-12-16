@@ -10,7 +10,7 @@ from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 from test_plugins import bwrap_works, mock_provider, tool_results
 from test_tools_and_skills import text_reply, tool_use
 
-from borril import Agent, BorrilClient, BorrilRpcError, Sandbox
+from borril import Agent, BorrilClient, BorrilRpcError, PermissionMode, Sandbox
 
 MODEL = "anthropic_mock/claude-sonnet-4-5"
 PROBE = "ulimit -St; ulimit -n; grep -c : /proc/net/dev"
@@ -244,6 +244,7 @@ class TestSandboxOverStdio(unittest.IsolatedAsyncioTestCase):
                 provider=mock_provider(mock_llm),
                 borrild_bin=BORRILD_BIN,
                 sandbox=Sandbox(network=True),
+                permission_mode=PermissionMode.ALLOW_ALL,
             ) as online:
                 await online.run("Probe.")
                 async with Agent(

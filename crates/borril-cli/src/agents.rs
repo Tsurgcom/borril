@@ -197,9 +197,6 @@ pub fn details(row: &InstanceInspection, now_ms: u64) -> Vec<String> {
             row.mailbox_queued, row.mailbox_claimed
         ));
     }
-    if row.tainted {
-        lines.push("tainted   holds untrusted input the host has not cleared".into());
-    }
     if let Some(p) = &row.suspended_interaction {
         lines.push(format!(
             "waiting   {}: {}",

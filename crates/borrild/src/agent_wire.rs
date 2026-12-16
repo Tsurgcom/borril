@@ -542,13 +542,6 @@ mod tests {
                 on_steer: OnSteerPolicy::Keep,
             },
             PendingInteraction {
-                interaction_id: "taint_gate_c2".into(),
-                kind: borril_kernel::TAINTED_TOOL_APPROVAL_KIND.into(),
-                prompt: "Approve side-effecting tool 'bash'?".into(),
-                payload: json!({ "tool_name": "bash", "call_id": "c2", "args": {} }),
-                on_steer: OnSteerPolicy::Cancel,
-            },
-            PendingInteraction {
                 interaction_id: "plan_c3".into(),
                 kind: borril_kernel::PLAN_APPROVAL_KIND.into(),
                 prompt: "Approve this plan and leave plan mode?".into(),

@@ -567,6 +567,8 @@ async fn a_subagent_reply_is_plain_text() {
         .build()
         .await
         .unwrap();
+    rt.set_template_permission_mode("assistant", PermissionMode::AllowAll)
+        .unwrap();
     let session = rt.session("assistant", "parent");
     assert_eq!(session.run("delegate").await.unwrap().text, "done");
     assert_eq!(provider.seen_requests().len(), 3);

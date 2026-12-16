@@ -84,11 +84,10 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         advance_checkpoint_fenced_persists_summary_and_enforces_fence,
         idle_compaction_is_due_once_at_its_deadline,
         vault_recall_stays_in_its_namespace,
-        subagents_are_recorded_once_and_carry_taint,
+        subagents_are_recorded_once,
         instance_time_zones_are_stored_and_cleared,
         permission_modes_are_stored_and_cleared,
         model_choices_are_fenced_stored_and_cleared,
-        a_cleared_taint_survives_a_restart,
         a_judge_wait_keeps_the_lease_and_survives_a_crash,
         artifacts_and_traces_are_listed_per_instance,
         head_moves_are_atomic_fenced_hidden_and_survive_a_restart,
@@ -223,7 +222,6 @@ fn approval(turn_id: &str, call_id: &str) -> (SuspendedSnapshot, PendingInteract
             interaction: interaction.clone(),
         }],
         step_index: 1,
-        tainted: false,
         usage: TokenUsage::default(),
         sender: SenderRef::Host,
         guardrails: Default::default(),
@@ -239,7 +237,6 @@ fn approval(turn_id: &str, call_id: &str) -> (SuspendedSnapshot, PendingInteract
         pending_steers: Vec::new(),
         time_used_ms: 0,
         tree_spent_microdollars: 0,
-        approved_profile_patches: Vec::new(),
         judge: None,
     };
     (snapshot, interaction)
@@ -541,12 +538,6 @@ async fn a_live_lease_excludes_others_and_a_stale_fence_cannot_write<B: Conforma
     );
     lost(
         store
-            .set_instance_tainted_fenced(&id, stale, true, 2_002)
-            .await,
-        "taint",
-    );
-    lost(
-        store
             .release_lease_fenced(&id, stale, "hibernated", 2_002)
             .await,
         "release",
@@ -609,7 +600,6 @@ async fn a_live_lease_excludes_others_and_a_stale_fence_cannot_write<B: Conforma
         .await
         .unwrap();
     assert!(third.fence > second.fence);
-    assert!(!third.tainted);
     assert_eq!(third.frame_entries.len(), 1);
 }
 
@@ -1408,7 +1398,7 @@ async fn vault_recall_stays_in_its_namespace<B: ConformanceBackend>(
     assert_eq!(cited.last_cited_at_ms, Some(77));
 }
 
-async fn subagents_are_recorded_once_and_carry_taint<B: ConformanceBackend>(
+async fn subagents_are_recorded_once<B: ConformanceBackend>(
     backend: &B,
     store: B::Store,
     location: &B::Location,
@@ -1418,7 +1408,6 @@ async fn subagents_are_recorded_once_and_carry_taint<B: ConformanceBackend>(
         .claim_and_hydrate(&parent, "boot", 60_000, 1)
         .await
         .unwrap();
-    assert!(!lease.tainted);
     store
         .release_lease_fenced(&parent, lease.fence, "hibernated", 1)
         .await
@@ -1427,11 +1416,9 @@ async fn subagents_are_recorded_once_and_carry_taint<B: ConformanceBackend>(
         frame_entries: vec![user_entry(1, "t1"), user_entry(2, "t1")],
         checkpoint_seq: 0,
         compaction_summary: Some("summary".into()),
-        tainted: true,
         ..SubagentSeed::default()
     };
-    let mut record = subagent_record("sub_a", &parent);
-    record.tainted = true;
+    let record = subagent_record("sub_a", &parent);
     let (created, fresh) = store.create_subagent(&record, &seed).await.unwrap();
     assert!(fresh);
     assert_eq!(created.subagent_id, "sub_a");
@@ -1464,37 +1451,15 @@ async fn subagents_are_recorded_once_and_carry_taint<B: ConformanceBackend>(
     let listed = store.list_subagents(&parent).await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].subagent_id, "sub_a");
-    assert!(listed[0].tainted);
     let child = store
         .claim_and_hydrate(&created.instance_id(), "boot", 60_000, 2)
         .await
         .unwrap();
-    assert!(child.tainted, "a subagent starts with its seed's taint");
     assert_eq!(child.frame_entries.len(), 2);
     assert_eq!(child.compaction_summary.as_deref(), Some("summary"));
     assert_eq!(store.begin_subagent_run("sub_a", 3).await.unwrap(), 1);
     assert_eq!(store.begin_subagent_run("sub_a", 4).await.unwrap(), 2);
     assert_eq!(store.subagent("sub_a").await.unwrap().unwrap().runs, 2);
-
-    let parent_lease = store
-        .claim_and_hydrate(&parent, "boot", 60_000, 5)
-        .await
-        .unwrap();
-    store
-        .set_instance_tainted_fenced(&parent, parent_lease.fence, true, 6)
-        .await
-        .unwrap();
-    store
-        .release_lease_fenced(&parent, parent_lease.fence, "hibernated", 7)
-        .await
-        .unwrap();
-    assert!(
-        store
-            .claim_and_hydrate(&parent, "boot", 60_000, 8)
-            .await
-            .unwrap()
-            .tainted
-    );
 
     store
         .release_lease_fenced(&created.instance_id(), child.fence, "hibernated", 9)
@@ -1747,68 +1712,6 @@ async fn model_choices_are_fenced_stored_and_cleared<B: ConformanceBackend>(
     assert_eq!(lease.model_override, None);
 }
 
-async fn a_cleared_taint_survives_a_restart<B: ConformanceBackend>(
-    backend: &B,
-    store: B::Store,
-    location: &B::Location,
-) {
-    let id = InstanceId::new("assistant", "cleared");
-    let lease = store
-        .claim_and_hydrate(&id, "boot", 60_000, 1)
-        .await
-        .unwrap();
-    let mut page = user_entry(1, "t1");
-    page.metadata.tainted = true;
-    store
-        .append_frame_fenced(&id, lease.fence, &[page], &[], None, 60_000, 2)
-        .await
-        .unwrap();
-    store
-        .set_instance_tainted_fenced(&id, lease.fence, true, 3)
-        .await
-        .unwrap();
-    assert!(store.inspect_instance(&id).await.unwrap().unwrap().tainted);
-    assert!(matches!(
-        store
-            .clear_instance_taint_fenced(&id, lease.fence + 1, 4)
-            .await,
-        Err(StoreError::FenceLost { .. })
-    ));
-    store
-        .clear_instance_taint_fenced(&id, lease.fence, 4)
-        .await
-        .unwrap();
-    store
-        .release_lease_fenced(&id, lease.fence, "hibernated", 5)
-        .await
-        .unwrap();
-    let store = restart(backend, store, location).await;
-    assert!(!store.inspect_instance(&id).await.unwrap().unwrap().tainted);
-    let hydrated = store
-        .claim_and_hydrate(&id, "boot", 60_000, 6)
-        .await
-        .unwrap();
-    assert!(!hydrated.tainted);
-    assert_eq!(hydrated.taint_cleared_through_seq, 1);
-    let mut later = user_entry(2, "t2");
-    later.metadata.tainted = true;
-    store
-        .append_frame_fenced(&id, hydrated.fence, &[later], &[], None, 60_000, 7)
-        .await
-        .unwrap();
-    let rehydrated = store
-        .claim_and_hydrate(&id, "boot-2", 60_000, 70_000)
-        .await
-        .unwrap();
-    assert_eq!(rehydrated.taint_cleared_through_seq, 1);
-    assert!(
-        rehydrated
-            .frame_entries
-            .iter()
-            .any(|e| e.seq > rehydrated.taint_cleared_through_seq && e.metadata.tainted)
-    );
-}
-
 async fn a_judge_wait_keeps_the_lease_and_survives_a_crash<B: ConformanceBackend>(
     backend: &B,
     store: B::Store,
@@ -1856,7 +1759,7 @@ async fn a_judge_wait_keeps_the_lease_and_survives_a_crash<B: ConformanceBackend
         "a judge wait keeps the lease"
     );
     store
-        .set_instance_tainted_fenced(&id, lease.fence, false, 5)
+        .renew_lease_fenced(&id, lease.fence, 60_005, 5)
         .await
         .unwrap();
     let store = restart(backend, store, location).await;
@@ -2118,7 +2021,6 @@ fn subagent_record(subagent_id: &str, parent: &InstanceId) -> SubagentRecord {
         runs: 0,
         created_at_ms: 10,
         updated_at_ms: 10,
-        tainted: false,
     }
 }
 
@@ -3071,7 +2973,7 @@ async fn the_event_log_keeps_its_identity_until_replaced_or_renewed<B: Conforman
     assert_ne!(other.event_log_id().await.unwrap(), renewed);
 }
 
-fn text_entry(seq: u64, turn_id: &str, text: &str, tainted: bool) -> FrameEntry {
+fn text_entry(seq: u64, turn_id: &str, text: &str) -> FrameEntry {
     FrameEntry {
         seq,
         turn_id: turn_id.into(),
@@ -3080,10 +2982,7 @@ fn text_entry(seq: u64, turn_id: &str, text: &str, tainted: bool) -> FrameEntry 
             payload: json!({ "text": text }),
             attachments: Vec::new(),
         },
-        metadata: EntryMetadata {
-            tainted,
-            ..EntryMetadata::default()
-        },
+        metadata: EntryMetadata::default(),
     }
 }
 
@@ -3130,10 +3029,7 @@ async fn head_moves_are_atomic_fenced_hidden_and_survive_a_restart<B: Conformanc
         .append_frame_fenced(
             &id,
             fence,
-            &[
-                text_entry(1, "t1", "kept", false),
-                text_entry(2, "t2", "undone", true),
-            ],
+            &[text_entry(1, "t1", "kept"), text_entry(2, "t2", "undone")],
             &[],
             None,
             30_000,
@@ -3198,7 +3094,7 @@ async fn head_moves_are_atomic_fenced_hidden_and_survive_a_restart<B: Conformanc
     apply(fence, 1_005).await.unwrap();
     assert_eq!(
         store.list_frame_entries(&id, 0, 10).await.unwrap(),
-        vec![text_entry(1, "t1", "kept", false)]
+        vec![text_entry(1, "t1", "kept")]
     );
     assert_eq!(store.pending_mailbox_count(&id).await.unwrap(), 1);
     let events = store.events_since(&id, 0, 10).await.unwrap();
@@ -3225,11 +3121,10 @@ async fn head_moves_are_atomic_fenced_hidden_and_survive_a_restart<B: Conformanc
         .claim_and_hydrate(&id, "boot-b", 30_000, 40_000)
         .await
         .unwrap();
-    assert!(rehydrated.tainted, "undo never lowers taint");
     assert_eq!(rehydrated.last_message_at_ms, Some(900));
     assert_eq!(rehydrated.frame_entries.len(), 3);
     let log = FrameLog::from_persisted(rehydrated.frame_entries.clone());
-    assert_eq!(log.entries(), &[text_entry(1, "t1", "kept", false)][..]);
+    assert_eq!(log.entries(), &[text_entry(1, "t1", "kept")][..]);
     assert_eq!(log.redo_top().map(|r| r.rewind_seq), Some(3));
     assert_eq!(
         store

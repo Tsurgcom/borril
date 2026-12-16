@@ -789,17 +789,6 @@ impl BorrilStore for CountingStore {
             .cancel_suspended_instance(instance_id, detail, now_ms)
             .await
     }
-    async fn set_instance_tainted_fenced(
-        &self,
-        instance_id: &InstanceId,
-        expected_fence: u64,
-        tainted: bool,
-        now_ms: u64,
-    ) -> Result<(), StoreError> {
-        self.inner
-            .set_instance_tainted_fenced(instance_id, expected_fence, tainted, now_ms)
-            .await
-    }
     async fn insert_pending_steer_fenced(
         &self,
         instance_id: &InstanceId,
@@ -816,16 +805,6 @@ impl BorrilStore for CountingStore {
         instance_id: &InstanceId,
     ) -> Result<Vec<(String, borril_kernel::SteerMessage)>, borril_runtime::store::StoreError> {
         self.inner.load_pending_steers(instance_id).await
-    }
-    async fn clear_instance_taint_fenced(
-        &self,
-        instance_id: &InstanceId,
-        expected_fence: u64,
-        now_ms: u64,
-    ) -> Result<(), StoreError> {
-        self.inner
-            .clear_instance_taint_fenced(instance_id, expected_fence, now_ms)
-            .await
     }
     async fn set_instance_model(
         &self,

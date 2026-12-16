@@ -610,18 +610,6 @@ class Session:
             self.template_id, self.key, confirm=confirm
         )
 
-    async def clear_taint(self) -> None:
-        """Clears this session's taint.
-
-        The untrusted input the session has read so far stops counting, so
-        mutating calls stop needing approval because of it, until it reads
-        untrusted input again. Undo never clears taint.
-
-        Raises:
-            BorrilRpcError: The daemon rejected the request.
-        """
-        await self._agent.client.clear_taint(self.template_id, self.key)
-
     def _normalize_payload(self, message: Any) -> Any:
         if isinstance(message, str):
             return {"message": message}
@@ -857,7 +845,7 @@ class Session:
         The turns stay stored but hidden: the model no longer sees them, history
         leaves them out and export marks them. Their side effects stay, such as
         tools that ran, profile and memory writes, schedules and subagents.
-        Taint is never lowered. Subscribers get a `turns.undone` event.
+        Subscribers get a `turns.undone` event.
 
         Args:
             turns: How many of the latest turns to take back.

@@ -4,7 +4,7 @@ mod workspace;
 pub use limits::SandboxLimits;
 pub use workspace::{SweepReport, WorkspaceLease};
 
-use borril_kernel::{InstanceId, TrustLevel};
+use borril_kernel::{InstanceId, Permission, TrustLevel};
 use borril_runtime::{Plugin, PluginRegistrar, ToolCx, ToolError, tool_fn};
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
@@ -394,10 +394,10 @@ impl Plugin for SandboxPlugin {
             prepared: OnceCell::new(),
             cgroup_counter: AtomicU64::new(0),
         });
-        let bash_trust = if sandbox.config.network {
-            TrustLevel::UntrustedExternal
+        let (bash_trust, bash_permission) = if sandbox.config.network {
+            (TrustLevel::UntrustedExternal, Permission::AskIfMutating)
         } else {
-            TrustLevel::Trusted
+            (TrustLevel::Trusted, Permission::Allow)
         };
         let s = sandbox.clone();
         plugin.tool(
@@ -406,6 +406,7 @@ impl Plugin for SandboxPlugin {
                 async move { s.bash(args, cx).await }
             })
             .mutating()
+            .permission(bash_permission)
             .trust(bash_trust),
         );
         let s = sandbox.clone();
@@ -435,7 +436,8 @@ impl Plugin for SandboxPlugin {
                     .await
                 }
             })
-            .mutating(),
+            .mutating()
+            .permission(Permission::Allow),
         );
         let s = sandbox.clone();
         plugin.tool(
@@ -449,7 +451,8 @@ impl Plugin for SandboxPlugin {
                     .await
                 }
             })
-            .mutating(),
+            .mutating()
+            .permission(Permission::Allow),
         );
         let s = sandbox.clone();
         plugin.tool(

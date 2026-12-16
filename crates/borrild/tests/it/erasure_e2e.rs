@@ -170,7 +170,7 @@ async fn instances_are_deleted_and_exported_over_the_wire_and_observers_cannot_d
     let mut host = Client::connect(&sock, "host").await;
     for template in [
         json!({ "id": "helper", "model": "scripted/m1" }),
-        json!({ "id": "boss", "model": "scripted/m1", "subagents": ["helper"] }),
+        json!({ "id": "boss", "model": "scripted/m1", "subagents": ["helper"], "permission_mode": "allow_all" }),
         json!({ "id": "notes", "model": "scripted/m1" }),
     ] {
         host.call("template.upsert", template).await.unwrap();
