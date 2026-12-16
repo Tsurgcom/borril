@@ -847,7 +847,9 @@ class Session:
         Returns:
             The plan: `target`, `changes` (each with `path` and `kind`, one of
             `modify`, `create` or `delete`), `conflicts` (paths changed outside
-            the agent) and `applied` (whether files were changed).
+            the agent), `skipped` (paths left as they are, each with `path` and
+            `reason`: `nested_repository` or `too_large`) and `applied`
+            (whether files were changed).
 
         Raises:
             BorrilRpcError: A turn is running (`data["checkpoint"]` is
