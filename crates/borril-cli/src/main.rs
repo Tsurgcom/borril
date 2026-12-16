@@ -412,7 +412,6 @@ fn owner(launched: Launched, template_id: String, who: Who) -> (Started, HostLin
 async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostLink), String> {
     match target {
         Target::Python(t) => {
-            check_python_sdk(&t.python).await?;
             let (host, link) = PythonHost::spawn(&t)
                 .map_err(|e| format!("cannot start {}: {e}", t.python.display()))?;
             Ok((Started::Python(host), link))
@@ -1113,6 +1112,11 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
 async fn run_target(target: Target, who: Who, opts: OneTurn) -> ExitCode {
     if !who.writable {
         return usage_error(&who.refusal());
+    }
+    if let Target::Python(t) = &target
+        && let Err(e) = check_python_sdk(&t.python).await
+    {
+        return usage_error(&e);
     }
     let json_out = opts.json;
     let (started, link) = match start(target, who, false).await {
