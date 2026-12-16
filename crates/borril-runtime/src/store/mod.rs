@@ -3,11 +3,12 @@ pub mod conformance;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod sqlite;
+pub mod upgrade;
 
 use async_trait::async_trait;
 use borril_kernel::{
-    CoreProfile, Envelope, FailureCode, FrameEntry, HostEvent, InstanceId, PendingInteraction,
-    PermissionMode, SteerMessage, SuspendedSnapshot, TokenUsage, TurnOutcome,
+    CoreProfile, Envelope, FailureCode, FrameEntry, HostEvent, InstanceId, Limit,
+    PendingInteraction, PermissionMode, SteerMessage, SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -64,6 +65,8 @@ impl SqliteSynchronous {
 pub struct SqliteOptions {
     pub synchronous: SqliteSynchronous,
     pub busy_timeout_ms: u32,
+    /// What opening a database with an older schema does.
+    pub upgrade: UpgradePolicy,
 }
 
 impl Default for SqliteOptions {
@@ -71,8 +74,22 @@ impl Default for SqliteOptions {
         Self {
             synchronous: SqliteSynchronous::Full,
             busy_timeout_ms: 5_000,
+            upgrade: UpgradePolicy::Automatic,
         }
     }
+}
+
+/// What opening a store whose schema is older than this build does.
+///
+/// A store newer than the build is always refused, and a new, empty store is always created.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpgradePolicy {
+    /// Upgrade on open. A SQLite file is first copied to `<path>.v<old>.bak` and the copy is
+    /// checked. The development profile uses this.
+    #[default]
+    Automatic,
+    /// Refuse to open until `borrild upgrade` has run. The production profile uses this.
+    Explicit,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +255,15 @@ pub struct TraceQuery {
     pub until_ms: Option<u64>,
     pub after_id: Option<i64>,
     pub limit: usize,
+}
+
+/// Model spend in one minute, as [`BorrilStore::spend_since`] returns it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendBucket {
+    /// Start of the minute, in milliseconds since the Unix epoch.
+    pub start_ms: u64,
+    /// Spend in the minute, in micro-dollars.
+    pub cost_microdollars: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1111,6 +1137,45 @@ pub trait BorrilStore: Send + Sync {
         instance_id: &InstanceId,
         now_ms: u64,
     ) -> Result<Option<InstanceExport>, StoreError>;
+
+    /// Returns whether a message with this idempotency key was already enqueued for the
+    /// instance, so a retry is answered with the existing turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn has_idempotency_key(
+        &self,
+        instance_id: &InstanceId,
+        idempotency_key: &str,
+    ) -> Result<bool, StoreError>;
+
+    /// Returns what the user `key` spent on model calls since `since_ms`, in every agent and
+    /// every subagent below them, summed into one-minute buckets, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn spend_since(&self, key: &str, since_ms: u64) -> Result<Vec<SpendBucket>, StoreError>;
+
+    /// Returns the host's daily spend cap for the user `key`, or `None` when it set none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn daily_spend_cap(&self, key: &str) -> Result<Option<Limit<u64>>, StoreError>;
+
+    /// Stores the host's daily spend cap for the user `key`, or removes it with `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be written.
+    async fn set_daily_spend_cap(
+        &self,
+        key: &str,
+        cap: Option<Limit<u64>>,
+        now_ms: u64,
+    ) -> Result<(), StoreError>;
 
     /// Lists the instances with anything stored under `key`, in any template.
     ///

@@ -26,12 +26,24 @@ impl BorrilRuntime {
     /// # use borril_runtime::BorrilRuntime;
     /// # use borril_kernel::PermissionMode;
     /// # fn demo(rt: &BorrilRuntime) {
-    /// rt.set_template_permission_mode("assistant", PermissionMode::Ask);
+    /// rt.set_template_permission_mode("assistant", PermissionMode::Ask).unwrap();
     /// assert_eq!(rt.template_permission_mode("assistant"), PermissionMode::Ask);
     /// # }
     /// ```
-    pub fn set_template_permission_mode(&self, template_id: &str, mode: PermissionMode) {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] for [`PermissionMode::AllowAll`] under the
+    /// production profile unless the host confirmed it with
+    /// [`set_allow_all_confirmed`](Self::set_allow_all_confirmed).
+    pub fn set_template_permission_mode(
+        &self,
+        template_id: &str,
+        mode: PermissionMode,
+    ) -> Result<(), RuntimeError> {
+        self.check_production_mode(mode)?;
         self.update_template_permissions(template_id, |p| p.mode = mode);
+        Ok(())
     }
 
     /// Returns the permission mode a template's sessions default to, [`PermissionMode::Auto`]
@@ -49,8 +61,21 @@ impl BorrilRuntime {
     /// use the template's utility model.
     ///
     /// Without a judge model and without a utility model, auto mode asks a person instead.
-    pub fn set_template_judge_model(&self, template_id: &str, judge: Option<ModelRef>) {
+    ///
+    /// # Errors
+    ///
+    /// Under the production profile, returns [`RuntimeError::Validation`] when the judge model
+    /// cannot be resolved: its provider has no credentials, the catalog does not know it, or
+    /// it has no price while a spend cap is set.
+    pub async fn set_template_judge_model(
+        &self,
+        template_id: &str,
+        judge: Option<ModelRef>,
+    ) -> Result<(), RuntimeError> {
+        self.check_template_permissions(template_id, None, judge.as_ref())
+            .await?;
         self.update_template_permissions(template_id, |p| p.judge = judge);
+        Ok(())
     }
 
     fn update_template_permissions(
@@ -80,6 +105,9 @@ impl BorrilRuntime {
         instance_id: &InstanceId,
         mode: Option<PermissionMode>,
     ) -> Result<(), RuntimeError> {
+        if let Some(mode) = mode {
+            self.check_production_mode(mode)?;
+        }
         if self
             .default_port_for_template(&instance_id.template_id)
             .await

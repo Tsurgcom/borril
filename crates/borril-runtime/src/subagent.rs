@@ -18,9 +18,9 @@ use async_trait::async_trait;
 use borril_kernel::{
     CancelReason, CancelScope, CompactionReason, ConcurrencyClass, CoreProfile, Effect,
     EntryMetadata, Envelope, ExecutionTreeBudget, FailureCode, FrameEntryKind, FrameLog, HostEvent,
-    InstanceId, InstanceState, JUDGE_INTERACTION_KIND, KernelEvent, LifecycleState, ModelRef,
-    PendingInteraction, PermissionMode, PermissionSettings, ResumeDecision, SenderRef, SpawnMode,
-    TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolSpec, TrustLevel, TurnOutcome,
+    InstanceId, InstanceState, JUDGE_INTERACTION_KIND, KernelEvent, LifecycleState, Limit,
+    ModelRef, PendingInteraction, PermissionMode, PermissionSettings, ResumeDecision, SenderRef,
+    SpawnMode, TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolSpec, TrustLevel, TurnOutcome,
 };
 use borril_providers::{CacheRetention, ModelProvider, SessionConfig};
 use futures::stream::{FuturesOrdered, StreamExt};
@@ -363,6 +363,14 @@ fn stable_subagent_id(parent_ctx: &ActorContext, index: usize) -> String {
     format!("sub_{}", &digest[..32])
 }
 
+fn stored_limit(max_steps: u32) -> Limit<u32> {
+    if max_steps == u32::MAX {
+        Limit::Unlimited
+    } else {
+        Limit::At(max_steps)
+    }
+}
+
 fn effective_template(
     entry: &TemplateEntry,
     tools: &ScopedToolRegistry,
@@ -372,9 +380,10 @@ fn effective_template(
     template.budget_policy.max_steps_per_turn = template
         .budget_policy
         .max_steps_per_turn
-        .min(record.max_steps)
-        .max(1);
-    template.max_subagent_depth = template.max_subagent_depth.min(record.max_depth);
+        .tighter(stored_limit(record.max_steps.max(1)));
+    template.max_subagent_depth = template
+        .max_subagent_depth
+        .tighter(Limit::At(record.max_depth));
     let scoped = match &record.allowed_tools {
         Some(allowed) => {
             let narrowed = tools.narrow(allowed);
@@ -701,8 +710,9 @@ impl RuntimeInner {
         };
         let max_depth = parent_template
             .max_subagent_depth
-            .min(entry.spec.max_subagent_depth)
-            .min(8);
+            .tighter(entry.spec.max_subagent_depth)
+            .tighter(Limit::At(8))
+            .value_or_max();
         let child_depth = parent_ctx.depth.saturating_add(1);
         if child_depth > max_depth {
             return Err(RuntimeError::SubagentDepthExceeded {
@@ -714,10 +724,11 @@ impl RuntimeInner {
             .spec
             .budget_policy
             .max_steps_per_turn
-            .min(parent_template.budget_policy.max_steps_per_turn);
+            .tighter(parent_template.budget_policy.max_steps_per_turn);
         if let Some(cap) = req.max_steps_override {
-            max_steps = max_steps.min(cap);
+            max_steps = max_steps.tighter(Limit::At(cap));
         }
+        let max_steps = max_steps.value_or_max();
 
         let subagent_id = stable_subagent_id(parent_ctx, index);
         if let Some(existing) = self.store.subagent(&subagent_id).await? {
@@ -1728,6 +1739,7 @@ impl ChildLoop {
                     now_ms,
                     zone: None,
                     turn_started_at_ms: None,
+                    turn_spent_before_microdollars: 0,
                 },
             )
             .await;
@@ -2096,6 +2108,7 @@ impl ChildLoop {
                         self.rt.store.clone(),
                         self.rt.pricing.clone(),
                         self.instance_id.canonical(),
+                        self.driver.root_turn_id.clone(),
                         request,
                         self.internal_tx.clone(),
                     );
@@ -2248,7 +2261,7 @@ impl ChildLoop {
                     host_truth_baseline,
                     core_profile_baseline,
                 } => {
-                    let summary = self
+                    let (summary, cost_microdollars) = self
                         .compact(
                             reason,
                             entries_to_summarize,
@@ -2279,6 +2292,7 @@ impl ChildLoop {
                         KernelEvent::CompactionCompleted {
                             summary,
                             new_checkpoint_seq,
+                            cost_microdollars,
                         },
                     ));
                 }
@@ -2555,7 +2569,7 @@ impl ChildLoop {
         previous_summary: Option<String>,
         request: borril_kernel::ProjectedRequest,
         use_fallback: bool,
-    ) -> String {
+    ) -> (String, u64) {
         let start_ns = now_unix_nano();
         let conversation_model = match self.template.model_policy.fallback.as_ref() {
             Some(fb) if use_fallback => fb.clone(),
@@ -2622,8 +2636,8 @@ impl ChildLoop {
             parent_span_id: None,
             name: "compact".into(),
             operation_name: "compact".into(),
-            provider_name: Some(out.provider_id),
-            request_model: Some(out.model),
+            provider_name: Some(out.provider_id.clone()),
+            request_model: Some(out.model.clone()),
             finish_reasons: Vec::new(),
             input_tokens: Some(u64::from(out.usage.input_tokens)),
             output_tokens: Some(u64::from(out.usage.output_tokens)),
@@ -2639,7 +2653,17 @@ impl ChildLoop {
             start_time_unix_nano: start_ns,
             end_time_unix_nano: now_unix_nano(),
         });
-        out.summary
+        let cost_microdollars = crate::actor::record_compaction_cost(
+            self.rt.store.as_ref(),
+            &self.rt.pricing,
+            &self.instance_id,
+            &self.turn_id,
+            &self.driver.root_turn_id,
+            &out,
+            now_unix_nano().saturating_sub(start_ns) / 1_000_000,
+        )
+        .await;
+        (out.summary, cost_microdollars)
     }
 }
 

@@ -155,7 +155,7 @@ mod tests {
             available_skills: Vec::new(),
             tools,
             allowed_subagents: Vec::new(),
-            max_subagent_depth: 1,
+            max_subagent_depth: crate::Limit::At(1),
             ports: Vec::new(),
             core_profile_schema: CoreProfileSchema::default(),
             budget_policy: BudgetPolicy::default(),

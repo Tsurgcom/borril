@@ -9,7 +9,7 @@ use crate::wire::{
 };
 use borril_kernel::{
     ActiveHours, BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart, CoreProfileSchema,
-    DenialSource, HostEvent, InstanceId, ModelPolicy, ModelRef, PortSpec, ProactiveSettings,
+    DenialSource, HostEvent, InstanceId, Limit, ModelPolicy, ModelRef, PortSpec, ProactiveSettings,
     ReasoningEffort, ResumeDecision, SkillSummary, StreamMode, TemplateSpec, TimeSettings,
     ToolSpec, TrustLevel, TurnOutcome,
 };
@@ -924,6 +924,7 @@ fn is_observer_allowed_method(method: &str) -> bool {
             | "schedule.list"
             | "subagent.list"
             | "command.list"
+            | "user.daily_spend"
     )
 }
 
@@ -1011,12 +1012,15 @@ async fn handle_request(
         "instance.set_permission_mode" => (handle_set_permission_mode(state, params).await, None),
         "instance.permission_mode" => (handle_permission_mode(state, params).await, None),
         "instance.clear_taint" => (handle_clear_taint(state, params).await, None),
-        "template.set_permission_mode" => {
-            (handle_set_template_permission_mode(state, params), None)
-        }
+        "template.set_permission_mode" => (
+            handle_set_template_permission_mode(state, params).await,
+            None,
+        ),
         "template.permission_mode" => (handle_template_permission_mode(state, params), None),
         "instance.delete" => (handle_instance_delete(state, params).await, None),
         "instance.delete_key" => (handle_instance_delete_key(state, params).await, None),
+        "user.daily_spend" => (handle_user_daily_spend(state, params).await, None),
+        "user.set_daily_spend_cap" => (handle_user_set_daily_spend_cap(state, params).await, None),
         "instance.export" => (handle_instance_export(state, params).await, None),
         "instance.compact" => (handle_instance_compact(state, params).await, None),
         "command.list" => (handle_command_list(state, params).await, None),
@@ -1178,8 +1182,10 @@ async fn handle_daemon_stats(state: &DaemonState) -> Result<Value, RpcError> {
     let pricing_count = state.runtime.list_pricing().len();
     let active_hooks = state.hub.active_hook_names().await;
 
+    let limits = state.runtime.limits();
     Ok(json!({
         "status": status,
+        "profile": limits.profile().as_str(),
         "version": env!("CARGO_PKG_VERSION"),
         "protocol_version": PROTOCOL_VERSION,
         "daemon_boot_id": state.runtime.boot_id(),
@@ -1644,8 +1650,8 @@ struct RegisterTemplateParams {
     allowed_mounts: Vec<String>,
     #[serde(default)]
     allowed_subagents: Vec<String>,
-    #[serde(default = "default_depth")]
-    max_subagent_depth: u8,
+    #[serde(default)]
+    max_subagent_depth: Limit<u8>,
     #[serde(default)]
     manage_subagents: bool,
     #[serde(default)]
@@ -1772,10 +1778,6 @@ fn time_settings(params: Option<TimeParams>) -> Result<TimeSettings, RpcError> {
     };
     settings.validate().map_err(RpcError::validation)?;
     Ok(settings)
-}
-
-fn default_depth() -> u8 {
-    3
 }
 
 fn default_gate_timeout_ms() -> u64 {
@@ -2115,11 +2117,12 @@ async fn handle_register_template(
     };
 
     let (commands, command_tools) = p.commands.into_set()?;
+    p.permissions.check(state, &p.id).await?;
     let permissions = p.permissions;
     let plugin_tools =
         register_template_with_plugins(state, template, skills.resources, &p.plugins, commands)
             .await?;
-    permissions.apply(state, &p.id)?;
+    permissions.apply(state, &p.id).await?;
     let mut owned_tools = p.allowed_tools.clone();
     owned_tools.extend(plugin_tools);
     owned_tools.extend(command_tools);
@@ -2172,7 +2175,13 @@ struct UpsertTemplateParams {
     #[serde(default)]
     output_schema: Option<Value>,
     #[serde(default)]
-    max_steps_per_turn: Option<u32>,
+    max_steps_per_turn: Limit<u32>,
+    #[serde(default)]
+    max_turn_spend_microdollars: Limit<u64>,
+    #[serde(default)]
+    max_turn_model_calls: Limit<u32>,
+    #[serde(default)]
+    max_subagent_depth: Limit<u8>,
     #[serde(default)]
     max_context_tokens: Option<u32>,
     #[serde(default)]
@@ -2202,19 +2211,35 @@ struct WireTemplatePermissions {
 }
 
 impl WireTemplatePermissions {
-    fn apply(self, state: &DaemonState, template_id: &str) -> Result<(), RpcError> {
-        let judge = self
-            .judge_model
+    fn judge(&self) -> Result<Option<ModelRef>, RpcError> {
+        self.judge_model
             .as_deref()
             .map(|spec| parse_provider_model(spec, None))
-            .transpose()?;
+            .transpose()
+    }
+
+    async fn check(&self, state: &DaemonState, template_id: &str) -> Result<(), RpcError> {
+        state
+            .runtime
+            .check_template_permissions(template_id, self.permission_mode, self.judge()?.as_ref())
+            .await
+            .map_err(command_rpc_error)
+    }
+
+    async fn apply(self, state: &DaemonState, template_id: &str) -> Result<(), RpcError> {
+        let judge = self.judge()?;
         if let Some(mode) = self.permission_mode {
             state
                 .runtime
-                .set_template_permission_mode(template_id, mode);
+                .set_template_permission_mode(template_id, mode)
+                .map_err(command_rpc_error)?;
         }
         if judge.is_some() {
-            state.runtime.set_template_judge_model(template_id, judge);
+            state
+                .runtime
+                .set_template_judge_model(template_id, judge)
+                .await
+                .map_err(command_rpc_error)?;
         }
         Ok(())
     }
@@ -2400,10 +2425,12 @@ async fn handle_upsert_template(
         add_subagent_tools(&p.id, &p.subagents, &mut resolved_specs)?;
     }
 
-    let mut budget = BudgetPolicy::default();
-    if let Some(steps) = p.max_steps_per_turn {
-        budget.max_steps_per_turn = steps;
-    }
+    let mut budget = BudgetPolicy {
+        max_steps_per_turn: p.max_steps_per_turn,
+        max_turn_spend_microdollars: p.max_turn_spend_microdollars,
+        max_turn_model_calls: p.max_turn_model_calls,
+        ..BudgetPolicy::default()
+    };
     if let Some(ctx_toks) = p.max_context_tokens {
         budget.max_context_tokens = ctx_toks;
     }
@@ -2427,7 +2454,7 @@ async fn handle_upsert_template(
         available_skills: skills.available,
         tools: resolved_specs,
         allowed_subagents: p.subagents,
-        max_subagent_depth: 3,
+        max_subagent_depth: p.max_subagent_depth,
         ports: vec![PortSpec {
             id: p.port_id.clone(),
             output_schema: p.output_schema,
@@ -2445,11 +2472,12 @@ async fn handle_upsert_template(
     };
 
     let (commands, command_tools) = p.commands.into_set()?;
+    p.permissions.check(state, &p.id).await?;
     let permissions = p.permissions;
     let plugin_tools =
         register_template_with_plugins(state, template, skills.resources, &p.plugins, commands)
             .await?;
-    permissions.apply(state, &p.id)?;
+    permissions.apply(state, &p.id).await?;
     let mut owned_tools = p.tools.clone();
     owned_tools.extend(plugin_tools);
     owned_tools.extend(command_tools);
@@ -2688,7 +2716,31 @@ fn default_true() -> bool {
     true
 }
 
+fn spend_limit_rpc_error(e: &RuntimeError) -> Option<RpcError> {
+    let RuntimeError::DailySpendLimitReached {
+        key,
+        spent_microdollars,
+        cap_microdollars,
+        resets_in_ms,
+    } = e
+    else {
+        return None;
+    };
+    Some(RpcError::daily_spend_limit(
+        e.to_string(),
+        json!({
+            "key": key,
+            "spent_microdollars": spent_microdollars,
+            "cap_microdollars": cap_microdollars,
+            "resets_in_ms": resets_in_ms,
+        }),
+    ))
+}
+
 fn command_rpc_error(e: RuntimeError) -> RpcError {
+    if let Some(limited) = spend_limit_rpc_error(&e) {
+        return limited;
+    }
     match e {
         RuntimeError::Validation(_)
         | RuntimeError::NotFound(_)
@@ -2832,7 +2884,12 @@ async fn handle_dispatch(
         Err(e @ RuntimeError::Deleting(_)) => {
             return (Err(RpcError::validation(e.to_string())), None);
         }
-        Err(e) => return (Err(RpcError::internal(e.to_string())), None),
+        Err(e) => {
+            return (
+                Err(spend_limit_rpc_error(&e).unwrap_or_else(|| RpcError::internal(e.to_string()))),
+                None,
+            );
+        }
     };
 
     let reply = json!({
@@ -3252,7 +3309,7 @@ struct SetTemplatePermissionModeParams {
     judge_model: Option<String>,
 }
 
-fn handle_set_template_permission_mode(
+async fn handle_set_template_permission_mode(
     state: &DaemonState,
     params: Value,
 ) -> Result<Value, RpcError> {
@@ -3265,10 +3322,18 @@ fn handle_set_template_permission_mode(
         .transpose()?;
     state
         .runtime
-        .set_template_permission_mode(&p.template_id, p.mode);
+        .check_template_permissions(&p.template_id, Some(p.mode), judge.as_ref())
+        .await
+        .map_err(command_rpc_error)?;
     state
         .runtime
-        .set_template_judge_model(&p.template_id, judge);
+        .set_template_permission_mode(&p.template_id, p.mode)
+        .map_err(command_rpc_error)?;
+    state
+        .runtime
+        .set_template_judge_model(&p.template_id, judge)
+        .await
+        .map_err(command_rpc_error)?;
     Ok(json!({ "ok": true, "mode": p.mode }))
 }
 
@@ -3302,6 +3367,9 @@ impl InstanceKeyParams {
 }
 
 fn erasure_rpc_error(e: RuntimeError) -> RpcError {
+    if let Some(limited) = spend_limit_rpc_error(&e) {
+        return limited;
+    }
     match e {
         RuntimeError::Validation(message) => RpcError::validation(message),
         RuntimeError::Deleting(_) | RuntimeError::Draining => RpcError::validation(e.to_string()),
@@ -3339,6 +3407,44 @@ async fn handle_instance_delete_key(state: &DaemonState, params: Value) -> Resul
         .await
         .map_err(erasure_rpc_error)?;
     Ok(json!({ "key": p.key, "deleted": deleted }))
+}
+
+#[derive(Deserialize)]
+struct DailySpendCapParams {
+    key: String,
+    cap_microdollars: Option<Limit<u64>>,
+}
+
+async fn handle_user_daily_spend(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: DeleteKeyParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let spend = state
+        .runtime
+        .daily_spend(&p.key)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(json!({
+        "key": spend.key,
+        "spent_microdollars": spend.spent_microdollars,
+        "cap_microdollars": spend.cap_microdollars,
+        "cap_source": spend.cap_source.to_string(),
+        "limit_reached": spend.limit_reached(),
+        "resets_in_ms": spend.resets_in_ms,
+    }))
+}
+
+async fn handle_user_set_daily_spend_cap(
+    state: &DaemonState,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: DailySpendCapParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    state
+        .runtime
+        .set_daily_spend_cap(&p.key, p.cap_microdollars)
+        .await
+        .map_err(erasure_rpc_error)?;
+    handle_user_daily_spend(state, json!({ "key": p.key })).await
 }
 
 async fn handle_instance_export(state: &DaemonState, params: Value) -> Result<Value, RpcError> {

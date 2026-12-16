@@ -1,3 +1,4 @@
+use crate::limit::Limit;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -221,7 +222,16 @@ fn default_idle_compaction_min_tokens() -> Option<u32> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetPolicy {
-    pub max_steps_per_turn: u32,
+    /// Model calls one turn may make. The last one is told to answer.
+    #[serde(default)]
+    pub max_steps_per_turn: Limit<u32>,
+    /// Spend allowed for one turn, in micro-dollars, counting the whole subagent tree, the
+    /// permission judge and compaction. Once reached, the next model call is told to answer.
+    #[serde(default)]
+    pub max_turn_spend_microdollars: Limit<u64>,
+    /// Model calls allowed across one turn's whole subagent tree.
+    #[serde(default)]
+    pub max_turn_model_calls: Limit<u32>,
     pub max_model_retries: u8,
     pub max_context_tokens: u32,
     #[serde(default = "default_compact_reserve")]
@@ -247,8 +257,11 @@ pub struct BudgetPolicy {
 
 impl BudgetPolicy {
     pub fn validate(&self) -> Result<(), String> {
-        if self.max_steps_per_turn == 0 {
+        if self.max_steps_per_turn == Limit::At(0) {
             return Err("budget_policy.max_steps_per_turn must be >= 1".into());
+        }
+        if self.max_turn_model_calls == Limit::At(0) {
+            return Err("budget_policy.max_turn_model_calls must be >= 1".into());
         }
         if self.max_context_tokens == 0 {
             return Err("budget_policy.max_context_tokens must be >= 1".into());
@@ -321,7 +334,9 @@ impl BudgetPolicy {
 impl Default for BudgetPolicy {
     fn default() -> Self {
         Self {
-            max_steps_per_turn: u32::MAX,
+            max_steps_per_turn: Limit::Unset,
+            max_turn_spend_microdollars: Limit::Unset,
+            max_turn_model_calls: Limit::Unset,
             max_model_retries: 3,
             max_context_tokens: 128_000,
             compact_reserve_tokens: default_compact_reserve(),
@@ -452,10 +467,6 @@ impl CoreProfile {
     }
 }
 
-fn default_max_subagent_depth() -> u8 {
-    3
-}
-
 fn default_auto_recall_limit() -> usize {
     5
 }
@@ -477,8 +488,8 @@ pub struct TemplateSpec {
     pub tools: Vec<ToolSpec>,
     #[serde(default)]
     pub allowed_subagents: Vec<String>,
-    #[serde(default = "default_max_subagent_depth")]
-    pub max_subagent_depth: u8,
+    #[serde(default)]
+    pub max_subagent_depth: Limit<u8>,
     pub ports: Vec<PortSpec>,
     pub core_profile_schema: CoreProfileSchema,
     pub budget_policy: BudgetPolicy,

@@ -28,4 +28,5 @@ uuid.workspace = true
 [dev-dependencies]
 borril-runtime = { path = "../borril-runtime", features = ["otel", "conformance"] }
 tokio = { workspace = true, features = ["test-util", "process"] }
+rusqlite.workspace = true
 wat = "1.264"

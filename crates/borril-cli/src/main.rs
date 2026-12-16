@@ -254,7 +254,7 @@ fn target(
 
 async fn local_runtime(db: Option<String>) -> Result<Launched, String> {
     let opts = DaemonOptions {
-        db: db.unwrap_or_else(|| ":memory:".to_string()),
+        db: Some(db.unwrap_or_else(|| ":memory:".to_string())),
         ..DaemonOptions::default()
     };
     launch(opts).await.map_err(|e| e.to_string())
@@ -999,6 +999,62 @@ fn db_problem(db: &str) -> Option<String> {
     }
 }
 
+async fn schema_info(db: &str, profile: &str, doctor: &mut Doctor) -> Value {
+    let status = match borrild::StoreLocation::parse(db) {
+        Ok(location) => location.schema_status().await,
+        Err(e) => Err(e),
+    };
+    let status = match status {
+        Ok(status) => status,
+        Err(_) if !db.contains("://") && !Path::new(db).exists() => {
+            return json!({ "exists": false, "build": borril_runtime::store::upgrade::CURRENT_SCHEMA_VERSION });
+        }
+        Err(e) => {
+            doctor.check("warn", "schema", e);
+            return Value::Null;
+        }
+    };
+    let pending = status.current > 0 && status.current < status.target;
+    let newer = status.current > status.target;
+    let production = profile == "production";
+    if newer {
+        doctor.check(
+            "fail",
+            "schema",
+            format!(
+                "the database has schema version {}, newer than this build's {}: upgrade Borril",
+                status.current, status.target
+            ),
+        );
+    } else if pending && production {
+        doctor.check(
+            "fail",
+            "schema",
+            format!(
+                "production refuses to start on schema version {}: run borrild upgrade --db {db}",
+                status.current
+            ),
+        );
+    } else if pending {
+        doctor.check(
+            "warn",
+            "schema",
+            format!(
+                "schema version {} is upgraded to {} on next open, after a backup to {db}.v{}.bak",
+                status.current, status.target, status.current
+            ),
+        );
+    }
+    json!({
+        "exists": true,
+        "version": status.current,
+        "build": status.target,
+        "upgrade_pending": pending,
+        "newer_than_build": newer,
+        "production_refuses": newer || (pending && production),
+    })
+}
+
 async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
     let mut doctor = Doctor { checks: Vec::new() };
     let python = find_python(args.python.as_deref());
@@ -1051,8 +1107,40 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
             );
         }
     }
+    let mut settings = DaemonOptions {
+        profile: args.profile,
+        config_path: args.config.clone(),
+        ..DaemonOptions::default()
+    };
+    let profile_info = match settings.prepare() {
+        Ok(prepared) => json!({
+            "name": prepared.profile.as_str(),
+            "source": prepared.profile_source,
+            "config_file": prepared.config_file.as_ref().map(|f| f.path.display().to_string()),
+            "limits": prepared
+                .limits
+                .entries()
+                .into_iter()
+                .map(|(name, value, source)| json!({
+                    "key": name.key(),
+                    "value": name.render(value),
+                    "source": source.to_string(),
+                }))
+                .collect::<Vec<_>>(),
+        }),
+        Err(e) => {
+            doctor.check("fail", "config", e);
+            Value::Null
+        }
+    };
     let mut providers = Vec::new();
-    match local_runtime(Some(":memory:".into())).await {
+    let catalog_opts = DaemonOptions {
+        db: Some(":memory:".into()),
+        profile: Some(borril_runtime::Profile::Development),
+        config_path: args.config.clone(),
+        ..DaemonOptions::default()
+    };
+    match launch(catalog_opts).await.map_err(|e| e.to_string()) {
         Ok(launched) => {
             for info in launched.runtime.catalog().providers() {
                 let registered = launched.env_providers.contains(&info.id);
@@ -1100,6 +1188,11 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
             "no place for the chat database; set BORRIL_HOME",
         ),
     }
+    let profile_name = profile_info["name"].as_str().unwrap_or("development");
+    let schema = match &db {
+        Some(db) if db != ":memory:" => schema_info(db, profile_name, &mut doctor).await,
+        _ => Value::Null,
+    };
     let bwrap = std::env::var_os("PATH").and_then(|p| {
         std::env::split_paths(&p)
             .map(|d| d.join("bwrap"))
@@ -1116,8 +1209,9 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
         "version": env!("CARGO_PKG_VERSION"),
         "protocol_version": borrild::wire::PROTOCOL_VERSION,
         "python": python_info,
+        "profile": profile_info,
         "providers": providers,
-        "db": { "path": db, "source": db_source },
+        "db": { "path": db, "source": db_source, "schema": schema },
         "sandbox": { "bwrap": bwrap.map(|p| p.display().to_string()) },
     });
     (report, doctor)
@@ -1145,11 +1239,45 @@ fn format_doctor(report: &Value) -> String {
         text(&py["path"]),
         text(&py["version"])
     ));
+    let profile = &report["profile"];
+    if profile.is_object() {
+        lines.push(format!(
+            "  profile    {} (from {})",
+            text(&profile["name"]),
+            text(&profile["source"])
+        ));
+        lines.push(format!("  config     {}", text(&profile["config_file"])));
+    }
     lines.push(format!(
         "  db         {} (from {})",
         text(&report["db"]["path"]),
         text(&report["db"]["source"])
     ));
+    let schema = &report["db"]["schema"];
+    if schema["exists"] == true {
+        let state = if schema["newer_than_build"] == true {
+            "newer than this build"
+        } else if schema["upgrade_pending"] == true {
+            "upgrade pending"
+        } else {
+            "up to date"
+        };
+        let refusal = if schema["production_refuses"] == true {
+            ", production refuses to start"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "  schema     v{} (this build v{}, {state}{refusal})",
+            text(&schema["version"]),
+            text(&schema["build"])
+        ));
+    } else if schema["exists"] == false {
+        lines.push(format!(
+            "  schema     no database yet (created at v{})",
+            text(&schema["build"])
+        ));
+    }
     lines.push(format!(
         "  sandbox    {}",
         match &report["sandbox"]["bwrap"] {
@@ -1157,6 +1285,23 @@ fn format_doctor(report: &Value) -> String {
             _ => "bwrap not found".into(),
         }
     ));
+    if let Some(limits) = profile["limits"].as_array() {
+        lines.push(String::new());
+        lines.push(format!("limits ({})", text(&profile["name"])));
+        let width = limits
+            .iter()
+            .map(|l| text(&l["key"]).chars().count())
+            .max()
+            .unwrap_or(0);
+        for l in limits {
+            lines.push(format!(
+                "  {:<width$}  {:<20}  {}",
+                text(&l["key"]),
+                text(&l["value"]),
+                text(&l["source"])
+            ));
+        }
+    }
     if let Some(providers) = report["providers"].as_array() {
         lines.push(String::new());
         lines.push("providers".into());

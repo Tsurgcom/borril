@@ -82,6 +82,14 @@ impl RuntimeInner {
         envelope: &Envelope,
         idempotency_key: Option<&str>,
     ) -> Result<EnqueueResult, RuntimeError> {
+        let retry = match idempotency_key {
+            Some(key) => self.store.has_idempotency_key(instance_id, key).await?,
+            None => false,
+        };
+        if !retry {
+            self.check_daily_spend(instance_id, crate::actor::now_epoch_ms())
+                .await?;
+        }
         self.admitted(instance_id, || async {
             Ok(self
                 .store
@@ -397,7 +405,8 @@ impl BorrilRuntime {
     ///
     /// Runs [`delete_instance`](Self::delete_instance) for the instance with that key in each
     /// registered agent and in each agent the store still holds data for. Instances under
-    /// other keys are not touched, including forks and sessions copied to a new key.
+    /// other keys are not touched, including forks and sessions copied to a new key. The
+    /// host's daily spend cap for the key is removed last.
     ///
     /// Returns the deletions of the instances that had data stored, ordered by instance ID.
     ///
@@ -426,6 +435,10 @@ impl BorrilRuntime {
                 deleted.push(deletion);
             }
         }
+        self.inner()
+            .store
+            .set_daily_spend_cap(key, None, crate::actor::now_epoch_ms())
+            .await?;
         Ok(deleted)
     }
 

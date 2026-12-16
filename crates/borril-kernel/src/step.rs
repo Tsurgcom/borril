@@ -48,7 +48,13 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             now_ms,
             zone,
             turn_started_at_ms,
-        } => handle_mailbox_pop(state, envelope, now_ms, zone, turn_started_at_ms),
+            turn_spent_before_microdollars,
+        } => {
+            if !state.is_child_subagent {
+                state.tree_budget.seed_spent(turn_spent_before_microdollars);
+            }
+            handle_mailbox_pop(state, envelope, now_ms, zone, turn_started_at_ms)
+        }
         KernelEvent::SteeringArrived(steer) => handle_steering(state, steer),
         KernelEvent::SteersRecovered { turn_id, steers } => {
             handle_steers_recovered(state, turn_id, steers)
@@ -73,6 +79,7 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             now_ms,
         } => {
             observe_clock(state, now_ms);
+            state.tree_budget.record_spend(response.cost_microdollars);
             handle_model_completed(state, request_id, response)
         }
         KernelEvent::ModelFailed {
@@ -122,8 +129,18 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
         KernelEvent::CompactionCompleted {
             summary,
             new_checkpoint_seq,
-        } => handle_compaction_completed(state, summary, new_checkpoint_seq, false),
-        KernelEvent::CompactionFailed { detail } => handle_compaction_failed(state, detail, false),
+            cost_microdollars,
+        } => {
+            state.tree_budget.record_spend(cost_microdollars);
+            handle_compaction_completed(state, summary, new_checkpoint_seq, false)
+        }
+        KernelEvent::CompactionFailed {
+            detail,
+            cost_microdollars,
+        } => {
+            state.tree_budget.record_spend(cost_microdollars);
+            handle_compaction_failed(state, detail, false)
+        }
         KernelEvent::BackgroundCompactionFinished {
             new_checkpoint_seq,
             result,
@@ -159,8 +176,18 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             interaction_id,
             decision,
             usage,
+            cost_microdollars,
             now_ms,
-        } => handle_judge_verdict(state, interaction_id, decision, usage, now_ms),
+        } => {
+            state.tree_budget.record_spend(cost_microdollars);
+            if let Some(snapshot) = state.suspended.as_mut() {
+                snapshot.tree_spent_microdollars = snapshot
+                    .tree_spent_microdollars
+                    .saturating_add(cost_microdollars)
+                    .max(state.tree_budget.spent_microdollars());
+            }
+            handle_judge_verdict(state, interaction_id, decision, usage, now_ms)
+        }
         KernelEvent::JudgeRecovery { now_ms } => handle_judge_recovery(state, now_ms),
         KernelEvent::FenceLost { .. } => unreachable!(),
     }
@@ -389,6 +416,10 @@ const FINAL_COMPLETION_TOOL_REFUSAL: &str =
 const TIME_BUDGET_NOTICE: &str = "This turn has used up its time budget. Do not call any more tools. Reply to the user now with your best answer from what you already have, and say briefly what is left undone.";
 
 const TIME_BUDGET_TOOL_REFUSAL: &str = "Not run: this turn had used up its time budget.";
+
+const SPEND_BUDGET_NOTICE: &str = "This turn has reached its spending limit. Do not call any more tools. Reply to the user now with your best answer from what you already have, and say briefly what is left undone.";
+
+const SPEND_BUDGET_TOOL_REFUSAL: &str = "Not run: this turn had reached its spending limit.";
 
 const TIME_BUDGET_TOOL_STOPPED: &str = "Stopped: this turn used up its time budget while the tool was running. It may have partly run.";
 
@@ -971,7 +1002,11 @@ fn push_tool_result(
 fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
     let mut effects = Vec::new();
 
-    let max_steps = state.template.budget_policy.max_steps_per_turn;
+    let max_steps = state
+        .template
+        .budget_policy
+        .max_steps_per_turn
+        .value_or_max();
     let role = if state.is_child_subagent {
         TreeRole::Child
     } else {
@@ -1071,8 +1106,9 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
     }
 
     let out_of_time = time_budget_exhausted(state);
+    let out_of_money = state.tree_budget.spend_exhausted();
     let is_final_completion = match state.tree_budget.reserve(role) {
-        BudgetReservation::Normal { .. } => last_local_step || out_of_time,
+        BudgetReservation::Normal { .. } => last_local_step || out_of_time || out_of_money,
         BudgetReservation::FinalCompletion => true,
         BudgetReservation::Exhausted => {
             return fail_active_turn(
@@ -1086,6 +1122,8 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
     if is_final_completion {
         let notice_text = if out_of_time {
             TIME_BUDGET_NOTICE
+        } else if out_of_money {
+            SPEND_BUDGET_NOTICE
         } else {
             FINAL_COMPLETION_NOTICE
         };
@@ -1539,6 +1577,8 @@ fn refuse_final_completion_tool_calls(
     let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
     let refusal = if time_budget_exhausted(state) {
         TIME_BUDGET_TOOL_REFUSAL
+    } else if state.tree_budget.spend_exhausted() {
+        SPEND_BUDGET_TOOL_REFUSAL
     } else {
         FINAL_COMPLETION_TOOL_REFUSAL
     };
@@ -2205,6 +2245,7 @@ fn try_settle_tool_batch(state: &mut InstanceState, batch_id: u64) -> Vec<Effect
             stream_gen: turn.stream_gen,
             pending_steers,
             time_used_ms: turn.time_used_ms(),
+            tree_spent_microdollars: state.tree_budget.spent_microdollars(),
             judge: None,
         };
         turn.activity_generation += 1;
@@ -2736,6 +2777,9 @@ fn resume_suspended(
         state.pending_steers.push_front(steer);
     }
 
+    state
+        .tree_budget
+        .seed_spent(snapshot.tree_spent_microdollars);
     let mut turn = TurnState::from_snapshot(&snapshot);
     turn.start_clock(now_ms);
     let mut resume_call: Option<ExecutableToolCall> = None;
@@ -3385,6 +3429,9 @@ fn cancel_suspended_turn(state: &mut InstanceState, detail: impl Into<String>) -
     }
 
     let turn_id = snapshot.turn_id.clone();
+    state
+        .tree_budget
+        .seed_spent(snapshot.tree_spent_microdollars);
     state.active_turn = Some(TurnState::from_snapshot(&snapshot));
     state.pending_steers = snapshot.pending_steers.into_iter().collect();
 

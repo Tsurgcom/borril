@@ -25,6 +25,7 @@ impl SplitMix64 {
 
 fn pop(envelope: Envelope) -> KernelEvent {
     KernelEvent::MailboxPop {
+        turn_spent_before_microdollars: 0,
         now_ms: envelope.timestamp_ms,
         envelope,
         zone: Some(ZoneOffset::utc()),
@@ -87,7 +88,7 @@ fn fuzz_template() -> Arc<TemplateSpec> {
             },
         ],
         allowed_subagents: vec![],
-        max_subagent_depth: 2,
+        max_subagent_depth: borril_kernel::Limit::At(2),
         ports: vec![
             PortSpec {
                 id: "ask".into(),
@@ -115,7 +116,7 @@ fn fuzz_template() -> Arc<TemplateSpec> {
             }],
         },
         budget_policy: BudgetPolicy {
-            max_steps_per_turn: 8,
+            max_steps_per_turn: borril_kernel::Limit::At(8),
             max_model_retries: 2,
             max_context_tokens: 400,
             compact_reserve_tokens: 100,
@@ -301,6 +302,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                                 calls.push(c);
                             }
                             ModelResponse {
+                                cost_microdollars: 0,
                                 text: if rng.range(2) == 0 {
                                     Some("calling tools".into())
                                 } else {
@@ -322,6 +324,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                             }
                         }
                         2 => ModelResponse {
+                            cost_microdollars: 0,
                             text: Some(format!("answer {step_num}")),
                             structured_output: None,
                             tool_calls: vec![],
@@ -334,6 +337,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                             },
                         },
                         3 => ModelResponse {
+                            cost_microdollars: 0,
                             text: Some("partial".into()),
                             structured_output: None,
                             tool_calls: vec![],
@@ -342,6 +346,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                             usage: TokenUsage::default(),
                         },
                         4 => ModelResponse {
+                            cost_microdollars: 0,
                             text: Some("cut off".into()),
                             structured_output: None,
                             tool_calls: vec![],
@@ -350,6 +355,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                             usage: TokenUsage::default(),
                         },
                         _ => ModelResponse {
+                            cost_microdollars: 0,
                             text: Some("refused".into()),
                             structured_output: None,
                             tool_calls: vec![],
@@ -485,10 +491,12 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                     let seq = pending_compaction_seq.take().unwrap();
                     if rng.range(3) == 0 {
                         KernelEvent::CompactionFailed {
+                            cost_microdollars: 0,
                             detail: "failed".into(),
                         }
                     } else {
                         KernelEvent::CompactionCompleted {
+                            cost_microdollars: 0,
                             summary: "compact summary".into(),
                             new_checkpoint_seq: seq,
                         }

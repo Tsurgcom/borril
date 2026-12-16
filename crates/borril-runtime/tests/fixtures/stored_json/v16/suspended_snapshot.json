@@ -1,0 +1,88 @@
+[
+ {
+  "batch_slots": [
+   {
+    "AwaitingResume": {
+     "call": {
+      "approved": false,
+      "args": {
+       "text": "remember the milk"
+      },
+      "call_id": "w1",
+      "tool_name": "write_note"
+     },
+     "interaction": {
+      "interaction_id": "approve_w1",
+      "kind": "tool_approval",
+      "on_steer": "Keep",
+      "payload": {
+       "args": {
+        "text": "remember the milk"
+       },
+       "call_id": "w1",
+       "tool_name": "write_note"
+      },
+      "prompt": "Approve tool 'write_note'?"
+     }
+    }
+   }
+  ],
+  "compaction_stalled": false,
+  "compactions_this_turn": 0,
+  "gate_retries": 0,
+  "guardrails": {
+   "config": {
+    "cycle_window_len": 32,
+    "failure_refuse_threshold": 4,
+    "failure_warn_threshold": 2,
+    "replay_halt_threshold": 4,
+    "replay_warn_threshold": 2,
+    "stub_repeat_min_bytes": 512
+   },
+   "exact_failure_streaks": {},
+   "recent_calls": [],
+   "replay_streak": null,
+   "seen_exact_results": {}
+  },
+  "interaction": {
+   "interaction_id": "approve_w1",
+   "kind": "tool_approval",
+   "on_steer": "Keep",
+   "payload": {
+    "args": {
+     "text": "remember the milk"
+    },
+    "call_id": "w1",
+    "tool_name": "write_note"
+   },
+   "prompt": "Approve tool 'write_note'?"
+  },
+  "overflow_compacted_this_turn": false,
+  "pending_advisories": [],
+  "pending_profile_patches": [],
+  "pending_steers": [],
+  "port_id": "ask",
+  "resume_point": {
+   "ToolBatch": {
+    "batch_id": 2,
+    "call_id": "w1",
+    "interaction_id": "approve_w1"
+   }
+  },
+  "sender": "Host",
+  "step_index": 1,
+  "stream_gen": 1,
+  "tainted": false,
+  "time_used_ms": 0,
+  "truncation_retries": 0,
+  "turn_id": "turn_efd9cd31fff6429c91d635f3689e95f7",
+  "usage": {
+   "cache_write_tokens": 0,
+   "cached_read_tokens": 0,
+   "input_tokens": 2000,
+   "output_tokens": 200,
+   "reasoning_tokens": 0
+  },
+  "using_fallback": false
+ }
+]

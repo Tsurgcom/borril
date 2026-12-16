@@ -67,7 +67,7 @@ Single test: `cargo test -p borril-runtime --test runtime_e2e -- <name> --exact`
 ## Changes that span files
 
 - **Wire protocol**: `borrild` (`wire.rs`, `server.rs`, `bridge.rs`), and the Python SDK. `PROTOCOL_VERSION` is defined in both `wire.rs` and `wire.py` and must match.
-- **Store schema**: bump `SCHEMA_VERSION` in `store/sqlite.rs` with an upgrade step.
+- **Store schema**: bump `SCHEMA_VERSION` in `store/sqlite.rs` with an upgrade step in both stores, and describe it in `store/upgrade.rs`. Before the bump, commit fixtures of the version it replaces in `crates/borril-runtime/tests/fixtures/` (the guard test in `tests/schema_upgrades.rs` says how to generate them), and pass that suite against SQLite and Postgres.
 - **Kernel event or effect**: `events.rs`, `step.rs`, `actor.rs`, plus an invariant test.
 - **Docs**: `docs/` records goals and the reasons behind decisions, never current behaviour or status. When you change a decision, update its entry in `docs/design.md`. When you reach a goal, delete its file in `docs/goals/`.
 

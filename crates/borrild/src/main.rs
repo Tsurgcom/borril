@@ -46,7 +46,30 @@ fn install_logging(flag: Option<String>, format: LogFormat) -> Result<(), String
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let opts = match DaemonOptions::parse(std::env::args().skip(1)) {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("health") {
+        args.remove(0);
+        let socket = match args.as_slice() {
+            [] => default_socket_path()?,
+            [flag, path] if flag == "--socket" => std::path::PathBuf::from(path),
+            _ => {
+                eprintln!("Usage: borrild health [--socket PATH]");
+                std::process::exit(2);
+            }
+        };
+        match borrild::probe_health(&socket).await {
+            Ok(()) => return Ok(()),
+            Err(reason) => {
+                eprintln!("unhealthy: {reason}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.first().map(String::as_str) == Some("upgrade") {
+        args.remove(0);
+        std::process::exit(borrild::launch::run_upgrade(args).await);
+    }
+    let mut opts = match DaemonOptions::parse(args) {
         Ok(Some(opts)) => opts,
         Ok(None) => {
             eprintln!("borrild {}\nUsage: {USAGE}", env!("CARGO_PKG_VERSION"));
@@ -58,7 +81,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    if let Err(e) = install_logging(opts.log_level.clone(), opts.log_format) {
+    if let Err(e) = opts.prepare() {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+    let log_format = opts.log_format.unwrap_or(LogFormat::Text);
+    if let Err(e) = install_logging(opts.log_level.clone(), log_format) {
         eprintln!("--log-level: {e}");
         std::process::exit(2);
     }
@@ -81,19 +109,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if let Err(e) = borrild::StoreLocation::parse(&opts.db) {
+    if let Some(db) = &opts.db
+        && let Err(e) = borrild::StoreLocation::parse(db)
+    {
         eprintln!("{e}");
         std::process::exit(2);
     }
     let stdio_mode = opts.stdio;
     let socket_path = opts.socket_path.clone();
-    let launched = launch(opts).await?;
+    let launched = match launch(opts).await {
+        Ok(launched) => launched,
+        Err(e) => {
+            tracing::error!("{e}");
+            std::process::exit(1);
+        }
+    };
     let runtime = launched.runtime;
     let daemon_cfg = launched.config;
     let db = launched.db;
     let sandbox_root = launched.sandbox_root;
     let temporary_sandbox = launched.temporary_sandbox;
     let env_providers = launched.env_providers;
+    let profile = launched.prepared.profile.as_str();
+    let profile_source = launched.prepared.profile_source;
+    let config = match (
+        &launched.prepared.config_file,
+        launched.prepared.config_source,
+    ) {
+        (Some(file), Some(source)) => format!("{} (from {source})", file.path.display()),
+        _ => "none".to_string(),
+    };
     let _store = launched.store;
 
     let shutdown = CancellationToken::new();
@@ -120,7 +165,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     if stdio_mode {
-        tracing::info!("running in --stdio mode (db={db}, env_providers={env_providers:?})");
+        tracing::info!(
+            profile,
+            profile_source,
+            config = %config,
+            "running in --stdio mode (profile={profile} from {profile_source}, config={config}, db={db}, env_providers={env_providers:?})"
+        );
         let served = borrild::run_stdio(runtime, daemon_cfg, shutdown).await;
         if temporary_sandbox {
             let _ = std::fs::remove_dir_all(&sandbox_root);
@@ -132,7 +182,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => default_socket_path()?,
         };
         tracing::info!(
-            "listening on {} (db={}, env_providers={:?})",
+            profile,
+            profile_source,
+            config = %config,
+            "listening on {} (profile={profile} from {profile_source}, config={config}, db={}, env_providers={:?})",
             resolved_socket.display(),
             db,
             env_providers

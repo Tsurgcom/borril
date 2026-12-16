@@ -607,6 +607,12 @@ impl RuntimeInner {
         {
             return skipped(ProactiveSkip::OutsideActiveHours);
         }
+        if let Err(error) = self.check_daily_spend(instance_id, now_ms).await {
+            return ProactiveOutcome::Failed {
+                error: error.to_string(),
+                check_id: None,
+            };
+        }
         let schedule = match self.store.get_schedule(&schedule_id).await {
             Ok(Some(schedule)) => schedule,
             Ok(None) if from_schedule => return skipped(ProactiveSkip::Disabled),

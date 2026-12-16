@@ -32,6 +32,7 @@ impl PgSchema {
             PostgresOptions {
                 schema: Some(self.schema.clone()),
                 max_connections: 4,
+                ..PostgresOptions::default()
             },
         )
         .await

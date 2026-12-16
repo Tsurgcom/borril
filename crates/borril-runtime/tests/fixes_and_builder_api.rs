@@ -722,6 +722,36 @@ impl BorrilStore for FaultyStore {
     {
         self.inner.export_instance(instance_id, now_ms).await
     }
+    async fn has_idempotency_key(
+        &self,
+        instance_id: &InstanceId,
+        idempotency_key: &str,
+    ) -> Result<bool, borril_runtime::store::StoreError> {
+        self.inner
+            .has_idempotency_key(instance_id, idempotency_key)
+            .await
+    }
+    async fn spend_since(
+        &self,
+        key: &str,
+        since_ms: u64,
+    ) -> Result<Vec<borril_runtime::store::SpendBucket>, borril_runtime::store::StoreError> {
+        self.inner.spend_since(key, since_ms).await
+    }
+    async fn daily_spend_cap(
+        &self,
+        key: &str,
+    ) -> Result<Option<borril_kernel::Limit<u64>>, borril_runtime::store::StoreError> {
+        self.inner.daily_spend_cap(key).await
+    }
+    async fn set_daily_spend_cap(
+        &self,
+        key: &str,
+        cap: Option<borril_kernel::Limit<u64>>,
+        now_ms: u64,
+    ) -> Result<(), borril_runtime::store::StoreError> {
+        self.inner.set_daily_spend_cap(key, cap, now_ms).await
+    }
     async fn instances_with_key(
         &self,
         key: &str,
@@ -2163,7 +2193,7 @@ async fn m9_cancel_non_resident_suspended_instance_and_late_registered_tool() {
                 deferred: false,
             }],
             allowed_subagents: vec![],
-            max_subagent_depth: 0,
+            max_subagent_depth: borril_kernel::Limit::At(0),
             ports: vec![PortSpec {
                 id: "ask".into(),
                 output_schema: None,
@@ -2236,7 +2266,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
         uuid::Uuid::new_v4().simple()
     ));
     let store_full = SqliteStore::open_file(&tmp).unwrap();
-    assert_eq!(store_full.schema_version().await.unwrap(), 16);
+    assert_eq!(store_full.schema_version().await.unwrap(), 17);
     assert_eq!(store_full.synchronous_mode().await.unwrap(), 2);
     drop(store_full);
 

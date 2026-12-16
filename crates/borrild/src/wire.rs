@@ -5,7 +5,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: &str = "0.3";
+pub const PROTOCOL_VERSION: &str = "0.4";
 
 pub const MIN_PROTOCOL_VERSION: &str = "0.1";
 
@@ -129,6 +129,14 @@ impl RpcError {
             code: -32005,
             message: msg.into(),
             data: None,
+        }
+    }
+
+    pub fn daily_spend_limit(msg: impl Into<String>, data: Value) -> Self {
+        Self {
+            code: -32007,
+            message: msg.into(),
+            data: Some(data),
         }
     }
 
@@ -581,7 +589,7 @@ mod tests {
         );
         assert_eq!(
             negotiate_protocol_version("0.2", Some("0.1"), Some("0.5")).unwrap(),
-            "0.3"
+            "0.4"
         );
         assert!(negotiate_protocol_version("1.0", None, None).is_err());
         assert!(negotiate_protocol_version("0.9", None, None).is_err());

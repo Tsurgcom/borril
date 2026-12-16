@@ -91,6 +91,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         artifacts_and_traces_are_listed_per_instance,
         head_moves_are_atomic_fenced_hidden_and_survive_a_restart,
         pending_steers_are_fenced_survive_a_restart_and_clear_with_their_entry,
+        spend_counts_a_users_roots_and_subagents_and_caps_survive_a_restart,
     );
     assert!(failed.is_empty(), "store conformance failed: {failed:?}");
 }
@@ -235,6 +236,7 @@ fn approval(turn_id: &str, call_id: &str) -> (SuspendedSnapshot, PendingInteract
         stream_gen: 0,
         pending_steers: Vec::new(),
         time_used_ms: 0,
+        tree_spent_microdollars: 0,
         approved_profile_patches: Vec::new(),
         judge: None,
     };
@@ -615,6 +617,7 @@ async fn mailbox_dedupes_by_idempotency_key_across_restarts<B: ConformanceBacken
     location: &B::Location,
 ) {
     let id = InstanceId::new("assistant", "dedupe");
+    assert!(!store.has_idempotency_key(&id, "k1").await.unwrap());
     let first = store
         .enqueue_mailbox(&id, &sample_envelope("t1", 1), Some("k1"))
         .await
@@ -630,6 +633,13 @@ async fn mailbox_dedupes_by_idempotency_key_across_restarts<B: ConformanceBacken
     assert_eq!(repeated.turn_id, "t1");
 
     let store = restart(backend, store, location).await;
+    assert!(store.has_idempotency_key(&id, "k1").await.unwrap());
+    assert!(
+        !store
+            .has_idempotency_key(&InstanceId::new("assistant", "dedupe-other"), "k1")
+            .await
+            .unwrap()
+    );
     assert!(
         store
             .enqueue_mailbox(&id, &retry, Some("k1"))
@@ -1938,6 +1948,90 @@ async fn artifacts_and_traces_are_listed_per_instance<B: ConformanceBackend>(
         .unwrap();
     assert!(!store.append_instance_trace(&proactive).await.unwrap());
     store.checkpoint_wal().await.unwrap();
+}
+
+async fn spend_counts_a_users_roots_and_subagents_and_caps_survive_a_restart<
+    B: ConformanceBackend,
+>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let root = InstanceId::new("assistant", "spender");
+    let other_agent = InstanceId::new("coach", "spender");
+    let stranger = InstanceId::new("assistant", "someone-else");
+    for id in [&root, &other_agent, &stranger] {
+        store
+            .claim_and_hydrate(id, "boot", 60_000, 1)
+            .await
+            .unwrap();
+    }
+    store
+        .create_subagent(
+            &subagent_record("sub_spend", &root),
+            &SubagentSeed {
+                frame_entries: vec![user_entry(1, "t1")],
+                ..SubagentSeed::default()
+            },
+        )
+        .await
+        .unwrap();
+    let child = InstanceId::new("helper", "sub_spend");
+    let priced = |id: &InstanceId, at: u64, cost: i64| TraceRecord {
+        cost_microdollars: cost,
+        created_at_ms: at,
+        ..turn_trace(id, "t1")
+    };
+    for trace in [
+        priced(&root, 100_000, 5),
+        priced(&root, 130_000, 7),
+        priced(&child, 140_000, 11),
+        priced(&other_agent, 200_000, 13),
+        priced(&stranger, 200_000, 1_000),
+        priced(&root, 50_000, 999),
+    ] {
+        store.append_trace(&trace).await.unwrap();
+    }
+    let buckets = store.spend_since("spender", 60_000).await.unwrap();
+    assert_eq!(
+        buckets,
+        vec![
+            SpendBucket {
+                start_ms: 60_000,
+                cost_microdollars: 5
+            },
+            SpendBucket {
+                start_ms: 120_000,
+                cost_microdollars: 18
+            },
+            SpendBucket {
+                start_ms: 180_000,
+                cost_microdollars: 13
+            },
+        ],
+        "a user's spend counts every agent and subagent, inside the window only"
+    );
+
+    assert_eq!(store.daily_spend_cap("spender").await.unwrap(), None);
+    store
+        .set_daily_spend_cap("spender", Some(Limit::At(20_000_000)), 1)
+        .await
+        .unwrap();
+    store
+        .set_daily_spend_cap("vip", Some(Limit::Unlimited), 1)
+        .await
+        .unwrap();
+    let store = restart(backend, store, location).await;
+    assert_eq!(
+        store.daily_spend_cap("spender").await.unwrap(),
+        Some(Limit::At(20_000_000))
+    );
+    assert_eq!(
+        store.daily_spend_cap("vip").await.unwrap(),
+        Some(Limit::Unlimited)
+    );
+    store.set_daily_spend_cap("vip", None, 2).await.unwrap();
+    assert_eq!(store.daily_spend_cap("vip").await.unwrap(), None);
 }
 
 fn subagent_record(subagent_id: &str, parent: &InstanceId) -> SubagentRecord {

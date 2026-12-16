@@ -1,0 +1,26 @@
+{
+  "capped": {
+    "compact_ahead_percent": 10,
+    "compact_keep_recent_tokens": 20000,
+    "compact_reserve_tokens": 16384,
+    "compaction_enabled": true,
+    "idle_compaction_min_tokens": 100000,
+    "idle_evict_ms": 30000,
+    "max_context_tokens": 128000,
+    "max_model_retries": 3,
+    "max_steps_per_turn": 20,
+    "usable_context_percent": null
+  },
+  "default": {
+    "compact_ahead_percent": 10,
+    "compact_keep_recent_tokens": 20000,
+    "compact_reserve_tokens": 16384,
+    "compaction_enabled": true,
+    "idle_compaction_min_tokens": 100000,
+    "idle_evict_ms": 30000,
+    "max_context_tokens": 128000,
+    "max_model_retries": 3,
+    "max_steps_per_turn": 4294967295,
+    "usable_context_percent": null
+  }
+}

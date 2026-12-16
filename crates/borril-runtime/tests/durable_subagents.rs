@@ -876,7 +876,8 @@ async fn a_subagent_never_runs_in_a_looser_mode_than_its_parent() {
             .build()
             .await
             .unwrap();
-        rt.set_template_permission_mode("helper", PermissionMode::AllowAll);
+        rt.set_template_permission_mode("helper", PermissionMode::AllowAll)
+            .unwrap();
         let session = rt.session("boss", "alice");
         session
             .set_permission_mode(Some(parent_mode))

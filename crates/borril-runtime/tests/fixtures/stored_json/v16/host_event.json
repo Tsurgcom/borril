@@ -1,0 +1,105 @@
+[
+ {
+  "TurnFinished": {
+   "outcome": {
+    "Completed": {
+     "output": "first",
+     "usage": {
+      "cache_write_tokens": 0,
+      "cached_read_tokens": 0,
+      "input_tokens": 1000,
+      "output_tokens": 100,
+      "reasoning_tokens": 0
+     }
+    }
+   },
+   "turn_id": "turn_ecd1c1cc28d64e1ea739afdb4cfefcbd"
+  }
+ },
+ {
+  "TurnFinished": {
+   "outcome": {
+    "Completed": {
+     "output": "second",
+     "usage": {
+      "cache_write_tokens": 0,
+      "cached_read_tokens": 0,
+      "input_tokens": 1000,
+      "output_tokens": 100,
+      "reasoning_tokens": 0
+     }
+    }
+   },
+   "turn_id": "turn_296a229003a34d4d998aaf212af3debb"
+  }
+ },
+ {
+  "TurnFinished": {
+   "outcome": {
+    "Completed": {
+     "output": "helper done",
+     "usage": {
+      "cache_write_tokens": 0,
+      "cached_read_tokens": 0,
+      "input_tokens": 1000,
+      "output_tokens": 100,
+      "reasoning_tokens": 0
+     }
+    }
+   },
+   "turn_id": "sub_0a2951fad535be35fe66cc8786ddcb24.1"
+  }
+ },
+ {
+  "TurnFinished": {
+   "outcome": {
+    "Completed": {
+     "output": "delegated",
+     "usage": {
+      "cache_write_tokens": 0,
+      "cached_read_tokens": 0,
+      "input_tokens": 3000,
+      "output_tokens": 300,
+      "reasoning_tokens": 0
+     }
+    }
+   },
+   "turn_id": "turn_36eafd29c7074ed7a6228027acaa3a11"
+  }
+ },
+ {
+  "TurnSuspended": {
+   "interaction": {
+    "interaction_id": "approve_w1",
+    "kind": "tool_approval",
+    "on_steer": "Keep",
+    "payload": {
+     "args": {
+      "text": "remember the milk"
+     },
+     "call_id": "w1",
+     "tool_name": "write_note"
+    },
+    "prompt": "Approve tool 'write_note'?"
+   },
+   "turn_id": "turn_efd9cd31fff6429c91d635f3689e95f7"
+  }
+ },
+ {
+  "TurnFinished": {
+   "outcome": {
+    "Completed": {
+     "output": "bob two",
+     "usage": {
+      "cache_write_tokens": 0,
+      "cached_read_tokens": 0,
+      "input_tokens": 1000,
+      "output_tokens": 100,
+      "reasoning_tokens": 0
+     }
+    }
+   },
+   "turn_id": "turn_4344c810d0324a90a59590006af6da96"
+  }
+ }
+]

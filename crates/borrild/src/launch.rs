@@ -1,11 +1,16 @@
 use crate::{BuiltinPlugins, DaemonConfig, OpenStore, StoreLocation};
 use borril_providers::{ModelCatalog, ProviderApi, build_provider_from_env};
-use borril_runtime::{BorrilRuntime, OutputHygiene, TelemetryConfig, TelemetryExporter};
+use borril_runtime::{
+    BorrilRuntime, ConfigFile, EffectiveLimits, LimitName, LimitOverrides, LimitSource,
+    OutputHygiene, Profile, TelemetryConfig, TelemetryExporter, UpgradePolicy, resolve_profile,
+};
+use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// How `borrild` formats its log lines.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum LogFormat {
     /// One human-readable line per event.
     Text,
@@ -22,8 +27,9 @@ pub struct DaemonOptions {
     pub parent_pid: Option<u32>,
     /// Unix socket to listen on.
     pub socket_path: Option<PathBuf>,
-    /// `--db` value: a path, `sqlite://PATH`, `:memory:` or a `postgres://` URL.
-    pub db: String,
+    /// `--db` value: a path, `sqlite://PATH`, `:memory:` or a `postgres://` URL. Unset, the
+    /// config file's `daemon.db`, then `BORRIL_DB`, then `borril.db` in development.
+    pub db: Option<String>,
     /// File that OpenTelemetry spans are written to.
     pub otel_file: Option<PathBuf>,
     /// Model catalog files layered over the built-in one.
@@ -36,8 +42,50 @@ pub struct DaemonOptions {
     pub builtin_plugins: BuiltinPlugins,
     /// Log filter, such as `warn,borril_runtime=debug`.
     pub log_level: Option<String>,
-    /// Log line format.
-    pub log_format: LogFormat,
+    /// Log line format; unset, JSON in production and text in development.
+    pub log_format: Option<LogFormat>,
+    /// `--profile`; unset, `BORRIL_PROFILE`, then the config file, then development.
+    pub profile: Option<Profile>,
+    /// `--config`; unset, `BORRIL_CONFIG`.
+    pub config_path: Option<PathBuf>,
+    /// Limits set by flags, above the config file.
+    pub limits: LimitOverrides,
+    /// Lets hosts set the `allow_all` permission mode under the production profile.
+    pub confirm_allow_all: bool,
+    /// File holding the Postgres password, so it stays out of `--db` and the process list.
+    pub db_password_file: Option<PathBuf>,
+    /// What [`DaemonOptions::prepare`] resolved; `None` until it runs.
+    pub prepared: Option<Prepared>,
+}
+
+/// The profile, config file and limits [`DaemonOptions::prepare`] resolved.
+#[derive(Clone, Debug)]
+pub struct Prepared {
+    /// The active profile.
+    pub profile: Profile,
+    /// Where the profile came from: `flag`, `BORRIL_PROFILE`, `config file` or `default`.
+    pub profile_source: &'static str,
+    /// The config file, if one was named.
+    pub config_file: Option<ConfigFile>,
+    /// Where the config file was named: `flag` or `BORRIL_CONFIG`.
+    pub config_source: Option<&'static str>,
+    /// The effective limits with their sources.
+    pub limits: EffectiveLimits,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DaemonSection {
+    db: Option<String>,
+    socket: Option<PathBuf>,
+    sandbox_root: Option<PathBuf>,
+    log_format: Option<LogFormat>,
+    log_level: Option<String>,
+    allowed_uids: Option<Vec<u32>>,
+    models: Option<Vec<PathBuf>>,
+    confirm_allow_all: Option<bool>,
+    sandbox: Option<bool>,
+    db_password_file: Option<PathBuf>,
 }
 
 impl Default for DaemonOptions {
@@ -46,20 +94,26 @@ impl Default for DaemonOptions {
             stdio: false,
             parent_pid: None,
             socket_path: None,
-            db: std::env::var("BORRIL_DB").unwrap_or_else(|_| "borril.db".to_string()),
+            db: None,
             otel_file: None,
             models_files: Vec::new(),
             config: DaemonConfig::default(),
             sandbox_root: None,
             builtin_plugins: BuiltinPlugins::new(PathBuf::new()),
             log_level: None,
-            log_format: LogFormat::Text,
+            log_format: None,
+            profile: None,
+            config_path: None,
+            limits: LimitOverrides::default(),
+            confirm_allow_all: false,
+            db_password_file: None,
+            prepared: None,
         }
     }
 }
 
 /// The usage line `borrild --help` prints.
-pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--sandbox-root DIR] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json]";
+pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--sandbox-root DIR | --no-sandbox] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json] [--profile development|production] [--config FILE.toml] [--allow-uid UID]... [--confirm-allow-all] [--db-password-file FILE] [--max-steps-per-turn N|unlimited] [--max-turn-spend-usd USD|unlimited] [--daily-spend-per-user-usd USD|unlimited] [--max-subagent-depth N] [--max-concurrent-subagents N] [--max-turn-model-calls N|unlimited]\n       borrild health [--socket PATH]\n       borrild upgrade [--db PATH|postgres://URL] [--config FILE] [--profile development|production] [--check]";
 
 impl DaemonOptions {
     /// Parses `borrild`'s flags, without the program name.
@@ -95,7 +149,7 @@ impl DaemonOptions {
                 }
                 "--db" => {
                     if let Some(val) = args.next() {
-                        opts.db = val;
+                        opts.db = Some(val);
                     } else {
                         return Err("--db requires a path, :memory: or a database URL".to_string());
                     }
@@ -143,8 +197,8 @@ impl DaemonOptions {
                     }
                 }
                 "--log-format" => match args.next().as_deref() {
-                    Some("text") => opts.log_format = LogFormat::Text,
-                    Some("json") => opts.log_format = LogFormat::Json,
+                    Some("text") => opts.log_format = Some(LogFormat::Text),
+                    Some("json") => opts.log_format = Some(LogFormat::Json),
                     _ => {
                         return Err("--log-format requires 'text' or 'json'".to_string());
                     }
@@ -168,7 +222,16 @@ impl DaemonOptions {
                         return Err(e.to_string());
                     }
                 }
-                flag if flag.starts_with("--sandbox-") || flag.starts_with("--python-") => {
+                "--db-password-file" => {
+                    let val = args.next().ok_or(
+                        "--db-password-file requires a path to a file holding the password",
+                    )?;
+                    opts.db_password_file = Some(PathBuf::from(val));
+                }
+                flag if flag.starts_with("--sandbox-")
+                    || flag.starts_with("--python-")
+                    || flag == "--no-sandbox" =>
+                {
                     match opts.builtin_plugins.apply_flag(flag, || args.next()) {
                         Ok(true) => {}
                         Ok(false) => {
@@ -179,6 +242,47 @@ impl DaemonOptions {
                         }
                     }
                 }
+                "--profile" => {
+                    let val = args
+                        .next()
+                        .ok_or("--profile requires 'development' or 'production'")?;
+                    opts.profile = Some(
+                        val.parse::<Profile>()
+                            .map_err(|e| format!("--profile: {e}"))?,
+                    );
+                }
+                "--config" => {
+                    let val = args
+                        .next()
+                        .ok_or("--config requires a path to a TOML file")?;
+                    opts.config_path = Some(PathBuf::from(val));
+                }
+                "--allow-uid" => {
+                    let val = args.next().ok_or("--allow-uid requires a numeric UID")?;
+                    let uid = val
+                        .parse::<u32>()
+                        .map_err(|_| format!("--allow-uid requires a numeric UID, got '{val}'"))?;
+                    opts.config.allowed_uids.push(uid);
+                }
+                "--confirm-allow-all" => {
+                    opts.confirm_allow_all = true;
+                }
+                flag if flag
+                    .strip_prefix("--")
+                    .and_then(|k| LimitName::from_key(&k.replace('-', "_")))
+                    .is_some() =>
+                {
+                    let name = LimitName::from_key(&flag[2..].replace('-', "_"))
+                        .ok_or_else(|| format!("unknown argument: {flag}"))?;
+                    let val = args
+                        .next()
+                        .ok_or_else(|| format!("{flag} requires a value or 'unlimited'"))?;
+                    let limit = LimitOverrides::parse_value(name, &val)
+                        .map_err(|e| format!("{flag}: {e}"))?;
+                    opts.limits
+                        .set(name, limit)
+                        .map_err(|e| format!("{flag}: {e}"))?;
+                }
                 "--help" | "-h" => return Ok(None),
                 other => {
                     return Err(format!("unknown argument: {other}"));
@@ -186,6 +290,92 @@ impl DaemonOptions {
             }
         }
         Ok(Some(opts))
+    }
+
+    /// Reads the config file, picks the profile and fills settings no flag gave from the
+    /// file's `[daemon]` table, then works out the effective limits. Runs once; later calls
+    /// do nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the config file can't be read or has an unknown key or a bad
+    /// value, or `BORRIL_PROFILE` names no profile.
+    pub fn prepare(&mut self) -> Result<&Prepared, String> {
+        if self.prepared.is_none() {
+            let (file, config_source) = match &self.config_path {
+                Some(path) => (
+                    Some(ConfigFile::load(path).map_err(|e| e.to_string())?),
+                    "flag",
+                ),
+                None => (
+                    ConfigFile::from_env().map_err(|e| e.to_string())?,
+                    "BORRIL_CONFIG",
+                ),
+            };
+            let (profile, profile_source) =
+                resolve_profile(self.profile, file.as_ref()).map_err(|e| e.to_string())?;
+            let mut limits = EffectiveLimits::for_profile(profile);
+            if let Some(file) = &file {
+                let section: DaemonSection =
+                    serde_json::from_value(serde_json::Value::Object(file.daemon.clone()))
+                        .map_err(|e| {
+                            format!("config file {}: [daemon]: {e}", file.path.display())
+                        })?;
+                let base = file.path.parent().map(PathBuf::from).unwrap_or_default();
+                if self.db.is_none() {
+                    self.db = section.db;
+                }
+                if self.socket_path.is_none() {
+                    self.socket_path = section.socket.map(|p| base.join(p));
+                }
+                if self.sandbox_root.is_none() {
+                    self.sandbox_root = section.sandbox_root.map(|p| base.join(p));
+                }
+                if self.log_format.is_none() {
+                    self.log_format = section.log_format;
+                }
+                if self.log_level.is_none() {
+                    self.log_level = section.log_level;
+                }
+                if self.config.allowed_uids.is_empty() {
+                    self.config.allowed_uids = section.allowed_uids.unwrap_or_default();
+                }
+                for m in section.models.unwrap_or_default() {
+                    self.models_files.push(base.join(m));
+                }
+                self.confirm_allow_all |= section.confirm_allow_all.unwrap_or(false);
+                if section.sandbox == Some(false) {
+                    self.builtin_plugins.sandbox_enabled = false;
+                }
+                if self.db_password_file.is_none() {
+                    self.db_password_file = section.db_password_file.map(|p| base.join(p));
+                }
+                limits.apply(file.limits(profile), LimitSource::ConfigFile);
+            }
+            if self.db.is_none() {
+                self.db = std::env::var("BORRIL_DB")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty());
+            }
+            if self.db.is_none() && profile == Profile::Development {
+                self.db = Some("borril.db".to_string());
+            }
+            if self.log_format.is_none() {
+                self.log_format = Some(match profile {
+                    Profile::Production => LogFormat::Json,
+                    Profile::Development => LogFormat::Text,
+                });
+            }
+            limits.apply(&self.limits, LimitSource::Flag);
+            self.prepared = Some(Prepared {
+                profile,
+                profile_source,
+                config_source: file.as_ref().map(|_| config_source),
+                config_file: file,
+                limits,
+            });
+        }
+        Ok(self.prepared.as_ref().expect("prepared above"))
     }
 }
 
@@ -205,6 +395,8 @@ pub struct Launched {
     pub env_providers: Vec<String>,
     /// Keeps the store's file lock for as long as it is held.
     pub store: OpenStore,
+    /// The profile, config file and limits the daemon runs under.
+    pub prepared: Prepared,
 }
 
 /// Opens the store, the model catalog, the providers and the built-in plugins.
@@ -213,7 +405,8 @@ pub struct Launched {
 ///
 /// Returns an error if the store or a catalog file cannot be opened, or a plugin cannot be
 /// registered.
-pub async fn launch(opts: DaemonOptions) -> Result<Launched, Box<dyn std::error::Error>> {
+pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::error::Error>> {
+    let prepared = opts.prepare()?.clone();
     let DaemonOptions {
         db,
         otel_file,
@@ -221,11 +414,26 @@ pub async fn launch(opts: DaemonOptions) -> Result<Launched, Box<dyn std::error:
         config: mut daemon_cfg,
         sandbox_root,
         mut builtin_plugins,
+        db_password_file,
+        confirm_allow_all,
         ..
     } = opts;
     daemon_cfg.wasm_limits.validate()?;
-    let db = StoreLocation::parse(&db)?;
-    let opened = db.open().await?;
+    let db = store_location(db, db_password_file.as_deref())?;
+    let production = prepared.profile == Profile::Production;
+    if production && matches!(db, StoreLocation::Memory) {
+        return Err("the production profile needs a durable database, not :memory:: pass --db PATH or --db postgres://URL".into());
+    }
+    if production && builtin_plugins.sandbox_enabled && sandbox_root.is_none() {
+        return Err("the production profile needs a lasting sandbox directory: pass --sandbox-root DIR, or turn the sandbox off with --no-sandbox; a temporary directory loses the workspaces on restart".into());
+    }
+    let opened = db
+        .open(if production {
+            UpgradePolicy::Explicit
+        } else {
+            UpgradePolicy::Automatic
+        })
+        .await?;
     let store = opened.store.clone();
     let builtin_provider_ids: HashSet<String> = ModelCatalog::with_builtin_defaults()
         .providers()
@@ -235,6 +443,9 @@ pub async fn launch(opts: DaemonOptions) -> Result<Launched, Box<dyn std::error:
     let (catalog, catalog_warnings) = ModelCatalog::from_env();
     for warn in catalog_warnings {
         tracing::warn!("catalog: {warn}");
+    }
+    if let Some(file) = &prepared.config_file {
+        file.apply_catalog(&catalog)?;
     }
     for path in &models_files {
         catalog.merge_file(path)?;
@@ -271,15 +482,20 @@ pub async fn launch(opts: DaemonOptions) -> Result<Launched, Box<dyn std::error:
         catalog.clone(),
     );
     runtime.set_exclusive_store(true);
+    runtime.set_limits(prepared.limits.clone());
+    runtime.set_allow_all_confirmed(confirm_allow_all);
     let env_providers = register_providers(&runtime, &catalog, &builtin_provider_ids).await;
 
     let (sandbox_root, temporary_sandbox) = match sandbox_root {
         Some(root) => (root, false),
+        None if !builtin_plugins.sandbox_enabled => (PathBuf::new(), false),
         None => db.default_sandbox_root()?,
     };
     builtin_plugins.sandbox_root = sandbox_root.clone();
     crate::register_builtin_plugins(&runtime, &builtin_plugins).await?;
-    daemon_cfg.sandbox_root = Some(sandbox_root.clone());
+    daemon_cfg.sandbox_root = builtin_plugins
+        .sandbox_enabled
+        .then(|| sandbox_root.clone());
 
     Ok(Launched {
         runtime,
@@ -289,6 +505,7 @@ pub async fn launch(opts: DaemonOptions) -> Result<Launched, Box<dyn std::error:
         temporary_sandbox,
         env_providers,
         store: opened,
+        prepared,
     })
 }
 
@@ -336,4 +553,148 @@ async fn register_providers(
         }
     }
     loaded
+}
+
+fn store_location(
+    db: Option<String>,
+    password_file: Option<&std::path::Path>,
+) -> Result<StoreLocation, String> {
+    let db = db.ok_or(
+        "the production profile needs a durable database: pass --db PATH or --db postgres://URL",
+    )?;
+    let db = match password_file {
+        Some(file) => with_password_file(&db, file)?,
+        None => db,
+    };
+    StoreLocation::parse(&db)
+}
+
+/// Usage of `borrild upgrade`.
+pub const UPGRADE_USAGE: &str = "borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--config FILE] [--profile development|production] [--check]";
+
+/// Runs `borrild upgrade`: reports where the store's schema stands and, without `--check`,
+/// upgrades it to this build's version. Nothing else starts: no runtime, providers or
+/// plugins. Returns the process exit code.
+pub async fn run_upgrade(args: Vec<String>) -> i32 {
+    let mut check = false;
+    let mut rest = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--check" => check = true,
+            "--db" | "--db-password-file" | "--config" | "--profile" => {
+                let Some(value) = iter.next() else {
+                    eprintln!("{arg} needs a value\nUsage: {UPGRADE_USAGE}");
+                    return 2;
+                };
+                rest.push(arg);
+                rest.push(value);
+            }
+            "-h" | "--help" => {
+                println!("Usage: {UPGRADE_USAGE}");
+                return 0;
+            }
+            other => {
+                eprintln!("unknown argument '{other}'\nUsage: {UPGRADE_USAGE}");
+                return 2;
+            }
+        }
+    }
+    let mut opts = match DaemonOptions::parse(rest) {
+        Ok(Some(opts)) => opts,
+        Ok(None) => return 0,
+        Err(message) => {
+            eprintln!("{message}");
+            return 2;
+        }
+    };
+    if let Err(message) = opts.prepare() {
+        eprintln!("{message}");
+        return 2;
+    }
+    let db = match store_location(opts.db.take(), opts.db_password_file.as_deref()) {
+        Ok(db) => db,
+        Err(message) => {
+            eprintln!("{message}");
+            return 2;
+        }
+    };
+    let status = match db.schema_status().await {
+        Ok(status) => status,
+        Err(message) => {
+            eprintln!("{message}");
+            return 1;
+        }
+    };
+    println!("database: {db}");
+    println!("schema version: {}", status.current);
+    println!("this build: {}", status.target);
+    if status.current > status.target {
+        eprintln!(
+            "the database is newer than this build: upgrade Borril to use it; Borril never downgrades a database"
+        );
+        return 1;
+    }
+    let pending = borril_runtime::store::upgrade::steps_between(status.current, status.target);
+    if status.current == 0 {
+        println!(
+            "the database is empty; it is created at version {} on first start",
+            status.target
+        );
+        return 0;
+    }
+    if pending.is_empty() {
+        println!("up to date");
+        return 0;
+    }
+    println!("pending steps:");
+    for step in &pending {
+        println!("  {step}");
+    }
+    if check {
+        println!("nothing changed (--check)");
+        return 0;
+    }
+    if matches!(db, StoreLocation::Postgres(_)) {
+        println!(
+            "PostgreSQL: the steps run in one transaction under the migration lock; take a backup with pg_dump first, because nothing here copies the data"
+        );
+    }
+    match db.upgrade().await {
+        Ok(report) => {
+            if let Some(backup) = &report.backup {
+                println!("backup: {} (verified)", backup.display());
+            }
+            println!(
+                "upgraded from {} to {}; integrity, foreign keys and schema shape checked",
+                report.from, report.to
+            );
+            0
+        }
+        Err(message) => {
+            eprintln!("upgrade failed: {message}");
+            1
+        }
+    }
+}
+
+fn with_password_file(db: &str, file: &std::path::Path) -> Result<String, String> {
+    if !(db.starts_with("postgres://") || db.starts_with("postgresql://")) {
+        return Err("--db-password-file needs a postgres:// database".into());
+    }
+    let raw = std::fs::read_to_string(file)
+        .map_err(|e| format!("--db-password-file {}: {e}", file.display()))?;
+    let password = raw.trim_end_matches(['\n', '\r']);
+    let encoded: String = password
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let sep = if db.contains('?') { '&' } else { '?' };
+    Ok(format!("{db}{sep}password={encoded}"))
 }

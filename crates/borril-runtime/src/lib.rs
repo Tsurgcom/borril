@@ -5,6 +5,7 @@ pub mod agent_def;
 pub mod builder;
 pub mod commands;
 pub mod compaction;
+pub mod config_file;
 pub mod context;
 mod erasure;
 pub mod events;
@@ -17,11 +18,14 @@ pub mod plugin;
 mod policy;
 pub mod prelude;
 pub mod proactive;
+mod production;
+pub mod profile;
 pub mod runtime;
 pub mod schedules;
 pub mod schema;
 pub mod session;
 pub mod skills;
+pub mod spend;
 pub mod store;
 pub mod stream;
 pub mod subagent;
@@ -36,7 +40,7 @@ pub use actor::{
 };
 pub use agent_def::{AgentDef, DEFAULT_PORT_ID};
 pub use borril_kernel::{
-    ActiveHours, ClockTime, HeadMoveRefusal, HeadMoveReport, JudgeDecision, JudgeVerdict,
+    ActiveHours, ClockTime, HeadMoveRefusal, HeadMoveReport, JudgeDecision, JudgeVerdict, Limit,
     PermissionMode, ProactiveSettings, TimeSettings, UndoneSideEffect,
 };
 pub use builder::RuntimeBuilder;
@@ -48,6 +52,7 @@ pub use compaction::{
     CompactionReport, CompactionStatus, CompactionSummaryOutput, deterministic_fallback_digest,
     run_compaction_summary,
 };
+pub use config_file::{CONFIG_ENV, ConfigError, ConfigFile, PROFILE_ENV, resolve_profile};
 pub use context::ActorContext;
 pub use events::{AgentEvent, GapChannel, SequencedAgentEvent, ToolProgress};
 pub use fn_tool::{FnTool, tool_fn};
@@ -63,6 +68,10 @@ pub use proactive::{
     MAX_PROACTIVE_CONTEXT_CHARS, PROACTIVE_CHECK_MAX_OUTPUT_TOKENS, ProactiveEvent,
     ProactiveOutcome, ProactiveSkip, ProactiveSubscription, is_proactive_turn,
 };
+pub use profile::{
+    DEFAULT_LIMITS, EffectiveLimits, LimitName, LimitOverrides, LimitSource, Profile, format_usd,
+    usd_to_micro,
+};
 pub use runtime::{
     BorrilRuntime, DispatchHandle, EditHandle, ProviderSummary, ResumeHandle, RuntimeConfig,
     RuntimeError,
@@ -73,9 +82,11 @@ pub use schedules::{
 };
 pub use schema::{format_validation_error, validate_json_schema};
 pub use session::{Session, SessionInput, TurnInput, TurnResult, TurnStream};
+pub use spend::{DAILY_WINDOW_MS, DailySpend};
 #[cfg(feature = "postgres")]
 pub use store::postgres::{PostgresOptions, PostgresOwnerLock, PostgresStore};
 pub use store::sqlite::SqliteStore;
+pub use store::upgrade::{SchemaStatus, UpgradeReport};
 pub use store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DueIdleCompaction, DueSchedule,
     DurableEventRecord, EnqueueResult, ExportedInstanceState, ExportedMessage, ExportedSubagent,
@@ -83,7 +94,7 @@ pub use store::{
     InstanceListQuery, LiveTurnStatus, MetricsGroup, MetricsQuery, MetricsSummary,
     ProactiveEventRecord, RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind, SqliteOptions,
     SqliteSynchronous, StoreError, SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery,
-    TraceRecord, VaultEntry,
+    TraceRecord, UpgradePolicy, VaultEntry,
 };
 pub use stream::{FenceScrubber, RunawayStreamWatch};
 pub use subagent::{

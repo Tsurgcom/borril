@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Optional, Sequence
 
 from .commands import HANDLER_TOOL_PREFIX, Command, CommandInfo, CommandResult
+from .limits import Limit, MoneyLimit, Profile, limit_to_wire, usd_to_wire
 from .plugins import Plugin, WasmPlugin
 from .proactive import ProactiveEvent
 from .replies import Reply
@@ -27,8 +28,8 @@ from .timekeeping import TimeSettings
 from .tools import Tool, ToolArgumentError, tool
 from .types import (
     BorrilEvent,
-    BorrilRpcError,
     ContentPart,
+    DailySpend,
     GateContext,
     GateResult,
     ModelPricing,
@@ -41,6 +42,7 @@ from .types import (
     Template,
     ToolContext,
     ToolResult,
+    rpc_error,
 )
 from .wire import MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, read_frame, write_frame
 
@@ -329,6 +331,7 @@ class BorrilClient:
         ordered_requests: bool = False,
         sandbox: Optional[Sandbox] = None,
         daemon_args: Sequence[str] = (),
+        profile: Optional[Profile | str] = None,
     ) -> "BorrilClient":
         """Creates a client that starts its own `borrild` when it connects.
 
@@ -347,6 +350,9 @@ class BorrilClient:
                 network.
             daemon_args: Extra `borrild` command-line flags, added after the
                 others.
+            profile: The daemon's profile, `Profile.DEVELOPMENT` or
+                `Profile.PRODUCTION`. `None` leaves it to `BORRIL_PROFILE`, then
+                the config file `BORRIL_CONFIG` names, then development.
 
         Returns:
             A client that is not connected yet.
@@ -354,9 +360,12 @@ class BorrilClient:
         Raises:
             TypeError: `sandbox` is not a `Sandbox`, or `daemon_args` is not a
                 sequence of strings.
+            ValueError: `profile` names no profile.
             FileNotFoundError: No `borrild` binary was found.
         """
         managed_args = _daemon_args(sandbox, daemon_args)
+        if profile is not None:
+            managed_args = ["--profile", Profile(profile).value, *managed_args]
         use_stdio = socket is None
         client = cls(
             socket=str(socket) if socket is not None else None,
@@ -1099,7 +1108,10 @@ class BorrilClient:
         port_id: str = "chat",
         stream_mode: StreamMode = StreamMode.LIVE_TEXT,
         output_schema: Optional[dict[str, Any]] = None,
-        max_steps_per_turn: Optional[int] = None,
+        max_steps_per_turn: Limit = None,
+        max_turn_spend_usd: MoneyLimit = None,
+        max_turn_model_calls: Limit = None,
+        max_subagent_depth: Limit = None,
         max_context_tokens: Optional[int] = None,
         idle_evict_ms: Optional[int] = None,
         version: str = "0.1.0",
@@ -1128,8 +1140,16 @@ class BorrilClient:
             port_id: Name of the template's input port.
             stream_mode: How the reply is streamed.
             output_schema: JSON Schema the final reply must match.
-            max_steps_per_turn: Most model calls in one turn, or `None` for
-                no limit, so the turn ends when the model answers.
+            max_steps_per_turn: Most model calls in one turn. `None` leaves
+                it to the daemon's profile: no limit in development, 50 in
+                production. `UNLIMITED` lifts it.
+            max_turn_spend_usd: Dollars one turn may spend across its
+                subagents, the permission judge and compaction. `None` leaves
+                it to the profile: $15 in development, $3 in production.
+            max_turn_model_calls: Model calls one turn's whole subagent tree
+                may make. `None` leaves it to the profile.
+            max_subagent_depth: How deep subagents may nest. `None` leaves it
+                to the profile.
             max_context_tokens: Context window budget.
             idle_evict_ms: Idle time before an instance hibernates.
             version: Template version.
@@ -1215,8 +1235,26 @@ class BorrilClient:
             params["reasoning_effort"] = reasoning_effort.value
         if output_schema is not None:
             params["output_schema"] = output_schema
-        if max_steps_per_turn is not None:
-            params["max_steps_per_turn"] = max_steps_per_turn
+        for key, wire_value in (
+            (
+                "max_steps_per_turn",
+                limit_to_wire("max_steps_per_turn", max_steps_per_turn, minimum=1),
+            ),
+            (
+                "max_turn_spend_microdollars",
+                usd_to_wire("max_turn_spend_usd", max_turn_spend_usd),
+            ),
+            (
+                "max_turn_model_calls",
+                limit_to_wire("max_turn_model_calls", max_turn_model_calls, minimum=1),
+            ),
+            (
+                "max_subagent_depth",
+                limit_to_wire("max_subagent_depth", max_subagent_depth),
+            ),
+        ):
+            if wire_value is not None:
+                params[key] = wire_value
         if max_context_tokens is not None:
             params["max_context_tokens"] = max_context_tokens
         if idle_evict_ms is not None:
@@ -2337,6 +2375,44 @@ class BorrilClient:
         res = await self._rpc("instance.delete_key", {"key": key})
         return list(res.get("deleted") or [])
 
+    async def user_daily_spend(self, key: str) -> DailySpend:
+        """Returns what a user spent in the last 24 hours and their daily cap.
+
+        Args:
+            key: The user's session key, counted across all agents.
+
+        Returns:
+            The spend, the cap that applies and when it resets.
+
+        Raises:
+            BorrilRpcError: The daemon could not read the spend.
+        """
+        return DailySpend.from_wire(await self._rpc("user.daily_spend", {"key": key}))
+
+    async def user_set_daily_spend_cap(
+        self, key: str, cap_usd: MoneyLimit
+    ) -> DailySpend:
+        """Overrides a user's daily spend cap, such as for a paid tier.
+
+        The override is stored by the daemon and survives restarts.
+
+        Args:
+            key: The user's session key.
+            cap_usd: The cap in dollars, `UNLIMITED` to lift it, or None to
+                remove the override so the daemon's limit applies again.
+
+        Returns:
+            The user's spend under the new cap.
+
+        Raises:
+            BorrilRpcError: The key was empty or the cap could not be stored.
+        """
+        res = await self._rpc(
+            "user.set_daily_spend_cap",
+            {"key": key, "cap_microdollars": usd_to_wire("cap_usd", cap_usd)},
+        )
+        return DailySpend.from_wire(res)
+
     async def instance_export(
         self, template_id: str, key: str
     ) -> Optional[dict[str, Any]]:
@@ -2823,7 +2899,7 @@ class BorrilClient:
                         if "error" in msg and msg["error"] is not None:
                             err = msg["error"]
                             fut.set_exception(
-                                BorrilRpcError(
+                                rpc_error(
                                     err.get("code", -32603),
                                     err.get("message", "unknown error"),
                                     err.get("data"),

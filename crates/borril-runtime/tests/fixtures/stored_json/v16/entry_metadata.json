@@ -1,0 +1,68 @@
+[
+ {
+  "interrupted": false,
+  "is_gate_feedback": false,
+  "is_steer": false,
+  "stamp": "[2026-12-16 Wed 00:09 +00:00 UTC]",
+  "tainted": false,
+  "timestamp_ms": 1797379775794
+ },
+ {
+  "interrupted": false,
+  "is_gate_feedback": false,
+  "is_steer": false,
+  "tainted": false,
+  "timestamp_ms": null
+ },
+ {
+  "interrupted": false,
+  "is_gate_feedback": false,
+  "is_steer": false,
+  "previous_message_at_ms": 1797379775794,
+  "stamp": "[2026-12-16 Wed 00:09 +00:00 UTC]",
+  "tainted": false,
+  "timestamp_ms": 1797379775796
+ },
+ {
+  "interrupted": false,
+  "is_gate_feedback": false,
+  "is_steer": false,
+  "previous_message_at_ms": 1797379775796,
+  "stamp": "[2026-12-16 Wed 00:09 +00:00 UTC]",
+  "tainted": false,
+  "timestamp_ms": 1797379775798
+ },
+ {
+  "interrupted": false,
+  "is_gate_feedback": false,
+  "is_steer": false,
+  "previous_message_at_ms": 1797379775798,
+  "stamp": "[2026-12-16 Wed 00:09 +00:00 UTC]",
+  "tainted": false,
+  "timestamp_ms": 1797379775801
+ },
+ {
+  "interrupted": false,
+  "is_gate_feedback": false,
+  "is_steer": false,
+  "stamp": "[2026-12-16 Wed 00:09 +00:00 UTC]",
+  "tainted": false,
+  "timestamp_ms": 1797379775805
+ },
+ {
+  "interrupted": false,
+  "is_gate_feedback": false,
+  "is_steer": false,
+  "stamp": "[2026-12-16 Wed 00:09 +00:00 UTC]",
+  "tainted": false,
+  "timestamp_ms": 1797379776113
+ },
+ {
+  "interrupted": false,
+  "is_gate_feedback": false,
+  "is_steer": false,
+  "origin": "instance",
+  "tainted": false,
+  "timestamp_ms": 1797379775799
+ }
+]

@@ -20,6 +20,9 @@ pub struct ModelResponse {
     pub reasoning_blocks: Vec<ReasoningBlock>,
     pub stop_reason: StopReason,
     pub usage: TokenUsage,
+    /// What the call cost in micro-dollars, priced by the runtime; 0 when the price is unknown.
+    #[serde(default)]
+    pub cost_microdollars: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +166,7 @@ pub enum KernelEvent {
         now_ms: u64,
         zone: Option<ZoneOffset>,
         turn_started_at_ms: Option<u64>,
+        turn_spent_before_microdollars: u64,
     },
     SteeringArrived(SteerMessage),
     /// Steers a previous owner accepted for `turn_id` and persisted but never wrote to history.
@@ -240,9 +244,11 @@ pub enum KernelEvent {
     CompactionCompleted {
         summary: String,
         new_checkpoint_seq: u64,
+        cost_microdollars: u64,
     },
     CompactionFailed {
         detail: String,
+        cost_microdollars: u64,
     },
     BackgroundCompactionFinished {
         new_checkpoint_seq: u64,
@@ -283,6 +289,7 @@ pub enum KernelEvent {
         interaction_id: String,
         decision: JudgeDecision,
         usage: TokenUsage,
+        cost_microdollars: u64,
         now_ms: u64,
     },
     JudgeRecovery {

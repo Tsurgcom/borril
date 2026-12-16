@@ -59,13 +59,14 @@ pub struct RuntimeConfig {
     pub tool_timeout: Duration,
     pub hook_timeout: Duration,
     pub hitl_proxy_timeout: Duration,
-    pub max_subagent_fanout: usize,
+    pub limits: crate::profile::EffectiveLimits,
     pub max_tool_error_bytes: usize,
     pub idle_compaction_sweep_interval: Duration,
     pub schedule_sweep_interval: Duration,
     pub max_agent_schedules: usize,
     pub min_agent_schedule_delay: Duration,
     pub exclusive_store: bool,
+    pub allow_all_confirmed: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -77,13 +78,14 @@ impl Default for RuntimeConfig {
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
             hook_timeout: DEFAULT_HOOK_TIMEOUT,
             hitl_proxy_timeout: Duration::from_secs(300),
-            max_subagent_fanout: 8,
+            limits: crate::profile::EffectiveLimits::default(),
             max_tool_error_bytes: DEFAULT_MAX_TOOL_ERROR_BYTES,
             idle_compaction_sweep_interval: Duration::from_secs(5),
             schedule_sweep_interval: Duration::from_secs(1),
             max_agent_schedules: crate::schedules::DEFAULT_MAX_AGENT_SCHEDULES,
             min_agent_schedule_delay: crate::schedules::DEFAULT_MIN_AGENT_SCHEDULE_DELAY,
             exclusive_store: false,
+            allow_all_confirmed: false,
         }
     }
 }
@@ -164,6 +166,19 @@ pub enum RuntimeError {
     },
     #[error("store error: {0}")]
     Store(#[from] StoreError),
+    /// The user has reached their daily spend cap, so no new turn starts for them until
+    /// enough of the last 24 hours' spend leaves the window.
+    #[error("{}", crate::spend::daily_limit_message(key, *spent_microdollars, *cap_microdollars, *resets_in_ms))]
+    DailySpendLimitReached {
+        /// The user, an instance key.
+        key: String,
+        /// Spent in the last 24 hours, in micro-dollars.
+        spent_microdollars: u64,
+        /// The user's daily cap, in micro-dollars.
+        cap_microdollars: u64,
+        /// Milliseconds until a new turn can start.
+        resets_in_ms: u64,
+    },
     /// Undo, redo or an edit was refused, for example because a turn is running.
     #[error("{0}")]
     HeadMoveRefused(borril_kernel::HeadMoveRefusal),
@@ -238,7 +253,7 @@ pub(crate) struct RuntimeInner {
     recovery_cancel: CancellationToken,
     recovery_notify: Arc<Notify>,
     recovery_pass: Mutex<()>,
-    providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
+    pub(crate) providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
     pub(crate) tools: Arc<RwLock<GlobalTools>>,
     pub(crate) gates: RwLock<HashMap<String, Arc<dyn VerifierGateHandler>>>,
     pub(crate) templates: RwLock<HashMap<String, Arc<TemplateEntry>>>,
@@ -448,7 +463,11 @@ impl RuntimeInner {
     }
 
     pub(crate) fn fanout_semaphore_for(&self, root_instance_id: &InstanceId) -> Arc<Semaphore> {
-        let cap = self.config_snapshot().max_subagent_fanout.max(1);
+        let cap = self
+            .config_snapshot()
+            .limits
+            .concurrent_subagents()
+            .min(Semaphore::MAX_PERMITS);
         let key = root_instance_id.canonical();
         let mut map = self
             .subagent_semaphores
@@ -1300,7 +1319,43 @@ impl BorrilRuntime {
 
     pub fn set_max_subagent_fanout(&self, cap: usize) {
         let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
-        cfg.max_subagent_fanout = cap.max(1);
+        let mut overrides = crate::profile::LimitOverrides::default();
+        let cap = u64::try_from(cap.max(1))
+            .unwrap_or(u64::MAX)
+            .min(u64::from(u32::MAX));
+        if overrides
+            .set(
+                crate::profile::LimitName::ConcurrentSubagents,
+                borril_kernel::Limit::At(cap),
+            )
+            .is_ok()
+        {
+            cfg.limits
+                .apply(&overrides, crate::profile::LimitSource::Flag);
+        }
+    }
+
+    /// Replaces the active profile and limits for templates registered afterwards and for
+    /// the subagent cap of roots that start afterwards.
+    pub fn set_limits(&self, limits: crate::profile::EffectiveLimits) {
+        let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.limits = limits;
+    }
+
+    /// Lets the host use the `allow_all` permission mode under the production profile, which
+    /// otherwise refuses it.
+    pub fn set_allow_all_confirmed(&self, confirmed: bool) {
+        let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.allow_all_confirmed = confirmed;
+    }
+
+    pub(crate) fn allow_all_confirmed(&self) -> bool {
+        self.inner.config_snapshot().allow_all_confirmed
+    }
+
+    /// Returns the active profile and the limits it runs under, with their sources.
+    pub fn limits(&self) -> crate::profile::EffectiveLimits {
+        self.inner.config_snapshot().limits
     }
 
     pub fn set_speculative_execution(&self, enabled: bool) {
@@ -1711,8 +1766,16 @@ impl BorrilRuntime {
         }
         let provider_id = &template.model_policy.primary.provider;
         if !self.inner.providers.read().await.contains_key(provider_id) {
+            self.check_production_template(&template).await?;
             return Err(RuntimeError::UnknownProvider(provider_id.clone()));
         }
+        self.inner
+            .config_snapshot()
+            .limits
+            .resolve_template(&mut template);
+        template.budget_policy.validate().map_err(|err| {
+            RuntimeError::Validation(format!("template '{}': {err}", template.id))
+        })?;
         let invalid_time =
             |err: String| RuntimeError::Validation(format!("template '{}': {err}", template.id));
         template.time.validate().map_err(invalid_time)?;
@@ -1745,6 +1808,7 @@ impl BorrilRuntime {
             template.model_policy.utility =
                 self.suggested_utility_model(&template.model_policy.primary);
         }
+        self.check_production_template(&template).await?;
 
         let mut builtins: HashMap<String, Arc<dyn ToolHandler>> =
             expansion.handlers.into_iter().collect();
@@ -2607,7 +2671,8 @@ impl BorrilRuntime {
     /// # Errors
     ///
     /// Returns [`RuntimeError::HeadMoveRefused`] for the same reasons as `undo`, and when the
-    /// turn has no visible user message.
+    /// turn has no visible user message, and [`RuntimeError::DailySpendLimitReached`] before
+    /// hiding anything when the user is at their daily spend cap.
     pub async fn edit(
         &self,
         instance_id: &InstanceId,
@@ -2629,6 +2694,9 @@ impl BorrilRuntime {
             provenance: Default::default(),
         };
         let turn_id = envelope.turn_id.clone();
+        self.inner
+            .check_daily_spend(instance_id, now_epoch_ms())
+            .await?;
         let (undone, events) = self
             .head_move(
                 instance_id,
@@ -3048,8 +3116,34 @@ impl BorrilRuntime {
             .await?)
     }
 
+    /// Prunes stored rows as `policy` says, keeping traces from the last 24 hours, which the
+    /// daily spend cap counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] when the store cannot be written.
     pub async fn gc(&self, policy: &RetentionPolicy) -> Result<GcStats, RuntimeError> {
-        Ok(self.inner.store.gc(policy).await?)
+        let floor = now_epoch_ms().saturating_sub(crate::spend::DAILY_WINDOW_MS);
+        let traces_unsafe =
+            policy.prune_traces && policy.older_than_ms.is_none_or(|cutoff| cutoff > floor);
+        if !traces_unsafe {
+            return Ok(self.inner.store.gc(policy).await?);
+        }
+        let mut rest = policy.clone();
+        rest.prune_traces = false;
+        let mut stats = self.inner.store.gc(&rest).await?;
+        let traces = RetentionPolicy {
+            older_than_ms: Some(floor),
+            instance_id: policy.instance_id.clone(),
+            prune_artifacts: false,
+            prune_traces: true,
+            prune_durable_events: false,
+            prune_done_mailbox: false,
+            prune_compacted_frames: false,
+            prune_finished_schedules: false,
+        };
+        stats.traces_deleted = self.inner.store.gc(&traces).await?.traces_deleted;
+        Ok(stats)
     }
 
     pub async fn shutdown_with_timeout(&self, drain_timeout: Duration) -> bool {

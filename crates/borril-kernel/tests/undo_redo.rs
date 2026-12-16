@@ -35,7 +35,7 @@ fn template() -> Arc<TemplateSpec> {
             tool("propose_plan", TrustLevel::Trusted),
         ],
         allowed_subagents: vec![],
-        max_subagent_depth: 3,
+        max_subagent_depth: borril_kernel::Limit::At(3),
         ports: vec![PortSpec {
             id: "ask".into(),
             output_schema: None,
@@ -86,6 +86,7 @@ fn envelope(turn_id: &str, text: &str, ts: u64, truth: Value) -> Envelope {
 
 fn pop(env: Envelope) -> KernelEvent {
     KernelEvent::MailboxPop {
+        turn_spent_before_microdollars: 0,
         now_ms: env.timestamp_ms,
         envelope: env,
         zone: Some(ZoneOffset::utc()),
@@ -95,6 +96,7 @@ fn pop(env: Envelope) -> KernelEvent {
 
 fn response(text: Option<&str>, calls: Vec<PendingToolCall>, input_tokens: u32) -> ModelResponse {
     ModelResponse {
+        cost_microdollars: 0,
         text: text.map(Into::into),
         structured_output: None,
         stop_reason: if calls.is_empty() {

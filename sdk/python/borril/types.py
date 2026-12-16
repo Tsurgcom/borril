@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Sequence, TypedDict
 
 from .events import Suspended, ToolResult, TurnFailed
+from .limits import UNLIMITED, Limit, MoneyLimit, limit_to_wire, usd_to_wire
 from .skills import Skill
 from .timekeeping import TimeSettings
 
@@ -165,6 +166,75 @@ class BorrilRpcError(RuntimeError):
         self.code = code
         self.message = message
         self.data = data
+
+
+DAILY_SPEND_LIMIT_CODE = -32007
+
+
+class BorrilDailyLimitError(BorrilRpcError):
+    """A user reached their daily spend cap, so the daemon refused a new turn.
+
+    The message is ready to show, such as "daily limit reached for user
+    'alice': spent $5.20 of $5 in the last 24 hours, resets in 3h 12m".
+
+    Attributes:
+        key: The user, a session key, counted across all agents.
+        spent_usd: Spent in the last 24 hours, in dollars.
+        cap_usd: The user's daily cap, in dollars.
+        resets_in: Seconds until a new turn can start.
+    """
+
+    def __init__(self, message: str, data: dict[str, Any]) -> None:
+        super().__init__(DAILY_SPEND_LIMIT_CODE, message, data)
+        self.key: str = data.get("key", "")
+        self.spent_usd: float = data.get("spent_microdollars", 0) / 1_000_000
+        self.cap_usd: float = data.get("cap_microdollars", 0) / 1_000_000
+        self.resets_in: float = data.get("resets_in_ms", 0) / 1000
+
+    def __str__(self) -> str:
+        return self.message
+
+
+def rpc_error(code: int, message: str, data: Any = None) -> BorrilRpcError:
+    if code == DAILY_SPEND_LIMIT_CODE and isinstance(data, dict):
+        return BorrilDailyLimitError(message, data)
+    return BorrilRpcError(code, message, data)
+
+
+@dataclass
+class DailySpend:
+    """One user's model spend over the last 24 hours, against their daily cap.
+
+    Attributes:
+        key: The user, a session key, counted across all agents and subagents.
+        spent_usd: Spent in the last 24 hours, in dollars.
+        cap_usd: The cap in dollars, or `UNLIMITED`.
+        cap_source: Where the cap came from: "host" for a per-user override,
+            otherwise "built-in", "config file" or "flag".
+        limit_reached: Whether new turns are refused for the user.
+        resets_in: When the limit is reached, seconds until new turns can
+            start; otherwise None.
+    """
+
+    key: str
+    spent_usd: float
+    cap_usd: MoneyLimit
+    cap_source: str
+    limit_reached: bool
+    resets_in: Optional[float]
+
+    @classmethod
+    def from_wire(cls, raw: dict[str, Any]) -> "DailySpend":
+        cap = raw.get("cap_microdollars")
+        resets = raw.get("resets_in_ms")
+        return cls(
+            key=raw["key"],
+            spent_usd=raw.get("spent_microdollars", 0) / 1_000_000,
+            cap_usd=UNLIMITED if cap in (None, "unlimited") else cap / 1_000_000,
+            cap_source=raw.get("cap_source", ""),
+            limit_reached=bool(raw.get("limit_reached")),
+            resets_in=None if resets is None else resets / 1000,
+        )
 
 
 class BorrilTurnError(RuntimeError):
@@ -430,7 +500,13 @@ class BudgetPolicy:
     """Limits how much one agent's turns may spend and how its context is compacted.
 
     Attributes:
-        max_steps_per_turn: Model calls allowed in one turn. The last one must answer.
+        max_steps_per_turn: Model calls allowed in one turn. The last one must
+            answer. `None` leaves it to the daemon's profile; `UNLIMITED` lifts it.
+        max_turn_spend_usd: Dollars one turn may spend across its subagents,
+            the permission judge and compaction. `None` leaves it to the
+            profile; `UNLIMITED` lifts it.
+        max_turn_model_calls: Model calls allowed across one turn's whole
+            subagent tree. `None` leaves it to the profile.
         max_model_retries: Retries after a transient model error.
         max_context_tokens: The most context the agent uses, even on larger models.
         idle_evict_ms: Idle time before the agent hibernates.
@@ -447,7 +523,9 @@ class BudgetPolicy:
             idle compaction off.
     """
 
-    max_steps_per_turn: int = 20
+    max_steps_per_turn: Limit = None
+    max_turn_spend_usd: MoneyLimit = None
+    max_turn_model_calls: Limit = None
     max_model_retries: int = 3
     max_context_tokens: int = 128_000
     idle_evict_ms: int = 30_000
@@ -459,7 +537,15 @@ class BudgetPolicy:
 
     def to_wire(self) -> dict[str, Any]:
         return {
-            "max_steps_per_turn": self.max_steps_per_turn,
+            "max_steps_per_turn": limit_to_wire(
+                "max_steps_per_turn", self.max_steps_per_turn, minimum=1
+            ),
+            "max_turn_spend_microdollars": usd_to_wire(
+                "max_turn_spend_usd", self.max_turn_spend_usd
+            ),
+            "max_turn_model_calls": limit_to_wire(
+                "max_turn_model_calls", self.max_turn_model_calls, minimum=1
+            ),
             "max_model_retries": self.max_model_retries,
             "max_context_tokens": self.max_context_tokens,
             "compact_reserve_tokens": self.compact_reserve_tokens,
@@ -510,7 +596,7 @@ class Template:
     allowed_tools: Optional[list[Any]] = None
     allowed_mounts: list[str] = field(default_factory=list)
     allowed_subagents: list[str] = field(default_factory=list)
-    max_subagent_depth: int = 3
+    max_subagent_depth: Limit = None
     manage_subagents: bool = False
     core_profile_schema: CoreProfileSchema = field(default_factory=CoreProfileSchema)
     budget_policy: BudgetPolicy = field(default_factory=BudgetPolicy)
@@ -537,7 +623,9 @@ class Template:
             "allowed_tools": wire_tools,
             "allowed_mounts": self.allowed_mounts,
             "allowed_subagents": self.allowed_subagents,
-            "max_subagent_depth": self.max_subagent_depth,
+            "max_subagent_depth": limit_to_wire(
+                "max_subagent_depth", self.max_subagent_depth
+            ),
             "core_profile_schema": self.core_profile_schema.to_wire(),
             "budget_policy": self.budget_policy.to_wire(),
             "ports": [p.to_wire() for p in self.ports],

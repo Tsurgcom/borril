@@ -2,7 +2,9 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use borril_runtime::{BorrilStore, SqliteStore};
+use borril_runtime::{
+    BorrilStore, SchemaStatus, SqliteOptions, SqliteStore, UpgradePolicy, UpgradeReport,
+};
 
 use crate::sys::{ExclusiveFileLock, acquire_db_lock};
 
@@ -83,13 +85,66 @@ impl StoreLocation {
         }
     }
 
+    /// Reads the store's schema version without changing anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for `:memory:`, a missing file or an unreachable server.
+    pub async fn schema_status(&self) -> Result<SchemaStatus, String> {
+        match self {
+            Self::Memory => Err("an in-memory database has nothing to upgrade".into()),
+            Self::Sqlite(path) => SqliteStore::schema_status(path).map_err(|e| e.to_string()),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(url) => borril_runtime::PostgresStore::schema_status(
+                url,
+                &borril_runtime::PostgresOptions::default(),
+            )
+            .await
+            .map_err(|e| format!("{self}: {e}")),
+            #[cfg(not(feature = "postgres"))]
+            Self::Postgres(_) => Err(format!(
+                "{self}: this borrild was built without PostgreSQL support"
+            )),
+        }
+    }
+
+    /// Upgrades the store to this build's schema, holding the daemon's lock on a SQLite file
+    /// so no daemon serves it meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a daemon holds the store, or when the upgrade or its checks fail.
+    pub async fn upgrade(&self) -> Result<UpgradeReport, String> {
+        match self {
+            Self::Memory => Err("an in-memory database has nothing to upgrade".into()),
+            Self::Sqlite(path) => {
+                let _lock = acquire_db_lock(path).map_err(|e| e.to_string())?;
+                SqliteStore::upgrade_file(path).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(url) => borril_runtime::PostgresStore::upgrade(
+                url,
+                &borril_runtime::PostgresOptions::default(),
+            )
+            .await
+            .map_err(|e| format!("{self}: {e}")),
+            #[cfg(not(feature = "postgres"))]
+            Self::Postgres(_) => Err(format!(
+                "{self}: this borrild was built without PostgreSQL support"
+            )),
+        }
+    }
+
     /// Opens the store and claims it for this daemon alone.
     ///
     /// # Errors
     ///
     /// Returns an error when another daemon holds the store, when it can't be opened, or when
     /// this build has no backend for the location.
-    pub async fn open(&self) -> Result<OpenStore, Box<dyn std::error::Error>> {
+    pub async fn open(
+        &self,
+        upgrade: UpgradePolicy,
+    ) -> Result<OpenStore, Box<dyn std::error::Error>> {
         match self {
             Self::Memory => Ok(OpenStore {
                 store: Arc::new(SqliteStore::open_in_memory()?),
@@ -99,15 +154,27 @@ impl StoreLocation {
             Self::Sqlite(path) => {
                 let lock = acquire_db_lock(path)?;
                 Ok(OpenStore {
-                    store: Arc::new(SqliteStore::open_file(path)?),
+                    store: Arc::new(SqliteStore::open_file_with_options(
+                        path,
+                        SqliteOptions {
+                            upgrade,
+                            ..SqliteOptions::default()
+                        },
+                    )?),
                     _lock: Some(lock),
                     _owner: None,
                 })
             }
             #[cfg(feature = "postgres")]
             Self::Postgres(url) => {
-                let store = borril_runtime::PostgresStore::connect(url)
-                    .await
+                let store = borril_runtime::PostgresStore::connect_with_options(
+                    url,
+                    borril_runtime::PostgresOptions {
+                        upgrade,
+                        ..borril_runtime::PostgresOptions::default()
+                    },
+                )
+                .await
                     .map_err(|e| format!("{self}: {e}"))?;
                 let lock = store.lock_exclusive().await.map_err(|e| match e {
                     borril_runtime::StoreError::AlreadyLeased { .. } => {
@@ -248,7 +315,12 @@ mod tests {
     #[tokio::test]
     async fn a_postgres_location_is_refused_without_the_feature() {
         let location = StoreLocation::Postgres("postgres://app:s3cr3t@db/borril".into());
-        let error = location.open().await.err().unwrap().to_string();
+        let error = location
+            .open(UpgradePolicy::Automatic)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains("PostgreSQL"));
         assert!(!error.contains("s3cr3t"));
     }
@@ -266,6 +338,7 @@ mod tests {
             borril_runtime::PostgresOptions {
                 schema: Some(schema.clone()),
                 max_connections: 1,
+                ..borril_runtime::PostgresOptions::default()
             },
         )
         .await
@@ -273,19 +346,29 @@ mod tests {
         let separator = if url.contains('?') { '&' } else { '?' };
         let scoped = format!("{url}{separator}options=-c%20search_path%3D{schema}");
         let location = StoreLocation::parse(&scoped).unwrap();
-        let opened = location.open().await.unwrap();
-        let again = location.open().await.err().unwrap().to_string();
+        let opened = location.open(UpgradePolicy::Automatic).await.unwrap();
+        let again = location
+            .open(UpgradePolicy::Automatic)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
         assert!(again.contains("another borrild"), "{again}");
         drop(opened);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let reopened = location.open().await.unwrap();
+        let reopened = location.open(UpgradePolicy::Automatic).await.unwrap();
         drop(reopened);
 
         let secret = "hunter2-not-the-password";
         if let Some((_, host)) = url.split_once('@') {
             let wrong =
                 StoreLocation::parse(&format!("postgres://borril:{secret}@{host}")).unwrap();
-            let error = wrong.open().await.err().unwrap().to_string();
+            let error = wrong
+                .open(UpgradePolicy::Automatic)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
             assert!(!error.contains(secret), "{error}");
             assert!(error.contains("***"), "{error}");
         }

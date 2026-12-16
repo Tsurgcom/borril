@@ -1,0 +1,14 @@
+[
+ {
+  "Completed": {
+   "output": "helper done",
+   "usage": {
+    "cache_write_tokens": 0,
+    "cached_read_tokens": 0,
+    "input_tokens": 1000,
+    "output_tokens": 100,
+    "reasoning_tokens": 0
+   }
+  }
+ }
+]

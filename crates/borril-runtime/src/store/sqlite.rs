@@ -5,24 +5,25 @@ use crate::store::{
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
     InstanceExport, InstanceInspection, InstanceListQuery, MetricsGroup, MetricsQuery,
     MetricsSummary, ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule,
-    ScheduleCreator, ScheduleKind, SqliteOptions, SqliteSynchronous, StoreError, SubagentRecord,
-    SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
+    ScheduleCreator, ScheduleKind, SpendBucket, SqliteOptions, SqliteSynchronous, StoreError,
+    SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, UpgradePolicy,
+    VaultEntry,
 };
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges,
-    HostEvent, InstanceId, JUDGE_INTERACTION_KIND, PermissionMode, SteerMessage, SuspendedSnapshot,
-    TokenUsage, TurnOutcome,
+    HostEvent, InstanceId, JUDGE_INTERACTION_KIND, Limit, PermissionMode, SteerMessage,
+    SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params,
     types::Value as SqlVal,
 };
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub(super) const SCHEMA_VERSION: i32 = 16;
+pub(super) const SCHEMA_VERSION: i32 = 17;
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -254,8 +255,9 @@ impl SqliteStore {
         path: impl AsRef<Path>,
         options: SqliteOptions,
     ) -> Result<Self, StoreError> {
+        let path = path.as_ref();
         let conn = Connection::open(path).map_err(map_sql_err)?;
-        Self::init_connection(conn, options)
+        Self::init_connection(conn, options, Some(path))
     }
 
     /// Opens an existing database file for reading only, without locking or upgrading it.
@@ -266,7 +268,8 @@ impl SqliteStore {
     /// # Errors
     ///
     /// Returns [`StoreError::Db`] when the file does not exist or cannot be opened, or when its
-    /// schema version differs from the one this build uses.
+    /// schema version differs from the one this build uses; an older file's message says how
+    /// to upgrade it.
     pub fn open_file_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
         if !path.is_file() {
@@ -284,10 +287,16 @@ impl SqliteStore {
         let version: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(map_sql_err)?;
-        if version != SCHEMA_VERSION {
-            return Err(StoreError::Db(format!(
-                "{} has schema version {version}, and this build reads version {SCHEMA_VERSION}",
-                path.display()
+        if version < SCHEMA_VERSION {
+            return Err(StoreError::Db(crate::store::upgrade::older_message(
+                &path.display().to_string(),
+                version,
+            )));
+        }
+        if version > SCHEMA_VERSION {
+            return Err(StoreError::Db(crate::store::upgrade::newer_message(
+                &path.display().to_string(),
+                version,
             )));
         }
         Ok(Self {
@@ -298,7 +307,7 @@ impl SqliteStore {
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory().map_err(map_sql_err)?;
-        Self::init_connection(conn, SqliteOptions::default())
+        Self::init_connection(conn, SqliteOptions::default(), None)
     }
 
     pub fn with_max_attempts(mut self, max_attempts: u32) -> Self {
@@ -399,7 +408,11 @@ impl SqliteStore {
         .await
     }
 
-    fn init_connection(mut conn: Connection, options: SqliteOptions) -> Result<Self, StoreError> {
+    fn init_connection(
+        mut conn: Connection,
+        options: SqliteOptions,
+        path: Option<&Path>,
+    ) -> Result<Self, StoreError> {
         let pragmas = format!(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = {};
@@ -412,7 +425,30 @@ impl SqliteStore {
             options.busy_timeout_ms
         );
         conn.execute_batch(&pragmas).map_err(map_sql_err)?;
-        run_migrations(&mut conn)?;
+        let version = user_version(&conn)?;
+        if version > 0 && version < SCHEMA_VERSION {
+            let shown = path.map_or_else(|| "the database".into(), |p| p.display().to_string());
+            match options.upgrade {
+                UpgradePolicy::Explicit => {
+                    return Err(StoreError::Db(crate::store::upgrade::explicit_message(
+                        &shown, version,
+                    )));
+                }
+                UpgradePolicy::Automatic => {
+                    if let Some(path) = path {
+                        let backup = backup_sqlite(&conn, path, version)?;
+                        tracing::warn!(
+                            database = %path.display(),
+                            backup = %backup.display(),
+                            from = version,
+                            to = SCHEMA_VERSION,
+                            "upgrading the database schema after backing it up"
+                        );
+                    }
+                }
+            }
+        }
+        migrate(&mut conn, None)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             default_max_attempts: DEFAULT_MAILBOX_MAX_ATTEMPTS,
@@ -471,11 +507,23 @@ fn add_column_if_missing(
 }
 
 fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
-    let current_version: i32 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(map_sql_err)?;
+    migrate(conn, None)
+}
 
-    if current_version >= SCHEMA_VERSION {
+fn user_version(conn: &Connection) -> Result<i32, StoreError> {
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(map_sql_err)
+}
+
+fn migrate(conn: &mut Connection, injected_step: Option<&str>) -> Result<(), StoreError> {
+    let current_version = user_version(conn)?;
+    if current_version > SCHEMA_VERSION {
+        return Err(StoreError::Db(crate::store::upgrade::newer_message(
+            "the database",
+            current_version,
+        )));
+    }
+    if current_version == SCHEMA_VERSION {
         return Ok(());
     }
 
@@ -702,11 +750,239 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         )?;
     }
 
+    if current_version < 17 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS spend_caps (
+                 key                    TEXT PRIMARY KEY,
+                 daily_cap_microdollars INTEGER,
+                 updated_at_ms          INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_traces_spend ON traces (instance_id, created_at_ms);
+             CREATE INDEX IF NOT EXISTS idx_subagents_root ON subagents (root_id);
+             CREATE INDEX IF NOT EXISTS idx_instances_key
+                 ON instances (substr(instance_id, length(template_id) + 2));",
+        )
+        .map_err(map_sql_err)?;
+    }
+
+    if let Some(step) = injected_step {
+        tx.execute_batch(step).map_err(map_sql_err)?;
+    }
+
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(map_sql_err)?;
 
     tx.commit().map_err(map_sql_err)?;
     Ok(())
+}
+
+pub(super) const SPEND_SINCE_SQL: &str = "WITH roots AS (
+         SELECT instance_id FROM instances
+         WHERE substr(instance_id, length(template_id) + 2) = ?1
+     )
+     SELECT (created_at_ms / 60000) * 60000, SUM(cost_microdollars)
+     FROM traces
+     WHERE created_at_ms >= ?2 AND cost_microdollars > 0
+       AND instance_id IN (
+           SELECT instance_id FROM roots
+           UNION SELECT s.instance_id FROM subagents s
+                 WHERE s.root_id IN (SELECT instance_id FROM roots)
+       )
+     GROUP BY 1 ORDER BY 1";
+
+/// Copies the database to `<path>.v<version>.bak` with `VACUUM INTO` and checks that the copy
+/// opens at the same version and passes an integrity check.
+fn backup_sqlite(conn: &Connection, path: &Path, version: i32) -> Result<PathBuf, StoreError> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".v{version}.bak"));
+    let backup = PathBuf::from(name);
+    if backup.exists() {
+        return Err(StoreError::Db(format!(
+            "{} already exists, so the upgrade would overwrite an earlier backup; move it away and try again",
+            backup.display()
+        )));
+    }
+    conn.execute("VACUUM INTO ?1", params![backup.to_string_lossy()])
+        .map_err(|e| StoreError::Db(format!("backing up to {}: {e}", backup.display())))?;
+    let copy =
+        Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| {
+            StoreError::Db(format!(
+                "the backup {} does not open: {e}",
+                backup.display()
+            ))
+        })?;
+    let copied = user_version(&copy)?;
+    let check: String = copy
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .map_err(map_sql_err)?;
+    if copied != version || check != "ok" {
+        return Err(StoreError::Db(format!(
+            "the backup {} failed its check (version {copied}, integrity {check}); the database was not changed",
+            backup.display()
+        )));
+    }
+    Ok(backup)
+}
+
+/// The tables, columns, indexes and triggers of a SQLite database, one sorted line each, so
+/// two databases can be compared.
+pub(crate) fn sqlite_schema_shape(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    let mut shape = Vec::new();
+    let objects: Vec<(String, String, String, Option<String>)> = {
+        let mut stmt = conn
+            .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+            .map_err(map_sql_err)?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(map_sql_err)?
+            .collect::<Result<_, _>>()
+            .map_err(map_sql_err)?
+    };
+    for (kind, name, table, sql) in objects {
+        if kind == "table" {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_xinfo(\"{name}\")"))
+                .map_err(map_sql_err)?;
+            let columns = stmt
+                .query_map([], |r| {
+                    Ok(format!(
+                        "column {name}.{} type={} notnull={} default={:?} pk={} hidden={}",
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                    ))
+                })
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            shape.push(format!("table {name}"));
+            shape.extend(columns);
+        } else {
+            let sql = sql
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace("IF NOT EXISTS ", "");
+            shape.push(format!("{kind} {name} on {table}: {sql}"));
+        }
+    }
+    shape.sort();
+    Ok(shape)
+}
+
+impl SqliteStore {
+    /// Reads a database file's schema version without opening it as a store or changing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Db`] when the file does not exist or cannot be read.
+    pub fn schema_status(
+        path: impl AsRef<Path>,
+    ) -> Result<crate::store::upgrade::SchemaStatus, StoreError> {
+        let path = path.as_ref();
+        if !path.is_file() {
+            return Err(StoreError::Db(format!("no database at {}", path.display())));
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(map_sql_err)?;
+        Ok(crate::store::upgrade::SchemaStatus {
+            current: user_version(&conn)?,
+            target: SCHEMA_VERSION,
+        })
+    }
+
+    /// Upgrades a database file to this build's schema, as `borrild upgrade` does.
+    ///
+    /// It copies the file to `<path>.v<old>.bak` and checks the copy, runs every step in one
+    /// transaction, then checks the result with `PRAGMA integrity_check`,
+    /// `PRAGMA foreign_key_check` and against the shape of a freshly created database. A file
+    /// already at this version is only checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Db`] when the file is newer than this build, the backup file
+    /// already exists or fails its check, a step fails (the file is then unchanged), or the
+    /// upgraded file fails a check.
+    pub fn upgrade_file(
+        path: impl AsRef<Path>,
+    ) -> Result<crate::store::upgrade::UpgradeReport, StoreError> {
+        Self::upgrade_file_with(path.as_ref(), None)
+    }
+
+    #[doc(hidden)]
+    pub fn upgrade_file_with(
+        path: &Path,
+        injected_step: Option<&str>,
+    ) -> Result<crate::store::upgrade::UpgradeReport, StoreError> {
+        if !path.is_file() {
+            return Err(StoreError::Db(format!("no database at {}", path.display())));
+        }
+        let mut conn = Connection::open(path).map_err(map_sql_err)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+            .map_err(map_sql_err)?;
+        let from = user_version(&conn)?;
+        if from > SCHEMA_VERSION {
+            return Err(StoreError::Db(crate::store::upgrade::newer_message(
+                &path.display().to_string(),
+                from,
+            )));
+        }
+        let backup = if from > 0 && from < SCHEMA_VERSION {
+            Some(backup_sqlite(&conn, path, from)?)
+        } else {
+            None
+        };
+        migrate(&mut conn, injected_step)?;
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(map_sql_err)?;
+        if integrity != "ok" {
+            return Err(StoreError::Db(format!(
+                "the upgraded database failed PRAGMA integrity_check: {integrity}"
+            )));
+        }
+        let broken_keys: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .map_err(map_sql_err)?;
+        if broken_keys > 0 {
+            return Err(StoreError::Db(format!(
+                "the upgraded database failed PRAGMA foreign_key_check with {broken_keys} rows"
+            )));
+        }
+        let mut fresh = Connection::open_in_memory().map_err(map_sql_err)?;
+        run_migrations(&mut fresh)?;
+        let expected = sqlite_schema_shape(&fresh)?;
+        let actual = sqlite_schema_shape(&conn)?;
+        if expected != actual {
+            let missing: Vec<_> = expected.iter().filter(|l| !actual.contains(l)).collect();
+            let extra: Vec<_> = actual.iter().filter(|l| !expected.contains(l)).collect();
+            return Err(StoreError::Db(format!(
+                "the upgraded schema differs from a new database: missing {missing:?}, unexpected {extra:?}"
+            )));
+        }
+        Ok(crate::store::upgrade::UpgradeReport {
+            from,
+            to: SCHEMA_VERSION,
+            backup,
+            steps: crate::store::upgrade::steps_between(from, SCHEMA_VERSION),
+        })
+    }
+}
+
+pub(super) fn cap_to_sql(cap: Limit<u64>) -> Option<i64> {
+    cap.value().map(|v| i64::try_from(v).unwrap_or(i64::MAX))
+}
+
+pub(super) fn cap_from_sql(raw: Option<i64>) -> Limit<u64> {
+    match raw {
+        Some(v) => Limit::At(u64::try_from(v).unwrap_or(0)),
+        None => Limit::Unlimited,
+    }
 }
 
 pub(super) const SCHEDULE_COLUMNS: &str =
@@ -4107,6 +4383,86 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
+    async fn has_idempotency_key(
+        &self,
+        instance_id: &InstanceId,
+        idempotency_key: &str,
+    ) -> Result<bool, StoreError> {
+        let id = instance_id.canonical();
+        let key = idempotency_key.to_string();
+        self.run_blocking(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM mailbox WHERE instance_id = ?1 AND idempotency_key = ?2)",
+                params![id, key],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(map_sql_err)
+        })
+        .await
+    }
+
+    async fn spend_since(&self, key: &str, since_ms: u64) -> Result<Vec<SpendBucket>, StoreError> {
+        let key = key.to_string();
+        let since = i64::try_from(since_ms).unwrap_or(i64::MAX);
+        self.run_blocking(move |conn| {
+            let mut stmt = conn.prepare_cached(SPEND_SINCE_SQL).map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![key, since], |r| {
+                    Ok(SpendBucket {
+                        start_ms: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                        cost_microdollars: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                    })
+                })
+                .map_err(map_sql_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_err)
+        })
+        .await
+    }
+
+    async fn daily_spend_cap(&self, key: &str) -> Result<Option<Limit<u64>>, StoreError> {
+        let key = key.to_string();
+        self.run_blocking(move |conn| {
+            conn.query_row(
+                "SELECT daily_cap_microdollars FROM spend_caps WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .map(|row| row.map(cap_from_sql))
+            .map_err(map_sql_err)
+        })
+        .await
+    }
+
+    async fn set_daily_spend_cap(
+        &self,
+        key: &str,
+        cap: Option<Limit<u64>>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let key = key.to_string();
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        self.run_blocking(move |conn| {
+            match cap {
+                None | Some(Limit::Unset) => conn
+                    .execute("DELETE FROM spend_caps WHERE key = ?1", params![key])
+                    .map_err(map_sql_err)?,
+                Some(cap) => conn
+                    .execute(
+                        "INSERT INTO spend_caps (key, daily_cap_microdollars, updated_at_ms)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT (key) DO UPDATE SET
+                             daily_cap_microdollars = excluded.daily_cap_microdollars,
+                             updated_at_ms = excluded.updated_at_ms",
+                        params![key, cap_to_sql(cap), now],
+                    )
+                    .map_err(map_sql_err)?,
+            };
+            Ok(())
+        })
+        .await
+    }
+
     async fn instances_with_key(&self, key: &str) -> Result<Vec<InstanceId>, StoreError> {
         let key = key.to_string();
         self.run_blocking(move |conn| erasure::instances_with_key(conn, &key))
@@ -4672,7 +5028,10 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(refused.contains("schema version"), "{refused}");
+        assert!(
+            refused.contains("needs upgrading to") && refused.contains("borrild upgrade --db"),
+            "{refused}"
+        );
         assert!(SqliteStore::open_file_read_only(dir.join("missing.db")).is_err());
         assert!(!dir.join("missing.db").exists());
         drop((writer, reader));

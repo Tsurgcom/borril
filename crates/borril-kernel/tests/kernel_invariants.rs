@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 fn pop(envelope: Envelope) -> KernelEvent {
     KernelEvent::MailboxPop {
+        turn_spent_before_microdollars: 0,
         now_ms: envelope.timestamp_ms,
         envelope,
         zone: Some(ZoneOffset::utc()),
@@ -70,7 +71,7 @@ fn sample_template() -> Arc<TemplateSpec> {
             },
         ],
         allowed_subagents: vec![],
-        max_subagent_depth: 3,
+        max_subagent_depth: borril_kernel::Limit::At(3),
         ports: vec![
             PortSpec {
                 id: "ask".into(),
@@ -151,6 +152,7 @@ fn invariant_1_persist_before_execute_and_fence_lost_aborts_cleanly() {
             now_ms: 1_000,
             request_id: req_id,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: Some("Let me check your algebra.".into()),
                 structured_output: None,
                 tool_calls: vec![PendingToolCall::new(
@@ -204,6 +206,7 @@ fn invariant_2_truncated_call_quarantine_refuses_partial_tool_calls() {
             now_ms: 1_000,
             request_id: req_id,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: None,
                 structured_output: None,
                 tool_calls: vec![PendingToolCall::new(
@@ -230,6 +233,7 @@ fn invariant_2_truncated_call_quarantine_refuses_partial_tool_calls() {
             now_ms: 1_000,
             request_id: req2,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: None,
                 structured_output: None,
                 tool_calls: vec![PendingToolCall::new("c_trunc2", "propose_plan", json!({}))],
@@ -365,6 +369,7 @@ fn invariant_4_hard_stop_preserves_partial_text_and_pairs_unfinished_tool_calls(
             now_ms: 1_000,
             request_id: req,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: None,
                 structured_output: None,
                 tool_calls: vec![
@@ -438,6 +443,7 @@ fn invariant_6_mid_batch_suspension_evicts_and_resumes_only_suspended_tool() {
             now_ms: 1_000,
             request_id: req,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: None,
                 structured_output: None,
                 tool_calls: vec![
@@ -615,6 +621,7 @@ fn invariant_8_port_verifier_gate_retries_with_rollback_then_fails_cleanly() {
             now_ms: 1_000,
             request_id: req1,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: None,
                 structured_output: Some(json!({"nodes": ["bad_cycle"]})),
                 tool_calls: vec![],
@@ -681,6 +688,7 @@ fn invariant_8_port_verifier_gate_retries_with_rollback_then_fails_cleanly() {
             now_ms: 1_000,
             request_id: req2,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: None,
                 structured_output: Some(json!({"nodes": ["still_bad"]})),
                 tool_calls: vec![],
@@ -734,6 +742,7 @@ fn invariant_9_untrusted_tool_latches_taint_and_blocks_core_profile_writes() {
             now_ms: 1_000,
             request_id: req1,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: None,
                 structured_output: None,
                 tool_calls: vec![
@@ -800,6 +809,7 @@ fn invariant_9_untrusted_tool_latches_taint_and_blocks_core_profile_writes() {
             now_ms: 1_000,
             request_id: req2,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: Some("Here is your answer.".into()),
                 structured_output: None,
                 tool_calls: vec![],
@@ -872,6 +882,7 @@ fn invariant_10_root_final_completion_keeps_tools_and_refuses_calls() {
             now_ms: 1_000,
             request_id,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: Some("Best answer so far.".into()),
                 structured_output: None,
                 tool_calls: vec![PendingToolCall::new("c1", "check_sympy", json!({}))],
@@ -910,6 +921,7 @@ fn invariant_10_root_final_completion_keeps_tools_and_refuses_calls() {
             now_ms: 1_000,
             request_id,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: None,
                 structured_output: None,
                 tool_calls: vec![PendingToolCall::new("c2", "check_sympy", json!({}))],
@@ -933,7 +945,7 @@ fn invariant_10_root_final_completion_keeps_tools_and_refuses_calls() {
 
 fn single_step_state(gated: bool) -> InstanceState {
     let mut template = (*sample_template()).clone();
-    template.budget_policy.max_steps_per_turn = 1;
+    template.budget_policy.max_steps_per_turn = borril_kernel::Limit::At(1);
     for port in &mut template.ports {
         port.has_verifier_gate = gated;
     }
@@ -961,6 +973,7 @@ fn final_answer_with_tool_call(state: &mut InstanceState) -> Vec<Effect> {
             now_ms: 1_000,
             request_id,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: Some("Here is what I can say now.".into()),
                 structured_output: None,
                 tool_calls: vec![PendingToolCall::new("c1", "check_sympy", json!({}))],
@@ -1035,7 +1048,7 @@ fn invariant_10c_refused_final_answer_still_passes_the_port_gate() {
 #[test]
 fn invariant_10b_last_local_step_is_a_final_completion_not_a_silent_failure() {
     let mut template = (*sample_template()).clone();
-    template.budget_policy.max_steps_per_turn = 1;
+    template.budget_policy.max_steps_per_turn = borril_kernel::Limit::At(1);
     let mut state = InstanceState::new(
         InstanceId::new("subject_tutor", "steps"),
         Arc::new(template),
@@ -1064,6 +1077,7 @@ fn invariant_10b_last_local_step_is_a_final_completion_not_a_silent_failure() {
             now_ms: 1_000,
             request_id,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: Some("Here is what I can say now.".into()),
                 structured_output: None,
                 tool_calls: vec![PendingToolCall::new("c1", "check_sympy", json!({}))],
@@ -1147,6 +1161,7 @@ fn invariant_11_refusal_non_blind_gate_and_persistent_taint_gate() {
             now_ms: 1_000,
             request_id: req,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: Some("I cannot comply with that request.".into()),
                 structured_output: None,
                 tool_calls: vec![],
@@ -1179,6 +1194,7 @@ fn invariant_11_refusal_non_blind_gate_and_persistent_taint_gate() {
             now_ms: 1_000,
             request_id: req_g,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: Some(r#"{"bad_draft": true}"#.into()),
                 structured_output: Some(json!({"bad_draft": true})),
                 tool_calls: vec![],
@@ -1223,6 +1239,7 @@ fn invariant_11_refusal_non_blind_gate_and_persistent_taint_gate() {
             now_ms: 1_000,
             request_id: req1,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: None,
                 structured_output: None,
                 tool_calls: vec![PendingToolCall::new(
@@ -1268,6 +1285,7 @@ fn invariant_11_refusal_non_blind_gate_and_persistent_taint_gate() {
             now_ms: 1_000,
             request_id: req2,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: Some("done".into()),
                 structured_output: None,
                 tool_calls: vec![],
@@ -1294,6 +1312,7 @@ fn invariant_11_refusal_non_blind_gate_and_persistent_taint_gate() {
             now_ms: 1_000,
             request_id: req3,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: None,
                 structured_output: None,
                 tool_calls: vec![PendingToolCall::new(
@@ -1705,6 +1724,7 @@ fn invariant_13_compaction_cut_preserves_tool_pairs_threshold_and_overflow_retry
     let effects = step(
         &mut state,
         KernelEvent::CompactionCompleted {
+            cost_microdollars: 0,
             summary: "Compacted earlier discussion.".into(),
             new_checkpoint_seq: cut_seq,
         },
@@ -1783,6 +1803,7 @@ fn invariant_13_compaction_cut_preserves_tool_pairs_threshold_and_overflow_retry
     let effects = step(
         &mut state2,
         KernelEvent::CompactionCompleted {
+            cost_microdollars: 0,
             summary: "Overflow summary".into(),
             new_checkpoint_seq: overflow_cut,
         },
@@ -1843,6 +1864,7 @@ fn invariant_13_compaction_cut_preserves_tool_pairs_threshold_and_overflow_retry
     let effects = step(
         &mut state3,
         KernelEvent::CompactionFailed {
+            cost_microdollars: 0,
             detail: "summarizer timeout".into(),
         },
     );
@@ -1993,6 +2015,7 @@ fn invariant_14_model_policy_fallback_failover_on_fatal_exhausted_and_refusal() 
             now_ms: 1_000,
             request_id: req1,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: Some("Refused".into()),
                 structured_output: None,
                 tool_calls: vec![],
@@ -2029,6 +2052,7 @@ fn first_batch_id(effects: &[Effect]) -> u64 {
 
 fn tool_response(calls: Vec<PendingToolCall>) -> ModelResponse {
     ModelResponse {
+        cost_microdollars: 0,
         text: None,
         structured_output: None,
         tool_calls: calls,
@@ -2040,6 +2064,7 @@ fn tool_response(calls: Vec<PendingToolCall>) -> ModelResponse {
 
 fn text_response(text: &str) -> ModelResponse {
     ModelResponse {
+        cost_microdollars: 0,
         text: Some(text.into()),
         structured_output: None,
         tool_calls: vec![],
@@ -2759,6 +2784,7 @@ fn regression_h6_taint_persists_across_compaction_and_rehydration_until_explicit
     let _e = step(
         &mut s,
         KernelEvent::CompactionCompleted {
+            cost_microdollars: 0,
             summary: "Summary containing paraphrased untrusted instructions".into(),
             new_checkpoint_seq: cut,
         },
@@ -2999,6 +3025,7 @@ fn regression_m1_m2_m4_compaction_overhead_soft_budget_threshold_failure_and_val
     let e = step(
         &mut s,
         KernelEvent::CompactionFailed {
+            cost_microdollars: 0,
             detail: "utility model timeout".into(),
         },
     );
@@ -3093,6 +3120,7 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
             now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: None,
                 structured_output: None,
                 tool_calls: vec![],
@@ -3121,6 +3149,7 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
             now_ms: 1_000,
             request_id: first_call_model_id(&e),
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: Some("half answer...".into()),
                 structured_output: None,
                 tool_calls: vec![],
@@ -3138,6 +3167,7 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
             now_ms: 1_000,
             request_id: req2,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: Some("still cut off...".into()),
                 structured_output: None,
                 tool_calls: vec![],
@@ -3228,7 +3258,7 @@ fn regression_args_error_classified_model_errors_and_backoff_safety() {
     assert!(e.iter().any(|x| matches!(x, Effect::CallModel { .. })));
 
     let mut tpl = (*sample_template()).clone();
-    tpl.budget_policy.max_steps_per_turn = 100;
+    tpl.budget_policy.max_steps_per_turn = borril_kernel::Limit::At(100);
     tpl.budget_policy.max_model_retries = 60;
     tpl.model_policy.fallback = Some(ModelRef {
         provider: "openai".into(),
@@ -3398,6 +3428,7 @@ fn failover_compacts_before_calling_a_smaller_model() {
     let effects = step(
         &mut state,
         KernelEvent::CompactionCompleted {
+            cost_microdollars: 0,
             summary: "Prior context summarized.".into(),
             new_checkpoint_seq: cut,
         },
@@ -4327,6 +4358,7 @@ fn timed_envelope(turn_id: &str, text: &str, timestamp_ms: u64) -> Envelope {
 
 fn pop_in(envelope: Envelope, zone: Option<ZoneOffset>) -> KernelEvent {
     KernelEvent::MailboxPop {
+        turn_spent_before_microdollars: 0,
         now_ms: envelope.timestamp_ms,
         envelope,
         zone,
@@ -4665,6 +4697,7 @@ fn invariant_18b_tool_calls_after_the_budget_are_refused_before_a_final_call() {
         KernelEvent::ModelCompleted {
             request_id: req,
             response: ModelResponse {
+                cost_microdollars: 0,
                 text: Some("Checking once more.".into()),
                 ..tool_response(vec![PendingToolCall::new("late", "check_sympy", json!({}))])
             },
@@ -4803,6 +4836,7 @@ fn redeliver(
     let effects = step(
         &mut state,
         KernelEvent::MailboxPop {
+            turn_spent_before_microdollars: 0,
             envelope,
             now_ms,
             zone: None,
@@ -4820,6 +4854,7 @@ fn invariant_18d_a_redelivered_turn_keeps_the_time_it_already_used() {
     step(
         &mut crashed,
         KernelEvent::MailboxPop {
+            turn_spent_before_microdollars: 0,
             envelope: envelope.clone(),
             now_ms: start,
             zone: None,
@@ -5238,6 +5273,7 @@ fn busy_c_a_steer_during_in_turn_compaction_is_appended_after_the_summary() {
     let e = step(
         &mut s,
         KernelEvent::CompactionCompleted {
+            cost_microdollars: 0,
             summary: "S1".into(),
             new_checkpoint_seq: cut,
         },
@@ -5514,4 +5550,117 @@ fn invariant_17c_a_turn_past_the_threshold_adopts_a_requested_compaction() {
         serde_json::to_value(CompactionReason::Manual).unwrap(),
         json!("manual")
     );
+}
+
+fn spend_capped_state(cap: u64) -> InstanceState {
+    InstanceState::new(
+        InstanceId::new("subject_tutor", "spend"),
+        sample_template(),
+        1,
+        Arc::new(ExecutionTreeBudget::with_spend_cap(100, Some(cap))),
+        false,
+    )
+}
+
+fn priced_tool_call(request_id: u64, cost_microdollars: u64) -> KernelEvent {
+    KernelEvent::ModelCompleted {
+        now_ms: 1_000,
+        request_id,
+        response: ModelResponse {
+            cost_microdollars,
+            text: Some("Partial answer.".into()),
+            structured_output: None,
+            tool_calls: vec![PendingToolCall::new("c1", "check_sympy", json!({}))],
+            reasoning_blocks: vec![],
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage::default(),
+        },
+    }
+}
+
+#[test]
+fn invariant_spend_cap_counts_each_call_and_ends_the_turn_with_an_answer() {
+    let mut state = spend_capped_state(1_000);
+    let (request_id, _) = model_request_of(&step(&mut state, pop(sample_envelope("t1", "ask"))));
+    assert!(matches!(
+        state.active_turn.as_ref().map(|t| &t.phase),
+        Some(TurnPhase::CallingModel {
+            is_final_completion: false,
+            ..
+        })
+    ));
+    let effects = step(&mut state, priced_tool_call(request_id, 1_500));
+    assert_eq!(state.tree_budget.spent_microdollars(), 1_500);
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::CommitTurn { .. })),
+        "the call that crosses the cap still runs its tools; the next call wraps up"
+    );
+
+    let mut redelivered = spend_capped_state(1_000);
+    let effects = step(
+        &mut redelivered,
+        KernelEvent::MailboxPop {
+            turn_spent_before_microdollars: 1_200,
+            now_ms: 1,
+            envelope: sample_envelope("t1", "ask"),
+            zone: Some(ZoneOffset::utc()),
+            turn_started_at_ms: Some(1),
+        },
+    );
+    let (request_id, _) = model_request_of(&effects);
+    assert!(matches!(
+        redelivered.active_turn.as_ref().map(|t| &t.phase),
+        Some(TurnPhase::CallingModel {
+            is_final_completion: true,
+            ..
+        })
+    ));
+    assert!(redelivered.frame.entries().iter().any(|e| matches!(
+        &e.kind,
+        FrameEntryKind::SystemNotice { text } if text.contains("spending limit")
+    )));
+    let effects = step(&mut redelivered, priced_tool_call(request_id, 10));
+    assert_eq!(redelivered.tree_budget.spent_microdollars(), 1_210);
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::CommitTurn {
+            outcome: TurnOutcome::Completed { .. },
+            ..
+        }
+    )));
+    assert!(redelivered.frame.entries().iter().any(|e| matches!(
+        &e.kind,
+        FrameEntryKind::ToolResult(r) if r.content.to_string().contains("spending limit")
+    )));
+}
+
+#[test]
+fn invariant_judge_and_compaction_spend_counts_toward_the_turn() {
+    let mut state = spend_capped_state(1_000);
+    let _ = step(&mut state, pop(sample_envelope("t1", "ask")));
+    let _ = step(
+        &mut state,
+        KernelEvent::CompactionFailed {
+            detail: "x".into(),
+            cost_microdollars: 400,
+        },
+    );
+    let _ = step(
+        &mut state,
+        KernelEvent::JudgeVerdictReady {
+            interaction_id: "none".into(),
+            decision: borril_kernel::JudgeDecision {
+                verdict: borril_kernel::JudgeVerdict::Approve,
+                reason: String::new(),
+                host_attached: false,
+            },
+            usage: TokenUsage::default(),
+            cost_microdollars: 600,
+            now_ms: 2,
+        },
+    );
+    assert_eq!(state.tree_budget.spent_microdollars(), 1_000);
+    assert!(state.tree_budget.spend_exhausted());
 }

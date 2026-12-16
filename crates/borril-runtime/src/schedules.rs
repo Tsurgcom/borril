@@ -324,6 +324,21 @@ async fn deliver_firing(inner: &std::sync::Arc<RuntimeInner>, firing: DueSchedul
             tainted: false,
         },
     };
+    if let Err(error) = inner
+        .check_daily_spend(&firing.instance_id, now_epoch_ms())
+        .await
+    {
+        tracing::warn!(%error, schedule_id = %firing.schedule_id, "schedule firing skipped");
+        if matches!(error, RuntimeError::DailySpendLimitReached { .. })
+            && let Err(error) = inner
+                .store
+                .ack_schedule_dispatch(&firing.schedule_id, &firing.dispatch_id)
+                .await
+        {
+            tracing::warn!(%error, schedule_id = %firing.schedule_id, "skipped firing not acknowledged");
+        }
+        return false;
+    }
     let enqueued = inner
         .admitted(&firing.instance_id, || async {
             if inner

@@ -206,11 +206,12 @@ pub(crate) fn launch_judge(
     store: Arc<dyn BorrilStore>,
     pricing: Arc<PricingRegistry>,
     instance_id: String,
+    root_turn_id: String,
     request: JudgeRequest,
     tx: mpsc::Sender<KernelEvent>,
 ) {
     tokio::spawn(async move {
-        let (decision, usage) = match judge {
+        let (decision, usage, cost_microdollars) = match judge {
             Some((provider, model)) => {
                 let started = Instant::now();
                 let (decision, usage) =
@@ -220,7 +221,7 @@ pub(crate) fn launch_judge(
                     id: 0,
                     instance_id: instance_id.clone(),
                     turn_id: request.turn_id.clone(),
-                    root_turn_id: request.turn_id.clone(),
+                    root_turn_id,
                     step_index: 0,
                     event_type: "judge_call".into(),
                     provider: Some(model.provider.clone()),
@@ -243,7 +244,11 @@ pub(crate) fn launch_judge(
                 if let Err(error) = store.append_instance_trace(&trace).await {
                     tracing::warn!(%error, %instance_id, "judge trace not recorded");
                 }
-                (decision, usage)
+                (
+                    decision,
+                    usage,
+                    u64::try_from(cost.cost_microdollars).unwrap_or(0),
+                )
             }
             None => (
                 JudgeDecision {
@@ -252,6 +257,7 @@ pub(crate) fn launch_judge(
                     host_attached: request.attended,
                 },
                 TokenUsage::default(),
+                0,
             ),
         };
         let _ = tx
@@ -259,6 +265,7 @@ pub(crate) fn launch_judge(
                 interaction_id: request.interaction_id,
                 decision,
                 usage,
+                cost_microdollars,
                 now_ms: now_epoch_ms(),
             })
             .await;

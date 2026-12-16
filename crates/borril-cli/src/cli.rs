@@ -303,6 +303,13 @@ pub struct DoctorArgs {
     /// Database path to check (default: the chat database)
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
     pub db: Option<String>,
+    /// Profile to report: development or production (default: BORRIL_PROFILE, then the
+    /// config file, then development)
+    #[arg(long, value_name = "PROFILE")]
+    pub profile: Option<borril_runtime::Profile>,
+    /// Config file to check (default: BORRIL_CONFIG)
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    pub config: Option<PathBuf>,
 }
 
 /// Flags of the hidden `borril attach`.

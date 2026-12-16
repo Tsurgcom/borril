@@ -23,6 +23,9 @@ use tokio_util::sync::CancellationToken;
 /// Settings for the plugins `borrild` ships with.
 #[derive(Clone, Debug)]
 pub struct BuiltinPlugins {
+    /// Whether to offer the `sandbox` plugin at all. Off, no sandbox tool is registered and
+    /// no workspace directory is used, as where `bwrap` can't create namespaces.
+    pub sandbox_enabled: bool,
     /// Directory that holds a workspace per agent instance for the `sandbox` plugin.
     pub sandbox_root: PathBuf,
     /// Whether to offer `sandbox-net`, the sandbox whose commands may use the network.
@@ -57,6 +60,7 @@ impl BuiltinPlugins {
     /// default limits and quota, and workspaces removed after 7 days unused.
     pub fn new(sandbox_root: impl Into<PathBuf>) -> Self {
         Self {
+            sandbox_enabled: true,
             sandbox_root: sandbox_root.into(),
             sandbox_network: false,
             sandbox_bwrap: PathBuf::from("bwrap"),
@@ -85,6 +89,10 @@ impl BuiltinPlugins {
     ) -> Result<bool, String> {
         if flag == "--sandbox-network" {
             self.sandbox_network = true;
+            return Ok(true);
+        }
+        if flag == "--no-sandbox" {
+            self.sandbox_enabled = false;
             return Ok(true);
         }
         if flag.starts_with("--python-") {
@@ -227,6 +235,9 @@ pub async fn register_builtin_plugins(
     runtime
         .register_plugin(PythonPlugin::new().limits(plugins.python_limits.clone()))
         .await?;
+    if !plugins.sandbox_enabled {
+        return Ok(());
+    }
     let sandbox = plugins.sandbox();
     runtime
         .register_plugin(sandbox.clone().network(false))
@@ -443,4 +454,43 @@ pub async fn run_stdio(
         shutdown,
     )
     .await
+}
+
+/// Asks the daemon listening on `socket_path` whether it is healthy, as `borrild health` does.
+///
+/// Healthy means it answers `daemon.health` within five seconds with status `ok`.
+///
+/// # Errors
+///
+/// Returns a one-line reason when the socket can't be reached, the daemon refuses the
+/// connection, it is draining, or it doesn't answer in time.
+pub async fn probe_health(socket_path: &Path) -> Result<(), String> {
+    let probe = async {
+        let mut stream = UnixStream::connect(socket_path)
+            .await
+            .map_err(|e| format!("cannot connect to {}: {e}", socket_path.display()))?;
+        wire::write_frame(
+            &mut stream,
+            wire::WireFrame::request(1, "daemon.health", serde_json::json!({})),
+        )
+        .await
+        .map_err(|e| format!("cannot send daemon.health: {e}"))?;
+        match wire::read_frame(&mut stream).await {
+            Ok(wire::WireFrame::Response { result: Ok(v), .. }) => {
+                match v.get("status").and_then(serde_json::Value::as_str) {
+                    Some("ok") => Ok(()),
+                    Some(other) => Err(format!("daemon status is '{other}'")),
+                    None => Err("daemon.health returned no status".into()),
+                }
+            }
+            Ok(wire::WireFrame::Response { result: Err(e), .. }) => {
+                Err(format!("daemon.health failed: {}", e.message))
+            }
+            Ok(_) => Err("unexpected frame in reply to daemon.health".into()),
+            Err(e) => Err(format!("no reply to daemon.health: {e}")),
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), probe)
+        .await
+        .map_err(|_| "daemon.health did not answer within 5 s".to_string())?
 }

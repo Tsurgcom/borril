@@ -1,15 +1,18 @@
 use crate::agent_def::AgentDef;
+use crate::config_file::ConfigFile;
 use crate::hooks::HookHandler;
 use crate::plugin::Plugin;
+use crate::profile::{EffectiveLimits, LimitName, LimitOverrides, LimitSource, Profile};
 use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError};
 use crate::store::sqlite::SqliteStore;
 use crate::store::{BorrilStore, SqliteOptions, SqliteSynchronous};
 use crate::telemetry::TelemetryExporter;
 use crate::tools::{OutputHygiene, ToolHandler, VerifierGateHandler};
 use crate::typed_tool::{Tool, ToolRegistrationMeta};
-use borril_kernel::TemplateSpec;
+use borril_kernel::{Limit, TemplateSpec};
 use borril_providers::{
-    ModelCatalog, ModelProvider, PricingRegistry, ProviderApi, build_provider_from_env,
+    ModelCatalog, ModelPricing, ModelProvider, PricingRegistry, ProviderApi,
+    build_provider_from_env,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,6 +46,10 @@ pub struct RuntimeBuilder {
     templates: Vec<TemplateSpec>,
     hooks: Option<Arc<dyn HookHandler>>,
     plugins: Vec<Arc<dyn Plugin>>,
+    profile: Option<Profile>,
+    config_file: Option<ConfigFile>,
+    limit_overrides: LimitOverrides,
+    pricing: Vec<(String, ModelPricing)>,
 }
 
 impl Default for RuntimeBuilder {
@@ -70,6 +77,10 @@ impl RuntimeBuilder {
             templates: Vec::new(),
             hooks: None,
             plugins: Vec::new(),
+            profile: None,
+            config_file: None,
+            limit_overrides: LimitOverrides::default(),
+            pricing: Vec::new(),
         }
     }
 
@@ -171,6 +182,24 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Prices models matching `model_pattern` before any agent is registered, so the
+    /// production profile accepts a spend cap on them.
+    ///
+    /// See [`BorrilRuntime::register_pricing`].
+    pub fn pricing(mut self, model_pattern: impl Into<String>, pricing: ModelPricing) -> Self {
+        self.pricing.push((model_pattern.into(), pricing));
+        self
+    }
+
+    /// Lets sessions use the `allow_all` permission mode under the production profile, which
+    /// otherwise refuses it.
+    ///
+    /// See [`BorrilRuntime::set_allow_all_confirmed`].
+    pub fn confirm_allow_all(mut self, confirmed: bool) -> Self {
+        self.config.allow_all_confirmed = confirmed;
+        self
+    }
+
     /// Declares that the runtime is the only process using its store.
     ///
     /// See [`BorrilRuntime::set_exclusive_store`].
@@ -195,8 +224,53 @@ impl RuntimeBuilder {
     }
 
     pub fn max_subagent_fanout(mut self, cap: usize) -> Self {
-        self.config.max_subagent_fanout = cap.max(1);
+        let cap = u64::try_from(cap.max(1))
+            .unwrap_or(u64::MAX)
+            .min(u64::from(u32::MAX));
+        let _ = self
+            .limit_overrides
+            .set(LimitName::ConcurrentSubagents, Limit::At(cap));
         self
+    }
+
+    /// Selects the profile whose defaults and startup checks the runtime uses.
+    ///
+    /// Without it the config file's profile applies, else `development`. The builder does not
+    /// read `BORRIL_PROFILE`; read it with [`resolve_profile`](crate::resolve_profile) if the
+    /// host wants the environment to choose.
+    pub fn profile(mut self, profile: Profile) -> Self {
+        self.profile = Some(profile);
+        self
+    }
+
+    /// Applies a config file: its profile when none was chosen, its catalog, and its limits
+    /// for the active profile, below the builder's own limits.
+    pub fn config_file(mut self, file: ConfigFile) -> Self {
+        self.config_file = Some(file);
+        self
+    }
+
+    /// Sets one limit for every agent that leaves it unset, above the config file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] when the value is out of range for the limit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use borril_runtime::{BorrilRuntime, Limit, LimitName, Profile};
+    /// let builder = BorrilRuntime::builder()
+    ///     .profile(Profile::Production)
+    ///     .limit(LimitName::StepsPerTurn, Limit::At(80))?;
+    /// # let _ = builder;
+    /// # Ok::<(), borril_runtime::runtime::RuntimeError>(())
+    /// ```
+    pub fn limit(mut self, name: LimitName, limit: Limit<u64>) -> Result<Self, RuntimeError> {
+        self.limit_overrides
+            .set(name, limit)
+            .map_err(RuntimeError::Validation)?;
+        Ok(self)
     }
 
     pub fn speculative_execution(mut self, enabled: bool) -> Self {
@@ -235,18 +309,42 @@ impl RuntimeBuilder {
     }
 
     pub async fn build(self) -> Result<BorrilRuntime, RuntimeError> {
+        let profile = self
+            .profile
+            .or_else(|| self.config_file.as_ref().and_then(|f| f.profile))
+            .unwrap_or_default();
+        if profile == Profile::Production && matches!(self.store_source, StoreSource::InMemory) {
+            return Err(RuntimeError::Validation(
+                "production profile: the runtime needs a durable store; pass sqlite_file(PATH) or store(...) with a file or Postgres database".into(),
+            ));
+        }
         let store: Arc<dyn BorrilStore> = match self.store_source {
             StoreSource::InMemory => Arc::new(SqliteStore::open_in_memory()?),
-            StoreSource::SqliteFile(path) => Arc::new(SqliteStore::open_file_with_options(
-                path,
-                self.sqlite_options,
-            )?),
+            StoreSource::SqliteFile(path) => {
+                let mut options = self.sqlite_options;
+                if profile == Profile::Production {
+                    options.upgrade = crate::store::UpgradePolicy::Explicit;
+                }
+                Arc::new(SqliteStore::open_file_with_options(path, options)?)
+            }
             StoreSource::Custom(s) => s,
         };
 
         let catalog = self
             .catalog
             .unwrap_or_else(ModelCatalog::with_builtin_defaults);
+        let mut config = self.config;
+        config.limits = EffectiveLimits::for_profile(profile);
+        if let Some(file) = &self.config_file {
+            file.apply_catalog(&catalog)
+                .map_err(|e| RuntimeError::Validation(e.to_string()))?;
+            config
+                .limits
+                .apply(file.limits(profile), LimitSource::ConfigFile);
+        }
+        config
+            .limits
+            .apply(&self.limit_overrides, LimitSource::Flag);
         for path in &self.models_files {
             catalog.merge_file(path).map_err(|e| {
                 RuntimeError::Validation(format!(
@@ -257,14 +355,11 @@ impl RuntimeBuilder {
         }
         let pricing = PricingRegistry::from_catalog(catalog.clone());
 
-        let rt = BorrilRuntime::construct(
-            store,
-            self.hygiene,
-            self.telemetry,
-            pricing,
-            self.config,
-            false,
-        );
+        let rt =
+            BorrilRuntime::construct(store, self.hygiene, self.telemetry, pricing, config, false);
+        for (pattern, price) in self.pricing {
+            rt.register_pricing(pattern, price);
+        }
 
         let mut registered_provider_ids: Vec<String> = Vec::new();
         if self.load_providers_from_catalog {

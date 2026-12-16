@@ -35,7 +35,7 @@ async fn agents_reads_a_database_a_live_host_holds_without_touching_it() {
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("coach.borril.db");
     let launched = launch(DaemonOptions {
-        db: db.to_string_lossy().into_owned(),
+        db: Some(db.to_string_lossy().into_owned()),
         ..DaemonOptions::default()
     })
     .await

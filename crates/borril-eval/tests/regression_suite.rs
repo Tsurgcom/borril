@@ -31,7 +31,7 @@ fn base_template(provider_id: &str) -> TemplateSpec {
         available_skills: vec![],
         tools: vec![],
         allowed_subagents: vec![],
-        max_subagent_depth: 2,
+        max_subagent_depth: borril_kernel::Limit::At(2),
         ports: vec![PortSpec {
             id: "ask".into(),
             output_schema: None,
@@ -2850,7 +2850,7 @@ async fn run_case_31_pos_prompt_cache_survives_every_turn_shape() -> CaseReport 
     ];
     tpl.auto_recall_vault = true;
     tpl.budget_policy = BudgetPolicy {
-        max_steps_per_turn: 4,
+        max_steps_per_turn: borril_kernel::Limit::At(4),
         max_context_tokens: 2_000,
         compact_reserve_tokens: 500,
         compact_keep_recent_tokens: 10,

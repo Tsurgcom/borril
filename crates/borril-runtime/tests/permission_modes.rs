@@ -445,7 +445,8 @@ async fn the_host_sets_a_session_mode_that_outlives_a_restart() {
         session.permission_mode().await.unwrap(),
         PermissionMode::Auto
     );
-    rt.set_template_permission_mode("browser", PermissionMode::Ask);
+    rt.set_template_permission_mode("browser", PermissionMode::Ask)
+        .unwrap();
     assert_eq!(
         session.permission_mode().await.unwrap(),
         PermissionMode::Ask

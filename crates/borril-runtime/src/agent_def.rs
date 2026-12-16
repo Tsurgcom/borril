@@ -2,7 +2,7 @@ use crate::runtime::{BorrilRuntime, RuntimeError};
 use crate::skills::{FileSkillCatalog, FileSkillError, SkillResources};
 use crate::typed_tool::{Tool, ToolRegistrationMeta, tool_spec_of};
 use borril_kernel::{
-    BudgetPolicy, CoreProfileSchema, ModelPolicy, ModelRef, PortSpec, ReasoningEffort,
+    BudgetPolicy, CoreProfileSchema, Limit, ModelPolicy, ModelRef, PortSpec, ReasoningEffort,
     SkillSummary, StreamMode, TemplateSpec, TimeSettings, ToolSpec,
 };
 use futures::future::BoxFuture;
@@ -55,7 +55,7 @@ pub struct AgentDef {
     available_skills: Vec<SkillSummary>,
     file_skill_resources: SkillResources,
     allowed_subagents: Vec<String>,
-    max_subagent_depth: u8,
+    max_subagent_depth: Limit<u8>,
     manage_subagents: bool,
     ports: Vec<PortSpec>,
     core_profile_schema: CoreProfileSchema,
@@ -86,7 +86,7 @@ impl AgentDef {
             available_skills: Vec::new(),
             file_skill_resources: SkillResources::new(),
             allowed_subagents: Vec::new(),
-            max_subagent_depth: 3,
+            max_subagent_depth: Limit::Unset,
             manage_subagents: false,
             ports: Vec::new(),
             core_profile_schema: CoreProfileSchema::default(),
@@ -361,8 +361,9 @@ impl AgentDef {
         self
     }
 
-    pub fn max_subagent_depth(mut self, depth: u8) -> Self {
-        self.max_subagent_depth = depth;
+    /// Caps how deep this agent's subagents may nest. Unset, the active profile decides.
+    pub fn max_subagent_depth(mut self, depth: impl Into<Limit<u8>>) -> Self {
+        self.max_subagent_depth = depth.into();
         self
     }
 
@@ -392,9 +393,42 @@ impl AgentDef {
         self
     }
 
-    /// Caps the model calls in one turn; without a cap the turn ends when the model answers.
-    pub fn max_steps(mut self, max_steps_per_turn: u32) -> Self {
-        self.budget_policy.max_steps_per_turn = max_steps_per_turn.max(1);
+    /// Caps the model calls in one turn, or lifts the cap with [`Limit::Unlimited`].
+    ///
+    /// Unset, the active profile decides: `development` has no cap and `production` allows 50.
+    /// The last allowed call is told to answer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::{AgentDef, Limit};
+    ///
+    /// let capped = AgentDef::new("a").max_steps(12);
+    /// let open = AgentDef::new("b").max_steps(Limit::Unlimited);
+    /// # let _ = (capped, open);
+    /// ```
+    pub fn max_steps(mut self, max_steps_per_turn: impl Into<Limit<u32>>) -> Self {
+        self.budget_policy.max_steps_per_turn = match max_steps_per_turn.into() {
+            Limit::At(n) => Limit::At(n.max(1)),
+            other => other,
+        };
+        self
+    }
+
+    /// Caps what one turn may spend, in micro-dollars, across its whole subagent tree, the
+    /// permission judge and compaction. Unset, the active profile decides.
+    pub fn max_turn_spend_microdollars(mut self, cap: impl Into<Limit<u64>>) -> Self {
+        self.budget_policy.max_turn_spend_microdollars = cap.into();
+        self
+    }
+
+    /// Caps the model calls of one turn's whole subagent tree. Unset, the active profile
+    /// decides; `development` derives it as two per step.
+    pub fn max_turn_model_calls(mut self, cap: impl Into<Limit<u32>>) -> Self {
+        self.budget_policy.max_turn_model_calls = match cap.into() {
+            Limit::At(n) => Limit::At(n.max(1)),
+            other => other,
+        };
         self
     }
 

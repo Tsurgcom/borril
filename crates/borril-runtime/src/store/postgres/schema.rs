@@ -216,7 +216,82 @@ ALTER TABLE instances ADD COLUMN IF NOT EXISTS permission_mode TEXT COLLATE "C";
 ALTER TABLE instances ADD COLUMN IF NOT EXISTS taint_cleared_through_seq BIGINT NOT NULL DEFAULT 0;
 "#;
 
-pub(super) async fn migrate(client: &mut Client) -> Result<i32, StoreError> {
+const SCHEMA_V17: &str = r#"
+CREATE TABLE IF NOT EXISTS spend_caps (
+    key                    TEXT COLLATE "C" PRIMARY KEY,
+    daily_cap_microdollars BIGINT,
+    updated_at_ms          BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_traces_spend ON traces (instance_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_instances_key
+    ON instances ((substr(instance_id, length(template_id) + 2)));
+"#;
+
+pub(super) enum Migration<'a> {
+    NewOnly,
+    Upgrade { injected_step: Option<&'a str> },
+}
+
+pub(super) async fn stored_version(client: &Client) -> Result<i32, StoreError> {
+    let exists: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.tables
+                            WHERE table_schema = current_schema() AND table_name = 'borril_schema')",
+            &[],
+        )
+        .await
+        .map_err(map_pg_err)?
+        .get(0);
+    if !exists {
+        return Ok(0);
+    }
+    Ok(client
+        .query_opt("SELECT version FROM borril_schema", &[])
+        .await
+        .map_err(map_pg_err)?
+        .map_or(0, |row| row.get(0)))
+}
+
+pub(super) async fn shape(client: &Client) -> Result<Vec<String>, StoreError> {
+    let schema: String = client
+        .query_one("SELECT current_schema()::text", &[])
+        .await
+        .map_err(map_pg_err)?
+        .get(0);
+    let queries = [
+        "SELECT 'column ' || table_name || '.' || column_name || ' ' || data_type
+                || ' nullable=' || is_nullable || ' default=' || COALESCE(column_default, '')
+                || ' collation=' || COALESCE(collation_name, '')
+                || ' generated=' || COALESCE(generation_expression, '')
+         FROM information_schema.columns WHERE table_schema = current_schema()",
+        "SELECT 'index ' || indexname || ': ' || indexdef
+         FROM pg_indexes WHERE schemaname = current_schema()",
+        "SELECT 'constraint ' || c.conrelid::regclass::text || ' ' || c.conname || ': '
+                || pg_get_constraintdef(c.oid)
+         FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace
+         WHERE n.nspname = current_schema()",
+        "SELECT 'trigger ' || event_object_table || ' ' || trigger_name || ' '
+                || event_manipulation || ': ' || action_statement
+         FROM information_schema.triggers WHERE trigger_schema = current_schema()",
+    ];
+    let mut lines = Vec::new();
+    for sql in queries {
+        for row in client.query(sql, &[]).await.map_err(map_pg_err)? {
+            let line: String = row.get(0);
+            lines.push(
+                line.replace(&format!("\"{schema}\"."), "")
+                    .replace(&format!("{schema}."), ""),
+            );
+        }
+    }
+    lines.sort();
+    Ok(lines)
+}
+
+pub(super) async fn migrate(
+    client: &mut Client,
+    migration: Migration<'_>,
+) -> Result<(i32, i32), StoreError> {
     let tx = client.transaction().await.map_err(map_pg_err)?;
     let schema: Option<String> = tx
         .query_one("SELECT current_schema()::text", &[])
@@ -243,11 +318,24 @@ pub(super) async fn migrate(client: &mut Client) -> Result<i32, StoreError> {
         .map_err(map_pg_err)?
         .map(|row| row.get(0));
     let current = stored.unwrap_or(0);
+    let what = format!(
+        "the PostgreSQL schema {}",
+        schema.as_deref().unwrap_or_default()
+    );
     if current > SCHEMA_VERSION {
-        return Err(StoreError::Db(format!(
-            "the PostgreSQL schema is at version {current}, newer than this build's {SCHEMA_VERSION}"
+        return Err(StoreError::Db(crate::store::upgrade::newer_message(
+            &what, current,
         )));
     }
+    let injected_step = match migration {
+        Migration::NewOnly if current > 0 && current < SCHEMA_VERSION => {
+            return Err(StoreError::Db(crate::store::upgrade::explicit_message(
+                &what, current,
+            )));
+        }
+        Migration::NewOnly => None,
+        Migration::Upgrade { injected_step } => injected_step,
+    };
     if current < 14 {
         tx.batch_execute(SCHEMA_V14).await.map_err(map_pg_err)?;
     }
@@ -256,6 +344,14 @@ pub(super) async fn migrate(client: &mut Client) -> Result<i32, StoreError> {
     }
     if current < 16 {
         tx.batch_execute(SCHEMA_V16).await.map_err(map_pg_err)?;
+    }
+    if current < 17 {
+        tx.batch_execute(SCHEMA_V17).await.map_err(map_pg_err)?;
+    }
+    if let Some(step) = injected_step
+        && current < SCHEMA_VERSION
+    {
+        tx.batch_execute(step).await.map_err(map_pg_err)?;
     }
     if stored.is_none() {
         tx.execute(
@@ -270,5 +366,5 @@ pub(super) async fn migrate(client: &mut Client) -> Result<i32, StoreError> {
             .map_err(map_pg_err)?;
     }
     tx.commit().await.map_err(map_pg_err)?;
-    Ok(SCHEMA_VERSION)
+    Ok((current, SCHEMA_VERSION))
 }

@@ -173,6 +173,8 @@ pub struct SuspendedSnapshot {
     pub pending_steers: Vec<SteerMessage>,
     #[serde(default)]
     pub time_used_ms: u64,
+    #[serde(default)]
+    pub tree_spent_microdollars: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge: Option<JudgeDecision>,
 }

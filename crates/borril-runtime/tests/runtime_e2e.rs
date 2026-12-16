@@ -122,7 +122,7 @@ fn build_template() -> TemplateSpec {
             },
         ],
         allowed_subagents: vec!["critic".into()],
-        max_subagent_depth: 2,
+        max_subagent_depth: borril_kernel::Limit::At(2),
         ports: vec![
             PortSpec {
                 id: "ask".into(),
@@ -633,7 +633,7 @@ fn build_critic_template(provider_id: &str) -> TemplateSpec {
             },
         ],
         allowed_subagents: vec!["critic".into()],
-        max_subagent_depth: 2,
+        max_subagent_depth: borril_kernel::Limit::At(2),
         ports: vec![PortSpec {
             id: "review".into(),
             output_schema: None,
@@ -644,7 +644,7 @@ fn build_critic_template(provider_id: &str) -> TemplateSpec {
         }],
         core_profile_schema: CoreProfileSchema::default(),
         budget_policy: BudgetPolicy {
-            max_steps_per_turn: 5,
+            max_steps_per_turn: borril_kernel::Limit::At(5),
             idle_evict_ms: 80,
             ..Default::default()
         },

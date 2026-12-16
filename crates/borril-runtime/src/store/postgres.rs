@@ -9,7 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges, HostEvent,
-    InstanceId, JUDGE_INTERACTION_KIND, PermissionMode, SteerMessage, SuspendedSnapshot,
+    InstanceId, JUDGE_INTERACTION_KIND, Limit, PermissionMode, SteerMessage, SuspendedSnapshot,
     TokenUsage, TurnOutcome,
 };
 use serde_json::Value;
@@ -20,20 +20,20 @@ use tokio_postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
 use self::conn::{Pool, map_pg_err};
 use super::sqlite::{
     INSTANCE_DATA_TABLES, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, SUBAGENT_TAINT,
-    SubagentRow, event_turn_id, interrupted_tool_outcome, next_interval_fire,
-    parse_permission_mode, parse_schedule_row, parse_subagent_row, permission_mode_text,
-    resolve_mailbox_turn_id, split_canonical,
+    SubagentRow, cap_from_sql, cap_to_sql, event_turn_id, interrupted_tool_outcome,
+    next_interval_fire, parse_permission_mode, parse_schedule_row, parse_subagent_row,
+    permission_mode_text, resolve_mailbox_turn_id, split_canonical,
 };
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
     InstanceExport, InstanceInspection, InstanceListQuery, MetricsGroup, MetricsQuery,
     MetricsSummary, ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule,
-    ScheduleCreator, ScheduleKind, StoreError, SubagentRecord, SubagentSeed, SubagentStatus,
-    TraceQuery, TraceRecord, VaultEntry,
+    ScheduleCreator, ScheduleKind, SpendBucket, StoreError, SubagentRecord, SubagentSeed,
+    SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 16;
+pub(super) const SCHEMA_VERSION: i32 = 17;
 
 const EVENT_LOG_LOCK: i32 = 0x426f_7201;
 const SCHEDULE_LIMIT_LOCK: i32 = 0x426f_7202;
@@ -53,6 +53,9 @@ pub struct PostgresOptions {
     pub schema: Option<String>,
     /// The most connections the store keeps open at once.
     pub max_connections: usize,
+    /// What connecting to a schema older than this build does. PostgreSQL takes no backup on
+    /// its own, so an automatic upgrade relies on the single transaction alone.
+    pub upgrade: crate::store::UpgradePolicy,
 }
 
 impl Default for PostgresOptions {
@@ -60,6 +63,7 @@ impl Default for PostgresOptions {
         Self {
             schema: None,
             max_connections: 8,
+            upgrade: crate::store::UpgradePolicy::Automatic,
         }
     }
 }
@@ -148,12 +152,118 @@ impl PostgresStore {
                     .await
                     .map_err(map_pg_err)?;
             }
-            schema::migrate(&mut client).await?;
+            let migration = match options.upgrade {
+                crate::store::UpgradePolicy::Automatic => schema::Migration::Upgrade {
+                    injected_step: None,
+                },
+                crate::store::UpgradePolicy::Explicit => schema::Migration::NewOnly,
+            };
+            schema::migrate(&mut client, migration).await?;
         }
         Ok(Self {
             pool: Arc::new(pool),
             default_max_attempts: DEFAULT_MAILBOX_MAX_ATTEMPTS,
         })
+    }
+
+    /// Reads the schema version of a PostgreSQL store without opening it or changing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the server can't be reached or the schema name is invalid.
+    pub async fn schema_status(
+        url: &str,
+        options: &PostgresOptions,
+    ) -> Result<crate::store::upgrade::SchemaStatus, StoreError> {
+        let target = conn::parse_target(url, options.schema.as_deref())?;
+        let (client, driver) = conn::connect(&target).await?;
+        let current = schema::stored_version(&client).await;
+        drop(client);
+        let _ = driver.await;
+        Ok(crate::store::upgrade::SchemaStatus {
+            current: current?,
+            target: SCHEMA_VERSION,
+        })
+    }
+
+    /// Upgrades a PostgreSQL store to this build's schema, as `borrild upgrade` does.
+    ///
+    /// Every step runs in one transaction under the migration lock, so a failed step leaves
+    /// the schema unchanged. The result is checked against a freshly created schema in the
+    /// same database. Take a backup with `pg_dump` first: nothing here copies the data.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the schema is newer than this build, a step fails, or the
+    /// upgraded schema differs from a new one.
+    pub async fn upgrade(
+        url: &str,
+        options: &PostgresOptions,
+    ) -> Result<crate::store::upgrade::UpgradeReport, StoreError> {
+        Self::upgrade_with(url, options, None).await
+    }
+
+    #[doc(hidden)]
+    pub async fn upgrade_with(
+        url: &str,
+        options: &PostgresOptions,
+        injected_step: Option<&str>,
+    ) -> Result<crate::store::upgrade::UpgradeReport, StoreError> {
+        let target = conn::parse_target(url, options.schema.as_deref())?;
+        let (mut client, driver) = conn::connect(&target).await?;
+        if let Some(name) = &options.schema {
+            client
+                .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS \"{name}\""))
+                .await
+                .map_err(map_pg_err)?;
+        }
+        let result = async {
+            let (from, to) =
+                schema::migrate(&mut client, schema::Migration::Upgrade { injected_step }).await?;
+            let actual = schema::shape(&client).await?;
+            let fresh = format!("borril_shape_{}", uuid::Uuid::new_v4().simple());
+            let expected = async {
+                let fresh_target = conn::parse_target(url, Some(&fresh))?;
+                let (mut fresh_client, fresh_driver) = conn::connect(&fresh_target).await?;
+                fresh_client
+                    .batch_execute(&format!("CREATE SCHEMA \"{fresh}\""))
+                    .await
+                    .map_err(map_pg_err)?;
+                let built = async {
+                    schema::migrate(&mut fresh_client, schema::Migration::NewOnly).await?;
+                    schema::shape(&fresh_client).await
+                }
+                .await;
+                let _ = fresh_client
+                    .batch_execute(&format!("DROP SCHEMA \"{fresh}\" CASCADE"))
+                    .await;
+                drop(fresh_client);
+                let _ = fresh_driver.await;
+                built
+            }
+            .await?;
+            if actual != expected {
+                let missing: Vec<_> = expected.iter().filter(|l| !actual.contains(l)).collect();
+                let extra: Vec<_> = actual.iter().filter(|l| !expected.contains(l)).collect();
+                return Err(StoreError::Db(format!(
+                    "the upgraded schema differs from a new one: missing {missing:?}, unexpected {extra:?}"
+                )));
+            }
+            Ok(crate::store::upgrade::UpgradeReport {
+                from,
+                to,
+                backup: None,
+                steps: if from == to {
+                    Vec::new()
+                } else {
+                    crate::store::upgrade::steps_between(from, to)
+                },
+            })
+        }
+        .await;
+        drop(client);
+        let _ = driver.await;
+        result
     }
 
     /// Sets how many times a mailbox message may be retried before it is dead-lettered.
@@ -3002,6 +3112,97 @@ impl BorrilStore for PostgresStore {
         let export = erasure::export_instance(&tx, instance_id, now_ms).await?;
         tx.commit().await.map_err(map_pg_err)?;
         Ok(export)
+    }
+
+    async fn has_idempotency_key(
+        &self,
+        instance_id: &InstanceId,
+        idempotency_key: &str,
+    ) -> Result<bool, StoreError> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM mailbox WHERE instance_id = $1 AND idempotency_key = $2)",
+                &[&instance_id.canonical(), &idempotency_key],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(row.get(0))
+    }
+
+    async fn spend_since(&self, key: &str, since_ms: u64) -> Result<Vec<SpendBucket>, StoreError> {
+        let since = i64::try_from(since_ms).unwrap_or(i64::MAX);
+        let client = self.pool.get().await?;
+        let rows = client
+            .query(
+                "WITH roots AS (
+                     SELECT instance_id FROM instances
+                     WHERE substr(instance_id, length(template_id) + 2) = $1
+                 )
+                 SELECT (created_at_ms / 60000) * 60000, SUM(cost_microdollars)::bigint
+                 FROM traces
+                 WHERE created_at_ms >= $2 AND cost_microdollars > 0
+                   AND instance_id IN (
+                       SELECT instance_id FROM roots
+                       UNION SELECT s.instance_id FROM subagents s
+                             WHERE s.root_id IN (SELECT instance_id FROM roots)
+                   )
+                 GROUP BY 1 ORDER BY 1",
+                &[&key, &since],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(rows
+            .iter()
+            .map(|row| SpendBucket {
+                start_ms: u64_of(row.get(0)),
+                cost_microdollars: u64_of(row.get(1)),
+            })
+            .collect())
+    }
+
+    async fn daily_spend_cap(&self, key: &str) -> Result<Option<Limit<u64>>, StoreError> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT daily_cap_microdollars FROM spend_caps WHERE key = $1",
+                &[&key],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(row.map(|r| cap_from_sql(r.get(0))))
+    }
+
+    async fn set_daily_spend_cap(
+        &self,
+        key: &str,
+        cap: Option<Limit<u64>>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let client = self.pool.get().await?;
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        match cap {
+            None | Some(Limit::Unset) => {
+                client
+                    .execute("DELETE FROM spend_caps WHERE key = $1", &[&key])
+                    .await
+                    .map_err(map_pg_err)?;
+            }
+            Some(cap) => {
+                client
+                    .execute(
+                        "INSERT INTO spend_caps (key, daily_cap_microdollars, updated_at_ms)
+                         VALUES ($1, $2, $3)
+                         ON CONFLICT (key) DO UPDATE SET
+                             daily_cap_microdollars = EXCLUDED.daily_cap_microdollars,
+                             updated_at_ms = EXCLUDED.updated_at_ms",
+                        &[&key, &cap_to_sql(cap), &now],
+                    )
+                    .await
+                    .map_err(map_pg_err)?;
+            }
+        }
+        Ok(())
     }
 
     async fn instances_with_key(&self, key: &str) -> Result<Vec<InstanceId>, StoreError> {

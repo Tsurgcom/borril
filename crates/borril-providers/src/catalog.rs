@@ -750,39 +750,6 @@ impl ModelCatalog {
         let catalog = Self::with_builtin_defaults();
         let mut warnings = Vec::new();
 
-        if let Ok(cfg_path) = std::env::var("BORRIL_CONFIG")
-            && !cfg_path.trim().is_empty()
-        {
-            let p = PathBuf::from(cfg_path.trim());
-            match std::fs::read_to_string(&p) {
-                Ok(raw) => {
-                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                        if let Some(models_file) = val.get("models_file").and_then(Value::as_str)
-                            && let Err(e) = catalog.merge_file(models_file)
-                        {
-                            warnings.push(format!("BORRIL_CONFIG models_file: {e}"));
-                        }
-                        if let Some(sub) = val.get("catalog") {
-                            if let Ok(doc) = serde_json::from_value::<CatalogDocument>(sub.clone())
-                            {
-                                catalog.merge_document(&doc);
-                            }
-                        } else if val.get("providers").is_some()
-                            && let Ok(doc) = serde_json::from_value::<CatalogDocument>(val)
-                        {
-                            catalog.merge_document(&doc);
-                        }
-                    } else {
-                        warnings.push(format!(
-                            "BORRIL_CONFIG {} is not valid JSON; ignoring",
-                            p.display()
-                        ));
-                    }
-                }
-                Err(e) => warnings.push(format!("BORRIL_CONFIG {}: {e}", p.display())),
-            }
-        }
-
         if let Ok(paths_val) = std::env::var("BORRIL_MODELS") {
             for path in std::env::split_paths(&paths_val) {
                 if path.as_os_str().is_empty() {

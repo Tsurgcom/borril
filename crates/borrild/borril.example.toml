@@ -1,0 +1,92 @@
+# Borril config file, read by borrild and `borril doctor` from the path in BORRIL_CONFIG
+# or `borrild --config FILE`. TOML; a file whose name ends in .json is read as JSON with the
+# same keys.
+#
+# Every key is optional. An unknown key, a wrong type or an out-of-range value stops startup
+# with a message naming the key: a typo must never silently remove a cap.
+#
+# Settings are layered, lowest first:
+#   1. the built-in table of the active profile (shown in the [development] and
+#      [production] sections below),
+#   2. this file,
+#   3. borrild flags, such as --max-steps-per-turn 80,
+#   4. the agent's own setting in Python (Agent(max_steps_per_turn=...)) or Rust
+#      (AgentDef::max_steps). An agent's own setting always wins.
+# `borril doctor` prints every effective limit and where it came from.
+
+# The profile: "development" (the default) or "production". `borrild --profile` and
+# BORRIL_PROFILE take precedence over this key. Production applies the [production] limits,
+# writes JSON logs, needs a durable database and checks agents strictly when they register.
+profile = "development"
+
+# Model catalog files layered over the built-in catalog, relative to this file.
+# `models_file = "models.json"` is accepted as a single entry.
+models_files = []
+
+# Providers and models layered over those files, in the catalog's own format.
+# [catalog.providers.local]
+# name = "Local server"
+# api = "openai_chat"
+# base_url = "http://localhost:8080/v1"
+#
+# [catalog.providers.local.models.my-model]
+# context_window = 32768
+# max_output_tokens = 4096
+# pricing = { input = 0.10, output = 0.40 }   # dollars per million tokens
+
+# Limits take a number or "unlimited". Dollar amounts take a number of dollars, such as 2.5.
+# Leave a key out to keep the built-in value; the values below are the built-in values.
+
+[development.limits]
+max_steps_per_turn = "unlimited"      # model calls in one turn; the last one must answer
+max_turn_spend_usd = 15               # one turn, counting subagents, judge and compaction
+daily_spend_per_user_usd = "unlimited" # one user (instance key) across agents, rolling 24 h
+max_subagent_depth = 3                # how deep subagents nest, at most 8
+max_concurrent_subagents = 8          # subagents running at once under one root instance
+# max_turn_model_calls                # model calls in a turn's whole subagent tree; left out,
+                                      # development derives it as 2 × max_steps_per_turn
+
+[production.limits]
+max_steps_per_turn = 50
+max_turn_spend_usd = 3
+daily_spend_per_user_usd = 5
+max_subagent_depth = 3
+max_concurrent_subagents = 3
+max_turn_model_calls = 100
+
+# Daemon settings. A borrild flag of the same meaning wins over the key.
+[daemon]
+# Database: a SQLite path, sqlite://PATH or postgres://URL (--db). Falls back to BORRIL_DB,
+# then borril.db in development. Production refuses :memory: and needs one of them.
+# db = "/var/lib/borril/borril.db"
+
+# File holding the Postgres password, appended to the URL so it stays out of the process
+# list (--db-password-file).
+# db_password_file = "/run/secrets/borril-db-password"
+
+# Unix socket to listen on (--socket).
+# socket = "/run/borril/borril.sock"
+
+# UIDs allowed to connect to the socket (--allow-uid, repeatable). Empty allows only the
+# daemon's own UID.
+# allowed_uids = [1000]
+
+# Directory of sandbox workspaces (--sandbox-root). Production needs it, or sandbox = false.
+# sandbox_root = "/var/lib/borril/sandbox"
+
+# Offer the built-in bubblewrap sandbox (--no-sandbox turns it off). Turn it off where
+# bwrap can't create namespaces, such as under Docker's default seccomp profile.
+# sandbox = true
+
+# Extra catalog files, relative to this file (--models, repeatable).
+# models = []
+
+# Log line format: "text" or "json" (--log-format). Production defaults to json.
+# log_format = "text"
+
+# Log filter, such as "warn,borrild=info" (--log-level; RUST_LOG when unset).
+# log_level = "warn,borrild=info"
+
+# Production refuses to register an agent whose permission mode is allow_all unless this is
+# true (--confirm-allow-all).
+# confirm_allow_all = false

@@ -25,6 +25,7 @@ from .events import (
     TurnReply,
     parse_wire_event,
 )
+from .limits import Limit, MoneyLimit, Profile
 from .plugins import Plugin, PluginSource, WasmPlugin, resolve_plugins
 from .sandbox import Sandbox
 from .schedules import Interval, Schedule
@@ -40,6 +41,7 @@ from .types import (
     BorrilTurnError,
     CompactionReport,
     ContentPart,
+    DailySpend,
     PermissionMode,
     ProviderSpec,
     ReasoningEffort,
@@ -1109,8 +1111,17 @@ class Agent:
         port_id: Name of the input port.
         stream_mode: How replies are streamed.
         output_schema: JSON Schema the final reply must match.
-        max_steps_per_turn: Most model calls in one turn, or `None` for no
-            limit, so the turn ends when the model answers.
+        max_steps_per_turn: Most model calls in one turn; the last one is
+            told to answer. `None` leaves it to the daemon's profile: no limit
+            in development, 50 in production. `UNLIMITED` lifts it.
+        max_turn_spend_usd: Dollars one turn may spend, counting its
+            subagents, the permission judge and compaction. Once reached the
+            model is told to answer. `None` leaves it to the profile: $15 in
+            development, $3 in production. `UNLIMITED` lifts it.
+        max_turn_model_calls: Model calls one turn's whole subagent tree may
+            make. `None` leaves it to the profile.
+        max_subagent_depth: How deep subagents may nest. `None` leaves it to
+            the profile.
         max_context_tokens: Context window budget.
         idle_evict_ms: Idle time before an instance hibernates.
         db: SQLite path for the private daemon, or `:memory:`.
@@ -1135,6 +1146,9 @@ class Agent:
             built-in sandbox. `None` keeps the daemon's defaults, with no
             network.
         daemon_args: Extra command-line flags for the private daemon.
+        profile: The private daemon's profile, `Profile.DEVELOPMENT` or
+            `Profile.PRODUCTION`. `None` leaves it to `BORRIL_PROFILE`, then the
+            config file `BORRIL_CONFIG` names, then development.
         subagents: Agents, or their template ids, that the model may delegate
             to with the built-in `spawn_subagent` tool. Each subagent is
             durable: it keeps its work when it is stopped and can be resumed.
@@ -1158,7 +1172,8 @@ class Agent:
     Raises:
         ValueError: A skill or plugin path holds no valid skill or plugin, two
             different skills share a name, or a plugin is listed twice, or
-            `sandbox` or `daemon_args` is given with `socket` or `client`,
+            `sandbox`, `daemon_args` or `profile` is given with `socket` or
+            `client`,
             whose daemon was configured by whoever started it.
 
     Examples:
@@ -1190,7 +1205,10 @@ class Agent:
         port_id: str = "chat",
         stream_mode: StreamMode = StreamMode.LIVE_TEXT,
         output_schema: Optional[dict[str, Any]] = None,
-        max_steps_per_turn: Optional[int] = None,
+        max_steps_per_turn: Limit = None,
+        max_turn_spend_usd: MoneyLimit = None,
+        max_turn_model_calls: Limit = None,
+        max_subagent_depth: Limit = None,
         max_context_tokens: int = 128_000,
         idle_evict_ms: int = 30_000,
         db: str | Path = ":memory:",
@@ -1210,12 +1228,13 @@ class Agent:
         disabled_commands: Sequence[str] = (),
         permission_mode: Optional[PermissionMode] = None,
         judge_model: Optional[str] = None,
+        profile: Optional[Profile | str] = None,
     ) -> None:
         if (client is not None or socket is not None) and (
-            sandbox is not None or daemon_args
+            sandbox is not None or daemon_args or profile is not None
         ):
             raise ValueError(
-                "sandbox and daemon_args configure the daemon the agent starts; "
+                "sandbox, daemon_args and profile configure the daemon the agent starts; "
                 "with socket or client, pass them to whoever starts that daemon"
             )
         self.model = model
@@ -1246,6 +1265,9 @@ class Agent:
         self.fallback_model = fallback_model
         self.reasoning_effort = reasoning_effort
         self.max_steps_per_turn = max_steps_per_turn
+        self.max_turn_spend_usd = max_turn_spend_usd
+        self.max_turn_model_calls = max_turn_model_calls
+        self.max_subagent_depth = max_subagent_depth
         self.max_context_tokens = max_context_tokens
         self.idle_evict_ms = idle_evict_ms
         self.time = time
@@ -1289,6 +1311,7 @@ class Agent:
                 stream_idle_timeout=stream_idle_timeout,
                 sandbox=sandbox,
                 daemon_args=daemon_args,
+                profile=profile,
             )
 
     async def start(self) -> "Agent":
@@ -1390,6 +1413,9 @@ class Agent:
             stream_mode=self.stream_mode,
             output_schema=self.output_schema,
             max_steps_per_turn=self.max_steps_per_turn,
+            max_turn_spend_usd=self.max_turn_spend_usd,
+            max_turn_model_calls=self.max_turn_model_calls,
+            max_subagent_depth=self.max_subagent_depth,
             max_context_tokens=self.max_context_tokens,
             idle_evict_ms=self.idle_evict_ms,
             time=self.time,
@@ -1542,6 +1568,43 @@ class Agent:
             BorrilRpcError: A deletion failed. Retrying is safe.
         """
         return await self.client.instance_delete_key(key)
+
+    async def daily_spend(self, key: str) -> DailySpend:
+        """Returns what a user spent in the last 24 hours and their daily cap.
+
+        The spend counts every agent of the daemon and their subagents,
+        including scheduled and proactive turns.
+
+        Args:
+            key: Session key, such as a user id.
+
+        Returns:
+            The spend, the cap that applies and when it resets.
+
+        Raises:
+            BorrilRpcError: The daemon could not read the spend.
+        """
+        return await self.client.user_daily_spend(key)
+
+    async def set_daily_spend_cap(self, key: str, cap_usd: MoneyLimit) -> DailySpend:
+        """Overrides a user's daily spend cap, such as for a paid tier.
+
+        When a user reaches the cap, new turns raise `BorrilDailyLimitError`
+        until enough of the last 24 hours' spend leaves the window. A turn
+        already running finishes.
+
+        Args:
+            key: Session key, such as a user id.
+            cap_usd: The cap in dollars, `UNLIMITED` to lift it, or None to
+                remove the override so the daemon's limit applies again.
+
+        Returns:
+            The user's spend under the new cap.
+
+        Raises:
+            BorrilRpcError: The key was empty or the cap could not be stored.
+        """
+        return await self.client.user_set_daily_spend_cap(key, cap_usd)
 
     def stream(
         self,

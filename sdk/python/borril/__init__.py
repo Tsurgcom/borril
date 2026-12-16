@@ -19,6 +19,7 @@ from .events import (
     Usage,
     parse_wire_event,
 )
+from .limits import UNLIMITED, Profile, Unlimited
 from .plugins import Plugin, WasmPlugin
 from .proactive import ProactiveEvent
 from .repl import Repl
@@ -30,6 +31,7 @@ from .terminal import TerminalPrinter
 from .timekeeping import Proactive, TimeSettings
 from .tools import Tool, ToolArgumentError, infer_tool_params_schema, tool
 from .types import (
+    BorrilDailyLimitError,
     BorrilEvent,
     BorrilRpcError,
     BorrilSuspendedError,
@@ -41,6 +43,7 @@ from .types import (
     ContextUsage,
     CoreProfileSchema,
     CoreProfileSlot,
+    DailySpend,
     GateContext,
     GateResult,
     InstanceInspection,
@@ -68,10 +71,14 @@ __all__ = [
     "AgentEvent",
     "BorrilClient",
     "BorrilEvent",
+    "BorrilDailyLimitError",
     "BorrilRpcError",
     "BorrilSuspendedError",
     "BorrilTurnError",
     "BudgetPolicy",
+    "Profile",
+    "UNLIMITED",
+    "Unlimited",
     "Command",
     "CommandInfo",
     "CommandResult",
@@ -81,6 +88,7 @@ __all__ = [
     "ContextUsage",
     "CoreProfileSchema",
     "CoreProfileSlot",
+    "DailySpend",
     "Cost",
     "Gap",
     "GateContext",
