@@ -210,8 +210,14 @@ pub fn layout(live: &Live, cols: usize, max_rows: usize) -> Layout {
         start += len + 1;
         input.extend(rows);
     }
-    let cursor = cursor.unwrap_or((input.len().saturating_sub(1), 0));
-    let max_rows = max_rows.max(input.len() + 1);
+    let mut cursor = cursor.unwrap_or((input.len().saturating_sub(1), 0));
+    let max_rows = max_rows.max(1);
+    if input.len() > max_rows {
+        let first = cursor.0.saturating_sub(max_rows - 1);
+        input = input.split_off(first);
+        input.truncate(max_rows);
+        cursor.0 -= first;
+    }
     let overflow = (above.len() + input.len() + below.len()).saturating_sub(max_rows);
     above.drain(..overflow.min(above.len()));
     let overflow = (above.len() + input.len() + below.len()).saturating_sub(max_rows);
@@ -409,6 +415,7 @@ impl<W: Write> Screen<W> {
                 .take_while(|(a, b)| a == b)
                 .count()
                 .min(self.drawn.len().saturating_sub(1))
+                .min(next.rows.len().saturating_sub(1))
         } else {
             0
         };
@@ -527,6 +534,11 @@ mod tests {
         with_above.above = vec![Line::new("a".repeat(25), Tone::Plain)];
         with_above.below = vec![Line::new("menu", Tone::Dim)];
         assert_eq!(at(&layout(&with_above, 10, 50)), (5, 3, 2));
+        let tall = live("> ", &"x\n".repeat(50), 4);
+        let windowed = layout(&tall, 10, 5);
+        assert_eq!((windowed.rows.len(), windowed.cursor_row), (5, 2));
+        let end = live("> ", &"x\n".repeat(50), 100);
+        assert_eq!(layout(&end, 10, 5).cursor_row, 4);
         let capped = layout(&with_above, 10, 3);
         assert_eq!(texts(&capped), ["aaaaa", "> x", "menu"]);
         assert_eq!(capped.cursor_row, 1);
@@ -578,6 +590,24 @@ mod tests {
             2,
             "an unchanged frame writes nothing"
         );
+    }
+
+    #[test]
+    fn a_shrinking_live_region_leaves_the_cursor_on_the_input() {
+        let mut out = Vec::new();
+        {
+            let mut screen = rich(&mut out, false);
+            let mut l = live("> ", "", 0);
+            l.below = vec![Line::new("menu", Tone::Dim)];
+            screen.set_live(l.clone());
+            screen.frame().unwrap();
+            l.below.clear();
+            screen.set_live(l);
+            screen.frame().unwrap();
+        }
+        let text = String::from_utf8(out).unwrap();
+        let second = text.split(END_SYNC).nth(1).unwrap();
+        assert!(second.contains("> "), "the last row is redrawn: {second:?}");
     }
 
     #[test]
