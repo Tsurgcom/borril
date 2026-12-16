@@ -11,7 +11,7 @@ pub use server::{DaemonConfig, DaemonState, EnvPolicy, serve_connection};
 pub use sys::{ExclusiveFileLock, acquire_db_lock, default_socket_path};
 
 use borril_plugins::{
-    CodingPlugin, OsSandbox, PythonLimits, PythonPlugin, SandboxLimits, SandboxPlugin,
+    Checkpoints, CodingPlugin, OsSandbox, PythonLimits, PythonPlugin, SandboxLimits, SandboxPlugin,
 };
 use borril_runtime::{BorrilRuntime, RuntimeError};
 use std::path::{Path, PathBuf};
@@ -57,6 +57,10 @@ pub struct BuiltinPlugins {
     /// Whether `coding`'s `bash` runs in bubblewrap, using [`Self::sandbox_bwrap`], with the
     /// network as [`Self::sandbox_network`] says.
     pub coding_sandbox: bool,
+    /// Where `coding` keeps file checkpoints, or `None` to keep none. When the daemon starts
+    /// with a coding root and no `--coding-checkpoints`, it uses a directory next to a SQLite
+    /// database, or a temporary one for an in-memory database.
+    pub coding_checkpoints: Option<PathBuf>,
 }
 
 const MIB: u64 = 1 << 20;
@@ -81,6 +85,7 @@ impl BuiltinPlugins {
             python_limits: PythonLimits::default(),
             coding_root: None,
             coding_sandbox: false,
+            coding_checkpoints: None,
         }
     }
 
@@ -107,6 +112,11 @@ impl BuiltinPlugins {
         }
         if flag == "--coding-sandbox" {
             self.coding_sandbox = true;
+            return Ok(true);
+        }
+        if flag == "--coding-checkpoints" {
+            let raw = value().ok_or_else(|| format!("{flag} requires an argument"))?;
+            self.coding_checkpoints = Some(PathBuf::from(raw));
             return Ok(true);
         }
         if flag == "--coding-root" {
@@ -267,6 +277,9 @@ pub async fn register_builtin_plugins(
                     .bwrap_path(&plugins.sandbox_bwrap)
                     .network(plugins.sandbox_network),
             );
+        }
+        if let Some(dir) = &plugins.coding_checkpoints {
+            coding = coding.checkpoints(Checkpoints::new(dir));
         }
         runtime.register_plugin(coding).await?;
     }

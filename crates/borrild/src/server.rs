@@ -1057,6 +1057,8 @@ async fn handle_request(
         "command.invoke" => (handle_command_invoke(state, params).await, None),
         "instance.undo" => (handle_instance_undo(state, params).await, None),
         "instance.redo" => (handle_instance_redo(state, params).await, None),
+        "instance.checkpoints" => (handle_instance_checkpoints(state, params).await, None),
+        "instance.restore_files" => (handle_instance_restore_files(state, params).await, None),
         "instance.edit" => handle_instance_edit(state, conn_id, params).await,
         "proactive.check" => (handle_proactive_check(state, params).await, None),
         "sandbox.workspace" => (handle_sandbox_workspace(state, params).await, None),
@@ -3754,6 +3756,55 @@ async fn handle_instance_redo(state: &DaemonState, params: Value) -> Result<Valu
     let id = InstanceIdParams::parse(params)?;
     let report = state.runtime.redo(&id).await.map_err(head_move_rpc_error)?;
     serde_json::to_value(&report).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn checkpoint_rpc_error(e: RuntimeError) -> RpcError {
+    let reason = match &e {
+        RuntimeError::Checkpoint(borril_runtime::CheckpointError::Unavailable(_)) => "unavailable",
+        RuntimeError::Checkpoint(borril_runtime::CheckpointError::NotFound(_)) => "not_found",
+        RuntimeError::Checkpoint(borril_runtime::CheckpointError::Failed(_)) => "failed",
+        RuntimeError::RestoreWhileBusy(_) => "busy",
+        _ => return erasure_rpc_error(e),
+    };
+    RpcError {
+        data: Some(json!({ "checkpoint": reason })),
+        ..RpcError::validation(e.to_string())
+    }
+}
+
+async fn handle_instance_checkpoints(
+    state: &DaemonState,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let id = InstanceIdParams::parse(params)?;
+    let checkpoints = state
+        .runtime
+        .list_checkpoints(&id)
+        .await
+        .map_err(checkpoint_rpc_error)?;
+    Ok(json!({ "checkpoints": checkpoints }))
+}
+
+#[derive(Deserialize)]
+struct RestoreFilesParams {
+    instance_id: String,
+    #[serde(flatten)]
+    request: borril_runtime::RestoreRequest,
+}
+
+async fn handle_instance_restore_files(
+    state: &DaemonState,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: RestoreFilesParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let plan = state
+        .runtime
+        .restore_files(&id, p.request)
+        .await
+        .map_err(checkpoint_rpc_error)?;
+    serde_json::to_value(&plan).map_err(|e| RpcError::internal(e.to_string()))
 }
 
 #[derive(Deserialize)]

@@ -85,6 +85,23 @@ impl StoreLocation {
         }
     }
 
+    /// Returns where the `coding` plugin keeps file checkpoints when no directory is given:
+    /// next to a SQLite file, in a per-process temporary directory for `:memory:`, and
+    /// nowhere for PostgreSQL, whose daemons may run on several hosts.
+    pub fn default_checkpoints_dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::Memory => Some(
+                std::env::temp_dir().join(format!("borril-checkpoints-{}", std::process::id())),
+            ),
+            Self::Sqlite(path) => {
+                let mut dir = path.clone().into_os_string();
+                dir.push(".checkpoints");
+                Some(PathBuf::from(dir))
+            }
+            Self::Postgres(_) => None,
+        }
+    }
+
     /// Reads the store's schema version without changing anything.
     ///
     /// # Errors

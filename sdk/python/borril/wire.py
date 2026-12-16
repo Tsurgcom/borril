@@ -5,7 +5,7 @@ import json
 import struct
 from typing import Any, Optional
 
-PROTOCOL_VERSION = "0.9"
+PROTOCOL_VERSION = "0.10"
 MIN_PROTOCOL_VERSION = "0.1"
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 _HEADER_STRUCT = struct.Struct(">I")

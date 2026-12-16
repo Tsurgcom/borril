@@ -801,6 +801,63 @@ class Session:
         """
         return await self._agent.client.redo(self.instance_id)
 
+    async def checkpoints(self) -> list[dict[str, Any]]:
+        """Lists the turns whose project files can be restored, oldest first.
+
+        Only agents with a plugin that keeps file checkpoints have any, such as
+        `coding` on a daemon started with `--coding-root`.
+
+        Returns:
+            One dict per turn: `turn_id`, `at_ms`, `before` and `after` (whether
+            the files before and after the turn are kept) and `changed` (the
+            project-relative paths the turn changed).
+
+        Raises:
+            BorrilRpcError: The agent keeps no file checkpoints, or they can't
+                work here, for example without `git`. `data["checkpoint"]` is
+                `"unavailable"`.
+        """
+        return await self._agent.client.checkpoints(self.instance_id)
+
+    async def restore_files(
+        self,
+        *,
+        to: Optional[dict[str, str]] = None,
+        dry_run: bool = False,
+        force: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Puts the project's files back to a checkpoint, or reports what would change.
+
+        Undo, redo and edit move only the conversation. Call this afterwards,
+        once the user agrees, to make the files match. Only files the agent
+        changed are touched. A file that also changed outside the agent is a
+        conflict, and nothing is restored while any remain unless each is
+        listed in `force`. Files the agent did not create are never deleted.
+        An edit starts its new turn at once, so restore before editing, with
+        `to` set to the edited turn's `before` side.
+
+        Args:
+            to: `{"turn_id": ..., "side": "before" | "after"}`, or `None` to
+                follow the head: before the first turn the last undo or edit
+                took back, after the last turn a redo brought back, or else
+                after the latest turn.
+            dry_run: Only report what would change, and change nothing.
+            force: Project-relative paths to restore despite a conflict.
+
+        Returns:
+            The plan: `target`, `changes` (each with `path` and `kind`, one of
+            `modify`, `create` or `delete`), `conflicts` (paths changed outside
+            the agent) and `applied` (whether files were changed).
+
+        Raises:
+            BorrilRpcError: A turn is running (`data["checkpoint"]` is
+                `"busy"`), the target has no checkpoint (`"not_found"`), or
+                checkpoints are unavailable (`"unavailable"`).
+        """
+        return await self._agent.client.restore_files(
+            self.instance_id, to=to, dry_run=dry_run, force=force
+        )
+
     def edit_stream(
         self,
         turn_id: str,

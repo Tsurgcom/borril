@@ -1688,6 +1688,52 @@ class BorrilClient:
         """
         return await self._rpc("instance.redo", {"instance_id": instance_id})
 
+    async def checkpoints(self, instance_id: str) -> list[dict[str, Any]]:
+        """Lists the turns of an instance whose files can be restored.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+
+        Returns:
+            The checkpoints described in `Session.checkpoints`.
+
+        Raises:
+            BorrilRpcError: The agent keeps no file checkpoints, or they can't
+                work here. `data["checkpoint"]` is `"unavailable"`.
+        """
+        res = await self._rpc("instance.checkpoints", {"instance_id": instance_id})
+        return list(res["checkpoints"])
+
+    async def restore_files(
+        self,
+        instance_id: str,
+        *,
+        to: Optional[dict[str, str]] = None,
+        dry_run: bool = False,
+        force: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Puts an instance's project files back to a checkpoint.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            to: `{"turn_id": ..., "side": "before" | "after"}`, or `None` to
+                follow the conversation's head.
+            dry_run: Only report what would change.
+            force: Paths to restore even though they changed outside the agent.
+
+        Returns:
+            The plan described in `Session.restore_files`.
+
+        Raises:
+            BorrilRpcError: See `Session.restore_files`.
+        """
+        params: dict[str, Any] = {"instance_id": instance_id, "dry_run": dry_run}
+        if to is not None:
+            params["to"] = to
+        if force:
+            params["force"] = list(force)
+        return await self._rpc("instance.restore_files", params)
+
     async def edit(
         self,
         instance_id: str,
