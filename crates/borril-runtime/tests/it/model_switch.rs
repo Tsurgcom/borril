@@ -649,6 +649,14 @@ async fn a_switch_of_a_large_conversation_asks_first_and_a_confirmed_repeat_swit
 
     let again = required(rt.switch_model(&id, "small", None).await);
     assert_eq!(again.dialog.id, ask.dialog.id, "the dialog id is stable");
+    let typed = rt
+        .session("assistant", "alice")
+        .submit("/model small")
+        .await;
+    let Err(RuntimeError::ConfirmationRequired(typed)) = typed else {
+        panic!("a typed /model asks too: {:?}", typed.err());
+    };
+    assert_eq!(typed.dialog.id, ask.dialog.id);
 
     let stale = Confirmation {
         dialog_id: "model_switch_0000000000000000".into(),

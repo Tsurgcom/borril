@@ -536,7 +536,12 @@ fn args_from_text(command: &Command, rest: &str) -> Result<Value, RuntimeError> 
                 ))
             });
     }
-    match (properties.map_or(0, |p| p.len()), string_props.as_slice()) {
+    let plain_props = properties.map_or(0, |p| {
+        p.values()
+            .filter(|v| v.get("type").and_then(Value::as_str) != Some("object"))
+            .count()
+    });
+    match (plain_props, string_props.as_slice()) {
         (1, [only]) => Ok(json!({ (*only).clone(): rest })),
         _ => Err(RuntimeError::Validation(format!(
             "/{} takes JSON arguments matching its schema",
