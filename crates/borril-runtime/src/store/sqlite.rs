@@ -806,6 +806,34 @@ fn migrate(conn: &mut Connection, injected_step: Option<&str>) -> Result<(), Sto
                 .map_err(map_sql_err)?;
             }
         }
+        for (select, update) in [
+            (
+                "SELECT subagent_id, outcome_json FROM subagents
+                 WHERE outcome_json LIKE '%tainted_tool_approval%'",
+                "UPDATE subagents SET outcome_json = ?2 WHERE subagent_id = ?1",
+            ),
+            (
+                "SELECT cursor, event_json FROM durable_events
+                 WHERE event_json LIKE '%tainted_tool_approval%'",
+                "UPDATE durable_events SET event_json = ?2 WHERE cursor = ?1",
+            ),
+        ] {
+            let rows: Vec<(rusqlite::types::Value, String)> = {
+                let mut stmt = tx.prepare(select).map_err(map_sql_err)?;
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(map_sql_err)?
+                    .collect::<Result<_, _>>()
+                    .map_err(map_sql_err)?
+            };
+            for (key, stored) in rows {
+                if let Some(rewritten) =
+                    crate::store::upgrade::json_without_tainted_approvals(&stored)?
+                {
+                    tx.execute(update, params![key, rewritten])
+                        .map_err(map_sql_err)?;
+                }
+            }
+        }
     }
 
     if let Some(step) = injected_step {

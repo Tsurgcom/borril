@@ -104,6 +104,21 @@ fn rename_tainted_approvals(value: &mut serde_json::Value) -> bool {
     }
 }
 
+/// Rewrites stored JSON from before schema 19 so that a waiting approval of a tainted call is an
+/// ordinary tool approval under the same interaction ID, or returns `None` when it holds none.
+pub(crate) fn json_without_tainted_approvals(
+    stored: &str,
+) -> Result<Option<String>, serde_json::Error> {
+    if !stored.contains(TAINTED_TOOL_APPROVAL_KIND) {
+        return Ok(None);
+    }
+    let mut value: serde_json::Value = serde_json::from_str(stored)?;
+    if !rename_tainted_approvals(&mut value) {
+        return Ok(None);
+    }
+    serde_json::to_string(&value).map(Some)
+}
+
 /// Rewrites a suspension stored before schema 19 without its taint, or returns `None` when it
 /// holds none.
 ///

@@ -383,6 +383,48 @@ pub(super) async fn migrate(
                 .map_err(map_pg_err)?;
             }
         }
+        let outcomes = tx
+            .query(
+                "SELECT subagent_id, outcome_json FROM subagents
+                 WHERE outcome_json LIKE '%tainted_tool_approval%'",
+                &[],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        for row in outcomes {
+            let subagent_id: &str = row.get(0);
+            if let Some(rewritten) =
+                crate::store::upgrade::json_without_tainted_approvals(row.get(1))?
+            {
+                tx.execute(
+                    "UPDATE subagents SET outcome_json = $2 WHERE subagent_id = $1",
+                    &[&subagent_id, &rewritten],
+                )
+                .await
+                .map_err(map_pg_err)?;
+            }
+        }
+        let events = tx
+            .query(
+                "SELECT cursor, event_json FROM durable_events
+                 WHERE event_json LIKE '%tainted_tool_approval%'",
+                &[],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        for row in events {
+            let cursor: i64 = row.get(0);
+            if let Some(rewritten) =
+                crate::store::upgrade::json_without_tainted_approvals(row.get(1))?
+            {
+                tx.execute(
+                    "UPDATE durable_events SET event_json = $2 WHERE cursor = $1",
+                    &[&cursor, &rewritten],
+                )
+                .await
+                .map_err(map_pg_err)?;
+            }
+        }
     }
     if let Some(step) = injected_step
         && current < SCHEMA_VERSION

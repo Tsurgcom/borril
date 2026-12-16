@@ -396,6 +396,62 @@ fn a_failing_sqlite_step_leaves_the_version_and_every_row_unchanged() {
     }
 }
 
+const TAINTED_APPROVAL_OUTCOME: &str = r#"{"Suspended":{"interaction":{"interaction_id":"taint_gate_c1","kind":"tainted_tool_approval"}}}"#;
+const TAINTED_APPROVAL_EVENT: &str = r#"{"TurnSuspended":{"turn_id":"turn_t","interaction":{"interaction_id":"taint_gate_c1","kind":"tainted_tool_approval"}}}"#;
+
+fn assert_approvals_renamed(stored: &[String]) {
+    assert!(!stored.is_empty());
+    for json in stored {
+        assert!(!json.contains("tainted_tool_approval"), "{json}");
+        let value: Value = serde_json::from_str(json).unwrap();
+        let interaction = value
+            .as_object()
+            .and_then(|o| o.values().next())
+            .map(|v| &v["interaction"])
+            .unwrap();
+        assert_eq!(interaction["kind"], "tool_approval", "{json}");
+        assert_eq!(interaction["interaction_id"], "taint_gate_c1", "{json}");
+    }
+}
+
+#[test]
+fn a_sqlite_upgrade_turns_stored_tainted_approvals_into_tool_approvals() {
+    let dir = scratch();
+    let path = load_sqlite_fixture(18, dir.path());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE subagents SET outcome_json = ?1",
+        [TAINTED_APPROVAL_OUTCOME],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO durable_events (instance_id, event_seq, turn_id, event_json, created_at_ms)
+         VALUES ('assistant:alice', 999, 'turn_t', ?1, 1)",
+        [TAINTED_APPROVAL_EVENT],
+    )
+    .unwrap();
+    drop(conn);
+
+    SqliteStore::upgrade_file(&path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let mut stored: Vec<String> = conn
+        .prepare("SELECT outcome_json FROM subagents")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    stored.push(
+        conn.query_row(
+            "SELECT event_json FROM durable_events WHERE event_seq = 999",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap(),
+    );
+    assert_approvals_renamed(&stored);
+}
+
 #[test]
 fn a_fresh_sqlite_database_has_no_taint_columns() {
     let dir = scratch();
@@ -626,6 +682,57 @@ mod postgres {
             .iter()
             .map(|r| r.get(0))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_postgres_upgrade_turns_stored_tainted_approvals_into_tool_approvals() {
+        let Some(url) = crate::pg_support::url() else {
+            return;
+        };
+        let schema = PgSchema::new(&url);
+        load(&url, &schema.schema, 18).await;
+        let pg = client(&url).await;
+        let name = &schema.schema;
+        pg.execute(
+            &format!("UPDATE \"{name}\".subagents SET outcome_json = $1"),
+            &[&TAINTED_APPROVAL_OUTCOME],
+        )
+        .await
+        .unwrap();
+        pg.execute(
+            &format!(
+                "INSERT INTO \"{name}\".durable_events
+                 (instance_id, event_seq, turn_id, event_json, created_at_ms)
+                 VALUES ('assistant:alice', 999, 'turn_t', $1, 1)"
+            ),
+            &[&TAINTED_APPROVAL_EVENT],
+        )
+        .await
+        .unwrap();
+
+        PostgresStore::upgrade(&url, &options(&schema, UpgradePolicy::Explicit))
+            .await
+            .unwrap();
+        let mut stored: Vec<String> = pg
+            .query(
+                &format!("SELECT outcome_json FROM \"{name}\".subagents"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        stored.push(
+            pg.query_one(
+                &format!("SELECT event_json FROM \"{name}\".durable_events WHERE event_seq = 999"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0),
+        );
+        assert_approvals_renamed(&stored);
     }
 
     #[tokio::test]
