@@ -301,3 +301,46 @@ async fn borrild_sweeps_expired_workspaces_until_shutdown() {
     drop(held);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn the_coding_plugin_is_registered_only_with_a_project_root() {
+    let without = BorrilRuntime::builder().build().await.unwrap();
+    borrild::register_builtin_plugins(&without, &flags(&["--no-sandbox"]).unwrap())
+        .await
+        .unwrap();
+    let names: Vec<String> = without
+        .list_plugins()
+        .await
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    assert!(!names.iter().any(|n| n == "coding"), "{names:?}");
+    without.shutdown().await;
+
+    let root = std::env::temp_dir();
+    let plugins = flags(&[
+        "--no-sandbox",
+        "--coding-root",
+        root.to_str().unwrap(),
+        "--coding-sandbox",
+    ])
+    .unwrap();
+    assert!(plugins.coding_sandbox);
+    let with = BorrilRuntime::builder().build().await.unwrap();
+    borrild::register_builtin_plugins(&with, &plugins)
+        .await
+        .unwrap();
+    let coding = with
+        .list_plugins()
+        .await
+        .into_iter()
+        .find(|p| p.name == "coding")
+        .expect("coding is registered");
+    assert!(
+        coding.tools.iter().any(|t| t == "bash"),
+        "{:?}",
+        coding.tools
+    );
+    with.shutdown().await;
+    assert!(flags(&["--coding-root", "/nonexistent/project"]).is_err());
+}

@@ -10,7 +10,9 @@ pub use db::{OpenStore, StoreLocation};
 pub use server::{DaemonConfig, DaemonState, EnvPolicy, serve_connection};
 pub use sys::{ExclusiveFileLock, acquire_db_lock, default_socket_path};
 
-use borril_plugins::{PythonLimits, PythonPlugin, SandboxLimits, SandboxPlugin};
+use borril_plugins::{
+    CodingPlugin, OsSandbox, PythonLimits, PythonPlugin, SandboxLimits, SandboxPlugin,
+};
 use borril_runtime::{BorrilRuntime, RuntimeError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,6 +51,12 @@ pub struct BuiltinPlugins {
     pub sandbox_read_only_paths: Vec<PathBuf>,
     /// Resource limits of each sandboxed Python call.
     pub python_limits: PythonLimits,
+    /// The project directory of the `coding` plugin, which is registered only when this is
+    /// set, because its tools read, write and run commands on the host.
+    pub coding_root: Option<PathBuf>,
+    /// Whether `coding`'s `bash` runs in bubblewrap, using [`Self::sandbox_bwrap`], with the
+    /// network as [`Self::sandbox_network`] says.
+    pub coding_sandbox: bool,
 }
 
 const MIB: u64 = 1 << 20;
@@ -71,6 +79,8 @@ impl BuiltinPlugins {
             sandbox_sweep_every: Duration::from_secs(60 * 60),
             sandbox_read_only_paths: Vec::new(),
             python_limits: PythonLimits::default(),
+            coding_root: None,
+            coding_sandbox: false,
         }
     }
 
@@ -93,6 +103,19 @@ impl BuiltinPlugins {
         }
         if flag == "--no-sandbox" {
             self.sandbox_enabled = false;
+            return Ok(true);
+        }
+        if flag == "--coding-sandbox" {
+            self.coding_sandbox = true;
+            return Ok(true);
+        }
+        if flag == "--coding-root" {
+            let raw = value().ok_or_else(|| format!("{flag} requires an argument"))?;
+            let root = PathBuf::from(&raw);
+            if !root.is_dir() {
+                return Err(format!("{flag}: '{raw}' is not a directory"));
+            }
+            self.coding_root = Some(root);
             return Ok(true);
         }
         if flag.starts_with("--python-") {
@@ -210,9 +233,10 @@ impl BuiltinPlugins {
 /// They are `python`, a sandboxed Python interpreter without files or network, `sandbox`,
 /// whose commands have no network, and, only when [`BuiltinPlugins::sandbox_network`] is
 /// set, `sandbox-net`, the same sandbox with the network on. Both sandboxes share the
-/// workspaces under [`BuiltinPlugins::sandbox_root`]. When workspaces expire, this also
-/// starts a task that removes expired ones every [`BuiltinPlugins::sandbox_sweep_every`]
-/// until the runtime shuts down.
+/// workspaces under [`BuiltinPlugins::sandbox_root`]. `coding`, the project tools, is
+/// registered only when [`BuiltinPlugins::coding_root`] names the project. When workspaces
+/// expire, this also starts a task that removes expired ones every
+/// [`BuiltinPlugins::sandbox_sweep_every`] until the runtime shuts down.
 ///
 /// # Errors
 ///
@@ -235,6 +259,17 @@ pub async fn register_builtin_plugins(
     runtime
         .register_plugin(PythonPlugin::new().limits(plugins.python_limits.clone()))
         .await?;
+    if let Some(root) = &plugins.coding_root {
+        let mut coding = CodingPlugin::new(root);
+        if plugins.coding_sandbox {
+            coding = coding.os_sandbox(
+                OsSandbox::new()
+                    .bwrap_path(&plugins.sandbox_bwrap)
+                    .network(plugins.sandbox_network),
+            );
+        }
+        runtime.register_plugin(coding).await?;
+    }
     if !plugins.sandbox_enabled {
         return Ok(());
     }
