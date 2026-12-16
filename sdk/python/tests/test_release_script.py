@@ -1,0 +1,214 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+SCRIPT = ROOT / ".github" / "scripts" / "github-release.sh"
+REPO_PATH = "/repos/acme/borril"
+TOKEN = "fake-release-token"
+
+
+class FakeGitHub:
+    def __init__(self) -> None:
+        self.releases: dict[int, dict] = {}
+        self.tags: set[str] = set()
+        self.next_id = 1
+        self.auth_headers: set[str | None] = set()
+        self.first_create: dict | None = None
+        self.lock = threading.Lock()
+
+    def handler(self) -> type[BaseHTTPRequestHandler]:
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                pass
+
+            def reply(self, code: int, payload: object | None = None) -> None:
+                body = json.dumps(payload).encode() if payload is not None else b""
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def body(self) -> bytes:
+                return self.rfile.read(int(self.headers.get("Content-Length", 0)))
+
+            def route(self, method: str) -> None:
+                with fake.lock:
+                    fake.auth_headers.add(self.headers.get("Authorization"))
+                    fake.dispatch(self, method)
+
+            def do_GET(self) -> None:
+                self.route("GET")
+
+            def do_POST(self) -> None:
+                self.route("POST")
+
+            def do_PATCH(self) -> None:
+                self.route("PATCH")
+
+            def do_DELETE(self) -> None:
+                self.route("DELETE")
+
+        return Handler
+
+    def dispatch(self, handler, method: str) -> None:
+        path = handler.path
+        if method == "GET" and path.startswith(REPO_PATH + "/git/ref/tags/"):
+            found = path.rsplit("/", 1)[1] in self.tags
+            handler.reply(200 if found else 404, {})
+            return
+        if method == "GET" and path.startswith(REPO_PATH + "/releases/tags/"):
+            tag = path.rsplit("/", 1)[1]
+            hits = [
+                r
+                for r in self.releases.values()
+                if r["tag_name"] == tag and not r["draft"]
+            ]
+            handler.reply(200 if hits else 404, hits[0] if hits else {})
+            return
+        if method == "POST" and path == REPO_PATH + "/releases":
+            data = json.loads(handler.body())
+            self.first_create = self.first_create or dict(data)
+            release_id = self.next_id
+            self.next_id += 1
+            data.update(id=release_id, assets=[], created_at="2020-01-01T00:00:00Z")
+            self.releases[release_id] = data
+            handler.reply(201, data)
+            return
+        match = re.match(REPO_PATH + r"/releases/(\d+)/assets\?name=(.*)", path)
+        if method == "POST" and match:
+            release = self.releases[int(match[1])]
+            release["assets"].append(match[2])
+            handler.body()
+            handler.reply(201, {})
+            return
+        match = re.match(REPO_PATH + r"/releases/(\d+)$", path)
+        if match and method == "PATCH":
+            release = self.releases[int(match[1])]
+            release.update(json.loads(handler.body()))
+            release["published_at"] = "2026-12-%02dT00:00:00Z" % release["id"]
+            self.tags.add(release["tag_name"])
+            handler.reply(200, release)
+            return
+        if match and method == "DELETE":
+            del self.releases[int(match[1])]
+            handler.reply(204)
+            return
+        match = re.match(REPO_PATH + r"/releases\?per_page=100&page=(\d+)", path)
+        if method == "GET" and match:
+            page = int(match[1])
+            ordered = sorted(self.releases.values(), key=lambda r: r["tag_name"])
+            listed = [
+                {k: v for k, v in r.items() if k != "assets"}
+                for r in ordered[(page - 1) * 100 : page * 100]
+            ]
+            handler.reply(200, listed)
+            return
+        match = re.match(REPO_PATH + r"/git/refs/tags/(.*)", path)
+        if method == "DELETE" and match:
+            self.tags.discard(match[1])
+            handler.reply(204)
+            return
+        handler.reply(404, {"path": path, "method": method})
+
+
+@unittest.skipUnless(
+    shutil.which("bash") and shutil.which("curl") and shutil.which("jq"),
+    "needs bash, curl and jq",
+)
+class GithubReleaseScriptTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fake = FakeGitHub()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.fake.handler())
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.assets = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.assets)
+        for name in ("borril.tar.gz", "SHA256SUMS"):
+            (self.assets / name).write_text(name)
+
+    def run_script(self, *args: str) -> subprocess.CompletedProcess[str]:
+        url = f"http://127.0.0.1:{self.server.server_port}"
+        env = dict(
+            os.environ,
+            GH_TOKEN=TOKEN,
+            GITHUB_REPOSITORY="acme/borril",
+            GITHUB_API_URL=url,
+            GITHUB_UPLOADS_URL=url,
+        )
+        return subprocess.run(
+            ["bash", str(SCRIPT), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_a_release_is_immutable(self) -> None:
+        result = self.run_script("absent", "v0.2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self.run_script(
+            "publish", "v0.2", "a" * 40, "Borril 0.2.0", "release", str(self.assets)
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (release,) = self.fake.releases.values()
+        self.assertFalse(release["draft"])
+        self.assertFalse(release["prerelease"])
+        self.assertEqual(release["target_commitish"], "a" * 40)
+        self.assertEqual(release["make_latest"], "true")
+        self.assertNotIn("make_latest", self.fake.first_create or {})
+        self.assertEqual(sorted(release["assets"]), ["SHA256SUMS", "borril.tar.gz"])
+
+        result = self.run_script("absent", "v0.2")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("immutable", result.stdout + result.stderr)
+        result = self.run_script(
+            "publish", "v0.2", "b" * 40, "again", "release", str(self.assets)
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(self.fake.releases), 1)
+
+        self.fake.tags.add("v0.3")
+        result = self.run_script("absent", "v0.3")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tag", result.stdout + result.stderr)
+        self.assertEqual(self.fake.auth_headers, {f"Bearer {TOKEN}"})
+
+    def test_prune_keeps_the_newest_prereleases_and_every_release(self) -> None:
+        self.run_script(
+            "publish", "v0.2", "f" * 40, "Borril 0.2.0", "release", str(self.assets)
+        )
+        tags = ["v0.2.%07x" % (0xA000000 + i) for i in range(13)]
+        for tag in tags:
+            result = self.run_script(
+                "publish", tag, "c" * 40, tag, "prerelease", str(self.assets)
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        result = self.run_script(
+            "publish", tags[-1], "c" * 40, "again", "prerelease", str(self.assets)
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already published", result.stdout + result.stderr)
+
+        result = self.run_script("prune", "10")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        left = sorted(r["tag_name"] for r in self.fake.releases.values())
+        self.assertEqual(left, sorted(["v0.2", *tags[3:]]))
+        self.assertEqual(self.fake.tags, set(left))
+
+
+if __name__ == "__main__":
+    unittest.main()
