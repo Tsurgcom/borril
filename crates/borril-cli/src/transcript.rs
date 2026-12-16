@@ -571,7 +571,6 @@ impl Transcript {
 
     /// Records a finished tool call, and returns the blocks that can now be printed in the
     /// order the calls were made.
-    #[allow(clippy::too_many_arguments)]
     pub fn tool_finished(
         &mut self,
         call_id: &str,
@@ -628,16 +627,18 @@ impl Transcript {
         out
     }
 
+    /// Forgets everything drawn so far, so stored history can be replayed from scratch.
+    pub fn reset(&mut self) {
+        self.reset_stream();
+        self.open.clear();
+        self.done.clear();
+    }
+
     /// Drops the reply and calls that a restarted model stream replaces.
     pub fn reset_stream(&mut self) {
         self.text = Markdown::new(self.highlighter.clone());
         self.reasoning.clear();
         self.open.retain(|b| b.status != ToolStatus::Streaming);
-    }
-
-    /// Whether a call or text is still in progress.
-    pub fn in_progress(&self) -> bool {
-        !self.open.is_empty() || !self.text.is_empty()
     }
 
     /// The lines still changing: the unfinished Markdown block and the open calls.
@@ -842,7 +843,6 @@ mod tests {
             t.tool_started("a", "read", &json!({ "path": "a" }))
                 .is_empty()
         );
-        assert!(!t.in_progress());
     }
 
     #[test]
@@ -952,6 +952,48 @@ mod tests {
             texts(&dangling).last().unwrap(),
             "⏺ edit src/lib.rs · interrupted"
         );
+    }
+
+    #[test]
+    fn a_rebuild_draws_blocks_already_drawn_live() {
+        let mut t = Transcript::new(None, true);
+        t.tool_started("c1", "read", &json!({ "path": "a" }));
+        let live = t.tool_finished("c1", "read", &json!("A"), false, None, None);
+        t.tool_started("c2", "read", &json!({ "path": "b" }));
+        let calls = |ids: &[&str]| FrameEntryKind::AssistantToolCalls {
+            text: None,
+            calls: ids
+                .iter()
+                .map(|id| PendingToolCall {
+                    call_id: (*id).into(),
+                    tool_name: "read".into(),
+                    args: json!({ "path": if *id == "c1" { "a" } else { "b" } }),
+                    approved: true,
+                    args_error: None,
+                    reviewed: false,
+                    reviewed_args: None,
+                })
+                .collect(),
+            reasoning_blocks: Vec::new(),
+        };
+        let result = FrameEntryKind::ToolResult(ToolCallResult {
+            call_id: "c1".into(),
+            tool_name: "read".into(),
+            content: json!("A"),
+            is_error: false,
+            trust: borril_kernel::TrustLevel::Trusted,
+            denial_source: None,
+            raw_byte_len: 0,
+            details: None,
+        });
+        let entries = vec![entry(1, calls(&["c1", "c2"]), None), entry(2, result, None)];
+        assert!(
+            t.replay(&entries, true).is_empty(),
+            "drawn blocks are skipped"
+        );
+        t.reset();
+        assert_eq!(t.replay(&entries, true), live);
+        assert_eq!(texts(&t.live()), ["⏺ read b · running"]);
     }
 
     #[test]

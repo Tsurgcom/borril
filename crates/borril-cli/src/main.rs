@@ -9,7 +9,6 @@ use borril_cli::host::{PythonHost, PythonTarget, attach, find_python};
 use borril_cli::identity::{self, Who, login_name};
 use borril_cli::link::{Backend, Opened, check_attached, open_or_attach, terminal_label};
 use borril_cli::sanitize::{clean, clean_line, truncate};
-use borril_cli::screen::Output;
 use borril_cli::status::{dollars, tokens};
 use borril_cli::terminal::{self, RawTerminal};
 use borril_cli::theme::Theme;
@@ -448,8 +447,7 @@ async fn interactive(link: HostLink, display: Display, label: String) -> Result<
         theme: Theme::default(),
         label,
     };
-    let guard = RawTerminal::enter(output == Output::Plain)
-        .map_err(|e| format!("cannot use the terminal: {e}"))?;
+    let guard = RawTerminal::enter().map_err(|e| format!("cannot use the terminal: {e}"))?;
     let signalled = async {
         use tokio::signal::unix::{SignalKind, signal};
         let (Ok(mut term), Ok(mut hup)) = (

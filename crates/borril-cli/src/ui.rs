@@ -14,7 +14,7 @@ use crate::transcript::{Transcript, key_arg, user_lines};
 use borril_kernel::{ContentPart, FailureCode, PendingInteraction, PermissionMode, TurnOutcome};
 use borril_runtime::{
     AgentEvent, CheckpointTarget, CommandInfo, CommandKind, CommandOutcome, CommandSource,
-    FileChangeKind, MessageSource, RestorePlan, RestoreRequest, SkipReason,
+    FileChangeKind, GapChannel, MessageSource, RestorePlan, RestoreRequest, SkipReason,
 };
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
@@ -164,10 +164,16 @@ fn indent(lines: Vec<Line>, by: &str) -> Vec<Line> {
 /// of them, or a whole file's new content, whatever the tool is called.
 pub fn args_diff(args: &Value) -> Option<String> {
     let pair = |v: &Value| {
-        Some(diff::unified(
+        let made = diff::unified(
             v.get("old_string")?.as_str()?,
             v.get("new_string")?.as_str()?,
-        ))
+        );
+        Some(
+            made.lines()
+                .filter(|l| !l.starts_with("@@"))
+                .map(|l| format!("{l}\n"))
+                .collect::<String>(),
+        )
     };
     if let Some(d) = pair(args) {
         return Some(d);
@@ -183,7 +189,7 @@ pub fn args_diff(args: &Value) -> Option<String> {
         .or_else(|| args.get("text"))
         .and_then(Value::as_str)?;
     args.get("path").or_else(|| args.get("file_path"))?;
-    Some(diff::unified("", content))
+    Some(content.lines().map(|l| format!("+{l}\n")).collect())
 }
 
 /// Describes a pending approval: the question, the tool with its key argument, and the
@@ -949,19 +955,44 @@ impl<W: Write> Ui<W> {
         if info.compaction_summary.is_some() || info.checkpoint_seq > 0 {
             self.say("┄ earlier conversation summarized ┄", Tone::Dim);
         }
-        self.replay(&session, None, running).await;
+        let open = running || info.suspended_interaction.is_some();
+        self.replay(&session, None, open).await;
         if let Some(interaction) = info.suspended_interaction {
             self.say("this agent is waiting for an answer:", Tone::Notice);
-            let lines = self.approver.describe(&interaction);
-            self.print(lines);
-            if self.writable() {
-                self.mode = Mode::Approve(interaction);
-            }
+            self.await_answer(interaction);
         } else if !running
             && let Ok(Some((_, TurnOutcome::Failed { code, .. }))) = session.last_outcome().await
             && code == FailureCode::RecoveryRequired
         {
             self.show_recovery();
+        }
+    }
+
+    fn mark_waiting(&mut self, interaction: &PendingInteraction) -> Vec<Line> {
+        match (
+            interaction.payload.get("call_id").and_then(Value::as_str),
+            tool_name(interaction),
+        ) {
+            (Some(call_id), Some(name)) => {
+                self.waiting
+                    .insert(interaction.interaction_id.clone(), call_id.to_string());
+                self.transcript.tool_waiting(
+                    call_id,
+                    &name,
+                    interaction.payload.get("args").unwrap_or(&Value::Null),
+                )
+            }
+            _ => self.transcript.flush(),
+        }
+    }
+
+    fn await_answer(&mut self, interaction: PendingInteraction) {
+        let lines = self.mark_waiting(&interaction);
+        self.print(lines);
+        let lines = self.approver.describe(&interaction);
+        self.print(lines);
+        if self.writable() {
+            self.mode = Mode::Approve(interaction);
         }
     }
 
@@ -1424,7 +1455,7 @@ impl<W: Write> Ui<W> {
         {
             self.track(turn.turn_id.clone());
         }
-        self.transcript.end_turn(true);
+        self.transcript.reset();
         self.say("┄ reloaded the last exchange from history ┄", Tone::Dim);
         let entries = history::read_all(0, |after, limit| {
             let session = session.clone();
@@ -1434,11 +1465,19 @@ impl<W: Write> Ui<W> {
         .unwrap_or_default();
         let messages = history::messages(&entries);
         let from = history::last_exchanges(&messages, 1).first().map(|m| m.seq);
-        self.replay(&session, from, running).await;
-        match info.and_then(|i| i.suspended_interaction.clone()) {
-            Some(interaction) if self.writable() => self.mode = Mode::Approve(interaction),
-            _ if matches!(self.mode, Mode::Approve(_)) => self.mode = Mode::Normal,
-            _ => {}
+        let suspended = info.and_then(|i| i.suspended_interaction.clone());
+        self.replay(&session, from, running || suspended.is_some())
+            .await;
+        match suspended {
+            Some(interaction) => {
+                let lines = self.mark_waiting(&interaction);
+                self.print(lines);
+                if self.writable() {
+                    self.mode = Mode::Approve(interaction);
+                }
+            }
+            None if matches!(self.mode, Mode::Approve(_)) => self.mode = Mode::Normal,
+            None => {}
         }
     }
 
@@ -1594,27 +1633,7 @@ impl<W: Write> Ui<W> {
                 interaction,
             } => {
                 self.settle(&turn_id);
-                let lines = match (
-                    interaction.payload.get("call_id").and_then(Value::as_str),
-                    tool_name(&interaction),
-                ) {
-                    (Some(call_id), Some(name)) => {
-                        self.waiting
-                            .insert(interaction.interaction_id.clone(), call_id.to_string());
-                        self.transcript.tool_waiting(
-                            call_id,
-                            &name,
-                            interaction.payload.get("args").unwrap_or(&Value::Null),
-                        )
-                    }
-                    _ => self.transcript.flush(),
-                };
-                self.print(lines);
-                let lines = self.approver.describe(&interaction);
-                self.print(lines);
-                if self.writable() {
-                    self.mode = Mode::Approve(interaction);
-                }
+                self.await_answer(interaction);
             }
             AgentEvent::TurnFinished { turn_id, outcome } => {
                 self.finished.insert(turn_id.clone());
@@ -1636,6 +1655,10 @@ impl<W: Write> Ui<W> {
                 }
                 self.show_status().await;
             }
+            AgentEvent::Gap {
+                channel: GapChannel::Delta,
+                ..
+            } => {}
             AgentEvent::Gap { missed, .. } => {
                 self.say(format!("(missed {missed} events)"), Tone::Dim);
                 self.resync().await;
@@ -1885,7 +1908,7 @@ async fn next_event(events: &mut Option<BoxStream<'static, AgentEvent>>) -> Opti
     }
 }
 
-async fn external_edit(text: &str, output: Output) -> Result<String, String> {
+async fn external_edit(text: &str) -> Result<String, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1911,7 +1934,7 @@ async fn external_edit(text: &str, output: Output) -> Result<String, String> {
         .arg(&path)
         .status()
         .await;
-    let resumed = crate::terminal::resume(output == Output::Plain);
+    let resumed = crate::terminal::resume();
     let edited = std::fs::read_to_string(&path);
     let _ = std::fs::remove_file(&path);
     resumed.map_err(|e| e.to_string())?;
@@ -1998,7 +2021,7 @@ pub async fn run<W: Write>(
                     if action == Action::ExternalEditor {
                         drop(keys);
                         let _ = ui.screen.finish();
-                        let edited = external_edit(&ui.editor.text(), output).await;
+                        let edited = external_edit(&ui.editor.text()).await;
                         keys = EventStream::new();
                         ui.screen.invalidate();
                         match edited {
@@ -2163,8 +2186,8 @@ mod tests {
             [
                 "? Approve edit?",
                 "  ⏺ edit src/lib.rs",
-                "    1 - fn b() {}",
-                "    1 + fn b() -> u8 { 1 }",
+                "    - fn b() {}",
+                "    + fn b() -> u8 { 1 }",
             ]
         );
         assert!(approver.prompt(&interaction).contains("[e]xplain"));
@@ -2173,12 +2196,12 @@ mod tests {
             Ok(Decision::ApproveAlways)
         ));
         let write = json!({ "path": "new.txt", "content": "hello\n" });
-        assert_eq!(args_diff(&write).unwrap(), "@@ -0,0 +1 @@\n+hello\n");
+        assert_eq!(args_diff(&write).unwrap(), "+hello\n");
         let edits = json!({ "path": "a", "edits": [
             { "old_string": "a\n", "new_string": "b\n" },
             { "old_string": "c\n", "new_string": "d\n" },
         ] });
-        assert_eq!(args_diff(&edits).unwrap().matches("@@").count(), 4);
+        assert_eq!(args_diff(&edits).unwrap(), "-a\n+b\n-c\n+d\n");
         assert!(args_diff(&json!({ "command": "ls" })).is_none());
         let shell = tool_approval(json!({ "command": "rm -rf build" }));
         let lines: Vec<String> = approver

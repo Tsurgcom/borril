@@ -19,38 +19,39 @@ pub fn restore() {
     let _ = disable_raw_mode();
 }
 
-/// Enters raw mode again after [`restore`], such as when an external editor exits. A plain
-/// terminal gets no bracketed paste or keyboard flags, since it may not understand them.
+/// Enters raw mode with bracketed paste again after [`restore`], such as when an external
+/// editor exits.
+///
+/// Paste stays on even for plain output, so a pasted block never arrives as keys that could
+/// answer a question line by line.
 ///
 /// # Errors
 ///
 /// Returns an error if the terminal cannot be switched to raw mode.
-pub fn resume(plain: bool) -> std::io::Result<()> {
+pub fn resume() -> std::io::Result<()> {
     enable_raw_mode()?;
-    if !plain {
-        execute!(std::io::stdout(), EnableBracketedPaste)?;
-        let _ = execute!(
-            std::io::stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        );
-    }
+    execute!(std::io::stdout(), EnableBracketedPaste)?;
+    let _ = execute!(
+        std::io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
     Ok(())
 }
 
 impl RawTerminal {
-    /// Enters raw mode, with bracketed paste unless the terminal is `plain`, and makes a
-    /// panic restore the terminal before its message is printed.
+    /// Enters raw mode with bracketed paste, and makes a panic restore the terminal before
+    /// its message is printed.
     ///
     /// # Errors
     ///
     /// Returns an error if the terminal cannot be switched to raw mode.
-    pub fn enter(plain: bool) -> std::io::Result<Self> {
+    pub fn enter() -> std::io::Result<Self> {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             restore();
             previous(info);
         }));
-        resume(plain)?;
+        resume()?;
         Ok(Self)
     }
 }

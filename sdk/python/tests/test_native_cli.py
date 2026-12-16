@@ -677,7 +677,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await term.expect("• done")
         text = term.text()
         self.assertIn("Here is the fix:\r\n\r\n```python\r\nprint('hi')\r\n```", text)
-        self.assertNotIn("\x1b", text)
+        self.assertIsNone(re.search(r"\x1b\[[0-9;]*[mABCDGHJK]", text))
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
 
@@ -705,13 +705,40 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await term.expect("approve?")
         text = term.text()
         self.assertIn("⏺ edit_file notes.txt", text)
-        self.assertIn("1 - old line", text)
-        self.assertIn("1 + new line", text)
+        self.assertIn("    - old line", text)
+        self.assertIn("    + new line", text)
         term.send("y\r")
         await term.expect("Edited.")
         self.assertIn("⏺ edit_file notes.txt · +1 -1", term.text())
         term.send("\x0f")
         await term.expect("1 + new line", after="Edited.")
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_reopening_on_a_pending_approval_shows_the_result_once_answered(
+        self,
+    ) -> None:
+        self.mock._responses[:] = [
+            tool_use("c1", "wipe", {"target": "cache"}),
+            text_reply("Wiped."),
+        ]
+        path = self.write_agent()
+        env = _env()
+        env["NO_COLOR"] = "1"
+        argv = [str(CLI_BIN), "repl", str(path)]
+        term = Pty(argv, env, self.dir.name)
+        await term.expect("(login name)")
+        term.send("clean up\r")
+        await term.expect("approve?")
+        term.send("\x04")
+        self.assertEqual(term.wait(), 0)
+
+        term = Pty(argv, env, self.dir.name)
+        await term.expect("waiting for an answer")
+        await term.expect("approve?")
+        term.send("y\r")
+        await term.idle("Wiped.")
+        self.assertRegex(term.text(), r"⏺ wipe cache · \d+ms\r\n  ⎿ wiped cache")
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
 
