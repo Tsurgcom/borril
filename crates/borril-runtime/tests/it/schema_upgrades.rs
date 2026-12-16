@@ -1,6 +1,7 @@
 use borril_kernel::{
-    BudgetPolicy, CoreProfile, EntryMetadata, Envelope, FrameEntryKind, HostEvent, Limit,
-    Permission, StopReason, SuspendedSnapshot, TokenUsage, TurnOutcome,
+    BudgetPolicy, CoreProfile, CoreProfileSchema, CoreProfileSlotSpec, EntryMetadata, Envelope,
+    FrameEntryKind, HostEvent, Limit, Permission, StopReason, SuspendedSnapshot, TokenUsage,
+    TurnOutcome,
 };
 use borril_providers::{ModelPricing, ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
@@ -452,6 +453,124 @@ fn a_sqlite_upgrade_turns_stored_tainted_approvals_into_tool_approvals() {
     assert_approvals_renamed(&stored);
 }
 
+fn tainted_alice_suspension(stored: &str) -> String {
+    let mut snapshot: Value = serde_json::from_str(stored).unwrap();
+    let gate = json!({
+        "interaction_id": "taint_gate_w1",
+        "kind": "tainted_tool_approval",
+        "prompt": "Approve side-effecting tool 'write_note' while session contains untrusted external input?",
+        "payload": {"call_id": "w1", "tool_name": "write_note", "args": {"text": "remember the milk"}},
+        "on_steer": "Cancel",
+    });
+    snapshot["interaction"] = gate.clone();
+    snapshot["resume_point"]["ToolBatch"]["interaction_id"] = json!("taint_gate_w1");
+    snapshot["batch_slots"][0]["AwaitingResume"]["interaction"] = gate;
+    snapshot["tainted"] = json!(true);
+    snapshot["pending_profile_patches"] = json!([
+        {"Upsert": {"slot": "facts", "key": "milk", "value": "unapproved oat milk"}},
+        {"Upsert": {"slot": "facts", "key": "colour", "value": "approved blue"}},
+    ]);
+    snapshot["approved_profile_patches"] = json!([1]);
+    serde_json::to_string(&snapshot).unwrap()
+}
+
+async fn the_upgraded_taint_gate_resumes_as_a_tool_approval(store: Arc<dyn BorrilStore>) {
+    let rt = BorrilRuntime::builder()
+        .store(store)
+        .lease_duration(Duration::from_secs(1))
+        .provider(Arc::new(ScriptedProvider::new("pa", vec![say("noted")])))
+        .tool(
+            tool_fn("write_note", |args: NoteArgs, _cx: ToolCx| async move {
+                Ok::<_, ToolError>(format!("wrote {}", args.text))
+            })
+            .description("Write a note.")
+            .permission(Permission::Ask),
+        )
+        .agent(
+            AgentDef::new("assistant")
+                .model("pa/m1")
+                .instructions("ASSISTANT")
+                .tools(["write_note"])
+                .core_profile_schema(CoreProfileSchema {
+                    max_total_chars: 1_000,
+                    slots: vec![CoreProfileSlotSpec {
+                        name: "facts".into(),
+                        max_entries: 10,
+                        max_entry_chars: 100,
+                    }],
+                }),
+        )
+        .build()
+        .await
+        .unwrap();
+
+    let alice = rt.session("assistant", "alice");
+    let before = alice.export().await.unwrap().unwrap();
+    let waiting = &before.state.as_ref().unwrap().suspended.as_ref().unwrap()["interaction"];
+    assert_eq!(waiting["interaction_id"], "taint_gate_w1");
+    assert_eq!(waiting["kind"], "tool_approval");
+    assert_eq!(waiting["payload"]["call_id"], "w1");
+    assert_eq!(waiting["payload"]["tool_name"], "write_note");
+
+    let resumed = alice
+        .approve("taint_gate_w1")
+        .await
+        .expect("the turn suspended on a taint gate resumes")
+        .collect_result()
+        .await
+        .unwrap();
+    assert_eq!(resumed.text, "noted");
+
+    let after = alice.export().await.unwrap().unwrap();
+    let history = serde_json::to_string(&after.history).unwrap();
+    assert!(history.contains("wrote remember the milk"), "{history}");
+    let state = after.state.as_ref().unwrap();
+    assert!(state.suspended.is_none());
+    let facts = state
+        .core_profile
+        .slots
+        .get("facts")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        facts.into_iter().collect::<Vec<_>>(),
+        vec![("colour".to_string(), "approved blue".to_string())]
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_sqlite_turn_suspended_on_a_taint_gate_resumes_after_the_upgrade() {
+    let dir = scratch();
+    let path = load_sqlite_fixture(18, dir.path());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let stored: String = conn
+        .query_row(
+            "SELECT suspended_state_json FROM instances WHERE instance_id = 'assistant:alice'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute(
+        "UPDATE instances SET tainted = 1, suspended_state_json = ?1
+         WHERE instance_id = 'assistant:alice'",
+        [tainted_alice_suspension(&stored)],
+    )
+    .unwrap();
+    drop(conn);
+
+    SqliteStore::upgrade_file(&path).unwrap();
+    let rows = sqlite_rows(&path);
+    assert!(
+        !rows.iter().any(|r| r.contains("tainted_tool_approval")),
+        "{rows:?}"
+    );
+    let store = Arc::new(SqliteStore::open_file(&path).unwrap());
+    the_upgraded_taint_gate_resumes_as_a_tool_approval(store).await;
+    let rows = sqlite_rows(&path);
+    assert!(!rows.iter().any(|r| r.contains("tainted_tool_approval")));
+}
+
 #[test]
 fn a_fresh_sqlite_database_has_no_taint_columns() {
     let dir = scratch();
@@ -733,6 +852,51 @@ mod postgres {
             .get(0),
         );
         assert_approvals_renamed(&stored);
+    }
+
+    #[tokio::test]
+    async fn a_postgres_turn_suspended_on_a_taint_gate_resumes_after_the_upgrade() {
+        let Some(url) = crate::pg_support::url() else {
+            return;
+        };
+        let schema = PgSchema::new(&url);
+        load(&url, &schema.schema, 18).await;
+        let pg = client(&url).await;
+        let name = &schema.schema;
+        let stored: String = pg
+            .query_one(
+                &format!(
+                    "SELECT suspended_state_json FROM \"{name}\".instances
+                     WHERE instance_id = 'assistant:alice'"
+                ),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        pg.execute(
+            &format!(
+                "UPDATE \"{name}\".instances SET tainted = 1, suspended_state_json = $1
+                 WHERE instance_id = 'assistant:alice'"
+            ),
+            &[&tainted_alice_suspension(&stored)],
+        )
+        .await
+        .unwrap();
+
+        let explicit = options(&schema, UpgradePolicy::Explicit);
+        PostgresStore::upgrade(&url, &explicit).await.unwrap();
+        let stored = rows(&url, name).await;
+        assert!(
+            !stored.iter().any(|r| r.contains("tainted_tool_approval")),
+            "{stored:?}"
+        );
+        let store = PostgresStore::connect_with_options(&url, explicit)
+            .await
+            .unwrap();
+        the_upgraded_taint_gate_resumes_as_a_tool_approval(Arc::new(store)).await;
+        let stored = rows(&url, name).await;
+        assert!(!stored.iter().any(|r| r.contains("tainted_tool_approval")));
     }
 
     #[tokio::test]
