@@ -36,25 +36,22 @@ The UI is therefore written against one session interface with two implementatio
 
 These gaps are fixed in Borril before the agent is built on top of it. Each fix is its own change, with tests, and is usable by any embedder, not only the agent.
 
-1. **File checkpoints.** Undo rewinds the conversation but leaves file edits.
-   - The working tree is snapshotted per turn without touching the user's git history, and undo, redo and edit restore files to match the conversation.
-   - Plugins learn about head moves through a hook, so the coding plugin owns its snapshots.
-2. **Web and MCP.**
+1. **Web and MCP.**
    - A web fetch tool turns pages into text marked as untrusted. Web search uses provider-native search where the model has it, with a pluggable backend otherwise.
    - MCP gains the streamable HTTP transport and loading from `borril.toml`.
    - The daemon's MCP mounts, which are stored and validated but never connected, are either wired up or removed.
-3. **Events a rich client needs, whatever started the work.** Live events reach attached clients for every turn and every compaction, not only for turns a wire client dispatched.
+2. **Events a rich client needs, whatever started the work.** Live events reach attached clients for every turn and every compaction, not only for turns a wire client dispatched.
    - Idle, background and manual compaction, and scheduled and proactive turns, are relayed too.
    - An in-process session can subscribe to its events outside a turn.
-4. **Built-in prompts: the environment.** The layered prompt has a place for project instructions and the environment; these fill it.
+3. **Built-in prompts: the environment.** The layered prompt has a place for project instructions and the environment; these fill it.
    - The coding plugin loads `AGENTS.md` and `CLAUDE.md` as project instructions.
    - Its environment block adds the working directory, OS and git state, placed for the prompt cache.
    - An agent with time stamps off, and a subagent working from an unstamped brief, gets the date and time zone once per epoch, frozen so the prompt cache holds.
-5. **One agent, many terminals.**
+4. **One agent, many terminals.**
    - A coding agent's database lives with the project, giving one conversation per user per project.
    - A second terminal, or the terminal and a running app, can attach to the process that holds the database instead of failing on its lock. Roles are defined for who answers approvals.
    - This reverses the rule that the host is the daemon's only peer, so design.md records the new rule and why.
-6. **Plan mode and the terminal UI.**
+5. **Plan mode and the terminal UI.**
    - A read-only plan mode lets the agent read and propose without changing anything.
    - The UI gains:
      - Markdown and syntax highlighting;
