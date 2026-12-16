@@ -44,14 +44,10 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
    - Search cost is counted in `TurnResult.cost`.
    - A failed search releases the spend reservation it held.
 2. **The terminal UI.**
-   - The UI gains:
-     - Markdown and syntax highlighting;
-     - collapsible tool output and diffs;
-     - a multi-line editor;
-     - `@` file mentions and image paste;
-     - a status line with model, context use and spend;
-     - smooth streaming.
-   - The pure parts are unit-tested, as `editor.rs` and `screen.rs` are today.
+   - A full-screen view behind the same renderer interface as the inline one.
+   - Pasting images from the clipboard, once it needs no native dependency; image paths and `@` mentions already attach.
+   - Themes and keybindings that the user configures.
+   - UI blocks that plugins add.
 
 ## Why
 
