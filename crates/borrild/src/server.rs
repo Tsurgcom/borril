@@ -1198,7 +1198,10 @@ async fn handle_request(
         "instance.events_since" => (handle_events_since(state, params).await, None),
         "instance.inspect" => (handle_inspect(state, params).await, None),
         "instance.list" => (handle_instance_list(state, params).await, None),
-        "instance.history" => (handle_instance_history(state, params).await, None),
+        "instance.history" => (
+            handle_instance_history(state, session.role(), params).await,
+            None,
+        ),
         "trace.query" => (handle_trace_query(state, params).await, None),
         "metrics.summary" => (handle_metrics_summary(state, params).await, None),
         "artifact.get" => (handle_artifact_get(state, params).await, None),
@@ -4694,16 +4697,23 @@ struct InstanceHistoryParams {
     limit: usize,
 }
 
-async fn handle_instance_history(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+async fn handle_instance_history(
+    state: &DaemonState,
+    role: PeerRole,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: InstanceHistoryParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
     let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
-    let entries = state
+    let mut entries = state
         .runtime
         .list_frame_entries(&id, p.after_seq, limit)
         .await
         .map_err(|e| RpcError::internal(e.to_string()))?;
+    if role != PeerRole::Host {
+        state.runtime.redact_user_messages(&mut entries);
+    }
     let latest_seq = entries.last().map(|e| e.seq).unwrap_or(p.after_seq);
     Ok(json!({
         "entries": entries,

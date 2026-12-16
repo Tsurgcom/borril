@@ -170,6 +170,8 @@ fn edit_call() -> Vec<ProviderEvent> {
     ]
 }
 
+const SECRET: &str = "sk-attach-0123456789";
+
 struct Owner {
     host: Conn<
         tokio::io::ReadHalf<tokio::io::DuplexStream>,
@@ -200,6 +202,10 @@ impl Owner {
     ) -> Self {
         let rt = BorrilRuntime::builder()
             .provider(Arc::new(ScriptedProvider::new("scripted", script)))
+            .hygiene(borril_runtime::OutputHygiene {
+                secret_values: vec![SECRET.into()],
+                ..Default::default()
+            })
             .agent(
                 AgentDef::new("tiny")
                     .model("scripted/m1")
@@ -409,6 +415,55 @@ async fn a_label_or_message_from_another_client_cannot_drive_a_terminal() {
     assert!(by.chars().all(|c| !c.is_control()), "{by:?}");
     assert_eq!(by.chars().count(), 64);
     assert_eq!(message["text"], "hello[31m\nthere");
+    owner.stop().await;
+}
+
+#[tokio::test]
+async fn history_hides_from_clients_the_secrets_the_live_view_hides() {
+    let mut owner = Owner::start(vec![answer("Noted.")], "allow").await;
+    let mut b = owner.client("client", "terminal B").await;
+    let mut watcher = owner.client("observer", "watcher").await;
+    watcher
+        .rpc("instance.watch", json!({"instance_id": "tiny:u1"}))
+        .await
+        .unwrap();
+    let message = format!("my key is {SECRET}");
+    let sent = owner
+        .host
+        .rpc(
+            "instance.dispatch",
+            json!({"instance_id": "tiny:u1", "port_id": "ask", "payload": {"message": message}}),
+        )
+        .await
+        .unwrap();
+    let turn_id = sent["turn_id"].as_str().unwrap().to_string();
+    owner
+        .host
+        .until(|m, p| m == "turn.completed" && p["turn_id"] == turn_id.as_str())
+        .await;
+    let live = watcher.until_event("user_message").await;
+    assert_eq!(live["text"], "my key is [REDACTED]");
+
+    let user_text = |history: &Value| -> String {
+        history["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"]["UserInput"].is_object())
+            .map(|e| e["kind"].to_string())
+            .unwrap_or_else(|| panic!("no user entry: {history}"))
+    };
+    let query = json!({"instance_id": "tiny:u1"});
+    for conn in [&mut b, &mut watcher] {
+        let shown = user_text(&conn.rpc("instance.history", query.clone()).await.unwrap());
+        assert!(!shown.contains(SECRET), "{shown}");
+        assert!(shown.contains("my key is [REDACTED]"), "{shown}");
+    }
+    let raw = user_text(&owner.host.rpc("instance.history", query).await.unwrap());
+    assert!(
+        raw.contains(&message),
+        "the host keeps the text as stored: {raw}"
+    );
     owner.stop().await;
 }
 

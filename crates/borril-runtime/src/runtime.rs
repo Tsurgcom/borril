@@ -3550,6 +3550,36 @@ impl BorrilRuntime {
             .await?)
     }
 
+    /// Redacts the secrets the runtime's output hygiene knows from the user's messages, steers
+    /// and text attachments in `entries`, as [`AgentEvent::UserMessage`] redacts them live.
+    ///
+    /// For showing history to someone other than the host, such as an attached terminal, so
+    /// that replaying history never shows what the live view hid. Other entries are already
+    /// redacted when they are stored.
+    pub fn redact_user_messages(&self, entries: &mut [FrameEntry]) {
+        let hygiene = &self.inner.hygiene;
+        for entry in entries {
+            match &mut entry.kind {
+                borril_kernel::FrameEntryKind::UserInput {
+                    payload,
+                    attachments,
+                    ..
+                } => {
+                    *payload = hygiene.redact_value(std::mem::take(payload));
+                    for part in attachments {
+                        if let borril_kernel::ContentPart::Text { text } = part {
+                            *text = hygiene.redact_str(text);
+                        }
+                    }
+                }
+                borril_kernel::FrameEntryKind::SystemNotice { text } if entry.metadata.is_steer => {
+                    *text = hygiene.redact_str(text);
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub async fn query_traces(&self, query: &TraceQuery) -> Result<Vec<TraceRecord>, RuntimeError> {
         Ok(self.inner.store.query_traces(query).await?)
     }
