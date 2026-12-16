@@ -1059,3 +1059,39 @@ async fn plan_mode_asks_before_bash_runs_without_the_os_sandbox() {
         rt.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn plan_mode_bash_has_no_network_even_when_the_sandbox_allows_it() {
+    if !bwrap_works() {
+        eprintln!("skipping: bubblewrap can't create a sandbox here");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let command = format!(
+        "if (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null; then echo connected; else echo refused; fi"
+    );
+    let dir = TempDir::new();
+    let reach = |mode| {
+        let dir = dir.proj();
+        let command = command.clone();
+        async move {
+            let run = run(
+                CodingPlugin::new(dir).os_sandbox(OsSandbox::new().network(true)),
+                mode,
+                &["bash"],
+                vec![vec![("c", "bash", json!({ "command": command }))]],
+            )
+            .await;
+            ok(&run.requests, "c")["output"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let allowed = reach(PermissionMode::AllowAll).await;
+    assert!(allowed.starts_with("connected"), "{allowed}");
+    let planned = reach(PermissionMode::Plan).await;
+    assert!(planned.starts_with("refused"), "{planned}");
+    drop(listener);
+}
