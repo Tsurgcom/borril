@@ -4,7 +4,7 @@ use crate::schema::{format_validation_error, validate_json_schema};
 use crate::tools::ToolHandler;
 use async_trait::async_trait;
 use borril_kernel::{
-    ConcurrencyClass, InstanceId, PendingInteraction, ProfilePatch, RuleSubject,
+    ConcurrencyClass, InstanceId, PendingInteraction, ProfilePatch, RuleSubject, ScopedRule,
     ToolExecutionOutcome, ToolSpec, TrustLevel,
 };
 use schemars::JsonSchema;
@@ -87,6 +87,32 @@ pub struct ToolCx {
     pub cancel: CancellationToken,
     /// Sends progress updates to the host while the tool runs.
     pub progress: ProgressSink,
+    /// The permission rules in effect for the session when the call started, in the order
+    /// they are tried.
+    pub permission_rules: Arc<Vec<ScopedRule>>,
+}
+
+impl ToolCx {
+    /// Applies the session's permission rules to `args` as if the model had called
+    /// `tool_name` with them.
+    ///
+    /// A tool that resolves an argument further than the model wrote it, such as a path
+    /// through a symbolic link, calls this with the resolved value so a deny rule on what
+    /// the call really touches still applies.
+    pub fn rule_verdict(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        subject: Option<&RuleSubject>,
+    ) -> borril_kernel::RuleVerdict {
+        borril_kernel::evaluate_rules(
+            &self.permission_rules,
+            tool_name,
+            args,
+            subject,
+            crate::permissions::home_dir().as_deref(),
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -448,10 +474,13 @@ impl Default for ToolRegistrationMeta {
 
 pub type ToolProgressCallback = Arc<dyn Fn(&str, &str, &str, ToolProgress) + Send + Sync>;
 
+pub type RulesSource = Arc<dyn Fn(&InstanceId) -> Vec<ScopedRule> + Send + Sync>;
+
 pub struct TypedToolAdapter<T: Tool> {
     tool: Arc<T>,
     schema: Value,
     progress_sink: Option<ToolProgressCallback>,
+    rules: Option<RulesSource>,
 }
 
 impl<T: Tool> TypedToolAdapter<T> {
@@ -461,7 +490,13 @@ impl<T: Tool> TypedToolAdapter<T> {
             tool: Arc::new(tool),
             schema,
             progress_sink: None,
+            rules: None,
         }
+    }
+
+    pub fn with_rules_source(mut self, source: RulesSource) -> Self {
+        self.rules = Some(source);
+        self
     }
 
     pub fn with_progress_callback(mut self, cb: ToolProgressCallback) -> Self {
@@ -529,6 +564,12 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
             session: ctx.root_instance_id.clone(),
             cancel: ctx.cancel.clone(),
             progress,
+            permission_rules: Arc::new(
+                self.rules
+                    .as_ref()
+                    .map(|source| source(&ctx.root_instance_id))
+                    .unwrap_or_default(),
+            ),
         };
 
         let res = self.tool.call(typed_args, cx).await;

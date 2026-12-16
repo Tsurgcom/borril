@@ -174,6 +174,10 @@ impl BorrilRuntime {
 
 impl RuntimeInner {
     pub(crate) async fn effective_rules(&self, session: &InstanceId) -> Vec<ScopedRule> {
+        self.rules_now(session)
+    }
+
+    pub(crate) fn rules_now(&self, session: &InstanceId) -> Vec<ScopedRule> {
         let mut out: Vec<ScopedRule> = self
             .conversation_rules
             .lock()

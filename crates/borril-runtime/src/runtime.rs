@@ -1431,8 +1431,15 @@ impl BorrilRuntime {
 
     fn typed_adapter<T: Tool>(&self, tool: T) -> TypedToolAdapter<T> {
         let residents = self.inner.residents.clone();
-        TypedToolAdapter::new(tool).with_progress_callback(Arc::new(
-            move |turn_id, call_id, tool_name, progress| {
+        let inner = Arc::downgrade(&self.inner);
+        TypedToolAdapter::new(tool)
+            .with_rules_source(Arc::new(move |session| {
+                inner
+                    .upgrade()
+                    .map(|inner| inner.rules_now(session))
+                    .unwrap_or_default()
+            }))
+            .with_progress_callback(Arc::new(move |turn_id, call_id, tool_name, progress| {
                 let residents = residents.clone();
                 let turn_id = turn_id.to_string();
                 let call_id = call_id.to_string();
@@ -1460,8 +1467,7 @@ impl BorrilRuntime {
                         }
                     });
                 }
-            },
-        ))
+            }))
     }
 
     pub(crate) async fn registered_tool_meta(&self) -> HashMap<String, ToolRegistrationMeta> {
