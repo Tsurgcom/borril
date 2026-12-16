@@ -40,7 +40,7 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
    - A web fetch tool turns pages into text marked as untrusted. Web search uses provider-native search where the model has it, with a pluggable backend otherwise.
    - MCP gains the streamable HTTP transport and loading from `borril.toml`.
    - The daemon's MCP mounts, which are stored and validated but never connected, are either wired up or removed.
-5. **The terminal UI.**
+2. **The terminal UI.**
    - The UI gains:
      - Markdown and syntax highlighting;
      - collapsible tool output and diffs;
