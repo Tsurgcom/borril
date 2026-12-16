@@ -1926,17 +1926,25 @@ class BorrilClient:
         """
         queue: asyncio.Queue[Any] = asyncio.Queue()
         self._watches.setdefault(instance_id, []).append(queue)
+        watch_id: Optional[str] = None
         try:
-            await self._rpc("instance.watch", {"instance_id": instance_id})
+            reply = await self._rpc("instance.watch", {"instance_id": instance_id})
+            watch_id = reply.get("watch_id")
             while True:
                 event = await queue.get()
                 if isinstance(event, _StreamClosed):
+                    watch_id = None
                     return
                 yield event
         finally:
             queues = self._watches.get(instance_id, [])
             if queue in queues:
                 queues.remove(queue)
+            if watch_id is not None and not self._closing:
+                try:
+                    await self.unsubscribe(watch_id)
+                except Exception:
+                    pass
 
     async def unsubscribe(self, subscription_id: str) -> dict[str, Any]:
         return await self._rpc(
