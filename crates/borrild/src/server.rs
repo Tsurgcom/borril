@@ -2225,6 +2225,8 @@ async fn handle_register_template(
             tools.push(borril_runtime::tools::BorrilReadArtifactHandler::tool_spec());
         } else if tname == "recall_vault" {
             tools.push(borril_runtime::tools::BorrilVaultRecallHandler::tool_spec());
+        } else if tname == borril_runtime::search::WEB_SEARCH_TOOL {
+            tools.push(borril_runtime::search::tool_spec());
         } else {
             return Err(RpcError::validation(format!(
                 "template '{}' references unregistered tool '{tname}'",
@@ -2598,6 +2600,8 @@ async fn handle_upsert_template(
             resolved_specs.push(borril_runtime::tools::BorrilReadArtifactHandler::tool_spec());
         } else if tname == "recall_vault" {
             resolved_specs.push(borril_runtime::tools::BorrilVaultRecallHandler::tool_spec());
+        } else if tname == borril_runtime::search::WEB_SEARCH_TOOL {
+            resolved_specs.push(borril_runtime::search::tool_spec());
         } else {
             return Err(RpcError::validation(format!(
                 "template '{}' references unregistered tool '{tname}'",

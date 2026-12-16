@@ -753,6 +753,8 @@ impl AgentDef {
                 tools.push(crate::tools::BorrilReadArtifactHandler::tool_spec());
             } else if name == "recall_vault" {
                 tools.push(crate::tools::BorrilVaultRecallHandler::tool_spec());
+            } else if name == crate::search::WEB_SEARCH_TOOL {
+                tools.push(crate::search::tool_spec());
             } else {
                 return Err(RuntimeError::Validation(format!(
                     "agent '{}' references unknown tool '{name}' (register it with .tool(...) or pass .tool_spec(...))",

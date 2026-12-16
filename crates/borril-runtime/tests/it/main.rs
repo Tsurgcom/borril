@@ -31,3 +31,4 @@ mod store_conformance;
 mod time_awareness;
 mod tool_bridge;
 mod undo_redo;
+mod web_search;

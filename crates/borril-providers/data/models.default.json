@@ -45,6 +45,7 @@
      ],
      "structured_output": true,
      "strict_tools": true,
+     "web_search": true,
      "prompt_cache": true,
      "mid_convo_system": false,
      "input_modalities": [
@@ -626,6 +627,7 @@
    "model_defaults": {
     "capabilities": {
      "strict_tools": true,
+     "web_search": true,
      "prompt_cache": true
     }
    },

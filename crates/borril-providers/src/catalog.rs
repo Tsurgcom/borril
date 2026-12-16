@@ -47,6 +47,9 @@ pub struct ModelCapabilities {
     pub tool_call: bool,
     pub structured_output: bool,
     pub strict_tools: bool,
+    /// Whether the provider can run a web search for the model with its own search tool,
+    /// through [`ModelProvider::web_search`](crate::ModelProvider::web_search).
+    pub web_search: bool,
     pub prompt_cache: bool,
     pub mid_convo_system: bool,
     pub temperature: Option<bool>,
@@ -65,6 +68,7 @@ impl Default for ModelCapabilities {
             tool_call: true,
             structured_output: false,
             strict_tools: false,
+            web_search: false,
             prompt_cache: false,
             mid_convo_system: true,
             temperature: None,
@@ -257,6 +261,7 @@ pub struct CapabilitiesPatch {
     pub tool_call: Option<bool>,
     pub structured_output: Option<bool>,
     pub strict_tools: Option<bool>,
+    pub web_search: Option<bool>,
     pub prompt_cache: Option<bool>,
     pub mid_convo_system: Option<bool>,
     pub temperature: Option<bool>,
@@ -291,6 +296,9 @@ impl CapabilitiesPatch {
         }
         if other.strict_tools.is_some() {
             self.strict_tools = other.strict_tools;
+        }
+        if other.web_search.is_some() {
+            self.web_search = other.web_search;
         }
         if other.prompt_cache.is_some() {
             self.prompt_cache = other.prompt_cache;
@@ -333,6 +341,9 @@ impl CapabilitiesPatch {
         }
         if let Some(v) = self.strict_tools {
             target.strict_tools = v;
+        }
+        if let Some(v) = self.web_search {
+            target.web_search = v;
         }
         if let Some(v) = self.prompt_cache {
             target.prompt_cache = v;
@@ -434,6 +445,7 @@ impl ModelPatch {
                 tool_call: Some(info.capabilities.tool_call),
                 structured_output: Some(info.capabilities.structured_output),
                 strict_tools: Some(info.capabilities.strict_tools),
+                web_search: Some(info.capabilities.web_search),
                 prompt_cache: Some(info.capabilities.prompt_cache),
                 mid_convo_system: Some(info.capabilities.mid_convo_system),
                 temperature: info.capabilities.temperature,
@@ -1407,6 +1419,7 @@ pub fn parse_models_dev(raw: &str) -> Result<CatalogDocument, CatalogError> {
                     tool_call: mobj.get("tool_call").and_then(Value::as_bool),
                     structured_output: mobj.get("structured_output").and_then(Value::as_bool),
                     strict_tools: None,
+                    web_search: None,
                     prompt_cache: pricing.as_ref().and_then(|p| p.cache_read.map(|_| true)),
                     mid_convo_system: None,
                     temperature: mobj.get("temperature").and_then(Value::as_bool),

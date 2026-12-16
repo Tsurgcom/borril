@@ -100,6 +100,7 @@ pub(crate) const RESERVED_TOOL_NAMES: &[&str] = &[
     "spawn_subagent",
     "read_artifact",
     "recall_vault",
+    crate::search::WEB_SEARCH_TOOL,
     crate::schedules::SCHEDULE_WAKEUP_TOOL,
     crate::schedules::LIST_SCHEDULES_TOOL,
     crate::schedules::CANCEL_SCHEDULE_TOOL,
@@ -264,6 +265,7 @@ pub(crate) struct RuntimeInner {
     recovery_notify: Arc<Notify>,
     recovery_pass: Mutex<()>,
     pub(crate) providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
+    pub(crate) search_backend: RwLock<Option<Arc<dyn crate::search::SearchBackend>>>,
     pub(crate) tools: Arc<RwLock<GlobalTools>>,
     pub(crate) gates: RwLock<HashMap<String, Arc<dyn VerifierGateHandler>>>,
     pub(crate) templates: RwLock<HashMap<String, Arc<TemplateEntry>>>,
@@ -1174,6 +1176,7 @@ impl BorrilRuntime {
                     recovery_notify: Arc::new(Notify::new()),
                     recovery_pass: Mutex::new(()),
                     providers: RwLock::new(HashMap::new()),
+                    search_backend: RwLock::new(None),
                     tools: Arc::new(RwLock::new(GlobalTools {
                         handlers: builtin_tools,
                         meta: HashMap::new(),
@@ -1796,6 +1799,71 @@ impl BorrilRuntime {
         self.inner.recovery_notify.notify_one();
     }
 
+    /// Sets the search backend that runs the `web_search` tool for models whose provider has
+    /// no search tool of its own, or removes it with `None`.
+    ///
+    /// Templates registered afterwards pick it up; a template whose model has neither gets
+    /// no `web_search` tool.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use async_trait::async_trait;
+    /// use borril_runtime::BorrilRuntime;
+    /// use borril_runtime::search::{SearchBackend, SearchQuery, SearchResults};
+    /// use std::sync::Arc;
+    /// use tokio_util::sync::CancellationToken;
+    ///
+    /// struct NoResults;
+    ///
+    /// #[async_trait]
+    /// impl SearchBackend for NoResults {
+    ///     async fn search(&self, _: &SearchQuery, _: CancellationToken) -> Result<SearchResults, String> {
+    ///         Ok(SearchResults::default())
+    ///     }
+    /// }
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let provider = std::sync::Arc::new(borril_providers::ScriptedProvider::new("mock", vec![]));
+    /// let rt = BorrilRuntime::builder()
+    /// #   .provider(provider)
+    ///     .build()
+    ///     .await?;
+    /// rt.set_search_backend(Some(Arc::new(NoResults))).await;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn set_search_backend(&self, backend: Option<Arc<dyn crate::search::SearchBackend>>) {
+        *self.inner.search_backend.write().await = backend;
+    }
+
+    async fn web_search_handler(
+        &self,
+        model: &borril_kernel::ModelRef,
+    ) -> Option<crate::search::WebSearchHandler> {
+        let native = self
+            .inner
+            .pricing
+            .catalog()
+            .resolve_model(Some(&model.provider), &model.model)
+            .capabilities
+            .web_search;
+        if native && let Some(provider) = self.inner.get_provider(&model.provider).await {
+            return Some(crate::search::WebSearchHandler::Native {
+                provider,
+                model: model.clone(),
+                pricing: self.inner.pricing.clone(),
+            });
+        }
+        self.inner
+            .search_backend
+            .read()
+            .await
+            .clone()
+            .map(crate::search::WebSearchHandler::Backend)
+    }
+
     pub async fn register_template(&self, template: TemplateSpec) -> Result<(), RuntimeError> {
         self.register_template_with_plugins(template, &[], Default::default())
             .await
@@ -1907,6 +1975,31 @@ impl BorrilRuntime {
 
         let mut builtins: HashMap<String, Arc<dyn ToolHandler>> =
             expansion.handlers.into_iter().collect();
+
+        if template
+            .tools
+            .iter()
+            .any(|t| t.name == crate::search::WEB_SEARCH_TOOL)
+        {
+            match self
+                .web_search_handler(&template.model_policy.primary)
+                .await
+            {
+                Some(handler) => {
+                    builtins.insert(crate::search::WEB_SEARCH_TOOL.into(), Arc::new(handler));
+                }
+                None => {
+                    tracing::info!(
+                        template = %template.id,
+                        model = %template.model_policy.primary.model,
+                        "the model has no web search and no search backend is registered; web_search is left out"
+                    );
+                    template
+                        .tools
+                        .retain(|t| t.name != crate::search::WEB_SEARCH_TOOL);
+                }
+            }
+        }
 
         let resource_paths: HashMap<String, Vec<String>> = skill_resources
             .iter()

@@ -26,6 +26,7 @@ pub mod prompts;
 pub mod runtime;
 pub mod schedules;
 pub mod schema;
+pub mod search;
 pub mod session;
 pub mod skills;
 pub mod spend;

@@ -159,6 +159,30 @@ impl ModelProvider for OpenAiResponsesProvider {
         }
     }
 
+    async fn web_search(
+        &self,
+        request: crate::NativeSearchRequest,
+        cancel: CancellationToken,
+    ) -> Result<crate::NativeSearchResponse, ProviderError> {
+        let session = OpenAiResponsesSession {
+            config: self.config.clone(),
+            client: self.client.clone(),
+            catalog: self.catalog.clone(),
+            session_cfg: SessionConfig {
+                model: request.model.clone(),
+                prompt_cache_key: None,
+                cache_retention: CacheRetention::None,
+            },
+            continuation: Arc::new(StdMutex::new(ContinuationState::default())),
+        };
+        let mut headers = session.build_headers(&ProviderRequestOverrides::default())?;
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let url = format!("{}/responses", self.config.base_url.trim_end_matches('/'));
+        let body = crate::search::openai_body(&request);
+        let reply = crate::search::post_json(&self.client, &url, &headers, &body, &cancel).await?;
+        Ok(crate::search::parse_openai(&reply))
+    }
+
     async fn open_session(
         &self,
         cfg: SessionConfig,

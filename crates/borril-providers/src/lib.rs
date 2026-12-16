@@ -4,6 +4,7 @@ pub mod http_common;
 pub mod openai_compat;
 pub mod openai_responses;
 pub mod pricing;
+pub mod search;
 pub mod sse;
 
 pub use anthropic::{AnthropicConfig, AnthropicMessagesProvider};
@@ -16,6 +17,7 @@ pub use http_common::HttpTransportConfig;
 pub use openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
 pub use openai_responses::{OpenAiResponsesConfig, OpenAiResponsesProvider};
 pub use pricing::{CostBreakdown, ModelPricing, PricingEntry, PricingRegistry};
+pub use search::{NativeSearchRequest, NativeSearchResponse, SearchSource};
 
 use async_trait::async_trait;
 use borril_kernel::{ProjectedRequest, ReasoningBlock, ReasoningEffort, StopReason, TokenUsage};
@@ -141,6 +143,24 @@ pub trait ModelProvider: Send + Sync {
         &self,
         cfg: SessionConfig,
     ) -> Result<Box<dyn ProviderSession>, ProviderError>;
+
+    /// Runs a web search with the provider's own search tool, outside any conversation, and
+    /// returns the model's answer with its sources.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError::InvalidRequest`] when the provider has no search tool, which
+    /// is the default, and the usual errors when the request fails.
+    async fn web_search(
+        &self,
+        request: NativeSearchRequest,
+        cancel: CancellationToken,
+    ) -> Result<NativeSearchResponse, ProviderError> {
+        let _ = (request, cancel);
+        Err(ProviderError::InvalidRequest {
+            detail: format!("provider '{}' has no web search tool", self.id()),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +235,8 @@ pub struct ScriptedProvider {
     token_delay: std::time::Duration,
     quiet: bool,
     context_windows: std::collections::HashMap<String, u32>,
+    searches: Arc<Mutex<VecDeque<NativeSearchResponse>>>,
+    seen_searches: Arc<Mutex<Vec<NativeSearchRequest>>>,
 }
 
 impl ScriptedProvider {
@@ -232,6 +254,8 @@ impl ScriptedProvider {
             token_delay: std::time::Duration::ZERO,
             quiet: false,
             context_windows: std::collections::HashMap::new(),
+            searches: Arc::new(Mutex::new(VecDeque::new())),
+            seen_searches: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -249,6 +273,28 @@ impl ScriptedProvider {
     pub fn with_context_window(mut self, model: impl Into<String>, tokens: u32) -> Self {
         self.context_windows.insert(model.into(), tokens);
         self
+    }
+
+    /// Answers [`ModelProvider::web_search`] requests from `responses`, in order. Without
+    /// one, a search fails as it does for a provider with no search tool.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_providers::{NativeSearchResponse, ScriptedProvider};
+    ///
+    /// let provider = ScriptedProvider::new("scripted", vec![]).with_search_responses(vec![
+    ///     NativeSearchResponse { answer: "It rained.".into(), ..Default::default() },
+    /// ]);
+    /// ```
+    pub fn with_search_responses(self, responses: Vec<NativeSearchResponse>) -> Self {
+        self.searches.lock().unwrap().extend(responses);
+        self
+    }
+
+    /// Returns the web search requests seen so far.
+    pub fn seen_searches(&self) -> Vec<NativeSearchRequest> {
+        self.seen_searches.lock().unwrap().clone()
     }
 
     /// Answers permission-judge requests from `scripts`, in order, apart from the conversation.
@@ -415,6 +461,21 @@ impl ModelProvider for ScriptedProvider {
             max_context_tokens: self.context_windows.get(model).copied().unwrap_or(128_000),
             max_output_tokens: 8_192,
         }
+    }
+
+    async fn web_search(
+        &self,
+        request: NativeSearchRequest,
+        _cancel: CancellationToken,
+    ) -> Result<NativeSearchResponse, ProviderError> {
+        self.seen_searches.lock().unwrap().push(request);
+        self.searches
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| ProviderError::InvalidRequest {
+                detail: format!("provider '{}' has no web search tool", self.id),
+            })
     }
 
     async fn open_session(
