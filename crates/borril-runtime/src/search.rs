@@ -1,22 +1,28 @@
 //! The `web_search` tool: the provider's own search tool when the model has one, otherwise a
 //! search backend the host registers.
 
+use crate::actor::now_epoch_ms;
 use crate::context::ActorContext;
+use crate::models::same_model;
+use crate::runtime::RuntimeInner;
 use crate::spend_gate::{Gated, SpendGate};
+use crate::store::TraceRecord;
 use crate::tools::ToolHandler;
 use async_trait::async_trait;
 use borril_kernel::{
     ConcurrencyClass, ModelRef, SpendLimit, ToolExecutionOutcome, ToolSpec, TrustLevel,
 };
-use borril_providers::{ModelProvider, NativeSearchRequest, PricingRegistry, SearchSource};
+use borril_providers::{ModelProvider, NativeSearchRequest, SearchSource};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// The name of the built-in web search tool. List it among a template's tools to offer it.
 pub const WEB_SEARCH_TOOL: &str = "web_search";
 
+pub(crate) const WEB_SEARCH_TRACE: &str = "web_search_call";
 const NATIVE_MAX_OUTPUT_TOKENS: u32 = 1_500;
 const NATIVE_INPUT_ESTIMATE: u32 = 24_000;
 const NATIVE_SEARCH_MICRODOLLARS: u64 = 10_000;
@@ -112,14 +118,52 @@ pub fn tool_spec() -> ToolSpec {
     }
 }
 
-pub(crate) enum WebSearchHandler {
+pub(crate) struct WebSearchHandler {
+    pub(crate) rt: Weak<RuntimeInner>,
+    pub(crate) models: Vec<ModelRef>,
+}
+
+pub(crate) fn can_search_natively(rt: &RuntimeInner, model: &ModelRef) -> bool {
+    rt.pricing
+        .catalog()
+        .resolve_model(Some(&model.provider), &model.model)
+        .capabilities
+        .web_search
+}
+
+enum Route {
     Native {
         provider: Arc<dyn ModelProvider>,
         model: ModelRef,
-        pricing: Arc<PricingRegistry>,
         fallback: Option<Arc<dyn SearchBackend>>,
     },
     Backend(Arc<dyn SearchBackend>),
+}
+
+impl WebSearchHandler {
+    async fn route(&self, rt: &RuntimeInner, ctx: &ActorContext) -> Option<Route> {
+        let chosen = rt
+            .store
+            .inspect_instance(&ctx.instance_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|info| info.model_override)
+            .filter(|choice| self.models.iter().any(|m| same_model(m, choice)));
+        let backend = rt.search_backend.read().await.clone();
+        for model in chosen.iter().chain(self.models.first()) {
+            if can_search_natively(rt, model)
+                && let Some(provider) = rt.get_provider(&model.provider).await
+            {
+                return Some(Route::Native {
+                    provider,
+                    model: model.clone(),
+                    fallback: backend,
+                });
+            }
+        }
+        backend.map(Route::Backend)
+    }
 }
 
 async fn run_backend(
@@ -176,11 +220,16 @@ fn parse_query(args: &Value) -> Result<SearchQuery, String> {
 
 fn ok(content: Value) -> ToolExecutionOutcome {
     let raw_byte_len = content.to_string().len();
+    let details = content
+        .get("sources")
+        .or_else(|| content.get("results"))
+        .map(|sources| json!({"sources": sources}));
     ToolExecutionOutcome::Ok {
         content,
         raw_byte_len,
         profile_patch: None,
         trust: TrustLevel::UntrustedExternal,
+        details,
     }
 }
 
@@ -202,95 +251,123 @@ impl ToolHandler for WebSearchHandler {
             Ok(query) => query,
             Err(message) => return error(message),
         };
-        match self {
-            Self::Backend(backend) => {
-                run_backend(backend.as_ref(), &query, ctx.cancel.clone()).await
+        let Some(rt) = self.rt.upgrade() else {
+            return error("the runtime is shutting down");
+        };
+        let Some(route) = self.route(&rt, ctx).await else {
+            return error("web search is not available for this model");
+        };
+        let (provider, model, fallback) = match route {
+            Route::Backend(backend) => {
+                return run_backend(backend.as_ref(), &query, ctx.cancel.clone()).await;
             }
-            Self::Native {
+            Route::Native {
                 provider,
                 model,
-                pricing,
                 fallback,
-            } => {
-                let gate = SpendGate {
-                    budget: ctx.tree_budget.clone(),
-                    pricing: pricing.clone(),
-                    limit: SpendLimit::Cap,
+            } => (provider, model, fallback),
+        };
+        let pricing = rt.pricing.clone();
+        let gate = SpendGate {
+            budget: ctx.tree_budget.clone(),
+            pricing: pricing.clone(),
+            limit: SpendLimit::Cap,
+        };
+        let held = match gate
+            .reserve(
+                &model.provider,
+                &model.model,
+                NATIVE_INPUT_ESTIMATE,
+                NATIVE_MAX_OUTPUT_TOKENS,
+                &ctx.cancel,
+            )
+            .await
+        {
+            Gated::Run(held) => held,
+            Gated::Unaffordable => {
+                return error("the search could not run: the spending limit has no room left");
+            }
+            Gated::Cancelled => return error("the search was cancelled"),
+        };
+        let request = NativeSearchRequest {
+            model: model.model.clone(),
+            query: query.query.clone(),
+            allowed_domains: query.allowed_domains.clone(),
+            blocked_domains: query.blocked_domains.clone(),
+            max_output_tokens: held
+                .granted_output()
+                .unwrap_or(NATIVE_MAX_OUTPUT_TOKENS)
+                .min(NATIVE_MAX_OUTPUT_TOKENS),
+        };
+        let started = Instant::now();
+        match provider.web_search(request, ctx.cancel.clone()).await {
+            Ok(found) => {
+                let tokens = pricing.calculate(&model.provider, &model.model, &found.usage);
+                let fee = u64::from(found.searches) * NATIVE_SEARCH_MICRODOLLARS;
+                let cost = u64::try_from(tokens.cost_microdollars)
+                    .unwrap_or(0)
+                    .saturating_add(fee);
+                held.settle(cost);
+                let trace = TraceRecord {
+                    id: 0,
+                    instance_id: ctx.instance_id.canonical(),
+                    turn_id: ctx.turn_id.clone(),
+                    root_turn_id: ctx.root_turn_id.clone(),
+                    step_index: 0,
+                    event_type: WEB_SEARCH_TRACE.into(),
+                    provider: Some(model.provider.clone()),
+                    model: Some(model.model.clone()),
+                    tokens_in: found.usage.input_tokens,
+                    tokens_cached: found.usage.cached_read_tokens,
+                    tokens_cache_write: found.usage.cache_write_tokens,
+                    tokens_out: found.usage.output_tokens,
+                    tokens_reasoning: found.usage.reasoning_tokens,
+                    cost_microdollars: i64::try_from(cost).unwrap_or(i64::MAX),
+                    latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    payload: json!({
+                        "call_id": ctx.tool_call_id,
+                        "searches": found.searches,
+                        "search_fee_microdollars": fee,
+                    }),
+                    created_at_ms: now_epoch_ms(),
                 };
-                let held = match gate
-                    .reserve(
-                        &model.provider,
-                        &model.model,
-                        NATIVE_INPUT_ESTIMATE,
-                        NATIVE_MAX_OUTPUT_TOKENS,
-                        &ctx.cancel,
-                    )
-                    .await
-                {
-                    Gated::Run(held) => held,
-                    Gated::Unaffordable => {
-                        return error(
-                            "the search could not run: the spending limit has no room left",
-                        );
-                    }
-                    Gated::Cancelled => return error("the search was cancelled"),
-                };
-                let request = NativeSearchRequest {
-                    model: model.model.clone(),
-                    query: query.query.clone(),
-                    allowed_domains: query.allowed_domains.clone(),
-                    blocked_domains: query.blocked_domains.clone(),
-                    max_output_tokens: held
-                        .granted_output()
-                        .unwrap_or(NATIVE_MAX_OUTPUT_TOKENS)
-                        .min(NATIVE_MAX_OUTPUT_TOKENS),
-                };
-                match provider.web_search(request, ctx.cancel.clone()).await {
-                    Ok(found) => {
-                        let empty = found.answer.trim().is_empty();
-                        let tokens = pricing.calculate(&model.provider, &model.model, &found.usage);
-                        let searches = u64::from(found.searches) * NATIVE_SEARCH_MICRODOLLARS;
-                        held.settle(
-                            u64::try_from(tokens.cost_microdollars)
-                                .unwrap_or(0)
-                                .saturating_add(searches),
-                        );
-                        if empty {
-                            return error("the search returned no answer; try a narrower query");
-                        }
-                        let sources: Vec<SearchSource> = found.sources;
-                        ok(json!({
-                            "query": query.query,
-                            "answer": found.answer,
-                            "sources": sources,
-                        }))
-                    }
-                    Err(borril_providers::ProviderError::InvalidRequest { detail })
-                        if fallback.is_some() =>
-                    {
-                        held.release();
-                        tracing::warn!(
-                            model = %model.model,
-                            %detail,
-                            "the provider refused a web search; the search backend runs it"
-                        );
-                        let backend = fallback.as_ref().expect("checked above");
-                        run_backend(backend.as_ref(), &query, ctx.cancel.clone()).await
-                    }
-                    Err(err) => {
-                        if matches!(
-                            err,
-                            borril_providers::ProviderError::InvalidRequest { .. }
-                                | borril_providers::ProviderError::AuthFatal { .. }
-                                | borril_providers::ProviderError::TransientRateLimit { .. }
-                        ) {
-                            held.release();
-                        } else {
-                            drop(held);
-                        }
-                        error(format!("the search failed: {err}"))
-                    }
+                if let Err(err) = rt.store.append_instance_trace(&trace).await {
+                    tracing::warn!(%err, instance_id = %trace.instance_id, "web search trace not recorded");
                 }
+                if found.answer.trim().is_empty() {
+                    return error("the search returned no answer; try a narrower query");
+                }
+                let sources: Vec<SearchSource> = found.sources;
+                ok(json!({
+                    "query": query.query,
+                    "answer": found.answer,
+                    "sources": sources,
+                }))
+            }
+            Err(borril_providers::ProviderError::InvalidRequest { detail })
+                if fallback.is_some() =>
+            {
+                held.release();
+                tracing::warn!(
+                    model = %model.model,
+                    %detail,
+                    "the provider refused a web search; the search backend runs it"
+                );
+                let backend = fallback.expect("checked above");
+                run_backend(backend.as_ref(), &query, ctx.cancel.clone()).await
+            }
+            Err(err) => {
+                if matches!(
+                    err,
+                    borril_providers::ProviderError::InvalidRequest { .. }
+                        | borril_providers::ProviderError::AuthFatal { .. }
+                        | borril_providers::ProviderError::TransientRateLimit { .. }
+                ) {
+                    held.release();
+                } else {
+                    drop(held);
+                }
+                error(format!("the search failed: {err}"))
             }
         }
     }

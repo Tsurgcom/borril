@@ -1839,25 +1839,21 @@ impl BorrilRuntime {
 
     async fn web_search_handler(
         &self,
-        model: &borril_kernel::ModelRef,
+        spec: &TemplateSpec,
     ) -> Option<crate::search::WebSearchHandler> {
-        let native = self
-            .inner
-            .pricing
-            .catalog()
-            .resolve_model(Some(&model.provider), &model.model)
-            .capabilities
-            .web_search;
-        let backend = self.inner.search_backend.read().await.clone();
-        if native && let Some(provider) = self.inner.get_provider(&model.provider).await {
-            return Some(crate::search::WebSearchHandler::Native {
-                provider,
-                model: model.clone(),
-                pricing: self.inner.pricing.clone(),
-                fallback: backend,
-            });
+        let models = crate::models::allowed_models(spec);
+        let mut available = self.inner.search_backend.read().await.is_some();
+        for model in &models {
+            if available {
+                break;
+            }
+            available = crate::search::can_search_natively(&self.inner, model)
+                && self.inner.get_provider(&model.provider).await.is_some();
         }
-        backend.map(crate::search::WebSearchHandler::Backend)
+        available.then(|| crate::search::WebSearchHandler {
+            rt: Arc::downgrade(&self.inner),
+            models,
+        })
     }
 
     pub async fn register_template(&self, template: TemplateSpec) -> Result<(), RuntimeError> {
@@ -1985,10 +1981,7 @@ impl BorrilRuntime {
                 .handlers
                 .contains_key(crate::search::WEB_SEARCH_TOOL)
         {
-            match self
-                .web_search_handler(&template.model_policy.primary)
-                .await
-            {
+            match self.web_search_handler(&template).await {
                 Some(handler) => {
                     builtins.insert(crate::search::WEB_SEARCH_TOOL.into(), Arc::new(handler));
                 }

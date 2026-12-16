@@ -1597,7 +1597,7 @@ fn insert_outbox_events(
 }
 
 pub(super) const MODEL_CALL_EVENTS: &str =
-    "('model_call', 'subagent_model_call', 'proactive_check', 'judge_call')";
+    "('model_call', 'subagent_model_call', 'proactive_check', 'judge_call', 'web_search_call')";
 
 fn query_last_model_call(
     conn: &Connection,
@@ -3088,7 +3088,7 @@ impl BorrilStore for SqliteStore {
         let q = query.clone();
         self.run_blocking(move |conn| {
             let mut where_clause = String::from(
-                "WHERE event_type IN ('model_call', 'subagent_model_call', 'proactive_check')",
+                "WHERE event_type IN ('model_call', 'subagent_model_call', 'proactive_check', 'web_search_call')",
             );
             let mut vals: Vec<SqlVal> = Vec::new();
             if let Some(ref inst) = q.instance_id {

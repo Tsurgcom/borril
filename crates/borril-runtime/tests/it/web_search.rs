@@ -330,3 +330,93 @@ async fn a_provider_that_refuses_the_search_falls_back_to_the_backend() {
     assert!(last_tool_result(&provider).contains("https://docs.rs/tokio"));
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_search_is_recorded_like_a_model_call() {
+    let provider = Arc::new(
+        ScriptedProvider::new(
+            "mock",
+            vec![
+                ScriptedProvider::tool_calls([("web_search", json!({"query": "q"}))]),
+                ScriptedProvider::text("done"),
+            ],
+        )
+        .with_search_responses(vec![found(2, 1_000)]),
+    );
+    let rt = priced_runtime(provider.clone(), 1_000_000).await;
+    let session = rt.session("demo", "spender");
+    let result = session.run("search").await.unwrap();
+    let expected = 1_000 + 2 * 10_000;
+    let traces = rt
+        .query_traces(&borril_runtime::store::TraceQuery {
+            root_turn_id: Some(result.turn_id.clone()),
+            event_type: Some("web_search_call".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].cost_microdollars, expected);
+    assert_eq!(traces[0].tokens_in, 1_000);
+    assert_eq!(traces[0].root_turn_id, result.turn_id);
+    let all: i64 = rt
+        .query_traces(&borril_runtime::store::TraceQuery {
+            root_turn_id: Some(result.turn_id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .iter()
+        .map(|t| t.cost_microdollars)
+        .sum();
+    assert!(all >= expected, "a redelivered turn recounts {all}");
+    let info = rt.inspect(session.instance_id()).await.unwrap().unwrap();
+    let last = info.last_turn_usage.unwrap();
+    assert!(last.cost_microdollars >= expected, "{last:?}");
+    assert!(last.tokens_in >= 1_000, "{last:?}");
+    let daily = rt.daily_spend("spender").await.unwrap();
+    assert!(daily.spent_microdollars >= expected as u64, "{daily:?}");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_switched_session_searches_with_its_own_model() {
+    let catalog = borril_providers::ModelCatalog::with_builtin_defaults();
+    catalog
+        .merge_json_str(
+            r#"{"providers": {"mock": {"api": "openai_chat", "base_url": "http://127.0.0.1:9",
+                "models": {"plain": {}, "searcher": {"capabilities": {"web_search": true}}}}}}"#,
+        )
+        .unwrap();
+    let provider = Arc::new(
+        ScriptedProvider::new(
+            "mock",
+            vec![
+                ScriptedProvider::tool_calls([("web_search", json!({"query": "q"}))]),
+                ScriptedProvider::text("done"),
+            ],
+        )
+        .with_search_responses(vec![found(1, 10)]),
+    );
+    let rt = BorrilRuntime::builder()
+        .catalog(catalog)
+        .provider(provider.clone())
+        .agent(
+            AgentDef::new("demo")
+                .model("mock/plain")
+                .switchable_models(["mock/searcher"])
+                .tool("web_search"),
+        )
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("demo", "u");
+    rt.switch_model(session.instance_id(), "mock/searcher", None)
+        .await
+        .unwrap();
+    session.run("search").await.unwrap();
+    let seen = provider.seen_searches();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].model, "searcher");
+    rt.shutdown().await;
+}
