@@ -8,6 +8,7 @@ pub mod sys;
 mod wasm;
 pub mod wire;
 
+pub use agent_wire::wire_agent_event;
 pub use db::{DatabaseHeld, OpenStore, StoreLocation};
 pub use server::{
     DaemonConfig, DaemonState, EnvPolicy, PeerRole, serve_connection, serve_connection_as,

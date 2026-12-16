@@ -16,6 +16,7 @@ pub mod highlight;
 pub mod history;
 pub mod host;
 pub mod identity;
+pub mod jsonl;
 pub mod link;
 pub mod markdown;
 pub mod mention;

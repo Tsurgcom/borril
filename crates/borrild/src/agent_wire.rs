@@ -15,8 +15,8 @@ pub(crate) const MAX_LABEL_CHARS: usize = 64;
 /// A judge's wait is the instance's own state, never a question for a person, so neither
 /// its suspension nor a turn that ends on it is relayed. Labels, message text and
 /// attachment names that another connection wrote lose their control characters, and
-/// labels and names are capped at [`MAX_LABEL_CHARS`].
-pub(crate) fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
+/// labels and names are capped at 64 characters.
+pub fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
     match event {
         AgentEvent::Suspended {
             ref interaction, ..
