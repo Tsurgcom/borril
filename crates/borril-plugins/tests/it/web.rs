@@ -477,3 +477,104 @@ async fn a_long_page_is_stored_as_an_artifact() {
     let big = ok(&requests, "big");
     assert!(big["spilled_to_artifact"].is_string(), "{big}");
 }
+
+#[tokio::test]
+async fn a_subagents_private_fetch_asks_its_root_in_allow_all() {
+    let base = server().await;
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            calls(&[(
+                "spawn",
+                "spawn_subagent",
+                json!({"template_id": "helper", "brief": "read the notes"}),
+            )]),
+            calls(&[(
+                "page",
+                "web_fetch",
+                json!({ "url": format!("{base}/page") }),
+            )]),
+            done(),
+            done(),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .plugin(WebPlugin::new())
+        .agent(AgentDef::new("boss").model("mock/m1").subagents(["helper"]))
+        .agent(AgentDef::new("helper").model("mock/m1").plugin("web"))
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("boss", PermissionMode::AllowAll)
+        .unwrap();
+    rt.set_template_permission_mode("helper", PermissionMode::AllowAll)
+        .unwrap();
+    rt.set_developer_permission_rules(vec!["web_fetch".parse().unwrap()]);
+    let session = rt.session("boss", "ada");
+    let outcome = session.run("go").await.unwrap().outcome;
+    let asked = pending(&outcome);
+    assert_eq!(asked.kind, "tool_approval");
+    assert_eq!(asked.payload["tool_name"], "web_fetch");
+    assert_eq!(asked.payload["host"], "127.0.0.1");
+    assert_eq!(
+        provider.seen_requests().len(),
+        2,
+        "the helper went on unasked"
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_scheduled_wakes_private_fetch_waits_for_a_person() {
+    let base = server().await;
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            calls(&[(
+                "page",
+                "web_fetch",
+                json!({ "url": format!("{base}/page") }),
+            )]),
+            done(),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .plugin(WebPlugin::new())
+        .schedule_sweep_interval(Duration::from_secs(3600))
+        .agent(AgentDef::new("reader").model("mock/m1").plugin("web"))
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("reader", PermissionMode::AllowAll)
+        .unwrap();
+    rt.set_developer_permission_rules(vec!["web_fetch".parse().unwrap()]);
+    let session = rt.session("reader", "ada");
+    let due = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 60_000;
+    session
+        .schedule_once(borril_runtime::ScheduleAt::EpochMs(due), "read the notes")
+        .await
+        .unwrap();
+    assert_eq!(rt.sweep_schedules_at(due).await, 1);
+    let asked = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let info = rt.inspect(session.instance_id()).await.unwrap().unwrap();
+            if let Some(asked) = info.suspended_interaction {
+                return asked;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the wake never asked");
+    assert_eq!(asked.kind, "tool_approval");
+    assert_eq!(asked.payload["host"], "127.0.0.1");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(provider.seen_requests().len(), 1, "the fetch ran unasked");
+    rt.shutdown().await;
+}
