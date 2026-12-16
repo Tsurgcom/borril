@@ -322,3 +322,80 @@ async fn every_subscriber_sees_what_was_asked_and_by_whom_with_secrets_redacted(
     );
     drop(turn);
 }
+
+#[tokio::test]
+async fn a_proactive_turn_names_its_source() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![
+            answer(r#"{"act": true, "message": "Remind them about the report."}"#),
+            answer("Your report is due Friday."),
+        ],
+    ));
+    let rt = runtime(
+        provider,
+        AgentDef::new("assistant")
+            .model("scripted/model")
+            .time(borril_kernel::TimeSettings {
+                proactive: Some(borril_kernel::ProactiveSettings::new(
+                    Duration::from_secs(3600),
+                    "Remind the user about unfinished work.",
+                )),
+                ..Default::default()
+            }),
+    )
+    .await;
+    let session = rt.session("assistant", "ana");
+    let mut events = rt.instance_events(session.instance_id());
+    assert!(matches!(
+        session.check_proactive().await.unwrap(),
+        borril_runtime::ProactiveOutcome::Acted { .. }
+    ));
+    let AgentEvent::UserMessage {
+        text,
+        source,
+        steer,
+        ..
+    } = until(&mut events, |e| matches!(e, AgentEvent::UserMessage { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(source, MessageSource::Proactive);
+    assert!(text.ends_with("Remind them about the report."), "{text}");
+    assert!(!steer);
+}
+
+#[tokio::test]
+async fn a_message_from_another_agent_names_the_sender() {
+    let provider = Arc::new(ScriptedProvider::new("scripted", vec![answer("Synced.")]));
+    let rt = runtime(provider, AgentDef::new("assistant").model("scripted/model")).await;
+    let sender = InstanceId::new("assistant", "planner");
+    let target = InstanceId::new("assistant", "worker");
+    let mut events = rt.instance_events(&target);
+    let turn_id = rt
+        .send_bus_message(
+            &sender,
+            &target,
+            "chat",
+            json!({"message": "sync the notes"}),
+        )
+        .await
+        .unwrap();
+    let AgentEvent::UserMessage {
+        turn_id: started,
+        text,
+        source,
+        ..
+    } = until(&mut events, |e| matches!(e, AgentEvent::UserMessage { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(started, turn_id);
+    assert_eq!(text, "sync the notes");
+    assert_eq!(
+        source,
+        MessageSource::Agent {
+            from: sender.canonical()
+        }
+    );
+}
