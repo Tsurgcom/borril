@@ -241,7 +241,7 @@ pub const DEFAULT_LIMITS: [(LimitName, Limit<u64>, Limit<u64>); 10] = [
     (LimitName::ConcurrentSubagents, Limit::At(8), Limit::At(3)),
     (LimitName::TurnModelCalls, Limit::Unset, Limit::At(100)),
     (LimitName::WrapUpWarningAt, Limit::At(800), Limit::At(800)),
-    (LimitName::WrapUpAllowance, usd(2), cents(50)),
+    (LimitName::WrapUpAllowance, usd(10), cents(250)),
     (LimitName::WrapUpSteps, Limit::At(3), Limit::At(3)),
     (LimitName::WrapUpNoticeAmounts, Limit::At(0), Limit::At(0)),
 ];
@@ -595,7 +595,7 @@ mod tests {
         assert_eq!(format_usd(2_500_000), "$2.50");
         assert_eq!(format_usd(15_000_000), "$15");
         assert_eq!(format_usd(1_234), "$0.001234");
-        assert_eq!(limits.get(LimitName::WrapUpAllowance), Limit::At(500_000));
+        assert_eq!(limits.get(LimitName::WrapUpAllowance), Limit::At(2_500_000));
         assert_eq!(
             LimitOverrides::parse_value(LimitName::WrapUpWarningAt, "0.75").unwrap(),
             Limit::At(750)

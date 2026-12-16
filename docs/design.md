@@ -236,7 +236,7 @@ A runtime runs under one of two profiles, `development` (the default) or `produc
 | concurrent subagents per root | 8 | 3 |
 | model calls per turn tree | 2 × steps per turn | 100 |
 | wrap-up warning, share of a limit | 0.8 | 0.8 |
-| wrap-up allowance past the spend cap | $2 | $0.50 |
+| wrap-up allowance past the spend cap | $10 | $2.50 |
 | wrap-up steps past the step limit | 3 | 3 |
 | dollar amounts in the notices | no | no |
 

@@ -50,7 +50,7 @@ max_concurrent_subagents = 8          # subagents running at once under one root
                                       # development derives it as 2 × max_steps_per_turn
 wrap_up_warning_at = 0.8              # share of the step and spend limits at which every
                                       # agent in the turn is told to start finishing up
-wrap_up_allowance_usd = 2             # extra spend the root agent may use to wrap up once
+wrap_up_allowance_usd = 10            # extra spend the root agent may use to wrap up once
                                       # max_turn_spend_usd is reached; 0 = strict stop at the
                                       # limit. No call ever passes the limit plus this amount.
 wrap_up_steps = 3                     # extra model calls to wrap up once max_steps_per_turn
@@ -66,7 +66,7 @@ max_subagent_depth = 3
 max_concurrent_subagents = 3
 max_turn_model_calls = 100
 wrap_up_warning_at = 0.8
-wrap_up_allowance_usd = 0.5           # 0 = strict stop at max_turn_spend_usd
+wrap_up_allowance_usd = 2.5           # 0 = strict stop at max_turn_spend_usd
 wrap_up_steps = 3
 wrap_up_notice_amounts = false
 
