@@ -34,7 +34,8 @@ Modes of borril agent:
   allow-all     everything runs, except what a rule asks for, a fetch of a private address
                 and a call that would send a secret
   plan          reads and proposes a plan; nothing changes until you approve it
-In every mode, secret files such as .env and ~/.ssh are refused unless [agent] says otherwise.";
+In every mode, .env files show with secret values masked as *** and other secret files such as
+~/.ssh are refused, unless [agent] says otherwise.";
 
 /// The `borril` command line.
 #[derive(Debug, Parser)]

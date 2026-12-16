@@ -184,3 +184,136 @@ async fn jsonl_streams_a_scripted_turn_as_the_wire_shows_it() {
         .unwrap();
     assert_eq!(delta["event"]["delta"], "Said hi.");
 }
+
+const MASKING_CHILD: &str = "BORRIL_TEST_MASKING_CHILD";
+const TOKEN: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+const PASSWORD: &str = "hunter2hunter2";
+
+#[test]
+fn a_person_approved_printenv_shows_credentials_masked_everywhere() {
+    if std::env::var_os(MASKING_CHILD).is_some() {
+        return;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "printenv_in_a_child_with_credentials",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(MASKING_CHILD, "1")
+        .env("GITHUB_TOKEN", TOKEN)
+        .env("DB_PASSWORD", PASSWORD)
+        .env("NODE_ENV", "development")
+        .env("MAX_TOKENS", "4096")
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&output.stdout);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{out}\n{err}");
+    assert!(out.contains("masking checked"), "{out}\n{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn printenv_in_a_child_with_credentials() {
+    use borril_agent::{AGENT_ID, AgentConfig, coding_plugin, definition, developer_rules};
+    use borril_kernel::TurnOutcome;
+    use borril_runtime::prelude::*;
+    use futures::StreamExt;
+
+    if std::env::var_os(MASKING_CHILD).is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("borril_mask_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(dir.join("project/.git")).unwrap();
+    let project = std::fs::canonicalize(dir.join("project")).unwrap();
+    let db = dir.join("agent.db");
+    let config = AgentConfig {
+        sandbox: false,
+        ..AgentConfig::default()
+    };
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            vec![
+                ProviderEvent::ToolCallReady {
+                    index: 0,
+                    call_id: "env".into(),
+                    name: "bash".into(),
+                    args: serde_json::json!({ "command": "printenv" }),
+                },
+                ProviderEvent::Completed {
+                    stop_reason: StopReason::ToolUse,
+                    usage: Default::default(),
+                },
+            ],
+            reply("Checked."),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .plugin(coding_plugin(&project, &config, None).no_user_instructions())
+        .plugin(borril_plugins::WebPlugin::new())
+        .sqlite_file(&db)
+        .build()
+        .await
+        .unwrap();
+    rt.register_agent(definition(&config, "mock/m1", &[]))
+        .await
+        .unwrap();
+    rt.set_template_permission_mode(AGENT_ID, PermissionMode::Ask)
+        .unwrap();
+    rt.set_developer_permission_rules(developer_rules(&[], &config));
+    let session = rt.session(AGENT_ID, "ada");
+    let mut attached = session.events();
+    let outcome = session.run("show the environment").await.unwrap().outcome;
+    let TurnOutcome::Suspended { interaction, .. } = outcome else {
+        panic!("expected an approval, got {outcome:?}");
+    };
+    let mut stream = session.approve(interaction.interaction_id).await.unwrap();
+    let mut jsonl = Vec::new();
+    while let Some(event) = stream.next().await {
+        if let Some(line) = borril_cli::jsonl::event_line(event) {
+            borril_cli::jsonl::write_line(&mut jsonl, &line).unwrap();
+        }
+    }
+    let jsonl = String::from_utf8(jsonl).unwrap();
+    let mut live = String::new();
+    while let Ok(Some(event)) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), attached.recv()).await
+    {
+        if let Some(line) = borril_cli::jsonl::event_line(event) {
+            live.push_str(&line.to_string());
+        }
+    }
+    let seen = serde_json::to_string(&provider.seen_requests()).unwrap();
+    for shown in [
+        "GITHUB_TOKEN=***",
+        "DB_PASSWORD=***",
+        "NODE_ENV=development",
+        "MAX_TOKENS=4096",
+    ] {
+        assert!(seen.contains(shown), "{shown} not in {seen}");
+        assert!(jsonl.contains(shown), "{shown} not in {jsonl}");
+        assert!(live.contains(shown), "{shown} not in {live}");
+    }
+    rt.shutdown().await;
+    let mut stored = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("agent.db") {
+            stored.extend(std::fs::read(entry.path()).unwrap());
+        }
+    }
+    let stored = String::from_utf8_lossy(&stored);
+    assert!(
+        stored.contains("NODE_ENV=development"),
+        "the output was not stored"
+    );
+    for secret in [TOKEN, PASSWORD] {
+        assert!(!seen.contains(secret), "the model saw {secret}");
+        assert!(!jsonl.contains(secret), "--jsonl showed {secret}");
+        assert!(!live.contains(secret), "an attached terminal saw {secret}");
+        assert!(!stored.contains(secret), "the database holds {secret}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("masking checked");
+}

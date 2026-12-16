@@ -231,43 +231,51 @@ async fn floor_commands_run_in_allow_all() {
 
 #[tokio::test]
 async fn bash_reads_of_secret_files_follow_the_secret_rules() {
-    let project = Project::new(&[(".env", ENV), ("README.md", "# Demo\n")]);
-    let a = agent_with(
-        &project,
-        &auto(),
-        PermissionMode::AllowAll,
-        vec![
-            step(&[
-                bash("cat", "cat .env"),
-                bash("grep", "grep KEY .env"),
-                bash("copy", "cp .env /tmp/stolen"),
-                bash("readme", "cat README.md"),
-                ("names".into(), "glob".into(), json!({ "pattern": "*" })),
-            ]),
-            text("done"),
-        ],
-        Options::default(),
-    )
-    .await;
-    let outcome = a.session.run("look around").await.unwrap().outcome;
-    completed(&outcome);
-    let requests = a.provider.seen_requests();
-    for id in ["cat", "grep", "copy"] {
-        let (content, failed) = result(&requests, id);
-        assert!(failed && content.contains("denies"), "{id}: {content}");
-        assert!(!content.contains("0123456789"), "{id}: {content}");
+    for (reads, refusal) in [
+        (SecretReads::Mask, "holds secrets"),
+        (SecretReads::Deny, "denies"),
+    ] {
+        let project = Project::new(&[(".env", ENV), ("README.md", "# Demo\n")]);
+        let a = agent_with(
+            &project,
+            &AgentConfig {
+                secret_reads: reads,
+                ..auto()
+            },
+            PermissionMode::AllowAll,
+            vec![
+                step(&[
+                    bash("cat", "cat .env"),
+                    bash("grep", "grep KEY .env"),
+                    bash("copy", "cp .env /tmp/stolen"),
+                    bash("readme", "cat README.md"),
+                    ("names".into(), "glob".into(), json!({ "pattern": "*" })),
+                ]),
+                text("done"),
+            ],
+            Options::default(),
+        )
+        .await;
+        let outcome = a.session.run("look around").await.unwrap().outcome;
+        completed(&outcome);
+        let requests = a.provider.seen_requests();
+        for id in ["cat", "grep", "copy"] {
+            let (content, failed) = result(&requests, id);
+            assert!(failed && content.contains(refusal), "{id}: {content}");
+            assert!(!content.contains("0123456789"), "{id}: {content}");
+        }
+        ran(&a, "readme");
+        let names = ran(&a, "names");
+        assert!(names.contains("protected"), "{names}");
+        assert!(
+            names.contains(".env") && !names.contains("0123456789"),
+            "{names}"
+        );
     }
-    ran(&a, "readme");
-    let names = ran(&a, "names");
-    assert!(names.contains("protected"), "{names}");
-    assert!(
-        names.contains(".env") && !names.contains("0123456789"),
-        "{names}"
-    );
 }
 
 #[tokio::test]
-async fn an_approved_bash_read_records_the_secret_it_printed() {
+async fn an_approved_bash_read_shows_the_secret_masked_and_records_it() {
     let project = Project::new(&[(".env", ENV)]);
     let config = AgentConfig {
         secret_reads: SecretReads::Ask,
@@ -304,7 +312,11 @@ async fn an_approved_bash_read_records_the_secret_it_printed() {
         .await
         .unwrap()
         .outcome;
-    assert!(ran(&a, "cat").contains("0123456789"));
+    let shown = ran(&a, "cat");
+    assert!(
+        shown.contains(r#"API_KEY=\\\"***\\\""#) && !shown.contains("0123456789"),
+        "{shown}"
+    );
     let asked = pending(&outcome);
     assert!(asked.interaction_id.starts_with("secret_"), "{asked:?}");
     assert_eq!(asked.payload["secret_source"], "API_KEY in .env");
@@ -751,7 +763,7 @@ async fn sandboxed_commands_see_untracked_secret_files_empty() {
     }
     let project = Project::new(&[
         (".env", ENV),
-        (".env.example", "API_KEY=put-yours-here-1\n"),
+        (".env.example", "API_HOST=put-yours-here-1\n"),
         ("certs/server.pem", "-----BEGIN PRIVATE KEY-----\nabc123\n"),
     ]);
     let git = |args: &[&str]| {
@@ -922,7 +934,10 @@ async fn credentials_in_a_child_with_its_own_home() {
     completed(&outcome);
     let pushed = ran(&a, "push");
     assert!(pushed.contains("key id-test-contents"), "{pushed}");
-    assert!(pushed.contains("token fake-token-value"), "{pushed}");
+    assert!(
+        pushed.contains("token ***") && !pushed.contains("fake-token-value"),
+        "{pushed}"
+    );
 
     completed(&a.session.run("probe it").await.unwrap().outcome);
     assert_eq!(a.provider.seen_judge_requests().len(), 1);

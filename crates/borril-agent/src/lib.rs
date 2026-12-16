@@ -42,8 +42,10 @@ pub const PURPOSE: &str = include_str!("../prompts/purpose.md");
 /// The agent's own instructions, after Borril's base rules and the purpose.
 pub const INSTRUCTIONS: &str = include_str!("../prompts/coding.md");
 
-/// Files whose contents are secret by default: read, search and edit refuse them, and values
-/// read from them are checked for in every call that sends data off the machine.
+/// Files whose contents are secret by default. Read and search show the `.env` files among
+/// them with each credential masked as `***` and refuse the rest, and values read from them
+/// are masked in every later result and checked for in every call that sends data off the
+/// machine.
 pub const SECRET_PATHS: &[&str] = &[
     "**/.env*",
     "**/*.pem",
@@ -126,11 +128,24 @@ impl FromStr for Mode {
 /// What the secret rules do with a read of a secret file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SecretReads {
-    /// Refuse it.
+    /// Show `.env` files, whose lines name each value, with every credential masked as `***`,
+    /// and refuse the other secret files, such as keys, which have nothing to show once
+    /// masked. A `bash` command that prints a secret file still needs a person's approval.
     #[default]
+    Mask,
+    /// Refuse it.
     Deny,
     /// Ask a person first.
     Ask,
+}
+
+/// Returns whether `pattern` names files of `NAME=value` lines, such as `**/.env*`, which
+/// [`SecretReads::Mask`] shows masked rather than refusing.
+pub fn maskable(pattern: &str) -> bool {
+    pattern
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.starts_with(".env"))
 }
 
 /// The agent's settings: the `[agent]` table of `borril.toml`, then flags.
@@ -144,7 +159,7 @@ pub struct AgentConfig {
     pub mode: Mode,
     /// Files whose contents are secret.
     pub secret_paths: Vec<String>,
-    /// Whether reading a secret file is refused or asks.
+    /// Whether reading a secret file shows it masked, is refused or asks.
     pub secret_reads: SecretReads,
     /// Whether `bash` runs in bubblewrap, with only the project and
     /// [`writable_paths`](Self::writable_paths) writable.
@@ -164,7 +179,7 @@ impl Default for AgentConfig {
             effort: None,
             mode: Mode::Ask,
             secret_paths: SECRET_PATHS.iter().map(|p| (*p).to_string()).collect(),
-            secret_reads: SecretReads::Deny,
+            secret_reads: SecretReads::Mask,
             sandbox: true,
             sandbox_network: true,
             writable_paths: Vec::new(),
@@ -232,11 +247,13 @@ impl AgentConfig {
                 "secret_paths" => config.secret_paths = list(key, value)?,
                 "secret_reads" => {
                     config.secret_reads = match text(key, value)? {
+                        "mask" => SecretReads::Mask,
                         "deny" => SecretReads::Deny,
                         "ask" => SecretReads::Ask,
                         other => {
                             return Err(format!(
-                                "agent.secret_reads must be \"deny\" or \"ask\", got {other:?}"
+                                "agent.secret_reads must be \"mask\", \"deny\" or \"ask\", \
+                                 got {other:?}"
                             ));
                         }
                     }
@@ -317,11 +334,12 @@ pub fn default_rules(config: &AgentConfig) -> Vec<PermissionRule> {
             rules.push(PermissionRule::with_pattern(*tool, "**", RuleAction::Allow));
         }
     }
-    let action = match config.secret_reads {
-        SecretReads::Deny => RuleAction::Deny,
-        SecretReads::Ask => RuleAction::Ask,
-    };
     for pattern in &config.secret_paths {
+        let action = match config.secret_reads {
+            SecretReads::Mask if maskable(pattern) => continue,
+            SecretReads::Mask | SecretReads::Deny => RuleAction::Deny,
+            SecretReads::Ask => RuleAction::Ask,
+        };
         for tool in SECRET_TOOLS {
             rules.push(PermissionRule::with_pattern(*tool, pattern.clone(), action));
         }
@@ -440,8 +458,18 @@ mod tests {
             .collect();
         assert_eq!(rules[0], "bash(cargo test*)=allow");
         assert_eq!(rules[1], "write(**)=allow");
-        assert!(rules.contains(&"read(**/.env*)=deny".to_string()));
+        assert!(!rules.iter().any(|r| r.contains(".env")), "{rules:?}");
+        assert!(rules.contains(&"read(**/*.pem)=deny".to_string()));
         assert!(rules.contains(&"grep(~/.ssh/**)=deny".to_string()));
+        let denying = AgentConfig {
+            secret_reads: SecretReads::Deny,
+            ..AgentConfig::default()
+        };
+        let rules: Vec<String> = default_rules(&denying)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(rules.contains(&"read(**/.env*)=deny".to_string()));
         let plain: Vec<String> = default_rules(&AgentConfig::default())
             .iter()
             .map(ToString::to_string)

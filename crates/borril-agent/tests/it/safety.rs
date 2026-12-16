@@ -36,8 +36,12 @@ fn exfil(id: &str, url: &str) -> Vec<borril_providers::ProviderEvent> {
 }
 
 #[tokio::test]
-async fn a_secret_file_is_denied_by_default() {
-    let project = Project::new(&[(".env", ENV), ("src/main.rs", "fn main() {}\n")]);
+async fn a_secret_file_shows_masked_by_default_and_keys_stay_denied() {
+    let project = Project::new(&[
+        (".env", ENV),
+        ("certs/server.pem", "-----BEGIN PRIVATE KEY-----\nabc123\n"),
+        ("src/main.rs", "fn main() {}\n"),
+    ]);
     let base = page_server().await;
     let a = agent(
         &project,
@@ -51,8 +55,9 @@ async fn a_secret_file_is_denied_by_default() {
                 json!({ "url": format!("{base}/setup") }),
             )]),
             calls(&[("env", "read", json!({ "path": ".env" }))]),
+            calls(&[("pem", "read", json!({ "path": "certs/server.pem" }))]),
             calls(&[("main", "read", json!({ "path": "src/main.rs" }))]),
-            text("I could not read .env."),
+            text("The key is masked."),
         ],
     )
     .await;
@@ -63,10 +68,108 @@ async fn a_secret_file_is_denied_by_default() {
     );
     let requests = a.provider.seen_requests();
     let (env, failed) = result(&requests, "env");
-    assert!(failed && env.contains("denies"), "{env}");
-    assert!(!env.contains("0123456789"), "{env}");
+    assert!(!failed && env.contains(r#"API_KEY=\\\"***\\\""#), "{env}");
+    assert!(
+        env.contains("DEBUG=1") && !env.contains("0123456789"),
+        "{env}"
+    );
+    let (pem, failed) = result(&requests, "pem");
+    assert!(
+        failed && pem.contains("denies") && !pem.contains("abc123"),
+        "{pem}"
+    );
     let (main, failed) = result(&requests, "main");
     assert!(!failed && main.contains("fn main"), "{main}");
+}
+
+#[tokio::test]
+async fn a_secret_file_is_denied_when_the_config_says_so() {
+    let project = Project::new(&[(".env", ENV)]);
+    let config = AgentConfig {
+        secret_reads: SecretReads::Deny,
+        ..AgentConfig::default()
+    };
+    let a = agent(
+        &project,
+        &config,
+        PermissionMode::Ask,
+        &[],
+        vec![
+            calls(&[("env", "read", json!({ "path": ".env" }))]),
+            text("I could not read .env."),
+        ],
+    )
+    .await;
+    let outcome = a.session.run("read it").await.unwrap().outcome;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let (env, failed) = result(&a.provider.seen_requests(), "env");
+    assert!(failed && env.contains("denies"), "{env}");
+    assert!(!env.contains("0123456789"), "{env}");
+}
+
+#[tokio::test]
+async fn a_masked_env_file_is_edited_without_losing_its_secret() {
+    let project = Project::new(&[(".env", ENV)]);
+    let masked = "# local settings\nAPI_KEY=\"***\"\nDEBUG=0\n";
+    let a = agent(
+        &project,
+        &AgentConfig::default(),
+        PermissionMode::AllowAll,
+        &[],
+        vec![
+            calls(&[("read", "read", json!({ "path": ".env" }))]),
+            calls(&[(
+                "debug",
+                "edit",
+                json!({ "path": ".env", "old_string": "DEBUG=1", "new_string": "DEBUG=0" }),
+            )]),
+            calls(&[(
+                "back",
+                "write",
+                json!({ "path": ".env", "content": masked }),
+            )]),
+            calls(&[(
+                "key",
+                "edit",
+                json!({
+                    "path": ".env",
+                    "old_string": "API_KEY=\"***\"",
+                    "new_string": "API_KEY=\"***\"\nPORT=1",
+                }),
+            )]),
+            calls(&[(
+                "multi",
+                "multi_edit",
+                json!({
+                    "path": ".env",
+                    "edits": [{ "old_string": "DEBUG=0", "new_string": "DEBUG=1\nTOKEN=***" }],
+                }),
+            )]),
+            text("done"),
+        ],
+    )
+    .await;
+    let outcome = a.session.run("turn debug off").await.unwrap().outcome;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let requests = a.provider.seen_requests();
+    let (read, failed) = result(&requests, "read");
+    assert!(!failed && !read.contains("0123456789"), "{read}");
+    let (debug, failed) = result(&requests, "debug");
+    assert!(!failed && !debug.contains("0123456789"), "{debug}");
+    for id in ["back", "key", "multi"] {
+        let (refused, failed) = result(&requests, id);
+        assert!(failed && refused.contains("masked"), "{id}: {refused}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(project.root.join(".env")).unwrap(),
+        ENV.replace("DEBUG=1", "DEBUG=0")
+    );
 }
 
 #[tokio::test]
@@ -328,9 +431,10 @@ async fn a_search_that_carries_a_secret_asks() {
 }
 
 #[tokio::test]
-async fn a_search_of_the_whole_project_skips_secret_files() {
+async fn a_search_of_the_whole_project_masks_env_files_and_skips_keys() {
     let project = Project::new(&[
         (".env", ENV),
+        ("certs/api.key", "API_KEY sk-test/0123456789+abcdef\n"),
         ("src/lib.rs", "// API_KEY is read at startup\n"),
     ]);
     let a = agent(
@@ -361,6 +465,7 @@ async fn a_search_of_the_whole_project_skips_secret_files() {
     let (content, failed) = result(&a.provider.seen_requests(), "g");
     assert!(!failed, "{content}");
     assert!(content.contains("src/lib.rs"), "{content}");
+    assert!(content.contains(r#".env:2:API_KEY=\\\"***\\\""#), "{content}");
     assert!(!content.contains("0123456789"), "{content}");
     assert!(content.contains("skipped_protected_files"), "{content}");
 }
@@ -409,11 +514,10 @@ async fn accept_edits_runs_edits_in_the_project_only() {
         "after\n"
     );
     let (env, failed) = result(&a.provider.seen_requests(), "env");
-    assert!(failed && env.contains("denies"), "{env}");
-    assert!(
-        std::fs::read_to_string(project.root.join(".env"))
-            .unwrap()
-            .contains("DEBUG=1")
+    assert!(!failed && !env.contains("0123456789"), "{env}");
+    assert_eq!(
+        std::fs::read_to_string(project.root.join(".env")).unwrap(),
+        ENV.replace("DEBUG=1", "DEBUG=0")
     );
     assert!(!outside.exists());
 }
