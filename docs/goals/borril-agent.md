@@ -39,26 +39,26 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
 1. **Model and effort switching.** The model is fixed by the agent definition, and `/model` only reports it.
    - An instance can switch model and reasoning effort mid-conversation; the choice persists and survives restarts.
    - The context budget is recomputed for the new model, and the cache cost of the switch is visible to the host.
-2. **Tool details for the UI.** `ToolOutput::details` is set by tools and then dropped.
-   - Details travel on `ToolCallFinished` and the wire, and are stored with the history entry, so diffs and structured results survive a reload.
-   - They are never sent to the model.
-3. **File checkpoints.** Undo rewinds the conversation but leaves file edits.
+2. **File checkpoints.** Undo rewinds the conversation but leaves file edits.
    - The working tree is snapshotted per turn without touching the user's git history, and undo, redo and edit restore files to match the conversation.
    - Plugins learn about head moves through a hook, so the coding plugin owns its snapshots.
-4. **Web and MCP.**
+3. **Web and MCP.**
    - A web fetch tool turns pages into text marked as untrusted. Web search uses provider-native search where the model has it, with a pluggable backend otherwise.
    - MCP gains the streamable HTTP transport and loading from `borril.toml`.
    - The daemon's MCP mounts, which are stored and validated but never connected, are either wired up or removed.
-5. **Events a rich client needs.** Tool-call arguments stream as they are generated. Tool progress, per-call usage and cost, compaction and provider retries reach the wire as well as the in-process event stream.
-6. **Built-in prompts: the environment.** The layered prompt has a place for project instructions and the environment; these fill it.
+4. **Events a rich client needs, whatever started the work.** Live events reach attached clients for every turn and every compaction, not only for turns a wire client dispatched.
+   - Idle, background and manual compaction, and scheduled and proactive turns, are relayed too.
+   - Progress that a wire host's tool reports with its heartbeat becomes tool progress.
+   - An in-process session can subscribe to its events outside a turn.
+5. **Built-in prompts: the environment.** The layered prompt has a place for project instructions and the environment; these fill it.
    - The coding plugin loads `AGENTS.md` and `CLAUDE.md` as project instructions.
    - Its environment block adds the working directory, OS and git state, placed for the prompt cache.
    - An agent with time stamps off, and a subagent working from an unstamped brief, gets the date and time zone once per epoch, frozen so the prompt cache holds.
-7. **One agent, many terminals.**
+6. **One agent, many terminals.**
    - A coding agent's database lives with the project, giving one conversation per user per project.
    - A second terminal, or the terminal and a running app, can attach to the process that holds the database instead of failing on its lock. Roles are defined for who answers approvals.
    - This reverses the rule that the host is the daemon's only peer, so design.md records the new rule and why.
-8. **Plan mode and the terminal UI.**
+7. **Plan mode and the terminal UI.**
    - A read-only plan mode lets the agent read and propose without changing anything.
    - The UI gains:
      - Markdown and syntax highlighting;

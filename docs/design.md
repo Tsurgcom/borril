@@ -332,6 +332,24 @@ Non-Rust hosts talk to `borrild` over length-prefixed JSON-RPC on stdio or a pri
 
 The runtime is written once in Rust. Re-implementing it per language would multiply bugs, while a single protocol keeps the behaviour identical everywhere. Stdio and owner-only sockets need no ports and no authentication, because the host is the only peer.
 
+## Tool details are display data the model never sees
+
+A tool can attach details to its result for user interfaces: a diff, a file and line range, a command's exit code and duration, or a note that output was cut. The four kinds have a small typed vocabulary that every interface understands, and anything else is free JSON for the host's own interface. Details travel on the finished-tool event in process and on the wire, and are stored in the metadata of the result's history entry, so history, export and a reloaded interface get them back. They never reach a model request, a compaction summary or the guardrails, and they go through the same secret redaction as content. Details are capped at 64 KiB serialized. Over the cap they are kept whole as a turn artifact and replaced by one `truncated` detail with the original size and the artifact's id; the kernel enforces the same cap without the artifact as a backstop.
+
+A coding agent's interface needs the diff an edit made, but the model only needs to read that the edit succeeded, and sending both would spend context on a rendering. Storing details with the entry instead of only on the live event lets an interface that attaches later, or restarts, show the same transcript. A fixed vocabulary lets any client render common results without knowing the tool, while free JSON keeps tools from being limited to it. The cap keeps one result from bloating every history read and wire frame; spilling to an artifact keeps the full value for an interface that asks.
+
+## Tool arguments stream as display data
+
+While the model writes a tool call, its argument text is relayed piece by piece with the call's id and tool name, and the complete arguments still arrive when the call starts. The pieces are never parsed, validated or run, are relayed only for live-text streams, carry the stream generation so a reset drops them, and get only best-effort redaction, since a secret can span two pieces.
+
+A long file write otherwise shows nothing until it is complete. Parsing partial JSON would make execution depend on a best-effort stream; the call only ever runs with the arguments the provider finished.
+
+## Live events are ephemeral; outcomes replay
+
+Tool progress, argument pieces, per-call usage and context, compaction start, end and failure, and provider retries reach wire clients as notifications as well as in-process subscribers. Only turn endings, suspensions, undo and redo, and failed proactive checks are stored in the event log, so only they replay after a reconnect or through `events_since`. Argument pieces and progress may be dropped under back-pressure, with a gap notice for argument pieces; usage, retries and compaction are never dropped. The new notifications go only to clients that negotiate protocol 0.7 or later, so older clients see nothing new.
+
+Storing every progress tick and usage figure would multiply writes per step for data that is stale a moment later; a reconnecting client gets the current state instead from inspection, which reports context use, and from the turn ending, which reports the turn's usage and cost. Usage is computed with the model that served the call, so a fallback call is priced correctly. Gating on the protocol version keeps an older SDK from surfacing unknown events to its users.
+
 ## The CLI runs agents defined in code
 
 `borril run` and `borril repl` use the `Agent` a Python file defines. The only other format is a small JSON file for agents with no code: a name, a model, a purpose, instructions, skill directories and built-in plugins, and no tools. `run` maps each turn outcome to a fixed exit status, and the same file, user and database name the same durable instance on every run. `borril doctor` reads the model catalog the linked runtime loads, names credential variables without their values and replaces any secret value that appears in its report, in text and with `--json`.
