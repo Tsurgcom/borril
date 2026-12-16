@@ -8,6 +8,7 @@ pub mod limit;
 pub mod permissions;
 pub mod rewind;
 pub mod rules;
+pub mod secrets;
 pub mod shell;
 pub mod state;
 pub mod step;
@@ -51,6 +52,10 @@ pub use rewind::{HeadMoveRefusal, HeadMoveReport, UndoneSideEffect};
 pub use rules::{
     PermissionRule, RuleAction, RuleScope, RuleSubject, RuleVerdict, ScopedRule, evaluate_rules,
     glob_match, outside_root_asks, split_command, suggest_rule, url_host,
+};
+pub use secrets::{
+    MASK, is_secret, mask_secret_file, mask_text, mask_value, secret_file_values, secret_name,
+    secret_part, secret_span,
 };
 pub use shell::{ShellClass, ShellPolicy, classify_shell};
 pub use state::{
