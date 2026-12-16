@@ -467,3 +467,148 @@ async fn a_subagent_spawned_in_plan_mode_runs_in_plan_mode() {
     assert!(helper.last().unwrap().contains(PLAN_MODE_REFUSAL));
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn approving_a_plan_kind_outside_plan_mode_leaves_the_mode_alone() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![call("h1", "host_plan", json!({})), say("done")],
+    ));
+    let host_plan = tool_fn("host_plan", |_: Value, cx: ToolCx| async move {
+        if cx.approved {
+            return Ok::<_, ToolError>("shifted".to_string());
+        }
+        Err(ToolError::suspend(PendingInteraction {
+            interaction_id: "host_plan_1".into(),
+            kind: PLAN_APPROVAL_KIND.into(),
+            prompt: "Shift the schedule?".into(),
+            payload: json!({}),
+            on_steer: borril_kernel::OnSteerPolicy::Keep,
+        }))
+    })
+    .mutating();
+    let rt = runtime(
+        None,
+        provider,
+        AgentDef::new("host").model("mock/m1").with_tool(host_plan),
+    )
+    .await;
+    rt.set_template_permission_mode("host", PermissionMode::AllowAll)
+        .unwrap();
+    let session = rt.session("host", "alice");
+    session
+        .set_permission_mode(Some(PermissionMode::Ask))
+        .await
+        .unwrap();
+    let asked = session.run("shift").await.unwrap();
+    let TurnOutcome::Suspended { interaction, .. } = asked.outcome else {
+        panic!("expected the host tool to ask");
+    };
+    let id = interaction.interaction_id.clone();
+    assert!(
+        session
+            .approve_plan(&id, Some(PermissionMode::AllowAll))
+            .await
+            .is_err(),
+        "approve_plan needs plan mode"
+    );
+    let done = session
+        .approve(&id)
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    assert_eq!(done.text, "done");
+    assert_eq!(
+        session.permission_mode().await.unwrap(),
+        PermissionMode::Ask
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_write_asked_before_plan_mode_is_refused_when_approved_in_it() {
+    let writes: Log = Arc::default();
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![call("w1", "write_note", json!({"text": "x"})), say("done")],
+    ));
+    let agent = AgentDef::new("planner")
+        .model("mock/m1")
+        .with_tool(write_note(writes.clone()).permission(Permission::Ask));
+    let rt = runtime(None, provider.clone(), agent).await;
+    let session = rt.session("planner", "alice");
+    session
+        .set_permission_mode(Some(PermissionMode::Ask))
+        .await
+        .unwrap();
+    let asked = suspended(&session.run("write").await.unwrap());
+    session
+        .set_permission_mode(Some(PermissionMode::Plan))
+        .await
+        .unwrap();
+    let done = session
+        .approve(&asked.interaction_id)
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    assert_eq!(done.text, "done");
+    assert!(writes.lock().unwrap().is_empty());
+    assert!(seen(&provider).contains(PLAN_MODE_REFUSAL));
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_plan_notices_hold_across_compaction_and_undo() {
+    let writes: Log = Arc::default();
+    let summary = format!("<summary>{}</summary>", "The user wants a plan. ".repeat(4));
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            say("one"),
+            say("two"),
+            say("three"),
+            say(&summary),
+            say("after compaction"),
+            say("plan off"),
+            say("after undo"),
+        ],
+    ));
+    let agent = planner(&writes).budget_policy(borril_kernel::BudgetPolicy {
+        compact_keep_recent_tokens: 1,
+        ..Default::default()
+    });
+    let rt = runtime(None, provider.clone(), agent).await;
+    let session = rt.session("planner", "alice");
+    session
+        .set_permission_mode(Some(PermissionMode::Plan))
+        .await
+        .unwrap();
+    for text in ["a", "b", "c"] {
+        session.run(text).await.unwrap();
+    }
+    session.compact(None).await.unwrap();
+    session.run("d").await.unwrap();
+    let after = seen(&provider);
+    assert!(after.contains("The user wants a plan"), "{after}");
+    assert_eq!(count(&after, PLAN_MODE_ON_NOTICE), 1, "{after}");
+
+    session.set_permission_mode(None).await.unwrap();
+    session.run("e").await.unwrap();
+    let off = seen(&provider);
+    assert_eq!(count(&off, PLAN_MODE_OFF_NOTICE), 1, "{off}");
+
+    session
+        .set_permission_mode(Some(PermissionMode::Plan))
+        .await
+        .unwrap();
+    session.undo(1).await.unwrap();
+    session.run("f").await.unwrap();
+    let undone = seen(&provider);
+    assert_eq!(count(&undone, PLAN_MODE_OFF_NOTICE), 0, "{undone}");
+    assert_eq!(count(&undone, PLAN_MODE_ON_NOTICE), 1, "{undone}");
+    rt.shutdown().await;
+}

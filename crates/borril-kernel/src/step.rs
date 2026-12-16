@@ -920,8 +920,10 @@ fn drain_steers_into_frame(state: &mut InstanceState, turn_id: &str) -> Vec<Fram
     entries
 }
 
+/// The notice the model reads before its next call once plan mode is on.
 pub const PLAN_MODE_ON_NOTICE: &str = "Plan mode is on. You can read, search and run commands that change nothing, but calls that would change files or other state are refused. Investigate, then write a plan of the changes you would make. When it is ready, present it with propose_plan if you have that tool, or else in your answer. Only a person can end plan mode.";
 
+/// The notice the model reads before its next call once plan mode is off again.
 pub const PLAN_MODE_OFF_NOTICE: &str = "Plan mode is off. Calls that change files and other state run again under the usual permissions.";
 
 fn plan_mode_notice(state: &mut InstanceState, turn_id: &str) -> Option<FrameEntry> {

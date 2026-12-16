@@ -113,6 +113,7 @@ pub enum Decision {
     PlanRefused,
 }
 
+/// The error result of a call plan mode refuses because it could change something.
 pub const PLAN_MODE_REFUSAL: &str = "Not run: plan mode is on, and this call could change files or other state. Describe the change in your plan instead.";
 
 impl Decision {

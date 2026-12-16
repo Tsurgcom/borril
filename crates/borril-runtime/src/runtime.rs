@@ -3086,8 +3086,8 @@ impl BorrilRuntime {
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError::InvalidResume`] when the session is not waiting on that plan
-    /// approval, [`RuntimeError::Validation`] when `mode` is plan, or `allow_all` in
+    /// Returns [`RuntimeError::InvalidResume`] when the session is not in plan mode or not
+    /// waiting on that plan approval, [`RuntimeError::Validation`] when `mode` is plan, or `allow_all` in
     /// production without confirmation, and the errors of
     /// [`set_permission_mode`](Self::set_permission_mode).
     pub async fn approve_plan(
@@ -3120,7 +3120,8 @@ impl BorrilRuntime {
         let Some(interaction) = info.suspended_interaction.as_ref() else {
             return Ok(());
         };
-        let plan_approval = interaction.kind == crate::plan::PLAN_APPROVAL_KIND;
+        let plan_approval = interaction.kind == crate::plan::PLAN_APPROVAL_KIND
+            && self.permission_mode(instance_id).await? == PermissionMode::Plan;
         if plan_exit.is_some() && !plan_approval {
             return Err(RuntimeError::InvalidResume {
                 instance_id: instance_id.canonical(),
