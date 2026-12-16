@@ -7,6 +7,7 @@ use borril_cli::cli::{
 use borril_cli::history;
 use borril_cli::host::{PythonHost, PythonTarget, attach, check_python_sdk, find_python};
 use borril_cli::identity::{self, Who, login_name};
+use borril_cli::jsonl::{self, Output};
 use borril_cli::link::{Backend, Opened, check_attached, open_or_attach, terminal_label};
 use borril_cli::sanitize::{clean, clean_line, truncate};
 use borril_cli::status::{dollars, tokens};
@@ -35,6 +36,23 @@ fn usage_error(message: &str) -> ExitCode {
     ExitCode::from(EXIT_USAGE)
 }
 
+fn turn_error(output: Output, message: &str) -> ExitCode {
+    if output == Output::Jsonl {
+        let _ = jsonl::write_line(&mut std::io::stdout(), &jsonl::error_line(message));
+    }
+    usage_error(message)
+}
+
+fn output_of(turn: &TurnArgs) -> Output {
+    if turn.jsonl {
+        Output::Jsonl
+    } else if turn.json {
+        Output::Json
+    } else {
+        Output::Text
+    }
+}
+
 struct Display {
     reasoning: bool,
     tools: bool,
@@ -56,7 +74,7 @@ enum Reply {
 
 struct OneTurn {
     message: Option<String>,
-    json: bool,
+    output: Output,
     usage: bool,
     reply: Option<Reply>,
     display: Display,
@@ -128,7 +146,7 @@ impl OneTurn {
         };
         Ok(Self {
             message,
-            json: turn.json,
+            output: output_of(turn),
             usage: turn.usage,
             reply,
             display: display.into(),
@@ -607,16 +625,17 @@ async fn sandbox_notice(config: &borril_agent::AgentConfig) -> String {
 }
 
 async fn cmd_agent(args: CodingArgs) -> ExitCode {
+    let output = output_of(&args.turn);
     let who = match who_of(&args.who) {
         Ok(w) => w,
-        Err(e) => return usage_error(&e),
+        Err(e) => return turn_error(output, &e),
     };
     let target = match coding_target(&args) {
         Ok(t) => t,
-        Err(e) => return usage_error(&e),
+        Err(e) => return turn_error(output, &e),
     };
     let one_turn = args.message.is_some()
-        || args.turn.json
+        || output != Output::Text
         || args.turn.approve
         || args.turn.reject.is_some()
         || !args.turn.answer.is_empty()
@@ -626,7 +645,7 @@ async fn cmd_agent(args: CodingArgs) -> ExitCode {
     if one_turn {
         let turn = match OneTurn::new(args.message, &args.turn, &args.display) {
             Ok(turn) => turn,
-            Err(e) => return usage_error(&e),
+            Err(e) => return turn_error(output, &e),
         };
         return run_target(target, who, turn).await;
     }
@@ -655,16 +674,17 @@ async fn cmd_agent(args: CodingArgs) -> ExitCode {
 }
 
 async fn cmd_chat(args: ChatArgs) -> ExitCode {
+    let output = output_of(&args.turn);
     let who = match who_of(&args.who) {
         Ok(w) => w,
-        Err(e) => return usage_error(&e),
+        Err(e) => return turn_error(output, &e),
     };
     let target = match chat_target(&args) {
         Ok(t) => t,
-        Err(e) => return usage_error(&e),
+        Err(e) => return turn_error(output, &e),
     };
     let one_turn = args.message.is_some()
-        || args.turn.json
+        || output != Output::Text
         || args.turn.approve
         || args.turn.reject.is_some()
         || !args.turn.answer.is_empty()
@@ -674,7 +694,7 @@ async fn cmd_chat(args: ChatArgs) -> ExitCode {
     if one_turn {
         let turn = match OneTurn::new(args.message, &args.turn, &args.display) {
             Ok(turn) => turn,
-            Err(e) => return usage_error(&e),
+            Err(e) => return turn_error(output, &e),
         };
         return run_target(target, who, turn).await;
     }
@@ -974,7 +994,8 @@ async fn turn(
             .await
             .map_err(|e| e.to_string())?,
     };
-    let show = !opts.json;
+    let show = opts.output == Output::Text;
+    let lines = opts.output == Output::Jsonl;
     let reasoning = show && opts.display.reasoning;
     let tools = show && opts.display.tools;
     let mut out = std::io::stdout();
@@ -1006,6 +1027,7 @@ async fn turn(
             }
         };
         let Some(event) = event else { break };
+        let line = lines.then(|| event.clone());
         match event {
             AgentEvent::MessageStart { .. } => {
                 text.clear();
@@ -1045,6 +1067,9 @@ async fn turn(
             AgentEvent::Suspended { interaction, .. } => outcome = Some(Err(interaction)),
             AgentEvent::TurnFinished { outcome: o, .. } => outcome = Some(Ok(o)),
             _ => {}
+        }
+        if let Some(line) = line.and_then(jsonl::event_line) {
+            let _ = jsonl::write_line(&mut out, &line);
         }
     }
     watcher.abort();
@@ -1091,13 +1116,14 @@ async fn turn(
 }
 
 async fn cmd_run(args: RunArgs) -> ExitCode {
+    let output = output_of(&args.turn);
     let who = match who_of(&args.who) {
         Ok(w) => w,
-        Err(e) => return usage_error(&e),
+        Err(e) => return turn_error(output, &e),
     };
     let turn = match OneTurn::new(args.message, &args.turn, &args.display) {
         Ok(turn) => turn,
-        Err(e) => return usage_error(&e),
+        Err(e) => return turn_error(output, &e),
     };
     match target(&args.file, &args.agent, &who, args.who.temp) {
         Ok((t, fresh)) => {
@@ -1105,31 +1131,41 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
             creation_hint(fresh, &args.file);
             code
         }
-        Err(e) => usage_error(&e),
+        Err(e) => turn_error(output, &e),
     }
 }
 
 async fn run_target(target: Target, who: Who, opts: OneTurn) -> ExitCode {
+    let output = opts.output;
     if !who.writable {
-        return usage_error(&who.refusal());
+        return turn_error(output, &who.refusal());
     }
     if let Target::Python(t) = &target
         && let Err(e) = check_python_sdk(&t.python).await
     {
-        return usage_error(&e);
+        return turn_error(output, &e);
     }
-    let json_out = opts.json;
     let (started, link) = match start(target, who, false).await {
         Ok(v) => v,
-        Err(e) => return usage_error(&e),
+        Err(e) => return turn_error(output, &e),
     };
     let result = match wait_ready(link).await {
         Ok((ready, link)) => {
             let key = ready.who.user.clone();
             let Backend::Local(runtime) = ready.backend.clone() else {
                 started.stop().await;
-                return usage_error("borril run can't attach to another process yet");
+                return turn_error(output, "borril run can't attach to another process yet");
             };
+            if output == Output::Jsonl {
+                let model = runtime
+                    .template_primary_model(&ready.template_id)
+                    .await
+                    .map(|(provider, model)| format!("{provider}/{model}"));
+                let _ = jsonl::write_line(
+                    &mut std::io::stdout(),
+                    &jsonl::start_line(&ready.template_id, &key, model.as_deref()),
+                );
+            }
             let forward = tokio::spawn(async move {
                 let mut output = link.output;
                 while let Some(line) = output.recv().await {
@@ -1145,12 +1181,16 @@ async fn run_target(target: Target, who: Who, opts: OneTurn) -> ExitCode {
     started.stop().await;
     match result {
         Ok((code, report)) => {
-            if json_out {
-                println!("{report}");
+            match output {
+                Output::Json => println!("{report}"),
+                Output::Jsonl => {
+                    let _ = jsonl::write_line(&mut std::io::stdout(), &jsonl::result_line(&report));
+                }
+                Output::Text => {}
             }
             ExitCode::from(code)
         }
-        Err(e) => usage_error(&e),
+        Err(e) => turn_error(output, &e),
     }
 }
 

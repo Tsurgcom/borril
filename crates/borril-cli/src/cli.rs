@@ -259,6 +259,29 @@ pub struct TurnArgs {
     /// Print the result as one JSON object
     #[arg(long)]
     pub json: bool,
+    /// Stream the turn as JSON lines
+    #[arg(
+        long,
+        conflicts_with = "json",
+        long_help = "Stream the turn as JSON lines: stdout holds only JSON objects, one per \
+            line, each flushed as it is written.\n\n\
+            The first line is {\"type\":\"start\"} with agent, user, model, \
+            protocol_version and borril_version. Each event follows as \
+            {\"type\":\"event\",\"event\":{...}}, where event is exactly what the daemon's \
+            agent.event notification carries: the same events, with the same redaction \
+            and cleaning; message_delta events stream the reply as it arrives. The last \
+            line is {\"type\":\"result\"} with every field of the --json report. A turn that \
+            waits for approval ends on a result whose status is \"suspended\", and borril \
+            exits 3 as with --json. A run that fails before its turn prints \
+            {\"type\":\"error\",\"message\":...} instead, with the usual exit status.\n\n\
+            Example:\n\
+            {\"type\":\"start\",\"agent\":\"coder\",\"user\":\"ada\",\"model\":\"anthropic/claude-sonnet-4-5\",\"protocol_version\":\"0.14\",\"borril_version\":\"0.2.0\"}\n\
+            {\"type\":\"event\",\"event\":{\"type\":\"turn_started\",\"turn_id\":\"t1\",\"port_id\":\"chat\"}}\n\
+            {\"type\":\"event\",\"event\":{\"type\":\"message_delta\",\"turn_id\":\"t1\",\"item_id\":\"m1\",\"stream_gen\":0,\"delta\":\"Hel\"}}\n\
+            {\"type\":\"event\",\"event\":{\"type\":\"tool_call_started\",\"turn_id\":\"t1\",\"item_id\":\"tool_c1\",\"call_id\":\"c1\",\"tool_name\":\"read\",\"args\":{\"path\":\"a.txt\"}}}\n\
+            {\"type\":\"result\",\"user\":\"ada\",\"instance_id\":\"coder:ada\",\"template_id\":\"coder\",\"turn_id\":\"t1\",\"cost_usd\":0.01,\"status\":\"completed\",\"text\":\"Hello\",\"output\":null,\"usage\":{...}}"
+    )]
+    pub jsonl: bool,
     /// Approve the agent's suspended tool call instead of sending a message
     #[arg(long, conflicts_with_all = ["reject", "message"])]
     pub approve: bool,

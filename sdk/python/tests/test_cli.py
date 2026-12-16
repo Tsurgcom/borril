@@ -375,6 +375,80 @@ class TestRun(unittest.TestCase):
         self.assertTrue(reply["code"])
         self.assertIn("turn failed", result.stderr)
 
+    def _lines(self, result: subprocess.CompletedProcess[str]) -> list:
+        self.assertTrue(result.stdout.endswith("\n"), result.stdout)
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    def test_jsonl_streams_events_and_ends_on_the_json_report(self) -> None:
+        def run(db: str, *flags: str) -> subprocess.CompletedProcess[str]:
+            mock = self._mock([_anthropic_text("Paris.")])
+            return self._run(
+                mock, "-m", "Best city?", "--user", "s1", "--write", "--db", db, *flags
+            )
+
+        streamed = run(self.db, "--jsonl")
+        self.assertEqual(streamed.returncode, 0, streamed.stderr)
+        lines = self._lines(streamed)
+        start, events, result = lines[0], lines[1:-1], lines[-1]
+        self.assertEqual(start["type"], "start")
+        self.assertEqual(start["agent"], "notes_agent_agent")
+        self.assertEqual(start["user"], "s1")
+        self.assertTrue(start["model"])
+        self.assertTrue(start["protocol_version"])
+        self.assertTrue(start["borril_version"])
+        self.assertTrue(events)
+        self.assertTrue(all(e["type"] == "event" for e in events))
+        kinds = [e["event"]["type"] for e in events]
+        self.assertIn("message_delta", kinds)
+        self.assertLess(kinds.index("message_delta"), kinds.index("turn_finished"))
+        self.assertEqual(result["type"], "result")
+
+        reported = run(str(self.dir / "other.db"), "--json")
+        self.assertEqual(reported.returncode, 0, reported.stderr)
+        report = json.loads(reported.stdout)
+        del result["type"]
+        self.assertEqual(set(result), set(report))
+        for varying in ("turn_id",):
+            self.assertTrue(result.pop(varying))
+            report.pop(varying)
+        self.assertEqual(result, report)
+
+        both = self._run(None, "-m", "hi", "--json", "--jsonl")
+        self.assertEqual(both.returncode, 2)
+        self.assertIn("cannot be used with", both.stderr)
+
+    def test_jsonl_ends_a_paused_turn_on_a_suspended_result(self) -> None:
+        mock = self._mock(
+            [_anthropic_tool_use("toolu_c1", "delete_note", {"title": "taxes"})]
+        )
+        result = self._run(
+            mock,
+            "-m",
+            "delete taxes",
+            "--user",
+            "s",
+            "--write",
+            "--db",
+            self.db,
+            "--jsonl",
+        )
+        self.assertEqual(result.returncode, 3, result.stderr)
+        lines = self._lines(result)
+        self.assertEqual(lines[0]["type"], "start")
+        last = lines[-1]
+        self.assertEqual(last["type"], "result")
+        self.assertEqual(last["status"], "suspended")
+        self.assertEqual(last["kind"], "tool_approval")
+        self.assertEqual(last["payload"]["tool_name"], "delete_note")
+        self.assertIn("suspended", [e["event"]["type"] for e in lines[1:-1]])
+
+    def test_jsonl_reports_an_error_before_the_turn_as_a_line(self) -> None:
+        refused = self._run(None, "-m", "hi", "--user", "bob", "--jsonl", USER="ada")
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        (line,) = self._lines(refused)
+        self.assertEqual(line["type"], "error")
+        self.assertIn("pass --write", line["message"])
+
     def test_suspended_turn_exits_three_until_resolved(self) -> None:
         mock = self._mock(
             [
