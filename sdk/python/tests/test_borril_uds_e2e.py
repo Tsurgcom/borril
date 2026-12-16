@@ -276,8 +276,9 @@ class TestBorrilPythonSdkE2E(unittest.IsolatedAsyncioTestCase):
                     first_req["tools"][0]["input_schema"]["required"],
                     ["expression", "expected"],
                 )
-                self.assertIn("cache_control", first_req["tools"][0])
-                self.assertIn("cache_control", first_req["system"][-1])
+                self.assertNotIn("cache_control", first_req["tools"][0])
+                for block in first_req["system"]:
+                    self.assertIn("cache_control", block)
 
                 async with BorrilClient(
                     socket=str(sock), host_id="cli-obs", role="observer"
