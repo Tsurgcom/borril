@@ -1,3 +1,5 @@
+use borril_agent::extensions::{Extensions, rules_with_project, user_config_dir, user_config_file};
+use borril_agent::hooks::{HookNotices, HookTrust, ShellHooks, hooks_digest};
 use borril_cli::agent_file;
 use borril_cli::agents;
 use borril_cli::cli::{
@@ -23,6 +25,8 @@ use serde_json::{Value, json};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
 
 const EXIT_COMPLETED: u8 = 0;
@@ -174,8 +178,45 @@ struct Coding {
     root: PathBuf,
     db: String,
     config: borril_agent::AgentConfig,
+    config_path: Option<PathBuf>,
     model: String,
     plan: bool,
+    extensions: Arc<Extensions>,
+    hooks: ProjectHooks,
+}
+
+#[derive(Clone)]
+struct ProjectHooks {
+    trusted: Arc<AtomicBool>,
+    store: Option<HookTrust>,
+    digest: String,
+}
+
+impl ProjectHooks {
+    fn new(root: &Path, extensions: &Extensions) -> Self {
+        let digest = hooks_digest(&extensions.project.hooks);
+        let store = trust_store_path(env_var).ok().map(HookTrust::new);
+        let trusted = store.as_ref().is_some_and(|s| s.is_trusted(root, &digest));
+        Self {
+            trusted: Arc::new(AtomicBool::new(trusted)),
+            store,
+            digest,
+        }
+    }
+}
+
+fn data_dir(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    chat_db(var).map(|db| db.parent().map(Path::to_path_buf).unwrap_or_default())
+}
+
+fn trust_store_path(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    data_dir(var).map(|dir| dir.join("trusted-hooks.json"))
+}
+
+fn reserved_commands() -> Vec<String> {
+    let mut names = borril_runtime::builtin_command_names();
+    names.extend(ui::UI_COMMANDS.iter().map(|c| (*c).to_string()));
+    names
 }
 
 const CHAT_MODEL: &str = "anthropic/claude-sonnet-5-5";
@@ -338,20 +379,23 @@ fn target(
     ))
 }
 
-async fn local_runtime(db: Option<String>, coding: bool) -> Result<Launched, String> {
-    open_local(db, coding).await.map_err(|e| e.to_string())
+async fn local_runtime(db: Option<String>, coding: Option<&Coding>) -> Result<Launched, String> {
+    open_local(db, coding.map(|c| c.config_path.clone()))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn open_local(
     db: Option<String>,
-    coding: bool,
+    coding: Option<Option<PathBuf>>,
 ) -> Result<Launched, Box<dyn std::error::Error>> {
     let mut opts = DaemonOptions {
         db: Some(db.unwrap_or_else(|| ":memory:".to_string())),
         ..DaemonOptions::default()
     };
-    if coding {
+    if let Some(config_path) = coding {
         opts.builtin_plugins.sandbox_enabled = false;
+        opts.config_path = config_path;
     }
     launch(opts).await
 }
@@ -389,14 +433,15 @@ async fn own_or_attach(
     template_id: &str,
     who: &Who,
     attach: bool,
-    coding: bool,
+    coding: Option<&Coding>,
 ) -> Result<Result<Launched, (Started, HostLink)>, String> {
     if !attach {
         return local_runtime(Some(db.to_string()), coding).await.map(Ok);
     }
     let label = terminal_label(&who.user);
+    let config_path = coding.map(|c| c.config_path.clone());
     match open_or_attach(db, !who.writable, &label, || {
-        open_local(Some(db.to_string()), coding)
+        open_local(Some(db.to_string()), config_path.clone())
     })
     .await?
     {
@@ -440,7 +485,7 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
                 agent = agent.model(model);
             }
             let template_id = agent.id().to_string();
-            let launched = match own_or_attach(&db, &template_id, &who, attach, false).await? {
+            let launched = match own_or_attach(&db, &template_id, &who, attach, None).await? {
                 Ok(launched) => launched,
                 Err(attached) => return Ok(attached),
             };
@@ -456,21 +501,27 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
                 borril_agent::AGENT_ID,
                 &who,
                 attach,
-                true,
+                Some(&coding),
             )
             .await?
             {
                 Ok(launched) => launched,
                 Err(attached) => return Ok(attached),
             };
-            if let Err(e) = register_coding(&launched, &coding, &who).await {
+            let (notices_tx, notices_rx) = tokio::sync::mpsc::unbounded_channel();
+            let notices: HookNotices = Arc::new(move |line| {
+                let _ = notices_tx.send(line);
+            });
+            if let Err(e) = register_coding(&launched, &coding, &who, notices).await {
                 Started::Local(Box::new(launched), None).stop().await;
                 return Err(e);
             }
-            Ok(owner(launched, borril_agent::AGENT_ID.into(), who))
+            let (started, mut link) = owner(launched, borril_agent::AGENT_ID.into(), who);
+            link.output = notices_rx;
+            Ok((started, link))
         }
         Target::Personal { model, db } => {
-            let launched = match own_or_attach(&db, "chat", &who, attach, false).await? {
+            let launched = match own_or_attach(&db, "chat", &who, attach, None).await? {
                 Ok(launched) => launched,
                 Err(attached) => return Ok(attached),
             };
@@ -499,7 +550,12 @@ fn missing_credentials(launched: &Launched, model: &str) -> Option<String> {
     })
 }
 
-async fn register_coding(launched: &Launched, coding: &Coding, who: &Who) -> Result<(), String> {
+async fn register_coding(
+    launched: &Launched,
+    coding: &Coding,
+    who: &Who,
+    notices: HookNotices,
+) -> Result<(), String> {
     if let Some(e) = missing_credentials(launched, &coding.model) {
         return Err(e);
     }
@@ -517,7 +573,22 @@ async fn register_coding(launched: &Launched, coding: &Coding, who: &Who) -> Res
     let user = file
         .map(|f| f.permission_rules(profile).to_vec())
         .unwrap_or_default();
-    rt.set_developer_permission_rules(borril_agent::developer_rules(&user, &coding.config));
+    rt.set_developer_permission_rules(rules_with_project(
+        &coding.extensions.project,
+        &user,
+        &coding.config,
+    ));
+    if !coding.config.hooks.is_empty() || !coding.extensions.project.hooks.is_empty() {
+        let hooks = ShellHooks::new(
+            &coding.root,
+            coding.config.hooks.clone(),
+            coding.extensions.project.hooks.clone(),
+            coding.hooks.trusted.clone(),
+            notices,
+        );
+        rt.set_hook_timeout(hooks.time_budget());
+        rt.register_hooks(Arc::new(hooks)).await;
+    }
     rt.register_plugin(borril_agent::coding_plugin(
         &coding.root,
         &coding.config,
@@ -531,13 +602,12 @@ async fn register_coding(launched: &Launched, coding: &Coding, who: &Who) -> Res
         .iter()
         .map(|server| format!("mcp-{}", server.name))
         .collect();
-    rt.register_agent(borril_agent::definition(
+    let agent = coding.extensions.apply(borril_agent::definition(
         &coding.config,
         &coding.model,
         &mcp,
-    ))
-    .await
-    .map_err(|e| e.to_string())?;
+    ))?;
+    rt.register_agent(agent).await.map_err(|e| e.to_string())?;
     if coding.plan {
         let id = borril_kernel::InstanceId::new(borril_agent::AGENT_ID, &who.user);
         rt.set_permission_mode(&id, Some(borril_runtime::PermissionMode::Plan))
@@ -547,8 +617,14 @@ async fn register_coding(launched: &Launched, coding: &Coding, who: &Who) -> Res
     Ok(())
 }
 
-fn coding_config(args: &CodingArgs) -> Result<borril_agent::AgentConfig, String> {
-    let file = borril_runtime::ConfigFile::from_env().map_err(|e| e.to_string())?;
+fn coding_config(
+    args: &CodingArgs,
+    path: Option<&Path>,
+) -> Result<borril_agent::AgentConfig, String> {
+    let file = path
+        .map(borril_runtime::ConfigFile::load)
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let mut config = match &file {
         Some(file) => borril_agent::AgentConfig::from_table(&file.agent)
             .map_err(|e| format!("{}: {e}", file.path.display()))?,
@@ -570,7 +646,8 @@ fn coding_config(args: &CodingArgs) -> Result<borril_agent::AgentConfig, String>
 }
 
 fn coding_target(args: &CodingArgs) -> Result<Target, String> {
-    let config = coding_config(args)?;
+    let config_path = user_config_file(env_var);
+    let config = coding_config(args, config_path.as_deref())?;
     let model = config
         .model
         .clone()
@@ -594,12 +671,21 @@ fn coding_target(args: &CodingArgs) -> Result<Target, String> {
         }
         db.to_string_lossy().into_owned()
     };
+    let extensions = Extensions::load(
+        &root,
+        user_config_dir(env_var).as_deref(),
+        &reserved_commands(),
+    )?;
+    let hooks = ProjectHooks::new(&root, &extensions);
     Ok(Target::Coding(Box::new(Coding {
         root,
         db,
         config,
+        config_path,
         model,
         plan: args.plan || args.mode.as_deref() == Some("plan"),
+        extensions: Arc::new(extensions),
+        hooks,
     })))
 }
 
@@ -642,16 +728,20 @@ async fn cmd_agent(args: CodingArgs) -> ExitCode {
         || !args.turn.answer_text.is_empty()
         || !std::io::stdin().is_terminal()
         || !std::io::stdout().is_terminal();
+    let Target::Coding(coding) = &target else {
+        return usage_error("not the coding agent");
+    };
+    let warnings = extension_warnings(coding);
     if one_turn {
+        for line in &warnings {
+            eprintln!("borril: {}", clean_line(line));
+        }
         let turn = match OneTurn::new(args.message, &args.turn, &args.display) {
             Ok(turn) => turn,
             Err(e) => return turn_error(output, &e),
         };
         return run_target(target, who, turn).await;
     }
-    let Target::Coding(coding) = &target else {
-        return usage_error("not the coding agent");
-    };
     let mut owner_only = Vec::new();
     if args.plan || args.mode.is_some() {
         owner_only.push(if args.plan { "--plan" } else { "--mode" });
@@ -659,16 +749,25 @@ async fn cmd_agent(args: CodingArgs) -> ExitCode {
     if args.no_sandbox {
         owner_only.push("--no-sandbox");
     }
+    let mut notices = vec![
+        format!("project {}", clean_line(&coding.root.display().to_string())),
+        sandbox_notice(&coding.config).await,
+    ];
+    let trust = trust_prompt(coding);
+    let shown = if trust.is_some() {
+        &coding.extensions.warnings
+    } else {
+        &warnings
+    };
+    notices.extend(shown.iter().map(|w| format!("⚠ {}", clean_line(w))));
     let banner = Banner {
-        notices: vec![
-            format!("project {}", clean_line(&coding.root.display().to_string())),
-            sandbox_notice(&coding.config).await,
-        ],
+        notices,
         mode_name: Some((
             coding.config.mode.permission_mode(),
             coding.config.mode.name().to_string(),
         )),
         owner_only,
+        trust,
     };
     exit_code(interactive_until_exit(target, who, &args.display, "agent".into(), banner).await)
 }
@@ -708,6 +807,96 @@ struct Banner {
     notices: Vec<String>,
     mode_name: Option<(borril_runtime::PermissionMode, String)>,
     owner_only: Vec<&'static str>,
+    trust: Option<ui::TrustPrompt>,
+}
+
+fn untrusted_hooks(coding: &Coding) -> bool {
+    !coding.extensions.project.hooks.is_empty() && !coding.hooks.trusted.load(Ordering::SeqCst)
+}
+
+fn extension_warnings(coding: &Coding) -> Vec<String> {
+    let mut warnings = coding.extensions.warnings.clone();
+    if untrusted_hooks(coding) {
+        warnings.push(format!(
+            "{} has hooks you have not trusted, so they are skipped; run borril agent in a \
+             terminal to review them",
+            coding
+                .extensions
+                .project
+                .path
+                .as_deref()
+                .unwrap_or(Path::new(".borril/borril.toml"))
+                .display()
+        ));
+    }
+    warnings
+}
+
+fn trust_prompt(coding: &Coding) -> Option<ui::TrustPrompt> {
+    if !untrusted_hooks(coding) {
+        return None;
+    }
+    let store = coding.hooks.store.clone()?;
+    let hooks = &coding.extensions.project.hooks;
+    let mut body = String::from(
+        "This project's `.borril/borril.toml` runs these commands as you, outside the \
+         sandbox, in the project root. A hook can refuse a call or add to its result, but \
+         never approve one.\n\n",
+    );
+    for hook in hooks {
+        let matcher = hook
+            .matcher
+            .as_deref()
+            .map(|m| format!(" on `{m}`"))
+            .unwrap_or_default();
+        body.push_str(&format!(
+            "- {}{matcher}: `{}`\n",
+            hook.event.name(),
+            hook.command.replace('`', "'")
+        ));
+    }
+    let root = coding.root.clone();
+    let digest = coding.hooks.digest.clone();
+    let trusted = coding.hooks.trusted.clone();
+    Some(ui::TrustPrompt {
+        dialog: borril_kernel::Dialog {
+            id: format!("trust_hooks_{}", &digest[..16]),
+            title: format!(
+                "Run this project's {} hook{}?",
+                hooks.len(),
+                if hooks.len() == 1 { "" } else { "s" }
+            ),
+            body,
+            questions: vec![borril_kernel::DialogQuestion {
+                id: "trust".into(),
+                text: "Trust these hooks? Any change to them asks again.".into(),
+                options: vec![
+                    borril_kernel::DialogOption {
+                        id: "skip".into(),
+                        label: "Skip them".into(),
+                        description: Some("Run the agent without the project's hooks".into()),
+                    },
+                    borril_kernel::DialogOption {
+                        id: "trust".into(),
+                        label: "Trust and run them".into(),
+                        description: Some("Remembered for this project until they change".into()),
+                    },
+                ],
+                multi_select: false,
+                allow_free_text: false,
+                recommended: Some("skip".into()),
+            }],
+        },
+        confirm_option: "trust".into(),
+        trusted: trusted.clone(),
+        on_confirm: Arc::new(move || {
+            store
+                .trust(&root, &digest)
+                .map_err(|e| format!("cannot save the trust in {}: {e}", store.path().display()))?;
+            trusted.store(true, Ordering::SeqCst);
+            Ok(())
+        }),
+    })
 }
 
 async fn interactive_until_exit(
@@ -772,6 +961,7 @@ async fn interactive(
         label,
         notices: banner.notices,
         mode_name: banner.mode_name,
+        trust: banner.trust,
     };
     let guard = RawTerminal::enter().map_err(|e| format!("cannot use the terminal: {e}"))?;
     let signalled = async {
@@ -1707,6 +1897,7 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
             json!({ "sandboxed": false, "reason": why })
         }
     };
+    let agent_extensions = agent_extensions_report(&mut doctor);
     let report = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "protocol_version": borrild::wire::PROTOCOL_VERSION,
@@ -1716,8 +1907,54 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
         "db": { "path": db, "source": db_source, "schema": schema },
         "sandbox": { "bwrap": bwrap.map(|p| p.display().to_string()) },
         "agent_bash": agent_bash,
+        "agent": agent_extensions,
     });
     (report, doctor)
+}
+
+fn agent_extensions_report(doctor: &mut Doctor) -> Value {
+    let config = user_config_file(env_var);
+    if let Some(path) = &config {
+        let checked = borril_runtime::ConfigFile::load(path)
+            .map_err(|e| e.to_string())
+            .and_then(|file| {
+                borril_agent::AgentConfig::from_table(&file.agent)
+                    .map_err(|e| format!("{}: {e}", path.display()))
+            });
+        if let Err(e) = checked {
+            doctor.check("fail", "agent config", e);
+        }
+    }
+    let root = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| borril_agent::project_root(&cwd).ok());
+    let mut folders = Vec::new();
+    if let Some(root) = &root {
+        match Extensions::load(
+            root,
+            user_config_dir(env_var).as_deref(),
+            &reserved_commands(),
+        ) {
+            Ok(ext) => {
+                folders = ext
+                    .folders
+                    .iter()
+                    .map(|f| f.display().to_string())
+                    .collect();
+                for warning in &ext.warnings {
+                    doctor.check("warn", "agent extensions", warning.clone());
+                }
+                if let Some(path) = &ext.project.path {
+                    folders.push(path.display().to_string());
+                }
+            }
+            Err(e) => doctor.check("fail", "agent extensions", e),
+        }
+    }
+    json!({
+        "config": config.map(|p| p.display().to_string()),
+        "extensions": folders,
+    })
 }
 
 fn format_doctor(report: &Value) -> String {
@@ -1797,6 +2034,24 @@ fn format_doctor(report: &Value) -> String {
                 "NOT sandboxed: borril agent's commands can read and write whatever you can ({})",
                 clean_line(report["agent_bash"]["reason"].as_str().unwrap_or("unknown"))
             )
+        }
+    ));
+    lines.push(format!(
+        "  agent config {}",
+        report["agent"]["config"]
+            .as_str()
+            .map_or_else(|| "none".to_string(), clean_line)
+    ));
+    let folders: Vec<String> = report["agent"]["extensions"]
+        .as_array()
+        .map(|f| f.iter().filter_map(Value::as_str).map(clean_line).collect())
+        .unwrap_or_default();
+    lines.push(format!(
+        "  agent extensions {}",
+        if folders.is_empty() {
+            "none".to_string()
+        } else {
+            folders.join(", ")
         }
     ));
     if let Some(limits) = profile["limits"].as_array() {

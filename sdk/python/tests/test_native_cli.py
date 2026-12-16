@@ -217,6 +217,8 @@ os.chmod(_RUNTIME_DIR.name, 0o700)
 def _env() -> dict[str, str]:
     env = dict(os.environ)
     env["XDG_RUNTIME_DIR"] = _RUNTIME_DIR.name
+    env["XDG_CONFIG_HOME"] = str(Path(_RUNTIME_DIR.name) / "config")
+    env.pop("BORRIL_CONFIG", None)
     env["BORRILD_BIN"] = str(BORRILD_BIN)
     env["BORRIL_PYTHON"] = sys.executable
     env["PYTHONPATH"] = str(REPO_ROOT / "sdk" / "python")
@@ -1233,6 +1235,94 @@ class TestCodingAgent(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertEqual(self.mock.seen_bodies, [])
+
+
+@unittest.skipIf(CLI_BIN is None, "build the native CLI: cargo build --bin borril")
+class TestAgentExtensions(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        base = Path(self.dir.name)
+        self.home = base / "home"
+        self.project = base / "project"
+        self.project.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        commands = self.project / ".borril" / "commands" / "notes"
+        commands.mkdir(parents=True)
+        (commands / "check.md").write_text(
+            "---\ndescription: Check the notes\nargument-hint: <topic>\n---\n"
+            "Check the notes for $1, then $ARGUMENTS.\n"
+        )
+        (self.project / ".borril" / "borril.toml").write_text(
+            '[[agent.hooks]]\nevent = "after_turn"\ncommand = "echo ran >> hook-ran"\n'
+        )
+        self.marker = self.project / "hook-ran"
+        self.mock = MockSseServer(
+            [
+                text_reply("Headless done."),
+                text_reply("Checked the notes."),
+                text_reply("Trusted turn."),
+            ]
+        )
+        await self.mock.start()
+
+    async def asyncTearDown(self) -> None:
+        await self.mock.stop()
+        self.dir.cleanup()
+
+    def env(self) -> dict[str, str]:
+        env = _chat_env(str(self.home), self.mock.base_url)
+        env["XDG_CONFIG_HOME"] = str(Path(self.dir.name) / "config")
+        env["NO_COLOR"] = "1"
+        return env
+
+    async def test_project_commands_run_and_hooks_wait_for_trust(self) -> None:
+        argv = [str(CLI_BIN), "agent", "--no-sandbox"]
+        once = await asyncio.to_thread(
+            subprocess.run,
+            [*argv, "-m", "hello"],
+            env=self.env(),
+            cwd=str(self.project),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(once.returncode, 0, once.stderr)
+        self.assertIn("Headless done.", once.stdout)
+        self.assertIn("hooks you have not trusted", once.stderr)
+        self.assertEqual(once.stderr.count("not trusted"), 1, once.stderr)
+        self.assertFalse(self.marker.exists())
+
+        a = Pty(argv, self.env(), str(self.project))
+        await a.expect("Run this project's 1 hook?")
+        self.assertIn("echo ran >> hook-ran", a.text())
+        a.send("1\r")
+        await a.expect("hooks are skipped this time")
+        a.send("/help\r")
+        await a.expect("Check the notes (project)")
+        a.send("/notes:check spelling\r")
+        await a.idle("Checked the notes.")
+        sent = json.dumps(self.mock.seen_bodies[-1])
+        self.assertIn("Check the notes for spelling, then spelling.", sent)
+        self.assertNotIn("notes:check", sent)
+        self.assertFalse(self.marker.exists())
+        a.send("/exit\r")
+        self.assertEqual(a.wait(), 0)
+
+        b = Pty(argv, self.env(), str(self.project))
+        await b.expect("Run this project's 1 hook?")
+        b.send("2\r")
+        await b.expect("hooks are trusted and run")
+        b.send("go\r")
+        await b.idle("Trusted turn.")
+        for _ in range(50):
+            if self.marker.exists():
+                break
+            await asyncio.sleep(0.1)
+        self.assertEqual(self.marker.read_text(), "ran\n")
+        b.send("/exit\r")
+        self.assertEqual(b.wait(), 0)
+        self.assertTrue((self.home / "trusted-hooks.json").exists())
 
 
 class TestHandover(unittest.TestCase):

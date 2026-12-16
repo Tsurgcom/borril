@@ -43,6 +43,8 @@ const APPROVAL_ARG_LINES: usize = 12;
 const CONTINUE_MESSAGE: &str = "Your previous turn stopped during a tool call and did not \
 finish. The tool may or may not have run: check its effects before you run it again, then \
 continue the task.";
+/// The commands this interface adds to an agent's own, which custom commands may not take.
+pub const UI_COMMANDS: &[&str] = &["plan", "expand", "clear", "quit"];
 const HIDDEN_COMMANDS: &[&str] = &["new", "fork", "sessions", "resume", "delete"];
 const READ_ONLY_COMMANDS: &[&str] = &[
     "help",
@@ -113,6 +115,30 @@ pub struct UiOptions {
     /// mode set earlier shows too; the name given is used when the mode is the one paired with
     /// it and this terminal runs the agent, such as `accept-edits` for `ask`.
     pub mode_name: Option<(PermissionMode, String)>,
+    /// A question to ask once the agent is ready, when this terminal runs it.
+    pub trust: Option<TrustPrompt>,
+}
+
+/// Asks whether to trust something the project brought, such as its hooks, through the
+/// dialog every other question uses.
+#[derive(Clone)]
+pub struct TrustPrompt {
+    /// What is asked: a title, the commands in the body and one question.
+    pub dialog: borril_kernel::Dialog,
+    /// The option that trusts.
+    pub confirm_option: String,
+    /// Set once the user trusts it; the prompt is not shown while it is set.
+    pub trusted: Arc<std::sync::atomic::AtomicBool>,
+    /// Records the trust, or returns why it couldn't.
+    pub on_confirm: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+}
+
+impl std::fmt::Debug for TrustPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrustPrompt")
+            .field("dialog", &self.dialog)
+            .finish_non_exhaustive()
+    }
 }
 
 fn mode_label(mode: PermissionMode) -> &'static str {
@@ -428,6 +454,7 @@ enum Mode {
     },
     ConfirmDelete,
     ConfirmRestore(RestorePlan),
+    Trust(TrustPrompt, DialogView),
     Recover,
 }
 
@@ -794,7 +821,7 @@ impl<W: Write> Ui<W> {
                 view.prompt().replace(" › ", " · Esc declines › ")
             }
             Mode::Approve(interaction, _) => self.approver.prompt(interaction),
-            Mode::Confirm { view, .. } => view.prompt(),
+            Mode::Confirm { view, .. } | Mode::Trust(_, view) => view.prompt(),
             Mode::ConfirmDelete => format!(
                 "clear this agent's conversation and memory for {}? [y/N] › ",
                 clean_line(&self.user())
@@ -1097,7 +1124,7 @@ impl<W: Write> Ui<W> {
     fn dialog_view(&self) -> Option<&DialogView> {
         match &self.mode {
             Mode::Approve(_, view) => view.as_ref(),
-            Mode::Confirm { view, .. } => Some(view),
+            Mode::Confirm { view, .. } | Mode::Trust(_, view) => Some(view),
             _ => None,
         }
     }
@@ -1112,7 +1139,7 @@ impl<W: Write> Ui<W> {
         }
         let (view, approval) = match &mut self.mode {
             Mode::Approve(interaction, Some(view)) => (view, interaction.kind != ASK_USER_KIND),
-            Mode::Confirm { view, .. } => (view, false),
+            Mode::Confirm { view, .. } | Mode::Trust(_, view) => (view, false),
             _ => return None,
         };
         match key.code {
@@ -1136,7 +1163,7 @@ impl<W: Write> Ui<W> {
         let plain = self.opts.output == Output::Plain;
         let view = match &mut self.mode {
             Mode::Approve(_, Some(view)) => view,
-            Mode::Confirm { view, .. } => view,
+            Mode::Confirm { view, .. } | Mode::Trust(_, view) => view,
             _ => return None,
         };
         let before = view.clone();
@@ -1235,6 +1262,19 @@ impl<W: Write> Ui<W> {
         }
         self.who = Some(who);
         self.open().await;
+        if !attached
+            && matches!(self.mode, Mode::Normal)
+            && let Some(prompt) = self.opts.trust.take()
+            && !prompt.trusted.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let view = DialogView::new(prompt.dialog.clone());
+            let mut lines = view.header();
+            if self.opts.output == Output::Plain {
+                lines.extend(view.question_lines(false));
+            }
+            self.print(lines);
+            self.mode = Mode::Trust(prompt, view);
+        }
         while let Some(action) = self.pending.pop_front() {
             self.on_action(action).await;
         }
@@ -1577,6 +1617,23 @@ impl<W: Write> Ui<W> {
                     }
                     "d" | "dismiss" | "" => self.say("left the turn as it ended", Tone::Dim),
                     _ => self.submit(line, false).await,
+                }
+            }
+            Action::Submit(line) | Action::Queue(line) if matches!(self.mode, Mode::Trust(..)) => {
+                let Some(answers) = self.answer_line(&line) else {
+                    return;
+                };
+                let Mode::Trust(prompt, _) = std::mem::replace(&mut self.mode, Mode::Normal) else {
+                    return;
+                };
+                let chosen = answers.first().and_then(|a| a.selected.first());
+                if chosen != Some(&prompt.confirm_option) {
+                    self.say("the project's hooks are skipped this time", Tone::Dim);
+                    return;
+                }
+                match (prompt.on_confirm)() {
+                    Ok(()) => self.say("the project's hooks are trusted and run", Tone::Dim),
+                    Err(e) => self.say(format!("✗ {}", clean_line(&e)), Tone::Error),
                 }
             }
             Action::Submit(line) | Action::Queue(line)
