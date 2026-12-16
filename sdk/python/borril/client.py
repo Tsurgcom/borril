@@ -24,7 +24,7 @@ from .limits import (
     usd_to_wire,
     wrap_up_to_wire,
 )
-from .plugins import Plugin, WasmPlugin
+from .plugins import McpServer, Plugin, WasmPlugin
 from .proactive import ProactiveEvent
 from .prompts import PromptChoice, prompt_to_wire
 from .replies import Reply
@@ -313,6 +313,7 @@ class BorrilClient:
         self._plugin_contents: dict[str, tuple[Any, ...]] = {}
         self._plugins_sent: set[str] = set()
         self._wasm_plugins: dict[str, WasmPlugin] = {}
+        self._mcp_servers: dict[str, McpServer] = {}
         self._gates: dict[str, Callable[..., Any]] = {}
         self._hooks: dict[str, Callable[..., Any]] = {}
         self._hook_timeout_ms: int = 15_000
@@ -445,6 +446,7 @@ class BorrilClient:
             or self._skills
             or self._plugins
             or self._wasm_plugins
+            or self._mcp_servers
             or self._pricing
         ):
             return "host"
@@ -787,6 +789,8 @@ class BorrilClient:
                 self._plugins_sent.add(plugin.name)
             for wasm in self._wasm_plugins.values():
                 await self._send_load_wasm_plugin(wasm)
+            for server in self._mcp_servers.values():
+                await self._rpc("registry.register_mount", server.to_wire())
             for tpl in self._templates.values():
                 resolved = self._resolve_template_tools(tpl)
                 await self._rpc("registry.register_template", tpl.to_wire(resolved))
@@ -1093,6 +1097,38 @@ class BorrilClient:
         self._wasm_plugins.pop(wasm.path, None)
         self._wasm_plugins[wasm.path] = wasm
         return wasm
+
+    def add_mcp_server(self, server: McpServer) -> None:
+        """Queues an MCP server to register when the client connects.
+
+        Args:
+            server: The server to connect, as `register_mcp_server` does.
+        """
+        self._mcp_servers[server.name] = server
+
+    async def register_mcp_server(self, server: McpServer) -> dict[str, Any]:
+        """Connects the daemon to an MCP server and offers its tools to agents.
+
+        The server becomes a plugin named `mcp-NAME`, which templates enable
+        like any other plugin. It is registered again after a reconnect;
+        the same settings keep the daemon's running connection.
+
+        Args:
+            server: The server to connect.
+
+        Returns:
+            The daemon's reply: `changed` is false when the same settings
+            were already registered, and `tools` lists the qualified tool
+            names when it connected.
+
+        Raises:
+            BorrilRpcError: The daemon could not reach the server, the
+                server does not offer a listed tool, or a setting is
+                invalid.
+        """
+        reply = await self._rpc("registry.register_mount", server.to_wire())
+        self._mcp_servers[server.name] = server
+        return reply
 
     async def _send_load_wasm_plugin(self, wasm: WasmPlugin) -> None:
         reply = await self._rpc("registry.load_wasm_plugin", wasm.to_wire())

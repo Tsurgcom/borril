@@ -25,7 +25,7 @@ from .events import (
     parse_wire_event,
 )
 from .limits import Limit, MoneyLimit, Profile
-from .plugins import Plugin, PluginSource, WasmPlugin, resolve_plugins
+from .plugins import McpServer, Plugin, PluginSource, WasmPlugin, resolve_plugins
 from .prompts import PromptChoice, prompt_to_wire
 from .sandbox import Sandbox
 from .schedules import Interval, Schedule
@@ -1318,7 +1318,8 @@ class Agent:
             and registered once per connection however many agents use it.
             A path ending in `.wasm`, or a `WasmPlugin`, is a WebAssembly
             plugin, which the daemon loads once and shares. Use a
-            `WasmPlugin` to set its limits.
+            `WasmPlugin` to set its limits. An `McpServer` connects the
+            daemon to an MCP server and gives the agent its tools.
         name: Template id. Sessions are stored under it, so keep it stable to
             keep conversations across restarts. Required with a database
             file, `socket` or `client`, where conversations outlive the
@@ -1501,7 +1502,7 @@ class Agent:
         self.skills, self.pinned_skills = resolve_skills(
             self._skill_sources, self._pinned_skill_sources
         )
-        self.plugins: list[str | Plugin | WasmPlugin] = resolve_plugins(
+        self.plugins: list[str | Plugin | WasmPlugin | McpServer] = resolve_plugins(
             self._plugin_sources
         )
         if name is None and (
@@ -1615,6 +1616,10 @@ class Agent:
         host_plugins = [p for p in self.plugins if isinstance(p, Plugin)]
         for plugin in host_plugins:
             self.client.add_plugin(plugin)
+        mcp_servers = [p for p in self.plugins if isinstance(p, McpServer)]
+        if self._owns_client:
+            for server in mcp_servers:
+                self.client.add_mcp_server(server)
 
         try:
             if self._owns_client:
@@ -1628,6 +1633,8 @@ class Agent:
                     await self.client.register_skill(sk)
                 for plugin in host_plugins:
                     await self.client.register_plugin(plugin)
+                for server in mcp_servers:
+                    await self.client.register_mcp_server(server)
             for entry in self.plugins:
                 if isinstance(entry, WasmPlugin):
                     await self.client.load_wasm_plugin(entry)
@@ -1683,7 +1690,14 @@ class Agent:
             max_context_tokens=self.max_context_tokens,
             idle_evict_ms=self.idle_evict_ms,
             time=self.time,
-            plugins=[p if isinstance(p, str) else p.name for p in self.plugins],
+            plugins=[
+                p
+                if isinstance(p, str)
+                else p.plugin_name
+                if isinstance(p, McpServer)
+                else p.name
+                for p in self.plugins
+            ],
             subagents=self.subagents,
             manage_subagents=self.manage_subagents,
             commands=self.commands,

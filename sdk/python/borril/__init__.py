@@ -25,7 +25,7 @@ from .events import (
     parse_wire_event,
 )
 from .limits import UNLIMITED, Profile, Unlimited
-from .plugins import Plugin, WasmPlugin
+from .plugins import McpServer, Plugin, WasmPlugin
 from .proactive import ProactiveEvent
 from .prompts import CustomPrompt
 from .repl import Repl
@@ -75,6 +75,7 @@ from .types import (
 )
 
 __all__ = [
+    "McpServer",
     "Agent",
     "AgentEvent",
     "BorrilClient",

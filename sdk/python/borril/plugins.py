@@ -6,12 +6,12 @@ import os
 import re
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence, Union
+from typing import Any, Callable, Mapping, Optional, Sequence, Union
 
 from .skills import Skill, SkillSource, resolve_skills
 from .tools import Tool
 
-PluginSource = Union["Plugin", "WasmPlugin", str, "os.PathLike[str]"]
+PluginSource = Union["Plugin", "WasmPlugin", "McpServer", str, "os.PathLike[str]"]
 
 _NAME_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 
@@ -305,14 +305,134 @@ def _tool_definition(t: Tool) -> tuple[Any, ...]:
     )
 
 
+class McpServer:
+    """An MCP server the daemon connects to, whose tools agents can use.
+
+    The daemon starts a stdio server as a subprocess, or connects to an
+    HTTP server with the streamable HTTP transport, and keeps the
+    connection: a server that goes away is reconnected on the next call,
+    and its tools fail with an error the model reads until it is back.
+    Only the tools named in `tools` are offered, as `mcp__NAME__TOOL`, so
+    permission rules such as `"mcp__github__*=ask"` match them. Their
+    output is untrusted, and reading it taints the conversation, unless
+    `trusted` is true.
+
+    `Agent(plugins=[McpServer(...)])` registers the server and enables it;
+    agents enable a server registered another way by its plugin name,
+    `mcp-NAME`. Registering the same settings again, as a reconnect does,
+    keeps the running connection; other settings reconnect it.
+
+    Args:
+        name: The server's name: 1 to 32 lowercase letters, digits, `-` or
+            `_`.
+        tools: The tools to offer, each `"read"` for one that only reads
+            and runs without approval, or `"ask"` for one that changes
+            something and asks first.
+        command: The program of a stdio server. It is run on the daemon's
+            machine with only `env` as its environment.
+        args: The program's arguments.
+        env: The program's whole environment.
+        cwd: The program's working directory.
+        url: The endpoint of an HTTP server, `http` or `https`.
+        headers: Headers sent with every request to an HTTP server, such as
+            `{"Authorization": f"Bearer {token}"}`. Redirects are not
+            followed, so they never reach another host.
+        trusted: Whether the server's output is trusted.
+        timeout: Longest one request may take, in seconds or as a
+            `timedelta`. Defaults to 15 seconds.
+
+    Raises:
+        ValueError: The name is invalid, neither or both of `command` and
+            `url` are given, or a tool's kind is not `"read"` or `"ask"`.
+
+    Examples:
+        ```python
+        github = McpServer(
+            "github",
+            url="https://api.githubcopilot.com/mcp/",
+            headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}"},
+            tools={"search_issues": "read", "create_issue": "ask"},
+        )
+        agent = Agent(model=..., plugins=[github])
+        ```
+    """
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        tools: Mapping[str, str],
+        command: str | None = None,
+        args: Sequence[str] = (),
+        env: Mapping[str, str] | None = None,
+        cwd: str | os.PathLike[str] | None = None,
+        url: str | None = None,
+        headers: Mapping[str, str] | None = None,
+        trusted: bool = False,
+        timeout: float | timedelta | None = None,
+    ) -> None:
+        if not re.fullmatch(r"[a-z0-9_-]{1,32}", name):
+            raise ValueError(
+                f"MCP server name {name!r} must be 1 to 32 lowercase letters, "
+                "digits, '-' or '_'"
+            )
+        if (command is None) == (url is None):
+            raise ValueError("an MCP server needs either command or url")
+        for tool, kind in tools.items():
+            if kind not in ("read", "ask"):
+                raise ValueError(
+                    f"MCP tool {tool!r} is {kind!r}; expected 'read' or 'ask'"
+                )
+        if isinstance(timeout, timedelta):
+            timeout = timeout.total_seconds()
+        if timeout is not None and timeout <= 0:
+            raise ValueError("timeout must be positive")
+        self.name = name
+        self.tools = dict(tools)
+        self.command = command
+        self.args = [str(a) for a in args]
+        self.env = dict(env or {})
+        self.cwd = os.fspath(cwd) if cwd is not None else None
+        self.url = url
+        self.headers = dict(headers or {})
+        self.trusted = trusted
+        self.timeout = timeout
+
+    @property
+    def plugin_name(self) -> str:
+        """The plugin name agents enable the server by: `mcp-NAME`."""
+        return f"mcp-{self.name}"
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
+            "id": self.name,
+            "transport": "stdio" if self.command is not None else "http",
+            "tools": self.tools,
+            "trust": "trusted" if self.trusted else "untrusted_external",
+        }
+        if self.command is not None:
+            wire.update(command=self.command, args=self.args, env=self.env)
+            if self.cwd is not None:
+                wire["cwd"] = self.cwd
+        else:
+            wire.update(url=self.url, headers=self.headers)
+        if self.timeout is not None:
+            wire["timeout_secs"] = max(1, math.ceil(self.timeout))
+        return wire
+
+    def __repr__(self) -> str:
+        target = self.command if self.command is not None else self.url
+        return f"McpServer({self.name!r}, {target!r})"
+
+
 def resolve_plugins(
     entries: Sequence[PluginSource],
-) -> list[str | Plugin | WasmPlugin]:
-    if isinstance(entries, (str, os.PathLike, Plugin, WasmPlugin)):
+) -> list[str | Plugin | WasmPlugin | McpServer]:
+    if isinstance(entries, (str, os.PathLike, Plugin, WasmPlugin, McpServer)):
         entries = [entries]
-    out: list[str | Plugin | WasmPlugin] = []
+    out: list[str | Plugin | WasmPlugin | McpServer] = []
     for entry in entries:
-        if isinstance(entry, (Plugin, WasmPlugin)):
+        if isinstance(entry, (Plugin, WasmPlugin, McpServer)):
             out.append(entry)
         elif isinstance(entry, (str, os.PathLike)) and os.fspath(entry).endswith(
             ".wasm"
@@ -328,7 +448,13 @@ def resolve_plugins(
         else:
             raise TypeError(f"expected a plugin name, path or Plugin, got {entry!r}")
     names = [
-        p if isinstance(p, str) else p.path if isinstance(p, WasmPlugin) else p.name
+        p
+        if isinstance(p, str)
+        else p.path
+        if isinstance(p, WasmPlugin)
+        else p.plugin_name
+        if isinstance(p, McpServer)
+        else p.name
         for p in out
     ]
     if len(set(names)) != len(names):

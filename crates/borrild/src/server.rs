@@ -289,12 +289,9 @@ impl Plugin for HostPlugin {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct RegisteredMount {
-    id: String,
-    transport: String,
-    command_or_url: String,
-    trust: TrustLevel,
+    client: borril_runtime::McpClient,
 }
 
 #[derive(Clone, Debug)]
@@ -400,6 +397,13 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
+    /// Closes the connections of every registered MCP mount.
+    pub async fn close_mounts(&self) {
+        for mount in self.mounts.write().await.drain().map(|(_, m)| m) {
+            mount.client.close();
+        }
+    }
+
     pub fn new(runtime: BorrilRuntime, reaped_orphans: Vec<String>) -> Self {
         Self::with_config(runtime, reaped_orphans, DaemonConfig::default())
     }
@@ -1647,26 +1651,146 @@ async fn handle_register_tool(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WireMountTransport {
+    Stdio,
+    Http,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WireMountTool {
+    Read,
+    Ask,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RegisterMountParams {
     id: String,
-    transport: String,
-    command_or_url: String,
+    transport: WireMountTransport,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    headers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    tools: std::collections::BTreeMap<String, WireMountTool>,
     trust: WireTrust,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+impl RegisterMountParams {
+    fn into_config(self) -> Result<borril_runtime::McpServerConfig, RpcError> {
+        use borril_runtime::{McpServerConfig, McpToolPolicy};
+        if self.id.is_empty()
+            || self.id.len() > 32
+            || !self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        {
+            return Err(RpcError::invalid_params(format!(
+                "mount id '{}' must be 1 to 32 lowercase letters, digits, '-' or '_'",
+                self.id
+            )));
+        }
+        let mut config = match self.transport {
+            WireMountTransport::Stdio => {
+                let Some(command) = self.command.filter(|c| !c.is_empty()) else {
+                    return Err(RpcError::invalid_params("a stdio mount needs command"));
+                };
+                if self.url.is_some() || !self.headers.is_empty() {
+                    return Err(RpcError::invalid_params(
+                        "url and headers only apply to an http mount",
+                    ));
+                }
+                let mut config = McpServerConfig::stdio(&self.id, command);
+                for arg in self.args {
+                    config = config.arg(arg);
+                }
+                for (key, value) in self.env {
+                    config = config.env(key, value);
+                }
+                if let Some(cwd) = self.cwd {
+                    config = config.current_dir(cwd);
+                }
+                config
+            }
+            WireMountTransport::Http => {
+                let Some(url) = self.url else {
+                    return Err(RpcError::invalid_params("an http mount needs url"));
+                };
+                if self.command.is_some()
+                    || !self.args.is_empty()
+                    || !self.env.is_empty()
+                    || self.cwd.is_some()
+                {
+                    return Err(RpcError::invalid_params(
+                        "command, args, env and cwd only apply to a stdio mount",
+                    ));
+                }
+                let mut config = McpServerConfig::http(&self.id, url);
+                for (key, value) in self.headers {
+                    config = config.header(key, value);
+                }
+                config
+            }
+        };
+        for (name, tool) in self.tools {
+            let policy = match tool {
+                WireMountTool::Read => McpToolPolicy::read_only(),
+                WireMountTool::Ask => McpToolPolicy::default(),
+            };
+            config = config.allow_tool(name, policy);
+        }
+        if let Some(secs) = self.timeout_secs {
+            if secs == 0 {
+                return Err(RpcError::invalid_params("timeout_secs must be positive"));
+            }
+            config = config.request_timeout(std::time::Duration::from_secs(secs));
+        }
+        Ok(config.trusted(matches!(self.trust, WireTrust::Trusted)))
+    }
 }
 
 async fn handle_register_mount(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
     let p: RegisterMountParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
-    state.mounts.write().await.insert(
-        p.id.clone(),
-        RegisteredMount {
-            id: p.id.clone(),
-            transport: p.transport,
-            command_or_url: p.command_or_url,
-            trust: p.trust.into(),
-        },
-    );
-    Ok(json!({ "ok": true, "id": p.id }))
+    let id = p.id.clone();
+    let config = p.into_config()?;
+    let mut mounts = state.mounts.write().await;
+    if let Some(existing) = mounts.get(&id)
+        && existing.client.config() == &config
+        && !existing.client.is_closed()
+    {
+        return Ok(json!({ "ok": true, "id": id, "changed": false }));
+    }
+    let client = borril_runtime::McpClient::connect(config)
+        .await
+        .map_err(|e| RpcError::validation(format!("mount '{id}': {e}")))?;
+    let loaded = if mounts.contains_key(&id) {
+        state.runtime.replace_plugin(client.clone()).await
+    } else {
+        state.runtime.register_plugin(client.clone()).await
+    };
+    if let Err(error) = loaded {
+        client.close();
+        return Err(RpcError::validation(format!("mount '{id}': {error}")));
+    }
+    let tools: Vec<String> = client.tool_specs().into_iter().map(|s| s.name).collect();
+    if let Some(old) = mounts.insert(id.clone(), RegisteredMount { client }) {
+        old.client.close();
+    }
+    Ok(json!({ "ok": true, "id": id, "changed": true, "tools": tools }))
 }
 
 #[derive(Deserialize)]
@@ -2127,6 +2251,13 @@ async fn handle_register_template(
         }
     }
     drop(mounts_map);
+    let mut plugins = p.plugins.clone();
+    for mid in &p.allowed_mounts {
+        let name = format!("mcp-{mid}");
+        if !plugins.contains(&name) {
+            plugins.push(name);
+        }
+    }
 
     let gate_ports: Vec<String> = p
         .ports
@@ -2159,7 +2290,7 @@ async fn handle_register_template(
     p.permissions.check(state, &p.id).await?;
     let permissions = p.permissions;
     let plugin_tools =
-        register_template_with_plugins(state, template, skills.resources, &p.plugins, commands)
+        register_template_with_plugins(state, template, skills.resources, &plugins, commands)
             .await?;
     permissions.apply(state, &p.id).await?;
     let mut owned_tools = p.allowed_tools.clone();
@@ -2637,11 +2768,19 @@ async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Valu
         let mut list: Vec<Value> = map
             .values()
             .map(|m| {
+                let config = m.client.config();
+                let (transport, target) = match &config.transport {
+                    borril_runtime::McpTransport::Stdio { program, .. } => {
+                        ("stdio", program.display().to_string())
+                    }
+                    borril_runtime::McpTransport::Http { url, .. } => ("http", url.clone()),
+                };
                 json!({
-                    "id": m.id,
-                    "transport": m.transport,
-                    "command_or_url": m.command_or_url,
-                    "trust": m.trust,
+                    "id": config.namespace,
+                    "transport": transport,
+                    "target": target,
+                    "trusted": config.trusted,
+                    "tools": m.client.tool_specs().into_iter().map(|s| s.name).collect::<Vec<_>>(),
                 })
             })
             .collect();

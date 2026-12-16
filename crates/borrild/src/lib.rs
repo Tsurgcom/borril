@@ -446,6 +446,7 @@ pub async fn run_daemon_with_config(
     let _ = runtime.shutdown_with_timeout(Duration::from_secs(5)).await;
 
     state.daemon_shutdown.cancel();
+    state.close_mounts().await;
     conn_shutdown.cancel();
     state.tasks.close();
     let _ = tokio::time::timeout(Duration::from_secs(3), state.tasks.wait()).await;
@@ -483,6 +484,7 @@ where
 
     let _ = runtime.shutdown_with_timeout(Duration::from_secs(5)).await;
     state.daemon_shutdown.cancel();
+    state.close_mounts().await;
     state.tasks.close();
     let _ = tokio::time::timeout(Duration::from_secs(3), state.tasks.wait()).await;
 
