@@ -172,7 +172,7 @@ async fn the_context_budget_is_measured_against_the_new_model() {
 }
 
 #[tokio::test]
-async fn a_history_over_the_new_threshold_is_compacted_before_the_next_turn() {
+async fn a_history_over_the_new_window_is_compacted_before_the_next_turn() {
     let provider = scripted(vec![
         say("noted alpha"),
         say("noted beta"),
@@ -182,24 +182,33 @@ async fn a_history_over_the_new_threshold_is_compacted_before_the_next_turn() {
     let rt = runtime_with(provider.clone(), agent(), None).await;
     let id = InstanceId::new("assistant", "alice");
     let session = rt.session("assistant", "alice");
-    session.run("alpha ".repeat(6_000)).await.unwrap();
-    session.run("beta ".repeat(6_000)).await.unwrap();
+    session.run("alpha ".repeat(20_000)).await.unwrap();
+    session.run("beta ".repeat(20_000)).await.unwrap();
 
     let switch = rt.switch_model(&id, "small", None).await.unwrap();
     assert!(switch.compacts_before_next_turn, "{switch:?}");
     let context = switch.context.unwrap();
-    assert!(context.tokens > context.compaction_threshold);
+    assert!(context.tokens > context.context_window, "{context:?}");
+    let window = context.context_window as usize;
 
+    let before = provider.seen_requests().len();
     let reply = session.run("still there?").await.unwrap();
     assert_eq!(reply.text, "short answer");
     assert_eq!(last_model(&provider), "small");
+    for request in &provider.seen_requests()[before..] {
+        let tokens = request.estimated_input_tokens as usize;
+        assert!(
+            tokens < window,
+            "{tokens} tokens sent to a {window} token window"
+        );
+    }
     let export = session.export().await.unwrap().unwrap();
     assert_eq!(
         export.state.unwrap().compaction_summary.as_deref(),
         Some("SUMMARY: alpha and beta.")
     );
     let after = rt.inspect(&id).await.unwrap().unwrap().context.unwrap();
-    assert!(after.tokens < after.compaction_threshold, "{after:?}");
+    assert!(after.tokens < after.context_window, "{after:?}");
     rt.shutdown().await;
 }
 
@@ -349,7 +358,10 @@ async fn subagents_keep_their_own_model_unless_the_host_switches_them() {
         ],
         say("delegated"),
     ]);
-    let helper = Arc::new(ScriptedProvider::new("ph", vec![say("helper done")]));
+    let helper = Arc::new(ScriptedProvider::new(
+        "ph",
+        vec![say("helper done"), say("helper again")],
+    ));
     let rt = BorrilRuntime::builder()
         .catalog(catalog())
         .provider(parent.clone())
@@ -387,6 +399,17 @@ async fn subagents_keep_their_own_model_unless_the_host_switches_them() {
     assert!(switched.context.is_none());
     assert_eq!(rt.model_status(&sub_id).await.unwrap().current.model, "h2");
     assert_eq!(rt.model_status(&id).await.unwrap().current.model, "small");
+    session
+        .resume_subagent(&sub.record.subagent_id, Some("once more".into()))
+        .await
+        .unwrap();
+    let helper_models: Vec<String> = helper
+        .seen_session_configs()
+        .iter()
+        .map(|c| c.model.clone())
+        .collect();
+    assert_eq!(helper_models.last().map(String::as_str), Some("h2"));
+    assert_eq!(last_model(&parent), "small");
     rt.shutdown().await;
 }
 

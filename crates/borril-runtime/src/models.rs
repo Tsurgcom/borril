@@ -213,7 +213,12 @@ impl BorrilRuntime {
         let caps = &info.capabilities;
         let listed = &caps.reasoning_efforts;
         let name = effort_name(effort);
-        if !listed.is_empty() {
+        let always_accepted = match effort {
+            ReasoningEffort::None => true,
+            ReasoningEffort::Adaptive => caps.adaptive_thinking,
+            _ => false,
+        };
+        if !listed.is_empty() && caps.reasoning && !always_accepted {
             if listed.iter().any(|l| l.eq_ignore_ascii_case(&name)) {
                 return Ok(());
             }
@@ -437,7 +442,9 @@ impl BorrilRuntime {
         spec: &Arc<TemplateSpec>,
         choice: ModelRef,
     ) -> Result<ModelSwitch, RuntimeError> {
-        self.check_effort(&choice, choice.reasoning_effort)?;
+        if choice != spec.model_policy.primary {
+            self.check_effort(&choice, choice.reasoning_effort)?;
+        }
         let provider = self
             .inner()
             .get_provider(&choice.provider)
