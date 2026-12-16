@@ -241,6 +241,7 @@ pub(crate) fn launch_judge(
             &request,
             &guidance,
             gate,
+            &CancellationToken::new(),
         )
         .await;
         let _ = tx
@@ -254,6 +255,7 @@ pub(crate) fn launch_judge(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn judge_within_budget(
     judge: Option<(Arc<dyn ModelProvider>, ModelRef)>,
     store: &Arc<dyn BorrilStore>,
@@ -262,6 +264,7 @@ pub(crate) async fn judge_within_budget(
     request: &JudgeRequest,
     guidance: &[String],
     gate: SpendGate,
+    cancel: &CancellationToken,
 ) -> (JudgeDecision, TokenUsage) {
     let escalate = |reason: &str| {
         (
@@ -283,7 +286,7 @@ pub(crate) async fn judge_within_budget(
             &model.model,
             judge_projection(request, guidance).estimated_input_tokens,
             JUDGE_MAX_OUTPUT_TOKENS,
-            &CancellationToken::new(),
+            cancel,
         )
         .await
     {
@@ -300,7 +303,7 @@ pub(crate) async fn judge_within_budget(
         request,
         guidance,
         max_output,
-        CancellationToken::new(),
+        cancel.clone(),
     )
     .await;
     let cost = pricing.calculate(&model.provider, &model.model, &usage);

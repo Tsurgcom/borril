@@ -6196,6 +6196,7 @@ async fn spawn_background_review(
                     &request,
                     &judge_guidance,
                     judge_gate.clone(),
+                    &cancel,
                 )
                 .await;
                 if decision.verdict != borril_kernel::JudgeVerdict::Approve {

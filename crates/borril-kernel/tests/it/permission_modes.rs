@@ -1050,6 +1050,115 @@ fn a_memory_write_from_a_call_the_judge_approved_is_kept() {
     assert_eq!(patches.len(), 1);
 }
 
+fn committed_patches_after(state: &mut InstanceState, call_id: &str, value: &str) -> usize {
+    let effects = finish(
+        state,
+        call_id,
+        ToolExecutionOutcome::Ok {
+            details: None,
+            content: json!("saved"),
+            raw_byte_len: 5,
+            profile_patch: Some(ProfilePatch::Upsert {
+                slot: "facts".into(),
+                key: "k".into(),
+                value: value.into(),
+            }),
+            trust: TrustLevel::Trusted,
+        },
+    );
+    let request = model_request(&effects);
+    let effects = step(
+        state,
+        KernelEvent::ModelCompleted {
+            now_ms: 4_000,
+            request_id: request,
+            response: ModelResponse {
+                text: Some("Done.".into()),
+                structured_output: None,
+                tool_calls: vec![],
+                reasoning_blocks: vec![],
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        },
+    );
+    effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::CommitTurn {
+                profile_patches, ..
+            } => Some(profile_patches.len()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn in_ask_mode_a_memory_write_is_kept_once_a_person_approves_its_call() {
+    let mut state = instance(PermissionMode::Ask, true);
+    let request = start(&mut state, "t1", "Remember that I prefer tea");
+    let effects = call_tools(&mut state, request, &[("w1", "write_note")]);
+    assert!(executed(&effects).is_empty());
+    let effects = persist_suspension(&mut state, &effects);
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::JudgeToolCall { .. })),
+        "ask mode never asks the judge"
+    );
+    let effects = step(
+        &mut state,
+        KernelEvent::HostResume {
+            interaction_id: "approve_w1".into(),
+            decision: ResumeDecision::Approve,
+            now_ms: 3_000,
+        },
+    );
+    assert_eq!(executed(&effects).len(), 1);
+    assert_eq!(committed_patches_after(&mut state, "w1", "tea"), 1);
+
+    let mut state = instance(PermissionMode::Ask, true);
+    let request = start(&mut state, "t1", "Remember that I prefer tea");
+    let effects = call_tools(&mut state, request, &[("w1", "write_note")]);
+    persist_suspension(&mut state, &effects);
+    let effects = step(
+        &mut state,
+        KernelEvent::HostResume {
+            interaction_id: "approve_w1".into(),
+            decision: ResumeDecision::Reject {
+                source: DenialSource::User,
+                reason: "no".into(),
+            },
+            now_ms: 3_000,
+        },
+    );
+    assert!(executed(&effects).is_empty());
+    assert!(last_tool_result(&state, "w1").is_error);
+}
+
+#[test]
+fn a_tool_the_agent_does_not_have_is_never_reviewed_and_goes_to_the_runtime_to_fail() {
+    for mode in [
+        PermissionMode::Auto,
+        PermissionMode::Ask,
+        PermissionMode::AllowAll,
+    ] {
+        let mut state = instance(mode, true);
+        let request = start(&mut state, "t1", "Hi");
+        let effects = call_tools(&mut state, request, &[("x1", "no_such_tool")]);
+        assert!(
+            !effects.iter().any(|e| matches!(
+                e,
+                Effect::JudgeToolCall { .. } | Effect::PersistSuspension { .. }
+            )),
+            "{mode:?}"
+        );
+        let calls = executed(&effects);
+        assert_eq!(calls.len(), 1, "{mode:?}");
+        assert_eq!(calls[0].tool_name, "no_such_tool");
+    }
+}
+
 fn with_rules(state: &mut InstanceState, rules: &[&str]) {
     state.permissions.rules = rules
         .iter()
