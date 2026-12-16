@@ -51,8 +51,7 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
    - A coding agent's database lives with the project, giving one conversation per user per project.
    - A second terminal, or the terminal and a running app, can attach to the process that holds the database instead of failing on its lock. Roles are defined for who answers approvals.
    - This reverses the rule that the host is the daemon's only peer, so design.md records the new rule and why.
-5. **Plan mode and the terminal UI.**
-   - A read-only plan mode lets the agent read and propose without changing anything.
+5. **The terminal UI.**
    - The UI gains:
      - Markdown and syntax highlighting;
      - collapsible tool output and diffs;
