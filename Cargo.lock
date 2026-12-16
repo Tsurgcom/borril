@@ -301,6 +301,7 @@ name = "borril-plugins"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "borril-eval",
  "borril-kernel",
  "borril-plugin-guest",
  "borril-providers",

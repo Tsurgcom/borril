@@ -1,3 +1,4 @@
+use borril_eval::{render_for_prefix_check, validate_prefix_stability, validate_wire_prefix};
 use borril_kernel::{ProjectedRequest, StopReason, TokenUsage};
 use borril_plugins::CodingPlugin;
 use borril_providers::http_common::{render_layer1_system, render_layer2_epoch};
@@ -204,6 +205,24 @@ async fn the_environment_stays_frozen_across_turns_and_restarts() {
         "a restart with a changed working tree keeps the prefix"
     );
     assert!(system(&after[0]).contains("Git: on branch main with no commits yet"));
+    let sequence = [before[0].clone(), before[1].clone(), after[0].clone()];
+    let errors = validate_prefix_stability(&sequence);
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut history = Vec::new();
+    for request in &sequence {
+        let rendered = render_for_prefix_check(request);
+        let errors = validate_wire_prefix(&history, &rendered);
+        assert!(errors.is_empty(), "{errors:?}");
+        history.push(rendered);
+    }
+
+    repo.put("app/AGENTS.md", "The app crate targets Rust 1.91.\n");
+    let edited = requests(plugin(), coder(), Some(&db), 1).await;
+    let edited = system(&edited[0]);
+    assert!(
+        edited.contains("Rust 1.91"),
+        "an edited file reaches the agent when the plugin is registered again"
+    );
 
     let fresh = requests(plugin(), coder(), None, 1).await;
     let fresh = system(&fresh[0]);
@@ -234,6 +253,25 @@ async fn instruction_files_can_be_turned_off_and_large_files_are_cut() {
     let off = system(&off[0]);
     assert!(!off.contains("<project_instructions"), "{off}");
     assert!(!off.contains("An AGENTS.md file"), "{off}");
+
+    let outside = std::env::temp_dir().join(format!("borril-outside-{}.md", uuid::Uuid::new_v4()));
+    std::fs::write(&outside, "Secret from outside the repository.\n").unwrap();
+    std::fs::remove_file(repo.root().join("AGENTS.md")).unwrap();
+    std::os::unix::fs::symlink(&outside, repo.root().join("AGENTS.md")).unwrap();
+    let linked = requests(
+        CodingPlugin::new(repo.root()).no_user_instructions(),
+        coder(),
+        None,
+        1,
+    )
+    .await;
+    let linked = system(&linked[0]);
+    let _ = std::fs::remove_file(&outside);
+    assert!(
+        !linked.contains("Secret from outside"),
+        "a linked file outside the repository is not loaded"
+    );
+    std::fs::remove_file(repo.root().join("AGENTS.md")).unwrap();
 
     repo.put("app/AGENTS.md", &"é".repeat(20_000));
     let cut = requests(

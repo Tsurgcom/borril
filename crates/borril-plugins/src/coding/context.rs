@@ -42,11 +42,17 @@ pub(crate) fn instruction_files(root: &Path, user_file: Option<&Path>) -> Vec<In
     if let Some(user) = user_file {
         add(user, &mut files);
     }
-    for dir in project_dirs(root) {
+    let dirs = project_dirs(root);
+    let top = dirs.first().and_then(|d| d.canonicalize().ok());
+    for dir in &dirs {
         if let Some(path) = INSTRUCTION_NAMES
             .iter()
             .map(|name| dir.join(name))
             .find(|path| path.is_file())
+            .filter(|path| {
+                path.canonicalize()
+                    .is_ok_and(|real| top.as_ref().is_some_and(|top| real.starts_with(top)))
+            })
         {
             add(&path, &mut files);
         }
