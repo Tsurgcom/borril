@@ -9,9 +9,9 @@ use crate::wire::{
 };
 use borril_kernel::{
     ActiveHours, BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart, CoreProfileSchema,
-    DenialSource, HostEvent, InstanceId, Limit, ModelPolicy, ModelRef, PermissionRule, PortSpec,
-    ProactiveSettings, ReasoningEffort, ResumeDecision, RuleScope, SkillSummary, StreamMode,
-    TemplateSpec, TimeSettings, ToolSpec, TrustLevel, TurnOutcome,
+    DenialSource, DialogAnswer, HostEvent, InstanceId, Limit, ModelPolicy, ModelRef,
+    PermissionRule, PortSpec, ProactiveSettings, ReasoningEffort, ResumeDecision, RuleScope,
+    SkillSummary, StreamMode, TemplateSpec, TimeSettings, ToolSpec, TrustLevel, TurnOutcome,
 };
 use borril_providers::{
     AnthropicConfig, AnthropicMessagesProvider, ModelPricing, ModelProvider, OpenAiCompatConfig,
@@ -21,7 +21,7 @@ use borril_runtime::skills::{
     Resources, SkillResources, add_resource_hint, skill_resources_from_text,
 };
 use borril_runtime::{
-    AgentEvent, BorrilRuntime, Command, CommandKind, CommandSet, EventSubscription,
+    AgentEvent, BorrilRuntime, Command, CommandKind, CommandSet, Confirmation, EventSubscription,
     InstanceListQuery, MetricsQuery, NewSchedule, ParsedInput, Permission, PermissionMode, Plugin,
     PluginRegistrar, ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, PromptSettings,
     RuntimeError, SequencedAgentEvent, SequencedHostEvent, StoreError, SubagentResult,
@@ -2438,6 +2438,8 @@ async fn handle_register_template(
             tools.push(borril_runtime::search::tool_spec());
         } else if tname == borril_runtime::PROPOSE_PLAN_TOOL {
             tools.push(borril_runtime::plan::tool_spec());
+        } else if tname == borril_runtime::ASK_USER_TOOL {
+            tools.push(borril_runtime::ask::tool_spec());
         } else {
             return Err(RpcError::validation(format!(
                 "template '{}' references unregistered tool '{tname}'",
@@ -2815,6 +2817,8 @@ async fn handle_upsert_template(
             resolved_specs.push(borril_runtime::search::tool_spec());
         } else if tname == borril_runtime::PROPOSE_PLAN_TOOL {
             resolved_specs.push(borril_runtime::plan::tool_spec());
+        } else if tname == borril_runtime::ASK_USER_TOOL {
+            resolved_specs.push(borril_runtime::ask::tool_spec());
         } else {
             return Err(RpcError::validation(format!(
                 "template '{}' references unregistered tool '{tname}'",
@@ -3158,9 +3162,22 @@ fn spend_limit_rpc_error(e: &RuntimeError) -> Option<RpcError> {
     ))
 }
 
+fn confirmation_rpc_error(e: &RuntimeError) -> Option<RpcError> {
+    let RuntimeError::ConfirmationRequired(required) = e else {
+        return None;
+    };
+    Some(RpcError::confirmation_required(
+        e.to_string(),
+        serde_json::to_value(required).unwrap_or(Value::Null),
+    ))
+}
+
 fn command_rpc_error(e: RuntimeError) -> RpcError {
     if let Some(limited) = spend_limit_rpc_error(&e) {
         return limited;
+    }
+    if let Some(confirm) = confirmation_rpc_error(&e) {
+        return confirm;
     }
     match e {
         RuntimeError::Validation(_)
@@ -3811,6 +3828,17 @@ struct SwitchModelParams {
     model: String,
     #[serde(default)]
     effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    confirm: Option<Confirmation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResetModelParams {
+    template_id: String,
+    key: String,
+    #[serde(default)]
+    confirm: Option<Confirmation>,
 }
 
 #[derive(Deserialize)]
@@ -3822,6 +3850,9 @@ struct SetReasoningEffortParams {
 }
 
 fn model_rpc_error(e: RuntimeError) -> RpcError {
+    if let Some(confirm) = confirmation_rpc_error(&e) {
+        return confirm;
+    }
     match e {
         RuntimeError::Validation(message) => RpcError::validation(message),
         RuntimeError::UnknownTemplate(_)
@@ -3846,11 +3877,16 @@ async fn handle_switch_model(state: &DaemonState, params: Value) -> Result<Value
     let p: SwitchModelParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = schedule_instance(&p.template_id, &p.key)?;
-    let switch = state
-        .runtime
-        .switch_model(&id, &p.model, p.effort)
-        .await
-        .map_err(model_rpc_error)?;
+    let switch = match &p.confirm {
+        Some(confirm) => {
+            state
+                .runtime
+                .switch_model_confirmed(&id, &p.model, p.effort, confirm)
+                .await
+        }
+        None => state.runtime.switch_model(&id, &p.model, p.effort).await,
+    }
+    .map_err(model_rpc_error)?;
     serde_json::to_value(switch).map_err(|e| RpcError::internal(e.to_string()))
 }
 
@@ -3870,12 +3906,14 @@ async fn handle_set_reasoning_effort(
 }
 
 async fn handle_reset_model(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let id = InstanceKeyParams::parse(params)?;
-    let switch = state
-        .runtime
-        .reset_model(&id)
-        .await
-        .map_err(model_rpc_error)?;
+    let p: ResetModelParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = schedule_instance(&p.template_id, &p.key)?;
+    let switch = match &p.confirm {
+        Some(confirm) => state.runtime.reset_model_confirmed(&id, confirm).await,
+        None => state.runtime.reset_model(&id).await,
+    }
+    .map_err(model_rpc_error)?;
     serde_json::to_value(switch).map_err(|e| RpcError::internal(e.to_string()))
 }
 
@@ -4311,6 +4349,9 @@ enum WireResumeDecision {
         #[serde(default)]
         reason: String,
     },
+    Answer {
+        answers: Vec<DialogAnswer>,
+    },
 }
 
 fn default_denial_source() -> String {
@@ -4332,6 +4373,7 @@ impl WireResumeDecision {
                 },
                 reason,
             },
+            Self::Answer { answers } => ResumeDecision::Answer { answers },
         }
     }
 }
@@ -4355,6 +4397,10 @@ async fn handle_resume(
         WireResumeDecision::ApprovePlan { mode } => Some(*mode),
         _ => None,
     };
+    let answers = match &p.decision {
+        WireResumeDecision::Answer { answers } => Some(answers.clone()),
+        _ => None,
+    };
     let decision = p.decision.into_kernel();
 
     let initial_durable_seq = state
@@ -4369,6 +4415,18 @@ async fn handle_resume(
     let fanout_rx = state.follow(&id).await;
 
     let resumed = match (plan_mode, by) {
+        _ if answers.is_some() => {
+            let answers = answers.unwrap_or_default();
+            match session.answered_by() {
+                Some(by) => {
+                    state
+                        .runtime
+                        .answer_as(&id, p.interaction_id, answers, by)
+                        .await
+                }
+                None => state.runtime.answer(&id, p.interaction_id, answers).await,
+            }
+        }
         (Some(mode), Some(by)) => {
             state
                 .runtime

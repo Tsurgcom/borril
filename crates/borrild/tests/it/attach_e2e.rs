@@ -1,7 +1,7 @@
-use borril_kernel::{BudgetPolicy, StopReason, TokenUsage};
+use borril_kernel::{BudgetPolicy, Limit, StopReason, TokenUsage};
 use borril_providers::{ProviderEvent, ScriptedProvider};
-use borril_runtime::ScheduleAt;
 use borril_runtime::prelude::*;
+use borril_runtime::{ConfirmationRequired, ScheduleAt};
 use borrild::wire::{RpcError, WireFrame, read_frame, write_frame};
 use borrild::{DaemonConfig, attach};
 use serde_json::{Value, json};
@@ -202,6 +202,11 @@ impl Owner {
     ) -> Self {
         let rt = BorrilRuntime::builder()
             .provider(Arc::new(ScriptedProvider::new("scripted", script)))
+            .limit(
+                borril_runtime::LimitName::SwitchConfirmContextTokens,
+                Limit::At(1),
+            )
+            .unwrap()
             .hygiene(borril_runtime::OutputHygiene {
                 secret_values: vec![SECRET.into()],
                 ..Default::default()
@@ -709,4 +714,162 @@ fn the_attach_socket_lives_in_a_private_directory() {
     let mode = std::fs::metadata(&run).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);
     let _ = std::fs::remove_dir_all(Path::new(&dir));
+}
+
+fn ask_call() -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::ToolCallReady {
+            index: 0,
+            call_id: "q1".into(),
+            name: "ask_user".into(),
+            args: json!({
+                "title": "Logo colour",
+                "questions": [{
+                    "id": "colour",
+                    "text": "Which colour should the logo be?",
+                    "options": [{"id": "red", "label": "Red"}, {"id": "blue", "label": "Blue"}],
+                    "allow_free_text": true
+                }]
+            }),
+        },
+        ProviderEvent::Completed {
+            stop_reason: StopReason::ToolUse,
+            usage: usage(900, 100),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn one_client_sees_a_question_another_answers_and_large_switches_ask_first() {
+    let mut owner = Owner::start(vec![ask_call(), answer("Blue it is.")], "ask").await;
+    owner
+        .host
+        .rpc(
+            "template.upsert",
+            json!({"id": "asker", "model": "scripted/m1", "tools": ["ask_user"],
+                   "switchable_models": ["scripted/m2"]}),
+        )
+        .await
+        .unwrap();
+    owner
+        .host
+        .rpc("instance.watch", json!({"instance_id": "asker:u1"}))
+        .await
+        .unwrap();
+    let mut b = owner.client("client", "terminal B").await;
+    b.rpc("instance.watch", json!({"instance_id": "asker:u1"}))
+        .await
+        .unwrap();
+    owner
+        .host
+        .rpc(
+            "instance.dispatch",
+            json!({"instance_id": "asker:u1", "port_id": "chat", "payload": {"message": "logo"}}),
+        )
+        .await
+        .unwrap();
+    let suspended = owner.host.until_event("suspended").await;
+    let interaction = suspended["interaction"].clone();
+    assert_eq!(interaction["kind"], "ask_user");
+    assert_eq!(
+        interaction["payload"]["dialog"]["questions"][0]["id"],
+        "colour"
+    );
+    let id = interaction["interaction_id"].as_str().unwrap().to_string();
+    b.until_event("suspended").await;
+
+    let approve = b
+        .rpc(
+            "instance.resume",
+            json!({"instance_id": "asker:u1", "interaction_id": id, "decision": {"kind": "approve"}}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        approve.message.contains("can't be approved"),
+        "{}",
+        approve.message
+    );
+
+    b.rpc(
+        "instance.resume",
+        json!({
+            "instance_id": "asker:u1",
+            "interaction_id": id,
+            "decision": {"kind": "answer", "answers": [
+                {"question_id": "colour", "selected": ["blue"], "text": "navy, \u{1b}[2Jplease"}
+            ]},
+        }),
+    )
+    .await
+    .unwrap();
+    let answered = owner.host.until_event("interaction_answered").await;
+    assert_eq!(answered["by"], "terminal B");
+    assert_eq!(answered["approved"], false);
+    assert_eq!(answered["answers"][0]["selected"][0], "blue");
+    let text = answered["answers"][0]["text"].as_str().unwrap();
+    assert!(!text.contains('\u{1b}'), "{text}");
+    let finished = owner.host.until_event("turn_finished").await;
+    assert_eq!(finished["outcome"]["Completed"]["output"], "Blue it is.");
+
+    let refused = b
+        .rpc(
+            "instance.switch_model",
+            json!({"template_id": "asker", "key": "u1", "model": "m2"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, -32008, "{}", refused.message);
+    let required = refused.data.unwrap();
+    let dialog_id = required["dialog"]["id"].as_str().unwrap().to_string();
+    assert_eq!(required["confirm_option"], "switch");
+    assert!(
+        required["dialog"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("uncached")
+    );
+    let typed = b
+        .rpc(
+            "instance.dispatch",
+            json!({"instance_id": "asker:u1", "payload": {"message": "/model m2"},
+                   "parse_commands": true}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(typed.code, -32008, "{}", typed.message);
+    let typed: ConfirmationRequired = serde_json::from_value(typed.data.unwrap()).unwrap();
+    assert_eq!(
+        typed.dialog.id, dialog_id,
+        "a typed /model asks the same question"
+    );
+    let switched = b
+        .rpc(
+            "command.invoke",
+            json!({"instance_id": "asker:u1", "name": "model",
+                   "args": {"model": "m2", "confirm": {"dialog_id": dialog_id, "option": "switch"}}}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !switched["is_error"].as_bool().unwrap_or(false),
+        "{switched}"
+    );
+    let status = b
+        .rpc(
+            "instance.model",
+            json!({"template_id": "asker", "key": "u1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status["current"]["model"], "m2");
+    let reset = b
+        .rpc(
+            "instance.reset_model",
+            json!({"template_id": "asker", "key": "u1"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reset.code, -32008);
+    owner.stop().await;
 }

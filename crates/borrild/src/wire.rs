@@ -5,7 +5,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: &str = "0.13";
+pub const PROTOCOL_VERSION: &str = "0.14";
 
 pub const MIN_PROTOCOL_VERSION: &str = "0.1";
 
@@ -135,6 +135,16 @@ impl RpcError {
     pub fn daily_spend_limit(msg: impl Into<String>, data: Value) -> Self {
         Self {
             code: -32007,
+            message: msg.into(),
+            data: Some(data),
+        }
+    }
+
+    /// The command waits for a person to confirm it; `data` is the
+    /// [`ConfirmationRequired`](borril_runtime::ConfirmationRequired) with its dialog.
+    pub fn confirmation_required(msg: impl Into<String>, data: Value) -> Self {
+        Self {
+            code: -32008,
             message: msg.into(),
             data: Some(data),
         }
@@ -602,7 +612,7 @@ mod tests {
             "0.5"
         );
         assert!(negotiate_protocol_version("1.0", None, None).is_err());
-        assert!(negotiate_protocol_version("0.14", None, None).is_err());
+        assert!(negotiate_protocol_version("0.15", None, None).is_err());
         assert!(negotiate_protocol_version("bad", None, None).is_err());
     }
 
