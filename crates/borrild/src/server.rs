@@ -2181,6 +2181,14 @@ struct UpsertTemplateParams {
     #[serde(default)]
     max_turn_model_calls: Limit<u32>,
     #[serde(default)]
+    wrap_up_warning_permille: Limit<u32>,
+    #[serde(default)]
+    wrap_up_allowance_microdollars: Limit<u64>,
+    #[serde(default)]
+    wrap_up_steps: Limit<u32>,
+    #[serde(default)]
+    wrap_up_notice_amounts: Option<bool>,
+    #[serde(default)]
     max_subagent_depth: Limit<u8>,
     #[serde(default)]
     max_context_tokens: Option<u32>,
@@ -2429,6 +2437,10 @@ async fn handle_upsert_template(
         max_steps_per_turn: p.max_steps_per_turn,
         max_turn_spend_microdollars: p.max_turn_spend_microdollars,
         max_turn_model_calls: p.max_turn_model_calls,
+        wrap_up_warning_permille: p.wrap_up_warning_permille,
+        wrap_up_allowance_microdollars: p.wrap_up_allowance_microdollars,
+        wrap_up_steps: p.wrap_up_steps,
+        wrap_up_notice_amounts: p.wrap_up_notice_amounts,
         ..BudgetPolicy::default()
     };
     if let Some(ctx_toks) = p.max_context_tokens {
@@ -5280,6 +5292,19 @@ fn format_host_event_fields(
             }),
         ),
         HostEvent::TurnFinished { turn_id, outcome } => match outcome {
+            TurnOutcome::BudgetExhausted { output, usage } => (
+                "turn.completed",
+                json!({
+                    "instance_id": instance_id,
+                    "turn_id": turn_id,
+                    "output": output,
+                    "usage": usage,
+                    "cost": compute_cost(&usage),
+                    "stop": "budget_exhausted",
+                    "event_seq": event_seq,
+                    "stream_seq": stream_seq,
+                }),
+            ),
             TurnOutcome::Completed { output, usage } => (
                 "turn.completed",
                 json!({

@@ -152,6 +152,21 @@ class Suspended:
 
 @dataclass(frozen=True)
 class TurnCompleted:
+    """A turn ended with an answer.
+
+    Attributes:
+        text: The answer as text.
+        output: The answer as the model gave it.
+        usage: Tokens the turn used.
+        cost: What the turn cost.
+        turn_id: The turn.
+        instance_id: The agent instance.
+        event_seq: Position in the instance's event stream.
+        budget_exhausted: Whether the turn ran out of its spending limit, so
+            Borril ended it with a short closing message instead of the
+            model's answer. The user can continue in the next message.
+    """
+
     text: str
     output: Any = None
     usage: Usage = field(default_factory=Usage)
@@ -159,6 +174,7 @@ class TurnCompleted:
     turn_id: str = ""
     instance_id: str = ""
     event_seq: int = 0
+    budget_exhausted: bool = False
 
 
 @dataclass(frozen=True)
@@ -211,6 +227,20 @@ AgentEvent = Union[
 
 @dataclass(frozen=True)
 class TurnReply:
+    """The answer to one turn, as `Agent.send` returns it.
+
+    Attributes:
+        text: The answer as text.
+        output: The answer as the model gave it.
+        usage: Tokens the turn used.
+        cost: What the turn cost.
+        turn_id: The turn.
+        instance_id: The agent instance.
+        event_seq: Position in the instance's event stream.
+        budget_exhausted: Whether the turn ran out of its spending limit and
+            ended with Borril's closing message.
+    """
+
     text: str
     output: Any
     usage: Usage
@@ -218,6 +248,7 @@ class TurnReply:
     turn_id: str
     instance_id: str
     event_seq: int = 0
+    budget_exhausted: bool = False
 
 
 def _output_to_text(output: Any) -> str:
@@ -355,6 +386,7 @@ def parse_wire_event(
             turn_id=turn_id,
             instance_id=instance_id,
             event_seq=event_seq,
+            budget_exhausted=data.get("stop") == "budget_exhausted",
         )
 
     if event_type == "turn.failed":

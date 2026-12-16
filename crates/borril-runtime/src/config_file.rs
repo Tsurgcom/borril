@@ -1,4 +1,6 @@
-use crate::profile::{LimitName, LimitOverrides, Profile, usd_to_micro};
+use crate::profile::{
+    LimitKind, LimitName, LimitOverrides, Profile, fraction_to_permille, usd_to_micro,
+};
 use borril_kernel::Limit;
 use borril_providers::{CatalogDocument, ModelCatalog};
 use serde_json::{Map, Value};
@@ -246,20 +248,40 @@ fn parse_section(section: &str, val: &Value) -> Result<LimitOverrides, String> {
 }
 
 fn parse_limit(name: LimitName, val: &Value) -> Result<Limit<u64>, String> {
-    match val {
-        Value::String(s) if s == "unlimited" => Ok(Limit::Unlimited),
-        Value::Number(n) if name.is_money() => {
+    match (name.kind(), val) {
+        (_, Value::String(s)) if s == "unlimited" && name.allows_unlimited() => {
+            Ok(Limit::Unlimited)
+        }
+        (LimitKind::Switch, Value::Bool(b)) => Ok(Limit::At(u64::from(*b))),
+        (LimitKind::Switch, _) => Err("must be true or false".into()),
+        (LimitKind::Fraction, Value::Number(n)) => {
+            let share = n
+                .as_f64()
+                .ok_or_else(|| "must be a fraction from 0 to 1".to_string())?;
+            Ok(Limit::At(fraction_to_permille(share)?))
+        }
+        (LimitKind::Fraction, _) => Err("must be a fraction from 0 to 1, such as 0.8".into()),
+        (LimitKind::Money, Value::Number(n)) => {
             let dollars = n
                 .as_f64()
                 .ok_or_else(|| "must be a number of dollars".to_string())?;
             Ok(Limit::At(usd_to_micro(dollars)?))
         }
-        Value::Number(n) => n
-            .as_u64()
-            .map(Limit::At)
-            .ok_or_else(|| "must be a whole number or \"unlimited\"".to_string()),
-        _ if name.is_money() => Err("must be a number of dollars or \"unlimited\"".into()),
-        _ => Err("must be a whole number or \"unlimited\"".into()),
+        (LimitKind::Money, _) if name.allows_unlimited() => {
+            Err("must be a number of dollars or \"unlimited\"".into())
+        }
+        (LimitKind::Money, _) => Err("must be a number of dollars".into()),
+        (LimitKind::Count, Value::Number(n)) => n.as_u64().map(Limit::At).ok_or_else(|| {
+            if name.allows_unlimited() {
+                "must be a whole number or \"unlimited\"".to_string()
+            } else {
+                "must be a whole number".to_string()
+            }
+        }),
+        (LimitKind::Count, _) if name.allows_unlimited() => {
+            Err("must be a whole number or \"unlimited\"".into())
+        }
+        (LimitKind::Count, _) => Err("must be a whole number".into()),
     }
 }
 

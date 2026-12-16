@@ -153,7 +153,6 @@ fn call_tools(state: &mut InstanceState, request_id: u64, calls: &[(&str, &str)]
             now_ms: 1_000,
             request_id,
             response: ModelResponse {
-                cost_microdollars: 0,
                 text: None,
                 structured_output: None,
                 tool_calls: calls
@@ -273,7 +272,6 @@ fn send_verdict(
     step(
         state,
         KernelEvent::JudgeVerdictReady {
-            cost_microdollars: 0,
             interaction_id: request.interaction_id.clone(),
             decision,
             usage: TokenUsage {
@@ -737,7 +735,6 @@ fn the_judge_sees_only_what_the_host_sent_as_the_users_request() {
             now_ms: 1_000,
             request_id: request,
             response: ModelResponse {
-                cost_microdollars: 0,
                 text: Some("Done.".into()),
                 structured_output: None,
                 tool_calls: vec![],
@@ -813,7 +810,6 @@ fn memory_writes_while_tainted_follow_the_mode() {
                 now_ms: 1_000,
                 request_id: request,
                 response: ModelResponse {
-                    cost_microdollars: 0,
                     text: Some("Done.".into()),
                     structured_output: None,
                     tool_calls: vec![],
@@ -1035,7 +1031,6 @@ fn a_memory_write_from_a_call_the_judge_approved_is_kept_while_tainted() {
             now_ms: 1_000,
             request_id: request,
             response: ModelResponse {
-                cost_microdollars: 0,
                 text: Some("Done.".into()),
                 structured_output: None,
                 tool_calls: vec![],

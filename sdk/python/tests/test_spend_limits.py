@@ -12,6 +12,7 @@ from borril import (
     Agent,
     BorrilDailyLimitError,
     BorrilRpcError,
+    BudgetPolicy,
     DailySpend,
     ModelPricing,
     ProviderSpec,
@@ -122,3 +123,48 @@ class TestDailySpendCap(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWrapUp(unittest.IsolatedAsyncioTestCase):
+    async def test_a_turn_that_cannot_afford_a_call_ends_with_a_typed_closing(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "borril.toml"
+            config.write_text(CATALOG)
+            agent = Agent(
+                name="tight",
+                model="offline/free-1",
+                provider=ProviderSpec.scripted("offline", ["Never sent."]),
+                borrild_bin=BORRILD_BIN,
+                max_turn_spend_usd=0.01,
+                wrap_up_allowance_usd=0,
+                wrap_up_warning_at=0.5,
+                daemon_args=["--config", str(config), "--no-sandbox"],
+            )
+            agent.client.add_pricing(
+                "free-1",
+                ModelPricing(
+                    input_per_mtok_usd=1.0,
+                    cached_read_per_mtok_usd=0.1,
+                    cache_write_per_mtok_usd=1.0,
+                    output_per_mtok_usd=100.0,
+                ),
+            )
+            async with agent:
+                reply = await agent.session("alice").run("hi")
+            self.assertTrue(reply.budget_exhausted)
+            self.assertIn("spending limit", reply.text)
+
+    def test_wrap_up_settings_are_checked_before_they_are_sent(self) -> None:
+        wire = BudgetPolicy(
+            wrap_up_warning_at=0.75, wrap_up_allowance_usd=0.5, wrap_up_steps=2
+        ).to_wire()
+        self.assertEqual(wire["wrap_up_warning_permille"], 750)
+        self.assertEqual(wire["wrap_up_allowance_microdollars"], 500_000)
+        self.assertEqual(wire["wrap_up_steps"], 2)
+        self.assertIsNone(wire["wrap_up_notice_amounts"])
+        with self.assertRaises(ValueError):
+            BudgetPolicy(wrap_up_warning_at=1.5).to_wire()
+        with self.assertRaises(TypeError):
+            BudgetPolicy(wrap_up_allowance_usd=UNLIMITED).to_wire()

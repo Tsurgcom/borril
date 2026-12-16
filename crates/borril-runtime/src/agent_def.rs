@@ -417,6 +417,9 @@ impl AgentDef {
 
     /// Caps what one turn may spend, in micro-dollars, across its whole subagent tree, the
     /// permission judge and compaction. Unset, the active profile decides.
+    ///
+    /// Once the cap is reached the turn wraps up within its allowance, set by
+    /// [`AgentDef::wrap_up_allowance_microdollars`], and never passes the cap plus the allowance.
     pub fn max_turn_spend_microdollars(mut self, cap: impl Into<Limit<u64>>) -> Self {
         self.budget_policy.max_turn_spend_microdollars = cap.into();
         self
@@ -429,6 +432,52 @@ impl AgentDef {
             Limit::At(n) => Limit::At(n.max(1)),
             other => other,
         };
+        self
+    }
+
+    /// Sets the share of the step and spend limits, from 0 to 1, at which every agent in the
+    /// turn is told the turn is getting close to its limit. Unset, the active profile decides.
+    pub fn wrap_up_warning_at(mut self, share: f64) -> Self {
+        let share = if share.is_finite() {
+            share.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.budget_policy.wrap_up_warning_permille = Limit::At((share * 1_000.0).round() as u32);
+        self
+    }
+
+    /// Sets the extra spend, in micro-dollars, the root agent may use to wrap up once the turn
+    /// reaches its spend cap. Zero stops the turn strictly at the cap. Unset, the active
+    /// profile decides.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::AgentDef;
+    ///
+    /// let agent = AgentDef::new("a")
+    ///     .max_turn_spend_microdollars(2_000_000)
+    ///     .wrap_up_allowance_microdollars(250_000);
+    /// # let _ = agent;
+    /// ```
+    pub fn wrap_up_allowance_microdollars(mut self, allowance: u64) -> Self {
+        self.budget_policy.wrap_up_allowance_microdollars = Limit::At(allowance);
+        self
+    }
+
+    /// Sets how many extra model calls the agent may use to wrap up once the turn reaches its
+    /// step limit; the last of them runs without tools. Unset, the active profile decides.
+    pub fn wrap_up_steps(mut self, steps: u32) -> Self {
+        self.budget_policy.wrap_up_steps = Limit::At(steps);
+        self
+    }
+
+    /// Sets whether the limit notices tell the model the dollar amounts: the cap, the spend so
+    /// far and what remains. Unset, the active profile decides, and both profiles leave them
+    /// out.
+    pub fn wrap_up_notice_amounts(mut self, include: bool) -> Self {
+        self.budget_policy.wrap_up_notice_amounts = Some(include);
         self
     }
 

@@ -34,8 +34,8 @@ use borril_kernel::{
     HostEvent, InstanceId, InstanceState, JUDGE_INTERACTION_KIND, JudgeRequest, KernelEvent,
     LifecycleState, ModelError, ModelRef, ModelResponse, PendingToolCall, PermissionMode,
     PermissionSettings, ProjectedRequest, ReasoningBlock, ReasoningEffort, ResumeDecision,
-    SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage, ToolExecutionOutcome,
-    TurnOutcome, TurnPhase, ZoneOffset, project_request,
+    SpendLimit, SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage,
+    ToolExecutionOutcome, TurnOutcome, TurnPhase, ZoneOffset, project_request,
 };
 use borril_providers::{
     CacheMode, CacheRetention, HEAD_MOVED_RESET, ModelProvider, PricingRegistry,
@@ -746,10 +746,18 @@ async fn spawn_judge(
     launch_judge(
         judge,
         handles.store.clone(),
-        handles.pricing.clone(),
         state.id.canonical(),
         request.turn_id.clone(),
         request,
+        crate::spend_gate::SpendGate {
+            budget: state.tree_budget.clone(),
+            pricing: handles.pricing.clone(),
+            limit: if state.tree_budget.in_wrap_up() {
+                SpendLimit::Ceiling
+            } else {
+                SpendLimit::Cap
+            },
+        },
         tx,
     );
 }
@@ -856,6 +864,11 @@ pub(crate) fn fresh_turn_tree_budget(template: &TemplateSpec) -> Arc<ExecutionTr
     Arc::new(ExecutionTreeBudget::with_spend_cap(
         crate::profile::turn_model_calls(template),
         template.budget_policy.max_turn_spend_microdollars.value(),
+        template
+            .budget_policy
+            .wrap_up_allowance_microdollars
+            .value()
+            .unwrap_or(0),
     ))
 }
 
@@ -1057,25 +1070,16 @@ enum ActorInternalEvent {
 }
 
 enum CompactionTaskOutcome {
-    Completed {
-        summary: String,
-        degraded: bool,
-        cost_microdollars: u64,
-    },
-    Declined {
-        detail: String,
-    },
-    Failed {
-        detail: String,
-        cost_microdollars: u64,
-    },
-    FenceLost {
-        expected: u64,
-        observed: u64,
-    },
+    Completed { summary: String, degraded: bool },
+    Declined { detail: String },
+    Failed { detail: String },
+    FenceLost { expected: u64, observed: u64 },
 }
 
 const PROMPT_CACHE_EXPIRY_MARGIN_MS: u64 = 30_000;
+
+const COMPACTION_UNAFFORDABLE: &str =
+    "not compacted: the turn's spending limit has no room left for a summary";
 
 pub(crate) const IDLE_COMPACTION_MISSED_MARGIN_MS: u64 = 10_000;
 
@@ -1747,11 +1751,7 @@ async fn run_instance_actor_inner(
             } => {
                 exec.active_compaction_cancel = None;
                 match outcome {
-                    CompactionTaskOutcome::Completed {
-                        summary,
-                        degraded,
-                        cost_microdollars,
-                    } => {
+                    CompactionTaskOutcome::Completed { summary, degraded } => {
                         if let Some(session) = provider_session.lock().await.as_mut() {
                             session.reset_continuation("compacted").await;
                         }
@@ -1768,22 +1768,12 @@ async fn run_instance_actor_inner(
                         Some(KernelEvent::CompactionCompleted {
                             summary,
                             new_checkpoint_seq,
-                            cost_microdollars,
                         })
                     }
-                    CompactionTaskOutcome::Declined { detail } => {
-                        Some(KernelEvent::CompactionFailed {
-                            detail,
-                            cost_microdollars: 0,
-                        })
+                    CompactionTaskOutcome::Declined { detail }
+                    | CompactionTaskOutcome::Failed { detail } => {
+                        Some(KernelEvent::CompactionFailed { detail })
                     }
-                    CompactionTaskOutcome::Failed {
-                        detail,
-                        cost_microdollars,
-                    } => Some(KernelEvent::CompactionFailed {
-                        detail,
-                        cost_microdollars,
-                    }),
                     CompactionTaskOutcome::FenceLost { expected, observed } => {
                         Some(KernelEvent::FenceLost { expected, observed })
                     }
@@ -2781,6 +2771,7 @@ fn sync_live_turn(
         tainted: t.tainted,
         usage: t.usage,
         started_at_ms: started_at_ms.unwrap_or_else(now_epoch_ms),
+        spend: crate::store::TurnSpend::of(&state.tree_budget),
     });
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = next;
 }
@@ -3221,8 +3212,59 @@ async fn drive_effects(
                 let telemetry = handles.telemetry.clone();
                 let hook_timeout = handles.config_snapshot().hook_timeout;
                 let tx = internal_tx.clone();
+                let gate = (!background && state.active_turn.is_some()).then(|| {
+                    let attempts =
+                        u32::from(reuse_cache) + 1 + u32::from(retry_transcript.is_some());
+                    let input = request
+                        .estimated_input_tokens
+                        .max(transcript_window / 2 + 1_024)
+                        .saturating_mul(attempts);
+                    (
+                        crate::spend_gate::SpendGate {
+                            budget: state.tree_budget.clone(),
+                            pricing: pricing.clone(),
+                            limit: SpendLimit::Cap,
+                        },
+                        conversation_model.clone(),
+                        input,
+                        attempts,
+                    )
+                });
 
                 let fut = async move {
+                    let mut held = None;
+                    let mut per_call_output = None;
+                    if let Some((gate, model, input, attempts)) = gate {
+                        match gate
+                            .reserve(
+                                &model.provider,
+                                &model.model,
+                                input,
+                                crate::spend_gate::OUTPUT_RESERVATION_CAP.saturating_mul(attempts),
+                                &compact_cancel,
+                            )
+                            .await
+                        {
+                            crate::spend_gate::Gated::Run(h) => {
+                                per_call_output = h.granted_output().map(|o| (o / attempts).max(1));
+                                held = Some(h);
+                            }
+                            crate::spend_gate::Gated::Cancelled => return,
+                            crate::spend_gate::Gated::Unaffordable => {
+                                let _ = tx
+                                    .send(ActorInternalEvent::CompactionTaskDone {
+                                        turn_id,
+                                        reason,
+                                        new_checkpoint_seq,
+                                        outcome: CompactionTaskOutcome::Failed {
+                                            detail: COMPACTION_UNAFFORDABLE.into(),
+                                        },
+                                    })
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
                     let decision = if let Some(ref h) = hook {
                         let input = BeforeCompactInput {
                             instance_id: instance_id.canonical(),
@@ -3254,154 +3296,152 @@ async fn drive_effects(
                         BeforeCompactDecision::Proceed
                     };
 
-                    let (
-                        summary,
-                        degraded,
-                        used_provider,
-                        used_model,
-                        used_usage,
-                        cost_usd,
-                        cost_microdollars,
-                    ) = match decision {
-                        BeforeCompactDecision::Decline => {
-                            let detail = "declined by before_compact hook".to_string();
-                            telemetry.emit(GenAiSpan {
-                                trace_id: trace_id_from_seed(&turn_id),
-                                span_id: new_span_id(),
-                                parent_span_id: None,
-                                name: "compact".into(),
-                                operation_name: "compact".into(),
-                                provider_name: None,
-                                request_model: None,
-                                finish_reasons: Vec::new(),
-                                input_tokens: None,
-                                output_tokens: None,
-                                cache_read_tokens: None,
-                                cache_write_tokens: None,
-                                tool_name: None,
-                                tool_call_id: None,
-                                conversation_id: Some(instance_id.canonical()),
-                                turn_id: Some(turn_id.clone()),
-                                cost_usd: None,
-                                is_error: true,
-                                error_message: Some(detail.clone()),
-                                start_time_unix_nano: start_ns,
-                                end_time_unix_nano: now_unix_nano(),
-                            });
-                            let _ = tx
-                                .send(ActorInternalEvent::CompactionTaskDone {
-                                    turn_id,
-                                    reason,
-                                    new_checkpoint_seq,
-                                    outcome: CompactionTaskOutcome::Declined { detail },
-                                })
-                                .await;
-                            return;
-                        }
-                        BeforeCompactDecision::CustomSummary { summary } => {
-                            (summary, false, None, None, None, None, 0)
-                        }
-                        BeforeCompactDecision::Proceed => {
-                            let cached = if reuse_cache {
-                                match run_cached_compaction(
-                                    conversation_provider,
-                                    cached_session,
-                                    request,
-                                    compact_cancel.clone(),
-                                )
-                                .await
-                                {
-                                    Ok(out) => Some(out),
-                                    Err(CachedCompactionError::Cancelled) => return,
-                                    Err(err) if idle => {
-                                        let _ = tx
-                                            .send(ActorInternalEvent::CompactionTaskDone {
-                                                turn_id,
-                                                reason,
-                                                new_checkpoint_seq,
-                                                outcome: CompactionTaskOutcome::Failed {
-                                                    detail: err.to_string(),
-                                                    cost_microdollars: 0,
-                                                },
-                                            })
-                                            .await;
-                                        return;
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            instance_id = %instance_id.canonical(),
-                                            error = %err,
-                                            "cache-reusing compaction failed; summarizing a transcript instead"
-                                        );
-                                        None
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-                            let out = match cached {
-                                Some(out) => out,
-                                None => {
-                                    let out = run_compaction_summary(
-                                        transcript_provider,
-                                        &transcript_model,
-                                        Some(transcript_window),
-                                        &entries_to_summarize,
-                                        previous_summary.as_deref(),
-                                        instructions.as_deref(),
-                                        compact_cancel.clone(),
-                                    )
+                    let (summary, degraded, used_provider, used_model, used_usage, cost_usd) =
+                        match decision {
+                            BeforeCompactDecision::Decline => {
+                                let detail = "declined by before_compact hook".to_string();
+                                telemetry.emit(GenAiSpan {
+                                    trace_id: trace_id_from_seed(&turn_id),
+                                    span_id: new_span_id(),
+                                    parent_span_id: None,
+                                    name: "compact".into(),
+                                    operation_name: "compact".into(),
+                                    provider_name: None,
+                                    request_model: None,
+                                    finish_reasons: Vec::new(),
+                                    input_tokens: None,
+                                    output_tokens: None,
+                                    cache_read_tokens: None,
+                                    cache_write_tokens: None,
+                                    tool_name: None,
+                                    tool_call_id: None,
+                                    conversation_id: Some(instance_id.canonical()),
+                                    turn_id: Some(turn_id.clone()),
+                                    cost_usd: None,
+                                    is_error: true,
+                                    error_message: Some(detail.clone()),
+                                    start_time_unix_nano: start_ns,
+                                    end_time_unix_nano: now_unix_nano(),
+                                });
+                                let _ = tx
+                                    .send(ActorInternalEvent::CompactionTaskDone {
+                                        turn_id,
+                                        reason,
+                                        new_checkpoint_seq,
+                                        outcome: CompactionTaskOutcome::Declined { detail },
+                                    })
                                     .await;
-                                    match retry_transcript {
-                                        Some((provider, model, window))
-                                            if out.used_fallback_digest
-                                                && !compact_cancel.is_cancelled() =>
-                                        {
-                                            tracing::warn!(
-                                                instance_id = %instance_id.canonical(),
-                                                utility_model = %transcript_model.model,
-                                                "utility model could not summarize; using the conversation model"
-                                            );
-                                            run_compaction_summary(
-                                                provider,
-                                                &model,
-                                                Some(window),
-                                                &entries_to_summarize,
-                                                previous_summary.as_deref(),
-                                                instructions.as_deref(),
-                                                compact_cancel.clone(),
-                                            )
-                                            .await
-                                        }
-                                        _ => out,
-                                    }
-                                }
-                            };
-                            if compact_cancel.is_cancelled() {
                                 return;
                             }
-                            let cost = pricing.calculate(&out.provider_id, &out.model, &out.usage);
-                            let cost_microdollars = record_compaction_cost(
-                                store.as_ref(),
-                                &pricing,
-                                &instance_id,
-                                &turn_id,
-                                &turn_id,
-                                &out,
-                                now_unix_nano().saturating_sub(start_ns) / 1_000_000,
-                            )
-                            .await;
-                            (
-                                out.summary,
-                                out.used_fallback_digest,
-                                Some(out.provider_id),
-                                Some(out.model),
-                                Some(out.usage),
-                                Some(cost.total_usd),
-                                cost_microdollars,
-                            )
-                        }
-                    };
+                            BeforeCompactDecision::CustomSummary { summary } => {
+                                (summary, false, None, None, None, None)
+                            }
+                            BeforeCompactDecision::Proceed => {
+                                let cached = if reuse_cache {
+                                    match run_cached_compaction(
+                                        conversation_provider,
+                                        cached_session,
+                                        request,
+                                        per_call_output,
+                                        compact_cancel.clone(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(out) => Some(out),
+                                        Err(CachedCompactionError::Cancelled) => return,
+                                        Err(err) if idle => {
+                                            let _ = tx
+                                                .send(ActorInternalEvent::CompactionTaskDone {
+                                                    turn_id,
+                                                    reason,
+                                                    new_checkpoint_seq,
+                                                    outcome: CompactionTaskOutcome::Failed {
+                                                        detail: err.to_string(),
+                                                    },
+                                                })
+                                                .await;
+                                            return;
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                instance_id = %instance_id.canonical(),
+                                                error = %err,
+                                                "cache-reusing compaction failed; summarizing a transcript instead"
+                                            );
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let out = match cached {
+                                    Some(out) => out,
+                                    None => {
+                                        let out = run_compaction_summary(
+                                            transcript_provider,
+                                            &transcript_model,
+                                            Some(transcript_window),
+                                            &entries_to_summarize,
+                                            previous_summary.as_deref(),
+                                            instructions.as_deref(),
+                                            per_call_output,
+                                            compact_cancel.clone(),
+                                        )
+                                        .await;
+                                        match retry_transcript {
+                                            Some((provider, model, window))
+                                                if out.used_fallback_digest
+                                                    && !compact_cancel.is_cancelled() =>
+                                            {
+                                                tracing::warn!(
+                                                    instance_id = %instance_id.canonical(),
+                                                    utility_model = %transcript_model.model,
+                                                    "utility model could not summarize; using the conversation model"
+                                                );
+                                                run_compaction_summary(
+                                                    provider,
+                                                    &model,
+                                                    Some(window),
+                                                    &entries_to_summarize,
+                                                    previous_summary.as_deref(),
+                                                    instructions.as_deref(),
+                                                    per_call_output,
+                                                    compact_cancel.clone(),
+                                                )
+                                                .await
+                                            }
+                                            _ => out,
+                                        }
+                                    }
+                                };
+                                if compact_cancel.is_cancelled() {
+                                    return;
+                                }
+                                let cost =
+                                    pricing.calculate(&out.provider_id, &out.model, &out.usage);
+                                let cost_microdollars = record_compaction_cost(
+                                    store.as_ref(),
+                                    &pricing,
+                                    &instance_id,
+                                    &turn_id,
+                                    &turn_id,
+                                    &out,
+                                    now_unix_nano().saturating_sub(start_ns) / 1_000_000,
+                                )
+                                .await;
+                                if let Some(h) = held.take() {
+                                    h.settle(cost_microdollars);
+                                }
+                                (
+                                    out.summary,
+                                    out.used_fallback_digest,
+                                    Some(out.provider_id),
+                                    Some(out.model),
+                                    Some(out.usage),
+                                    Some(cost.total_usd),
+                                )
+                            }
+                        };
 
                     if compact_cancel.is_cancelled() {
                         return;
@@ -3468,11 +3508,7 @@ async fn drive_effects(
                                     turn_id,
                                     reason,
                                     new_checkpoint_seq,
-                                    outcome: CompactionTaskOutcome::Completed {
-                                        summary,
-                                        degraded,
-                                        cost_microdollars,
-                                    },
+                                    outcome: CompactionTaskOutcome::Completed { summary, degraded },
                                 })
                                 .await;
                         }
@@ -3521,10 +3557,7 @@ async fn drive_effects(
                                     turn_id,
                                     reason,
                                     new_checkpoint_seq,
-                                    outcome: CompactionTaskOutcome::Failed {
-                                        detail,
-                                        cost_microdollars,
-                                    },
+                                    outcome: CompactionTaskOutcome::Failed { detail },
                                 })
                                 .await;
                         }
@@ -3541,6 +3574,7 @@ async fn drive_effects(
                 request_id,
                 request,
                 use_fallback,
+                spend_limit,
             } => {
                 exec.last_model_call_ms = Some(now_epoch_ms());
                 if let Some(prev) = exec.active_stream.take() {
@@ -3597,6 +3631,8 @@ async fn drive_effects(
                     template: state.template.clone(),
                     template_generation: handles.template.generation,
                     tree_budget: state.tree_budget.clone(),
+                    spend_limit,
+                    runtime: Some(handles.runtime.clone()),
                     request,
                     session_slot: effective_session_slot,
                     provider: effective_provider,
@@ -4298,6 +4334,8 @@ pub(crate) struct ModelStreamParams {
     pub template: Arc<TemplateSpec>,
     pub template_generation: u64,
     pub tree_budget: Arc<ExecutionTreeBudget>,
+    pub spend_limit: SpendLimit,
+    pub runtime: Option<std::sync::Weak<RuntimeInner>>,
     pub request: ProjectedRequest,
     pub session_slot: SharedProviderSession,
     pub provider: Arc<dyn ModelProvider>,
@@ -4341,6 +4379,8 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             template,
             template_generation,
             tree_budget,
+            spend_limit,
+            runtime,
             request,
             session_slot,
             provider,
@@ -4433,8 +4473,46 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             },
         };
 
+        let gate = crate::spend_gate::SpendGate {
+            budget: tree_budget.clone(),
+            pricing: pricing.clone(),
+            limit: spend_limit,
+        };
+        let max_output = session_capabilities_max_output(provider.as_ref(), &model_name);
+        let held = match gate
+            .reserve(
+                &provider_id,
+                &model_name,
+                request.estimated_input_tokens,
+                max_output,
+                &cancel,
+            )
+            .await
+        {
+            crate::spend_gate::Gated::Run(held) => held,
+            crate::spend_gate::Gated::Cancelled => {
+                *session_slot.lock().await = Some(session);
+                return;
+            }
+            crate::spend_gate::Gated::Unaffordable => {
+                *session_slot.lock().await = Some(session);
+                if tree_budget.enter_wrap_up()
+                    && let Some(rt) = runtime.as_ref().and_then(std::sync::Weak::upgrade)
+                {
+                    rt.stop_tree_subagents(&root_instance_id);
+                }
+                let _ = internal_tx
+                    .send(KernelEvent::ModelCallUnaffordable {
+                        request_id,
+                        spend_limit,
+                    })
+                    .await;
+                return;
+            }
+        };
+
         let hook_snapshot = hooks.snapshot().await;
-        let overrides = if let Some(ref h) = hook_snapshot {
+        let mut overrides = if let Some(ref h) = hook_snapshot {
             let input = BeforeProviderRequestInput {
                 instance_id: instance_id.canonical(),
                 turn_id: turn_id.clone(),
@@ -4456,12 +4534,14 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             Default::default()
         };
 
+        held.apply(&mut overrides);
         let stream_res = session
             .stream_with_overrides(request, overrides, cancel.clone())
             .await;
         let mut stream = match stream_res {
             Ok(s) => s,
             Err(e) => {
+                held.release();
                 if cancel.is_cancelled() {
                     session.reset_continuation("cancelled").await;
                     *session_slot.lock().await = Some(session);
@@ -4921,6 +5001,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
         }
 
         let cost = pricing.calculate(&provider_id, &model_name, &usage);
+        held.settle(u64::try_from(cost.cost_microdollars).unwrap_or(0));
         if let Some(ref bus) = events {
             bus.emit_agent_event(AgentEvent::Usage {
                 turn_id: turn_id.clone(),
@@ -4929,6 +5010,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                 model: model_name.clone(),
                 usage,
                 cost_usd: cost.total_usd,
+                turn_spend: crate::store::TurnSpend::of(&tree_budget),
             });
         }
 
@@ -5026,11 +5108,19 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     reasoning_blocks,
                     stop_reason,
                     usage,
-                    cost_microdollars: u64::try_from(cost.cost_microdollars).unwrap_or(0),
                 },
             })
             .await;
     })
+}
+
+fn session_capabilities_max_output(provider: &dyn ModelProvider, model: &str) -> u32 {
+    let max = provider.capabilities(model).max_output_tokens;
+    if max == 0 {
+        crate::spend_gate::OUTPUT_RESERVATION_CAP
+    } else {
+        max
+    }
 }
 
 async fn resolve_provider_for_id(

@@ -42,6 +42,31 @@ pub struct EntryMetadata {
     pub steer_seq: Option<u64>,
     #[serde(skip_serializing_if = "InputOrigin::is_host")]
     pub origin: InputOrigin,
+    /// The turn limit this notice is about. Only the kernel writes it, so text elsewhere that
+    /// looks like a notice never moves a turn's limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_notice: Option<BudgetNotice>,
+}
+
+/// A notice Borril adds to a turn as it nears or reaches a limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetNotice {
+    /// The turn's subagent tree has spent the warning share of its spend cap.
+    SpendWarning,
+    /// The spend cap is reached and the root agent is wrapping up within the allowance.
+    SpendWrapUp,
+    /// The agent has made the warning share of its model calls.
+    StepWarning,
+    /// The step limit is reached and the agent is wrapping up within its extra steps.
+    StepWrapUp,
+}
+
+impl BudgetNotice {
+    /// Returns whether the notice tells the agent to wrap up, rather than warning it.
+    pub fn is_wrap_up(self) -> bool {
+        matches!(self, Self::SpendWrapUp | Self::StepWrapUp)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

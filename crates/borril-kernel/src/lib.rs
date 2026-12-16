@@ -11,14 +11,17 @@ pub mod time;
 pub mod tool_call;
 pub mod types;
 
-pub use budget::{BudgetReservation, ExecutionTreeBudget, TreeRole};
+pub use budget::{
+    BudgetReservation, CallPrice, ExecutionTreeBudget, MIN_CALL_OUTPUT_TOKENS, SpendLimit,
+    SpendReservation, TreeRole,
+};
 pub use events::{
     Effect, ExecutableToolCall, GateVerdict, HookVerdict, HostEvent, KernelEvent, ModelError,
     ModelResponse, ToolCallReview, ToolExecutionOutcome,
 };
 pub use frame::{
-    EntryMetadata, FrameEntry, FrameEntryKind, FrameLog, HiddenRanges, ProjectedBlock,
-    ProjectedMessage, ProjectedRequest, ProjectedRole, RedoStash, WRAPPER_TAGS,
+    BudgetNotice, EntryMetadata, FrameEntry, FrameEntryKind, FrameLog, HiddenRanges,
+    ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole, RedoStash, WRAPPER_TAGS,
     compute_host_truth_diff, deterministic_repair_id, estimate_static_overhead_tokens,
     neutralise_wrapper_tags, project_request, select_compaction_cut, unmark_untrusted,
 };
@@ -37,7 +40,9 @@ pub use state::{
     PendingToolCall, ResumePoint, StreamState, SuspendedSnapshot, ToolCallResult, ToolCallSlot,
     TurnPhase, TurnState, apply_host_truth_diff,
 };
-pub use step::{JUDGE_INTERACTION_KIND, step};
+pub use step::{
+    BUDGET_EXHAUSTED_CLOSING, JUDGE_INTERACTION_KIND, WRAP_UP_NOTICE, WRAP_UP_WARNING_NOTICE, step,
+};
 pub use time::{
     ActiveHours, ClockTime, DEFAULT_PROACTIVE_MAX_PER_DAY, MIN_PROACTIVE_INTERVAL,
     ProactiveSettings, TimeSettings, ZoneOffset, render_budget_note, render_message_stamp,

@@ -35,6 +35,9 @@ models_files = []
 # pricing = { input = 0.10, output = 0.40 }   # dollars per million tokens
 
 # Limits take a number or "unlimited". Dollar amounts take a number of dollars, such as 2.5.
+# The wrap-up settings take no "unlimited": wrap_up_warning_at is a fraction from 0 to 1,
+# wrap_up_allowance_usd dollars, wrap_up_steps a whole number, wrap_up_notice_amounts true or
+# false. A turn's hard spend ceiling is max_turn_spend_usd + wrap_up_allowance_usd.
 # Leave a key out to keep the built-in value; the values below are the built-in values.
 
 [development.limits]
@@ -45,6 +48,15 @@ max_subagent_depth = 3                # how deep subagents nest, at most 8
 max_concurrent_subagents = 8          # subagents running at once under one root instance
 # max_turn_model_calls                # model calls in a turn's whole subagent tree; left out,
                                       # development derives it as 2 × max_steps_per_turn
+wrap_up_warning_at = 0.8              # share of the step and spend limits at which every
+                                      # agent in the turn is told to start finishing up
+wrap_up_allowance_usd = 2             # extra spend the root agent may use to wrap up once
+                                      # max_turn_spend_usd is reached; 0 = strict stop at the
+                                      # limit. No call ever passes the limit plus this amount.
+wrap_up_steps = 3                     # extra model calls to wrap up once max_steps_per_turn
+                                      # is reached; the last one answers without tools
+wrap_up_notice_amounts = false        # true tells the model the limit, the spend so far and
+                                      # what remains; false keeps dollar amounts out
 
 [production.limits]
 max_steps_per_turn = 50
@@ -53,6 +65,10 @@ daily_spend_per_user_usd = 5
 max_subagent_depth = 3
 max_concurrent_subagents = 3
 max_turn_model_calls = 100
+wrap_up_warning_at = 0.8
+wrap_up_allowance_usd = 0.5           # 0 = strict stop at max_turn_spend_usd
+wrap_up_steps = 3
+wrap_up_notice_amounts = false
 
 # Daemon settings. A borrild flag of the same meaning wins over the key.
 [daemon]

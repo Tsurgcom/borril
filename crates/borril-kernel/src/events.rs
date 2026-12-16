@@ -1,3 +1,4 @@
+use crate::budget::SpendLimit;
 use crate::frame::{FrameEntry, ProjectedRequest};
 use crate::permissions::{JudgeDecision, JudgeRequest};
 use crate::rewind::{HeadMoveRefusal, HeadMoveReport};
@@ -20,9 +21,6 @@ pub struct ModelResponse {
     pub reasoning_blocks: Vec<ReasoningBlock>,
     pub stop_reason: StopReason,
     pub usage: TokenUsage,
-    /// What the call cost in micro-dollars, priced by the runtime; 0 when the price is unknown.
-    #[serde(default)]
-    pub cost_microdollars: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +217,12 @@ pub enum KernelEvent {
         error: ModelError,
         now_ms: u64,
     },
+    /// The model call `request_id` could not be reserved under `spend_limit`, the limit its
+    /// `CallModel` effect carried, so it was not sent.
+    ModelCallUnaffordable {
+        request_id: u64,
+        spend_limit: SpendLimit,
+    },
     BackoffElapsed {
         turn_id: String,
         generation: u64,
@@ -244,11 +248,9 @@ pub enum KernelEvent {
     CompactionCompleted {
         summary: String,
         new_checkpoint_seq: u64,
-        cost_microdollars: u64,
     },
     CompactionFailed {
         detail: String,
-        cost_microdollars: u64,
     },
     BackgroundCompactionFinished {
         new_checkpoint_seq: u64,
@@ -289,7 +291,6 @@ pub enum KernelEvent {
         interaction_id: String,
         decision: JudgeDecision,
         usage: TokenUsage,
-        cost_microdollars: u64,
         now_ms: u64,
     },
     JudgeRecovery {
@@ -327,6 +328,8 @@ pub enum Effect {
         request_id: u64,
         request: ProjectedRequest,
         use_fallback: bool,
+        /// The limit the call's worst-case cost is reserved against.
+        spend_limit: SpendLimit,
     },
     CompactContext {
         fence: u64,

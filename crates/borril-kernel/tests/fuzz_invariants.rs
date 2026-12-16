@@ -217,7 +217,11 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
             InstanceId::new("fuzz_tutor", format!("u_{seed}")),
             tpl.clone(),
             1,
-            Arc::new(ExecutionTreeBudget::new(16)),
+            Arc::new(ExecutionTreeBudget::with_spend_cap(
+                16,
+                Some(1_000_000),
+                200_000,
+            )),
             false,
         );
 
@@ -241,7 +245,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
         for step_num in 0..100usize {
             now_ms += 50;
 
-            let choice = rng.range(24);
+            let choice = rng.range(25);
             let event = match choice {
                 0..=2
                     if state.active_turn.is_none() && state.lifecycle == LifecycleState::Active =>
@@ -302,7 +306,6 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                                 calls.push(c);
                             }
                             ModelResponse {
-                                cost_microdollars: 0,
                                 text: if rng.range(2) == 0 {
                                     Some("calling tools".into())
                                 } else {
@@ -324,7 +327,6 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                             }
                         }
                         2 => ModelResponse {
-                            cost_microdollars: 0,
                             text: Some(format!("answer {step_num}")),
                             structured_output: None,
                             tool_calls: vec![],
@@ -337,7 +339,6 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                             },
                         },
                         3 => ModelResponse {
-                            cost_microdollars: 0,
                             text: Some("partial".into()),
                             structured_output: None,
                             tool_calls: vec![],
@@ -346,7 +347,6 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                             usage: TokenUsage::default(),
                         },
                         4 => ModelResponse {
-                            cost_microdollars: 0,
                             text: Some("cut off".into()),
                             structured_output: None,
                             tool_calls: vec![],
@@ -355,7 +355,6 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                             usage: TokenUsage::default(),
                         },
                         _ => ModelResponse {
-                            cost_microdollars: 0,
                             text: Some("refused".into()),
                             structured_output: None,
                             tool_calls: vec![],
@@ -370,6 +369,14 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                         response: resp,
                     }
                 }
+                24 if !known_req_ids.is_empty() => KernelEvent::ModelCallUnaffordable {
+                    request_id: *known_req_ids.last().unwrap(),
+                    spend_limit: if rng.range(2) == 0 {
+                        borril_kernel::SpendLimit::Cap
+                    } else {
+                        borril_kernel::SpendLimit::Ceiling
+                    },
+                },
                 8 if !known_req_ids.is_empty() => {
                     let rid = *known_req_ids.last().unwrap();
                     let err = match rng.range(6) {
@@ -491,12 +498,10 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                     let seq = pending_compaction_seq.take().unwrap();
                     if rng.range(3) == 0 {
                         KernelEvent::CompactionFailed {
-                            cost_microdollars: 0,
                             detail: "failed".into(),
                         }
                     } else {
                         KernelEvent::CompactionCompleted {
-                            cost_microdollars: 0,
                             summary: "compact summary".into(),
                             new_checkpoint_seq: seq,
                         }

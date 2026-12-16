@@ -1835,6 +1835,7 @@ async fn m6_compaction_overflow_retries_smaller_slice_and_fallback_keeps_newest(
         &entries,
         None,
         None,
+        None,
         CancellationToken::new(),
     )
     .await;

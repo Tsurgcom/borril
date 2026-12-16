@@ -1,4 +1,5 @@
 use crate::actor::now_epoch_ms;
+use crate::spend_gate::{Gated, SpendGate};
 use crate::store::{BorrilStore, TraceRecord};
 use borril_kernel::{
     CoreProfile, JudgeDecision, JudgeRequest, JudgeVerdict, KernelEvent, ModelRef, ProjectedBlock,
@@ -6,8 +7,8 @@ use borril_kernel::{
     TokenUsage,
 };
 use borril_providers::{
-    CacheRetention, ModelProvider, PricingRegistry, ProviderEvent, ProviderRequestOverrides,
-    RequestPurpose, SessionConfig,
+    CacheRetention, ModelProvider, ProviderEvent, ProviderRequestOverrides, RequestPurpose,
+    SessionConfig,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -116,6 +117,7 @@ pub(crate) async fn run_judge(
     provider: Arc<dyn ModelProvider>,
     model: ModelRef,
     request: &JudgeRequest,
+    max_output_tokens: u32,
     cancel: CancellationToken,
 ) -> (JudgeDecision, TokenUsage) {
     let host_attached = request.attended;
@@ -147,7 +149,7 @@ pub(crate) async fn run_judge(
     };
     let overrides = ProviderRequestOverrides {
         reasoning_effort: Some(ReasoningEffort::None),
-        max_output_tokens: Some(JUDGE_MAX_OUTPUT_TOKENS),
+        max_output_tokens: Some(max_output_tokens.min(JUDGE_MAX_OUTPUT_TOKENS)),
         purpose: RequestPurpose::Judge,
         ..ProviderRequestOverrides::default()
     };
@@ -204,19 +206,57 @@ pub(crate) async fn run_judge(
 pub(crate) fn launch_judge(
     judge: Option<(Arc<dyn ModelProvider>, ModelRef)>,
     store: Arc<dyn BorrilStore>,
-    pricing: Arc<PricingRegistry>,
     instance_id: String,
     root_turn_id: String,
     request: JudgeRequest,
+    gate: SpendGate,
     tx: mpsc::Sender<KernelEvent>,
 ) {
+    let pricing = gate.pricing.clone();
     tokio::spawn(async move {
-        let (decision, usage, cost_microdollars) = match judge {
+        let unaffordable = |request: &JudgeRequest| JudgeDecision {
+            verdict: JudgeVerdict::Escalate,
+            reason: "the judge could not run: the turn's spending limit has no room left".into(),
+            host_attached: request.attended,
+        };
+        let (decision, usage) = match judge {
             Some((provider, model)) => {
+                let held = match gate
+                    .reserve(
+                        &model.provider,
+                        &model.model,
+                        judge_projection(&request).estimated_input_tokens,
+                        JUDGE_MAX_OUTPUT_TOKENS,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                {
+                    Gated::Run(held) => Some(held),
+                    Gated::Unaffordable | Gated::Cancelled => None,
+                };
+                let Some(held) = held else {
+                    let _ = tx
+                        .send(KernelEvent::JudgeVerdictReady {
+                            interaction_id: request.interaction_id.clone(),
+                            decision: unaffordable(&request),
+                            usage: TokenUsage::default(),
+                            now_ms: now_epoch_ms(),
+                        })
+                        .await;
+                    return;
+                };
                 let started = Instant::now();
-                let (decision, usage) =
-                    run_judge(provider, model.clone(), &request, CancellationToken::new()).await;
+                let max_output = held.granted_output().unwrap_or(JUDGE_MAX_OUTPUT_TOKENS);
+                let (decision, usage) = run_judge(
+                    provider,
+                    model.clone(),
+                    &request,
+                    max_output,
+                    CancellationToken::new(),
+                )
+                .await;
                 let cost = pricing.calculate(&model.provider, &model.model, &usage);
+                held.settle(u64::try_from(cost.cost_microdollars).unwrap_or(0));
                 let trace = TraceRecord {
                     id: 0,
                     instance_id: instance_id.clone(),
@@ -244,11 +284,7 @@ pub(crate) fn launch_judge(
                 if let Err(error) = store.append_instance_trace(&trace).await {
                     tracing::warn!(%error, %instance_id, "judge trace not recorded");
                 }
-                (
-                    decision,
-                    usage,
-                    u64::try_from(cost.cost_microdollars).unwrap_or(0),
-                )
+                (decision, usage)
             }
             None => (
                 JudgeDecision {
@@ -257,7 +293,6 @@ pub(crate) fn launch_judge(
                     host_attached: request.attended,
                 },
                 TokenUsage::default(),
-                0,
             ),
         };
         let _ = tx
@@ -265,7 +300,6 @@ pub(crate) fn launch_judge(
                 interaction_id: request.interaction_id,
                 decision,
                 usage,
-                cost_microdollars,
                 now_ms: now_epoch_ms(),
             })
             .await;

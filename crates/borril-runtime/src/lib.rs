@@ -26,6 +26,7 @@ pub mod schema;
 pub mod session;
 pub mod skills;
 pub mod spend;
+mod spend_gate;
 pub mod store;
 pub mod stream;
 pub mod subagent;
@@ -69,8 +70,8 @@ pub use proactive::{
     ProactiveOutcome, ProactiveSkip, ProactiveSubscription, is_proactive_turn,
 };
 pub use profile::{
-    DEFAULT_LIMITS, EffectiveLimits, LimitName, LimitOverrides, LimitSource, Profile, format_usd,
-    usd_to_micro,
+    DEFAULT_LIMITS, EffectiveLimits, LimitKind, LimitName, LimitOverrides, LimitSource, Profile,
+    format_usd, fraction_to_permille, usd_to_micro,
 };
 pub use runtime::{
     BorrilRuntime, DispatchHandle, EditHandle, ProviderSummary, ResumeHandle, RuntimeConfig,
@@ -94,7 +95,7 @@ pub use store::{
     InstanceListQuery, LiveTurnStatus, MetricsGroup, MetricsQuery, MetricsSummary,
     ProactiveEventRecord, RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind, SqliteOptions,
     SqliteSynchronous, StoreError, SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery,
-    TraceRecord, UpgradePolicy, VaultEntry,
+    TraceRecord, TurnSpend, UpgradePolicy, VaultEntry,
 };
 pub use stream::{FenceScrubber, RunawayStreamWatch};
 pub use subagent::{

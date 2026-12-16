@@ -318,6 +318,40 @@ pub struct LiveTurnStatus {
     pub tainted: bool,
     pub usage: TokenUsage,
     pub started_at_ms: u64,
+    #[serde(default)]
+    pub spend: TurnSpend,
+}
+
+/// Where a running turn stands against its spending limit, counted across its whole subagent tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnSpend {
+    /// Settled spend of the turn so far, in micro-dollars.
+    pub spent_microdollars: u64,
+    /// Spend held for model calls still running, included in `spent_microdollars` once they settle.
+    pub reserved_microdollars: u64,
+    /// Spending limit for the turn, or `None` when the turn has none.
+    pub cap_microdollars: Option<u64>,
+    /// Extra spend the root agent may use to wrap up once the limit is reached.
+    pub allowance_microdollars: u64,
+    /// Hard ceiling, the limit plus the allowance, that no call is allowed to pass.
+    pub ceiling_microdollars: Option<u64>,
+    /// Whether the turn has reached its limit and is wrapping up.
+    pub wrapping_up: bool,
+}
+
+impl TurnSpend {
+    /// Reads the current state of a turn's shared tree budget.
+    pub fn of(budget: &borril_kernel::ExecutionTreeBudget) -> Self {
+        let spent = budget.spent_microdollars();
+        Self {
+            spent_microdollars: spent,
+            reserved_microdollars: budget.committed_microdollars().saturating_sub(spent),
+            cap_microdollars: budget.spend_cap_microdollars(),
+            allowance_microdollars: budget.allowance_microdollars(),
+            ceiling_microdollars: budget.ceiling_microdollars(),
+            wrapping_up: budget.in_wrap_up(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -500,7 +534,7 @@ impl SubagentStatus {
     /// A cancelled run counts as stopped, not failed, because its work is kept.
     pub fn from_outcome(outcome: &TurnOutcome) -> Self {
         match outcome {
-            TurnOutcome::Completed { .. } => Self::Completed,
+            TurnOutcome::Completed { .. } | TurnOutcome::BudgetExhausted { .. } => Self::Completed,
             TurnOutcome::Suspended { .. } => Self::Waiting,
             TurnOutcome::Failed {
                 code: FailureCode::Cancelled | FailureCode::RecoveryRequired,

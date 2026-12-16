@@ -45,6 +45,9 @@ pub const MAX_SUBAGENT_MESSAGE_CHARS: usize = 4_000;
 /// Most subagents `list_subagents` shows, newest first.
 pub const MAX_LISTED_SUBAGENTS: usize = 20;
 
+const NO_SUBAGENTS_AT_CAP: &str =
+    "not started: this turn has reached its spending limit, so no subagent can start or resume";
+
 const LIST_PREVIEW_CHARS: usize = 300;
 const CONTINUE_MESSAGE: &str =
     "You were stopped before you finished. Continue your task from where you left off.";
@@ -93,6 +96,9 @@ pub struct SubagentResult {
     pub outcome: TurnOutcome,
     /// Whether the subagent has read untrusted input, so its outcome may carry injected text.
     pub tainted: bool,
+    /// The last text the subagent wrote in this run, kept so a parent whose subagent was
+    /// stopped still gets its latest work.
+    pub latest_text: Option<String>,
 }
 
 impl SubagentResult {
@@ -130,6 +136,11 @@ impl SubagentResult {
         if let Some(note) = note {
             out["note"] = json!(note);
         }
+        if self.status != SubagentStatus::Completed
+            && let Some(latest) = &self.latest_text
+        {
+            out["latest"] = json!(latest);
+        }
         out
     }
 
@@ -147,6 +158,7 @@ impl SubagentResult {
                 usage: TokenUsage::default(),
             },
             tainted: record.tainted,
+            latest_text: None,
         }
     }
 }
@@ -459,7 +471,9 @@ fn text_preview(value: &Value) -> String {
 
 fn outcome_preview(outcome: &TurnOutcome) -> Value {
     match outcome {
-        TurnOutcome::Completed { output, .. } => json!(text_preview(output)),
+        TurnOutcome::Completed { output, .. } | TurnOutcome::BudgetExhausted { output, .. } => {
+            json!(text_preview(output))
+        }
         TurnOutcome::Failed { detail, .. } => json!(text_preview(&json!(detail))),
         TurnOutcome::GateFailed { diagnostics, .. } => json!(text_preview(&json!(diagnostics))),
         TurnOutcome::Suspended { interaction, .. } => {
@@ -533,6 +547,7 @@ impl ChildRun {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Prepared {
     Run(Box<ChildRun>),
     Settled(SubagentResult),
@@ -684,6 +699,9 @@ impl RuntimeInner {
     ) -> Result<Prepared, RuntimeError> {
         if self.is_shutting_down() {
             return Err(RuntimeError::Draining);
+        }
+        if parent_ctx.tree_budget.in_wrap_up() {
+            return Err(RuntimeError::Validation(NO_SUBAGENTS_AT_CAP.into()));
         }
         let parent_template = self.parent_template(parent_ctx).await?;
         if !parent_template.allows_subagent(&req.template_id) {
@@ -850,6 +868,7 @@ impl RuntimeInner {
                 status: record.status,
                 outcome,
                 tainted: record.tainted,
+                latest_text: None,
             }));
         };
         let entry = self.template_entry(&record.template_id).await?;
@@ -1044,6 +1063,9 @@ impl RuntimeInner {
     ) -> Result<SubagentResult, RuntimeError> {
         let record = self.owned_subagent(&caller.instance(), subagent_id).await?;
         if let Caller::Parent(ctx) = &caller {
+            if ctx.tree_budget.in_wrap_up() {
+                return Err(RuntimeError::Validation(NO_SUBAGENTS_AT_CAP.into()));
+            }
             let parent_template = self.parent_template(ctx).await?;
             if !parent_template.allows_subagent(&record.template_id) {
                 return Err(RuntimeError::SubagentNotAllowed {
@@ -1165,6 +1187,21 @@ impl RuntimeInner {
         let deadline = tokio::time::Instant::now() + STOP_WAIT;
         while self.is_subagent_live(instance_id) && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub(crate) fn stop_tree_subagents(&self, root: &InstanceId) {
+        let root = root.canonical();
+        let tokens: Vec<CancellationToken> = self
+            .active_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|entry| entry.root_canonical == root)
+            .map(|entry| entry.cancel.clone())
+            .collect();
+        for token in tokens {
+            token.cancel();
         }
     }
 
@@ -1409,6 +1446,7 @@ async fn run_child(rt: Arc<RuntimeInner>, run: ChildRun, registered: Registered)
         .await
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Flow {
     Continue,
     Done(SubagentResult),
@@ -1443,6 +1481,7 @@ struct ChildLoop {
     taint_persisted: bool,
     live_taint: Arc<AtomicBool>,
     cancel_sent: bool,
+    latest_text: Option<String>,
     internal_tx: mpsc::Sender<KernelEvent>,
     internal_rx: mpsc::Receiver<KernelEvent>,
     active_stream: Option<ActiveStreamTask>,
@@ -1489,6 +1528,7 @@ impl ChildLoop {
             taint_persisted: false,
             live_taint,
             cancel_sent: false,
+            latest_text: None,
             internal_tx,
             internal_rx,
             active_stream: None,
@@ -1504,6 +1544,19 @@ impl ChildLoop {
         }
     }
 
+    fn note_latest_text(&mut self, entry: &borril_kernel::FrameEntry) {
+        let text = match &entry.kind {
+            FrameEntryKind::AssistantText { text, .. } => Some(text),
+            FrameEntryKind::AssistantToolCalls {
+                text: Some(text), ..
+            } => Some(text),
+            _ => None,
+        };
+        if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
+            self.latest_text = Some(text.clone());
+        }
+    }
+
     fn result(&self, outcome: TurnOutcome) -> SubagentResult {
         SubagentResult {
             subagent_id: self.record.subagent_id.clone(),
@@ -1511,6 +1564,7 @@ impl ChildLoop {
             status: SubagentStatus::from_outcome(&outcome),
             outcome,
             tainted: self.record.tainted || self.live_taint.load(Ordering::SeqCst),
+            latest_text: self.latest_text.clone(),
         }
     }
 
@@ -2011,6 +2065,9 @@ impl ChildLoop {
             let lease_ms = self.config.lease_ms;
             match effect {
                 Effect::PersistFrameAppend { fence, entries } => {
+                    for entry in &entries {
+                        self.note_latest_text(entry);
+                    }
                     let baseline = state.host_truth_baseline.clone();
                     let res = retry_store_op(|| {
                         self.rt.store.append_frame_fenced(
@@ -2040,6 +2097,7 @@ impl ChildLoop {
                     batch_id,
                     assistant_entry,
                 } => {
+                    self.note_latest_text(&assistant_entry);
                     let res = retry_store_op(|| {
                         self.rt.store.append_frame_fenced(
                             &self.instance_id,
@@ -2106,10 +2164,14 @@ impl ChildLoop {
                     launch_judge(
                         judge,
                         self.rt.store.clone(),
-                        self.rt.pricing.clone(),
                         self.instance_id.canonical(),
                         self.driver.root_turn_id.clone(),
                         request,
+                        crate::spend_gate::SpendGate {
+                            budget: self.driver.tree_budget.clone(),
+                            pricing: self.rt.pricing.clone(),
+                            limit: borril_kernel::SpendLimit::Cap,
+                        },
                         self.internal_tx.clone(),
                     );
                 }
@@ -2261,7 +2323,7 @@ impl ChildLoop {
                     host_truth_baseline,
                     core_profile_baseline,
                 } => {
-                    let (summary, cost_microdollars) = self
+                    let summary = match self
                         .compact(
                             reason,
                             entries_to_summarize,
@@ -2269,7 +2331,17 @@ impl ChildLoop {
                             request,
                             use_fallback,
                         )
-                        .await;
+                        .await
+                    {
+                        Ok(summary) => summary,
+                        Err(detail) => {
+                            effects.extend(borril_kernel::step(
+                                state,
+                                KernelEvent::CompactionFailed { detail },
+                            ));
+                            continue;
+                        }
+                    };
                     if let Err(error) = self
                         .rt
                         .store
@@ -2292,7 +2364,6 @@ impl ChildLoop {
                         KernelEvent::CompactionCompleted {
                             summary,
                             new_checkpoint_seq,
-                            cost_microdollars,
                         },
                     ));
                 }
@@ -2300,6 +2371,7 @@ impl ChildLoop {
                     request_id,
                     request,
                     use_fallback,
+                    spend_limit,
                 } => {
                     if let Some(prev) = self.active_stream.take() {
                         prev.cancel_gracefully().await;
@@ -2349,6 +2421,8 @@ impl ChildLoop {
                         template: state.template.clone(),
                         template_generation: self.template_generation,
                         tree_budget: self.driver.tree_budget.clone(),
+                        spend_limit,
+                        runtime: Some(Arc::downgrade(&self.rt)),
                         request,
                         session_slot,
                         provider,
@@ -2569,13 +2643,46 @@ impl ChildLoop {
         previous_summary: Option<String>,
         request: borril_kernel::ProjectedRequest,
         use_fallback: bool,
-    ) -> (String, u64) {
+    ) -> Result<String, String> {
         let start_ns = now_unix_nano();
         let conversation_model = match self.template.model_policy.fallback.as_ref() {
             Some(fb) if use_fallback => fb.clone(),
             _ => self.template.model_policy.primary.clone(),
         };
         let conversation_provider = self.resolve_provider(&conversation_model.provider).await;
+        let window_bound = conversation_provider
+            .capabilities(&conversation_model.model)
+            .max_context_tokens
+            / 2
+            + 1_024;
+        let gate = crate::spend_gate::SpendGate {
+            budget: self.driver.tree_budget.clone(),
+            pricing: self.rt.pricing.clone(),
+            limit: borril_kernel::SpendLimit::Cap,
+        };
+        let held = match gate
+            .reserve(
+                &conversation_model.provider,
+                &conversation_model.model,
+                request
+                    .estimated_input_tokens
+                    .max(window_bound)
+                    .saturating_mul(2),
+                crate::spend_gate::OUTPUT_RESERVATION_CAP * 2,
+                &self.driver.cancel,
+            )
+            .await
+        {
+            crate::spend_gate::Gated::Run(held) => held,
+            crate::spend_gate::Gated::Cancelled => return Err("cancelled".into()),
+            crate::spend_gate::Gated::Unaffordable => {
+                return Err(
+                    "not compacted: the turn's spending limit has no room left for a summary"
+                        .into(),
+                );
+            }
+        };
+        let per_call_output = held.granted_output().map(|o| (o / 2).max(1));
         let cached = if reason == CompactionReason::Overflow {
             Err(CachedCompactionError::ContextOverflow)
         } else {
@@ -2587,6 +2694,7 @@ impl ChildLoop {
                     cache_retention: CacheRetention::Standard,
                 },
                 request,
+                per_call_output,
                 self.driver.cancel.child_token(),
             )
             .await
@@ -2616,6 +2724,7 @@ impl ChildLoop {
                     &entries_to_summarize,
                     previous_summary.as_deref(),
                     None,
+                    per_call_output,
                     self.driver.cancel.child_token(),
                 )
                 .await
@@ -2663,7 +2772,8 @@ impl ChildLoop {
             now_unix_nano().saturating_sub(start_ns) / 1_000_000,
         )
         .await;
-        (out.summary, cost_microdollars)
+        held.settle(cost_microdollars);
+        Ok(out.summary)
     }
 }
 

@@ -9,7 +9,14 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Sequence, TypedDict
 
 from .events import Suspended, ToolResult, TurnFailed
-from .limits import UNLIMITED, Limit, MoneyLimit, limit_to_wire, usd_to_wire
+from .limits import (
+    UNLIMITED,
+    Limit,
+    MoneyLimit,
+    limit_to_wire,
+    usd_to_wire,
+    wrap_up_to_wire,
+)
 from .skills import Skill
 from .timekeeping import TimeSettings
 
@@ -115,7 +122,12 @@ class InstanceInspection(TypedDict, total=False):
     Attributes:
         lifecycle: `"active"`, `"suspended"` and so on.
         resident: Whether the session is loaded.
-        active_turn: The running turn, with its `phase`, or `None`.
+        active_turn: The running turn, with its `phase`, or `None`. Its
+            `spend` dict says where the turn stands against its spending
+            limit, across its subagents: `spent_microdollars`,
+            `reserved_microdollars` for calls still running,
+            `cap_microdollars`, `allowance_microdollars`,
+            `ceiling_microdollars` and `wrapping_up`.
         usage_summary: Usage of every model call so far.
         last_turn_usage: Usage of the latest turn that called a model.
         context: Context size, or `None` while the session is not loaded.
@@ -507,6 +519,18 @@ class BudgetPolicy:
             profile; `UNLIMITED` lifts it.
         max_turn_model_calls: Model calls allowed across one turn's whole
             subagent tree. `None` leaves it to the profile.
+        wrap_up_warning_at: Share of the step and spend limits, from 0 to 1,
+            at which every agent in the turn is told the turn is getting close
+            to its limit. `None` leaves it to the profile (0.8).
+        wrap_up_allowance_usd: Dollars the root agent may spend to wrap up
+            once the turn reaches its spend limit. 0 stops strictly at the
+            limit. `None` leaves it to the profile: $2 in development, $0.50
+            in production.
+        wrap_up_steps: Extra model calls the agent may use to wrap up once the
+            turn reaches its step limit. `None` leaves it to the profile (3).
+        wrap_up_notice_amounts: Whether the limit notices tell the model the
+            dollar amounts. `None` leaves it to the profile, which leaves them
+            out.
         max_model_retries: Retries after a transient model error.
         max_context_tokens: The most context the agent uses, even on larger models.
         idle_evict_ms: Idle time before the agent hibernates.
@@ -526,6 +550,10 @@ class BudgetPolicy:
     max_steps_per_turn: Limit = None
     max_turn_spend_usd: MoneyLimit = None
     max_turn_model_calls: Limit = None
+    wrap_up_warning_at: Optional[float] = None
+    wrap_up_allowance_usd: Optional[float] = None
+    wrap_up_steps: Optional[int] = None
+    wrap_up_notice_amounts: Optional[bool] = None
     max_model_retries: int = 3
     max_context_tokens: int = 128_000
     idle_evict_ms: int = 30_000
@@ -536,7 +564,14 @@ class BudgetPolicy:
     idle_compaction_min_tokens: Optional[int] = 100_000
 
     def to_wire(self) -> dict[str, Any]:
+        wrap_up = wrap_up_to_wire(
+            self.wrap_up_warning_at,
+            self.wrap_up_allowance_usd,
+            self.wrap_up_steps,
+            self.wrap_up_notice_amounts,
+        )
         return {
+            **wrap_up,
             "max_steps_per_turn": limit_to_wire(
                 "max_steps_per_turn", self.max_steps_per_turn, minimum=1
             ),

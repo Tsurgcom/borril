@@ -96,6 +96,7 @@ pub async fn run_cached_compaction(
     provider: Arc<dyn ModelProvider>,
     session: SessionConfig,
     request: ProjectedRequest,
+    max_output_tokens: Option<u32>,
     cancel: CancellationToken,
 ) -> Result<CompactionSummaryOutput, CachedCompactionError> {
     let provider_id = provider.id().to_string();
@@ -104,7 +105,14 @@ pub async fn run_cached_compaction(
         .open_session(session)
         .await
         .map_err(|e| CachedCompactionError::Provider(e.to_string()))?;
-    let mut stream = match opened.stream(request, cancel.clone()).await {
+    let overrides = borril_providers::ProviderRequestOverrides {
+        max_output_tokens,
+        ..Default::default()
+    };
+    let mut stream = match opened
+        .stream_with_overrides(request, overrides, cancel.clone())
+        .await
+    {
         Ok(stream) => stream,
         Err(borril_providers::ProviderError::ContextOverflow { .. }) => {
             return Err(CachedCompactionError::ContextOverflow);
@@ -169,6 +177,7 @@ pub struct CompactionSummaryOutput {
     pub used_fallback_digest: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_compaction_summary(
     provider: Arc<dyn ModelProvider>,
     model_ref: &ModelRef,
@@ -176,6 +185,7 @@ pub async fn run_compaction_summary(
     entries_to_summarize: &[FrameEntry],
     previous_summary: Option<&str>,
     instructions: Option<&str>,
+    max_output_tokens: Option<u32>,
     cancel: CancellationToken,
 ) -> CompactionSummaryOutput {
     let provider_id = provider.id().to_string();
@@ -229,7 +239,14 @@ pub async fn run_compaction_summary(
             Err(_) => break,
         };
 
-        let mut stream = match session.stream(request, cancel.clone()).await {
+        let overrides = borril_providers::ProviderRequestOverrides {
+            max_output_tokens,
+            ..Default::default()
+        };
+        let mut stream = match session
+            .stream_with_overrides(request, overrides, cancel.clone())
+            .await
+        {
             Ok(s) => s,
             Err(borril_providers::ProviderError::ContextOverflow { .. })
                 if attempt + 1 < MAX_OVERFLOW_RETRIES =>
@@ -572,6 +589,7 @@ mod tests {
             &sample_entries(),
             None,
             None,
+            None,
             CancellationToken::new(),
         )
         .await;
@@ -606,6 +624,7 @@ mod tests {
             None,
             &sample_entries(),
             Some("Earlier goal: study mechanics."),
+            None,
             None,
             CancellationToken::new(),
         )
@@ -674,6 +693,7 @@ mod tests {
             provider.clone(),
             cached_session(),
             request.clone(),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -709,6 +729,7 @@ mod tests {
             provider,
             cached_session(),
             conversation_request(),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -729,6 +750,7 @@ mod tests {
             provider,
             cached_session(),
             conversation_request(),
+            None,
             CancellationToken::new(),
         )
         .await

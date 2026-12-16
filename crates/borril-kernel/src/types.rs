@@ -222,13 +222,31 @@ fn default_idle_compaction_min_tokens() -> Option<u32> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetPolicy {
-    /// Model calls one turn may make. The last one is told to answer.
+    /// Model calls one turn may make before it wraps up. The agent may then make
+    /// `wrap_up_steps` more, the last of them without tools.
     #[serde(default)]
     pub max_steps_per_turn: Limit<u32>,
     /// Spend allowed for one turn, in micro-dollars, counting the whole subagent tree, the
-    /// permission judge and compaction. Once reached, the next model call is told to answer.
+    /// permission judge and compaction. Once reached, subagents stop and the root agent wraps
+    /// up within `wrap_up_allowance_microdollars`.
     #[serde(default)]
     pub max_turn_spend_microdollars: Limit<u64>,
+    /// The share of the spend cap and of the step limit, in thousandths, at which the agent is
+    /// told to start finishing.
+    #[serde(default)]
+    pub wrap_up_warning_permille: Limit<u32>,
+    /// Spend the root agent may add after the cap to finish, in micro-dollars. The cap plus this
+    /// is a ceiling no model call is ever reserved past. 0 stops strictly at the cap.
+    #[serde(default)]
+    pub wrap_up_allowance_microdollars: Limit<u64>,
+    /// Model calls an agent may make after its step limit to finish. 0 stops strictly at the
+    /// limit.
+    #[serde(default)]
+    pub wrap_up_steps: Limit<u32>,
+    /// Whether the wrap-up notices state the cap, the spend so far and what remains. Unset or
+    /// false keeps amounts out of them.
+    #[serde(default)]
+    pub wrap_up_notice_amounts: Option<bool>,
     /// Model calls allowed across one turn's whole subagent tree.
     #[serde(default)]
     pub max_turn_model_calls: Limit<u32>,
@@ -259,6 +277,11 @@ impl BudgetPolicy {
     pub fn validate(&self) -> Result<(), String> {
         if self.max_steps_per_turn == Limit::At(0) {
             return Err("budget_policy.max_steps_per_turn must be >= 1".into());
+        }
+        if let Limit::At(p) = self.wrap_up_warning_permille
+            && p > 1_000
+        {
+            return Err("budget_policy.wrap_up_warning_permille must be within 0..=1000".into());
         }
         if self.max_turn_model_calls == Limit::At(0) {
             return Err("budget_policy.max_turn_model_calls must be >= 1".into());
@@ -336,6 +359,10 @@ impl Default for BudgetPolicy {
         Self {
             max_steps_per_turn: Limit::Unset,
             max_turn_spend_microdollars: Limit::Unset,
+            wrap_up_warning_permille: Limit::Unset,
+            wrap_up_allowance_microdollars: Limit::Unset,
+            wrap_up_steps: Limit::Unset,
+            wrap_up_notice_amounts: None,
             max_turn_model_calls: Limit::Unset,
             max_model_retries: 3,
             max_context_tokens: 128_000,
@@ -641,6 +668,13 @@ pub enum TurnOutcome {
     Failed {
         code: FailureCode,
         detail: String,
+        usage: TokenUsage,
+    },
+    /// The turn reached the ceiling of its spend cap plus wrap-up allowance before it could
+    /// answer. `output` is Borril's short closing message, which the history keeps; a host may
+    /// word its own instead.
+    BudgetExhausted {
+        output: Value,
         usage: TokenUsage,
     },
 }

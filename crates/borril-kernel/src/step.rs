@@ -1,12 +1,12 @@
-use crate::budget::{BudgetReservation, TreeRole};
+use crate::budget::{BudgetReservation, SpendLimit, TreeRole};
 use crate::events::{
     Effect, ExecutableToolCall, GateVerdict, HookVerdict, HostEvent, KernelEvent, ModelError,
     ModelResponse, ToolCallReview, ToolExecutionOutcome,
 };
 use crate::frame::{
-    EntryMetadata, FrameEntry, FrameEntryKind, ProjectedBlock, ProjectedMessage, ProjectedRequest,
-    ProjectedRole, compute_host_truth_diff, estimate_entry_tokens, estimate_static_overhead_tokens,
-    project_request, select_compaction_cut,
+    BudgetNotice, EntryMetadata, FrameEntry, FrameEntryKind, ProjectedBlock, ProjectedMessage,
+    ProjectedRequest, ProjectedRole, compute_host_truth_diff, estimate_entry_tokens,
+    estimate_static_overhead_tokens, project_request, select_compaction_cut,
 };
 use crate::guardrails::{OutcomeObservation, PreExecVerdict, ResultStubDecision};
 use crate::permissions::{
@@ -79,7 +79,6 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             now_ms,
         } => {
             observe_clock(state, now_ms);
-            state.tree_budget.record_spend(response.cost_microdollars);
             handle_model_completed(state, request_id, response)
         }
         KernelEvent::ModelFailed {
@@ -90,6 +89,10 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             observe_clock(state, now_ms);
             handle_model_failed(state, request_id, error, now_ms)
         }
+        KernelEvent::ModelCallUnaffordable {
+            request_id,
+            spend_limit,
+        } => handle_model_call_unaffordable(state, request_id, spend_limit),
         KernelEvent::BackoffElapsed {
             turn_id,
             generation,
@@ -129,18 +132,8 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
         KernelEvent::CompactionCompleted {
             summary,
             new_checkpoint_seq,
-            cost_microdollars,
-        } => {
-            state.tree_budget.record_spend(cost_microdollars);
-            handle_compaction_completed(state, summary, new_checkpoint_seq, false)
-        }
-        KernelEvent::CompactionFailed {
-            detail,
-            cost_microdollars,
-        } => {
-            state.tree_budget.record_spend(cost_microdollars);
-            handle_compaction_failed(state, detail, false)
-        }
+        } => handle_compaction_completed(state, summary, new_checkpoint_seq, false),
+        KernelEvent::CompactionFailed { detail } => handle_compaction_failed(state, detail, false),
         KernelEvent::BackgroundCompactionFinished {
             new_checkpoint_seq,
             result,
@@ -176,14 +169,11 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             interaction_id,
             decision,
             usage,
-            cost_microdollars,
             now_ms,
         } => {
-            state.tree_budget.record_spend(cost_microdollars);
             if let Some(snapshot) = state.suspended.as_mut() {
                 snapshot.tree_spent_microdollars = snapshot
                     .tree_spent_microdollars
-                    .saturating_add(cost_microdollars)
                     .max(state.tree_budget.spent_microdollars());
             }
             handle_judge_verdict(state, interaction_id, decision, usage, now_ms)
@@ -417,9 +407,13 @@ const TIME_BUDGET_NOTICE: &str = "This turn has used up its time budget. Do not 
 
 const TIME_BUDGET_TOOL_REFUSAL: &str = "Not run: this turn had used up its time budget.";
 
-const SPEND_BUDGET_NOTICE: &str = "This turn has reached its spending limit. Do not call any more tools. Reply to the user now with your best answer from what you already have, and say briefly what is left undone.";
+pub const WRAP_UP_WARNING_NOTICE: &str = "This turn is getting close to its limit. Don't start large new pieces of work; aim to finish what you are doing soon.";
 
-const SPEND_BUDGET_TOOL_REFUSAL: &str = "Not run: this turn had reached its spending limit.";
+pub const WRAP_UP_NOTICE: &str = "This turn has reached its limit, so it is time to wrap up. Finish the step you are on and save any state that needs saving. Then reply to the user: say what is done, what isn't yet, and that they can continue in their next message.";
+
+pub const BUDGET_EXHAUSTED_CLOSING: &str = "I had to stop here because this turn reached its spending limit. Some of the work may be unfinished; send another message and I'll continue from where I stopped.";
+
+const CHILD_STOPPED_AT_CAP: &str = "stopped: the turn reached its spending limit";
 
 const TIME_BUDGET_TOOL_STOPPED: &str = "Stopped: this turn used up its time budget while the tool was running. It may have partly run.";
 
@@ -1002,11 +996,21 @@ fn push_tool_result(
 fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
     let mut effects = Vec::new();
 
-    let max_steps = state
-        .template
-        .budget_policy
-        .max_steps_per_turn
-        .value_or_max();
+    let policy = &state.template.budget_policy;
+    let max_steps = policy.max_steps_per_turn.value_or_max();
+    let wrap_up_steps = if policy.max_steps_per_turn.value().is_some() {
+        policy.wrap_up_steps.value().unwrap_or(0)
+    } else {
+        0
+    };
+    let warning_permille = policy.wrap_up_warning_permille.value().unwrap_or(1_000);
+    let total_steps = max_steps.saturating_add(wrap_up_steps);
+    let step_warning_at = if policy.max_steps_per_turn.value().is_some() {
+        let point = u64::from(max_steps) * u64::from(warning_permille.min(1_000)) / 1_000;
+        u32::try_from(point).unwrap_or(max_steps).max(1)
+    } else {
+        u32::MAX
+    };
     let role = if state.is_child_subagent {
         TreeRole::Child
     } else {
@@ -1019,6 +1023,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         stream_gen,
         exceeded_local,
         last_local_step,
+        step_notice,
         compactions_this_turn,
         compaction_stalled,
         using_fallback,
@@ -1026,12 +1031,21 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         let Some(turn) = state.active_turn.as_ref() else {
             return effects;
         };
+        let step = turn.step_index;
+        let step_notice = if wrap_up_steps > 0 && step >= max_steps {
+            Some(BudgetNotice::StepWrapUp)
+        } else if step.saturating_add(1) >= step_warning_at && step < max_steps {
+            Some(BudgetNotice::StepWarning)
+        } else {
+            None
+        };
         (
             turn.turn_id.clone(),
             turn.port_id.clone(),
             turn.stream_gen,
-            turn.step_index >= max_steps,
-            turn.step_index.saturating_add(1) >= max_steps,
+            step >= total_steps,
+            step.saturating_add(1) >= total_steps,
+            step_notice,
             turn.compactions_this_turn,
             turn.compaction_stalled,
             turn.using_fallback,
@@ -1046,6 +1060,16 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         );
     }
 
+    if !state.tree_budget.in_wrap_up()
+        && turn_has_notice(state, &turn_id, Some(BudgetNotice::SpendWrapUp), "")
+    {
+        state.tree_budget.enter_wrap_up();
+    }
+    let spend_wrap_up = state.tree_budget.in_wrap_up();
+    if spend_wrap_up && state.is_child_subagent {
+        return fail_active_turn(state, FailureCode::Cancelled, CHILD_STOPPED_AT_CAP);
+    }
+
     let steer_entries = drain_steers_into_frame(state, &turn_id);
     if !steer_entries.is_empty() {
         effects.push(Effect::PersistFrameAppend {
@@ -1058,6 +1082,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
     let estimated_tokens = estimate_current_tokens(state, &port_id);
     let threshold = budget.effective_compaction_threshold(state.context_window_for(using_fallback));
     if budget.compaction_enabled
+        && !spend_wrap_up
         && !compaction_stalled
         && compactions_this_turn < MAX_COMPACTIONS_PER_TURN
         && estimated_tokens > threshold
@@ -1106,9 +1131,8 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
     }
 
     let out_of_time = time_budget_exhausted(state);
-    let out_of_money = state.tree_budget.spend_exhausted();
     let is_final_completion = match state.tree_budget.reserve(role) {
-        BudgetReservation::Normal { .. } => last_local_step || out_of_time || out_of_money,
+        BudgetReservation::Normal { .. } => last_local_step || out_of_time,
         BudgetReservation::FinalCompletion => true,
         BudgetReservation::Exhausted => {
             return fail_active_turn(
@@ -1119,38 +1143,68 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         }
     };
 
+    let mut notices = Vec::new();
     if is_final_completion {
-        let notice_text = if out_of_time {
-            TIME_BUDGET_NOTICE
-        } else if out_of_money {
-            SPEND_BUDGET_NOTICE
-        } else {
-            FINAL_COMPLETION_NOTICE
-        };
-        let already_noticed = state
-            .frame
-            .entries()
-            .iter()
-            .rev()
-            .take_while(|e| e.turn_id == turn_id)
-            .any(
-                |e| matches!(&e.kind, FrameEntryKind::SystemNotice { text } if text == notice_text),
-            );
-        if !already_noticed {
-            let notice = state.frame.push(
-                turn_id.clone(),
-                FrameEntryKind::SystemNotice {
-                    text: notice_text.to_string(),
-                },
-                EntryMetadata::default(),
-            );
-            state.history_version += 1;
-            effects.push(Effect::PersistFrameAppend {
-                fence: state.fence,
-                entries: vec![notice],
-            });
-        }
+        notices.push((
+            None,
+            if out_of_time {
+                TIME_BUDGET_NOTICE.to_string()
+            } else {
+                FINAL_COMPLETION_NOTICE.to_string()
+            },
+        ));
+    } else if let Some(kind) = step_notice {
+        notices.push((Some(kind), budget_notice_text(state, kind)));
     }
+    if spend_wrap_up {
+        notices.push((
+            Some(BudgetNotice::SpendWrapUp),
+            budget_notice_text(state, BudgetNotice::SpendWrapUp),
+        ));
+    } else if state.tree_budget.spend_warning_reached(warning_permille) {
+        notices.push((
+            Some(BudgetNotice::SpendWarning),
+            budget_notice_text(state, BudgetNotice::SpendWarning),
+        ));
+    }
+    let wrapping_up = notices
+        .iter()
+        .any(|(kind, _)| kind.is_some_and(BudgetNotice::is_wrap_up));
+    let mut written = Vec::new();
+    for (kind, text) in notices {
+        let repeated = match kind {
+            Some(kind) if kind.is_wrap_up() => turn_has_notice_class(state, &turn_id, true),
+            Some(_) => {
+                wrapping_up
+                    || turn_has_notice_class(state, &turn_id, false)
+                    || turn_has_notice_class(state, &turn_id, true)
+            }
+            None => turn_has_notice(state, &turn_id, None, &text),
+        };
+        if repeated {
+            continue;
+        }
+        written.push(state.frame.push(
+            turn_id.clone(),
+            FrameEntryKind::SystemNotice { text },
+            EntryMetadata {
+                budget_notice: kind,
+                ..Default::default()
+            },
+        ));
+        state.history_version += 1;
+    }
+    if !written.is_empty() {
+        effects.push(Effect::PersistFrameAppend {
+            fence: state.fence,
+            entries: written,
+        });
+    }
+    let spend_limit = if spend_wrap_up {
+        SpendLimit::Ceiling
+    } else {
+        SpendLimit::Cap
+    };
 
     let projected = model_request(state, &port_id, stream_gen, using_fallback);
     if using_fallback && let Some(window) = state.fallback_model_context_window {
@@ -1184,8 +1238,142 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         request_id,
         request: projected,
         use_fallback: using_fallback,
+        spend_limit,
     });
     effects
+}
+
+fn turn_has_notice(
+    state: &InstanceState,
+    turn_id: &str,
+    kind: Option<BudgetNotice>,
+    text: &str,
+) -> bool {
+    state
+        .frame
+        .entries()
+        .iter()
+        .rev()
+        .take_while(|e| e.turn_id == turn_id)
+        .any(|e| match (&e.kind, kind) {
+            (FrameEntryKind::SystemNotice { .. }, Some(kind)) => {
+                e.metadata.budget_notice == Some(kind)
+            }
+            (FrameEntryKind::SystemNotice { text: t }, None) => {
+                e.metadata.budget_notice.is_none() && t == text
+            }
+            _ => false,
+        })
+}
+
+fn turn_has_notice_class(state: &InstanceState, turn_id: &str, wrap_up: bool) -> bool {
+    state
+        .frame
+        .entries()
+        .iter()
+        .rev()
+        .take_while(|e| e.turn_id == turn_id)
+        .any(|e| {
+            matches!(e.kind, FrameEntryKind::SystemNotice { .. })
+                && e.metadata
+                    .budget_notice
+                    .is_some_and(|k| k.is_wrap_up() == wrap_up)
+        })
+}
+
+fn budget_notice_text(state: &InstanceState, kind: BudgetNotice) -> String {
+    let base = match kind {
+        BudgetNotice::SpendWarning | BudgetNotice::StepWarning => WRAP_UP_WARNING_NOTICE,
+        BudgetNotice::SpendWrapUp | BudgetNotice::StepWrapUp => WRAP_UP_NOTICE,
+    };
+    let amounts = state
+        .template
+        .budget_policy
+        .wrap_up_notice_amounts
+        .unwrap_or(false);
+    let budget = &state.tree_budget;
+    match (kind, amounts, budget.spend_cap_microdollars()) {
+        (BudgetNotice::SpendWarning | BudgetNotice::SpendWrapUp, true, Some(cap)) => {
+            let spent = budget.spent_microdollars();
+            let ceiling = budget.ceiling_microdollars().unwrap_or(cap);
+            let limit = if kind == BudgetNotice::SpendWrapUp {
+                ceiling
+            } else {
+                cap
+            };
+            format!(
+                "{base} Spending limit for this turn: {}. Spent so far: {}. Remaining: {}.",
+                usd(cap),
+                usd(spent),
+                usd(limit.saturating_sub(spent))
+            )
+        }
+        _ => base.to_string(),
+    }
+}
+
+fn usd(micro: u64) -> String {
+    format!("${}.{:02}", micro / 1_000_000, (micro % 1_000_000) / 10_000)
+}
+
+fn handle_model_call_unaffordable(
+    state: &mut InstanceState,
+    request_id: u64,
+    spend_limit: SpendLimit,
+) -> Vec<Effect> {
+    let Some(turn) = state.active_turn.as_mut() else {
+        return Vec::new();
+    };
+    if !matches!(turn.phase, TurnPhase::CallingModel { request_id: current, .. } if current == request_id)
+    {
+        return Vec::new();
+    }
+    turn.step_index = turn.step_index.saturating_sub(1);
+    turn.phase = TurnPhase::Preparing;
+    let turn_id = turn.turn_id.clone();
+    state.tree_budget.refund();
+    state.tree_budget.enter_wrap_up();
+    if state.is_child_subagent {
+        return fail_active_turn(state, FailureCode::Cancelled, CHILD_STOPPED_AT_CAP);
+    }
+    if spend_limit == SpendLimit::Cap && state.tree_budget.allowance_microdollars() > 0 {
+        return advance_from_preparing(state);
+    }
+    end_turn_budget_exhausted(state, turn_id)
+}
+
+fn end_turn_budget_exhausted(state: &mut InstanceState, turn_id: String) -> Vec<Effect> {
+    let entry = state.frame.push(
+        turn_id.clone(),
+        FrameEntryKind::AssistantText {
+            text: BUDGET_EXHAUSTED_CLOSING.to_string(),
+            reasoning_blocks: Vec::new(),
+        },
+        EntryMetadata::default(),
+    );
+    state.history_version += 1;
+    let Some(turn) = state.active_turn.as_mut() else {
+        return Vec::new();
+    };
+    let outcome = TurnOutcome::BudgetExhausted {
+        output: json!(BUDGET_EXHAUSTED_CLOSING),
+        usage: turn.usage,
+    };
+    turn.phase = TurnPhase::CommittingTurn {
+        outcome: outcome.clone(),
+    };
+    vec![
+        Effect::PersistFrameAppend {
+            fence: state.fence,
+            entries: vec![entry],
+        },
+        Effect::CommitTurn {
+            fence: state.fence,
+            turn_id,
+            outcome,
+            profile_patches: Vec::new(),
+        },
+    ]
 }
 
 fn handle_steering(state: &mut InstanceState, steer: crate::types::SteerMessage) -> Vec<Effect> {
@@ -1577,8 +1765,6 @@ fn refuse_final_completion_tool_calls(
     let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
     let refusal = if time_budget_exhausted(state) {
         TIME_BUDGET_TOOL_REFUSAL
-    } else if state.tree_budget.spend_exhausted() {
-        SPEND_BUDGET_TOOL_REFUSAL
     } else {
         FINAL_COMPLETION_TOOL_REFUSAL
     };

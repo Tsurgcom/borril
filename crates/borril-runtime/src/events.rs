@@ -102,6 +102,8 @@ pub enum AgentEvent {
         model: String,
         usage: TokenUsage,
         cost_usd: f64,
+        #[serde(default)]
+        turn_spend: crate::store::TurnSpend,
     },
     Retrying {
         turn_id: String,

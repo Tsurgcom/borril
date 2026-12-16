@@ -254,9 +254,12 @@ impl TurnStream {
                 last_draft, usage, ..
             } => (last_draft.clone(), *usage),
             TurnOutcome::Failed { usage, .. } => (Value::Null, *usage),
+            TurnOutcome::BudgetExhausted { output, usage } => (output.clone(), *usage),
         };
 
-        let text = if !streamed_text.is_empty() {
+        let text = if !streamed_text.is_empty()
+            && !matches!(outcome, TurnOutcome::BudgetExhausted { .. })
+        {
             streamed_text
         } else {
             match &output {

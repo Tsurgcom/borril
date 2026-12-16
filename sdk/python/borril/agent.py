@@ -72,6 +72,7 @@ async def _collect(
                     turn_id=ev.turn_id,
                     instance_id=ev.instance_id,
                     event_seq=ev.event_seq,
+                    budget_exhausted=ev.budget_exhausted,
                 )
             if isinstance(ev, TurnFailed):
                 raise BorrilTurnError(ev)
@@ -1120,6 +1121,20 @@ class Agent:
             development, $3 in production. `UNLIMITED` lifts it.
         max_turn_model_calls: Model calls one turn's whole subagent tree may
             make. `None` leaves it to the profile.
+        wrap_up_warning_at: Share of the step and spend limits, from 0 to 1,
+            at which every agent in the turn is told it is getting close to
+            its limit. `None` leaves it to the profile (0.8).
+        wrap_up_allowance_usd: Dollars the root agent may spend to wrap up
+            once the turn reaches `max_turn_spend_usd`; no call ever passes
+            the limit plus this allowance. 0 stops strictly at the limit.
+            `None` leaves it to the profile: $2 in development, $0.50 in
+            production.
+        wrap_up_steps: Extra model calls the agent may use to wrap up once the
+            turn reaches `max_steps_per_turn`. `None` leaves it to the
+            profile (3).
+        wrap_up_notice_amounts: Whether the limit notices tell the model the
+            dollar amounts. `None` leaves it to the profile, which leaves them
+            out.
         max_subagent_depth: How deep subagents may nest. `None` leaves it to
             the profile.
         max_context_tokens: Context window budget.
@@ -1208,6 +1223,10 @@ class Agent:
         max_steps_per_turn: Limit = None,
         max_turn_spend_usd: MoneyLimit = None,
         max_turn_model_calls: Limit = None,
+        wrap_up_warning_at: Optional[float] = None,
+        wrap_up_allowance_usd: Optional[float] = None,
+        wrap_up_steps: Optional[int] = None,
+        wrap_up_notice_amounts: Optional[bool] = None,
         max_subagent_depth: Limit = None,
         max_context_tokens: int = 128_000,
         idle_evict_ms: int = 30_000,
@@ -1267,6 +1286,10 @@ class Agent:
         self.max_steps_per_turn = max_steps_per_turn
         self.max_turn_spend_usd = max_turn_spend_usd
         self.max_turn_model_calls = max_turn_model_calls
+        self.wrap_up_warning_at = wrap_up_warning_at
+        self.wrap_up_allowance_usd = wrap_up_allowance_usd
+        self.wrap_up_steps = wrap_up_steps
+        self.wrap_up_notice_amounts = wrap_up_notice_amounts
         self.max_subagent_depth = max_subagent_depth
         self.max_context_tokens = max_context_tokens
         self.idle_evict_ms = idle_evict_ms
@@ -1415,6 +1438,10 @@ class Agent:
             max_steps_per_turn=self.max_steps_per_turn,
             max_turn_spend_usd=self.max_turn_spend_usd,
             max_turn_model_calls=self.max_turn_model_calls,
+            wrap_up_warning_at=self.wrap_up_warning_at,
+            wrap_up_allowance_usd=self.wrap_up_allowance_usd,
+            wrap_up_steps=self.wrap_up_steps,
+            wrap_up_notice_amounts=self.wrap_up_notice_amounts,
             max_subagent_depth=self.max_subagent_depth,
             max_context_tokens=self.max_context_tokens,
             idle_evict_ms=self.idle_evict_ms,

@@ -63,17 +63,45 @@ pub enum LimitName {
     ConcurrentSubagents,
     /// Model calls one turn's whole subagent tree may make.
     TurnModelCalls,
+    /// Share of the step and spend limits at which every agent in the turn's tree is told the
+    /// turn is getting close to its limit, kept in thousandths.
+    WrapUpWarningAt,
+    /// Extra spend the root agent may use to wrap up once the turn reaches its spend limit.
+    /// Zero stops the turn strictly at the limit.
+    WrapUpAllowance,
+    /// Extra model calls the agent may use to wrap up once the turn reaches its step limit.
+    WrapUpSteps,
+    /// Whether the limit notices tell the model the dollar amounts: the limit, the spend so
+    /// far and what remains. Kept as 0 or 1.
+    WrapUpNoticeAmounts,
+}
+
+/// How a limit's value is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitKind {
+    /// A whole number.
+    Count,
+    /// Dollars, kept in micro-dollars.
+    Money,
+    /// A fraction from 0 to 1, kept in thousandths.
+    Fraction,
+    /// `true` or `false`, kept as 1 or 0.
+    Switch,
 }
 
 impl LimitName {
     /// Every limit, in the order the defaults table lists them.
-    pub const ALL: [LimitName; 6] = [
+    pub const ALL: [LimitName; 10] = [
         Self::StepsPerTurn,
         Self::TurnSpend,
         Self::DailySpend,
         Self::SubagentDepth,
         Self::ConcurrentSubagents,
         Self::TurnModelCalls,
+        Self::WrapUpWarningAt,
+        Self::WrapUpAllowance,
+        Self::WrapUpSteps,
+        Self::WrapUpNoticeAmounts,
     ];
 
     /// Returns the key the config file, `borrild` flags (with dashes) and `borril doctor` use.
@@ -85,6 +113,10 @@ impl LimitName {
             Self::SubagentDepth => "max_subagent_depth",
             Self::ConcurrentSubagents => "max_concurrent_subagents",
             Self::TurnModelCalls => "max_turn_model_calls",
+            Self::WrapUpWarningAt => "wrap_up_warning_at",
+            Self::WrapUpAllowance => "wrap_up_allowance_usd",
+            Self::WrapUpSteps => "wrap_up_steps",
+            Self::WrapUpNoticeAmounts => "wrap_up_notice_amounts",
         }
     }
 
@@ -96,7 +128,33 @@ impl LimitName {
     /// Returns whether the limit is an amount of money, written in dollars and kept in
     /// micro-dollars.
     pub fn is_money(self) -> bool {
-        matches!(self, Self::TurnSpend | Self::DailySpend)
+        self.kind() == LimitKind::Money
+    }
+
+    /// Returns how the limit's value is written.
+    pub fn kind(self) -> LimitKind {
+        match self {
+            Self::TurnSpend | Self::DailySpend | Self::WrapUpAllowance => LimitKind::Money,
+            Self::WrapUpWarningAt => LimitKind::Fraction,
+            Self::WrapUpNoticeAmounts => LimitKind::Switch,
+            Self::StepsPerTurn
+            | Self::SubagentDepth
+            | Self::ConcurrentSubagents
+            | Self::TurnModelCalls
+            | Self::WrapUpSteps => LimitKind::Count,
+        }
+    }
+
+    /// Returns whether the limit may be `unlimited`.
+    pub fn allows_unlimited(self) -> bool {
+        !matches!(
+            self,
+            Self::ConcurrentSubagents
+                | Self::WrapUpWarningAt
+                | Self::WrapUpAllowance
+                | Self::WrapUpSteps
+                | Self::WrapUpNoticeAmounts
+        )
     }
 
     fn max_value(self) -> u64 {
@@ -104,13 +162,22 @@ impl LimitName {
             Self::SubagentDepth => 8,
             Self::ConcurrentSubagents => u64::from(u32::MAX),
             Self::StepsPerTurn | Self::TurnModelCalls => u64::from(u32::MAX) - 1,
-            Self::TurnSpend | Self::DailySpend => u64::MAX - 1,
+            Self::WrapUpSteps => 1_000,
+            Self::WrapUpWarningAt => 1_000,
+            Self::WrapUpNoticeAmounts => 1,
+            Self::TurnSpend | Self::DailySpend | Self::WrapUpAllowance => u64::MAX - 1,
         }
     }
 
     fn min_value(self) -> u64 {
         match self {
-            Self::SubagentDepth | Self::TurnSpend | Self::DailySpend => 0,
+            Self::SubagentDepth
+            | Self::TurnSpend
+            | Self::DailySpend
+            | Self::WrapUpWarningAt
+            | Self::WrapUpAllowance
+            | Self::WrapUpSteps
+            | Self::WrapUpNoticeAmounts => 0,
             Self::StepsPerTurn | Self::ConcurrentSubagents | Self::TurnModelCalls => 1,
         }
     }
@@ -129,7 +196,7 @@ impl LimitName {
                 self.render(Limit::At(self.max_value())),
                 self.render(limit)
             )),
-            Limit::Unlimited if self == Self::ConcurrentSubagents => Err(format!(
+            Limit::Unlimited if !self.allows_unlimited() => Err(format!(
                 "{} must be a number; 'unlimited' is not allowed",
                 self.key()
             )),
@@ -143,8 +210,12 @@ impl LimitName {
             Limit::Unset if self == Self::TurnModelCalls => "2 × steps per turn".into(),
             Limit::Unset => "unset".into(),
             Limit::Unlimited => "unlimited".into(),
-            Limit::At(v) if self.is_money() => format_usd(v),
-            Limit::At(v) => v.to_string(),
+            Limit::At(v) => match self.kind() {
+                LimitKind::Money => format_usd(v),
+                LimitKind::Fraction => format_fraction(v),
+                LimitKind::Switch => (v != 0).to_string(),
+                LimitKind::Count => v.to_string(),
+            },
         }
     }
 }
@@ -153,18 +224,26 @@ const fn usd(dollars: u64) -> Limit<u64> {
     Limit::At(dollars * 1_000_000)
 }
 
+const fn cents(cents: u64) -> Limit<u64> {
+    Limit::At(cents * 10_000)
+}
+
 /// The built-in defaults of both profiles, side by side: each row is a limit, its
 /// `development` default, then its `production` default.
 ///
 /// A model-call row left unset derives its value from the steps per turn, two calls per step
 /// and at least four, across the turn's subagent tree.
-pub const DEFAULT_LIMITS: [(LimitName, Limit<u64>, Limit<u64>); 6] = [
+pub const DEFAULT_LIMITS: [(LimitName, Limit<u64>, Limit<u64>); 10] = [
     (LimitName::StepsPerTurn, Limit::Unlimited, Limit::At(50)),
     (LimitName::TurnSpend, usd(15), usd(3)),
     (LimitName::DailySpend, Limit::Unlimited, usd(5)),
     (LimitName::SubagentDepth, Limit::At(3), Limit::At(3)),
     (LimitName::ConcurrentSubagents, Limit::At(8), Limit::At(3)),
     (LimitName::TurnModelCalls, Limit::Unset, Limit::At(100)),
+    (LimitName::WrapUpWarningAt, Limit::At(800), Limit::At(800)),
+    (LimitName::WrapUpAllowance, usd(2), cents(50)),
+    (LimitName::WrapUpSteps, Limit::At(3), Limit::At(3)),
+    (LimitName::WrapUpNoticeAmounts, Limit::At(0), Limit::At(0)),
 ];
 
 /// Where an effective limit came from, lowest precedence first.
@@ -235,6 +314,22 @@ impl LimitOverrides {
         let raw = raw.trim();
         let limit = if raw == "unlimited" {
             Limit::Unlimited
+        } else if name.kind() == LimitKind::Switch {
+            match raw {
+                "true" => Limit::At(1),
+                "false" => Limit::At(0),
+                _ => {
+                    return Err(format!("{} takes true or false; got '{raw}'", name.key()));
+                }
+            }
+        } else if name.kind() == LimitKind::Fraction {
+            let share: f64 = raw.parse().map_err(|_| {
+                format!(
+                    "{} takes a fraction from 0 to 1, such as 0.8; got '{raw}'",
+                    name.key()
+                )
+            })?;
+            Limit::At(fraction_to_permille(share).map_err(|e| format!("{}: {e}", name.key()))?)
         } else if name.is_money() {
             let dollars: f64 = raw.parse().map_err(|_| {
                 format!(
@@ -268,6 +363,23 @@ pub fn usd_to_micro(dollars: f64) -> Result<u64, String> {
         ));
     }
     Ok((dollars * 1_000_000.0).round() as u64)
+}
+
+/// Converts a fraction from 0 to 1 to thousandths.
+///
+/// # Errors
+///
+/// Returns a message when the fraction is outside 0 to 1 or not finite.
+pub fn fraction_to_permille(share: f64) -> Result<u64, String> {
+    if !share.is_finite() || !(0.0..=1.0).contains(&share) {
+        return Err(format!("a fraction must be from 0 to 1, got {share}"));
+    }
+    Ok((share * 1_000.0).round() as u64)
+}
+
+fn format_fraction(permille: u64) -> String {
+    let text = format!("{}.{:03}", permille / 1_000, permille % 1_000);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// Formats micro-dollars as dollars, such as `$3` or `$0.25`.
@@ -371,6 +483,21 @@ impl EffectiveLimits {
         budget.max_turn_model_calls = budget
             .max_turn_model_calls
             .or(narrow(self.get(LimitName::TurnModelCalls)));
+        budget.wrap_up_warning_permille = budget
+            .wrap_up_warning_permille
+            .or(narrow(self.get(LimitName::WrapUpWarningAt)));
+        budget.wrap_up_allowance_microdollars = budget
+            .wrap_up_allowance_microdollars
+            .or(self.get(LimitName::WrapUpAllowance));
+        budget.wrap_up_steps = budget
+            .wrap_up_steps
+            .or(narrow(self.get(LimitName::WrapUpSteps)));
+        if budget.wrap_up_notice_amounts.is_none() {
+            budget.wrap_up_notice_amounts = self
+                .get(LimitName::WrapUpNoticeAmounts)
+                .value()
+                .map(|v| v != 0);
+        }
         template.max_subagent_depth = template
             .max_subagent_depth
             .or(narrow(self.get(LimitName::SubagentDepth)));
@@ -384,6 +511,12 @@ impl EffectiveLimits {
             LimitName::TurnSpend => !own.budget_policy.max_turn_spend_microdollars.is_unset(),
             LimitName::TurnModelCalls => !own.budget_policy.max_turn_model_calls.is_unset(),
             LimitName::SubagentDepth => !own.max_subagent_depth.is_unset(),
+            LimitName::WrapUpWarningAt => !own.budget_policy.wrap_up_warning_permille.is_unset(),
+            LimitName::WrapUpAllowance => {
+                !own.budget_policy.wrap_up_allowance_microdollars.is_unset()
+            }
+            LimitName::WrapUpSteps => !own.budget_policy.wrap_up_steps.is_unset(),
+            LimitName::WrapUpNoticeAmounts => own.budget_policy.wrap_up_notice_amounts.is_some(),
             LimitName::DailySpend | LimitName::ConcurrentSubagents => false,
         };
         LimitName::ALL
@@ -462,5 +595,17 @@ mod tests {
         assert_eq!(format_usd(2_500_000), "$2.50");
         assert_eq!(format_usd(15_000_000), "$15");
         assert_eq!(format_usd(1_234), "$0.001234");
+        assert_eq!(limits.get(LimitName::WrapUpAllowance), Limit::At(500_000));
+        assert_eq!(
+            LimitOverrides::parse_value(LimitName::WrapUpWarningAt, "0.75").unwrap(),
+            Limit::At(750)
+        );
+        assert_eq!(LimitName::WrapUpWarningAt.render(Limit::At(800)), "0.8");
+        assert!(LimitOverrides::parse_value(LimitName::WrapUpWarningAt, "1.5").is_err());
+        assert!(LimitOverrides::parse_value(LimitName::WrapUpAllowance, "unlimited").is_err());
+        assert_eq!(
+            LimitOverrides::parse_value(LimitName::WrapUpNoticeAmounts, "true").unwrap(),
+            Limit::At(1)
+        );
     }
 }

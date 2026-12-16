@@ -96,7 +96,6 @@ fn pop(env: Envelope) -> KernelEvent {
 
 fn response(text: Option<&str>, calls: Vec<PendingToolCall>, input_tokens: u32) -> ModelResponse {
     ModelResponse {
-        cost_microdollars: 0,
         text: text.map(Into::into),
         structured_output: None,
         stop_reason: if calls.is_empty() {

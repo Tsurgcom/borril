@@ -2851,6 +2851,7 @@ async fn run_case_31_pos_prompt_cache_survives_every_turn_shape() -> CaseReport 
     tpl.auto_recall_vault = true;
     tpl.budget_policy = BudgetPolicy {
         max_steps_per_turn: borril_kernel::Limit::At(4),
+        wrap_up_steps: borril_kernel::Limit::At(0),
         max_context_tokens: 2_000,
         compact_reserve_tokens: 500,
         compact_keep_recent_tokens: 10,

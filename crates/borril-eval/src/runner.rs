@@ -73,6 +73,12 @@ impl RunRecord {
                     value_to_text(output)
                 };
             }
+            TurnOutcome::BudgetExhausted { output, .. } => {
+                self.outcome_kind = "budget_exhausted".into();
+                self.failure_code = None;
+                self.suspended_interaction_kind = None;
+                self.response_text = value_to_text(output);
+            }
             TurnOutcome::Suspended { interaction, .. } => {
                 self.outcome_kind = "suspended".into();
                 self.failure_code = None;

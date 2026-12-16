@@ -16,7 +16,14 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Optional, Sequence
 
 from .commands import HANDLER_TOOL_PREFIX, Command, CommandInfo, CommandResult
-from .limits import Limit, MoneyLimit, Profile, limit_to_wire, usd_to_wire
+from .limits import (
+    Limit,
+    MoneyLimit,
+    Profile,
+    limit_to_wire,
+    usd_to_wire,
+    wrap_up_to_wire,
+)
 from .plugins import Plugin, WasmPlugin
 from .proactive import ProactiveEvent
 from .replies import Reply
@@ -1111,6 +1118,10 @@ class BorrilClient:
         max_steps_per_turn: Limit = None,
         max_turn_spend_usd: MoneyLimit = None,
         max_turn_model_calls: Limit = None,
+        wrap_up_warning_at: Optional[float] = None,
+        wrap_up_allowance_usd: Optional[float] = None,
+        wrap_up_steps: Optional[int] = None,
+        wrap_up_notice_amounts: Optional[bool] = None,
         max_subagent_depth: Limit = None,
         max_context_tokens: Optional[int] = None,
         idle_evict_ms: Optional[int] = None,
@@ -1148,6 +1159,16 @@ class BorrilClient:
                 it to the profile: $15 in development, $3 in production.
             max_turn_model_calls: Model calls one turn's whole subagent tree
                 may make. `None` leaves it to the profile.
+            wrap_up_warning_at: Share of the step and spend limits, from 0 to
+                1, at which the turn's agents are told it is getting close to
+                its limit. `None` leaves it to the profile.
+            wrap_up_allowance_usd: Dollars the root agent may spend to wrap
+                up once the turn reaches its spend limit. 0 stops strictly at
+                the limit. `None` leaves it to the profile.
+            wrap_up_steps: Extra model calls to wrap up once the turn reaches
+                its step limit. `None` leaves it to the profile.
+            wrap_up_notice_amounts: Whether the limit notices tell the model
+                the dollar amounts. `None` leaves it to the profile.
             max_subagent_depth: How deep subagents may nest. `None` leaves it
                 to the profile.
             max_context_tokens: Context window budget.
@@ -1235,7 +1256,14 @@ class BorrilClient:
             params["reasoning_effort"] = reasoning_effort.value
         if output_schema is not None:
             params["output_schema"] = output_schema
+        wrap_up = wrap_up_to_wire(
+            wrap_up_warning_at,
+            wrap_up_allowance_usd,
+            wrap_up_steps,
+            wrap_up_notice_amounts,
+        )
         for key, wire_value in (
+            *wrap_up.items(),
             (
                 "max_steps_per_turn",
                 limit_to_wire("max_steps_per_turn", max_steps_per_turn, minimum=1),

@@ -916,6 +916,33 @@ impl Doctor {
     }
 }
 
+fn doctor_limits(limits: &borril_runtime::EffectiveLimits) -> Vec<Value> {
+    use borril_runtime::{Limit, LimitName};
+    let mut out: Vec<Value> = limits
+        .entries()
+        .into_iter()
+        .map(|(name, value, source)| {
+            json!({
+                "key": name.key(),
+                "value": name.render(value),
+                "source": source.to_string(),
+            })
+        })
+        .collect();
+    let ceiling = match limits.get(LimitName::TurnSpend) {
+        Limit::At(cap) => borril_runtime::format_usd(
+            cap.saturating_add(limits.get(LimitName::WrapUpAllowance).value().unwrap_or(0)),
+        ),
+        _ => "none".into(),
+    };
+    out.push(json!({
+        "key": "turn_spend_ceiling",
+        "value": ceiling,
+        "source": "spend per turn + wrap-up allowance",
+    }));
+    out
+}
+
 fn env_set(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| !v.trim().is_empty())
 }
@@ -1117,16 +1144,7 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
             "name": prepared.profile.as_str(),
             "source": prepared.profile_source,
             "config_file": prepared.config_file.as_ref().map(|f| f.path.display().to_string()),
-            "limits": prepared
-                .limits
-                .entries()
-                .into_iter()
-                .map(|(name, value, source)| json!({
-                    "key": name.key(),
-                    "value": name.render(value),
-                    "source": source.to_string(),
-                }))
-                .collect::<Vec<_>>(),
+            "limits": doctor_limits(&prepared.limits),
         }),
         Err(e) => {
             doctor.check("fail", "config", e);
