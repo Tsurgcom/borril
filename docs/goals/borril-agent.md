@@ -48,7 +48,6 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
    - The daemon's MCP mounts, which are stored and validated but never connected, are either wired up or removed.
 4. **Events a rich client needs, whatever started the work.** Live events reach attached clients for every turn and every compaction, not only for turns a wire client dispatched.
    - Idle, background and manual compaction, and scheduled and proactive turns, are relayed too.
-   - Progress that a wire host's tool reports with its heartbeat becomes tool progress.
    - An in-process session can subscribe to its events outside a turn.
 5. **Built-in prompts: the environment.** The layered prompt has a place for project instructions and the environment; these fill it.
    - The coding plugin loads `AGENTS.md` and `CLAUDE.md` as project instructions.
