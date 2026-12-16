@@ -132,6 +132,9 @@ pub enum HostEvent {
         call_id: String,
         tool_name: String,
         result: Value,
+        /// Whether the call failed or was refused; false when a person's answer settled it.
+        #[serde(default = "settled_as_error")]
+        is_error: bool,
     },
     SubagentProgress {
         turn_id: String,
@@ -432,4 +435,8 @@ pub enum Effect {
     },
     EvictToHibernation,
     AbortOnFenceLost,
+}
+
+fn settled_as_error() -> bool {
+    true
 }

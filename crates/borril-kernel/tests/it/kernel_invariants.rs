@@ -6713,6 +6713,14 @@ fn invariant_15_a_dialog_answer_settles_the_call_and_never_approves_it() {
             .any(|e| matches!(e, Effect::ExecuteToolBatch { .. })),
         "an answer must never run the call"
     );
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::EmitHostEvent(HostEvent::ToolSettled { call_id, is_error: false, .. })
+                if call_id == "c1"
+        )),
+        "clients see the answered call finish with its result"
+    );
     let result = state
         .frame
         .entries()

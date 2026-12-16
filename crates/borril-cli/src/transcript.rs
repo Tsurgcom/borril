@@ -161,7 +161,14 @@ pub fn output_text(result: &Value) -> String {
             ]
             .iter()
             .find_map(|k| map.get(*k).and_then(Value::as_str));
+            let answers = map.get("answers").and_then(Value::as_array);
             match main {
+                None if answers.is_some() => answers
+                    .into_iter()
+                    .flatten()
+                    .map(answer_line)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 Some(main) => {
                     let mut text = main.to_string();
                     if let Some(err) = map.get("stderr").and_then(Value::as_str)
@@ -178,6 +185,25 @@ pub fn output_text(result: &Value) -> String {
         other => serde_json::to_string(other).unwrap_or_default(),
     };
     clean(text.trim_end())
+}
+
+fn answer_line(answer: &Value) -> String {
+    let mut parts: Vec<String> = answer
+        .get("selected")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.get("label").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    if let Some(text) = answer.get("text").and_then(Value::as_str) {
+        parts.push(format!("“{text}”"));
+    }
+    let question = answer
+        .get("question")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    format!("{question} → {}", parts.join(", "))
 }
 
 fn details_list(details: &Option<Value>) -> Vec<Value> {
@@ -744,6 +770,15 @@ mod tests {
             json!({ "path": "src/lib.rs", "replacements": 1 }),
             json!([{ "type": "diff", "path": "src/lib.rs", "diff": DIFF }]),
         )
+    }
+
+    #[test]
+    fn an_answered_question_reads_as_its_choices() {
+        let result = json!({"answers": [
+            {"question_id": "c", "question": "Which colour?",
+             "selected": [{"id": "blue", "label": "Blue"}], "text": "navy"}
+        ]});
+        assert_eq!(output_text(&result), "Which colour? → Blue, “navy”");
     }
 
     #[test]

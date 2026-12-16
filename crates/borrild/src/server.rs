@@ -6222,6 +6222,7 @@ fn format_host_event_fields(
             call_id,
             tool_name,
             result: _,
+            is_error,
         } => (
             "tool.finished",
             json!({
@@ -6229,8 +6230,8 @@ fn format_host_event_fields(
                 "turn_id": turn_id,
                 "call_id": call_id,
                 "tool_name": tool_name,
-                "status": "error",
-                "is_error": true,
+                "status": if is_error { "error" } else { "ok" },
+                "is_error": is_error,
                 "event_seq": event_seq,
                 "stream_seq": stream_seq,
             }),

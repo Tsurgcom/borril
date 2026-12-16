@@ -2282,6 +2282,7 @@ fn decide_tool_calls(
                 call_id: result.call_id.clone(),
                 tool_name: result.tool_name.clone(),
                 result: result.content.clone(),
+                is_error: true,
             }));
         }
     }
@@ -3188,6 +3189,7 @@ fn resume_suspended(
     let mut turn = TurnState::from_snapshot(&snapshot);
     turn.start_clock(now_ms);
     let mut resume_call: Option<ExecutableToolCall> = None;
+    let mut answered: Option<HostEvent> = None;
     let plan_mode = state.permissions.effective_mode() == PermissionMode::Plan;
 
     if let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase {
@@ -3236,6 +3238,13 @@ fn resume_suspended(
                             .map(|d| d.answers_for_model(&answers))
                             .unwrap_or(Value::Null);
                         let len = content.to_string().len();
+                        answered = Some(HostEvent::ToolSettled {
+                            turn_id: snapshot.turn_id.clone(),
+                            call_id: call.call_id.clone(),
+                            tool_name: call.tool_name.clone(),
+                            result: content.clone(),
+                            is_error: false,
+                        });
                         *slot = ToolCallSlot::Settled(ToolCallResult {
                             details: None,
                             call_id: call.call_id,
@@ -3268,6 +3277,7 @@ fn resume_suspended(
     state.active_turn = Some(turn);
 
     let mut effects = vec![Effect::ClearSuspension { fence: state.fence }];
+    effects.extend(answered.map(Effect::EmitHostEvent));
     if let Some(exec_call) = resume_call {
         effects.push(Effect::EmitHostEvent(HostEvent::ToolStarted {
             turn_id: snapshot.turn_id.clone(),
