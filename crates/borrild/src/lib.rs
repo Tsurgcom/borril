@@ -421,21 +421,42 @@ fn start_sandbox_sweeper(sandbox: SandboxPlugin, every: Duration, stop: Cancella
 pub struct AttachSocket {
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+    owned: Option<Arc<DaemonState>>,
+}
+
+/// Serves the attach socket of a runtime this process drives in code, with no wire host,
+/// so other terminals can join its agents as clients.
+///
+/// Returns `None` when `config` names no socket or it can't be served.
+pub fn serve_attach_in_process(
+    runtime: BorrilRuntime,
+    config: DaemonConfig,
+) -> Option<AttachSocket> {
+    let state = Arc::new(DaemonState::with_config(runtime, Vec::new(), config));
+    let mut attach = serve_attach_socket(&state)?;
+    attach.owned = Some(state);
+    Some(attach)
 }
 
 /// Starts the attach socket [`DaemonConfig::attach_socket`] names, if any, so other processes
 /// can join `state` as clients.
 ///
-/// # Errors
-///
-/// Returns an error when the socket's directory is not private or the socket can't be bound.
-pub fn serve_attach_socket(state: &Arc<DaemonState>) -> std::io::Result<Option<AttachSocket>> {
-    let Some(socket) = state.config.attach_socket.clone() else {
-        return Ok(None);
-    };
+/// A socket that can't be served, because its directory is not private or the bind fails,
+/// is logged and skipped: the daemon runs on without one.
+pub fn serve_attach_socket(state: &Arc<DaemonState>) -> Option<AttachSocket> {
+    let socket = state.config.attach_socket.clone()?;
     let stop = CancellationToken::new();
-    let task = attach::serve(state.clone(), &socket, stop.clone())?;
-    Ok(Some(AttachSocket { stop, task }))
+    match attach::serve(state.clone(), &socket, stop.clone()) {
+        Ok(task) => Some(AttachSocket {
+            stop,
+            task,
+            owned: None,
+        }),
+        Err(e) => {
+            tracing::warn!(socket = %socket.display(), "no attach socket: {e}");
+            None
+        }
+    }
 }
 
 /// Stops an attach socket: attached clients are disconnected and the socket file removed.
@@ -443,6 +464,11 @@ pub async fn stop_attach_socket(attach: Option<AttachSocket>) {
     if let Some(attach) = attach {
         attach.stop.cancel();
         let _ = attach.task.await;
+        if let Some(state) = attach.owned {
+            state.daemon_shutdown.cancel();
+            state.tasks.close();
+            let _ = tokio::time::timeout(Duration::from_secs(2), state.tasks.wait()).await;
+        }
     }
 }
 
@@ -496,7 +522,7 @@ pub async fn run_daemon_with_config(
     state.load_configured_wasm_plugins().await?;
     state.install_hook_router().await;
     server::spawn_proactive_forwarder(&state);
-    let attach = serve_attach_socket(&state)?;
+    let attach = serve_attach_socket(&state);
 
     let conn_shutdown = CancellationToken::new();
     let conn_sem = Arc::new(Semaphore::new(max_conns));
@@ -575,7 +601,7 @@ where
     state.load_configured_wasm_plugins().await?;
     state.install_hook_router().await;
     server::spawn_proactive_forwarder(&state);
-    let attach = serve_attach_socket(&state)?;
+    let attach = serve_attach_socket(&state);
 
     let conn_shutdown = shutdown.child_token();
     serve_connection(reader, writer, state.clone(), conn_shutdown).await;

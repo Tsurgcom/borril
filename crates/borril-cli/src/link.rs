@@ -1,0 +1,654 @@
+//! What the interface talks to: an agent this process runs, or one another process runs and
+//! this one attached to.
+//!
+//! Both sides render from the same stream of [`AgentEvent`]s, so a turn looks the same in
+//! every terminal whichever of them started it.
+
+use crate::ui::Decision;
+use borril_kernel::frame::FrameEntry;
+use borril_kernel::{InstanceId, PendingInteraction, PermissionMode, ResumeDecision, RuleScope};
+use borril_runtime::{
+    AgentEvent, BorrilRuntime, CheckpointError, CommandInfo, CommandOutcome, InstanceInspection,
+    RestorePlan, RestoreRequest, RuntimeError, Session, SessionInput,
+};
+use borrild::wire::{RpcError, WireFrame, read_frame, write_frame};
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+/// The process that runs agents, as the interface reaches it.
+#[derive(Clone)]
+pub enum Backend {
+    /// This process runs the agents.
+    Local(BorrilRuntime),
+    /// Another process runs them, and this one is attached to it.
+    Remote(Arc<Remote>),
+}
+
+/// What a request that may start a turn did.
+pub enum Submitted {
+    /// A turn started or was queued.
+    Turn(String),
+    /// The line was a command, and this is what it did.
+    Command(CommandOutcome),
+}
+
+/// What a dry run or a restore of files found; `None` when the turn had no checkpoint.
+pub type Restore = Result<Option<RestorePlan>, String>;
+
+impl Backend {
+    /// The commands the agent's definition offers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the agent is not registered.
+    pub async fn commands(&self, template_id: &str) -> Result<Vec<CommandInfo>, String> {
+        match self {
+            Self::Local(rt) => rt.commands(template_id).await.map_err(|e| e.to_string()),
+            Self::Remote(remote) => {
+                let reply = remote
+                    .call("command.list", json!({ "template_id": template_id }))
+                    .await?;
+                decode(reply.get("commands").cloned().unwrap_or(Value::Null))
+            }
+        }
+    }
+
+    /// Opens `user`'s conversation with the agent `template_id`.
+    pub fn session(&self, template_id: &str, user: String) -> Link {
+        match self {
+            Self::Local(rt) => {
+                let session = rt.session(template_id, user);
+                Link {
+                    id: session.instance_id().clone(),
+                    inner: Inner::Local(rt.clone(), session),
+                }
+            }
+            Self::Remote(remote) => Link {
+                id: InstanceId::new(template_id, user),
+                inner: Inner::Remote(remote.clone()),
+            },
+        }
+    }
+
+    /// The attached process, when another process runs the agents.
+    pub fn remote(&self) -> Option<&Arc<Remote>> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote(remote) => Some(remote),
+        }
+    }
+}
+
+/// One user's conversation with one agent.
+#[derive(Clone)]
+pub struct Link {
+    id: InstanceId,
+    inner: Inner,
+}
+
+#[derive(Clone)]
+enum Inner {
+    Local(BorrilRuntime, Session),
+    Remote(Arc<Remote>),
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
+    serde_json::from_value(value).map_err(|e| format!("unexpected reply: {e}"))
+}
+
+impl Link {
+    /// The conversation's instance.
+    pub fn instance_id(&self) -> &InstanceId {
+        &self.id
+    }
+
+    /// Every event of the conversation from now on, whatever started it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the attached process refuses.
+    pub async fn events(&self) -> Result<BoxStream<'static, AgentEvent>, String> {
+        match &self.inner {
+            Inner::Local(_, session) => Ok(session.events().into_stream()),
+            Inner::Remote(remote) => {
+                let events = remote
+                    .events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .ok_or("this connection follows one conversation already")?;
+                remote
+                    .call(
+                        "instance.watch",
+                        json!({ "instance_id": self.id.canonical() }),
+                    )
+                    .await?;
+                Ok(tokio_stream_of(events))
+            }
+        }
+    }
+
+    /// The conversation's stored state, or `None` when nothing is stored yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when it can't be read.
+    pub async fn inspect(&self) -> Result<Option<InstanceInspection>, String> {
+        match &self.inner {
+            Inner::Local(rt, _) => rt.inspect(&self.id).await.map_err(|e| e.to_string()),
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        "instance.inspect",
+                        json!({ "instance_id": self.id.canonical() }),
+                    )
+                    .await?;
+                decode(reply.get("instance").cloned().unwrap_or(Value::Null))
+            }
+        }
+    }
+
+    /// The conversation's stored entries after `after`, at most `limit` of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when they can't be read.
+    pub async fn entries(&self, after: u64, limit: usize) -> Result<Vec<FrameEntry>, String> {
+        match &self.inner {
+            Inner::Local(rt, _) => rt
+                .list_frame_entries(&self.id, after, limit)
+                .await
+                .map_err(|e| e.to_string()),
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        "instance.history",
+                        json!({
+                            "instance_id": self.id.canonical(),
+                            "after_seq": after,
+                            "limit": limit,
+                        }),
+                    )
+                    .await?;
+                decode(reply.get("entries").cloned().unwrap_or(Value::Null))
+            }
+        }
+    }
+
+    /// Sends a line: a message that starts or queues a turn, or a slash command.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the line is refused.
+    pub async fn submit(&self, text: &str) -> Result<Submitted, String> {
+        match &self.inner {
+            Inner::Local(_, session) => match session.submit(text).await {
+                Ok(SessionInput::Turn(stream)) => Ok(Submitted::Turn(stream.turn_id().into())),
+                Ok(SessionInput::Command(outcome)) => Ok(Submitted::Command(outcome)),
+                Err(e) => Err(e.to_string()),
+            },
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        "instance.dispatch",
+                        json!({
+                            "instance_id": self.id.canonical(),
+                            "payload": { "message": text },
+                            "parse_commands": true,
+                            "subscribe_deltas": false,
+                        }),
+                    )
+                    .await?;
+                match (
+                    reply.get("turn_id").and_then(Value::as_str),
+                    reply.get("command"),
+                ) {
+                    (Some(turn), _) => Ok(Submitted::Turn(turn.to_string())),
+                    (None, Some(outcome)) => decode(outcome.clone()).map(Submitted::Command),
+                    (None, None) => Err(format!("unexpected reply: {reply}")),
+                }
+            }
+        }
+    }
+
+    /// Adds `text` to the running turn; `false` when the turn can't take it now.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the request fails.
+    pub async fn steer(&self, text: String) -> Result<bool, String> {
+        match &self.inner {
+            Inner::Local(_, session) => session.steer(text).await.map_err(|e| e.to_string()),
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        "instance.steer",
+                        json!({ "instance_id": self.id.canonical(), "content": text }),
+                    )
+                    .await?;
+                Ok(reply.get("applied").and_then(Value::as_bool) == Some(true))
+            }
+        }
+    }
+
+    /// Cancels the running turn.
+    pub async fn cancel(&self) {
+        match &self.inner {
+            Inner::Local(_, session) => session.cancel().await,
+            Inner::Remote(remote) => {
+                let _ = remote
+                    .call(
+                        "instance.cancel",
+                        json!({ "instance_id": self.id.canonical(), "scope": "turn" }),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    /// Answers the question the turn waits on.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the answer is refused, such as when another terminal
+    /// answered first.
+    pub async fn answer(
+        &self,
+        interaction: &PendingInteraction,
+        decision: Decision,
+    ) -> Result<(), String> {
+        let id = interaction.interaction_id.clone();
+        let rule = match decision {
+            Decision::ApproveAlways => self.suggested_rule(interaction).await,
+            _ => None,
+        };
+        match &self.inner {
+            Inner::Local(_, session) => {
+                let answered = match (decision, rule) {
+                    (Decision::Reject(reason), _) => session.reject(id, reason).await,
+                    (_, Some(rule)) => {
+                        session
+                            .approve_with_rule(id, RuleScope::Conversation, rule)
+                            .await
+                    }
+                    _ => session.resume(id, ResumeDecision::Approve).await,
+                };
+                answered.map(drop).map_err(|e| e.to_string())
+            }
+            Inner::Remote(remote) => {
+                if let Some(rule) = rule {
+                    remote
+                        .call(
+                            "instance.add_permission_rule",
+                            json!({
+                                "template_id": self.id.template_id,
+                                "key": self.id.key,
+                                "scope": "conversation",
+                                "rule": rule.to_string(),
+                            }),
+                        )
+                        .await?;
+                }
+                let decision = match decision {
+                    Decision::Reject(reason) => json!({ "kind": "reject", "reason": reason }),
+                    _ => json!({ "kind": "approve" }),
+                };
+                remote
+                    .call(
+                        "instance.resume",
+                        json!({
+                            "instance_id": self.id.canonical(),
+                            "interaction_id": id,
+                            "decision": decision,
+                            "subscribe_deltas": false,
+                        }),
+                    )
+                    .await
+                    .map(drop)
+            }
+        }
+    }
+
+    async fn suggested_rule(
+        &self,
+        interaction: &PendingInteraction,
+    ) -> Option<borril_kernel::PermissionRule> {
+        match &self.inner {
+            Inner::Local(_, session) => session.suggested_rule(interaction).await,
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        "instance.suggest_rule",
+                        json!({
+                            "template_id": self.id.template_id,
+                            "key": self.id.key,
+                            "tool_name": interaction.payload.get("tool_name").cloned().unwrap_or(Value::Null),
+                            "args": interaction.payload.get("args").cloned().unwrap_or(Value::Null),
+                        }),
+                    )
+                    .await
+                    .ok()?;
+                reply.get("rule")?.as_str()?.parse().ok()
+            }
+        }
+    }
+
+    /// Runs the command `name` with `args`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the command is unknown or refused.
+    pub async fn invoke_command(&self, name: &str, args: Value) -> Result<CommandOutcome, String> {
+        match &self.inner {
+            Inner::Local(_, session) => session
+                .invoke_command(name, args)
+                .await
+                .map_err(|e| e.to_string()),
+            Inner::Remote(remote) => decode(
+                remote
+                    .call(
+                        "command.invoke",
+                        json!({ "instance_id": self.id.canonical(), "name": name, "args": args }),
+                    )
+                    .await?,
+            ),
+        }
+    }
+
+    /// Plans or carries out a restore of the files a turn changed.
+    pub async fn restore_files(&self, request: RestoreRequest) -> Restore {
+        match &self.inner {
+            Inner::Local(_, session) => match session.restore_files(request).await {
+                Ok(plan) => Ok(Some(plan)),
+                Err(RuntimeError::Checkpoint(CheckpointError::NotFound(_))) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            },
+            Inner::Remote(remote) => {
+                let mut params = serde_json::to_value(&request).map_err(|e| e.to_string())?;
+                params["instance_id"] = json!(self.id.canonical());
+                match remote.request("instance.restore_files", params).await {
+                    Ok(plan) => decode(plan).map(Some),
+                    Err(e)
+                        if e.data.as_ref().and_then(|d| d.get("checkpoint"))
+                            == Some(&json!("not_found")) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(e) => Err(e.message),
+                }
+            }
+        }
+    }
+
+    /// The conversation's permission mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when it can't be read.
+    pub async fn permission_mode(&self) -> Result<PermissionMode, String> {
+        match &self.inner {
+            Inner::Local(_, session) => session.permission_mode().await.map_err(|e| e.to_string()),
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        "instance.permission_mode",
+                        json!({ "template_id": self.id.template_id, "key": self.id.key }),
+                    )
+                    .await?;
+                decode(reply.get("mode").cloned().unwrap_or(Value::Null))
+            }
+        }
+    }
+
+    /// Sets the conversation's permission mode; `None` returns to the definition's.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the mode is refused.
+    pub async fn set_permission_mode(&self, mode: Option<PermissionMode>) -> Result<(), String> {
+        match &self.inner {
+            Inner::Local(_, session) => session
+                .set_permission_mode(mode)
+                .await
+                .map_err(|e| e.to_string()),
+            Inner::Remote(remote) => remote
+                .call(
+                    "instance.set_permission_mode",
+                    json!({ "template_id": self.id.template_id, "key": self.id.key, "mode": mode }),
+                )
+                .await
+                .map(drop),
+        }
+    }
+}
+
+fn tokio_stream_of(mut rx: mpsc::UnboundedReceiver<AgentEvent>) -> BoxStream<'static, AgentEvent> {
+    futures::stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed()
+}
+
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
+
+/// A connection to the process that holds a database, made through its attach socket.
+pub struct Remote {
+    requests: mpsc::UnboundedSender<WireFrame>,
+    pending: Pending,
+    next_id: std::sync::atomic::AtomicU64,
+    events: Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
+    gone: CancellationToken,
+    label: String,
+}
+
+impl Remote {
+    /// Connects to the attach socket at `socket` as a `client`, or as an `observer` when
+    /// `read_only`, naming this terminal `label`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the connection error, or the process's refusal.
+    pub async fn connect(
+        socket: &Path,
+        read_only: bool,
+        label: String,
+    ) -> std::io::Result<Arc<Self>> {
+        let stream = borrild::attach::connect(socket).await?;
+        let (mut reader, mut writer) = stream.into_split();
+        let (requests, mut outgoing) = mpsc::unbounded_channel::<WireFrame>();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let pending: Pending = Arc::default();
+        let gone = CancellationToken::new();
+        tokio::spawn({
+            let gone = gone.clone();
+            async move {
+                while let Some(frame) = outgoing.recv().await {
+                    if write_frame(&mut writer, frame).await.is_err() {
+                        break;
+                    }
+                }
+                gone.cancel();
+            }
+        });
+        tokio::spawn({
+            let pending = pending.clone();
+            let gone = gone.clone();
+            async move {
+                while let Ok(frame) = read_frame(&mut reader).await {
+                    match frame {
+                        WireFrame::Response { id, result } => {
+                            let waiter = id.as_u64().and_then(|id| {
+                                pending
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&id)
+                            });
+                            if let Some(waiter) = waiter {
+                                let _ = waiter.send(result);
+                            }
+                        }
+                        WireFrame::Notification { method, params } if method == "agent.event" => {
+                            if let Ok(event) = serde_json::from_value(params["event"].clone()) {
+                                let _ = events_tx.send(event);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                gone.cancel();
+            }
+        });
+        let remote = Arc::new(Self {
+            requests,
+            pending,
+            next_id: std::sync::atomic::AtomicU64::new(0),
+            events: Mutex::new(Some(events_rx)),
+            gone,
+            label: label.clone(),
+        });
+        remote
+            .call(
+                "host.hello",
+                json!({
+                    "protocol_version": borrild::wire::PROTOCOL_VERSION,
+                    "host_id": format!("terminal-{}", uuid::Uuid::new_v4().simple()),
+                    "role": if read_only { "observer" } else { "client" },
+                    "label": label,
+                }),
+            )
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(remote)
+    }
+
+    /// Cancelled when the attached process goes away.
+    pub fn gone(&self) -> CancellationToken {
+        self.gone.clone()
+    }
+
+    /// The name other terminals see when this one answers a question.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let (tx, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+        let gone = || RpcError::internal("the process that holds this agent went away");
+        if self
+            .requests
+            .send(WireFrame::request(json!(id), method, params))
+            .is_err()
+        {
+            return Err(gone());
+        }
+        tokio::select! {
+            reply = rx => reply.unwrap_or_else(|_| Err(gone())),
+            () = self.gone.cancelled() => Err(gone()),
+            () = tokio::time::sleep(Duration::from_secs(600)) => Err(RpcError::timeout(format!("{method} timed out"))),
+        }
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.request(method, params).await.map_err(|e| e.message)
+    }
+}
+
+/// How long a terminal keeps trying to reach, or take over, an agent whose database another
+/// process holds: long enough for an exiting owner to let go.
+pub const HELD_PATIENCE: Duration = Duration::from_secs(20);
+
+/// What [`open_or_attach`] got: the database itself, or a connection to its holder.
+pub enum Opened<T> {
+    /// Nothing held the database, and this process opened it.
+    Owner(T),
+    /// Another process holds the database, and this one attached to it.
+    Attached(Arc<Remote>),
+}
+
+/// The attach socket of the SQLite database `db` names, when it names an existing file.
+pub fn attach_socket(db: &str) -> Option<std::path::PathBuf> {
+    match borrild::StoreLocation::parse(db).ok()? {
+        borrild::StoreLocation::Sqlite(path) if path.exists() => {
+            borrild::attach::socket_path(&path).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Opens the database `db` with `open`, or, when another process holds it, attaches to that
+/// process through its socket.
+///
+/// Each attempt connects to the socket first, then tries `open`. A database held by a
+/// process that isn't answering yet, such as one starting or exiting, is tried again until
+/// [`HELD_PATIENCE`] runs out.
+///
+/// # Errors
+///
+/// Returns `open`'s error, or a description when the holder never answers.
+pub async fn open_or_attach<T, F, Fut>(
+    db: &str,
+    read_only: bool,
+    label: &str,
+    mut open: F,
+) -> Result<Opened<T>, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, Box<dyn std::error::Error>>>,
+{
+    let deadline = tokio::time::Instant::now() + HELD_PATIENCE;
+    loop {
+        if let Some(socket) = attach_socket(db)
+            && let Ok(remote) = Remote::connect(&socket, read_only, label.to_string()).await
+        {
+            return Ok(Opened::Attached(remote));
+        }
+        let held = match open().await {
+            Ok(opened) => return Ok(Opened::Owner(opened)),
+            Err(e) if e.downcast_ref::<borrild::DatabaseHeld>().is_some() => e.to_string(),
+            Err(e) => return Err(e.to_string()),
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "{held}, and that process does not answer on its attach socket"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The name this terminal gives itself when it attaches.
+pub fn terminal_label(user: &str) -> String {
+    format!("{user} in terminal {}", std::process::id())
+}
+
+/// Checks that the attached process runs the agent `template_id`.
+///
+/// # Errors
+///
+/// Returns a description naming the database when it doesn't.
+pub async fn check_attached(
+    remote: &Arc<Remote>,
+    template_id: &str,
+    db: &str,
+) -> Result<(), String> {
+    Backend::Remote(remote.clone())
+        .commands(template_id)
+        .await
+        .map(drop)
+        .map_err(|e| {
+            format!("another process holds {db} but does not run the agent {template_id:?}: {e}")
+        })
+}

@@ -1,10 +1,12 @@
 use crate::identity::{Who, login_name, resolve};
+use crate::link::{Backend, HELD_PATIENCE, Remote, attach_socket, check_attached, terminal_label};
 use crate::ui::{HostLink, Ready};
 use borril_runtime::BorrilRuntime;
 use borrild::launch::{DaemonOptions, launch};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
 use tokio::process::{Child, Command};
@@ -159,9 +161,35 @@ pub async fn serve_host<R, W>(
             return;
         }
     };
+    let db = opts.db.clone();
+    let label = terminal_label(&who.user);
+    if let Some(remote) = reach_holder(db.as_deref(), &who, &label, false).await {
+        return attached(remote, handshake.template_id, db, who, ready, closed).await;
+    }
     let launched = match launch(opts).await {
+        Ok(l) => Ok(l),
+        Err(e) => Err((
+            e.downcast_ref::<borrild::DatabaseHeld>().is_some(),
+            e.to_string(),
+        )),
+    };
+    let launched = match launched {
         Ok(l) => l,
-        Err(e) => {
+        Err((true, e)) => {
+            match reach_holder(db.as_deref(), &who, &label, true).await {
+                Some(remote) => {
+                    return attached(remote, handshake.template_id, db, who, ready, closed).await;
+                }
+                None => {
+                    let _ = ready.send(Err(format!(
+                        "{e}, and that process does not answer on its attach socket"
+                    )));
+                }
+            }
+            closed.cancel();
+            return;
+        }
+        Err((false, e)) => {
             let _ = ready.send(Err(format!("could not start the runtime: {e}")));
             closed.cancel();
             return;
@@ -189,7 +217,7 @@ pub async fn serve_host<R, W>(
     };
     if wait_registered(&runtime, &handshake.template_id, &gone).await {
         let _ = ready.send(Ok(Ready {
-            runtime,
+            backend: Backend::Local(runtime),
             template_id: handshake.template_id,
             who,
             db,
@@ -207,6 +235,50 @@ pub async fn serve_host<R, W>(
         let _ = std::fs::remove_dir_all(dir);
     }
     drop(launched.store);
+}
+
+async fn reach_holder(
+    db: Option<&str>,
+    who: &Who,
+    label: &str,
+    patient: bool,
+) -> Option<Arc<Remote>> {
+    let deadline = tokio::time::Instant::now() + HELD_PATIENCE;
+    loop {
+        if let Some(socket) = db.and_then(attach_socket)
+            && let Ok(remote) = Remote::connect(&socket, !who.writable, label.to_string()).await
+        {
+            return Some(remote);
+        }
+        if !patient || tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn attached(
+    remote: Arc<Remote>,
+    template_id: String,
+    db: Option<String>,
+    who: Who,
+    ready: oneshot::Sender<Result<Ready, String>>,
+    closed: CancellationToken,
+) {
+    let db = db.unwrap_or_default();
+    if let Err(e) = check_attached(&remote, &template_id, &db).await {
+        let _ = ready.send(Err(e));
+        closed.cancel();
+        return;
+    }
+    let _ = ready.send(Ok(Ready {
+        backend: Backend::Remote(remote.clone()),
+        template_id,
+        who,
+        db,
+    }));
+    remote.gone().cancelled().await;
+    closed.cancel();
 }
 
 /// A Python process that loads the user's agent file and serves its tools.

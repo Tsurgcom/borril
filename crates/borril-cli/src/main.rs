@@ -7,6 +7,7 @@ use borril_cli::cli::{
 use borril_cli::history;
 use borril_cli::host::{PythonHost, PythonTarget, attach, find_python};
 use borril_cli::identity::{self, Who, login_name};
+use borril_cli::link::{Backend, Opened, check_attached, open_or_attach, terminal_label};
 use borril_cli::sanitize::{clean, clean_line, truncate};
 use borril_cli::status::{dollars, tokens};
 use borril_cli::terminal::{RawTerminal, color_enabled};
@@ -79,6 +80,7 @@ impl OneTurn {
     }
 }
 
+#[derive(Clone)]
 enum Target {
     Python(PythonTarget),
     Json {
@@ -253,23 +255,30 @@ fn target(
 }
 
 async fn local_runtime(db: Option<String>) -> Result<Launched, String> {
+    open_local(db).await.map_err(|e| e.to_string())
+}
+
+async fn open_local(db: Option<String>) -> Result<Launched, Box<dyn std::error::Error>> {
     let opts = DaemonOptions {
         db: Some(db.unwrap_or_else(|| ":memory:".to_string())),
         ..DaemonOptions::default()
     };
-    launch(opts).await.map_err(|e| e.to_string())
+    launch(opts).await
 }
 
 enum Started {
     Python(PythonHost),
-    Local(Box<Launched>),
+    Local(Box<Launched>, Option<borrild::AttachSocket>),
+    Attached,
 }
 
 impl Started {
     async fn stop(self) {
         match self {
             Self::Python(host) => host.stop().await,
-            Self::Local(launched) => {
+            Self::Attached => {}
+            Self::Local(launched, attach) => {
+                borrild::stop_attach_socket(attach).await;
                 let _ = launched
                     .runtime
                     .shutdown_with_timeout(std::time::Duration::from_secs(5))
@@ -285,7 +294,49 @@ impl Started {
     }
 }
 
-async fn start(target: Target, who: Who) -> Result<(Started, HostLink), String> {
+async fn own_or_attach(
+    db: &str,
+    template_id: &str,
+    who: &Who,
+    attach: bool,
+) -> Result<Result<Launched, (Started, HostLink)>, String> {
+    if !attach {
+        return local_runtime(Some(db.to_string())).await.map(Ok);
+    }
+    let label = terminal_label(&who.user);
+    match open_or_attach(db, !who.writable, &label, || {
+        open_local(Some(db.to_string()))
+    })
+    .await?
+    {
+        Opened::Owner(launched) => Ok(Ok(launched)),
+        Opened::Attached(remote) => {
+            check_attached(&remote, template_id, db).await?;
+            let mut link = HostLink::ready(Ready {
+                backend: Backend::Remote(remote.clone()),
+                template_id: template_id.to_string(),
+                db: db.to_string(),
+                who: who.clone(),
+            });
+            link.closed = remote.gone();
+            Ok(Err((Started::Attached, link)))
+        }
+    }
+}
+
+fn owner(launched: Launched, template_id: String, who: Who) -> (Started, HostLink) {
+    let attach =
+        borrild::serve_attach_in_process(launched.runtime.clone(), launched.config.clone());
+    let link = HostLink::ready(Ready {
+        backend: Backend::Local(launched.runtime.clone()),
+        template_id,
+        db: launched.db.to_string(),
+        who,
+    });
+    (Started::Local(Box::new(launched), attach), link)
+}
+
+async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostLink), String> {
     match target {
         Target::Python(t) => {
             let (host, link) = PythonHost::spawn(&t)
@@ -297,26 +348,25 @@ async fn start(target: Target, who: Who) -> Result<(Started, HostLink), String> 
             if let Some(model) = model {
                 agent = agent.model(model);
             }
-            let launched = local_runtime(Some(db)).await?;
             let template_id = agent.id().to_string();
-            launched
-                .runtime
-                .register_agent(agent)
-                .await
-                .map_err(|e| e.to_string())?;
-            let link = HostLink::ready(Ready {
-                runtime: launched.runtime.clone(),
-                template_id,
-                db: launched.db.to_string(),
-                who,
-            });
-            Ok((Started::Local(Box::new(launched)), link))
+            let launched = match own_or_attach(&db, &template_id, &who, attach).await? {
+                Ok(launched) => launched,
+                Err(attached) => return Ok(attached),
+            };
+            if let Err(e) = launched.runtime.register_agent(agent).await {
+                Started::Local(Box::new(launched), None).stop().await;
+                return Err(e.to_string());
+            }
+            Ok(owner(launched, template_id, who))
         }
         Target::Personal { model, db } => {
-            let launched = local_runtime(Some(db)).await?;
+            let launched = match own_or_attach(&db, "chat", &who, attach).await? {
+                Ok(launched) => launched,
+                Err(attached) => return Ok(attached),
+            };
             let provider = model.split_once('/').map_or("", |(p, _)| p);
             if !launched.env_providers.iter().any(|p| p == provider) {
-                Started::Local(Box::new(launched)).stop().await;
+                Started::Local(Box::new(launched), None).stop().await;
                 return Err(format!(
                     "no credentials for the {provider:?} provider of {model}; set its API key \
                      (for Anthropic, ANTHROPIC_API_KEY) or choose another with --model or \
@@ -325,16 +375,10 @@ async fn start(target: Target, who: Who) -> Result<(Started, HostLink), String> 
             }
             let agent = AgentDef::personal("chat").model(model);
             if let Err(e) = launched.runtime.register_agent(agent).await {
-                Started::Local(Box::new(launched)).stop().await;
+                Started::Local(Box::new(launched), None).stop().await;
                 return Err(e.to_string());
             }
-            let link = HostLink::ready(Ready {
-                runtime: launched.runtime.clone(),
-                template_id: "chat".into(),
-                db: launched.db.to_string(),
-                who,
-            });
-            Ok((Started::Local(Box::new(launched)), link))
+            Ok(owner(launched, "chat".into(), who))
         }
     }
 }
@@ -358,13 +402,23 @@ async fn cmd_chat(args: ChatArgs) -> ExitCode {
         let turn = OneTurn::new(args.message, &args.turn, &args.display);
         return run_target(target, who, turn).await;
     }
-    let (started, link) = match start(target, who).await {
-        Ok(v) => v,
-        Err(e) => return usage_error(&e),
-    };
-    let code = interactive(link, (&args.display).into(), "chat".into()).await;
-    started.stop().await;
-    exit_code(code)
+    exit_code(interactive_until_exit(target, who, &args.display, "chat".into()).await)
+}
+
+async fn interactive_until_exit(
+    target: Target,
+    who: Who,
+    display: &DisplayArgs,
+    label: String,
+) -> Result<i32, String> {
+    loop {
+        let (started, link) = start(target.clone(), who.clone(), true).await?;
+        let code = interactive(link, display.into(), label.clone()).await;
+        started.stop().await;
+        if code != Ok(ui::OWNER_GONE) {
+            return code;
+        }
+    }
 }
 
 fn label(file: &str) -> String {
@@ -447,12 +501,7 @@ async fn cmd_repl(args: ReplArgs) -> ExitCode {
         creation_hint(fresh, &args.file);
         return code;
     }
-    let (started, link) = match start(target, who).await {
-        Ok(v) => v,
-        Err(e) => return usage_error(&e),
-    };
-    let code = interactive(link, (&args.display).into(), label(&args.file)).await;
-    started.stop().await;
+    let code = interactive_until_exit(target, who, &args.display, label(&args.file)).await;
     creation_hint(fresh, &args.file);
     exit_code(code)
 }
@@ -706,14 +755,17 @@ async fn run_target(target: Target, who: Who, opts: OneTurn) -> ExitCode {
         return usage_error(&who.refusal());
     }
     let json_out = opts.json;
-    let (started, link) = match start(target, who).await {
+    let (started, link) = match start(target, who, false).await {
         Ok(v) => v,
         Err(e) => return usage_error(&e),
     };
     let result = match wait_ready(link).await {
         Ok((ready, link)) => {
             let key = ready.who.user.clone();
-            let runtime = ready.runtime.clone();
+            let Backend::Local(runtime) = ready.backend.clone() else {
+                started.stop().await;
+                return usage_error("borril run can't attach to another process yet");
+            };
             let forward = tokio::spawn(async move {
                 let mut output = link.output;
                 while let Some(line) = output.recv().await {
@@ -1201,7 +1253,7 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
                     "no provider credentials in the environment, such as ANTHROPIC_API_KEY",
                 );
             }
-            Started::Local(Box::new(launched)).stop().await;
+            Started::Local(Box::new(launched), None).stop().await;
         }
         Err(e) => doctor.check("fail", "runtime", e),
     }

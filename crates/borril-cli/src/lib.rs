@@ -1,9 +1,10 @@
 //! The `borril` command: a terminal chat interface for Borril agents.
 //!
 //! The interface runs the Borril runtime in its own process. An agent defined in Python
-//! is loaded by a Python child that becomes the runtime's only wire peer and serves the
-//! agent's tools; an agent defined in JSON, or the built-in personal agent, needs no
-//! Python at all.
+//! is loaded by a Python child that becomes the runtime's host and serves the agent's
+//! tools; an agent defined in JSON, or the built-in personal agent, needs no Python at all.
+//! When another process already holds the agent's database, the interface attaches to that
+//! process instead and shares its turns, approvals and tools.
 
 pub mod agent_file;
 pub mod agents;
@@ -12,6 +13,7 @@ pub mod editor;
 pub mod history;
 pub mod host;
 pub mod identity;
+pub mod link;
 pub mod sanitize;
 pub mod screen;
 pub mod status;

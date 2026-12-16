@@ -557,11 +557,12 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
     if let StoreLocation::Sqlite(path) = &db
         && !no_attach
     {
-        let dir = match attach_dir {
-            Some(dir) => dir,
-            None => crate::attach::default_dir()?,
-        };
-        daemon_cfg.attach_socket = Some(crate::attach::socket_path_in(&dir, path)?);
+        let dir = attach_dir.unwrap_or_else(crate::attach::default_dir);
+        let socket = crate::attach::socket_path_in(&dir, path);
+        match socket {
+            Ok(socket) => daemon_cfg.attach_socket = Some(socket),
+            Err(e) => tracing::warn!("no attach socket for {}: {e}", path.display()),
+        }
     }
 
     Ok(Launched {

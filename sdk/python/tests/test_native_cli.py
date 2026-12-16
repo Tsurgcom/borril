@@ -154,8 +154,13 @@ class Pty:
         raise AssertionError(f"did not exit; tail: {self.buffer[-2000:]!r}")
 
 
+_RUNTIME_DIR = tempfile.TemporaryDirectory()
+os.chmod(_RUNTIME_DIR.name, 0o700)
+
+
 def _env() -> dict[str, str]:
     env = dict(os.environ)
+    env["XDG_RUNTIME_DIR"] = _RUNTIME_DIR.name
     env["BORRILD_BIN"] = str(BORRILD_BIN)
     env["BORRIL_PYTHON"] = sys.executable
     env["PYTHONPATH"] = str(REPO_ROOT / "sdk" / "python")
@@ -361,6 +366,90 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
             os.kill(int(pid), signal.SIGKILL)
         await term.expect("exited")
         self.assertEqual(term.wait(), 1)
+
+    async def test_a_second_repl_attaches_and_shares_turns_and_approvals(
+        self,
+    ) -> None:
+        self.mock._responses[:] = [
+            text_reply("Hello from A."),
+            tool_use("c1", "wipe", {"target": "cache"}),
+            text_reply("Wiped."),
+            text_reply("Still here."),
+        ]
+        path = self.write_agent()
+        db = str(Path(self.dir.name) / "shared.db")
+        argv = [str(CLI_BIN), "repl", str(path), "--db", db]
+        a = Pty(argv, _env(), self.dir.name)
+        await a.expect("(login name)")
+        b = Pty(argv, _env(), self.dir.name)
+        await b.expect("attached: another process holds this agent")
+        self.assertNotIn("attached", a.text())
+
+        a.send("hi\r")
+        await a.idle("Hello from A.")
+        await b.idle("Hello from A.")
+
+        b.send("clean up\r")
+        await b.expect("approve?")
+        await a.expect("approve?")
+        b.send("y\r")
+        await b.expect("Wiped.")
+        await a.expect("approved by")
+        await a.expect("Wiped.")
+        a.send("y\r")
+        await a.expect("session $", after="Wiped.")
+
+        a.send("/exit\r")
+        self.assertEqual(a.wait(), 0)
+        await b.expect("went away")
+        b.send("are you there?\r")
+        await b.expect("Still here.")
+        b.send("/exit\r")
+        self.assertEqual(b.wait(), 0)
+        self.assertEqual(len(self.mock.seen_bodies), 4)
+
+    async def test_an_attached_repl_takes_over_a_turn_its_owner_left(self) -> None:
+        self.mock._responses[:] = [
+            tool_use("c1", "slow", {"seconds": 4}),
+            text_reply("Recovered."),
+        ]
+        path = self.write_agent()
+        db = str(Path(self.dir.name) / "shared.db")
+        argv = [str(CLI_BIN), "repl", str(path), "--db", db]
+        a = Pty(argv, _env(), self.dir.name)
+        await a.expect("(login name)")
+        b = Pty(argv, _env(), self.dir.name)
+        await b.expect("attached: another process holds this agent")
+        a.send("wait\r")
+        await b.expect("slow")
+        os.kill(a.pid, signal.SIGKILL)
+        os.waitpid(a.pid, 0)
+        await b.expect("went away")
+        await b.expect("Recovered.", timeout=60)
+        b.send("/exit\r")
+        self.assertEqual(b.wait(), 0)
+
+    async def test_attaching_to_another_users_agent_is_read_only_without_write(
+        self,
+    ) -> None:
+        self.mock._responses[:] = [text_reply("Hello Bob.")]
+        path = self.write_agent()
+        db = str(Path(self.dir.name) / "chat.db")
+        base = [str(CLI_BIN), "repl", str(path), "--db", db, "--user", "bob"]
+        owner = Pty([*base, "--write"], _env(), self.dir.name)
+        await owner.expect("writing into bob's conversation")
+        viewer = Pty(base, _env(), self.dir.name)
+        await viewer.expect("attached: another process holds this agent")
+        await viewer.expect("read-only: bob is not your login name")
+        viewer.send("are you there?\r")
+        await viewer.expect("pass --write")
+        owner.send("hi\r")
+        await viewer.expect("Hello Bob.")
+        viewer.send("/exit\r")
+        self.assertEqual(viewer.wait(), 0)
+        owner.send("/exit\r")
+        self.assertEqual(owner.wait(), 0)
+        self.assertEqual(len(self.mock.seen_bodies), 1)
 
     async def test_input_that_is_not_a_terminal_uses_the_line_repl(self) -> None:
         self.mock._responses[:] = [text_reply("Piped reply.")]

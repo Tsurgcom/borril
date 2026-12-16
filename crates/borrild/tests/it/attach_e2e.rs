@@ -417,12 +417,17 @@ async fn the_first_answer_wins_and_a_late_one_is_refused() {
             json!({
                 "instance_id": "coder:u1",
                 "interaction_id": interaction,
-                "decision": {"kind": "deny"},
+                "decision": {"kind": "reject", "reason": "too late"},
             }),
         )
         .await
         .unwrap_err();
-    assert!(late.message.contains(&interaction) || !late.message.is_empty());
+    assert!(
+        late.message
+            .contains(&format!("is not suspended on interaction '{interaction}'")),
+        "{}",
+        late.message
+    );
 
     owner.host.until_event("turn_finished").await;
     let finished = b.until_event("turn_finished").await;
@@ -507,6 +512,7 @@ async fn an_attached_client_talks_to_agents_but_never_configures_them() {
         .await
         .unwrap();
     assert!(dispatched["turn_id"].is_string());
+    drop(b);
     let finished = reader_only.until_event("turn_finished").await;
     assert_eq!(finished["turn_id"], dispatched["turn_id"]);
     owner.stop().await;

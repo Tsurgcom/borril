@@ -1,20 +1,20 @@
 use crate::editor::{Action, Editor, MenuItem, QUEUE_PREFIX};
 use crate::history;
 use crate::identity::Who;
+use crate::link::{Backend, Link, Restore, Submitted};
 use crate::sanitize::{clean, clean_line, truncate};
 use crate::screen::{Line, Live, Screen, Tone};
 use crate::status::{LiveTool, Meter, Status, status_line};
-use borril_kernel::{PendingInteraction, PermissionMode, ResumeDecision, RuleScope, TurnOutcome};
+use borril_kernel::{PendingInteraction, PermissionMode, TurnOutcome};
 use borril_runtime::{
-    AgentEvent, BorrilRuntime, CheckpointError, CheckpointTarget, CommandInfo, CommandKind,
-    CommandOutcome, CommandSource, FileChangeKind, RestorePlan, RestoreRequest, RuntimeError,
-    Session, SessionInput, SkipReason, TurnStream,
+    AgentEvent, CheckpointTarget, CommandInfo, CommandKind, CommandOutcome, CommandSource,
+    FileChangeKind, RestorePlan, RestoreRequest, SkipReason,
 };
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
-use futures::stream::{BoxStream, SelectAll};
+use futures::stream::BoxStream;
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
@@ -38,8 +38,8 @@ const READ_ONLY_COMMANDS: &[&str] = &[
 /// The agent the interface talks to, once its host has registered it.
 #[derive(Clone)]
 pub struct Ready {
-    /// The runtime that runs the agent.
-    pub runtime: BorrilRuntime,
+    /// The process that runs the agent: this one, or the one this terminal attached to.
+    pub backend: Backend,
     /// Template of the agent.
     pub template_id: String,
     /// The user whose agent to open, and whether it may be written to.
@@ -191,25 +191,26 @@ impl Approver for TerminalApprover {
 }
 
 enum Job {
-    Submit(Session, String),
-    AfterTurn(BorrilRuntime, Session, String),
-    Invoke(Session, String, Value),
-    Resume(Session, PendingInteraction, Decision),
-    PlanRestore(Session, CheckpointTarget),
-    Restore(Session, RestorePlan),
+    Submit(Link, String),
+    AfterTurn(Link, String),
+    Invoke(Link, String, Value),
+    Resume(Link, PendingInteraction, Decision),
+    PlanRestore(Link, CheckpointTarget),
+    Restore(Link, RestorePlan),
 }
 
 enum Done {
-    Turn(TurnStream),
+    Turn(String),
     Command(CommandOutcome),
-    RestorePlan(Result<RestorePlan, RuntimeError>),
-    Restored(Result<RestorePlan, RuntimeError>),
+    Answered,
+    RestorePlan(Restore),
+    Restored(Restore),
     Failed(String),
 }
 
-async fn wait_until_settled(runtime: &BorrilRuntime, session: &Session) {
+async fn wait_until_settled(link: &Link) {
     loop {
-        match runtime.inspect(session.instance_id()).await {
+        match link.inspect().await {
             Ok(Some(info))
                 if info.suspended_interaction.is_none()
                     && (info.active_turn.is_some()
@@ -221,66 +222,43 @@ async fn wait_until_settled(runtime: &BorrilRuntime, session: &Session) {
     }
 }
 
+fn submitted(result: Result<Submitted, String>) -> Result<Done, String> {
+    result.map(|input| match input {
+        Submitted::Turn(turn_id) => Done::Turn(turn_id),
+        Submitted::Command(outcome) => Done::Command(outcome),
+    })
+}
+
 async fn run_job(job: Job) -> Done {
-    let result: Result<Done, RuntimeError> = match job {
-        Job::Submit(session, text) => session.submit(&text).await.map(|input| match input {
-            SessionInput::Turn(stream) => Done::Turn(stream),
-            SessionInput::Command(outcome) => Done::Command(outcome),
-        }),
-        Job::AfterTurn(runtime, session, text) => {
-            wait_until_settled(&runtime, &session).await;
-            session.submit(&text).await.map(|input| match input {
-                SessionInput::Turn(stream) => Done::Turn(stream),
-                SessionInput::Command(outcome) => Done::Command(outcome),
+    let result: Result<Done, String> = match job {
+        Job::Submit(link, text) => submitted(link.submit(&text).await),
+        Job::AfterTurn(link, text) => {
+            wait_until_settled(&link).await;
+            submitted(link.submit(&text).await)
+        }
+        Job::Invoke(link, name, args) => link.invoke_command(&name, args).await.map(Done::Command),
+        Job::Resume(link, interaction, decision) => link
+            .answer(&interaction, decision)
+            .await
+            .map(|()| Done::Answered),
+        Job::PlanRestore(link, target) => Ok(Done::RestorePlan(
+            link.restore_files(RestoreRequest {
+                to: Some(target),
+                dry_run: true,
+                force: Vec::new(),
             })
-        }
-        Job::Invoke(session, name, args) => {
-            session.invoke_command(&name, args).await.map(Done::Command)
-        }
-        Job::Resume(session, interaction, decision) => {
-            let interaction_id = interaction.interaction_id.clone();
-            let stream = match decision {
-                Decision::Approve => {
-                    session
-                        .resume(interaction_id, ResumeDecision::Approve)
-                        .await
-                }
-                Decision::ApproveAlways => match session.suggested_rule(&interaction).await {
-                    Some(rule) => {
-                        session
-                            .approve_with_rule(interaction_id, RuleScope::Conversation, rule)
-                            .await
-                    }
-                    None => {
-                        session
-                            .resume(interaction_id, ResumeDecision::Approve)
-                            .await
-                    }
-                },
-                Decision::Reject(reason) => session.reject(interaction_id, reason).await,
-            };
-            stream.map(Done::Turn)
-        }
-        Job::PlanRestore(session, target) => Ok(Done::RestorePlan(
-            session
-                .restore_files(RestoreRequest {
-                    to: Some(target),
-                    dry_run: true,
-                    force: Vec::new(),
-                })
-                .await,
+            .await,
         )),
-        Job::Restore(session, plan) => Ok(Done::Restored(
-            session
-                .restore_files(RestoreRequest {
-                    to: Some(plan.target),
-                    dry_run: false,
-                    force: plan.conflicts,
-                })
-                .await,
+        Job::Restore(link, plan) => Ok(Done::Restored(
+            link.restore_files(RestoreRequest {
+                to: Some(plan.target),
+                dry_run: false,
+                force: plan.conflicts,
+            })
+            .await,
         )),
     };
-    result.unwrap_or_else(|e| Done::Failed(e.to_string()))
+    result.unwrap_or_else(Done::Failed)
 }
 
 enum Mode {
@@ -290,23 +268,21 @@ enum Mode {
     ConfirmRestore(RestorePlan),
 }
 
-type TurnEvents = BoxStream<'static, (String, Option<AgentEvent>)>;
-
 struct Ui<W: Write> {
-    runtime: Option<BorrilRuntime>,
+    backend: Option<Backend>,
     screen: Screen<W>,
     editor: Editor,
     opts: UiOptions,
     approver: Box<dyn Approver>,
     template_id: Option<String>,
     who: Option<Who>,
-    session: Option<Session>,
+    session: Option<Link>,
     commands: Vec<CommandInfo>,
     pending: VecDeque<Action>,
     mode: Mode,
-    turns: SelectAll<TurnEvents>,
+    events: Option<BoxStream<'static, AgentEvent>>,
     order: VecDeque<String>,
-    buffered: HashMap<String, VecDeque<Option<AgentEvent>>>,
+    finished: HashSet<String>,
     partial: Option<(Tone, String)>,
     streamed_items: HashMap<String, bool>,
     activity: String,
@@ -792,29 +768,38 @@ impl<W: Write> Ui<W> {
     }
 
     async fn reload_commands(&mut self) {
-        if let (Some(template), Some(rt)) = (&self.template_id, &self.runtime)
-            && let Ok(commands) = rt.commands(template).await
+        if let (Some(template), Some(backend)) = (&self.template_id, &self.backend)
+            && let Ok(commands) = backend.commands(template).await
         {
             self.set_commands(commands);
         }
     }
 
     async fn open(&mut self) {
-        let (Some(template), Some(rt)) = (self.template_id.clone(), self.runtime.clone()) else {
+        let (Some(template), Some(backend)) = (self.template_id.clone(), self.backend.clone())
+        else {
             return;
         };
-        let session = rt.session(&template, self.user());
+        let session = backend.session(&template, self.user());
         self.session = Some(session.clone());
         self.mode = Mode::Normal;
+        match session.events().await {
+            Ok(events) => self.events = Some(events),
+            Err(e) => self.say(format!("✗ live events: {}", clean_line(&e)), Tone::Error),
+        }
         self.plan = session.permission_mode().await.ok() == Some(PermissionMode::Plan);
-        let Ok(Some(info)) = rt.inspect(session.instance_id()).await else {
+        let Ok(Some(info)) = session.inspect().await else {
             return;
         };
-        let id = session.instance_id().clone();
+        if let Some(turn) = &info.active_turn
+            && info.suspended_interaction.is_none()
+        {
+            self.order.push_back(turn.turn_id.clone());
+            self.activity = "working".into();
+        }
         let entries = history::read_all(0, |after, limit| {
-            let rt = rt.clone();
-            let id = id.clone();
-            async move { rt.list_frame_entries(&id, after, limit).await }
+            let session = session.clone();
+            async move { session.entries(after, limit).await }
         })
         .await
         .unwrap_or_default();
@@ -855,10 +840,11 @@ impl<W: Write> Ui<W> {
     }
 
     async fn on_ready(&mut self, ready: Ready) {
-        self.runtime = Some(ready.runtime.clone());
+        self.backend = Some(ready.backend.clone());
         self.template_id = Some(ready.template_id.clone());
         self.reload_commands().await;
         let who = ready.who;
+        let attached = ready.backend.remote().is_some();
         self.say(
             format!(
                 "{} · agent {} · user {} ({}) · {}",
@@ -866,6 +852,13 @@ impl<W: Write> Ui<W> {
             ),
             Tone::Dim,
         );
+        if attached {
+            self.say(
+                "⇄ attached: another process holds this agent and runs its tools; turns, \
+                 approvals and answers are shared with every terminal",
+                Tone::Notice,
+            );
+        }
         self.say("/help lists commands · Ctrl-D exits", Tone::Dim);
         if !who.writable {
             self.say(format!("read-only: {}", who.refusal()), Tone::Notice);
@@ -890,10 +883,10 @@ impl<W: Write> Ui<W> {
     }
 
     async fn show_status(&mut self) {
-        let (Some(session), Some(rt)) = (&self.session, &self.runtime) else {
+        let Some(session) = &self.session else {
             return;
         };
-        match rt.inspect(session.instance_id()).await {
+        match session.inspect().await {
             Ok(Some(info)) => {
                 let mut status = Status::from(&info);
                 status.plan = self.plan;
@@ -966,17 +959,6 @@ impl<W: Write> Ui<W> {
             _ => return false,
         }
         true
-    }
-
-    async fn sync_plan(&mut self) {
-        let Some(session) = self.session.clone() else {
-            return;
-        };
-        let plan = session.permission_mode().await.ok() == Some(PermissionMode::Plan);
-        if self.plan && !plan {
-            self.say("plan mode off", Tone::Dim);
-        }
-        self.plan = plan;
     }
 
     async fn toggle_plan(&mut self) {
@@ -1053,21 +1035,21 @@ impl<W: Write> Ui<W> {
             if local && self.local_command(name).await {
                 return;
             }
-            match (self.command_kind(name), self.runtime.clone()) {
-                (Some(CommandKind::Session), Some(runtime)) => {
+            match self.command_kind(name) {
+                Some(CommandKind::Session) => {
                     if self.busy() {
                         self.say(format!("/{name} runs when the turn ends"), Tone::Dim);
                     }
                     self.activity = format!("running /{name}");
-                    self.queue_job(Job::AfterTurn(runtime, session, line));
+                    self.queue_job(Job::AfterTurn(session, line));
                     return;
                 }
-                (Some(_), _) => {
+                Some(_) => {
                     self.activity = format!("running /{name}");
                     self.queue_job(Job::Submit(session, line));
                     return;
                 }
-                (None, _) => {}
+                None => {}
             }
         }
         if !self.writable() {
@@ -1166,48 +1148,34 @@ impl<W: Write> Ui<W> {
         }
     }
 
-    fn add_turn(&mut self, stream: TurnStream) {
-        let turn_id = stream.turn_id().to_string();
-        if self.order.contains(&turn_id) {
+    fn track(&mut self, turn_id: String) {
+        if self.finished.contains(&turn_id) || self.order.contains(&turn_id) {
             return;
         }
-        let id = turn_id.clone();
-        let events = stream
-            .map({
-                let id = id.clone();
-                move |ev| (id.clone(), Some(ev))
-            })
-            .chain(futures::stream::once(async move { (id, None) }))
-            .boxed();
-        self.turns.push(events);
         if self.order.is_empty() {
             self.activity = "thinking".into();
         }
         self.order.push_back(turn_id);
     }
 
-    async fn on_turn_item(&mut self, turn_id: String, event: Option<AgentEvent>) {
-        self.buffered.entry(turn_id).or_default().push_back(event);
-        while let Some(front) = self.order.front().cloned() {
-            let Some(item) = self.buffered.get_mut(&front).and_then(VecDeque::pop_front) else {
-                break;
-            };
-            match item {
-                Some(ev) => self.render(ev).await,
-                None => {
-                    self.order.pop_front();
-                    self.buffered.remove(&front);
-                    if !self.order.is_empty() {
-                        self.activity = "thinking".into();
-                    }
-                }
-            }
+    fn settle(&mut self, turn_id: &str) {
+        self.order.retain(|t| t != turn_id);
+        if !self.order.is_empty() {
+            self.activity = "thinking".into();
         }
+    }
+
+    fn own_label(&self) -> Option<&str> {
+        self.backend
+            .as_ref()
+            .and_then(Backend::remote)
+            .map(|r| r.label())
     }
 
     async fn render(&mut self, event: AgentEvent) {
         match event {
-            AgentEvent::TurnStarted { .. } => {
+            AgentEvent::TurnStarted { turn_id, .. } => {
+                self.track(turn_id);
                 self.activity = "thinking".into();
                 self.meter.start_turn();
             }
@@ -1377,13 +1345,21 @@ impl<W: Write> Ui<W> {
                 ),
                 Tone::Dim,
             ),
-            AgentEvent::Suspended { interaction, .. } => {
+            AgentEvent::Suspended {
+                turn_id,
+                interaction,
+            } => {
+                self.settle(&turn_id);
                 self.flush_partial();
                 let lines = self.approver.describe(&interaction);
                 self.print(lines);
-                self.mode = Mode::Approve(interaction);
+                if self.writable() {
+                    self.mode = Mode::Approve(interaction);
+                }
             }
-            AgentEvent::TurnFinished { outcome, .. } => {
+            AgentEvent::TurnFinished { turn_id, outcome } => {
+                self.finished.insert(turn_id.clone());
+                self.settle(&turn_id);
                 self.flush_partial();
                 self.live_tool = None;
                 match outcome {
@@ -1408,19 +1384,47 @@ impl<W: Write> Ui<W> {
                 format!("↷ redid {} turn(s)", report.turn_ids.len()),
                 Tone::Dim,
             ),
-            AgentEvent::InteractionAnswered { .. } | AgentEvent::PermissionModeChanged { .. } => {}
+            AgentEvent::InteractionAnswered {
+                turn_id,
+                interaction_id,
+                approved,
+                by,
+            } => {
+                if matches!(&self.mode, Mode::Approve(i) if i.interaction_id == interaction_id) {
+                    self.mode = Mode::Normal;
+                }
+                self.track(turn_id);
+                if let Some(by) = by
+                    && Some(by.as_str()) != self.own_label()
+                {
+                    let verdict = if approved { "approved" } else { "refused" };
+                    self.say(format!("✓ {verdict} by {}", clean_line(&by)), Tone::Notice);
+                }
+            }
+            AgentEvent::PermissionModeChanged { mode } => {
+                let plan = mode == PermissionMode::Plan;
+                if plan != self.plan {
+                    self.say(
+                        if plan {
+                            "plan mode on"
+                        } else {
+                            "plan mode off"
+                        },
+                        Tone::Dim,
+                    );
+                }
+                self.plan = plan;
+            }
         }
     }
 
     async fn on_done(&mut self, done: Done) {
         match done {
-            Done::Turn(stream) => {
-                self.add_turn(stream);
-                self.sync_plan().await;
-            }
+            Done::Turn(turn_id) => self.track(turn_id),
+            Done::Answered => {}
             Done::Failed(error) => self.say(format!("✗ {}", clean_line(&error)), Tone::Error),
             Done::Command(outcome) => self.on_outcome(outcome).await,
-            Done::RestorePlan(Ok(plan))
+            Done::RestorePlan(Ok(Some(plan)))
                 if !plan.changes.is_empty() || !plan.conflicts.is_empty() =>
             {
                 for (text, warning) in restore_plan_lines(&plan) {
@@ -1428,26 +1432,25 @@ impl<W: Write> Ui<W> {
                 }
                 self.mode = Mode::ConfirmRestore(plan);
             }
-            Done::RestorePlan(Ok(plan)) if !plan.skipped.is_empty() => {
+            Done::RestorePlan(Ok(Some(plan))) if !plan.skipped.is_empty() => {
                 for line in skipped_lines(&plan) {
                     self.say(line, Tone::Notice);
                 }
             }
-            Done::RestorePlan(Ok(_))
-            | Done::RestorePlan(Err(RuntimeError::Checkpoint(CheckpointError::NotFound(_)))) => {}
+            Done::RestorePlan(Ok(_)) => {}
             Done::RestorePlan(Err(e)) => self.say(
-                format!("files not checked: {}", clean_line(&e.to_string())),
+                format!("files not checked: {}", clean_line(&e)),
                 Tone::Notice,
             ),
-            Done::Restored(Ok(plan)) => {
+            Done::Restored(Ok(None)) => self.say("✗ restore: no checkpoint", Tone::Error),
+            Done::Restored(Ok(Some(plan))) => {
                 for (text, warning) in restored_lines(&plan) {
                     self.say(text, if warning { Tone::Notice } else { Tone::Dim });
                 }
             }
-            Done::Restored(Err(e)) => self.say(
-                format!("✗ restore: {}", clean_line(&e.to_string())),
-                Tone::Error,
-            ),
+            Done::Restored(Err(e)) => {
+                self.say(format!("✗ restore: {}", clean_line(&e)), Tone::Error)
+            }
         }
         if !self.busy() {
             self.activity.clear();
@@ -1540,10 +1543,21 @@ impl<W: Write> Ui<W> {
     }
 }
 
+/// What [`run`] returns when the process this terminal attached to went away, so the caller
+/// can take the agent over or attach to whoever did.
+pub const OWNER_GONE: i32 = -1;
+
+async fn next_event(events: &mut Option<BoxStream<'static, AgentEvent>>) -> Option<AgentEvent> {
+    match events {
+        Some(events) => events.next().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Runs the interactive terminal interface until the user exits or the host goes away.
 ///
 /// Returns the process exit status: 0 when the user exited, 1 when the host failed or
-/// exited first.
+/// exited first, and [`OWNER_GONE`] when the process this terminal attached to went away.
 ///
 /// # Errors
 ///
@@ -1566,7 +1580,7 @@ pub async fn run<W: Write>(
     });
     let color = opts.color;
     let mut ui = Ui {
-        runtime: None,
+        backend: None,
         screen: Screen::new(out, cols, color),
         editor: Editor::new(),
         opts,
@@ -1577,9 +1591,9 @@ pub async fn run<W: Write>(
         commands: Vec::new(),
         pending: VecDeque::new(),
         mode: Mode::Normal,
-        turns: SelectAll::new(),
+        events: None,
         order: VecDeque::new(),
-        buffered: HashMap::new(),
+        finished: HashSet::new(),
         partial: None,
         streamed_items: HashMap::new(),
         activity: String::new(),
@@ -1627,13 +1641,23 @@ pub async fn run<W: Write>(
                 ui.say(format!("│ {}", clean_line(&line)), Tone::Dim);
             }
             () = link.closed.cancelled(), if !ui.exit && !ready_pending => {
-                ui.say("✗ the agent's host process exited", Tone::Error);
-                code = 1;
+                ui.flush_partial();
+                if ui.backend.as_ref().is_some_and(|b| b.remote().is_some()) {
+                    ui.say(
+                        "⚠ the process that held this agent went away",
+                        Tone::Notice,
+                    );
+                    code = OWNER_GONE;
+                } else {
+                    ui.say("✗ the agent's host process exited", Tone::Error);
+                    code = 1;
+                }
                 ui.exit = true;
             }
-            Some((turn_id, event)) = ui.turns.next(), if !ui.turns.is_empty() => {
-                ui.on_turn_item(turn_id, event).await;
-            }
+            event = next_event(&mut ui.events), if ui.events.is_some() => match event {
+                Some(event) => ui.render(event).await,
+                None => ui.events = None,
+            },
             Some(done) = done_rx.recv() => ui.on_done(done).await,
         }
         if ui.exit {

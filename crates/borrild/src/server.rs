@@ -3113,7 +3113,8 @@ async fn handle_prewarm(state: &DaemonState, params: Value) -> Result<Value, Rpc
 #[derive(Deserialize)]
 struct DispatchParams {
     instance_id: String,
-    port_id: String,
+    #[serde(default)]
+    port_id: Option<String>,
     payload: Value,
     #[serde(default)]
     attachments: Vec<ContentPart>,
@@ -3280,12 +3281,20 @@ async fn handle_dispatch(
         .unwrap_or(0);
 
     let fanout_rx = state.follow(&id).await;
+    let port_id = match p.port_id {
+        Some(port) => port,
+        None => state
+            .runtime
+            .default_port_for_template(&id.template_id)
+            .await
+            .unwrap_or_else(|| borril_runtime::DEFAULT_PORT_ID.to_string()),
+    };
 
     let handle = match state
         .runtime
         .dispatch_with_preamble(
             &id,
-            p.port_id,
+            port_id,
             payload,
             p.attachments,
             p.host_truth,

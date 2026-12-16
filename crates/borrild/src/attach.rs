@@ -17,14 +17,10 @@ use tokio_util::sync::CancellationToken;
 
 /// The directory that holds attach sockets: `$XDG_RUNTIME_DIR/borril`, else
 /// `/tmp/borril-UID`.
-///
-/// # Errors
-///
-/// Never fails today; the result is a `Result` so callers handle a future refusal.
-pub fn default_dir() -> io::Result<PathBuf> {
+pub fn default_dir() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(runtime) => Ok(PathBuf::from(runtime).join("borril")),
-        None => Ok(std::env::temp_dir().join(format!("borril-{}", sys::current_euid()))),
+        Some(runtime) => PathBuf::from(runtime).join("borril"),
+        None => PathBuf::from("/tmp").join(format!("borril-{}", sys::current_euid())),
     }
 }
 
@@ -49,7 +45,7 @@ pub fn socket_path_in(dir: &Path, db: &Path) -> io::Result<PathBuf> {
 ///
 /// Returns an error when `db` does not exist.
 pub fn socket_path(db: &Path) -> io::Result<PathBuf> {
-    socket_path_in(&default_dir()?, db)
+    socket_path_in(&default_dir(), db)
 }
 
 /// Creates `dir` private to this user, or checks that it already is.
