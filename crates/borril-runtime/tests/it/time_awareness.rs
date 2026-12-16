@@ -825,6 +825,18 @@ impl BorrilStore for CountingStore {
             .clear_instance_taint_fenced(instance_id, expected_fence, now_ms)
             .await
     }
+    async fn set_instance_model(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: Option<u64>,
+        model: Option<&borril_kernel::ModelRef>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .set_instance_model(instance_id, expected_fence, model, now_ms)
+            .await
+    }
+
     async fn set_instance_permission_mode(
         &self,
         instance_id: &InstanceId,

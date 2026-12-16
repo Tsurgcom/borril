@@ -947,6 +947,14 @@ impl RuntimeInner {
         let last_active_at_ms = hydrated.last_active_at_ms;
         let timezone = Arc::new(StdMutex::new(hydrated.timezone.clone()));
         let permission_mode = Arc::new(StdMutex::new(hydrated.permission_mode));
+        let (template, provider) = self
+            .instance_model(
+                &template,
+                hydrated.model_override.as_ref(),
+                provider,
+                instance_id,
+            )
+            .await;
         let tree_budget = fresh_turn_tree_budget(&template);
         let state = build_instance_state(hydrated, template, tree_budget, false);
 
@@ -973,7 +981,7 @@ impl RuntimeInner {
         let gates_snapshot = Arc::new(self.gates.read().await.clone());
         let handles = ActorHandles {
             store: self.store.clone(),
-            provider,
+            provider: StdMutex::new(provider),
             pricing: self.pricing.clone(),
             template: entry.clone(),
             pinned_tools: pinned_tools.clone(),
@@ -2978,19 +2986,24 @@ impl BorrilRuntime {
                 }
             }
             i.active_subagents = self.active_subagent_count_for(instance_id);
-            self.fill_prompt_cache_expiry(i).await;
+            self.fill_model_and_cache_expiry(i).await;
         }
         Ok(info)
     }
 
-    async fn fill_prompt_cache_expiry(&self, info: &mut InstanceInspection) {
-        let Some(last_call) = info.last_model_call_at_ms else {
-            return;
-        };
+    async fn fill_model_and_cache_expiry(&self, info: &mut InstanceInspection) {
         let Ok(entry) = self.inner.template_entry(&info.template_id).await else {
             return;
         };
-        let model = &entry.spec.model_policy.primary;
+        let model = info
+            .model_override
+            .clone()
+            .filter(|choice| crate::models::is_allowed(&entry.spec, choice))
+            .unwrap_or_else(|| entry.spec.model_policy.primary.clone());
+        info.model = Some(model.clone());
+        let Some(last_call) = info.last_model_call_at_ms else {
+            return;
+        };
         let Some(provider) = self
             .inner
             .providers
@@ -3084,7 +3097,7 @@ impl BorrilRuntime {
             }
         }
         for row in rows.iter_mut() {
-            self.fill_prompt_cache_expiry(row).await;
+            self.fill_model_and_cache_expiry(row).await;
         }
     }
 

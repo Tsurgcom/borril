@@ -9,8 +9,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges, HostEvent,
-    InstanceId, JUDGE_INTERACTION_KIND, Limit, PermissionMode, SteerMessage, SuspendedSnapshot,
-    TokenUsage, TurnOutcome,
+    InstanceId, JUDGE_INTERACTION_KIND, Limit, ModelRef, PermissionMode, SteerMessage,
+    SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -21,8 +21,9 @@ use self::conn::{Pool, map_pg_err};
 use super::sqlite::{
     INSTANCE_DATA_TABLES, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, SUBAGENT_TAINT,
     SubagentRow, cap_from_sql, cap_to_sql, event_turn_id, interrupted_tool_outcome,
-    next_interval_fire, parse_permission_mode, parse_schedule_row, parse_subagent_row,
-    permission_mode_text, resolve_mailbox_turn_id, split_canonical,
+    model_override_text, next_interval_fire, parse_model_override, parse_permission_mode,
+    parse_schedule_row, parse_subagent_row, permission_mode_text, resolve_mailbox_turn_id,
+    split_canonical,
 };
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
@@ -1084,7 +1085,7 @@ async fn query_instance_metrics<C: GenericClient>(
 const INSPECTION_COLUMNS: &str = "instance_id, template_id, lifecycle, fence, history_version,
      checkpoint_seq, compaction_summary, core_profile_json, suspended_state_json,
      last_active_at_ms, next_event_seq, idle_compaction_due_at_ms,
-     idle_compaction_cache_expires_at_ms, tainted, permission_mode";
+     idle_compaction_cache_expires_at_ms, tainted, permission_mode, model_override";
 
 async fn load_inspection_for_row<C: GenericClient>(
     client: &C,
@@ -1147,6 +1148,10 @@ async fn load_inspection_for_row<C: GenericClient>(
             .get::<_, Option<&str>>(14)
             .and_then(parse_permission_mode),
         awaiting_judge,
+        model_override: row
+            .get::<_, Option<&str>>(15)
+            .and_then(parse_model_override),
+        model: None,
         instance_id: id_str,
     })
 }
@@ -1278,7 +1283,7 @@ impl BorrilStore for PostgresStore {
                         host_truth_baseline, core_profile_json, suspended_state_json,
                         tainted, core_profile_baseline_json, thinking_floor_seq,
                         last_active_at_ms, timezone, last_message_at_ms, permission_mode,
-                        taint_cleared_through_seq
+                        taint_cleared_through_seq, model_override
                  FROM instances WHERE instance_id = $1",
                 &[&id_str],
             )
@@ -1324,6 +1329,9 @@ impl BorrilStore for PostgresStore {
                 .get::<_, Option<&str>>(14)
                 .and_then(parse_permission_mode),
             taint_cleared_through_seq: u64_of(row.get(15)),
+            model_override: row
+                .get::<_, Option<&str>>(16)
+                .and_then(parse_model_override),
             frame_entries,
         })
     }
@@ -2908,6 +2916,44 @@ impl BorrilStore for PostgresStore {
             .await
             .map_err(map_pg_err)?;
         Ok(())
+    }
+
+    async fn set_instance_model(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: Option<u64>,
+        model: Option<&ModelRef>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let model = model_override_text(model);
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        match expected_fence {
+            Some(fence) => {
+                verify_active_fence(&tx, &id_str, fence).await?;
+                tx.execute(
+                    "UPDATE instances SET model_override = $2, updated_at_ms = $3
+                     WHERE instance_id = $1 AND fence = $4 AND lifecycle = 'active'",
+                    &[&id_str, &model, &(now_ms as i64), &(fence as i64)],
+                )
+                .await
+                .map_err(map_pg_err)?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO instances
+                     (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms, model_override)
+                     VALUES ($1, $2, 'hibernated', 0, $3, $3, $4)
+                     ON CONFLICT (instance_id) DO UPDATE
+                     SET model_override = EXCLUDED.model_override, updated_at_ms = EXCLUDED.updated_at_ms",
+                    &[&id_str, &instance_id.template_id, &(now_ms as i64), &model],
+                )
+                .await
+                .map_err(map_pg_err)?;
+            }
+        }
+        tx.commit().await.map_err(map_pg_err)
     }
 
     async fn set_instance_permission_mode(

@@ -160,6 +160,8 @@ pub struct ModelPolicy {
     pub primary: ModelRef,
     pub utility: Option<ModelRef>,
     pub fallback: Option<ModelRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switchable: Vec<ModelRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

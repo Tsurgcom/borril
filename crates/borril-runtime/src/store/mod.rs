@@ -162,6 +162,8 @@ pub struct HydratedInstance {
     pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub taint_cleared_through_seq: u64,
+    #[serde(default)]
+    pub model_override: Option<borril_kernel::ModelRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -410,6 +412,13 @@ pub struct InstanceInspection {
     /// not a suspension: no one needs to answer it.
     #[serde(default)]
     pub awaiting_judge: Option<PendingInteraction>,
+    /// The model and reasoning effort the host or the user switched this session to, or
+    /// `None` while it runs on its agent definition's.
+    #[serde(default)]
+    pub model_override: Option<borril_kernel::ModelRef>,
+    /// The model and reasoning effort the session's next turn runs on, filled in by the runtime.
+    #[serde(default)]
+    pub model: Option<borril_kernel::ModelRef>,
 }
 
 /// An idle compaction whose deadline has passed, taken from the store by the runtime's sweeper.
@@ -1021,6 +1030,24 @@ pub trait BorrilStore: Send + Sync {
         &self,
         instance_id: &InstanceId,
         mode: Option<PermissionMode>,
+        now_ms: u64,
+    ) -> Result<(), StoreError>;
+
+    /// Stores the model and reasoning effort a session was switched to, or `None` to run on its
+    /// agent definition's.
+    ///
+    /// With `expected_fence` the write is fenced by the instance's lease. Without it, the row is
+    /// created when missing, as for a session that has not run yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FenceLost`] when the lease moved on, or another [`StoreError`] when
+    /// the store cannot persist the choice.
+    async fn set_instance_model(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: Option<u64>,
+        model: Option<&borril_kernel::ModelRef>,
         now_ms: u64,
     ) -> Result<(), StoreError>;
 

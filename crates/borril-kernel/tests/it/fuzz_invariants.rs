@@ -50,6 +50,7 @@ fn fuzz_template() -> Arc<TemplateSpec> {
                 model: "fallback".into(),
                 reasoning_effort: None,
             }),
+            switchable: Vec::new(),
         },
         pinned_skills: vec![],
         available_skills: vec![],

@@ -25,6 +25,7 @@ fn sample_template() -> Arc<TemplateSpec> {
             },
             utility: None,
             fallback: None,
+            switchable: Vec::new(),
         },
         pinned_skills: vec![SkillSummary {
             id: "socratic_ladder".into(),

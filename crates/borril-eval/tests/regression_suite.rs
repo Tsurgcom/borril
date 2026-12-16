@@ -26,6 +26,7 @@ fn base_template(provider_id: &str) -> TemplateSpec {
             },
             utility: None,
             fallback: None,
+            switchable: Vec::new(),
         },
         pinned_skills: vec![],
         available_skills: vec![],

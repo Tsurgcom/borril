@@ -576,6 +576,18 @@ impl BorrilStore for FaultyStore {
             .clear_instance_taint_fenced(instance_id, expected_fence, now_ms)
             .await
     }
+    async fn set_instance_model(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: Option<u64>,
+        model: Option<&borril_kernel::ModelRef>,
+        now_ms: u64,
+    ) -> Result<(), borril_runtime::store::StoreError> {
+        self.inner
+            .set_instance_model(instance_id, expected_fence, model, now_ms)
+            .await
+    }
+
     async fn set_instance_permission_mode(
         &self,
         instance_id: &InstanceId,
@@ -2182,6 +2194,7 @@ async fn m9_cancel_non_resident_suspended_instance_and_late_registered_tool() {
                 },
                 utility: None,
                 fallback: None,
+                switchable: Vec::new(),
             },
             pinned_skills: vec![],
             available_skills: vec![],

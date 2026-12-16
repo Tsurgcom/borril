@@ -15,7 +15,7 @@ use crate::proactive::{
     FailureReply, ProactivePrep, ProactiveReply, ProactiveRequest, check_instruction,
     proactive_event_for_host_event,
 };
-use crate::runtime::{GlobalTools, RuntimeConfig, RuntimeInner, TemplateEntry};
+use crate::runtime::{GlobalTools, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
 use crate::store::{BorrilStore, LiveTurnStatus, StoreError, TraceRecord, VaultEntry};
 use crate::stream::{FenceScrubber, RunawayStreamWatch};
 use crate::subagent::{PrefixGateRole, WarmForkSnapshot};
@@ -533,6 +533,12 @@ pub enum ActorCommand {
         reply: ClearTaintReply,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
+    SwitchModel {
+        choice: Option<ModelRef>,
+        provider: Arc<dyn ModelProvider>,
+        reply: crate::models::SwitchModelReply,
+        _residency_guard: OwnedRwLockReadGuard<()>,
+    },
     RecordProactiveFailure {
         check_id: String,
         error: String,
@@ -604,7 +610,7 @@ impl ResidentEntry {
 
 pub struct ActorHandles {
     pub store: Arc<dyn BorrilStore>,
-    pub provider: Arc<dyn ModelProvider>,
+    pub(crate) provider: StdMutex<Arc<dyn ModelProvider>>,
     pub pricing: Arc<PricingRegistry>,
     pub(crate) template: Arc<TemplateEntry>,
     pub(crate) pinned_tools: PinnedTools,
@@ -627,6 +633,17 @@ pub struct ActorHandles {
 }
 
 impl ActorHandles {
+    pub(crate) fn provider(&self) -> Arc<dyn ModelProvider> {
+        self.provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_provider(&self, provider: Arc<dyn ModelProvider>) {
+        *self.provider.lock().unwrap_or_else(|e| e.into_inner()) = provider;
+    }
+
     pub(crate) fn config_snapshot(&self) -> RuntimeConfig {
         self.config
             .lock()
@@ -825,7 +842,10 @@ async fn step_tools(
         }
     };
     let policies = Arc::new(policies);
-    state.template = policies.template.clone();
+    state.template = crate::models::with_model(
+        &policies.template,
+        Some(&state.template.model_policy.primary),
+    );
     refresh_permissions(state, handles, &policies).await;
     exec.tool_policies = Some((generation, policies.clone()));
     (registry, policies)
@@ -1350,7 +1370,7 @@ async fn run_instance_actor_inner(
     }
     exec.last_model_call_ms = last_active_at_ms;
     let primary_ctx_window = handles
-        .provider
+        .provider()
         .capabilities(&state.template.model_policy.primary.model)
         .max_context_tokens;
     state.set_model_context_window(Some(primary_ctx_window));
@@ -2487,7 +2507,7 @@ async fn handle_actor_command(
         }
         ActorCommand::Prewarm { .. } => {
             if provider_session.lock().await.is_none() {
-                let provider = handles.provider.clone();
+                let provider = handles.provider();
                 let model = state.template.model_policy.primary.model.clone();
                 let key = state.id.canonical();
                 let tx = internal_tx.clone();
@@ -2715,6 +2735,39 @@ async fn handle_actor_command(
             }
             false
         }
+        ActorCommand::SwitchModel {
+            choice,
+            provider,
+            reply,
+            _residency_guard,
+        } => {
+            if state.lifecycle == LifecycleState::Suspended || state.suspended.is_some() {
+                if let Some(sender) = take_reply(&reply) {
+                    let _ = sender.send(Err(RuntimeError::Validation(
+                        "the session is suspended on an interaction; resolve it before switching models"
+                            .into(),
+                    )));
+                }
+                return false;
+            }
+            if state.active_turn.is_some() {
+                exec.deferred_compactions
+                    .push_back(ActorCommand::SwitchModel {
+                        choice,
+                        provider,
+                        reply,
+                        _residency_guard,
+                    });
+                return false;
+            }
+            let Some(sender) = take_reply(&reply) else {
+                return false;
+            };
+            let result =
+                switch_model_now(state, handles, exec, provider_session, choice, provider).await;
+            let _ = sender.send(result);
+            false
+        }
         ActorCommand::SnapshotForWarmFork { reply, .. } => {
             let _ = reply.send(WarmForkSnapshot {
                 frame: state.frame.clone(),
@@ -2732,6 +2785,79 @@ async fn handle_actor_command(
             false
         }
     }
+}
+
+async fn switch_model_now(
+    state: &mut InstanceState,
+    handles: &ActorHandles,
+    exec: &mut ActorExecutionState,
+    provider_session: &SharedProviderSession,
+    choice: Option<ModelRef>,
+    provider: Arc<dyn ModelProvider>,
+) -> Result<crate::models::ModelSwitch, RuntimeError> {
+    let template = crate::models::with_model(&handles.template.spec, choice.as_ref());
+    let previous = state.template.model_policy.primary.clone();
+    let current = template.model_policy.primary.clone();
+    let window = provider.capabilities(&current.model).max_context_tokens;
+    let budget = &template.budget_policy;
+    let tokens = state.context_usage().map_or(0, |usage| usage.tokens);
+    let context = borril_kernel::state::ContextUsage {
+        tokens,
+        compaction_threshold: budget.effective_compaction_threshold(Some(window)),
+        context_window: budget.effective_context_window(Some(window)),
+    };
+    if !budget.compaction_enabled && tokens > context.context_window {
+        return Err(RuntimeError::Validation(format!(
+            "the conversation holds about {tokens} tokens, more than the {} tokens {}/{} takes, and agent '{}' does not compact; pick a model with a larger context window",
+            context.context_window, current.provider, current.model, template.id
+        )));
+    }
+    let compacts = budget.compaction_enabled && tokens > context.compaction_threshold;
+    handles
+        .store
+        .set_instance_model(
+            &state.id,
+            Some(state.fence),
+            choice.as_ref(),
+            now_epoch_ms(),
+        )
+        .await?;
+    let model_changed = !crate::models::same_model(&previous, &current);
+    state.template = template;
+    state.set_model_context_window(Some(window));
+    handles.set_provider(provider);
+    if model_changed {
+        *provider_session.lock().await = None;
+        exec.last_model_call_ms = Some(0);
+        if exec.idle_compaction_maybe_stored {
+            match handles.store.clear_idle_compaction(&state.id).await {
+                Ok(()) => exec.idle_compaction_maybe_stored = false,
+                Err(err) => tracing::warn!(
+                    instance_id = %state.id.canonical(),
+                    error = %err,
+                    "could not clear the idle compaction deadline"
+                ),
+            }
+        }
+    }
+    *handles
+        .context_usage
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = state.context_usage();
+    let cold_prefix_tokens = if model_changed { tokens } else { 0 };
+    Ok(crate::models::ModelSwitch {
+        overridden: choice.is_some(),
+        context: Some(context),
+        compacts_before_next_turn: compacts,
+        cold_prefix_tokens: Some(cold_prefix_tokens),
+        cold_prefix_cost_microdollars: crate::models::cold_prefix_cost(
+            &handles.pricing,
+            &current,
+            cold_prefix_tokens,
+        ),
+        previous,
+        current,
+    })
 }
 
 fn settle_compact_waiters(state: &InstanceState, exec: &mut ActorExecutionState) {
@@ -3085,7 +3211,7 @@ async fn drive_effects(
                 let provider = if use_fallback {
                     resolve_provider_for_id(&model.provider, handles).await
                 } else {
-                    handles.provider.clone()
+                    handles.provider()
                 };
                 let Some(ttl_secs) = provider.capabilities(&model.model).idle_compaction_ttl_secs
                 else {
@@ -3278,7 +3404,7 @@ async fn drive_effects(
                 let conversation_provider = if use_fallback {
                     resolve_provider_for_id(&conversation_model.provider, handles).await
                 } else {
-                    handles.provider.clone()
+                    handles.provider()
                 };
                 let cache_cold = prompt_cache_cold(
                     exec.last_model_call_ms,
@@ -3699,7 +3825,7 @@ async fn drive_effects(
                     (fb_provider, fb.model.clone(), fallback_session.clone())
                 } else {
                     (
-                        handles.provider.clone(),
+                        handles.provider(),
                         state.template.model_policy.primary.model.clone(),
                         provider_session.clone(),
                     )
@@ -5300,15 +5426,15 @@ async fn resolve_provider_for_id(
 ) -> Arc<dyn ModelProvider> {
     registered_provider_for_id(provider_id, handles)
         .await
-        .unwrap_or_else(|| handles.provider.clone())
+        .unwrap_or_else(|| handles.provider())
 }
 
 async fn registered_provider_for_id(
     provider_id: &str,
     handles: &ActorHandles,
 ) -> Option<Arc<dyn ModelProvider>> {
-    if provider_id == handles.provider.id() {
-        return Some(handles.provider.clone());
+    if provider_id == handles.provider().id() {
+        return Some(handles.provider());
     }
     handles.runtime.upgrade()?.get_provider(provider_id).await
 }
@@ -5631,7 +5757,7 @@ fn proactive_request(
     cancel: CancellationToken,
 ) -> ProactiveRequest {
     let caps = handles
-        .provider
+        .provider()
         .capabilities(&state.template.model_policy.primary.model);
     let warm =
         !state.frame.entries().is_empty() && proactive_check_cache_warm(last_model_call_ms, &caps);
@@ -5666,7 +5792,7 @@ fn proactive_request(
     );
     ProactiveRequest {
         request,
-        provider: handles.provider.clone(),
+        provider: handles.provider(),
         model: state.template.model_policy.primary.model.clone(),
         pricing: handles.pricing.clone(),
         prompt_cache_key: state.id.canonical(),
@@ -5692,7 +5818,7 @@ fn spawn_background_review(
     let thinking_floor_seq = state.thinking_floor_seq;
     let compaction_summary = state.compaction_summary.clone();
     let prompt_cache_key = state.id.canonical();
-    let provider = handles.provider.clone();
+    let provider = handles.provider();
     let store = handles.store.clone();
     let pricing = handles.pricing.clone();
     let weak_runtime = handles.runtime.clone();

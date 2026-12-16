@@ -102,6 +102,7 @@ fn build_template() -> TemplateSpec {
             },
             utility: None,
             fallback: None,
+            switchable: Vec::new(),
         },
         pinned_skills: vec![],
         available_skills: vec![],
@@ -614,6 +615,7 @@ fn build_critic_template(provider_id: &str) -> TemplateSpec {
             },
             utility: None,
             fallback: None,
+            switchable: Vec::new(),
         },
         pinned_skills: vec![],
         available_skills: vec![],
@@ -1678,6 +1680,7 @@ async fn e2e_compaction_threshold_and_rehydration_advances_checkpoint_seq() {
             reasoning_effort: None,
         }),
         fallback: None,
+        switchable: Vec::new(),
     };
     tpl.budget_policy = BudgetPolicy {
         max_context_tokens: 150,
@@ -1838,6 +1841,7 @@ async fn e2e_background_compaction_summarizes_a_warm_turn_and_survives_hibernati
             reasoning_effort: None,
         }),
         fallback: None,
+        switchable: Vec::new(),
     };
     tpl.budget_policy = BudgetPolicy {
         max_context_tokens: 400,
@@ -2001,6 +2005,7 @@ async fn e2e_compaction_overflow_one_shot_compact_and_retry() {
             reasoning_effort: None,
         }),
         fallback: None,
+        switchable: Vec::new(),
     };
     tpl.budget_policy = BudgetPolicy {
         max_context_tokens: 128_000,
@@ -2119,6 +2124,7 @@ async fn e2e_model_policy_fallback_failover_and_trace_accounting() {
             model: "fallback-model-v2".into(),
             reasoning_effort: Some(ReasoningEffort::Medium),
         }),
+        switchable: Vec::new(),
     };
     rt.register_template(tpl).await.unwrap();
 
@@ -2400,6 +2406,7 @@ async fn e2e_hooks_provider_overrides_tool_edit_deny_suspend_and_after_tool() {
         },
         utility: None,
         fallback: None,
+        switchable: Vec::new(),
     };
     tpl.tools = vec![ToolSpec {
         name: "echo_read".into(),
@@ -2644,6 +2651,7 @@ async fn e2e_hooks_on_yield_continuation_same_turn_and_compact_hooks() {
             reasoning_effort: None,
         }),
         fallback: None,
+        switchable: Vec::new(),
     };
     tpl.budget_policy = BudgetPolicy {
         max_context_tokens: 150,
@@ -2842,6 +2850,7 @@ async fn e2e_eve_auto_recall_outside_history_and_hermes_background_review() {
         },
         utility: None,
         fallback: None,
+        switchable: Vec::new(),
     };
     tpl.budget_policy.idle_evict_ms = 5_000;
     tpl.auto_recall_vault = true;
@@ -3034,6 +3043,7 @@ async fn e2e_otel_genai_spans_emitted_to_jsonl_for_chat_tool_recall_and_compact(
             reasoning_effort: None,
         }),
         fallback: None,
+        switchable: Vec::new(),
     };
     tpl.budget_policy = BudgetPolicy {
         max_context_tokens: 150,
@@ -3209,6 +3219,7 @@ fn idle_compaction_template(min_tokens: Option<u32>) -> TemplateSpec {
             reasoning_effort: None,
         }),
         fallback: None,
+        switchable: Vec::new(),
     };
     tpl.budget_policy = BudgetPolicy {
         max_context_tokens: 20_000,

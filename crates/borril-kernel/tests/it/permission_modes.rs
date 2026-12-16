@@ -26,6 +26,7 @@ fn template() -> Arc<TemplateSpec> {
             },
             utility: None,
             fallback: None,
+            switchable: Vec::new(),
         },
         pinned_skills: vec![],
         available_skills: vec![],

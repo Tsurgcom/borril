@@ -1611,6 +1611,17 @@ impl ChildLoop {
             }
         };
         self.holding_lease = true;
+        let (template, provider) = self
+            .rt
+            .instance_model(
+                &self.template,
+                hydrated.model_override.as_ref(),
+                self.provider.clone(),
+                &self.instance_id,
+            )
+            .await;
+        self.template = template;
+        self.provider = provider;
         self.taint_persisted = hydrated.tainted;
         let initially_tainted = hydrated.tainted;
         let mut state = build_instance_state(

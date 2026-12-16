@@ -2489,6 +2489,7 @@ async fn handle_upsert_template(
             primary,
             utility: None,
             fallback,
+            switchable: Vec::new(),
         },
         pinned_skills: skills.pinned,
         available_skills: skills.available,

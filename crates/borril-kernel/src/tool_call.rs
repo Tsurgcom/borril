@@ -151,6 +151,7 @@ mod tests {
                 },
                 utility: None,
                 fallback: None,
+                switchable: Vec::new(),
             },
             pinned_skills: Vec::new(),
             available_skills: Vec::new(),

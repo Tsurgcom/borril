@@ -1,0 +1,546 @@
+use borril_kernel::{BudgetPolicy, InstanceId, ReasoningEffort, StopReason, TokenUsage};
+use borril_providers::{ModelCatalog, ModelPricing, ProviderEvent, ScriptedProvider};
+use borril_runtime::prelude::*;
+use borril_runtime::runtime::RuntimeError;
+use borril_runtime::{ModelSwitch, Profile, SqliteStore};
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+
+fn say(text: &str) -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::TextDelta(text.into()),
+        ProviderEvent::Completed {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        },
+    ]
+}
+
+fn pricing() -> ModelPricing {
+    ModelPricing {
+        input_per_mtok_usd: 2.0,
+        cached_read_per_mtok_usd: 0.2,
+        cache_write_per_mtok_usd: 2.5,
+        output_per_mtok_usd: 10.0,
+        reasoning_per_mtok_usd: None,
+    }
+}
+
+fn catalog() -> ModelCatalog {
+    let catalog = ModelCatalog::with_builtin_defaults();
+    catalog
+        .merge_json_str(
+            r#"{"providers": {"scripted": {"api": "openai_chat", "base_url": "http://127.0.0.1:9",
+                "models": {
+                    "small": {"capabilities": {"reasoning": true, "reasoning_efforts": ["low", "high"]}},
+                    "large": {"capabilities": {"reasoning": true, "reasoning_efforts": ["low", "medium", "high"]}},
+                    "plain": {}
+                }}}}"#,
+        )
+        .unwrap();
+    catalog
+}
+
+fn compacting_budget() -> BudgetPolicy {
+    BudgetPolicy {
+        compact_keep_recent_tokens: 50,
+        compact_ahead_percent: 0,
+        ..BudgetPolicy::default()
+    }
+}
+
+fn agent() -> AgentDef {
+    AgentDef::new("assistant")
+        .model("scripted/large")
+        .instructions("Help.")
+        .budget_policy(compacting_budget())
+        .switchable_models(["scripted/small"])
+}
+
+async fn runtime_with(
+    provider: Arc<ScriptedProvider>,
+    agent: AgentDef,
+    db: Option<&std::path::Path>,
+) -> BorrilRuntime {
+    let mut builder = BorrilRuntime::builder()
+        .catalog(catalog())
+        .pricing("small", pricing())
+        .provider(provider)
+        .agent(agent);
+    if let Some(path) = db {
+        builder = builder.store(Arc::new(SqliteStore::open_file(path).unwrap()));
+    }
+    builder.build().await.unwrap()
+}
+
+fn scripted(scripts: Vec<Vec<ProviderEvent>>) -> Arc<ScriptedProvider> {
+    Arc::new(ScriptedProvider::new("scripted", scripts).with_context_window("small", 30_000))
+}
+
+fn last_model(provider: &ScriptedProvider) -> String {
+    provider
+        .seen_session_configs()
+        .last()
+        .map(|c| c.model.clone())
+        .unwrap_or_default()
+}
+
+fn temp_db() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("borril-model-switch-{}.db", uuid::Uuid::new_v4()))
+}
+
+#[tokio::test]
+async fn a_switch_applies_from_the_next_turn_and_reports_the_cold_prefix() {
+    let provider = scripted(vec![say("one"), say("two")]);
+    let rt = runtime_with(provider.clone(), agent(), None).await;
+    let id = InstanceId::new("assistant", "alice");
+    let session = rt.session("assistant", "alice");
+
+    session.run("hello").await.unwrap();
+    assert_eq!(last_model(&provider), "large");
+
+    let switch = rt.switch_model(&id, "small", None).await.unwrap();
+    assert_eq!(switch.previous.model, "large");
+    assert_eq!(switch.current.model, "small");
+    assert!(switch.overridden);
+    let tokens = switch.cold_prefix_tokens.unwrap();
+    assert!(tokens > 0);
+    assert_eq!(
+        switch.cold_prefix_cost_microdollars,
+        Some((f64::from(tokens) * 2.5).round() as u64)
+    );
+
+    session.run("again").await.unwrap();
+    assert_eq!(last_model(&provider), "small");
+
+    let info = rt.inspect(&id).await.unwrap().unwrap();
+    assert_eq!(info.model.as_ref().unwrap().model, "small");
+    assert_eq!(info.model_override.as_ref().unwrap().model, "small");
+
+    let back = rt.reset_model(&id).await.unwrap();
+    assert!(!back.overridden);
+    assert_eq!(back.current.model, "large");
+    let info = rt.inspect(&id).await.unwrap().unwrap();
+    assert!(info.model_override.is_none());
+    assert_eq!(info.model.unwrap().model, "large");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_running_turn_finishes_on_its_model_and_the_switch_waits_for_it() {
+    let provider = Arc::new(
+        ScriptedProvider::new("scripted", vec![say("slow answer"), say("next")])
+            .with_token_delay(Duration::from_millis(150)),
+    );
+    let rt = runtime_with(provider.clone(), agent(), None).await;
+    let id = InstanceId::new("assistant", "alice");
+    let session = rt.session("assistant", "alice");
+
+    let turn = session.send("go").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let switch = rt.switch_model(&id, "scripted/small", None).await.unwrap();
+    let result = turn.collect_result().await.unwrap();
+    assert_eq!(result.text, "slow answer");
+    assert_eq!(switch.current.model, "small");
+    assert_eq!(provider.seen_session_configs().len(), 1);
+    assert_eq!(last_model(&provider), "large");
+
+    session.run("and now").await.unwrap();
+    assert_eq!(last_model(&provider), "small");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_context_budget_is_measured_against_the_new_model() {
+    let provider = scripted(vec![say("one")]);
+    let rt = runtime_with(provider.clone(), agent(), None).await;
+    let id = InstanceId::new("assistant", "alice");
+    rt.session("assistant", "alice").run("hello").await.unwrap();
+    let before = rt.inspect(&id).await.unwrap().unwrap().context.unwrap();
+    assert_eq!(before.context_window, 128_000);
+
+    let switch = rt.switch_model(&id, "small", None).await.unwrap();
+    let context = switch.context.unwrap();
+    assert_eq!(context.context_window, 30_000);
+    assert_eq!(context.compaction_threshold, 30_000 - 16_384);
+    assert!(!switch.compacts_before_next_turn);
+    let after = rt.inspect(&id).await.unwrap().unwrap().context.unwrap();
+    assert_eq!(after.context_window, 30_000);
+    assert_eq!(after.compaction_threshold, context.compaction_threshold);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_history_over_the_new_threshold_is_compacted_before_the_next_turn() {
+    let provider = scripted(vec![
+        say("noted alpha"),
+        say("noted beta"),
+        say("SUMMARY: alpha and beta."),
+        say("short answer"),
+    ]);
+    let rt = runtime_with(provider.clone(), agent(), None).await;
+    let id = InstanceId::new("assistant", "alice");
+    let session = rt.session("assistant", "alice");
+    session.run("alpha ".repeat(6_000)).await.unwrap();
+    session.run("beta ".repeat(6_000)).await.unwrap();
+
+    let switch = rt.switch_model(&id, "small", None).await.unwrap();
+    assert!(switch.compacts_before_next_turn, "{switch:?}");
+    let context = switch.context.unwrap();
+    assert!(context.tokens > context.compaction_threshold);
+
+    let reply = session.run("still there?").await.unwrap();
+    assert_eq!(reply.text, "short answer");
+    assert_eq!(last_model(&provider), "small");
+    let export = session.export().await.unwrap().unwrap();
+    assert_eq!(
+        export.state.unwrap().compaction_summary.as_deref(),
+        Some("SUMMARY: alpha and beta.")
+    );
+    let after = rt.inspect(&id).await.unwrap().unwrap().context.unwrap();
+    assert!(after.tokens < after.compaction_threshold, "{after:?}");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_history_the_new_model_cannot_hold_is_refused_when_the_agent_does_not_compact() {
+    let provider = scripted(vec![say("noted")]);
+    let agent = agent().budget_policy(BudgetPolicy {
+        compaction_enabled: false,
+        ..BudgetPolicy::default()
+    });
+    let rt = runtime_with(provider.clone(), agent, None).await;
+    let id = InstanceId::new("assistant", "alice");
+    let session = rt.session("assistant", "alice");
+    session.run("gamma ".repeat(30_000)).await.unwrap();
+
+    let err = rt.switch_model(&id, "small", None).await.unwrap_err();
+    assert!(
+        matches!(&err, RuntimeError::Validation(m) if m.contains("does not compact")),
+        "{err}"
+    );
+    let info = rt.inspect(&id).await.unwrap().unwrap();
+    assert!(info.model_override.is_none());
+    assert_eq!(info.model.unwrap().model, "large");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn models_and_efforts_the_agent_does_not_allow_are_refused() {
+    let provider = scripted(vec![]);
+    let rt = runtime_with(provider, agent(), None).await;
+    let id = InstanceId::new("assistant", "alice");
+
+    let err = rt
+        .switch_model(&id, "scripted/plain", None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, RuntimeError::Validation(m) if m.contains("does not allow model 'scripted/plain'")),
+        "{err}"
+    );
+    let err = rt
+        .switch_model(&id, "small", Some(ReasoningEffort::Medium))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, RuntimeError::Validation(m) if m.contains("does not support medium")),
+        "{err}"
+    );
+    let status = rt.model_status(&id).await.unwrap();
+    assert!(!status.overridden);
+    let names: Vec<&str> = status.allowed.iter().map(|m| m.model.as_str()).collect();
+    assert_eq!(names, ["large", "small"]);
+    assert_eq!(
+        status.allowed[1].reasoning_efforts,
+        [ReasoningEffort::Low, ReasoningEffort::High]
+    );
+    assert!(status.allowed[1].priced);
+    assert!(!status.allowed[0].priced);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_effort_switch_reaches_the_request_and_keeps_the_model() {
+    let provider = scripted(vec![say("one"), say("two")]);
+    let rt = runtime_with(provider.clone(), agent(), None).await;
+    let id = InstanceId::new("assistant", "alice");
+    let session = rt.session("assistant", "alice");
+    session.run("hello").await.unwrap();
+
+    let switch: ModelSwitch = rt
+        .set_reasoning_effort(&id, ReasoningEffort::High)
+        .await
+        .unwrap();
+    assert_eq!(switch.current.model, "large");
+    assert_eq!(switch.current.reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(switch.cold_prefix_tokens, Some(0));
+    session.run("think harder").await.unwrap();
+    let request = provider.seen_requests().last().cloned().unwrap();
+    assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(provider.open_session_count(), 1);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_choice_survives_a_restart() {
+    let path = temp_db();
+    let id = InstanceId::new("assistant", "alice");
+    {
+        let provider = scripted(vec![say("one")]);
+        let rt = runtime_with(provider, agent(), Some(&path)).await;
+        rt.session("assistant", "alice").run("hello").await.unwrap();
+        rt.switch_model(&id, "small", Some(ReasoningEffort::Low))
+            .await
+            .unwrap();
+        rt.shutdown().await;
+    }
+    let provider = scripted(vec![say("after restart")]);
+    let rt = runtime_with(provider.clone(), agent(), Some(&path)).await;
+    let status = rt.model_status(&id).await.unwrap();
+    assert!(status.overridden);
+    assert_eq!(status.current.model, "small");
+    let reply = rt
+        .session("assistant", "alice")
+        .run("are you back?")
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "after restart");
+    assert_eq!(last_model(&provider), "small");
+    assert_eq!(
+        provider.seen_requests().last().unwrap().reasoning_effort,
+        Some(ReasoningEffort::Low)
+    );
+    let context = rt.inspect(&id).await.unwrap().unwrap().context.unwrap();
+    assert_eq!(context.context_window, 30_000);
+    rt.shutdown().await;
+
+    let narrowed = AgentDef::new("assistant")
+        .model("scripted/large")
+        .instructions("Help.");
+    let provider = scripted(vec![say("on the definition")]);
+    let rt = runtime_with(provider.clone(), narrowed, Some(&path)).await;
+    rt.session("assistant", "alice")
+        .run("and now?")
+        .await
+        .unwrap();
+    assert_eq!(last_model(&provider), "large");
+    assert!(!rt.model_status(&id).await.unwrap().overridden);
+    rt.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn subagents_keep_their_own_model_unless_the_host_switches_them() {
+    let parent = scripted(vec![
+        say("first"),
+        vec![
+            ProviderEvent::ToolCallReady {
+                index: 0,
+                call_id: "c_spawn".into(),
+                name: "spawn_subagent".into(),
+                args: json!({"template_id": "helper", "brief": "look it up"}),
+            },
+            ProviderEvent::Completed {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ],
+        say("delegated"),
+    ]);
+    let helper = Arc::new(ScriptedProvider::new("ph", vec![say("helper done")]));
+    let rt = BorrilRuntime::builder()
+        .catalog(catalog())
+        .provider(parent.clone())
+        .provider(helper.clone())
+        .agent(agent().subagents(["helper"]))
+        .agent(
+            AgentDef::new("helper")
+                .model("ph/h1")
+                .instructions("HELPER")
+                .switchable_models(["ph/h2"]),
+        )
+        .build()
+        .await
+        .unwrap();
+    let id = InstanceId::new("assistant", "alice");
+    let session = rt.session("assistant", "alice");
+    session.run("hello").await.unwrap();
+    rt.switch_model(&id, "small", None).await.unwrap();
+    let reply = session.run("ask the helper").await.unwrap();
+    assert_eq!(reply.text, "delegated");
+    assert_eq!(last_model(&parent), "small");
+    let helper_models: Vec<String> = helper
+        .seen_session_configs()
+        .iter()
+        .map(|c| c.model.clone())
+        .collect();
+    assert_eq!(helper_models, ["h1"]);
+
+    let export = session.export().await.unwrap().unwrap();
+    let sub = &export.subagents[0];
+    let sub_id = InstanceId::new(&sub.record.template_id, &sub.record.subagent_id);
+    assert_eq!(rt.model_status(&sub_id).await.unwrap().current.model, "h1");
+    let switched = rt.switch_model(&sub_id, "h2", None).await.unwrap();
+    assert!(switched.overridden);
+    assert!(switched.context.is_none());
+    assert_eq!(rt.model_status(&sub_id).await.unwrap().current.model, "h2");
+    assert_eq!(rt.model_status(&id).await.unwrap().current.model, "small");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_model_command_lists_switches_and_resets() {
+    let provider = scripted(vec![say("one")]);
+    let rt = runtime_with(provider.clone(), agent(), None).await;
+    let id = InstanceId::new("assistant", "alice");
+    rt.session("assistant", "alice").run("hello").await.unwrap();
+
+    let listed = rt.invoke_command(&id, "model", json!({})).await.unwrap();
+    assert_eq!(listed.result["current"]["model"], "large");
+    assert_eq!(listed.result["allowed"].as_array().unwrap().len(), 2);
+
+    let switched = rt
+        .invoke_command(&id, "model", json!({"model": "small high"}))
+        .await
+        .unwrap();
+    assert_eq!(switched.result["current"]["model"], "small");
+    assert_eq!(switched.result["current"]["reasoning_effort"], "high");
+
+    let effort = rt
+        .invoke_command(&id, "effort", json!({"effort": "low"}))
+        .await
+        .unwrap();
+    assert_eq!(effort.result["current"]["reasoning_effort"], "low");
+    let bad = rt
+        .invoke_command(&id, "effort", json!({"effort": "extreme"}))
+        .await
+        .unwrap_err();
+    assert!(
+        bad.to_string().contains("unknown reasoning effort"),
+        "{bad}"
+    );
+
+    let reset = rt
+        .invoke_command(&id, "model", json!({"model": "default"}))
+        .await
+        .unwrap();
+    assert_eq!(reset.result["overridden"], false);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_suspended_session_cannot_switch() {
+    let provider = scripted(vec![vec![
+        ProviderEvent::ToolCallReady {
+            index: 0,
+            call_id: "w1".into(),
+            name: "write_note".into(),
+            args: json!({"text": "milk"}),
+        },
+        ProviderEvent::Completed {
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage::default(),
+        },
+    ]]);
+    #[derive(serde::Deserialize, JsonSchema)]
+    struct NoteArgs {
+        /// The note.
+        text: String,
+    }
+    let rt = BorrilRuntime::builder()
+        .catalog(catalog())
+        .provider(provider)
+        .tool(
+            tool_fn("write_note", |args: NoteArgs, _cx: ToolCx| async move {
+                Ok::<_, ToolError>(args.text)
+            })
+            .description("Write a note.")
+            .permission(borril_kernel::Permission::Ask),
+        )
+        .agent(agent().tools(["write_note"]))
+        .build()
+        .await
+        .unwrap();
+    let id = InstanceId::new("assistant", "alice");
+    rt.session("assistant", "alice")
+        .run("note milk")
+        .await
+        .unwrap();
+    let err = rt.switch_model(&id, "small", None).await.unwrap_err();
+    assert!(err.to_string().contains("suspended"), "{err}");
+    rt.shutdown().await;
+}
+
+fn production_catalog() -> ModelCatalog {
+    let catalog = ModelCatalog::with_builtin_defaults();
+    catalog
+        .merge_json_str(
+            r#"{"providers": {"mock": {"api": "openai_chat", "base_url": "http://127.0.0.1:9",
+                "models": {"demo-1": {"pricing": {"input": 1, "output": 5}},
+                           "free-1": {}}}}}"#,
+        )
+        .unwrap();
+    catalog
+}
+
+async fn production(agent: AgentDef, priced_in_code: bool) -> Result<BorrilRuntime, RuntimeError> {
+    let mut builder = BorrilRuntime::builder()
+        .profile(Profile::Production)
+        .sqlite_file(temp_db())
+        .catalog(production_catalog());
+    if priced_in_code {
+        builder = builder.pricing("free-1", pricing());
+    }
+    builder
+        .provider(Arc::new(ScriptedProvider::new("mock", vec![])))
+        .agent(agent)
+        .build()
+        .await
+}
+
+#[tokio::test]
+async fn production_refuses_an_unpriced_switchable_model() {
+    let refused = production(
+        AgentDef::new("a")
+            .model("mock/demo-1")
+            .switchable_models(["mock/free-1"]),
+        false,
+    )
+    .await;
+    let message = match refused {
+        Ok(_) => panic!("production accepted an unpriced switchable model"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        message.contains("agent 'a' can be switched to 'mock/free-1', which has no price"),
+        "{message}"
+    );
+
+    let unknown = production(
+        AgentDef::new("a")
+            .model("mock/demo-1")
+            .switchable_models(["mock/ghost-1"]),
+        false,
+    )
+    .await;
+    let message = match unknown {
+        Ok(_) => panic!("production accepted an unknown switchable model"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        message.contains("uses model 'mock/ghost-1' for its switchable model"),
+        "{message}"
+    );
+
+    let rt = production(
+        AgentDef::new("a")
+            .model("mock/demo-1")
+            .switchable_models(["mock/free-1"]),
+        true,
+    )
+    .await
+    .expect("a price registered in code satisfies the check");
+    rt.shutdown().await;
+}

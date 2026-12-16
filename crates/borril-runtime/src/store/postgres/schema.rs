@@ -230,6 +230,7 @@ CREATE INDEX IF NOT EXISTS idx_instances_key
 
 const SCHEMA_V18: &str = r#"
 ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS trusted BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE instances ADD COLUMN IF NOT EXISTS model_override TEXT;
 "#;
 
 pub(super) enum Migration<'a> {

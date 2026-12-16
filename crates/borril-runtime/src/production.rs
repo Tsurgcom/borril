@@ -95,6 +95,30 @@ impl BorrilRuntime {
             self.check_production_model(agent, "utility model", utility, spend_capped)
                 .await?;
         }
+        let policy = &template.model_policy;
+        for model in &policy.switchable {
+            if crate::models::same_model(model, &policy.primary)
+                || policy
+                    .fallback
+                    .as_ref()
+                    .is_some_and(|fallback| crate::models::same_model(model, fallback))
+            {
+                continue;
+            }
+            self.check_production_model(agent, "switchable model", model, false)
+                .await?;
+            if self
+                .inner()
+                .pricing
+                .lookup(&model.provider, &model.model)
+                .is_none()
+            {
+                return Err(refused(format!(
+                    "agent '{agent}' can be switched to '{}/{}', which has no price, so neither spend limits nor the cost of a switch can be counted; add pricing for it to the catalog, register it in code (RuntimeBuilder::pricing, BorrilRuntime::register_pricing or the Python SDK's pricing) before the agent, or remove it from the switchable models",
+                    model.provider, model.model
+                )));
+            }
+        }
         if let Some(judge) = self.template_permissions(agent).judge {
             self.check_production_judge(agent, &judge, spend_capped)
                 .await?;

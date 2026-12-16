@@ -214,6 +214,7 @@ pub struct ScriptedProvider {
     reset_reasons: Arc<Mutex<Vec<String>>>,
     token_delay: std::time::Duration,
     quiet: bool,
+    context_windows: std::collections::HashMap<String, u32>,
 }
 
 impl ScriptedProvider {
@@ -230,7 +231,24 @@ impl ScriptedProvider {
             reset_reasons: Arc::new(Mutex::new(Vec::new())),
             token_delay: std::time::Duration::ZERO,
             quiet: false,
+            context_windows: std::collections::HashMap::new(),
         }
+    }
+
+    /// Reports `tokens` as the context window of `model`, instead of the default 128,000.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_providers::{ModelProvider, ScriptedProvider};
+    ///
+    /// let provider = ScriptedProvider::new("scripted", vec![]).with_context_window("small", 8_000);
+    /// assert_eq!(provider.capabilities("small").max_context_tokens, 8_000);
+    /// assert_eq!(provider.capabilities("large").max_context_tokens, 128_000);
+    /// ```
+    pub fn with_context_window(mut self, model: impl Into<String>, tokens: u32) -> Self {
+        self.context_windows.insert(model.into(), tokens);
+        self
     }
 
     /// Answers permission-judge requests from `scripts`, in order, apart from the conversation.
@@ -385,7 +403,7 @@ impl ModelProvider for ScriptedProvider {
         &self.id
     }
 
-    fn capabilities(&self, _model: &str) -> ProviderCapabilities {
+    fn capabilities(&self, model: &str) -> ProviderCapabilities {
         ProviderCapabilities {
             supports_ws_continuation: true,
             cache_mode: CacheMode::ExplicitBreakpoints,
@@ -394,7 +412,7 @@ impl ModelProvider for ScriptedProvider {
             max_cache_breakpoints: 4,
             supports_mid_convo_system_deltas: true,
             supports_incremental_tools: true,
-            max_context_tokens: 128_000,
+            max_context_tokens: self.context_windows.get(model).copied().unwrap_or(128_000),
             max_output_tokens: 8_192,
         }
     }

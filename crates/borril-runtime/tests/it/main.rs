@@ -8,6 +8,7 @@ mod fixes_and_builder_api;
 mod fn_tools;
 mod instance_deletion;
 mod mcp_stdio;
+mod model_switch;
 mod permission_modes;
 mod permission_rules;
 #[cfg(feature = "postgres")]

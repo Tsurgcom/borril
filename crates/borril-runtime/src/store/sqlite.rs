@@ -12,7 +12,7 @@ use crate::store::{
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges,
-    HostEvent, InstanceId, JUDGE_INTERACTION_KIND, Limit, PermissionMode, SteerMessage,
+    HostEvent, InstanceId, JUDGE_INTERACTION_KIND, Limit, ModelRef, PermissionMode, SteerMessage,
     SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
 use rusqlite::{
@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS instances (
     last_message_at_ms      INTEGER,
     permission_mode         TEXT,
     taint_cleared_through_seq INTEGER NOT NULL DEFAULT 0,
+    model_override          TEXT,
     updated_at_ms           INTEGER NOT NULL
 );
 
@@ -768,6 +769,7 @@ fn migrate(conn: &mut Connection, injected_step: Option<&str>) -> Result<(), Sto
 
     if current_version < 18 {
         add_column_if_missing(&tx, "artifacts", "trusted", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(&tx, "instances", "model_override", "TEXT")?;
     }
 
     if let Some(step) = injected_step {
@@ -1746,18 +1748,26 @@ fn load_inspection_for_row(
         Some((root, _)) => Some(query_instance_metrics(conn, &id_str, Some(root))?),
         None => None,
     };
-    let (idle_compaction_due_at_ms, idle_compaction_cache_expires_at_ms, tainted, permission_mode): (
+    #[allow(clippy::type_complexity)]
+    let (
+        idle_compaction_due_at_ms,
+        idle_compaction_cache_expires_at_ms,
+        tainted,
+        permission_mode,
+        model_override,
+    ): (
         Option<i64>,
         Option<i64>,
         bool,
         Option<String>,
+        Option<String>,
     ) = conn
         .query_row(
             "SELECT idle_compaction_due_at_ms, idle_compaction_cache_expires_at_ms, tainted,
-                    permission_mode
+                    permission_mode, model_override
              FROM instances WHERE instance_id = ?1",
             params![id_str],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .map_err(map_sql_err)?;
 
@@ -1790,7 +1800,17 @@ fn load_inspection_for_row(
         tainted,
         permission_mode: permission_mode.as_deref().and_then(parse_permission_mode),
         awaiting_judge,
+        model_override: model_override.as_deref().and_then(parse_model_override),
+        model: None,
     })
+}
+
+pub(super) fn parse_model_override(raw: &str) -> Option<ModelRef> {
+    serde_json::from_str(raw).ok()
+}
+
+pub(super) fn model_override_text(model: Option<&ModelRef>) -> Option<String> {
+    model.and_then(|m| serde_json::to_string(m).ok())
 }
 
 pub(super) fn parse_permission_mode(raw: &str) -> Option<PermissionMode> {
@@ -1882,7 +1902,7 @@ impl BorrilStore for SqliteStore {
                             host_truth_baseline, core_profile_json, suspended_state_json,
                             tainted, core_profile_baseline_json, thinking_floor_seq,
                             last_active_at_ms, timezone, last_message_at_ms,
-                            permission_mode, taint_cleared_through_seq
+                            permission_mode, taint_cleared_through_seq, model_override
                      FROM instances WHERE instance_id = ?1",
                     params![id_str],
                     |r| {
@@ -1905,6 +1925,7 @@ impl BorrilStore for SqliteStore {
                             r.get::<_, Option<i64>>(13)?.map(|v| v as u64),
                             r.get::<_, Option<String>>(14)?,
                             r.get::<_, i64>(15)? as u64,
+                            r.get::<_, Option<String>>(16)?,
                         ))
                     },
                 )
@@ -1929,6 +1950,7 @@ impl BorrilStore for SqliteStore {
                 last_message_at_ms,
                 permission_mode,
                 taint_cleared_through_seq,
+                model_override,
             ) = row;
 
             let mut stmt = tx
@@ -1995,6 +2017,7 @@ impl BorrilStore for SqliteStore {
                 last_message_at_ms,
                 permission_mode: permission_mode.as_deref().and_then(parse_permission_mode),
                 taint_cleared_through_seq,
+                model_override: model_override.as_deref().and_then(parse_model_override),
             })
         })
         .await
@@ -3715,6 +3738,52 @@ impl BorrilStore for SqliteStore {
                 params![id_str, now_ms as i64, expected_fence as i64],
             )
             .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn set_instance_model(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: Option<u64>,
+        model: Option<&ModelRef>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let template_id = instance_id.template_id.clone();
+        let model = model_override_text(model);
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            match expected_fence {
+                Some(fence) => {
+                    let _ = verify_active_fence(&tx, &id_str, fence)?;
+                    tx.execute(
+                        "UPDATE instances SET model_override = ?2, updated_at_ms = ?3
+                         WHERE instance_id = ?1 AND fence = ?4 AND lifecycle = 'active'",
+                        params![id_str, model, now_ms as i64, fence as i64],
+                    )
+                    .map_err(map_sql_err)?;
+                }
+                None => {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO instances
+                         (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms)
+                         VALUES (?1, ?2, 'hibernated', 0, ?3, ?3)",
+                        params![id_str, template_id, now_ms as i64],
+                    )
+                    .map_err(map_sql_err)?;
+                    tx.execute(
+                        "UPDATE instances SET model_override = ?2, updated_at_ms = ?3
+                         WHERE instance_id = ?1",
+                        params![id_str, model, now_ms as i64],
+                    )
+                    .map_err(map_sql_err)?;
+                }
+            }
             tx.commit().map_err(map_sql_err)?;
             Ok(())
         })

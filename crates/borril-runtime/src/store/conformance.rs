@@ -86,6 +86,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         subagents_are_recorded_once_and_carry_taint,
         instance_time_zones_are_stored_and_cleared,
         permission_modes_are_stored_and_cleared,
+        model_choices_are_fenced_stored_and_cleared,
         a_cleared_taint_survives_a_restart,
         a_judge_wait_keeps_the_lease_and_survives_a_crash,
         artifacts_and_traces_are_listed_per_instance,
@@ -1687,6 +1688,55 @@ async fn permission_modes_are_stored_and_cleared<B: ConformanceBackend>(
         .await
         .unwrap();
     assert_eq!(lease.permission_mode, None);
+}
+
+async fn model_choices_are_fenced_stored_and_cleared<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "switched");
+    let small = borril_kernel::ModelRef {
+        provider: "mock".into(),
+        model: "small".into(),
+        reasoning_effort: Some(borril_kernel::ReasoningEffort::High),
+    };
+    store
+        .set_instance_model(&id, None, Some(&small), 1)
+        .await
+        .unwrap();
+    let lease = store
+        .claim_and_hydrate(&id, "boot", 60_000, 2)
+        .await
+        .unwrap();
+    assert_eq!(lease.model_override.as_ref(), Some(&small));
+    let stale = store
+        .set_instance_model(&id, Some(lease.fence + 1), None, 3)
+        .await
+        .unwrap_err();
+    assert!(matches!(stale, StoreError::FenceLost { .. }), "{stale:?}");
+    let large = borril_kernel::ModelRef {
+        model: "large".into(),
+        reasoning_effort: None,
+        ..small.clone()
+    };
+    store
+        .set_instance_model(&id, Some(lease.fence), Some(&large), 4)
+        .await
+        .unwrap();
+    store
+        .release_lease_fenced(&id, lease.fence, "hibernated", 5)
+        .await
+        .unwrap();
+    let store = restart(backend, store, location).await;
+    let inspected = store.inspect_instance(&id).await.unwrap().unwrap();
+    assert_eq!(inspected.model_override.as_ref(), Some(&large));
+    store.set_instance_model(&id, None, None, 6).await.unwrap();
+    let lease = store
+        .claim_and_hydrate(&id, "boot", 60_000, 7)
+        .await
+        .unwrap();
+    assert_eq!(lease.model_override, None);
 }
 
 async fn a_cleared_taint_survives_a_restart<B: ConformanceBackend>(

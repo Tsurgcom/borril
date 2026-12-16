@@ -49,6 +49,7 @@ pub struct AgentDef {
     primary_reasoning: Option<ReasoningEffort>,
     utility_model: Option<String>,
     fallback_model: Option<String>,
+    switchable_models: Vec<String>,
     tool_names: Vec<String>,
     explicit_tool_specs: Vec<ToolSpec>,
     attached_tools: Vec<AttachedTool>,
@@ -81,6 +82,7 @@ impl AgentDef {
             primary_reasoning: None,
             utility_model: None,
             fallback_model: None,
+            switchable_models: Vec::new(),
             tool_names: Vec::new(),
             explicit_tool_specs: Vec::new(),
             attached_tools: Vec::new(),
@@ -173,6 +175,34 @@ impl AgentDef {
 
     pub fn fallback_model(mut self, model: impl Into<String>) -> Self {
         self.fallback_model = Some(model.into());
+        self
+    }
+
+    /// Lets the host or the user switch a conversation of this agent to these models, as
+    /// `provider/model` or a model of the primary model's provider.
+    ///
+    /// The primary model and the fallback model are always allowed, so an agent without this
+    /// setting can only go back to its own model. A switch applies from the conversation's next
+    /// turn, persists across restarts, and is never made by the model. In production every model
+    /// listed here needs credentials, a catalog entry and a price.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::AgentDef;
+    ///
+    /// let agent = AgentDef::new("assistant")
+    ///     .model("anthropic/claude-sonnet-5-5")
+    ///     .switchable_models(["anthropic/claude-opus-5-5", "anthropic/claude-haiku-5-5"]);
+    /// # let _ = agent;
+    /// ```
+    pub fn switchable_models<I, S>(mut self, models: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.switchable_models
+            .extend(models.into_iter().map(Into::into));
         self
     }
 
@@ -749,6 +779,16 @@ impl AgentDef {
 
         let utility = parse_opt_model(self.utility_model);
         let fallback = parse_opt_model(self.fallback_model);
+        let mut switchable: Vec<ModelRef> = Vec::new();
+        for model in self
+            .switchable_models
+            .into_iter()
+            .filter_map(|raw| parse_opt_model(Some(raw)))
+        {
+            if !switchable.contains(&model) {
+                switchable.push(model);
+            }
+        }
 
         Ok(TemplateSpec {
             id: self.id,
@@ -762,6 +802,7 @@ impl AgentDef {
                 },
                 utility,
                 fallback,
+                switchable,
             },
             pinned_skills: self.pinned_skills,
             available_skills: self.available_skills,

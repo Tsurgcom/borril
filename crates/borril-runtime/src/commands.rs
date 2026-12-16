@@ -70,6 +70,7 @@ pub(crate) enum SessionAction {
     New,
     Fork,
     Model,
+    Effort,
     Export,
     Delete,
     Undo,
@@ -302,6 +303,28 @@ fn builtins() -> Vec<Command> {
         },
     });
     undo.info.arg_hint = Some("[n]".into());
+    let mut model = builtin(
+        "model",
+        "Show or switch the model this conversation uses",
+        Session,
+        CommandAction::Session(SessionAction::Model),
+    );
+    model.info.args_schema = text_schema(
+        "model",
+        "A model the agent allows, as provider/model or its name, optionally followed by a reasoning effort; default goes back to the agent's own model.",
+    );
+    model.info.arg_hint = Some("[model [effort]]".into());
+    let mut effort = builtin(
+        "effort",
+        "Switch the reasoning effort of the current model",
+        Session,
+        CommandAction::Session(SessionAction::Effort),
+    );
+    effort.info.args_schema = text_schema(
+        "effort",
+        "The reasoning effort: none, low, medium, high, max or adaptive.",
+    );
+    effort.info.arg_hint = Some("<effort>".into());
     vec![
         compact,
         undo,
@@ -323,12 +346,8 @@ fn builtins() -> Vec<Command> {
             Session,
             CommandAction::Session(SessionAction::Fork),
         ),
-        builtin(
-            "model",
-            "Show the model this agent uses",
-            Session,
-            CommandAction::Session(SessionAction::Model),
-        ),
+        model,
+        effort,
         builtin(
             "export",
             "Export everything stored for this conversation",
@@ -515,6 +534,14 @@ fn args_from_text(command: &Command, rest: &str) -> Result<Value, RuntimeError> 
             command.info.name
         ))),
     }
+}
+
+fn effort_arg(raw: &str) -> Result<borril_kernel::ReasoningEffort, RuntimeError> {
+    crate::models::parse_effort(raw).ok_or_else(|| {
+        RuntimeError::Validation(format!(
+            "unknown reasoning effort '{raw}'; use none, low, medium, high, max or adaptive"
+        ))
+    })
 }
 
 fn skill_preamble(template: &TemplateSpec, skill_id: &str) -> Option<InputPreamble> {
@@ -783,15 +810,46 @@ impl BorrilRuntime {
                 outcome.switch_to = Some(key);
             }
             SessionAction::Model => {
-                let model = self
-                    .inner()
-                    .template_entry(&instance_id.template_id)
-                    .await?
-                    .spec
-                    .model_policy
-                    .primary
-                    .clone();
-                outcome.result = json!({ "model": format!("{}/{}", model.provider, model.model) });
+                let text = args.get("model").and_then(Value::as_str).unwrap_or("");
+                let mut words = text.split_whitespace();
+                let name = words.next();
+                let effort = match args.get("effort").and_then(Value::as_str) {
+                    Some(effort) => Some(effort),
+                    None => words.next(),
+                };
+                if words.next().is_some() {
+                    return Err(RuntimeError::Validation(
+                        "/model takes a model and an optional reasoning effort".into(),
+                    ));
+                }
+                outcome.result = match name {
+                    None => serde_json::to_value(self.model_status(instance_id).await?),
+                    Some("default") if effort.is_none() => {
+                        serde_json::to_value(self.reset_model(instance_id).await?)
+                    }
+                    Some(name) => {
+                        let effort = effort.map(effort_arg).transpose()?;
+                        serde_json::to_value(self.switch_model(instance_id, name, effort).await?)
+                    }
+                }
+                .unwrap_or_default();
+            }
+            SessionAction::Effort => {
+                let effort = args
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+                    .ok_or_else(|| {
+                        RuntimeError::Validation(
+                            "/effort takes a reasoning effort: none, low, medium, high, max or adaptive"
+                                .into(),
+                        )
+                    })?;
+                let switch = self
+                    .set_reasoning_effort(instance_id, effort_arg(effort)?)
+                    .await?;
+                outcome.result = serde_json::to_value(switch).unwrap_or_default();
             }
             SessionAction::Export => {
                 let export = self.export_instance(instance_id).await?;
