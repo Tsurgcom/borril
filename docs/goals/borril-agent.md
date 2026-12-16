@@ -54,7 +54,7 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
 What remains of the agent itself after its first slice, beyond the foundations above:
 - headless JSON output that streams events, not only the one-turn report;
 - subagents for exploration, once measured to help;
-- custom commands, skills and hooks loaded from the user's and the project's directories;
+- hooks when a prompt is submitted and when a session starts, which the runtime's hook events don't cover yet, and a model a custom command chooses;
 - background-process notices, themes, keybindings and a full-screen view in the agent's interface;
 - a live comparison run against other coding agents on multi-step tasks.
 
