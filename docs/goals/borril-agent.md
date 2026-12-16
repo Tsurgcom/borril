@@ -36,38 +36,38 @@ The UI is therefore written against one session interface with two implementatio
 
 These gaps are fixed in Borril before the agent is built on top of it. Each fix is its own change, with tests, and is usable by any embedder, not only the agent.
 
-2. **Model and effort switching.** The model is fixed by the agent definition, and `/model` only reports it.
+1. **Model and effort switching.** The model is fixed by the agent definition, and `/model` only reports it.
    - An instance can switch model and reasoning effort mid-conversation; the choice persists and survives restarts.
    - The context budget is recomputed for the new model, and the cache cost of the switch is visible to the host.
-3. **Tool details for the UI.** `ToolOutput::details` is set by tools and then dropped.
+2. **Tool details for the UI.** `ToolOutput::details` is set by tools and then dropped.
    - Details travel on `ToolCallFinished` and the wire, and are stored with the history entry, so diffs and structured results survive a reload.
    - They are never sent to the model.
-5. **File checkpoints.** Undo rewinds the conversation but leaves file edits.
+3. **File checkpoints.** Undo rewinds the conversation but leaves file edits.
    - The working tree is snapshotted per turn without touching the user's git history, and undo, redo and edit restore files to match the conversation.
    - Plugins learn about head moves through a hook, so the coding plugin owns its snapshots.
-6. **Web and MCP.**
+4. **Web and MCP.**
    - A web fetch tool turns pages into text marked as untrusted. Web search uses provider-native search where the model has it, with a pluggable backend otherwise.
    - MCP gains the streamable HTTP transport and loading from `borril.toml`.
    - The daemon's MCP mounts, which are stored and validated but never connected, are either wired up or removed.
-7. **Events a rich client needs.** Tool-call arguments stream as they are generated. Tool progress, per-call usage and cost, compaction and provider retries reach the wire as well as the in-process event stream.
-8. **Built-in prompts: the environment.** The layered prompt has a place for project instructions and the environment; these fill it.
+5. **Events a rich client needs.** Tool-call arguments stream as they are generated. Tool progress, per-call usage and cost, compaction and provider retries reach the wire as well as the in-process event stream.
+6. **Built-in prompts: the environment.** The layered prompt has a place for project instructions and the environment; these fill it.
    - The coding plugin loads `AGENTS.md` and `CLAUDE.md` as project instructions.
    - Its environment block adds the working directory, OS and git state, placed for the prompt cache.
    - An agent with time stamps off, and a subagent working from an unstamped brief, gets the date and time zone once per epoch, frozen so the prompt cache holds.
-9. **One agent, many terminals.**
+7. **One agent, many terminals.**
    - A coding agent's database lives with the project, giving one conversation per user per project.
    - A second terminal, or the terminal and a running app, can attach to the process that holds the database instead of failing on its lock. Roles are defined for who answers approvals.
    - This reverses the rule that the host is the daemon's only peer, so design.md records the new rule and why.
-10. **Plan mode and the terminal UI.**
-    - A read-only plan mode lets the agent read and propose without changing anything.
-    - The UI gains:
-      - Markdown and syntax highlighting;
-      - collapsible tool output and diffs;
-      - a multi-line editor;
-      - `@` file mentions and image paste;
-      - a status line with model, context use and spend;
-      - smooth streaming.
-    - The pure parts are unit-tested, as `editor.rs` and `screen.rs` are today.
+8. **Plan mode and the terminal UI.**
+   - A read-only plan mode lets the agent read and propose without changing anything.
+   - The UI gains:
+     - Markdown and syntax highlighting;
+     - collapsible tool output and diffs;
+     - a multi-line editor;
+     - `@` file mentions and image paste;
+     - a status line with model, context use and spend;
+     - smooth streaming.
+   - The pure parts are unit-tested, as `editor.rs` and `screen.rs` are today.
 
 ## Why
 
