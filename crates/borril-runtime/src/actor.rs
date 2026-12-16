@@ -4422,23 +4422,38 @@ async fn drive_effects(
                     rt.cancel_children_of(&state.id);
                 }
                 cleanup.remove_now().await;
-                if state.lifecycle != LifecycleState::Suspended
-                    && let Some(row_id) = exec.active_mailbox_row.take()
-                {
+                let handed_off_turn = force_handoff_evict
+                    && state.lifecycle != LifecycleState::Suspended
+                    && exec.active_mailbox_row.take().is_some();
+                if handed_off_turn {
                     let _ = handles
                         .store
-                        .set_mailbox_status_fenced(&state.id, state.fence, row_id, "queued")
+                        .release_lease_on_crash_fenced(&state.id, state.fence, now_epoch_ms())
+                        .await;
+                } else {
+                    if state.lifecycle != LifecycleState::Suspended
+                        && let Some(row_id) = exec.active_mailbox_row.take()
+                    {
+                        let _ = handles
+                            .store
+                            .set_mailbox_status_fenced(&state.id, state.fence, row_id, "queued")
+                            .await;
+                    }
+                    let target_lifecycle = if state.lifecycle == LifecycleState::Suspended {
+                        "suspended"
+                    } else {
+                        "hibernated"
+                    };
+                    let _ = handles
+                        .store
+                        .release_lease_fenced(
+                            &state.id,
+                            state.fence,
+                            target_lifecycle,
+                            now_epoch_ms(),
+                        )
                         .await;
                 }
-                let target_lifecycle = if state.lifecycle == LifecycleState::Suspended {
-                    "suspended"
-                } else {
-                    "hibernated"
-                };
-                let _ = handles
-                    .store
-                    .release_lease_fenced(&state.id, state.fence, target_lifecycle, now_epoch_ms())
-                    .await;
                 sync_live_turn(state, &handles.live_turn, None);
                 drop(evict_guard);
                 drop(inst_lock);

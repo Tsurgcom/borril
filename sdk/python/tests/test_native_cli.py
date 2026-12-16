@@ -154,6 +154,26 @@ class Pty:
         raise AssertionError(f"did not exit; tail: {self.buffer[-2000:]!r}")
 
 
+class HeldFirstReply(MockSseServer):
+    """Never answers the first request, as a model that is still thinking."""
+
+    def __init__(self, responses: list[str | tuple[int, str, str]]) -> None:
+        super().__init__(responses)
+        self.held = asyncio.Event()
+
+    async def _handle(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        if not self.held.is_set():
+            self.held.set()
+            try:
+                await reader.read()
+            finally:
+                writer.close()
+            return
+        await super()._handle(reader, writer)
+
+
 _RUNTIME_DIR = tempfile.TemporaryDirectory()
 os.chmod(_RUNTIME_DIR.name, 0o700)
 
@@ -443,6 +463,29 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         os.waitpid(a.pid, 0)
         await b.expect("went away")
         await b.expect("Recovered.", timeout=60)
+        b.send("/exit\r")
+        self.assertEqual(b.wait(), 0)
+
+    async def test_an_attached_repl_takes_over_when_its_owner_exits_mid_turn(
+        self,
+    ) -> None:
+        await self.mock.stop()
+        self.mock = HeldFirstReply([text_reply("Recovered.")])
+        await self.mock.start()
+        path = self.write_agent()
+        db = str(Path(self.dir.name) / "shared.db")
+        argv = [str(CLI_BIN), "repl", str(path), "--db", db]
+        a = Pty(argv, _env(), self.dir.name)
+        await a.expect("(login name)")
+        b = Pty(argv, _env(), self.dir.name)
+        await b.expect("attached: another process holds this agent")
+        a.send("wait\r")
+        await b.expect("thinking")
+        await self.mock.held.wait()
+        a.send("\x04")
+        self.assertEqual(a.wait(), 0)
+        await b.expect("went away")
+        await b.expect("Recovered.", timeout=30)
         b.send("/exit\r")
         self.assertEqual(b.wait(), 0)
 

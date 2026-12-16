@@ -6,6 +6,7 @@ mod durable_subagents;
 mod file_skills;
 mod fixes_and_builder_api;
 mod fn_tools;
+mod graceful_restart;
 mod instance_deletion;
 mod instance_events;
 mod mcp_http;

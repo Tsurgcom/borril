@@ -603,8 +603,18 @@ where
     server::spawn_proactive_forwarder(&state);
     let attach = serve_attach_socket(&state);
 
-    let conn_shutdown = shutdown.child_token();
+    let conn_shutdown = CancellationToken::new();
+    let handoff = tokio::spawn({
+        let runtime = runtime.clone();
+        let conn_shutdown = conn_shutdown.clone();
+        async move {
+            shutdown.cancelled().await;
+            let _ = runtime.shutdown_with_timeout(Duration::from_secs(5)).await;
+            conn_shutdown.cancel();
+        }
+    });
     serve_connection(reader, writer, state.clone(), conn_shutdown).await;
+    handoff.abort();
     stop_attach_socket(attach).await;
 
     let _ = runtime.shutdown_with_timeout(Duration::from_secs(5)).await;
