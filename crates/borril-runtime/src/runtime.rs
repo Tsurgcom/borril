@@ -3213,6 +3213,7 @@ mod snapshot_tests {
     impl ToolHandler for Fixed {
         async fn execute(&self, _: &ActorContext, _: Value, _: bool) -> ToolExecutionOutcome {
             ToolExecutionOutcome::Ok {
+                details: None,
                 content: Value::String(self.0.into()),
                 raw_byte_len: self.0.len(),
                 profile_patch: None,

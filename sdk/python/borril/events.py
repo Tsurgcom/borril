@@ -83,6 +83,27 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class ToolResult:
+    """A tool call's result, as a tool returns it or as a stream reports it.
+
+    A tool may return a `ToolResult` to attach display details to its content.
+
+    Attributes:
+        content: The result the model reads.
+        profile_patch: A change to the session's core profile.
+        name: Name of the tool.
+        call_id: ID of the call.
+        is_error: Whether the call failed.
+        status: `"ok"` or `"error"`.
+        turn_id: The turn.
+        instance_id: The agent instance.
+        event_seq: Position in the instance's event stream.
+        details: Display data for user interfaces, never sent to the model:
+            a detail such as `{"type": "diff", "path": ..., "diff": ...}`, a
+            list of them, or any other JSON. See `TOOL_DETAIL_TYPES`. Details
+            over 64 KiB are kept as an artifact and replaced by
+            `{"type": "truncated", "original_bytes": n, "artifact_id": id}`.
+    """
+
     content: Any = None
     profile_patch: Optional[dict[str, Any]] = None
     name: str = ""
@@ -92,16 +113,141 @@ class ToolResult:
     turn_id: str = ""
     instance_id: str = ""
     event_seq: int = 0
+    details: Any = None
 
     @property
     def output(self) -> Any:
+        """The result the model reads; the same as `content`."""
         return self.content
 
     def to_wire(self) -> dict[str, Any]:
+        """Returns the result as the daemon expects a tool reply."""
         out: dict[str, Any] = {"kind": "ok", "content": self.content}
         if self.profile_patch is not None:
             out["profile_patch"] = self.profile_patch
+        if self.details is not None:
+            out["details"] = self.details
         return out
+
+
+TOOL_DETAIL_TYPES = frozenset({"diff", "file", "command", "truncated"})
+"""The detail `type`s every Borril interface understands.
+
+- `diff`: `path` and `diff`, a unified diff.
+- `file`: `path`, and optionally `start_line` and `end_line`.
+- `command`: optionally `command`, `exit_code` and `duration_ms`.
+- `truncated`: `original_bytes`, and `artifact_id` when the full text was kept.
+"""
+
+
+@dataclass(frozen=True)
+class ToolArgsDelta:
+    """A piece of a tool call's arguments while the model is still writing them.
+
+    For display only: the complete arguments arrive on the `ToolCall` with
+    the same `call_id`, and a reset stream drops what came before.
+
+    Attributes:
+        name: Name of the tool.
+        call_id: ID of the call.
+        delta: The next piece of the arguments' JSON text.
+        index: Position of the call among the calls of this model reply.
+        stream_gen: The stream generation the piece belongs to.
+        turn_id: The turn.
+        instance_id: The agent instance.
+        event_seq: Position in the instance's event stream.
+    """
+
+    name: str
+    call_id: str
+    delta: str
+    index: int = 0
+    stream_gen: int = 0
+    turn_id: str = ""
+    instance_id: str = ""
+    event_seq: int = 0
+
+
+@dataclass(frozen=True)
+class ToolProgress:
+    """A progress update from a running tool.
+
+    Attributes:
+        name: Name of the tool.
+        call_id: ID of the call.
+        message: Text the tool sent, if any.
+        data: JSON the tool sent, if any.
+        turn_id: The turn.
+        instance_id: The agent instance.
+        event_seq: Position in the instance's event stream.
+    """
+
+    name: str
+    call_id: str
+    message: Optional[str] = None
+    data: Any = None
+    turn_id: str = ""
+    instance_id: str = ""
+    event_seq: int = 0
+
+
+@dataclass(frozen=True)
+class CallUsage:
+    """Tokens and cost of one model call, as soon as it finishes.
+
+    Attributes:
+        provider: The provider that served the call.
+        model: The model that served the call.
+        usage: Tokens the call used.
+        cost: What the call cost.
+        step_index: The model call's position within the turn.
+        turn_spend: Where the turn stands against its spending limit, with
+            `spent_microdollars`, `reserved_microdollars`, `cap_microdollars`,
+            `allowance_microdollars`, `ceiling_microdollars` and `wrapping_up`.
+        context: How full the context is after the call, with `tokens`,
+            `compaction_threshold` and `context_window`, or `None` when unknown.
+        turn_id: The turn.
+        instance_id: The agent instance.
+        event_seq: Position in the instance's event stream.
+    """
+
+    provider: str
+    model: str
+    usage: Usage = field(default_factory=Usage)
+    cost: Cost = field(default_factory=Cost)
+    step_index: int = 0
+    turn_spend: dict[str, Any] = field(default_factory=dict)
+    context: Optional[dict[str, Any]] = None
+    turn_id: str = ""
+    instance_id: str = ""
+    event_seq: int = 0
+
+
+@dataclass(frozen=True)
+class Compaction:
+    """The history is being compacted, or a compaction ended.
+
+    Attributes:
+        phase: `"started"`, `"finished"` or `"failed"`.
+        reason: Why it ran: `"threshold"`, `"overflow"`, `"background"`,
+            `"idle"` or `"manual"`.
+        detail: Why it failed, for `"failed"`.
+        degraded: Whether the summary fell back to a plain digest, for
+            `"finished"`.
+        summary_chars: Length of the new summary, for `"finished"`.
+        turn_id: The turn, or `""` outside a turn.
+        instance_id: The agent instance.
+        event_seq: Position in the instance's event stream.
+    """
+
+    phase: str
+    reason: str = ""
+    detail: str = ""
+    degraded: bool = False
+    summary_chars: int = 0
+    turn_id: str = ""
+    instance_id: str = ""
+    event_seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -213,8 +359,12 @@ class RawEvent:
 AgentEvent = Union[
     TextDelta,
     ReasoningDelta,
+    ToolArgsDelta,
     ToolCall,
+    ToolProgress,
     ToolResult,
+    CallUsage,
+    Compaction,
     ToolJudged,
     Retrying,
     Suspended,
@@ -322,6 +472,59 @@ def parse_wire_event(
             call_id=call_id,
             is_error=is_error,
             status=status,
+            turn_id=turn_id,
+            instance_id=instance_id,
+            event_seq=event_seq,
+            details=data.get("details"),
+        )
+
+    if event_type == "tool.args_delta":
+        return ToolArgsDelta(
+            name=str(data.get("tool_name", "")),
+            call_id=str(data.get("call_id", "")),
+            delta=str(data.get("args_delta", "")),
+            index=int(data.get("index", 0) or 0),
+            stream_gen=int(data.get("stream_gen", 0) or 0),
+            turn_id=turn_id,
+            instance_id=instance_id,
+            event_seq=event_seq,
+        )
+
+    if event_type == "tool.progress":
+        message = data.get("message")
+        return ToolProgress(
+            name=str(data.get("tool_name", "")),
+            call_id=str(data.get("call_id", "")),
+            message=str(message) if message is not None else None,
+            data=data.get("data"),
+            turn_id=turn_id,
+            instance_id=instance_id,
+            event_seq=event_seq,
+        )
+
+    if event_type == "model.usage":
+        spend = data.get("turn_spend")
+        context = data.get("context")
+        return CallUsage(
+            provider=str(data.get("provider", "")),
+            model=str(data.get("model", "")),
+            usage=Usage.from_wire(data.get("usage")),
+            cost=Cost.from_wire(data.get("cost")),
+            step_index=int(data.get("step_index", 0) or 0),
+            turn_spend=dict(spend) if isinstance(spend, dict) else {},
+            context=dict(context) if isinstance(context, dict) else None,
+            turn_id=turn_id,
+            instance_id=instance_id,
+            event_seq=event_seq,
+        )
+
+    if event_type in ("compaction.started", "compaction.finished", "compaction.failed"):
+        return Compaction(
+            phase=event_type.split(".", 1)[1],
+            reason=str(data.get("reason", "")),
+            detail=str(data.get("detail", "") or ""),
+            degraded=bool(data.get("degraded", False)),
+            summary_chars=int(data.get("summary_chars", 0) or 0),
             turn_id=turn_id,
             instance_id=instance_id,
             event_seq=event_seq,

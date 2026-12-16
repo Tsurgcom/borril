@@ -109,7 +109,7 @@ _REPLY_METHODS = frozenset(
 )
 
 _EPHEMERAL_EVENT_TYPES: frozenset[str] = frozenset(
-    {"stream.delta", "stream.reasoning_delta"}
+    {"stream.delta", "stream.reasoning_delta", "tool.args_delta", "tool.progress"}
 )
 
 

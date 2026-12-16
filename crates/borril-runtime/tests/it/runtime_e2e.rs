@@ -19,6 +19,7 @@ impl ToolHandler for BigSecretTool {
     ) -> ToolExecutionOutcome {
         let padding = "x".repeat(4000);
         ToolExecutionOutcome::Ok {
+            details: None,
             content: json!({
                 "result": format!("prefix sk-super-secret-token-999 {padding}"),
                 "items": [{"name": "pendulum", "valid": true}]
@@ -55,6 +56,7 @@ impl ToolHandler for PlanApprovalTool {
         }
         self.exec_count.fetch_add(1, Ordering::SeqCst);
         ToolExecutionOutcome::Ok {
+            details: None,
             content: json!({ "shifted": true }),
             raw_byte_len: 16,
             profile_patch: None,
@@ -853,6 +855,7 @@ impl ToolHandler for WarmForkCallerTool {
             .await
         {
             Ok(res) => ToolExecutionOutcome::Ok {
+                details: None,
                 content: json!({
                     "subagent_id": res.subagent_id,
                     "outcome": res.outcome,
@@ -2257,6 +2260,7 @@ async fn e2e_hooks_provider_overrides_tool_edit_deny_suspend_and_after_tool() {
             let content = json!({ "echoed": args, "approved": approved });
             let raw_byte_len = content.to_string().len();
             ToolExecutionOutcome::Ok {
+                details: None,
                 content,
                 raw_byte_len,
                 profile_patch: None,
@@ -2321,6 +2325,7 @@ async fn e2e_hooks_provider_overrides_tool_edit_deny_suspend_and_after_tool() {
                     }
                     let raw_byte_len = content.to_string().len();
                     ToolExecutionOutcome::Ok {
+                        details: None,
                         content,
                         raw_byte_len,
                         profile_patch,
@@ -3536,4 +3541,99 @@ async fn e2e_idle_compaction_is_never_armed_when_the_provider_cache_cannot_be_ti
     assert_eq!(primary.seen_requests().len(), 2);
     assert!(utility.seen_requests().is_empty());
     rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_threshold_compaction_reports_its_start_and_end_and_usage_reports_context() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let answer = |text: &str, input: u32, output: u32| {
+        vec![
+            ProviderEvent::TextDelta(text.into()),
+            ProviderEvent::Completed {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage {
+                    input_tokens: input,
+                    output_tokens: output,
+                    ..Default::default()
+                },
+            },
+        ]
+    };
+    let primary = Arc::new(ScriptedProvider::new(
+        "primary",
+        vec![
+            answer(
+                "First long answer discussing Newtonian mechanics and orbital energy conservation in detail.",
+                120,
+                40,
+            ),
+            answer("<summary>Compacted summary.</summary>", 120, 12),
+            answer("Second answer using compacted context.", 60, 15),
+        ],
+    ));
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    let mut tpl = build_template();
+    tpl.tools.clear();
+    tpl.allowed_subagents.clear();
+    tpl.model_policy = ModelPolicy {
+        primary: ModelRef {
+            provider: "primary".into(),
+            model: "mock-primary".into(),
+            reasoning_effort: None,
+        },
+        utility: None,
+        fallback: None,
+    };
+    tpl.budget_policy = BudgetPolicy {
+        max_context_tokens: 150,
+        compact_reserve_tokens: 50,
+        compact_keep_recent_tokens: 10,
+        compact_ahead_percent: 0,
+        compaction_enabled: true,
+        ..Default::default()
+    };
+    rt.register_template(tpl).await.unwrap();
+    let id = InstanceId::new("tutor", "compaction-events");
+
+    let (_, mut rx1) = rt
+        .dispatch(&id, "ask", json!({"message": "Explain orbits"}), None, None)
+        .await
+        .unwrap();
+    wait_for_turn_finished(&mut rx1).await;
+    let (_, mut rx2) = rt
+        .dispatch(
+            &id,
+            "ask",
+            json!({"message": "Now escape velocity"}),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let (_, outcome) = wait_for_turn_finished(&mut rx2).await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+
+    let mut seen = Vec::new();
+    while let Ok(ev) = rx2.agent_rx.try_recv() {
+        match ev.event {
+            AgentEvent::CompactionStarted { reason, .. } => {
+                seen.push(format!("started {reason:?}"))
+            }
+            AgentEvent::Compaction { reason, .. } => seen.push(format!("finished {reason:?}")),
+            AgentEvent::CompactionFailed { .. } => seen.push("failed".into()),
+            AgentEvent::Usage { context, .. } => {
+                let context = context.expect("usage carries the context");
+                assert_eq!(context.context_window, 150);
+                assert_eq!(context.compaction_threshold, 100);
+                seen.push(format!("usage {}", context.tokens));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        ["started Threshold", "finished Threshold", "usage 75"],
+        "the summary call is not a turn's model call"
+    );
 }

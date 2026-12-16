@@ -861,6 +861,19 @@ class Session:
         return await self._agent.client.inspect(self.instance_id)
 
     async def history(self, *, after_seq: int = 0, limit: int = 100) -> dict[str, Any]:
+        """Returns the session's stored history entries after a position.
+
+        A tool result's entry keeps the details its tool attached for user
+        interfaces in `entry["metadata"]["tool_details"]`; the model never
+        sees them.
+
+        Args:
+            after_seq: Return entries after this position.
+            limit: The most entries to return.
+
+        Returns:
+            `{"entries": [...], "latest_seq": int}`.
+        """
         return await self._agent.client.instance_history(
             self.instance_id, after_seq=after_seq, limit=limit
         )

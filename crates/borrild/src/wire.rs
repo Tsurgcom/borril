@@ -168,6 +168,16 @@ pub fn parse_protocol_version(v: &str) -> Result<(u32, u32), RpcError> {
     Ok((major, minor))
 }
 
+pub fn version_at_least(version: &str, floor: &str) -> bool {
+    match (
+        parse_protocol_version(version),
+        parse_protocol_version(floor),
+    ) {
+        (Ok(v), Ok(f)) => v >= f,
+        _ => false,
+    }
+}
+
 pub fn negotiate_protocol_version(
     requested: &str,
     min_version: Option<&str>,

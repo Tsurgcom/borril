@@ -195,6 +195,7 @@ fn finish(state: &mut InstanceState, call_id: &str, outcome: ToolExecutionOutcom
 
 fn ok(content: Value, trust: TrustLevel) -> ToolExecutionOutcome {
     ToolExecutionOutcome::Ok {
+        details: None,
         content,
         raw_byte_len: 10,
         profile_patch: None,
@@ -799,6 +800,7 @@ fn memory_writes_while_tainted_follow_the_mode() {
             &mut state,
             "l1",
             ToolExecutionOutcome::Ok {
+                details: None,
                 content: json!("noted"),
                 raw_byte_len: 5,
                 profile_patch: Some(ProfilePatch::Upsert {
@@ -1020,6 +1022,7 @@ fn a_memory_write_from_a_call_the_judge_approved_is_kept_while_tainted() {
         &mut state,
         "w1",
         ToolExecutionOutcome::Ok {
+            details: None,
             content: json!("saved"),
             raw_byte_len: 5,
             profile_patch: Some(ProfilePatch::Upsert {

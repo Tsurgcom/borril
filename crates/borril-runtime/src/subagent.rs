@@ -109,6 +109,7 @@ impl SubagentResult {
     pub fn to_tool_outcome(&self) -> ToolExecutionOutcome {
         let content = self.to_tool_json();
         ToolExecutionOutcome::Ok {
+            details: None,
             raw_byte_len: content.to_string().len(),
             content,
             profile_patch: None,
@@ -2441,6 +2442,7 @@ impl ChildLoop {
                         hooks: self.hooks.clone(),
                         telemetry: self.rt.telemetry.clone(),
                         events: None,
+                        context: None,
                         internal_tx: self.internal_tx.clone(),
                         speculative_reads: self.speculative_reads.clone(),
                         speculative_cancel: self.speculative_cancel.clone(),
@@ -2888,6 +2890,7 @@ impl SubagentToolHandler {
 fn tool_ok(content: Value, tainted: bool) -> ToolExecutionOutcome {
     let raw_byte_len = content.to_string().len();
     ToolExecutionOutcome::Ok {
+        details: None,
         content,
         raw_byte_len,
         profile_patch: None,

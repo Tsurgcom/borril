@@ -110,9 +110,146 @@ pub fn status_line(info: &Status, now_ms: u64) -> String {
     parts.join(" · ")
 }
 
+/// Running figures of the current turn for the busy line, fed from `Usage` events.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Meter {
+    /// What the turn's model calls cost so far, in US dollars.
+    pub turn_cost_usd: f64,
+    /// Context size after the latest model call.
+    pub context: Option<ContextUsage>,
+}
+
+impl Meter {
+    /// Starts counting a new turn's cost, keeping the last known context size.
+    pub fn start_turn(&mut self) {
+        self.turn_cost_usd = 0.0;
+    }
+
+    /// Adds one model call's cost and takes its context size, when it reports one.
+    pub fn record(&mut self, cost_usd: f64, context: Option<ContextUsage>) {
+        self.turn_cost_usd += cost_usd;
+        if context.is_some() {
+            self.context = context;
+        }
+    }
+
+    /// Renders the figures as `$0.0123 · ctx 12% of 200.0k`, against the context window.
+    pub fn summary(&self) -> String {
+        let mut parts = vec![dollars(self.turn_cost_usd)];
+        if let Some(context) = &self.context {
+            let window = context.context_window.max(1);
+            parts.push(format!(
+                "ctx {}% of {}",
+                u64::from(context.tokens) * 100 / u64::from(window),
+                tokens(u64::from(window))
+            ));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// A tool call shown in the live region while its arguments stream and while it runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveTool {
+    /// The call.
+    pub call_id: String,
+    /// The tool's name.
+    pub name: String,
+    /// The arguments' JSON text streamed so far, empty once the call has started.
+    pub args: String,
+    /// The latest progress message the running tool sent.
+    pub progress: Option<String>,
+}
+
+impl LiveTool {
+    const MAX_ARGS_CHARS: usize = 400;
+
+    /// Appends a streamed piece of the arguments, keeping only the tail.
+    pub fn push_args(&mut self, delta: &str) {
+        self.args.push_str(delta);
+        let chars = self.args.chars().count();
+        if chars > Self::MAX_ARGS_CHARS {
+            self.args = self
+                .args
+                .chars()
+                .skip(chars - Self::MAX_ARGS_CHARS)
+                .collect();
+        }
+    }
+
+    /// Renders the line, at most `width` characters, from already sanitized text.
+    pub fn line(&self, width: usize) -> String {
+        let body = match &self.progress {
+            Some(progress) => format!("⏺ {} · {progress}", self.name),
+            None if self.args.is_empty() => format!("⏺ {} …", self.name),
+            None => format!("⏺ {} ‹{}", self.name, self.args),
+        };
+        let chars = body.chars().count();
+        if chars <= width {
+            return body;
+        }
+        match &self.progress {
+            Some(_) => {
+                let mut out: String = body.chars().take(width.saturating_sub(1)).collect();
+                out.push('…');
+                out
+            }
+            None => {
+                let head = format!("⏺ {} ‹…", self.name);
+                let keep = width.saturating_sub(head.chars().count());
+                let tail: String = self
+                    .args
+                    .chars()
+                    .skip(self.args.chars().count().saturating_sub(keep))
+                    .collect();
+                format!("{head}{tail}")
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meter_sums_turn_cost_and_keeps_context() {
+        let mut meter = Meter::default();
+        assert_eq!(meter.summary(), "$0.0000");
+        let context = ContextUsage {
+            tokens: 50_000,
+            compaction_threshold: 150_000,
+            context_window: 200_000,
+        };
+        meter.record(0.01, Some(context));
+        meter.record(0.0025, None);
+        assert_eq!(meter.summary(), "$0.0125 · ctx 25% of 200.0k");
+        meter.start_turn();
+        assert_eq!(meter.summary(), "$0.0000 · ctx 25% of 200.0k");
+    }
+
+    #[test]
+    fn live_tool_shows_the_tail_of_streaming_args_then_progress() {
+        let mut tool = LiveTool {
+            call_id: "c1".into(),
+            name: "write_file".into(),
+            ..LiveTool::default()
+        };
+        assert_eq!(tool.line(80), "⏺ write_file …");
+        tool.push_args("{\"path\":\"a.rs\",");
+        tool.push_args("\"text\":\"fn main() {}\"}");
+        assert_eq!(
+            tool.line(80),
+            "⏺ write_file ‹{\"path\":\"a.rs\",\"text\":\"fn main() {}\"}"
+        );
+        assert_eq!(tool.line(24), "⏺ write_file ‹…in() {}\"}");
+        tool.push_args(&"x".repeat(1_000));
+        assert_eq!(tool.args.chars().count(), 400);
+        tool.args.clear();
+        tool.progress = Some("compiling 3/10".into());
+        assert_eq!(tool.line(80), "⏺ write_file · compiling 3/10");
+        assert_eq!(tool.line(16), "⏺ write_file · …");
+    }
 
     #[test]
     fn formats_numbers_compactly() {

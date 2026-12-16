@@ -5,7 +5,7 @@ use crate::tools::ToolHandler;
 use async_trait::async_trait;
 use borril_kernel::{
     ConcurrencyClass, InstanceId, PendingInteraction, ProfilePatch, RuleSubject, ScopedRule,
-    ToolExecutionOutcome, ToolSpec, TrustLevel,
+    ToolDetail, ToolExecutionOutcome, ToolSpec, TrustLevel,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -115,14 +115,24 @@ impl ToolCx {
     }
 }
 
+/// What a tool returns: the content the model reads, and display details it never sees.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolOutput {
+    /// The result the model reads.
     pub content: Value,
+    /// Display data for user interfaces, or `null` for none. It travels on
+    /// [`AgentEvent::ToolCallFinished`](crate::AgentEvent::ToolCallFinished) and the wire's
+    /// `tool.finished`, and is kept in the history entry's metadata, but is never sent to the
+    /// model. Prefer the [`ToolDetail`] vocabulary; details over
+    /// [`MAX_TOOL_DETAILS_BYTES`](borril_kernel::MAX_TOOL_DETAILS_BYTES) are stored as an
+    /// artifact and replaced by a [`ToolDetail::Truncated`] that names it.
     pub details: Value,
+    /// A change to the session's core profile that the call asks for.
     pub profile_patch: Option<ProfilePatch>,
 }
 
 impl ToolOutput {
+    /// Returns an output whose content is `text`.
     pub fn text(text: impl Into<String>) -> Self {
         Self {
             content: Value::String(text.into()),
@@ -131,6 +141,7 @@ impl ToolOutput {
         }
     }
 
+    /// Returns an output whose content is `content`.
     pub fn json(content: Value) -> Self {
         Self {
             content,
@@ -139,11 +150,40 @@ impl ToolOutput {
         }
     }
 
+    /// Replaces the display details with any JSON value.
     pub fn with_details(mut self, details: Value) -> Self {
         self.details = details;
         self
     }
 
+    /// Adds one detail from the shared vocabulary. A second detail turns the details into an
+    /// array.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::{ToolDetail, ToolOutput};
+    ///
+    /// let out = ToolOutput::text("Edited src/main.rs").with_detail(ToolDetail::Diff {
+    ///     path: "src/main.rs".into(),
+    ///     diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
+    /// });
+    /// assert_eq!(out.details["type"], "diff");
+    /// ```
+    pub fn with_detail(mut self, detail: ToolDetail) -> Self {
+        let detail = detail.to_value();
+        self.details = match std::mem::take(&mut self.details) {
+            Value::Null => detail,
+            Value::Array(mut items) => {
+                items.push(detail);
+                Value::Array(items)
+            }
+            other => Value::Array(vec![other, detail]),
+        };
+        self
+    }
+
+    /// Asks for a change to the session's core profile.
     pub fn with_profile_patch(mut self, patch: ProfilePatch) -> Self {
         self.profile_patch = Some(patch);
         self
@@ -583,6 +623,7 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
                     .map(|s| s.len())
                     .unwrap_or(0);
                 ToolExecutionOutcome::Ok {
+                    details: (!out.details.is_null()).then_some(out.details),
                     content: out.content,
                     raw_byte_len,
                     profile_patch: out.profile_patch,

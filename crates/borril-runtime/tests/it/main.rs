@@ -1,4 +1,5 @@
 mod busy_messages;
+mod client_events;
 mod commands;
 mod disk_writes;
 mod durable_subagents;

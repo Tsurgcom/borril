@@ -836,6 +836,8 @@ enum HostToolReply {
         content: Value,
         #[serde(default)]
         profile_patch: Option<ProfilePatch>,
+        #[serde(default)]
+        details: Option<Value>,
     },
     Error {
         message: String,
@@ -1027,11 +1029,13 @@ fn parse_tool_reply_opt(val: Value) -> Result<ToolExecutionOutcome, serde_json::
         HostToolReply::Ok {
             content,
             profile_patch,
+            details,
         } => {
             let raw_byte_len = serde_json::to_string(&content)
                 .map(|s| s.len())
                 .unwrap_or(0);
             Ok(ToolExecutionOutcome::Ok {
+                details,
                 content,
                 raw_byte_len,
                 profile_patch,

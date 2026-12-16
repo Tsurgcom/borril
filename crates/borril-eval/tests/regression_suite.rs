@@ -504,6 +504,7 @@ async fn run_case_05_pos_artifact_spill_and_read_artifact_tool() -> CaseReport {
             |_ctx, _args, _approved| {
                 let padding = "x".repeat(4000);
                 ToolExecutionOutcome::Ok {
+                    details: None,
                     content: json!({
                         "payload": format!("token=sk-super-secret-token-999 {padding}")
                     }),
@@ -2070,6 +2071,7 @@ async fn run_case_24_pos_hooks_provider_overrides_and_before_after_tool() -> Cas
                     }
                     let raw_byte_len = content.to_string().len();
                     ToolExecutionOutcome::Ok {
+                        details: None,
                         content,
                         raw_byte_len,
                         profile_patch,
@@ -2113,6 +2115,7 @@ async fn run_case_24_pos_hooks_provider_overrides_and_before_after_tool() -> Cas
                 let content = json!({"echoed": args});
                 let raw_byte_len = content.to_string().len();
                 ToolExecutionOutcome::Ok {
+                    details: None,
                     content,
                     raw_byte_len,
                     profile_patch: None,

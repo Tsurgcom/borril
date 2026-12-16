@@ -3,7 +3,7 @@ use crate::history;
 use crate::identity::Who;
 use crate::sanitize::{clean, clean_line, truncate};
 use crate::screen::{Line, Live, Screen, Tone};
-use crate::status::{Status, status_line};
+use crate::status::{LiveTool, Meter, Status, status_line};
 use borril_kernel::{PendingInteraction, ResumeDecision, RuleScope, TurnOutcome};
 use borril_runtime::{
     AgentEvent, BorrilRuntime, CommandInfo, CommandKind, CommandOutcome, RuntimeError, Session,
@@ -264,6 +264,8 @@ struct Ui<W: Write> {
     partial: Option<(Tone, String)>,
     streamed_items: HashMap<String, bool>,
     activity: String,
+    meter: Meter,
+    live_tool: Option<LiveTool>,
     jobs: mpsc::UnboundedSender<Job>,
     last_interrupt: Option<Instant>,
     exit: bool,
@@ -379,6 +381,12 @@ impl<W: Write> Ui<W> {
             );
             if queued > 0 {
                 text.push_str(&format!(" · {queued} queued"));
+            }
+            text.push_str(&format!(" · {}", self.meter.summary()));
+            if let Some(tool) = &self.live_tool
+                && self.opts.tools
+            {
+                above.push(Line::new(tool.line(160), Tone::Tool));
             }
             above.push(Line::new(text, Tone::Dim));
         }
@@ -836,7 +844,54 @@ impl<W: Write> Ui<W> {
 
     async fn render(&mut self, event: AgentEvent) {
         match event {
-            AgentEvent::TurnStarted { .. } => self.activity = "thinking".into(),
+            AgentEvent::TurnStarted { .. } => {
+                self.activity = "thinking".into();
+                self.meter.start_turn();
+            }
+            AgentEvent::ToolCallArgsDelta {
+                call_id,
+                tool_name,
+                delta,
+                ..
+            } => {
+                if self.live_tool.as_ref().is_none_or(|t| t.call_id != call_id) {
+                    self.live_tool = Some(LiveTool {
+                        call_id,
+                        name: clean_line(&tool_name),
+                        ..LiveTool::default()
+                    });
+                }
+                if let Some(tool) = self.live_tool.as_mut() {
+                    tool.push_args(&clean_line(&delta));
+                }
+                self.activity = format!("writing {}", clean_line(&tool_name));
+            }
+            AgentEvent::ToolCallProgress {
+                call_id, progress, ..
+            } => {
+                if let Some(tool) = self.live_tool.as_mut()
+                    && tool.call_id == call_id
+                {
+                    let text = progress
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| compact_json(&progress.data));
+                    tool.progress = Some(truncate(&clean_line(&text), 120));
+                }
+            }
+            AgentEvent::Usage {
+                cost_usd, context, ..
+            } => self.meter.record(cost_usd, context),
+            AgentEvent::CompactionStarted { .. } => {
+                self.activity = "compacting the history".into();
+            }
+            AgentEvent::CompactionFailed { detail, .. } => {
+                self.flush_partial();
+                self.say(
+                    format!("⟲ compaction failed: {}", clean_line(&detail)),
+                    Tone::Dim,
+                );
+            }
             AgentEvent::MessageStart { item_id, .. } => {
                 self.flush_partial();
                 self.streamed_items.insert(item_id, false);
@@ -859,9 +914,17 @@ impl<W: Write> Ui<W> {
                 }
             }
             AgentEvent::ToolCallStarted {
-                tool_name, args, ..
+                call_id,
+                tool_name,
+                args,
+                ..
             } => {
                 self.flush_partial();
+                self.live_tool = Some(LiveTool {
+                    call_id,
+                    name: clean_line(&tool_name),
+                    ..LiveTool::default()
+                });
                 self.activity = format!("running {}", clean_line(&tool_name));
                 if self.opts.tools {
                     self.say(
@@ -878,8 +941,18 @@ impl<W: Write> Ui<W> {
                 }
             }
             AgentEvent::ToolCallFinished {
-                result, is_error, ..
+                call_id,
+                result,
+                is_error,
+                ..
             } => {
+                if self
+                    .live_tool
+                    .as_ref()
+                    .is_some_and(|t| t.call_id == call_id)
+                {
+                    self.live_tool = None;
+                }
                 self.activity = "thinking".into();
                 if self.opts.tools {
                     let text = truncate(&clean_line(&compact_json(&result)), 160);
@@ -916,6 +989,7 @@ impl<W: Write> Ui<W> {
             }
             AgentEvent::StreamReset { reason, .. } => {
                 self.partial = None;
+                self.live_tool = None;
                 self.say(
                     format!("↻ the reply restarted: {}", clean_line(&reason)),
                     Tone::Dim,
@@ -948,6 +1022,7 @@ impl<W: Write> Ui<W> {
             }
             AgentEvent::TurnFinished { outcome, .. } => {
                 self.flush_partial();
+                self.live_tool = None;
                 match outcome {
                     TurnOutcome::Failed { code, detail, .. } => {
                         self.say(format!("✗ {code:?}: {}", clean_line(&detail)), Tone::Error)
@@ -970,7 +1045,6 @@ impl<W: Write> Ui<W> {
                 format!("↷ redid {} turn(s)", report.turn_ids.len()),
                 Tone::Dim,
             ),
-            AgentEvent::ToolCallProgress { .. } | AgentEvent::Usage { .. } => {}
         }
     }
 
@@ -1098,6 +1172,8 @@ pub async fn run<W: Write>(
         partial: None,
         streamed_items: HashMap::new(),
         activity: String::new(),
+        meter: Meter::default(),
+        live_tool: None,
         jobs: jobs_tx,
         last_interrupt: None,
         exit: false,

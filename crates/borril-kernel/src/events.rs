@@ -47,6 +47,9 @@ pub enum ToolExecutionOutcome {
         profile_patch: Option<ProfilePatch>,
         #[serde(default = "trusted")]
         trust: TrustLevel,
+        /// Display data for user interfaces, never sent to the model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
     },
     Error {
         message: String,
@@ -118,6 +121,9 @@ pub enum HostEvent {
         call_id: String,
         tool_name: String,
         is_error: bool,
+        /// The call's display details, capped; never sent to the model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
     },
     ToolSettled {
         turn_id: String,

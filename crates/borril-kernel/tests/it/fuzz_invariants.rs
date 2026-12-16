@@ -417,6 +417,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                     let cid = cids[rng.range(cids.len())].clone();
                     let outcome = match rng.range(4) {
                         0 | 1 => ToolExecutionOutcome::Ok {
+                            details: None,
                             content: json!({"ok": rng.range(2)}),
                             raw_byte_len: 12,
                             profile_patch: Some(ProfilePatch::Upsert {

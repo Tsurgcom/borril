@@ -306,6 +306,7 @@ impl ToolHandler for BorrilToolSearchHandler {
         let out = self.search(query, limit);
         let raw_byte_len = out.to_string().len();
         ToolExecutionOutcome::Ok {
+            details: None,
             content: out,
             raw_byte_len,
             profile_patch: None,
@@ -609,6 +610,7 @@ impl ToolHandler for BorrilReadArtifactHandler {
                 });
                 let raw_byte_len = out.to_string().len();
                 ToolExecutionOutcome::Ok {
+                    details: None,
                     content: out,
                     raw_byte_len,
                     profile_patch: None,
@@ -694,6 +696,7 @@ impl ToolHandler for BorrilLoadSkillHandler {
         }
         let raw_byte_len = out.to_string().len();
         ToolExecutionOutcome::Ok {
+            details: None,
             content: out,
             raw_byte_len,
             profile_patch: None,
@@ -755,6 +758,7 @@ impl ToolHandler for BorrilVaultRecallHandler {
                 let out = json!({ "entries": entries, "count": entries.len() });
                 let raw_byte_len = out.to_string().len();
                 ToolExecutionOutcome::Ok {
+                    details: None,
                     content: out,
                     raw_byte_len,
                     profile_patch: None,
@@ -902,6 +906,45 @@ impl OutputHygiene {
             }
         };
         (preview, byte_len)
+    }
+
+    pub async fn sanitize_details(
+        &self,
+        store: &dyn BorrilStore,
+        ctx: &ActorContext,
+        details: Option<Value>,
+        now_ms: u64,
+    ) -> Option<Value> {
+        let details = details.filter(|d| !d.is_null())?;
+        let redacted = self.redact_str(&serde_json::to_string(&self.redact_value(details)).ok()?);
+        let byte_len = redacted.len();
+        if byte_len <= borril_kernel::MAX_TOOL_DETAILS_BYTES {
+            return Some(serde_json::from_str(&redacted).unwrap_or(Value::String(redacted)));
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(redacted.as_bytes());
+        let artifact_id = format!("art_{}", Uuid::new_v4().simple());
+        let stored = store
+            .store_turn_artifact(&ArtifactRecord {
+                artifact_id: artifact_id.clone(),
+                instance_id: ctx.instance_id.canonical(),
+                turn_id: ctx.turn_id.clone(),
+                bookmark_key: None,
+                content_type: "application/json".into(),
+                byte_len,
+                sha256: format!("{:x}", hasher.finalize()),
+                content: redacted,
+                created_at_ms: now_ms,
+            })
+            .await
+            .unwrap_or(false);
+        Some(
+            borril_kernel::ToolDetail::Truncated {
+                original_bytes: byte_len as u64,
+                artifact_id: stored.then_some(artifact_id),
+            }
+            .to_value(),
+        )
     }
 }
 
@@ -1221,9 +1264,11 @@ fn keep_untrusted(
                 content,
                 raw_byte_len,
                 profile_patch,
+                details,
                 ..
             },
         ) => ToolExecutionOutcome::Ok {
+            details,
             content,
             raw_byte_len,
             profile_patch,
@@ -1413,12 +1458,17 @@ async fn run_single_tool_call(
             content,
             profile_patch,
             trust,
+            details,
             ..
         } => {
             let (clean_val, byte_len) = hygiene
                 .sanitize_and_maybe_spill(store.as_ref(), &call_ctx, &call.call_id, content, now_ms)
                 .await;
+            let details = hygiene
+                .sanitize_details(store.as_ref(), &call_ctx, details, now_ms)
+                .await;
             ToolExecutionOutcome::Ok {
+                details,
                 content: clean_val,
                 raw_byte_len: byte_len,
                 profile_patch,
@@ -1471,6 +1521,12 @@ async fn finish_tool_telemetry(
     outcome: &ToolExecutionOutcome,
 ) {
     let duration_ms = started.elapsed().as_millis() as u64;
+    let details = match outcome {
+        ToolExecutionOutcome::Ok { details, .. } => {
+            borril_kernel::cap_tool_details(details.clone())
+        }
+        _ => None,
+    };
     let (is_error, error_message, result_val) = match outcome {
         ToolExecutionOutcome::Ok { content, .. } => (false, None, content.clone()),
         ToolExecutionOutcome::Error { message } => {
@@ -1497,6 +1553,7 @@ async fn finish_tool_telemetry(
             result: result_val,
             is_error,
             duration_ms,
+            details,
         });
     }
 
@@ -1611,6 +1668,7 @@ mod tests {
 
     fn ok(content: &str, trust: TrustLevel) -> ToolExecutionOutcome {
         ToolExecutionOutcome::Ok {
+            details: None,
             content: json!(content),
             raw_byte_len: content.len(),
             profile_patch: None,

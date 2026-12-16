@@ -46,6 +46,10 @@ pub struct EntryMetadata {
     /// looks like a notice never moves a turn's limits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget_notice: Option<BudgetNotice>,
+    /// Display details of the tool result this entry records. They are never projected to
+    /// the model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_details: Option<Value>,
 }
 
 /// A notice Borril adds to a turn as it nears or reaches a limit.

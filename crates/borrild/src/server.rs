@@ -21,12 +21,12 @@ use borril_runtime::skills::{
     Resources, SkillResources, add_resource_hint, skill_resources_from_text,
 };
 use borril_runtime::{
-    BorrilRuntime, Command, CommandKind, CommandSet, EventSubscription, InstanceListQuery,
-    MetricsQuery, NewSchedule, ParsedInput, Permission, PermissionMode, Plugin, PluginRegistrar,
-    ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, PromptSettings, RuntimeError,
-    SequencedHostEvent, StoreError, SubagentResult, TextDeltaEvent, ToolHandler, TraceQuery,
-    VaultEntry, canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
-    subagent_tool_specs,
+    AgentEvent, BorrilRuntime, Command, CommandKind, CommandSet, EventSubscription,
+    InstanceListQuery, MetricsQuery, NewSchedule, ParsedInput, Permission, PermissionMode, Plugin,
+    PluginRegistrar, ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, PromptSettings,
+    RuntimeError, SequencedAgentEvent, SequencedHostEvent, StoreError, SubagentResult,
+    TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry, canonical_timezone, is_proactive_turn,
+    is_scheduled_turn, scheduling_tool_specs, subagent_tool_specs,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -319,6 +319,13 @@ pub enum FanoutEvent {
         instance_id: String,
         turn_id: String,
         event: HostEvent,
+        stream_seq: u64,
+        event_seq: u64,
+    },
+    Agent {
+        instance_id: String,
+        turn_id: String,
+        event: AgentEvent,
         stream_seq: u64,
         event_seq: u64,
     },
@@ -1138,11 +1145,14 @@ async fn handle_hello(
     session
         .ordered_requests
         .store(p.capabilities.ordered_requests, Ordering::Release);
-    if !p.capabilities.opt_out_notifications.is_empty() {
-        let set: HashSet<String> = p.capabilities.opt_out_notifications.into_iter().collect();
+    let mut opt_out: HashSet<String> = p.capabilities.opt_out_notifications.into_iter().collect();
+    if !crate::wire::version_at_least(&negotiated, "0.7") {
+        opt_out.extend(NOTIFICATIONS_SINCE_0_7.iter().map(|m| m.to_string()));
+    }
+    if !opt_out.is_empty() {
         state
             .hub
-            .set_opt_out_notifications(session.conn_id, set)
+            .set_opt_out_notifications(session.conn_id, opt_out)
             .await;
     }
     session.hello_done.store(true, Ordering::Release);
@@ -4334,16 +4344,46 @@ async fn handle_vault_record_citation(
 enum RawStreamItem {
     Delta(TextDeltaEvent),
     Host(SequencedHostEvent),
+    Agent(SequencedAgentEvent),
     DeltaLagged(u64),
     HostLagged(u64),
+    AgentLagged(u64),
     Closed,
 }
 
 struct LagAwareReader {
     host_rx: broadcast::Receiver<SequencedHostEvent>,
     delta_rx: broadcast::Receiver<TextDeltaEvent>,
+    agent_rx: broadcast::Receiver<SequencedAgentEvent>,
     buffered_host: Option<SequencedHostEvent>,
     buffered_delta: Option<TextDeltaEvent>,
+    buffered_agent: Option<SequencedAgentEvent>,
+    host_closed: bool,
+    delta_closed: bool,
+    agent_closed: bool,
+}
+
+enum Arrival<T> {
+    Item(T),
+    Lagged(u64),
+    Closed,
+}
+
+fn arrival<T: Clone>(res: Result<T, broadcast::error::RecvError>) -> Arrival<T> {
+    match res {
+        Ok(item) => Arrival::Item(item),
+        Err(broadcast::error::RecvError::Lagged(skipped)) => Arrival::Lagged(skipped),
+        Err(broadcast::error::RecvError::Closed) => Arrival::Closed,
+    }
+}
+
+fn try_arrival<T: Clone>(rx: &mut broadcast::Receiver<T>) -> Option<Arrival<T>> {
+    match rx.try_recv() {
+        Ok(item) => Some(Arrival::Item(item)),
+        Err(broadcast::error::TryRecvError::Lagged(skipped)) => Some(Arrival::Lagged(skipped)),
+        Err(broadcast::error::TryRecvError::Closed) => Some(Arrival::Closed),
+        Err(broadcast::error::TryRecvError::Empty) => None,
+    }
 }
 
 impl LagAwareReader {
@@ -4351,79 +4391,122 @@ impl LagAwareReader {
         Self {
             host_rx: sub.host_rx,
             delta_rx: sub.delta_rx,
+            agent_rx: sub.agent_rx,
             buffered_host: None,
             buffered_delta: None,
+            buffered_agent: None,
+            host_closed: false,
+            delta_closed: false,
+            agent_closed: false,
         }
+    }
+
+    fn accept_delta(&mut self, a: Arrival<TextDeltaEvent>) -> Option<RawStreamItem> {
+        match a {
+            Arrival::Item(d) => self.buffered_delta = Some(d),
+            Arrival::Lagged(skipped) => return Some(RawStreamItem::DeltaLagged(skipped)),
+            Arrival::Closed => self.delta_closed = true,
+        }
+        None
+    }
+
+    fn accept_host(&mut self, a: Arrival<SequencedHostEvent>) -> Option<RawStreamItem> {
+        match a {
+            Arrival::Item(h) => self.buffered_host = Some(h),
+            Arrival::Lagged(skipped) => return Some(RawStreamItem::HostLagged(skipped)),
+            Arrival::Closed => self.host_closed = true,
+        }
+        None
+    }
+
+    fn accept_agent(&mut self, a: Arrival<SequencedAgentEvent>) -> Option<RawStreamItem> {
+        match a {
+            Arrival::Item(e) => self.buffered_agent = Some(e),
+            Arrival::Lagged(skipped) => return Some(RawStreamItem::AgentLagged(skipped)),
+            Arrival::Closed => self.agent_closed = true,
+        }
+        None
+    }
+
+    fn pop_earliest(&mut self) -> Option<RawStreamItem> {
+        let delta = self.buffered_delta.as_ref().map(|d| d.seq);
+        let host = self.buffered_host.as_ref().map(|h| h.seq);
+        let agent = self.buffered_agent.as_ref().map(|e| e.seq);
+        let earliest = [delta, host, agent].into_iter().flatten().min()?;
+        if delta == Some(earliest) {
+            return self.buffered_delta.take().map(RawStreamItem::Delta);
+        }
+        if host == Some(earliest) {
+            return self.buffered_host.take().map(RawStreamItem::Host);
+        }
+        self.buffered_agent.take().map(RawStreamItem::Agent)
     }
 
     async fn recv(&mut self) -> RawStreamItem {
         loop {
-            if let Some(pending) = self.buffered_host.take() {
-                if let Some(d) = self.buffered_delta.take() {
-                    if d.seq < pending.seq {
-                        self.buffered_host = Some(pending);
-                        return RawStreamItem::Delta(d);
-                    } else {
-                        self.buffered_delta = Some(d);
-                        return RawStreamItem::Host(pending);
-                    }
-                }
-                match self.delta_rx.try_recv() {
-                    Ok(d) if d.seq < pending.seq => {
-                        self.buffered_host = Some(pending);
-                        return RawStreamItem::Delta(d);
-                    }
-                    Ok(d) => {
-                        self.buffered_delta = Some(d);
-                        return RawStreamItem::Host(pending);
-                    }
-                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                        self.buffered_host = Some(pending);
-                        return RawStreamItem::DeltaLagged(skipped);
-                    }
-                    Err(_) => {
-                        return RawStreamItem::Host(pending);
-                    }
-                }
+            if self.buffered_delta.is_none()
+                && !self.delta_closed
+                && let Some(a) = try_arrival(&mut self.delta_rx)
+                && let Some(item) = self.accept_delta(a)
+            {
+                return item;
             }
-
-            if let Some(d) = self.buffered_delta.take() {
-                return RawStreamItem::Delta(d);
+            if self.buffered_host.is_none()
+                && !self.host_closed
+                && let Some(a) = try_arrival(&mut self.host_rx)
+                && let Some(item) = self.accept_host(a)
+            {
+                return item;
             }
-
-            tokio::select! {
+            if self.buffered_agent.is_none()
+                && !self.agent_closed
+                && let Some(a) = try_arrival(&mut self.agent_rx)
+                && let Some(item) = self.accept_agent(a)
+            {
+                return item;
+            }
+            if let Some(item) = self.pop_earliest() {
+                return item;
+            }
+            if self.host_closed && self.delta_closed && self.agent_closed {
+                return RawStreamItem::Closed;
+            }
+            let lagged = tokio::select! {
                 biased;
-                res = self.delta_rx.recv() => match res {
-                    Ok(d) => return RawStreamItem::Delta(d),
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        return RawStreamItem::DeltaLagged(skipped);
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        match self.host_rx.recv().await {
-                            Ok(h) => return RawStreamItem::Host(h),
-                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                return RawStreamItem::HostLagged(skipped);
-                            }
-                            Err(broadcast::error::RecvError::Closed) => {
-                                return RawStreamItem::Closed;
-                            }
-                        }
-                    }
-                },
-                res = self.host_rx.recv() => match res {
-                    Ok(h) => {
-                        self.buffered_host = Some(h);
-                    }
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        return RawStreamItem::HostLagged(skipped);
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        return RawStreamItem::Closed;
-                    }
+                res = self.delta_rx.recv(), if !self.delta_closed => {
+                    let a = arrival(res);
+                    self.accept_delta(a)
                 }
+                res = self.host_rx.recv(), if !self.host_closed => {
+                    let a = arrival(res);
+                    self.accept_host(a)
+                }
+                res = self.agent_rx.recv(), if !self.agent_closed => {
+                    let a = arrival(res);
+                    self.accept_agent(a)
+                }
+            };
+            if let Some(item) = lagged {
+                return item;
             }
         }
     }
+}
+
+fn is_wire_agent_event(event: &SequencedAgentEvent) -> bool {
+    if event.from_host_event {
+        return false;
+    }
+    matches!(
+        event.event,
+        AgentEvent::ToolCallArgsDelta { .. }
+            | AgentEvent::ToolCallProgress { .. }
+            | AgentEvent::Usage { .. }
+            | AgentEvent::Retrying { .. }
+            | AgentEvent::CompactionStarted { .. }
+            | AgentEvent::Compaction { .. }
+            | AgentEvent::CompactionFailed { .. }
+    )
 }
 
 fn spawn_turn_pump(
@@ -4500,6 +4583,34 @@ fn spawn_turn_pump(
                     if is_terminal {
                         break;
                     }
+                }
+                RawStreamItem::Agent(e) => {
+                    if !is_wire_agent_event(&e) {
+                        continue;
+                    }
+                    let turn_id = e.event.turn_id().unwrap_or_default().to_string();
+                    if let Some(ref want) = filter_turn_id
+                        && !turn_id.is_empty()
+                        && *want != turn_id
+                    {
+                        continue;
+                    }
+                    let _ = tx.send(FanoutEvent::Agent {
+                        instance_id: instance_id.clone(),
+                        turn_id,
+                        event: e.event,
+                        stream_seq: e.seq,
+                        event_seq: durable_seq,
+                    });
+                }
+                RawStreamItem::AgentLagged(skipped) => {
+                    let _ = tx.send(FanoutEvent::Gap {
+                        instance_id: instance_id.clone(),
+                        turn_id: filter_turn_id.clone(),
+                        kind: "events",
+                        skipped,
+                        event_seq: durable_seq,
+                    });
                 }
                 RawStreamItem::DeltaLagged(skipped) => {
                     let _ = tx.send(FanoutEvent::Gap {
@@ -4896,6 +5007,47 @@ async fn forward_fanout_to_peer(
                     }
                 }
             }
+            Ok(FanoutEvent::Agent {
+                instance_id: ev_inst,
+                turn_id,
+                event,
+                stream_seq,
+                event_seq,
+            }) => {
+                if let Some(ref want) = filter_turn_id
+                    && !turn_id.is_empty()
+                    && *want != turn_id
+                {
+                    continue;
+                }
+                if !explicit_subscription {
+                    last_durable_seq = last_durable_seq.max(event_seq);
+                }
+                let Some((method, payload, delivery)) = format_agent_event(
+                    &ev_inst,
+                    event,
+                    last_durable_seq,
+                    stream_seq,
+                    state.runtime.pricing(),
+                ) else {
+                    continue;
+                };
+                match delivery {
+                    AgentDelivery::Reliable => peer.reliable(&state, method, payload).await,
+                    AgentDelivery::Delta if !subscribe_deltas => {}
+                    AgentDelivery::Delta | AgentDelivery::Ephemeral => {
+                        match peer.ephemeral(&state, method, payload).await {
+                            EphemeralSendStatus::Sent => {}
+                            EphemeralSendStatus::Dropped => {
+                                if delivery == AgentDelivery::Delta {
+                                    dropped_deltas = dropped_deltas.saturating_add(1);
+                                }
+                            }
+                            EphemeralSendStatus::Closed => break,
+                        }
+                    }
+                }
+            }
             Ok(FanoutEvent::Gap {
                 instance_id: ev_inst,
                 turn_id,
@@ -5136,6 +5288,163 @@ impl OutboxReplay<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentDelivery {
+    Delta,
+    Ephemeral,
+    Reliable,
+}
+
+fn compaction_reason_label(reason: borril_kernel::CompactionReason) -> &'static str {
+    match reason {
+        borril_kernel::CompactionReason::Threshold => "threshold",
+        borril_kernel::CompactionReason::Overflow => "overflow",
+        borril_kernel::CompactionReason::Background => "background",
+        borril_kernel::CompactionReason::Idle => "idle",
+        borril_kernel::CompactionReason::Manual => "manual",
+    }
+}
+
+fn format_agent_event(
+    instance_id: &str,
+    event: AgentEvent,
+    event_seq: u64,
+    stream_seq: u64,
+    pricing: &borril_providers::PricingRegistry,
+) -> Option<(&'static str, Value, AgentDelivery)> {
+    let (method, mut payload, delivery) = match event {
+        AgentEvent::ToolCallArgsDelta {
+            turn_id,
+            call_id,
+            tool_name,
+            index,
+            stream_gen,
+            delta,
+        } => (
+            "tool.args_delta",
+            json!({
+                "turn_id": turn_id,
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "index": index,
+                "stream_gen": stream_gen,
+                "args_delta": delta,
+            }),
+            AgentDelivery::Delta,
+        ),
+        AgentEvent::ToolCallProgress {
+            turn_id,
+            call_id,
+            tool_name,
+            progress,
+            ..
+        } => (
+            "tool.progress",
+            json!({
+                "turn_id": turn_id,
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "message": progress.message,
+                "data": progress.data,
+            }),
+            AgentDelivery::Ephemeral,
+        ),
+        AgentEvent::Usage {
+            turn_id,
+            step_index,
+            provider,
+            model,
+            usage,
+            turn_spend,
+            context,
+            ..
+        } => {
+            let cost = pricing.calculate(&provider, &model, &usage);
+            let mut payload = json!({
+                "turn_id": turn_id,
+                "step_index": step_index,
+                "provider": provider,
+                "model": model,
+                "usage": usage,
+                "cost": cost,
+                "turn_spend": turn_spend,
+            });
+            if let Some(context) = context {
+                payload["context"] = json!(context);
+            }
+            ("model.usage", payload, AgentDelivery::Reliable)
+        }
+        AgentEvent::Retrying {
+            turn_id,
+            attempt,
+            delay_ms,
+            reason,
+        } => (
+            "turn.retrying",
+            json!({
+                "turn_id": turn_id,
+                "attempt": attempt,
+                "delay_ms": delay_ms,
+                "reason": reason,
+            }),
+            AgentDelivery::Reliable,
+        ),
+        AgentEvent::CompactionStarted { turn_id, reason } => (
+            "compaction.started",
+            json!({
+                "turn_id": turn_id,
+                "reason": compaction_reason_label(reason),
+            }),
+            AgentDelivery::Reliable,
+        ),
+        AgentEvent::Compaction {
+            turn_id,
+            reason,
+            new_checkpoint_seq,
+            degraded,
+            summary_chars,
+        } => (
+            "compaction.finished",
+            json!({
+                "turn_id": turn_id,
+                "reason": compaction_reason_label(reason),
+                "new_checkpoint_seq": new_checkpoint_seq,
+                "degraded": degraded,
+                "summary_chars": summary_chars,
+            }),
+            AgentDelivery::Reliable,
+        ),
+        AgentEvent::CompactionFailed {
+            turn_id,
+            reason,
+            detail,
+        } => (
+            "compaction.failed",
+            json!({
+                "turn_id": turn_id,
+                "reason": compaction_reason_label(reason),
+                "detail": detail,
+            }),
+            AgentDelivery::Reliable,
+        ),
+        _ => return None,
+    };
+    payload["instance_id"] = json!(instance_id);
+    payload["event_seq"] = json!(event_seq);
+    payload["stream_seq"] = json!(stream_seq);
+    Some((method, payload, delivery))
+}
+
+const NOTIFICATIONS_SINCE_0_7: &[&str] = &[
+    "tool.args_delta",
+    "tool.progress",
+    "model.usage",
+    "turn.retrying",
+    "compaction.started",
+    "compaction.finished",
+    "compaction.failed",
+];
+
 fn host_event_turn_id(ev: &HostEvent) -> &str {
     match ev {
         HostEvent::TurnStarted { turn_id, .. }
@@ -5323,9 +5632,9 @@ fn format_host_event_fields(
             call_id,
             tool_name,
             is_error,
-        } => (
-            "tool.finished",
-            json!({
+            details,
+        } => {
+            let mut payload = json!({
                 "instance_id": instance_id,
                 "turn_id": turn_id,
                 "call_id": call_id,
@@ -5334,8 +5643,12 @@ fn format_host_event_fields(
                 "is_error": is_error,
                 "event_seq": event_seq,
                 "stream_seq": stream_seq,
-            }),
-        ),
+            });
+            if let Some(details) = details {
+                payload["details"] = details;
+            }
+            ("tool.finished", payload)
+        }
         HostEvent::SubagentProgress {
             turn_id,
             subagent_id,

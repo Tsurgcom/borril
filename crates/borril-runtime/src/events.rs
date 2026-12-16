@@ -1,3 +1,4 @@
+use borril_kernel::state::ContextUsage;
 use borril_kernel::{
     CompactionReason, HeadMoveReport, HostEvent, JudgeDecision, PendingInteraction, TokenUsage,
     TurnOutcome,
@@ -72,6 +73,23 @@ pub enum AgentEvent {
         stream_gen: u64,
         delta: String,
     },
+    /// A piece of a tool call's arguments as the model generates them.
+    ///
+    /// Display data only: deltas are not redacted, may stop short when the stream resets, and
+    /// are never used to run the call. The complete arguments arrive on
+    /// [`ToolCallStarted`](Self::ToolCallStarted), with the same `call_id`.
+    ToolCallArgsDelta {
+        turn_id: String,
+        call_id: String,
+        tool_name: String,
+        /// Position of the call among the calls of this model reply.
+        index: usize,
+        /// The model stream generation; a [`StreamReset`](Self::StreamReset) discards the
+        /// arguments streamed under an older one.
+        stream_gen: u64,
+        /// The next piece of the arguments' JSON text.
+        delta: String,
+    },
     ToolCallStarted {
         turn_id: String,
         item_id: String,
@@ -94,6 +112,10 @@ pub enum AgentEvent {
         result: Value,
         is_error: bool,
         duration_ms: u64,
+        /// Display details the tool attached, never sent to the model. See
+        /// [`ToolDetail`](borril_kernel::ToolDetail).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
     },
     Usage {
         turn_id: String,
@@ -104,6 +126,9 @@ pub enum AgentEvent {
         cost_usd: f64,
         #[serde(default)]
         turn_spend: crate::store::TurnSpend,
+        /// How full the context was for this call: its estimated input against the window.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<ContextUsage>,
     },
     Retrying {
         turn_id: String,
@@ -111,12 +136,24 @@ pub enum AgentEvent {
         delay_ms: u64,
         reason: String,
     },
+    /// The history is being compacted. `turn_id` is empty outside a turn.
+    CompactionStarted {
+        turn_id: String,
+        reason: CompactionReason,
+    },
+    /// A compaction finished and its summary replaced the older history.
     Compaction {
         turn_id: String,
         reason: CompactionReason,
         new_checkpoint_seq: u64,
         degraded: bool,
         summary_chars: usize,
+    },
+    /// A compaction failed or was declined; the history is unchanged.
+    CompactionFailed {
+        turn_id: String,
+        reason: CompactionReason,
+        detail: String,
     },
     SubagentProgress {
         turn_id: String,
@@ -162,12 +199,15 @@ impl AgentEvent {
             | Self::MessageDelta { turn_id, .. }
             | Self::MessageEnd { turn_id, .. }
             | Self::ReasoningDelta { turn_id, .. }
+            | Self::ToolCallArgsDelta { turn_id, .. }
             | Self::ToolCallStarted { turn_id, .. }
             | Self::ToolCallProgress { turn_id, .. }
             | Self::ToolCallFinished { turn_id, .. }
             | Self::Usage { turn_id, .. }
             | Self::Retrying { turn_id, .. }
+            | Self::CompactionStarted { turn_id, .. }
             | Self::Compaction { turn_id, .. }
+            | Self::CompactionFailed { turn_id, .. }
             | Self::SubagentProgress { turn_id, .. }
             | Self::StreamReset { turn_id, .. }
             | Self::Suspended { turn_id, .. }
@@ -256,6 +296,7 @@ impl AgentEvent {
                 result: result.clone(),
                 is_error: true,
                 duration_ms: 0,
+                details: None,
             }),
             HostEvent::StreamFlushBarrier { .. }
             | HostEvent::ToolStarted { .. }
@@ -269,6 +310,8 @@ impl AgentEvent {
 pub struct SequencedAgentEvent {
     pub seq: u64,
     pub event: AgentEvent,
+    /// Whether the event restates a [`HostEvent`] that the host stream also carries.
+    pub from_host_event: bool,
 }
 
 pub fn host_event_turn_id(ev: &HostEvent) -> &str {

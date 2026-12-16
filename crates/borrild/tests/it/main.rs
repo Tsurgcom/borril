@@ -1,3 +1,4 @@
+mod client_events_e2e;
 mod config_file;
 mod erasure_e2e;
 mod hardening_e2e;

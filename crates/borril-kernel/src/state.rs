@@ -85,6 +85,9 @@ pub struct ToolCallResult {
     pub trust: TrustLevel,
     pub denial_source: Option<DenialSource>,
     pub raw_byte_len: usize,
+    /// Display details carried until the result is written, then kept in the entry's metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

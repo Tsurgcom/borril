@@ -567,6 +567,7 @@ impl ToolHandler for Raw {
         _approved: bool,
     ) -> borril_kernel::ToolExecutionOutcome {
         borril_kernel::ToolExecutionOutcome::Ok {
+            details: None,
             raw_byte_len: 2,
             content: json!({"echo": args}),
             profile_patch: None,

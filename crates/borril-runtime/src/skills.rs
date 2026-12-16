@@ -504,6 +504,7 @@ impl ToolHandler for SkillResourceHandler {
 
 fn resource_result(content: Value) -> ToolExecutionOutcome {
     ToolExecutionOutcome::Ok {
+        details: None,
         raw_byte_len: content.to_string().len(),
         content,
         profile_patch: None,

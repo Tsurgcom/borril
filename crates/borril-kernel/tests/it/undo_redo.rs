@@ -237,6 +237,7 @@ fn tool_turn(
             batch_id: b,
             call_id: call,
             outcome: ToolExecutionOutcome::Ok {
+                details: None,
                 content: json!("tool output"),
                 raw_byte_len: 11,
                 profile_patch: patch,

@@ -76,6 +76,7 @@ impl ToolHandler for Pause {
         let _ = self.entered.send(());
         self.release.notified().await;
         ToolExecutionOutcome::Ok {
+            details: None,
             content: json!("resumed"),
             raw_byte_len: 7,
             profile_patch: None,

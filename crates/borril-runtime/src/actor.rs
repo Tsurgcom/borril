@@ -159,7 +159,12 @@ impl EventBus {
             observer(&event);
         }
         if let Some(rich) = AgentEvent::from_host_event(&event) {
-            self.emit_agent_event(rich);
+            let seq = self.seq.fetch_add(1, Ordering::AcqRel);
+            let _ = self.agent_tx.send(SequencedAgentEvent {
+                seq,
+                event: rich,
+                from_host_event: true,
+            });
         }
         let seq = self.seq.fetch_add(1, Ordering::AcqRel);
         let _ = self.host_tx.send(SequencedHostEvent { seq, event });
@@ -167,13 +172,18 @@ impl EventBus {
 
     pub fn emit_agent_event(&self, event: AgentEvent) {
         let seq = self.seq.fetch_add(1, Ordering::AcqRel);
-        let _ = self.agent_tx.send(SequencedAgentEvent { seq, event });
+        let _ = self.agent_tx.send(SequencedAgentEvent {
+            seq,
+            event,
+            from_host_event: false,
+        });
     }
 
     pub fn subscribe(&self) -> EventSubscription {
         EventSubscription {
             host_rx: self.host_tx.subscribe(),
             delta_rx: self.delta_tx.subscribe(),
+            agent_rx: self.agent_tx.subscribe(),
             buffered_host: None,
             buffered_delta: None,
             missed_events: 0,
@@ -294,6 +304,9 @@ impl TurnEventSubscription {
 pub struct EventSubscription {
     pub host_rx: broadcast::Receiver<SequencedHostEvent>,
     pub delta_rx: broadcast::Receiver<TextDeltaEvent>,
+    /// Rich events in the same sequence as the host and delta events, for consumers that
+    /// forward what only [`AgentEvent`] carries, such as tool progress and usage.
+    pub agent_rx: broadcast::Receiver<SequencedAgentEvent>,
     buffered_host: Option<SequencedHostEvent>,
     buffered_delta: Option<TextDeltaEvent>,
     missed_events: u64,
@@ -1752,6 +1765,13 @@ async fn run_instance_actor_inner(
                     }
                     CompactionTaskOutcome::Declined { detail }
                     | CompactionTaskOutcome::Failed { detail, .. } => {
+                        handles
+                            .events
+                            .emit_agent_event(AgentEvent::CompactionFailed {
+                                turn_id,
+                                reason,
+                                detail: detail.clone(),
+                            });
                         Some(KernelEvent::BackgroundCompactionFinished {
                             new_checkpoint_seq,
                             result: Err(detail),
@@ -1792,6 +1812,13 @@ async fn run_instance_actor_inner(
                     }
                     CompactionTaskOutcome::Declined { detail }
                     | CompactionTaskOutcome::Failed { detail } => {
+                        handles
+                            .events
+                            .emit_agent_event(AgentEvent::CompactionFailed {
+                                turn_id,
+                                reason,
+                                detail: detail.clone(),
+                            });
                         Some(KernelEvent::CompactionFailed { detail })
                     }
                     CompactionTaskOutcome::FenceLost { expected, observed } => {
@@ -3183,6 +3210,12 @@ async fn drive_effects(
                     .as_ref()
                     .map(|t| t.turn_id.clone())
                     .unwrap_or_default();
+                handles
+                    .events
+                    .emit_agent_event(AgentEvent::CompactionStarted {
+                        turn_id: turn_id.clone(),
+                        reason,
+                    });
                 let instance_id = state.id.clone();
                 let conversation_model = match state.template.model_policy.fallback.as_ref() {
                     Some(fb) if use_fallback => fb.clone(),
@@ -3663,6 +3696,7 @@ async fn drive_effects(
                     hooks: handles.hooks.clone(),
                     telemetry: handles.telemetry.clone(),
                     events: Some(handles.events.clone()),
+                    context: state.context_usage(),
                     internal_tx: kernel_bridge_tx.clone(),
                     speculative_reads: exec.speculative_reads.clone(),
                     speculative_cancel: exec.speculative_cancel.clone(),
@@ -4366,6 +4400,7 @@ pub(crate) struct ModelStreamParams {
     pub hooks: crate::hooks::HookSlot,
     pub telemetry: TelemetryExporter,
     pub events: Option<EventBus>,
+    pub context: Option<borril_kernel::state::ContextUsage>,
     pub internal_tx: mpsc::Sender<KernelEvent>,
     pub speculative_reads: Arc<Mutex<SpeculativeMap>>,
     pub speculative_cancel: CancellationToken,
@@ -4411,6 +4446,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             hooks,
             telemetry,
             events,
+            context,
             internal_tx,
             speculative_reads,
             speculative_cancel,
@@ -4616,6 +4652,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
         let mut usage = TokenUsage::default();
         let mut stop_reason = StopReason::EndTurn;
         let mut received_completed = false;
+        let mut streaming_calls: HashMap<usize, (String, String)> = HashMap::new();
 
         loop {
             let next_ev = tokio::select! {
@@ -4726,6 +4763,35 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     reasoning_blocks.push(rb);
                 }
                 ProviderEvent::ToolCallStarted { .. } | ProviderEvent::ToolCallArgsDelta { .. } => {
+                    match &ev {
+                        ProviderEvent::ToolCallStarted {
+                            index,
+                            call_id,
+                            name,
+                        } => {
+                            streaming_calls.insert(*index, (call_id.clone(), name.clone()));
+                        }
+                        ProviderEvent::ToolCallArgsDelta { index, delta } => {
+                            if !delta.is_empty()
+                                && matches!(
+                                    stream_mode,
+                                    StreamMode::LiveText | StreamMode::LiveWithRollback
+                                )
+                                && let Some(ref bus) = events
+                                && let Some((call_id, name)) = streaming_calls.get(index)
+                            {
+                                bus.emit_agent_event(AgentEvent::ToolCallArgsDelta {
+                                    turn_id: turn_id.clone(),
+                                    call_id: call_id.clone(),
+                                    tool_name: name.clone(),
+                                    index: *index,
+                                    stream_gen,
+                                    delta: hygiene.redact_str(delta),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
                     output_emitted.store(true, Ordering::Release);
                     if !output_latched {
                         output_latched = true;
@@ -4804,6 +4870,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                                     content,
                                     profile_patch,
                                     trust,
+                                    details,
                                     ..
                                 } => {
                                     let (clean, len) = spec_hygiene
@@ -4815,7 +4882,16 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                                             now_epoch_ms(),
                                         )
                                         .await;
+                                    let details = spec_hygiene
+                                        .sanitize_details(
+                                            spec_store.as_ref(),
+                                            &spec_ctx,
+                                            details,
+                                            now_epoch_ms(),
+                                        )
+                                        .await;
                                     ToolExecutionOutcome::Ok {
+                                        details,
                                         content: clean,
                                         raw_byte_len: len,
                                         profile_patch,
@@ -5031,6 +5107,12 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                 usage,
                 cost_usd: cost.total_usd,
                 turn_spend: crate::store::TurnSpend::of(&tree_budget),
+                context: context.map(|mut context| {
+                    if usage.input_tokens > 0 {
+                        context.tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+                    }
+                    context
+                }),
             });
         }
 

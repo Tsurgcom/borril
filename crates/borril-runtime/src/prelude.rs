@@ -16,7 +16,7 @@ pub use async_trait::async_trait;
 pub use borril_kernel::{
     ActiveHours, CancelScope, InstanceId, PendingInteraction, PermissionMode, PermissionRule,
     ProactiveSettings, ResumeDecision, RuleAction, RuleScope, RuleSubject, TimeSettings,
-    TokenUsage, TrustLevel, TurnOutcome,
+    TokenUsage, ToolDetail, TrustLevel, TurnOutcome,
 };
 pub use borril_providers::{
     ModelCatalog, ModelInfo, ModelProvider, ProviderInfo, RemoteCatalogFormat, RemoteCatalogSource,

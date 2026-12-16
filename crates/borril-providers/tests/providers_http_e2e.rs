@@ -1889,3 +1889,111 @@ async fn minimal_effort_and_output_caps_render_per_adapter() {
         .unwrap();
     assert_eq!(cap, 512);
 }
+
+fn assert_streamed_tool_call(events: &[ProviderEvent], call: &str, tool: &str, args: Value) {
+    let started = events
+        .iter()
+        .position(|e| {
+            matches!(e, ProviderEvent::ToolCallStarted { index: 0, call_id, name }
+                if call_id == call && name == tool)
+        })
+        .expect("expected ToolCallStarted");
+    let ready = events
+        .iter()
+        .position(|e| {
+            matches!(e, ProviderEvent::ToolCallReady { index: 0, call_id, name, args: a }
+                if call_id == call && name == tool && a == &args)
+        })
+        .expect("expected ToolCallReady with the started call's id");
+    let deltas: Vec<(usize, &str)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, e)| match e {
+            ProviderEvent::ToolCallArgsDelta { index: 0, delta } => Some((pos, delta.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(deltas.len() >= 2, "arguments arrive in pieces: {events:?}");
+    assert!(deltas.iter().all(|(pos, _)| started < *pos && *pos < ready));
+    let text: String = deltas.iter().map(|(_, d)| *d).collect();
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), args);
+}
+
+async fn collect_stream(provider: &dyn ModelProvider, model: &str) -> Vec<ProviderEvent> {
+    let mut session = provider
+        .open_session(SessionConfig {
+            model: model.into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .unwrap();
+    session
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+}
+
+#[tokio::test]
+async fn tool_call_arguments_stream_as_deltas_on_all_three_adapters() {
+    let args = json!({"path": "src/lib.rs", "text": "fn main() {}"});
+
+    let anthropic_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_w\",\"name\":\"write_file\",\"input\":{}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\": \\\"src/lib.rs\\\", \"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"text\\\": \\\"fn main() {}\\\"}\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let compat_sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\": \\\"src/lib.rs\\\", \"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"text\\\": \\\"fn main() {}\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let responses_sse = concat!(
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_r\",\"name\":\"write_file\",\"arguments\":\"\"}}\n\n",
+        "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\": \\\"src/lib.rs\\\", \"}\n\n",
+        "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"\\\"text\\\": \\\"fn main() {}\\\"}\"}\n\n",
+        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_r\",\"name\":\"write_file\",\"arguments\":\"\"}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_w\",\"usage\":{\"input_tokens\":10,\"output_tokens\":9}}}\n\n"
+    );
+
+    let (base_url, _seen, server) =
+        spawn_mock_http_server(vec![MockResponse::sse_200_split(anthropic_sse, 5)]).await;
+    let mut cfg = AnthropicConfig::new("sk-ant-test");
+    cfg.base_url = base_url;
+    let events = collect_stream(&AnthropicMessagesProvider::new(cfg), "claude-sonnet-4-5").await;
+    server.await.unwrap();
+    assert_eq!(count_terminal_events(&events), 1);
+    assert_streamed_tool_call(&events, "toolu_w", "write_file", args.clone());
+
+    let (base_url, _seen, server) =
+        spawn_mock_http_server(vec![MockResponse::sse_200_split(compat_sse, 5)]).await;
+    let mut cfg = OpenAiCompatConfig::deepseek("sk-ds-test");
+    cfg.base_url = format!("{base_url}/v1");
+    let events = collect_stream(&OpenAiCompatProvider::new(cfg), "deepseek-v4-pro").await;
+    server.await.unwrap();
+    assert_eq!(count_terminal_events(&events), 1);
+    assert_streamed_tool_call(&events, "call_w", "write_file", args.clone());
+
+    let (base_url, _seen, server) =
+        spawn_mock_http_server(vec![MockResponse::sse_200_split(responses_sse, 5)]).await;
+    let mut cfg = OpenAiResponsesConfig::new("sk-test");
+    cfg.base_url = format!("{base_url}/v1");
+    let events = collect_stream(&OpenAiResponsesProvider::new(cfg), "gpt-6.2-sol").await;
+    server.await.unwrap();
+    assert_eq!(count_terminal_events(&events), 1);
+    assert_streamed_tool_call(&events, "call_r", "write_file", args);
+}

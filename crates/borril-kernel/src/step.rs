@@ -963,9 +963,10 @@ pub(crate) fn estimate_current_tokens(state: &InstanceState, port_id: &str) -> u
 fn push_tool_result(
     state: &mut InstanceState,
     turn_id: &str,
-    res: ToolCallResult,
+    mut res: ToolCallResult,
     interrupted: bool,
 ) -> FrameEntry {
+    let tool_details = res.details.take();
     let is_tainted = res.trust == TrustLevel::UntrustedExternal;
     if is_tainted {
         state.tainted = true;
@@ -986,6 +987,7 @@ fn push_tool_result(
             tainted: is_tainted,
             interrupted,
             stamp,
+            tool_details,
             ..Default::default()
         },
     );
@@ -1789,6 +1791,7 @@ fn refuse_final_completion_tool_calls(
             state,
             &turn_id,
             ToolCallResult {
+                details: None,
                 call_id: call.call_id,
                 tool_name: call.tool_name,
                 content: json!(refusal),
@@ -1845,6 +1848,7 @@ fn refuse_tool_calls_out_of_time(
             state,
             &turn_id,
             ToolCallResult {
+                details: None,
                 call_id: call.call_id,
                 tool_name: call.tool_name,
                 content: json!(TIME_BUDGET_TOOL_REFUSAL),
@@ -1886,6 +1890,7 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
             );
             let len = msg.len();
             slots.push(ToolCallSlot::Settled(ToolCallResult {
+                details: None,
                 call_id: call.call_id,
                 tool_name: call.tool_name,
                 content: json!({ "error": msg }),
@@ -1902,6 +1907,7 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
             Err(msg) => {
                 let len = msg.len();
                 slots.push(ToolCallSlot::Settled(ToolCallResult {
+                    details: None,
                     call_id: call.call_id,
                     tool_name: call.tool_name,
                     content: json!({ "error": msg }),
@@ -1925,6 +1931,7 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
             PreExecVerdict::RefuseAndSteer(reason) => {
                 let len = reason.len();
                 slots.push(ToolCallSlot::Settled(ToolCallResult {
+                    details: None,
                     call_id: call.call_id,
                     tool_name: call.tool_name,
                     content: json!({ "guardrail_refused": reason }),
@@ -2006,6 +2013,7 @@ fn decide_tool_calls(
                 HookVerdict::Deny { reason } => {
                     let len = reason.len();
                     slots.push(ToolCallSlot::Settled(ToolCallResult {
+                        details: None,
                         call_id: call.call_id,
                         tool_name: call.tool_name,
                         content: json!({ "error": reason }),
@@ -2042,6 +2050,7 @@ fn decide_tool_calls(
                 let message = Decision::denial_message(&rule);
                 let len = message.len();
                 slots.push(ToolCallSlot::Settled(ToolCallResult {
+                    details: None,
                     call_id: call.call_id,
                     tool_name: call.tool_name,
                     content: json!({ "error": message }),
@@ -2203,8 +2212,10 @@ fn handle_tool_call_finished(
             content,
             raw_byte_len,
             profile_patch,
+            details,
             ..
         } => {
+            let details = crate::details::cap_tool_details(details);
             let turn = state.active_turn.as_mut().unwrap();
             let report = turn.guardrails.record_outcome(OutcomeObservation {
                 call_id: &call.call_id,
@@ -2251,6 +2262,7 @@ fn handle_tool_call_finished(
                     trust,
                     denial_source: None,
                     raw_byte_len,
+                    details: details.clone(),
                 });
             }
             effects.push(Effect::EmitHostEvent(HostEvent::ToolFinished {
@@ -2258,6 +2270,7 @@ fn handle_tool_call_finished(
                 call_id: call.call_id,
                 tool_name: effective_name,
                 is_error: false,
+                details,
             }));
         }
         ToolExecutionOutcome::Error { message } => {
@@ -2278,6 +2291,7 @@ fn handle_tool_call_finished(
 
             if let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase {
                 slots[slot_idx] = ToolCallSlot::Settled(ToolCallResult {
+                    details: None,
                     call_id: call.call_id.clone(),
                     tool_name: call.tool_name.clone(),
                     content: err_val,
@@ -2292,6 +2306,7 @@ fn handle_tool_call_finished(
                 call_id: call.call_id,
                 tool_name: effective_name,
                 is_error: true,
+                details: None,
             }));
         }
     }
@@ -2352,12 +2367,14 @@ fn handle_time_budget_elapsed(
                     call_id: call.call_id.clone(),
                     tool_name,
                     is_error: true,
+                    details: None,
                 }));
                 (call, TIME_BUDGET_TOOL_STOPPED)
             }
             ToolCallSlot::AwaitingResume { call, .. } => (call, TIME_BUDGET_TOOL_REFUSAL),
         };
         let stopped = ToolCallResult {
+            details: None,
             call_id: call.call_id.clone(),
             tool_name: call.tool_name.clone(),
             content: json!(text),
@@ -2561,6 +2578,7 @@ fn settle_remaining_for_halt(
                     }
                     ToolCallSlot::Running(c) | ToolCallSlot::AwaitingResume { call: c, .. } => {
                         let aborted = ToolCallResult {
+                            details: None,
                             call_id: c.call_id.clone(),
                             tool_name: c.tool_name.clone(),
                             content: json!({ "aborted": "Halted by guardrail" }),
@@ -3029,6 +3047,7 @@ fn resume_suspended(
                     ResumeDecision::Reject { source, reason } => {
                         let len = reason.len();
                         *slot = ToolCallSlot::Settled(ToolCallResult {
+                            details: None,
                             call_id: call.call_id,
                             tool_name: call.tool_name,
                             content: json!({ "denied": reason }),
@@ -3662,6 +3681,7 @@ fn persist_cancelled_slots(
             ToolCallSlot::Settled(r) => r,
             ToolCallSlot::Running(c) | ToolCallSlot::AwaitingResume { call: c, .. } => {
                 ToolCallResult {
+                    details: None,
                     call_id: c.call_id,
                     tool_name: c.tool_name,
                     content: json!({ "aborted": "Cancelled by user" }),
@@ -3743,6 +3763,7 @@ fn handle_cancel(state: &mut InstanceState, reason: CancelReason) -> Vec<Effect>
             let mut entries = Vec::with_capacity(calls.len());
             for c in calls {
                 let aborted = ToolCallResult {
+                    details: None,
                     call_id: c.call_id,
                     tool_name: c.tool_name,
                     content: json!({ "aborted": "Cancelled by user" }),
@@ -3945,6 +3966,7 @@ fn resolve_call_policy(
 fn bridge_error_slot(call: PendingToolCall, msg: String) -> ToolCallSlot {
     let len = msg.len();
     ToolCallSlot::Settled(ToolCallResult {
+        details: None,
         call_id: call.call_id,
         tool_name: call.tool_name,
         content: json!({ "error": msg }),

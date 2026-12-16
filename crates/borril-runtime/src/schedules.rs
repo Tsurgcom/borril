@@ -492,6 +492,7 @@ impl SchedulingToolHandler {
 fn tool_ok(content: Value) -> ToolExecutionOutcome {
     let raw_byte_len = content.to_string().len();
     ToolExecutionOutcome::Ok {
+        details: None,
         content,
         raw_byte_len,
         profile_patch: None,

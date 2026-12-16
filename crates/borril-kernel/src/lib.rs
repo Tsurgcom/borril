@@ -1,4 +1,5 @@
 pub mod budget;
+pub mod details;
 pub mod events;
 pub mod frame;
 pub mod guardrails;
@@ -16,6 +17,7 @@ pub use budget::{
     BudgetReservation, CallPrice, ExecutionTreeBudget, MIN_CALL_OUTPUT_TOKENS, SpendLimit,
     SpendReservation, TreeRole,
 };
+pub use details::{MAX_TOOL_DETAILS_BYTES, ToolDetail, cap_tool_details, tool_details_len};
 pub use events::{
     Effect, ExecutableToolCall, GateVerdict, HookVerdict, HostEvent, KernelEvent, ModelError,
     ModelResponse, ToolCallReview, ToolExecutionOutcome,

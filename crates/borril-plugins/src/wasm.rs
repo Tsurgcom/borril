@@ -523,6 +523,7 @@ impl ToolHandler for WasmToolHandler {
         .await;
         match joined {
             Ok(Ok((content, raw_byte_len))) => ToolExecutionOutcome::Ok {
+                details: None,
                 content,
                 raw_byte_len,
                 profile_patch: None,

@@ -706,6 +706,7 @@ impl RecordingTool {
         Self::from_fn(name, log, move |_ctx, _args, _approved| {
             let raw_byte_len = content.to_string().len();
             ToolExecutionOutcome::Ok {
+                details: None,
                 content: content.clone(),
                 raw_byte_len,
                 profile_patch: None,
@@ -723,6 +724,7 @@ impl RecordingTool {
         Self::from_fn(name, log, move |_ctx, _args, _approved| {
             let raw_byte_len = content.to_string().len();
             ToolExecutionOutcome::Ok {
+                details: None,
                 content: content.clone(),
                 raw_byte_len,
                 profile_patch: Some(patch.clone()),
@@ -762,6 +764,7 @@ impl RecordingTool {
             }
             let raw_byte_len = approved_content.to_string().len();
             ToolExecutionOutcome::Ok {
+                details: None,
                 content: approved_content.clone(),
                 raw_byte_len,
                 profile_patch: None,

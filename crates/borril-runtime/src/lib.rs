@@ -43,8 +43,8 @@ pub use actor::{
 pub use agent_def::{AgentDef, DEFAULT_PORT_ID};
 pub use borril_kernel::{
     ActiveHours, ClockTime, HeadMoveRefusal, HeadMoveReport, JudgeDecision, JudgeVerdict, Limit,
-    PermissionMode, PermissionRule, ProactiveSettings, RuleAction, RuleScope, RuleSubject,
-    ScopedRule, TimeSettings, UndoneSideEffect,
+    MAX_TOOL_DETAILS_BYTES, PermissionMode, PermissionRule, ProactiveSettings, RuleAction,
+    RuleScope, RuleSubject, ScopedRule, TimeSettings, ToolDetail, UndoneSideEffect,
 };
 pub use builder::RuntimeBuilder;
 pub use commands::{
