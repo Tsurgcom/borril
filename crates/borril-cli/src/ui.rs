@@ -4,7 +4,7 @@ use crate::identity::Who;
 use crate::sanitize::{clean, clean_line, truncate};
 use crate::screen::{Line, Live, Screen, Tone};
 use crate::status::{LiveTool, Meter, Status, status_line};
-use borril_kernel::{PendingInteraction, ResumeDecision, RuleScope, TurnOutcome};
+use borril_kernel::{PendingInteraction, PermissionMode, ResumeDecision, RuleScope, TurnOutcome};
 use borril_runtime::{
     AgentEvent, BorrilRuntime, CheckpointError, CheckpointTarget, CommandInfo, CommandKind,
     CommandOutcome, FileChangeKind, RestorePlan, RestoreRequest, RuntimeError, Session,
@@ -105,8 +105,8 @@ pub enum Decision {
 pub trait Approver: Send {
     /// Lines that describe the pending interaction.
     fn describe(&self, interaction: &PendingInteraction) -> Vec<Line>;
-    /// The prompt shown while waiting for an answer.
-    fn prompt(&self) -> String;
+    /// The prompt shown while waiting for an answer to `interaction`.
+    fn prompt(&self, interaction: &PendingInteraction) -> String;
     /// Turns the typed answer into a decision, or explains what to type instead.
     ///
     /// # Errors
@@ -117,6 +117,10 @@ pub trait Approver: Send {
 
 /// Asks `[y]es / [n]o / [a]lways` in the terminal.
 pub struct TerminalApprover;
+
+fn is_plan_approval(interaction: &PendingInteraction) -> bool {
+    interaction.kind == borril_runtime::PLAN_APPROVAL_KIND
+}
 
 fn tool_name(interaction: &PendingInteraction) -> Option<String> {
     interaction
@@ -132,6 +136,17 @@ impl Approver for TerminalApprover {
             format!("? {}", clean_line(&interaction.prompt)),
             Tone::Notice,
         )];
+        if is_plan_approval(interaction) {
+            let plan = interaction
+                .payload
+                .get("plan")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            for line in clean(plan).lines() {
+                lines.push(Line::new(format!("  {line}"), Tone::Plain));
+            }
+            return lines;
+        }
         if let Some(name) = tool_name(interaction) {
             let args = interaction
                 .payload
@@ -146,7 +161,10 @@ impl Approver for TerminalApprover {
         lines
     }
 
-    fn prompt(&self) -> String {
+    fn prompt(&self, interaction: &PendingInteraction) -> String {
+        if is_plan_approval(interaction) {
+            return "approve the plan and leave plan mode? [y]es / [n]o [feedback] › ".to_string();
+        }
         "approve? [y]es / [n]o [reason] / [a]lways › ".to_string()
     }
 
@@ -155,6 +173,9 @@ impl Approver for TerminalApprover {
         let (word, rest) = answer.split_once(' ').unwrap_or((answer, ""));
         match word.to_lowercase().as_str() {
             "y" | "yes" => Ok(Decision::Approve),
+            "a" | "always" if is_plan_approval(interaction) => {
+                Err("answer y, or n with feedback for the plan".to_string())
+            }
             "a" | "always" => match tool_name(interaction) {
                 Some(_) => Ok(Decision::ApproveAlways),
                 None => Ok(Decision::Approve),
@@ -291,6 +312,7 @@ struct Ui<W: Write> {
     activity: String,
     meter: Meter,
     live_tool: Option<LiveTool>,
+    plan: bool,
     jobs: mpsc::UnboundedSender<Job>,
     last_interrupt: Option<Instant>,
     exit: bool,
@@ -656,8 +678,9 @@ impl<W: Write> Ui<W> {
             above.push(Line::new(text, Tone::Dim));
         }
         let prompt = match &self.mode {
+            Mode::Normal if self.plan => format!("plan {PROMPT}"),
             Mode::Normal => PROMPT.to_string(),
-            Mode::Approve(_) => self.approver.prompt(),
+            Mode::Approve(interaction) => self.approver.prompt(interaction),
             Mode::ConfirmDelete => format!(
                 "clear this agent's conversation and memory for {}? [y/N] › ",
                 clean_line(&self.user())
@@ -739,10 +762,17 @@ impl<W: Write> Ui<W> {
                 arg_hint: None,
                 ..c.clone()
             });
+        let plan = clear.clone().map(|c| CommandInfo {
+            name: "plan".into(),
+            description: "Toggle plan mode: the agent reads and plans without changing anything"
+                .into(),
+            ..c
+        });
         let commands: Vec<CommandInfo> = commands
             .into_iter()
             .filter(|c| !HIDDEN_COMMANDS.contains(&c.name.as_str()))
             .chain(clear)
+            .chain(plan)
             .collect();
         self.editor.set_commands(
             commands
@@ -772,6 +802,7 @@ impl<W: Write> Ui<W> {
         let session = rt.session(&template, self.user());
         self.session = Some(session.clone());
         self.mode = Mode::Normal;
+        self.plan = session.permission_mode().await.ok() == Some(PermissionMode::Plan);
         let Ok(Some(info)) = rt.inspect(session.instance_id()).await else {
             return;
         };
@@ -860,7 +891,9 @@ impl<W: Write> Ui<W> {
         };
         match rt.inspect(session.instance_id()).await {
             Ok(Some(info)) => {
-                let line = status_line(&Status::from(&info), now_ms());
+                let mut status = Status::from(&info);
+                status.plan = self.plan;
+                let line = status_line(&status, now_ms());
                 self.say(line, Tone::Dim);
             }
             Ok(None) => self.say(
@@ -916,6 +949,11 @@ impl<W: Write> Ui<W> {
                 };
                 self.say(format!("reasoning {state}"), Tone::Dim);
             }
+            "plan" if self.writable() => self.toggle_plan().await,
+            "plan" => {
+                let refusal = self.refusal();
+                self.say(refusal, Tone::Notice);
+            }
             "clear" if self.writable() => self.mode = Mode::ConfirmDelete,
             "clear" => {
                 let refusal = self.refusal();
@@ -924,6 +962,36 @@ impl<W: Write> Ui<W> {
             _ => return false,
         }
         true
+    }
+
+    async fn toggle_plan(&mut self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let mode = if self.plan {
+            match session.set_permission_mode(None).await {
+                Ok(()) if session.permission_mode().await.ok() == Some(PermissionMode::Plan) => {
+                    session.set_permission_mode(Some(PermissionMode::Ask)).await
+                }
+                other => other,
+            }
+        } else {
+            session
+                .set_permission_mode(Some(PermissionMode::Plan))
+                .await
+        };
+        match mode {
+            Ok(()) => {
+                self.plan = !self.plan;
+                let text = if self.plan {
+                    "plan mode on: the agent reads and plans without changing anything"
+                } else {
+                    "plan mode off"
+                };
+                self.say(text, Tone::Dim);
+            }
+            Err(e) => self.say(format!("plan: {e}"), Tone::Error),
+        }
     }
 
     fn refusal(&self) -> String {
@@ -1071,6 +1139,10 @@ impl<W: Write> Ui<W> {
                 match self.approver.decide(&interaction, &line) {
                     Ok(decision) => {
                         self.mode = Mode::Normal;
+                        if is_plan_approval(&interaction) && matches!(decision, Decision::Approve) {
+                            self.plan = false;
+                            self.say("plan approved: plan mode off", Tone::Dim);
+                        }
                         if let Some(session) = self.session.clone() {
                             self.queue_job(Job::Resume(session, interaction.clone(), decision));
                         }
@@ -1498,6 +1570,7 @@ pub async fn run<W: Write>(
         activity: String::new(),
         meter: Meter::default(),
         live_tool: None,
+        plan: false,
         jobs: jobs_tx,
         last_interrupt: None,
         exit: false,
@@ -1561,10 +1634,47 @@ pub async fn run<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::{
-        FileChangeKind, RestorePlan, checkpoint_lines, head_move_lines, model_lines,
-        restore_answer, restore_plan_lines, restore_prompt, restore_target, restored_lines,
+        Approver, Decision, FileChangeKind, RestorePlan, TerminalApprover, checkpoint_lines,
+        head_move_lines, model_lines, restore_answer, restore_plan_lines, restore_prompt,
+        restore_target, restored_lines,
     };
+    use borril_kernel::{OnSteerPolicy, PendingInteraction};
     use serde_json::json;
+
+    #[test]
+    fn a_plan_approval_shows_the_plan_and_takes_yes_or_feedback() {
+        let interaction = PendingInteraction {
+            interaction_id: "plan_p1".into(),
+            kind: borril_runtime::PLAN_APPROVAL_KIND.into(),
+            prompt: "Approve this plan and leave plan mode?".into(),
+            payload: json!({ "plan": "1. Edit main.rs\n2. Run the tests" }),
+            on_steer: OnSteerPolicy::Keep,
+        };
+        let approver = TerminalApprover;
+        let lines: Vec<String> = approver
+            .describe(&interaction)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "? Approve this plan and leave plan mode?",
+                "  1. Edit main.rs",
+                "  2. Run the tests",
+            ]
+        );
+        assert!(approver.prompt(&interaction).contains("plan"));
+        assert!(matches!(
+            approver.decide(&interaction, "y"),
+            Ok(Decision::Approve)
+        ));
+        assert!(matches!(
+            approver.decide(&interaction, "n keep the old API"),
+            Ok(Decision::Reject(reason)) if reason == "keep the old API"
+        ));
+        assert!(approver.decide(&interaction, "a").is_err());
+    }
 
     #[test]
     fn the_model_list_marks_the_current_model_and_its_efforts() {

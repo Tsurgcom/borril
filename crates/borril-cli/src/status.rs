@@ -70,6 +70,8 @@ pub struct Status {
     pub last_turn: Option<MetricsSummary>,
     /// Usage of the whole session.
     pub session: MetricsSummary,
+    /// Whether the session is in plan mode.
+    pub plan: bool,
 }
 
 impl From<&InstanceInspection> for Status {
@@ -82,6 +84,7 @@ impl From<&InstanceInspection> for Status {
             prompt_cache_expires_at_ms: info.prompt_cache_expires_at_ms,
             last_turn: info.last_turn_usage.clone(),
             session: info.usage_summary.clone(),
+            plan: info.permission_mode == Some(borril_kernel::PermissionMode::Plan),
         }
     }
 }
@@ -110,6 +113,9 @@ pub fn effort_name(effort: borril_kernel::ReasoningEffort) -> String {
 /// and the cost of the last turn and of the whole session.
 pub fn status_line(info: &Status, now_ms: u64) -> String {
     let mut parts = Vec::new();
+    if info.plan {
+        parts.push("plan".to_string());
+    }
     if let Some(model) = &info.model {
         let switched = if info.model_switched {
             " (switched)"
@@ -320,6 +326,7 @@ mod tests {
                 total_cost_usd: 0.25,
                 ..MetricsSummary::default()
             },
+            plan: false,
         };
         assert_eq!(
             status_line(&info, 10_000),
@@ -331,6 +338,11 @@ mod tests {
             ..Status::default()
         };
         assert_eq!(status_line(&cold, 10), "cache cold · session $0.0000");
+        let plan = Status {
+            plan: true,
+            ..Status::default()
+        };
+        assert_eq!(status_line(&plan, 10), "plan · session $0.0000");
         let switched = Status {
             model: Some(ModelRef {
                 provider: "anthropic".into(),
