@@ -743,3 +743,90 @@ async fn the_file_tools_never_write_under_git() {
     assert!(failed && content.contains(".git"), "{content}");
     assert!(!project.root.join(".git/hooks/pre-commit").exists());
 }
+
+#[tokio::test]
+async fn sandboxed_commands_see_untracked_secret_files_empty() {
+    if !sandboxed().await {
+        return;
+    }
+    let project = Project::new(&[
+        (".env", ENV),
+        (".env.example", "API_KEY=put-yours-here-1\n"),
+        ("certs/server.pem", "-----BEGIN PRIVATE KEY-----\nabc123\n"),
+    ]);
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.email=a@b", "-c", "user.name=a"])
+            .args(args)
+            .current_dir(project.path())
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+    };
+    let _ = std::fs::remove_dir_all(project.root.join(".git"));
+    git(&["init", "-q"]);
+    git(&["add", ".env.example"]);
+    git(&["commit", "-qm", "init"]);
+    let probe = "python3 - <<'PY'\nfor name in ['.env.example', '.env', 'certs/server.pem']:\n    try:\n        print(name, repr(open(name).read()))\n    except OSError as e:\n        print(name, 'hidden', e.errno)\nPY\ngit status --porcelain";
+    let a = agent_with(
+        &project,
+        &AgentConfig {
+            mode: Mode::AllowAll,
+            ..AgentConfig::default()
+        },
+        PermissionMode::AllowAll,
+        vec![step(&[bash("probe", probe)]), text("done")],
+        Options::default(),
+    )
+    .await;
+    completed(&a.session.run("look").await.unwrap().outcome);
+    let out = ran(&a, "probe");
+    assert!(
+        !out.contains("0123456789") && !out.contains("abc123"),
+        "{out}"
+    );
+    assert!(out.contains("put-yours-here-1"), "{out}");
+    assert!(!out.contains(" M .env.example"), "{out}");
+}
+
+#[tokio::test]
+async fn a_restart_without_the_sandbox_sends_test_runs_to_the_judge_again() {
+    if !sandboxed().await {
+        return;
+    }
+    let project = Project::new(&[("README.md", "# Demo\n")]);
+    let db = database(&project);
+    let first = agent_with(
+        &project,
+        &auto(),
+        PermissionMode::Auto,
+        vec![step(&[bash("one", "cargo test")]), text("done")],
+        Options {
+            db: Some(db.clone()),
+            ..Options::default()
+        },
+    )
+    .await;
+    completed(&first.session.run("test it").await.unwrap().outcome);
+    assert!(first.provider.seen_judge_requests().is_empty());
+    first.rt.shutdown().await;
+    let second = agent_with(
+        &project,
+        &AgentConfig {
+            sandbox: false,
+            ..auto()
+        },
+        PermissionMode::Auto,
+        vec![step(&[bash("two", "cargo test")]), text("done")],
+        Options {
+            db: Some(db.clone()),
+            judge: vec![text("APPROVE tests serve the request")],
+            ..Options::default()
+        },
+    )
+    .await;
+    completed(&second.session.run("test it again").await.unwrap().outcome);
+    assert_eq!(second.provider.seen_judge_requests().len(), 1);
+    second.rt.shutdown().await;
+    let _ = std::fs::remove_file(&db);
+}

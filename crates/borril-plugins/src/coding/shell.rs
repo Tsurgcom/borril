@@ -216,6 +216,7 @@ impl SecretFiles {
                         .is_some_and(|name| SKIPPED_DIRS.contains(&name)))
             })
             .build();
+        let tracked = tracked_files(root);
         for entry in walker.take(MASK_WALK_ENTRIES).flatten() {
             if entry.depth() == 0 {
                 continue;
@@ -228,12 +229,34 @@ impl SecretFiles {
             }
             if super::is_secret(&self.rules, &self.subject, entry.path())
                 && !out.iter().any(|(p, _)| entry.path().starts_with(p))
+                && !tracked.iter().any(|t| t.starts_with(entry.path()))
             {
                 out.push((entry.path().to_path_buf(), kind.is_dir()));
             }
         }
         out
     }
+}
+
+fn tracked_files(root: &Path) -> Vec<PathBuf> {
+    let Ok(output) = std::process::Command::new("git")
+        .args(["-c", "core.fsmonitor=false", "ls-files", "-z"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    output
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| root.join(String::from_utf8_lossy(name).as_ref()))
+        .collect()
 }
 
 impl Default for OsSandbox {
@@ -360,7 +383,7 @@ impl Shell {
         let policy = borril_kernel::ShellPolicy {
             root: root.display().to_string(),
             read_tool: Some("read".into()),
-            sandboxed: matches!(probed, Some(Ok(_))),
+            sandboxed: matches!(probed, Some(Ok(_))) && !secrets.patterns.is_empty(),
         };
         Self {
             secrets,
@@ -891,4 +914,26 @@ fn collect_output(mut reader: impl Read, max: usize, pending: &Mutex<Vec<u8>>) -
         String::from_utf8_lossy(&tail)
     );
     (text, total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::secret_env;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn variables_that_look_secret_are_left_out_of_the_sandbox() {
+        for name in [
+            "OPENAI_API_KEY",
+            "github_token",
+            "AWS_SECRET_ACCESS_KEY",
+            "SSH_AUTH_SOCK",
+            "DB_PASSWORD",
+        ] {
+            assert!(secret_env(OsStr::new(name)), "{name}");
+        }
+        for name in ["PATH", "HOME", "CARGO_HOME", "LANG", "RUST_LOG"] {
+            assert!(!secret_env(OsStr::new(name)), "{name}");
+        }
+    }
 }
