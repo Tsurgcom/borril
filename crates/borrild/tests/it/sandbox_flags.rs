@@ -391,5 +391,14 @@ async fn checkpoint_flags_set_the_limits_and_can_turn_checkpoints_off() {
             .unwrap()
             .coding_checkpoints_off
     );
+    let parsed = borrild::launch::DaemonOptions::parse(
+        ["--no-coding-checkpoints", "--no-coding-instructions"]
+            .iter()
+            .map(|s| s.to_string()),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(parsed.builtin_plugins.coding_checkpoints_off);
+    assert!(parsed.builtin_plugins.coding_instructions_off);
     let _ = std::fs::remove_dir_all(&base);
 }

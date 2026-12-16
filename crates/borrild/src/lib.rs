@@ -63,6 +63,9 @@ pub struct BuiltinPlugins {
     pub coding_checkpoints: Option<PathBuf>,
     /// Whether `coding` keeps no file checkpoints, even with a default location.
     pub coding_checkpoints_off: bool,
+    /// Whether `coding` leaves `AGENTS.md`, `CLAUDE.md` and the user's instructions file out of
+    /// the prompt.
+    pub coding_instructions_off: bool,
     /// How many of the latest turns that changed files keep checkpoints, or `None` for the
     /// plugin's default.
     pub coding_checkpoint_turns: Option<usize>,
@@ -98,6 +101,7 @@ impl BuiltinPlugins {
             coding_sandbox: false,
             coding_checkpoints: None,
             coding_checkpoints_off: false,
+            coding_instructions_off: false,
             coding_checkpoint_turns: None,
             coding_checkpoint_bytes: None,
             coding_checkpoint_file_bytes: None,
@@ -128,6 +132,10 @@ impl BuiltinPlugins {
         }
         if flag == "--coding-sandbox" {
             self.coding_sandbox = true;
+            return Ok(true);
+        }
+        if flag == "--no-coding-instructions" {
+            self.coding_instructions_off = true;
             return Ok(true);
         }
         if flag == "--no-coding-checkpoints" {
@@ -307,7 +315,8 @@ pub async fn register_builtin_plugins(
         .register_plugin(borril_plugins::WebPlugin::new())
         .await?;
     if let Some(root) = &plugins.coding_root {
-        let mut coding = CodingPlugin::new(root);
+        let mut coding =
+            CodingPlugin::new(root).instruction_files(!plugins.coding_instructions_off);
         if plugins.coding_sandbox {
             coding = coding.os_sandbox(
                 OsSandbox::new()
