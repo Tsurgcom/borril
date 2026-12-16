@@ -249,7 +249,7 @@ async fn declared_secrets_do_not_reach_the_log_or_export() {
     session.run("Check the API").await.unwrap();
     assert_eq!(
         *gets.lock().unwrap(),
-        vec!["https://api.example/?k=[REDACTED]".to_string()],
+        vec!["https://api.example/?k=***".to_string()],
         "a declared secret never leaves through a tool's arguments"
     );
 
@@ -407,6 +407,7 @@ async fn a_spilled_artifact_keeps_its_sources_trust_and_reading_it_taints_only_t
         .hygiene(OutputHygiene {
             max_inline_bytes: 512,
             secret_values: Vec::new(),
+            ..OutputHygiene::default()
         })
         .provider(provider)
         .tool(big("local_report", "TRUSTED "))

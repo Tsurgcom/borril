@@ -289,7 +289,7 @@ async fn every_subscriber_sees_what_was_asked_and_by_whom_with_secrets_redacted(
         asked,
         AgentEvent::UserMessage {
             turn_id: turn_id.clone(),
-            text: "my password is [REDACTED]".into(),
+            text: "my password is ***".into(),
             attachments: Vec::new(),
             source: MessageSource::Host {
                 by: Some("terminal A".into())
@@ -312,7 +312,7 @@ async fn every_subscriber_sees_what_was_asked_and_by_whom_with_secrets_redacted(
         steered,
         AgentEvent::UserMessage {
             turn_id,
-            text: "and [REDACTED] again".into(),
+            text: "and *** again".into(),
             attachments: Vec::new(),
             source: MessageSource::Host {
                 by: Some("terminal B".into())
@@ -451,7 +451,7 @@ async fn redacting_history_covers_messages_steers_and_text_attachments() {
     ];
     rt.redact_user_messages(&mut entries);
     let shown = serde_json::to_string(&entries).unwrap();
-    assert_eq!(shown.matches("[REDACTED]").count(), 3, "{shown}");
+    assert_eq!(shown.matches("***").count(), 3, "{shown}");
     assert!(
         shown.contains("notice sk-hidden-42"),
         "only the user's text: {shown}"

@@ -1749,12 +1749,13 @@ async fn m4_per_call_tool_timeout_and_error_output_cap() {
     let hygiene = OutputHygiene {
         max_inline_bytes: 1024,
         secret_values: vec!["top\"secret\\val".into()],
+        ..OutputHygiene::default()
     };
     let big_err = format!("prefix top\"secret\\val {}", "e".repeat(50_000));
     let sanitized = hygiene.sanitize_error(&big_err, 512);
     assert!(sanitized.len() <= 600);
     assert!(!sanitized.contains("top\"secret\\val"));
-    assert!(sanitized.contains("[REDACTED]"));
+    assert!(sanitized.contains("***"));
     assert!(sanitized.contains("truncated"));
 
     rt.shutdown().await;
@@ -1766,10 +1767,11 @@ async fn m5_raw_value_redaction_catches_quotes_and_backslashes_and_redacts_trace
     let hygiene = OutputHygiene {
         max_inline_bytes: 4096,
         secret_values: vec![secret.into()],
+        ..OutputHygiene::default()
     };
     let raw = json!({ "token": format!("bearer {secret}") });
     let clean = hygiene.redact_value(raw);
-    assert_eq!(clean["token"], "bearer [REDACTED]");
+    assert_eq!(clean["token"], "bearer ***");
 
     let provider = Arc::new(ScriptedProvider::new(
         "mock",
@@ -1804,7 +1806,7 @@ async fn m5_raw_value_redaction_catches_quotes_and_backslashes_and_redacts_trace
         .unwrap();
     let trace_blob = serde_json::to_string(&traces).unwrap();
     assert!(!trace_blob.contains("quoted"));
-    assert!(trace_blob.contains("[REDACTED]"));
+    assert!(trace_blob.contains("***"));
     rt.shutdown().await;
 }
 

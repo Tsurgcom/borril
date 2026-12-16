@@ -817,10 +817,54 @@ impl ToolHandler for BorrilVaultRecallHandler {
     }
 }
 
+/// Credentials the runtime learned while it ran, such as the values of a secret file a tool
+/// read, which every later tool result masks. Clones share one set.
+#[derive(Clone, Default)]
+pub struct LearnedSecrets(Arc<std::sync::RwLock<Vec<String>>>);
+
+impl std::fmt::Debug for LearnedSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("LearnedSecrets")
+            .field(&self.values().len())
+            .finish()
+    }
+}
+
+impl LearnedSecrets {
+    /// Adds `values`, ignoring those shorter than
+    /// [`MIN_SECRET_CHARS`](borril_kernel::MIN_SECRET_CHARS), which would match ordinary text.
+    pub fn add(&self, values: impl IntoIterator<Item = String>) {
+        let mut known = self.0.write().unwrap_or_else(|e| e.into_inner());
+        for value in values {
+            if value.chars().count() >= borril_kernel::MIN_SECRET_CHARS && !known.contains(&value) {
+                known.push(value);
+            }
+        }
+        known.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    }
+
+    fn values(&self) -> Vec<String> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// What the runtime does to text before a model, the store or a client sees it: it masks
+/// credentials as [`MASK`](borril_kernel::MASK) and spills large tool results to artifacts.
+///
+/// Tool results, tool errors, details and progress are masked in full: every value in
+/// [`secret_values`](Self::secret_values) or [`learned`](Self::learned), and every credential
+/// [`mask_text`](borril_kernel::mask_text) finds. Text the model or a person wrote, such as
+/// tool arguments and messages, has only the values in `secret_values` replaced, so a call
+/// runs with the arguments the model gave.
 #[derive(Clone, Debug)]
 pub struct OutputHygiene {
+    /// Results larger than this many bytes are stored as artifacts and shown as a preview.
     pub max_inline_bytes: usize,
+    /// Values masked everywhere, such as the credentials in the host's environment.
     pub secret_values: Vec<String>,
+    /// Values learned while the runtime runs; the runtime adds every value a tool records with
+    /// [`ToolCx::secrets`](crate::ToolCx::secrets).
+    pub learned: LearnedSecrets,
 }
 
 impl Default for OutputHygiene {
@@ -828,24 +872,65 @@ impl Default for OutputHygiene {
         Self {
             max_inline_bytes: 24 * 1024,
             secret_values: Vec::new(),
+            learned: LearnedSecrets::default(),
         }
     }
 }
 
+fn replace_all(input: &str, values: &[String]) -> String {
+    let mut out = input.to_string();
+    for secret in values {
+        if !secret.is_empty() && out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), borril_kernel::MASK);
+        }
+    }
+    out
+}
+
 impl OutputHygiene {
-    pub fn redact_str(&self, input: &str) -> String {
-        if self.secret_values.is_empty() {
-            return input.to_string();
-        }
-        let mut out = input.to_string();
-        for secret in &self.secret_values {
-            if !secret.is_empty() {
-                out = out.replace(secret, "[REDACTED]");
-            }
-        }
-        out
+    /// Returns the default hygiene with the credentials in this process's environment masked,
+    /// as [`with_env`](Self::with_env) finds them.
+    pub fn from_env() -> Self {
+        Self::default().with_env(std::env::vars())
     }
 
+    /// Adds the credentials among `vars`, environment variables as name and value, to
+    /// [`secret_values`](Self::secret_values): each value
+    /// [`secret_part`](borril_kernel::secret_part) calls one, or the password in a URL, at
+    /// least [`MIN_SECRET_CHARS`](borril_kernel::MIN_SECRET_CHARS) long.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::OutputHygiene;
+    ///
+    /// let hygiene = OutputHygiene::default().with_env([
+    ///     ("GITHUB_TOKEN".to_string(), "ghp_0123456789abcdefghijABCDEFGHIJ012345".to_string()),
+    ///     ("MAX_TOKENS".to_string(), "4096".to_string()),
+    /// ]);
+    /// assert_eq!(hygiene.secret_values.len(), 1);
+    /// ```
+    pub fn with_env(mut self, vars: impl IntoIterator<Item = (String, String)>) -> Self {
+        for (name, value) in vars {
+            if let Some(part) = borril_kernel::secret_part(Some(&name), &value)
+                && part.chars().count() >= borril_kernel::MIN_SECRET_CHARS
+                && !self.secret_values.iter().any(|known| known == part)
+            {
+                self.secret_values.push(part.to_string());
+            }
+        }
+        self.secret_values
+            .sort_by_key(|v| std::cmp::Reverse(v.len()));
+        self
+    }
+
+    /// Returns `input` with every value in [`secret_values`](Self::secret_values) replaced by
+    /// [`MASK`](borril_kernel::MASK), for text the model or a person wrote.
+    pub fn redact_str(&self, input: &str) -> String {
+        replace_all(input, &self.secret_values)
+    }
+
+    /// Returns `value` with [`redact_str`](Self::redact_str) applied to every string and key.
     pub fn redact_value(&self, value: Value) -> Value {
         if self.secret_values.is_empty() {
             return value;
@@ -868,15 +953,60 @@ impl OutputHygiene {
         }
     }
 
+    fn known(&self) -> Vec<String> {
+        let mut known = self.learned.values();
+        known.extend(self.secret_values.iter().cloned());
+        known.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        known
+    }
+
+    /// Returns tool output with every credential masked: the known values and what
+    /// [`mask_text`](borril_kernel::mask_text) finds.
+    pub fn mask_str(&self, input: &str) -> String {
+        borril_kernel::mask_text(&replace_all(input, &self.known()))
+    }
+
+    /// Returns tool output with [`mask_str`](Self::mask_str) applied to every string, and the
+    /// string value of every key that names a credential, such as `"password"`, masked whole.
+    pub fn mask_value(&self, value: Value) -> Value {
+        self.mask_with(value, &self.known())
+    }
+
+    fn mask_with(&self, value: Value, known: &[String]) -> Value {
+        match value {
+            Value::String(s) => Value::String(borril_kernel::mask_text(&replace_all(&s, known))),
+            Value::Array(arr) => Value::Array(
+                arr.into_iter()
+                    .map(|item| self.mask_with(item, known))
+                    .collect(),
+            ),
+            Value::Object(map) => {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    let v = match v {
+                        Value::String(text) => Value::String(borril_kernel::mask_value(
+                            Some(&k),
+                            &borril_kernel::mask_text(&replace_all(&text, known)),
+                        )),
+                        other => self.mask_with(other, known),
+                    };
+                    out.insert(replace_all(&k, known), v);
+                }
+                Value::Object(out)
+            }
+            other => other,
+        }
+    }
+
     pub fn sanitize_error(&self, message: &str, max_bytes: usize) -> String {
         if let Some(fatal_body) = message.strip_prefix(FATAL_TOOL_ERROR_PREFIX) {
-            let clean = self.redact_str(fatal_body);
+            let clean = self.mask_str(fatal_body);
             return format!(
                 "{FATAL_TOOL_ERROR_PREFIX}{}",
                 truncate_head_tail_utf8(&clean, max_bytes)
             );
         }
-        let clean = self.redact_str(message);
+        let clean = self.mask_str(message);
         truncate_head_tail_utf8(&clean, max_bytes)
     }
 
@@ -889,9 +1019,10 @@ impl OutputHygiene {
         source_trust: TrustLevel,
         now_ms: u64,
     ) -> (Value, usize) {
-        let redacted_val = self.redact_value(value);
+        let known = self.known();
+        let redacted_val = self.mask_with(value, &known);
         let raw_serialized = serde_json::to_string(&redacted_val).unwrap_or_default();
-        let redacted_str = self.redact_str(&raw_serialized);
+        let redacted_str = replace_all(&raw_serialized, &known);
         let byte_len = redacted_str.len();
 
         let final_val: Value = serde_json::from_str(&redacted_str)
@@ -964,7 +1095,11 @@ impl OutputHygiene {
         now_ms: u64,
     ) -> Option<Value> {
         let details = details.filter(|d| !d.is_null())?;
-        let redacted = self.redact_str(&serde_json::to_string(&self.redact_value(details)).ok()?);
+        let known = self.known();
+        let redacted = replace_all(
+            &serde_json::to_string(&self.mask_with(details, &known)).ok()?,
+            &known,
+        );
         let byte_len = redacted.len();
         if byte_len <= borril_kernel::MAX_TOOL_DETAILS_BYTES {
             return Some(serde_json::from_str(&redacted).unwrap_or(Value::String(redacted)));

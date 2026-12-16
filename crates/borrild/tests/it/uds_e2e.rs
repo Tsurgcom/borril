@@ -642,6 +642,7 @@ async fn uds_e2e_observer_no_hijack_pricing_metrics_artifacts_and_stale_socket_g
     let hygiene = OutputHygiene {
         max_inline_bytes: 256,
         secret_values: vec!["sk-secret-xyz".into()],
+        ..OutputHygiene::default()
     };
     let rt = BorrilRuntime::new(store, hygiene);
     rt.register_provider(provider).await;
@@ -922,7 +923,7 @@ async fn uds_e2e_observer_no_hijack_pricing_metrics_artifacts_and_stale_socket_g
     assert_eq!(art["found"], true);
     assert_eq!(art["artifact"]["truncated"], true);
     let content = art["artifact"]["content"].as_str().unwrap();
-    assert!(content.contains("[REDACTED]"));
+    assert!(content.contains("***"));
     assert!(!content.contains("sk-secret-xyz"));
 
     let obs_mut_err = send_rpc(

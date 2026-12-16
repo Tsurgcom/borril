@@ -175,6 +175,7 @@ impl BorrilRuntime {
 
 impl RuntimeInner {
     pub(crate) fn record_secrets(&self, session: &InstanceId, source: &str, values: Vec<String>) {
+        self.hygiene.learned.add(values.iter().cloned());
         let mut flow = self.secret_flow.lock().unwrap_or_else(|e| e.into_inner());
         let known = flow.entry(session.canonical()).or_default();
         let before = known.len();

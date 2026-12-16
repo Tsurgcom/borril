@@ -447,7 +447,7 @@ async fn history_hides_from_clients_the_secrets_the_live_view_hides() {
         .until(|m, p| m == "turn.completed" && p["turn_id"] == turn_id.as_str())
         .await;
     let live = watcher.until_event("user_message").await;
-    assert_eq!(live["text"], "my key is [REDACTED]");
+    assert_eq!(live["text"], "my key is ***");
 
     let user_text = |history: &Value| -> String {
         history["entries"]
@@ -462,7 +462,7 @@ async fn history_hides_from_clients_the_secrets_the_live_view_hides() {
     for conn in [&mut b, &mut watcher] {
         let shown = user_text(&conn.rpc("instance.history", query.clone()).await.unwrap());
         assert!(!shown.contains(SECRET), "{shown}");
-        assert!(shown.contains("my key is [REDACTED]"), "{shown}");
+        assert!(shown.contains("my key is ***"), "{shown}");
     }
     let raw = user_text(&owner.host.rpc("instance.history", query).await.unwrap());
     assert!(

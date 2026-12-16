@@ -1564,14 +1564,14 @@ impl BorrilRuntime {
     ///
     /// Typed tools get this through [`ToolCx::progress`]. A raw [`ToolHandler`], such as a
     /// bridge to tools in another process, calls it with the turn, call id and tool name.
-    /// Secrets the runtime's output hygiene knows are redacted from the message and data.
+    /// Credentials are masked from the message and data as from a tool result.
     pub fn tool_progress_callback(&self) -> crate::typed_tool::ToolProgressCallback {
         let residents = self.inner.residents.clone();
         let hygiene = self.inner.hygiene.clone();
         Arc::new(move |turn_id, call_id, tool_name, progress| {
             let progress = ToolProgress {
-                message: progress.message.map(|m| hygiene.redact_str(&m)),
-                data: hygiene.redact_value(progress.data),
+                message: progress.message.map(|m| hygiene.mask_str(&m)),
+                data: hygiene.mask_value(progress.data),
             };
             let residents = residents.clone();
             let turn_id = turn_id.to_string();

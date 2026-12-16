@@ -431,7 +431,7 @@ async fn run_case_05_pos_artifact_spill_and_read_artifact_tool() -> CaseReport {
     let started = Instant::now();
     let expects = EvalExpects {
         outcome_kind: Some("completed".into()),
-        response_contains: vec!["REDACTED".into()],
+        response_contains: vec!["***".into()],
         response_not_contains: vec!["sk-super-secret-token-999".into()],
         tools_used: vec!["big_secret_read".into(), "read_artifact".into()],
         exact_tool_calls: Some(2),
@@ -483,9 +483,9 @@ async fn run_case_05_pos_artifact_spill_and_read_artifact_tool() -> CaseReport {
                         _ => None,
                     })
                     .expect("expected read_artifact content");
-                assert!(chunk_str.contains("[REDACTED]"));
+                assert!(chunk_str.contains("***"));
                 assert!(!chunk_str.contains("sk-super-secret-token-999"));
-                RecordingProvider::text_turn("Artifact verified with [REDACTED] secret.")
+                RecordingProvider::text_turn("Artifact verified with *** secret.")
             })),
         ],
     ));
@@ -493,6 +493,7 @@ async fn run_case_05_pos_artifact_spill_and_read_artifact_tool() -> CaseReport {
     let hygiene = OutputHygiene {
         max_inline_bytes: 512,
         secret_values: vec!["sk-super-secret-token-999".into()],
+        ..OutputHygiene::default()
     };
     let log = RecordingToolLog::new();
     let rt = BorrilRuntime::new(store, hygiene);

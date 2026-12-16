@@ -63,7 +63,7 @@ impl RuntimeBuilder {
         Self {
             store_source: StoreSource::InMemory,
             sqlite_options: SqliteOptions::default(),
-            hygiene: OutputHygiene::default(),
+            hygiene: OutputHygiene::from_env(),
             telemetry: TelemetryExporter::disabled(),
             config: RuntimeConfig::default(),
             catalog: None,
@@ -99,6 +99,8 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Sets how credentials are masked and large results spilled. Defaults to
+    /// [`OutputHygiene::from_env`], which masks the credentials in the process environment.
     pub fn hygiene(mut self, hygiene: OutputHygiene) -> Self {
         self.hygiene = hygiene;
         self

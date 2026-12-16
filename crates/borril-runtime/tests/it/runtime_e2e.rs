@@ -288,6 +288,7 @@ async fn e2e_streaming_tool_pipelining_redacts_secrets_before_spilling_artifact(
     let hygiene = OutputHygiene {
         max_inline_bytes: 512,
         secret_values: vec!["sk-super-secret-token-999".into()],
+        ..OutputHygiene::default()
     };
     let rt = BorrilRuntime::new(store.clone(), hygiene);
     rt.register_provider(provider.clone()).await;
@@ -319,7 +320,7 @@ async fn e2e_streaming_tool_pipelining_redacts_secrets_before_spilling_artifact(
         .expect("expected projected Tool message");
     let tool_str = serde_json::to_string(&tool_msg.blocks).unwrap();
     assert!(!tool_str.contains("sk-super-secret-token-999"));
-    assert!(tool_str.contains("[REDACTED]"));
+    assert!(tool_str.contains("***"));
 
     let art_id = tool_msg
         .blocks
@@ -335,7 +336,7 @@ async fn e2e_streaming_tool_pipelining_redacts_secrets_before_spilling_artifact(
         .unwrap()
         .expect("artifact stored");
     assert!(!stored.content.contains("sk-super-secret-token-999"));
-    assert!(stored.content.contains("[REDACTED]"));
+    assert!(stored.content.contains("***"));
 }
 
 #[tokio::test]
