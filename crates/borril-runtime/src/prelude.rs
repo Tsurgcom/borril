@@ -1,6 +1,6 @@
 pub use crate::agent_def::{AgentDef, DEFAULT_PORT_ID};
 pub use crate::builder::RuntimeBuilder;
-pub use crate::events::{AgentEvent, GapChannel, ToolProgress};
+pub use crate::events::{AgentEvent, GapChannel, MessageSource, ToolProgress};
 pub use crate::fn_tool::{FnTool, tool_fn};
 pub use crate::hooks::HookHandler;
 pub use crate::plugin::{Plugin, PluginRegistrar};

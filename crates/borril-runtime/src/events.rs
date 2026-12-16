@@ -43,6 +43,61 @@ impl ToolProgress {
     }
 }
 
+/// Where a message that starts or steers a turn came from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MessageSource {
+    /// The host or one of its clients, named by its label when it gave one.
+    Host {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// A schedule of the instance fired.
+    Schedule,
+    /// A proactive wake decided to speak.
+    Proactive,
+    /// Another agent sent it over the message bus.
+    Agent { from: String },
+}
+
+/// One attachment of a message, without its content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentSummary {
+    /// `text`, `image` or `document`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
+impl AttachmentSummary {
+    /// Summarises `part`, leaving its content out.
+    pub fn of(part: &borril_kernel::ContentPart) -> Self {
+        match part {
+            borril_kernel::ContentPart::Text { .. } => Self {
+                kind: "text".into(),
+                media_type: None,
+                filename: None,
+            },
+            borril_kernel::ContentPart::Image { media_type, .. } => Self {
+                kind: "image".into(),
+                media_type: Some(media_type.clone()),
+                filename: None,
+            },
+            borril_kernel::ContentPart::Document {
+                media_type,
+                filename,
+                ..
+            } => Self {
+                kind: "document".into(),
+                media_type: Some(media_type.clone()),
+                filename: filename.clone(),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
@@ -207,6 +262,21 @@ pub enum AgentEvent {
     PermissionModeChanged {
         mode: PermissionMode,
     },
+    /// The message that started a turn, right after its [`TurnStarted`](Self::TurnStarted),
+    /// or a steer the running turn accepted.
+    ///
+    /// Lets every client show what was asked, whoever asked it. Secrets the runtime's output
+    /// hygiene knows are redacted from `text`.
+    UserMessage {
+        turn_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentSummary>,
+        source: MessageSource,
+        /// Whether the message steers a running turn instead of starting one.
+        #[serde(default)]
+        steer: bool,
+    },
 }
 
 impl AgentEvent {
@@ -231,6 +301,7 @@ impl AgentEvent {
             | Self::Suspended { turn_id, .. }
             | Self::ToolJudged { turn_id, .. }
             | Self::InteractionAnswered { turn_id, .. }
+            | Self::UserMessage { turn_id, .. }
             | Self::TurnFinished { turn_id, .. } => Some(turn_id.as_str()),
             Self::Gap { .. }
             | Self::TurnsUndone { .. }

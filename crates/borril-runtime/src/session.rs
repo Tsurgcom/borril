@@ -377,6 +377,7 @@ impl Session {
                 input.host_truth,
                 idempotency_key,
                 preamble,
+                self.label.clone(),
             )
             .await?;
         Ok(TurnStream::new(
@@ -549,7 +550,14 @@ impl Session {
     ///
     /// Fails when the session cannot be loaded.
     pub async fn steer(&self, message: impl Into<String>) -> Result<bool, RuntimeError> {
-        self.runtime.steer(&self.instance_id, message).await
+        match &self.label {
+            Some(by) => {
+                self.runtime
+                    .steer_as(&self.instance_id, message, by.clone())
+                    .await
+            }
+            None => self.runtime.steer(&self.instance_id, message).await,
+        }
     }
 
     /// Replaces the session's older history with a summary now, with optional instructions

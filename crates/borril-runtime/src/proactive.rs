@@ -763,6 +763,7 @@ impl RuntimeInner {
             provenance: borril_kernel::Provenance {
                 wake: true,
                 tainted: false,
+                by: None,
             },
         };
         let turn_id = match self

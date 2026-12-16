@@ -8,7 +8,7 @@ use crate::status::{LiveTool, Meter, Status, status_line};
 use borril_kernel::{PendingInteraction, PermissionMode, TurnOutcome};
 use borril_runtime::{
     AgentEvent, CheckpointTarget, CommandInfo, CommandKind, CommandOutcome, CommandSource,
-    FileChangeKind, RestorePlan, RestoreRequest, SkipReason,
+    FileChangeKind, MessageSource, RestorePlan, RestoreRequest, SkipReason,
 };
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
@@ -1418,6 +1418,44 @@ impl<W: Write> Ui<W> {
                 {
                     let verdict = if approved { "approved" } else { "refused" };
                     self.say(format!("✓ {verdict} by {}", clean_line(&by)), Tone::Notice);
+                }
+            }
+            AgentEvent::UserMessage {
+                text,
+                attachments,
+                source,
+                steer,
+                ..
+            } => {
+                let who = match source {
+                    MessageSource::Host { by: Some(by) }
+                        if Some(by.as_str()) == self.own_label() =>
+                    {
+                        return;
+                    }
+                    MessageSource::Host { by: Some(by) } => by,
+                    MessageSource::Host { by: None } => "the host".into(),
+                    MessageSource::Schedule => "a schedule".into(),
+                    MessageSource::Proactive => "a proactive check".into(),
+                    MessageSource::Agent { from } => from,
+                };
+                if steer {
+                    self.say(format!("↳ {} (from {who})", clean_line(&text)), Tone::Dim);
+                } else {
+                    self.echo_user(&text);
+                    self.say(format!("  from {who}"), Tone::Dim);
+                }
+                if !attachments.is_empty() {
+                    let names: Vec<String> = attachments
+                        .iter()
+                        .map(|a| {
+                            a.filename
+                                .clone()
+                                .or_else(|| a.media_type.clone())
+                                .unwrap_or_else(|| a.kind.clone())
+                        })
+                        .collect();
+                    self.say(format!("  + {}", names.join(", ")), Tone::Dim);
                 }
             }
             AgentEvent::PermissionModeChanged { mode } => {

@@ -234,4 +234,7 @@ impl InputOrigin {
 pub struct Provenance {
     pub wake: bool,
     pub tainted: bool,
+    /// The client that sent the message, such as an attached terminal, when it named itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }

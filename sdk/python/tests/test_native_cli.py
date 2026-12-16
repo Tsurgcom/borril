@@ -417,10 +417,13 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         a.send("hi\r")
         await a.idle("Hello from A.")
         await b.idle("Hello from A.")
+        self.assertIn("in terminal", b.text().split("Hello from A.")[0])
+        self.assertNotIn("from ", a.text().split("Hello from A.")[0].split("hi")[-1])
 
         b.send("clean up\r")
         await b.expect("approve?")
         await a.expect("approve?")
+        self.assertIn("clean up", a.text())
         b.send("y\r")
         await b.expect("Wiped.")
         await a.expect("approved by")

@@ -133,6 +133,15 @@ async fn a_subscriber_sees_turns_it_did_not_start_across_hibernation() {
     let AgentEvent::TurnStarted { turn_id, .. } = started else {
         unreachable!()
     };
+    let asked = next(&mut events).await;
+    assert!(
+        matches!(
+            &asked,
+            AgentEvent::UserMessage { text, source: MessageSource::Schedule, steer: false, .. }
+                if text == "wake up"
+        ),
+        "{asked:?}"
+    );
     let text = until(&mut events, |e| matches!(e, AgentEvent::MessageEnd { .. })).await;
     assert!(matches!(text, AgentEvent::MessageEnd { text, .. } if text == "woke up"));
     let finished = until(&mut events, |e| {
@@ -245,4 +254,71 @@ async fn a_permission_mode_change_reaches_subscribers_of_an_idle_agent() {
         next(&mut events).await,
         AgentEvent::PermissionModeChanged { mode } if mode == template_mode
     ));
+}
+
+#[tokio::test]
+async fn every_subscriber_sees_what_was_asked_and_by_whom_with_secrets_redacted() {
+    let provider = Arc::new(
+        ScriptedProvider::new("scripted", vec![answer("noted"), answer("also noted")])
+            .with_token_delay(Duration::from_millis(100)),
+    );
+    let rt = BorrilRuntime::builder()
+        .store(Arc::new(SqliteStore::open_in_memory().unwrap()))
+        .provider(provider)
+        .hygiene(borril_runtime::OutputHygiene {
+            secret_values: vec!["hunter2".into()],
+            ..Default::default()
+        })
+        .agent(AgentDef::new("assistant").model("scripted/model"))
+        .build()
+        .await
+        .unwrap();
+    let a = rt.session("assistant", "ada").with_label("terminal A");
+    let mut b = rt
+        .session("assistant", "ada")
+        .with_label("terminal B")
+        .events();
+
+    let turn = a.send("my password is hunter2").await.unwrap();
+    let started = next(&mut b).await;
+    let AgentEvent::TurnStarted { turn_id, .. } = started else {
+        panic!("{started:?}")
+    };
+    let asked = next(&mut b).await;
+    assert_eq!(
+        asked,
+        AgentEvent::UserMessage {
+            turn_id: turn_id.clone(),
+            text: "my password is [REDACTED]".into(),
+            attachments: Vec::new(),
+            source: MessageSource::Host {
+                by: Some("terminal A".into())
+            },
+            steer: false,
+        }
+    );
+    assert!(
+        rt.session("assistant", "ada")
+            .with_label("terminal B")
+            .steer("and hunter2 again")
+            .await
+            .unwrap()
+    );
+    let steered = until(&mut b, |e| {
+        matches!(e, AgentEvent::UserMessage { steer: true, .. })
+    })
+    .await;
+    assert_eq!(
+        steered,
+        AgentEvent::UserMessage {
+            turn_id,
+            text: "and [REDACTED] again".into(),
+            attachments: Vec::new(),
+            source: MessageSource::Host {
+                by: Some("terminal B".into())
+            },
+            steer: true,
+        }
+    );
+    drop(turn);
 }

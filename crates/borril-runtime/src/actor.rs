@@ -3,7 +3,10 @@ use crate::compaction::{
     run_compaction_summary,
 };
 use crate::context::ActorContext;
-use crate::events::{AgentEvent, GapChannel, SequencedAgentEvent, host_event_turn_id};
+use crate::events::{
+    AgentEvent, AttachmentSummary, GapChannel, MessageSource, SequencedAgentEvent,
+    host_event_turn_id,
+};
 use crate::hooks::{
     AfterCompactInput, BeforeCompactDecision, BeforeCompactInput, BeforeProviderRequestInput,
     HookHandler, OnYieldDecision, OnYieldInput,
@@ -535,6 +538,7 @@ pub enum ActorCommand {
     },
     Steer {
         steer: SteerMessage,
+        by: Option<String>,
         reply: SteerReply,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
@@ -1255,6 +1259,7 @@ struct ActorExecutionState {
     auto_recall_in_flight: bool,
     instance_tainted: bool,
     pending_mailbox_item: Option<crate::store::QueuedMailboxItem>,
+    pending_user_message: Option<AgentEvent>,
     pending_commands: std::collections::VecDeque<ActorCommand>,
     deferred_compactions: std::collections::VecDeque<ActorCommand>,
     compact_waiters: Vec<CompactWaiter>,
@@ -1289,6 +1294,7 @@ impl ActorExecutionState {
             turn_spent_before_microdollars: 0,
             instance_tainted: initially_tainted,
             pending_mailbox_item: None,
+            pending_user_message: None,
             pending_commands: std::collections::VecDeque::new(),
             deferred_compactions: std::collections::VecDeque::new(),
             compact_waiters: Vec::new(),
@@ -2156,6 +2162,7 @@ async fn start_mailbox_turn(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    exec.pending_user_message = Some(user_message_event(&item.envelope, &handles.hygiene));
     exec.turn_spent_before_microdollars = if item.attempts > 0 {
         spent_by_turn_tree(handles.store.as_ref(), &item.envelope.turn_id).await
     } else {
@@ -2297,7 +2304,9 @@ async fn handle_actor_command(
             }
             false
         }
-        ActorCommand::Steer { steer, reply, .. } => {
+        ActorCommand::Steer {
+            steer, by, reply, ..
+        } => {
             if let Some(stream_task) = exec.active_stream.as_ref()
                 && stream_task.output_emitted.load(Ordering::Acquire)
             {
@@ -2336,11 +2345,29 @@ async fn handle_actor_command(
                     }
                 }
             }
+            let echo = applied
+                .then(|| state.active_turn.as_ref().map(|t| t.turn_id.clone()))
+                .flatten()
+                .or_else(|| {
+                    applied
+                        .then(|| state.suspended.as_ref().map(|s| s.turn_id.clone()))
+                        .flatten()
+                })
+                .map(|turn_id| AgentEvent::UserMessage {
+                    turn_id,
+                    text: handles.hygiene.redact_str(&steer.content),
+                    attachments: Vec::new(),
+                    source: MessageSource::Host { by },
+                    steer: true,
+                });
             let effects = if applied || !state.accepts_steer() {
                 borril_kernel::step(state, KernelEvent::SteeringArrived(steer))
             } else {
                 Vec::new()
             };
+            if let Some(echo) = echo {
+                handles.events.emit_agent_event(echo);
+            }
             if let Some(sender) = take_reply(&reply) {
                 let _ = sender.send(applied);
             }
@@ -4300,7 +4327,17 @@ async fn drive_effects(
                 }
             }
             Effect::EmitHostEvent(ev) => {
+                let started = match &ev {
+                    HostEvent::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
+                    _ => None,
+                };
                 handles.events.emit_host(ev);
+                if let Some(turn_id) = started
+                    && let Some(message) = exec.pending_user_message.take()
+                    && message.turn_id() == Some(turn_id.as_str())
+                {
+                    handles.events.emit_agent_event(message);
+                }
             }
             Effect::PersistHeadMove { .. } | Effect::HeadMoveRefused { .. } => {}
             Effect::SendBusMessage {
@@ -4327,6 +4364,7 @@ async fn drive_effects(
                         provenance: borril_kernel::Provenance {
                             wake: false,
                             tainted,
+                            by: None,
                         },
                     };
                     let _ = handles.store.enqueue_mailbox(&target, &env, None).await;
@@ -5942,6 +5980,44 @@ async fn apply_on_yield_decision(
             expected, observed, ..
         }) => Ok(KernelEvent::FenceLost { expected, observed }),
         Err(err) => Err(err),
+    }
+}
+
+fn user_message_event(envelope: &borril_kernel::Envelope, hygiene: &OutputHygiene) -> AgentEvent {
+    let text = match &envelope.payload {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => ["message", "text", "content", "question", "prompt", "input"]
+            .into_iter()
+            .find_map(|k| map.get(k).and_then(Value::as_str))
+            .map(str::to_string)
+            .unwrap_or_else(|| envelope.payload.to_string()),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    let source = match &envelope.sender {
+        borril_kernel::SenderRef::Instance(from) => MessageSource::Agent {
+            from: from.canonical(),
+        },
+        borril_kernel::SenderRef::Host
+            if crate::proactive::is_proactive_turn(&envelope.turn_id) =>
+        {
+            MessageSource::Proactive
+        }
+        borril_kernel::SenderRef::Host if envelope.provenance.wake => MessageSource::Schedule,
+        borril_kernel::SenderRef::Host => MessageSource::Host {
+            by: envelope.provenance.by.clone(),
+        },
+    };
+    AgentEvent::UserMessage {
+        turn_id: envelope.turn_id.clone(),
+        text: hygiene.redact_str(&text),
+        attachments: envelope
+            .attachments
+            .iter()
+            .map(AttachmentSummary::of)
+            .collect(),
+        source,
+        steer: false,
     }
 }
 

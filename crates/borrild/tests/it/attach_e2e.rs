@@ -326,6 +326,9 @@ async fn an_attached_client_sees_every_event_of_a_turn_it_did_not_start() {
     let events = b.events();
     let kinds: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
     assert_eq!(kinds.first(), Some(&"turn_started"), "{kinds:?}");
+    assert_eq!(events[1]["type"], "user_message", "{kinds:?}");
+    assert_eq!(events[1]["text"], "go");
+    assert_eq!(events[1]["source"], json!({"kind": "host", "by": "owner"}));
     let args: String = events
         .iter()
         .filter(|e| e["type"] == "tool_call_args_delta")
@@ -364,6 +367,17 @@ async fn an_attached_client_sees_every_event_of_a_turn_it_did_not_start() {
         })
         .await;
     }
+    let asked: Vec<&Value> = b
+        .events()
+        .into_iter()
+        .filter(|e| e["type"] == "user_message" && e["turn_id"] != turn_id.as_str())
+        .collect();
+    assert_eq!(asked.len(), 2);
+    assert!(
+        asked
+            .iter()
+            .all(|e| e["source"] == json!({"kind": "host", "by": "terminal B"}))
+    );
     let started = b.until_event("compaction_started").await;
     assert_eq!(started["reason"], "threshold");
     let compacted = b.until_event("compaction").await;

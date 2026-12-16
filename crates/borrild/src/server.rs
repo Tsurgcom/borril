@@ -1187,8 +1187,8 @@ async fn handle_request(
         "registry.register_hooks" => (handle_register_hooks(state, conn_id, params).await, None),
         "registry.list" => (handle_registry_list(state, params).await, None),
         "instance.prewarm" => (handle_prewarm(state, params).await, None),
-        "instance.dispatch" => handle_dispatch(state, conn_id, params).await,
-        "instance.steer" => (handle_steer(state, params).await, None),
+        "instance.dispatch" => handle_dispatch(state, session, params).await,
+        "instance.steer" => (handle_steer(state, session, params).await, None),
         "instance.cancel" => (handle_cancel(state, params).await, None),
         "instance.resume" => handle_resume(state, session, params).await,
         "instance.watch" => handle_watch(state, session, params).await,
@@ -3222,9 +3222,10 @@ async fn handle_command_invoke(state: &DaemonState, params: Value) -> Result<Val
 
 async fn handle_dispatch(
     state: &Arc<DaemonState>,
-    conn_id: u64,
+    session: &ConnSession,
     params: Value,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
+    let conn_id = session.conn_id;
     let p: DispatchParams = match serde_json::from_value(params) {
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e.to_string())), None),
@@ -3300,6 +3301,7 @@ async fn handle_dispatch(
             p.host_truth,
             p.idempotency_key.as_deref(),
             preamble,
+            session.answered_by(),
         )
         .await
     {
@@ -4036,15 +4038,19 @@ struct SteerParams {
     content: String,
 }
 
-async fn handle_steer(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+async fn handle_steer(
+    state: &DaemonState,
+    session: &ConnSession,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: SteerParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
-    let applied = state
-        .runtime
-        .steer(&id, p.content)
-        .await
-        .map_err(|e| RpcError::internal(e.to_string()))?;
+    let applied = match session.answered_by() {
+        Some(by) => state.runtime.steer_as(&id, p.content, by).await,
+        None => state.runtime.steer(&id, p.content).await,
+    }
+    .map_err(|e| RpcError::internal(e.to_string()))?;
     Ok(json!({
         "action": if applied { "queued" } else { "not_applied" },
         "applied": applied,

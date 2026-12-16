@@ -783,6 +783,7 @@ impl RuntimeInner {
                 provenance: borril_kernel::Provenance {
                     wake: false,
                     tainted,
+                    by: None,
                 },
             };
             let enq = self.enqueue_admitted(target, &env, None).await?;
@@ -2498,6 +2499,7 @@ impl BorrilRuntime {
             host_truth,
             idempotency_key,
             Vec::new(),
+            None,
         )
         .await
     }
@@ -2506,7 +2508,9 @@ impl BorrilRuntime {
     /// instructions and skills a parsed command line adds ahead of it.
     ///
     /// Pass the `preamble` of a [`ParsedInput::Message`](crate::ParsedInput::Message) from
-    /// [`parse_input`](Self::parse_input) of text the user typed.
+    /// [`parse_input`](Self::parse_input) of text the user typed. `by` names the client that
+    /// sent the message, such as an attached terminal, in the
+    /// [`AgentEvent::UserMessage`](crate::AgentEvent::UserMessage) every client sees.
     ///
     /// # Errors
     ///
@@ -2521,6 +2525,7 @@ impl BorrilRuntime {
         host_truth: Option<Value>,
         idempotency_key: Option<&str>,
         preamble: Vec<borril_kernel::InputPreamble>,
+        by: Option<String>,
     ) -> Result<DispatchHandle, RuntimeError> {
         let (tx, guard, events) = self.inner.ensure_resident(instance_id).await?;
 
@@ -2534,7 +2539,10 @@ impl BorrilRuntime {
             host_truth,
             timestamp_ms: now_epoch_ms(),
             preamble,
-            provenance: Default::default(),
+            provenance: borril_kernel::Provenance {
+                by,
+                ..Default::default()
+            },
         };
         let enq = self
             .inner
@@ -2638,6 +2646,7 @@ impl BorrilRuntime {
         host_truth: Option<Value>,
         idempotency_key: Option<&str>,
         preamble: Vec<borril_kernel::InputPreamble>,
+        by: Option<String>,
     ) -> Result<(String, AgentEventSubscription), RuntimeError> {
         let (tx, guard, _live, agent_events) = self
             .inner
@@ -2654,7 +2663,10 @@ impl BorrilRuntime {
             host_truth,
             timestamp_ms: now_epoch_ms(),
             preamble,
-            provenance: Default::default(),
+            provenance: borril_kernel::Provenance {
+                by,
+                ..Default::default()
+            },
         };
         let enq = self
             .inner
@@ -2841,7 +2853,32 @@ impl BorrilRuntime {
         instance_id: &InstanceId,
         content: impl Into<String>,
     ) -> Result<bool, RuntimeError> {
-        let content = content.into();
+        self.steer_inner(instance_id, content.into(), None).await
+    }
+
+    /// Steers the running turn as [`steer`](Self::steer) does, naming the client that sent
+    /// the steer, such as an attached terminal, in the
+    /// [`AgentEvent::UserMessage`](crate::AgentEvent::UserMessage) every client sees.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the instance cannot be loaded.
+    pub async fn steer_as(
+        &self,
+        instance_id: &InstanceId,
+        content: impl Into<String>,
+        by: impl Into<String>,
+    ) -> Result<bool, RuntimeError> {
+        self.steer_inner(instance_id, content.into(), Some(by.into()))
+            .await
+    }
+
+    async fn steer_inner(
+        &self,
+        instance_id: &InstanceId,
+        content: String,
+        by: Option<String>,
+    ) -> Result<bool, RuntimeError> {
         let ts = now_epoch_ms();
         let (tx, rx) = oneshot::channel();
         let reply: crate::actor::SteerReply = Arc::new(StdMutex::new(Some(tx)));
@@ -2853,6 +2890,7 @@ impl BorrilRuntime {
                     timestamp_ms: ts,
                     seq: 0,
                 },
+                by: by.clone(),
                 reply: reply.clone(),
                 _residency_guard: guard,
             })

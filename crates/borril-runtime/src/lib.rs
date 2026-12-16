@@ -69,7 +69,9 @@ pub use config_file::{
     CONFIG_ENV, ConfigError, ConfigFile, ConfigMcpServer, PROFILE_ENV, resolve_profile,
 };
 pub use context::ActorContext;
-pub use events::{AgentEvent, GapChannel, SequencedAgentEvent, ToolProgress};
+pub use events::{
+    AgentEvent, AttachmentSummary, GapChannel, MessageSource, SequencedAgentEvent, ToolProgress,
+};
 pub use fn_tool::{FnTool, tool_fn};
 pub use hooks::{
     AfterCompactInput, AfterToolInput, AfterTurnInput, BeforeCompactDecision, BeforeCompactInput,
