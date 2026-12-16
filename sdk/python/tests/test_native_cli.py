@@ -384,6 +384,13 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         b = Pty(argv, _env(), self.dir.name)
         await b.expect("attached: another process holds this agent")
         self.assertNotIn("attached", a.text())
+        hosts = f"borril._clihost {path}"
+        for _ in range(100):
+            running = subprocess.run(["pgrep", "-f", hosts], capture_output=True)
+            if len(running.stdout.split()) == 1:
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(len(running.stdout.split()), 1, "only the owner's host runs")
 
         a.send("hi\r")
         await a.idle("Hello from A.")

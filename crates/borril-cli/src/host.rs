@@ -164,6 +164,7 @@ pub async fn serve_host<R, W>(
     let db = opts.db.clone();
     let label = terminal_label(&who.user);
     if let Some(remote) = reach_holder(db.as_deref(), &who, &label, false).await {
+        drop((reader, writer));
         return attached(remote, handshake.template_id, db, who, ready, closed).await;
     }
     let launched = match launch(opts).await {
@@ -178,6 +179,7 @@ pub async fn serve_host<R, W>(
         Err((true, e)) => {
             match reach_holder(db.as_deref(), &who, &label, true).await {
                 Some(remote) => {
+                    drop((reader, writer));
                     return attached(remote, handshake.template_id, db, who, ready, closed).await;
                 }
                 None => {
