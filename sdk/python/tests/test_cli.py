@@ -128,7 +128,7 @@ class TestDoctor(unittest.TestCase):
         self.assertNotIn(FAKE_KEY, result.stdout + result.stderr)
         self.assertIn("ANTHROPIC_API_KEY=set", result.stdout)
         self.assertIn("OPENAI_API_KEY=unset", result.stdout)
-        self.assertIn("borril SDK protocol 0.10", result.stdout)
+        self.assertIn("borril SDK protocol 0.11", result.stdout)
 
     def test_json_shape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
