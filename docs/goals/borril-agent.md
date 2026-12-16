@@ -37,9 +37,12 @@ The UI is therefore written against one session interface with two implementatio
 These gaps are fixed in Borril before the agent is built on top of it. Each fix is its own change, with tests, and is usable by any embedder, not only the agent.
 
 1. **Web and MCP.**
-   - A web fetch tool turns pages into text marked as untrusted. Web search uses provider-native search where the model has it, with a pluggable backend otherwise.
-   - MCP gains the streamable HTTP transport and loading from `borril.toml`.
-   - The daemon's MCP mounts, which are stored and validated but never connected, are either wired up or removed.
+   - Native web search is checked live against each provider that offers it.
+   - A `SearchBackend` can be supplied from Python or over the wire, not only in Rust.
+   - MCP servers over HTTP can authenticate with OAuth.
+   - Stdio MCP speaks the protocol's newer revision.
+   - Search cost is counted in `TurnResult.cost`.
+   - A failed search releases the spend reservation it held.
 2. **The terminal UI.**
    - The UI gains:
      - Markdown and syntax highlighting;
@@ -49,9 +52,6 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
      - a status line with model, context use and spend;
      - smooth streaming.
    - The pure parts are unit-tested, as `editor.rs` and `screen.rs` are today.
-3. **Loose ends of attach.**
-   - History returns the user's messages as stored, while the live message event redacts known secrets, so a client that replays history can show what the live view hid. Both should redact alike.
-   - Proactive messages and messages from another agent carry their source on the live message event, but no test drives either one.
 
 ## Why
 
