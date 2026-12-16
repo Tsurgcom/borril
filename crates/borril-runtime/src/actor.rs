@@ -29,7 +29,7 @@ use crate::tools::{
 use crate::typed_tool::{Permission, extract_fatal_tool_error};
 use borril_kernel::{
     BackgroundCompaction, CancelReason, CancelScope, CompactionReason, ConcurrencyClass,
-    ContextFragment, Effect, EntryMetadata, Envelope, ExecutionTreeBudget, FailureCode,
+    ContextFragment, Effect, EntryMetadata, Envelope, EpochFacts, ExecutionTreeBudget, FailureCode,
     FragmentKind, FragmentRole, FrameEntryKind, FrameLog, HeadMoveRefusal, HeadMoveReport,
     HostEvent, InstanceId, InstanceState, JUDGE_INTERACTION_KIND, JudgeRequest, KernelEvent,
     LifecycleState, ModelError, ModelRef, ModelResponse, PendingToolCall, PermissionMode,
@@ -1771,14 +1771,17 @@ async fn run_instance_actor_inner(
                     state.tree_budget = fresh_turn_tree_budget(&state.template);
                 }
                 let zone = inbound_zone(&state, &handles, envelope.timestamp_ms);
+                let now_ms = now_epoch_ms();
+                let epoch = epoch_facts_if_needed(&state, &handles, now_ms).await;
                 Some(KernelEvent::MailboxPop {
                     envelope,
-                    now_ms: now_epoch_ms(),
+                    now_ms,
                     zone,
                     turn_started_at_ms,
                     turn_spent_before_microdollars: std::mem::take(
                         &mut exec.turn_spent_before_microdollars,
                     ),
+                    epoch,
                 })
             }
             ActorInternalEvent::OnYieldResolved {
@@ -1832,6 +1835,7 @@ async fn run_instance_actor_inner(
                         Some(KernelEvent::BackgroundCompactionFinished {
                             new_checkpoint_seq,
                             result: Ok(summary),
+                            epoch: Some(epoch_facts_now(&state, &handles).await),
                         })
                     }
                     CompactionTaskOutcome::Declined { detail }
@@ -1846,6 +1850,7 @@ async fn run_instance_actor_inner(
                         Some(KernelEvent::BackgroundCompactionFinished {
                             new_checkpoint_seq,
                             result: Err(detail),
+                            epoch: None,
                         })
                     }
                     CompactionTaskOutcome::FenceLost { expected, observed } => {
@@ -1879,6 +1884,7 @@ async fn run_instance_actor_inner(
                         Some(KernelEvent::CompactionCompleted {
                             summary,
                             new_checkpoint_seq,
+                            epoch: Some(epoch_facts_now(&state, &handles).await),
                         })
                     }
                     CompactionTaskOutcome::Declined { detail }
@@ -2033,6 +2039,31 @@ fn prepare_cancel_event(
     KernelEvent::CancelRequested { reason }
 }
 
+async fn epoch_facts_now(state: &InstanceState, handles: &ActorHandles) -> EpochFacts {
+    epoch_facts_at(state, handles, now_epoch_ms()).await
+}
+
+async fn epoch_facts_at(state: &InstanceState, handles: &ActorHandles, now_ms: u64) -> EpochFacts {
+    let stored = handles
+        .timezone
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let name = stored.or_else(|| state.template.time.timezone.clone());
+    crate::prompts::epoch_facts(&handles.template.session_context, name.as_deref(), now_ms).await
+}
+
+async fn epoch_facts_if_needed(
+    state: &InstanceState,
+    handles: &ActorHandles,
+    now_ms: u64,
+) -> Option<EpochFacts> {
+    if !state.needs_epoch_context() {
+        return None;
+    }
+    Some(epoch_facts_at(state, handles, now_ms).await)
+}
+
 fn inbound_zone(
     state: &InstanceState,
     handles: &ActorHandles,
@@ -2115,12 +2146,15 @@ async fn start_mailbox_turn(
     }
     let zone = inbound_zone(state, handles, item.envelope.timestamp_ms);
     refresh_tool_policies(state, handles, exec).await;
+    let now_ms = now_epoch_ms();
+    let epoch = epoch_facts_if_needed(state, handles, now_ms).await;
     let effects = borril_kernel::step(
         state,
         KernelEvent::MailboxPop {
             envelope: item.envelope,
-            now_ms: now_epoch_ms(),
+            now_ms,
             zone,
+            epoch,
             turn_started_at_ms: item.turn_started_at_ms,
             turn_spent_before_microdollars: std::mem::take(
                 &mut exec.turn_spent_before_microdollars,

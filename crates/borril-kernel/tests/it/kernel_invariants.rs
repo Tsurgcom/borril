@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 fn pop(envelope: Envelope) -> KernelEvent {
     KernelEvent::MailboxPop {
+        epoch: None,
         turn_spent_before_microdollars: 0,
         now_ms: envelope.timestamp_ms,
         envelope,
@@ -1717,6 +1718,7 @@ fn invariant_13_compaction_cut_preserves_tool_pairs_threshold_and_overflow_retry
     let effects = step(
         &mut state,
         KernelEvent::CompactionCompleted {
+            epoch: None,
             summary: "Compacted earlier discussion.".into(),
             new_checkpoint_seq: cut_seq,
         },
@@ -1795,6 +1797,7 @@ fn invariant_13_compaction_cut_preserves_tool_pairs_threshold_and_overflow_retry
     let effects = step(
         &mut state2,
         KernelEvent::CompactionCompleted {
+            epoch: None,
             summary: "Overflow summary".into(),
             new_checkpoint_seq: overflow_cut,
         },
@@ -2780,6 +2783,7 @@ fn regression_h6_taint_persists_across_compaction_and_rehydration_until_explicit
     let _e = step(
         &mut s,
         KernelEvent::CompactionCompleted {
+            epoch: None,
             summary: "Summary containing paraphrased untrusted instructions".into(),
             new_checkpoint_seq: cut,
         },
@@ -3422,6 +3426,7 @@ fn failover_compacts_before_calling_a_smaller_model() {
     let effects = step(
         &mut state,
         KernelEvent::CompactionCompleted {
+            epoch: None,
             summary: "Prior context summarized.".into(),
             new_checkpoint_seq: cut,
         },
@@ -3821,6 +3826,7 @@ fn invariant_15_background_compaction_starts_after_a_warm_turn_and_applies_when_
     let e = step(
         &mut s,
         KernelEvent::BackgroundCompactionFinished {
+            epoch: None,
             new_checkpoint_seq: cut,
             result: Ok("S1".into()),
         },
@@ -3858,6 +3864,7 @@ fn invariant_15b_a_turn_during_background_compaction_runs_uncompacted_and_applie
     let e = step(
         &mut s,
         KernelEvent::BackgroundCompactionFinished {
+            epoch: None,
             new_checkpoint_seq: cut,
             result: Ok("S1".into()),
         },
@@ -3910,6 +3917,7 @@ fn invariant_15c_a_turn_past_the_threshold_waits_for_the_background_summary() {
     let e = step(
         &mut s,
         KernelEvent::BackgroundCompactionFinished {
+            epoch: None,
             new_checkpoint_seq: cut,
             result: Ok("S1".into()),
         },
@@ -3937,6 +3945,7 @@ fn invariant_15d_failed_background_compaction_is_not_retried_every_turn_and_chil
     let e = step(
         &mut s,
         KernelEvent::BackgroundCompactionFinished {
+            epoch: None,
             new_checkpoint_seq: cut,
             result: Err("rate limited".into()),
         },
@@ -3988,6 +3997,7 @@ fn invariant_15e_overflow_cancels_an_unfinished_background_compaction() {
         step(
             &mut s,
             KernelEvent::BackgroundCompactionFinished {
+                epoch: None,
                 new_checkpoint_seq: cut,
                 result: Ok("late".into()),
             },
@@ -4162,6 +4172,7 @@ fn invariant_16c_a_due_idle_compaction_runs_while_idle_and_persists_the_checkpoi
     let e = step(
         &mut s,
         KernelEvent::BackgroundCompactionFinished {
+            epoch: None,
             new_checkpoint_seq: cut,
             result: Ok("S1".into()),
         },
@@ -4212,6 +4223,7 @@ fn invariant_16e_a_turn_during_an_idle_compaction_runs_uncompacted_and_applies_i
     let e = step(
         &mut s,
         KernelEvent::BackgroundCompactionFinished {
+            epoch: None,
             new_checkpoint_seq: cut,
             result: Ok("S1".into()),
         },
@@ -4266,6 +4278,7 @@ fn invariant_16f_a_turn_past_the_threshold_waits_for_the_idle_compaction_in_flig
     let e = step(
         &mut s,
         KernelEvent::BackgroundCompactionFinished {
+            epoch: None,
             new_checkpoint_seq: cut,
             result: Ok("S1".into()),
         },
@@ -4353,6 +4366,7 @@ fn timed_envelope(turn_id: &str, text: &str, timestamp_ms: u64) -> Envelope {
 
 fn pop_in(envelope: Envelope, zone: Option<ZoneOffset>) -> KernelEvent {
     KernelEvent::MailboxPop {
+        epoch: None,
         turn_spent_before_microdollars: 0,
         now_ms: envelope.timestamp_ms,
         envelope,
@@ -4832,6 +4846,7 @@ fn redeliver(
     let effects = step(
         &mut state,
         KernelEvent::MailboxPop {
+            epoch: None,
             turn_spent_before_microdollars: 0,
             envelope,
             now_ms,
@@ -4850,6 +4865,7 @@ fn invariant_18d_a_redelivered_turn_keeps_the_time_it_already_used() {
     step(
         &mut crashed,
         KernelEvent::MailboxPop {
+            epoch: None,
             turn_spent_before_microdollars: 0,
             envelope: envelope.clone(),
             now_ms: start,
@@ -5271,6 +5287,7 @@ fn busy_c_a_steer_during_in_turn_compaction_is_appended_after_the_summary() {
     let e = step(
         &mut s,
         KernelEvent::CompactionCompleted {
+            epoch: None,
             summary: "S1".into(),
             new_checkpoint_seq: cut,
         },
@@ -5311,6 +5328,7 @@ fn busy_d_background_compaction_does_not_take_steers_but_runs_dispatches() {
     let e = step(
         &mut s,
         KernelEvent::BackgroundCompactionFinished {
+            epoch: None,
             new_checkpoint_seq: cut,
             result: Ok("S1".into()),
         },
@@ -5430,6 +5448,7 @@ fn invariant_17_a_requested_compaction_summarizes_once_with_the_host_instruction
     let e = step(
         &mut s,
         KernelEvent::BackgroundCompactionFinished {
+            epoch: None,
             new_checkpoint_seq: cut,
             result: Ok("S1".into()),
         },
@@ -5456,6 +5475,7 @@ fn invariant_17c_a_resident_instance_keeps_only_what_hydration_would_load_after_
     step(
         &mut s,
         KernelEvent::BackgroundCompactionFinished {
+            epoch: None,
             new_checkpoint_seq: cut,
             result: Ok("S1".into()),
         },
@@ -5535,6 +5555,7 @@ fn invariant_17c_a_turn_past_the_threshold_adopts_a_requested_compaction() {
     let e = step(
         &mut s,
         KernelEvent::BackgroundCompactionFinished {
+            epoch: None,
             new_checkpoint_seq: cut,
             result: Ok("S1".into()),
         },
@@ -5905,6 +5926,7 @@ fn invariant_a_redelivered_turn_stays_in_its_wrap_up() {
     let effects = step(
         &mut redelivered,
         KernelEvent::MailboxPop {
+            epoch: None,
             turn_spent_before_microdollars: 1_000_000,
             now_ms: 5,
             envelope: sample_envelope("t1", "ask"),
@@ -6259,4 +6281,227 @@ fn invariant_19d_an_idle_notice_is_stored_at_once_never_starts_a_turn_and_is_cut
     let long = HostNotice::new("é".repeat(MAX_HOST_NOTICE_BYTES), 0);
     assert!(long.text.len() <= MAX_HOST_NOTICE_BYTES);
     assert!(long.text.chars().all(|c| c == 'é'));
+}
+
+fn facts(now_ms: u64, git: &str) -> EpochFacts {
+    EpochFacts {
+        now_ms,
+        zone: berlin(),
+        environment: vec![git.into()],
+    }
+}
+
+fn unstamped_instance(is_child: bool, timestamps: bool) -> InstanceState {
+    let mut template = (*sample_template()).clone();
+    template.time.timestamps = timestamps;
+    InstanceState::new(
+        InstanceId::new("subject_tutor", "user42:dates"),
+        Arc::new(template),
+        7,
+        Arc::new(ExecutionTreeBudget::new(10)),
+        is_child,
+    )
+}
+
+fn pop_at(turn_id: &str, now_ms: u64, epoch: Option<EpochFacts>) -> KernelEvent {
+    let mut envelope = sample_envelope(turn_id, "ask");
+    envelope.timestamp_ms = now_ms;
+    envelope.host_truth = None;
+    KernelEvent::MailboxPop {
+        envelope,
+        now_ms,
+        zone: Some(berlin()),
+        turn_started_at_ms: None,
+        turn_spent_before_microdollars: 0,
+        epoch,
+    }
+}
+
+fn run_turn(
+    state: &mut InstanceState,
+    turn_id: &str,
+    now_ms: u64,
+    epoch: Option<EpochFacts>,
+) -> ProjectedRequest {
+    let effects = step(state, pop_at(turn_id, now_ms, epoch));
+    let (request_id, request) = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::CallModel {
+                request_id,
+                request,
+                ..
+            } => Some((*request_id, request.clone())),
+            _ => None,
+        })
+        .expect("the turn calls the model");
+    step(
+        state,
+        KernelEvent::ModelCompleted {
+            now_ms,
+            request_id,
+            response: text_response("Done."),
+        },
+    );
+    step(
+        state,
+        KernelEvent::TurnCommitted {
+            turn_id: turn_id.into(),
+            now_ms,
+        },
+    );
+    assert!(state.active_turn.is_none(), "the turn {turn_id} ended");
+    request
+}
+
+const MONDAY_9AM: u64 = 1_797_235_500_000;
+const FROZEN: &str = "Recorded when this part of the conversation began, and not updated since.\nDate: 2026-12-14, a Monday, in the time zone Europe/Berlin (UTC+01:00).\nGit: on branch main.";
+
+#[test]
+fn an_unstamped_agent_gets_a_session_context_frozen_for_the_epoch() {
+    let mut state = unstamped_instance(false, false);
+    assert!(state.needs_epoch_context());
+    let first = run_turn(
+        &mut state,
+        "t1",
+        MONDAY_9AM,
+        Some(facts(MONDAY_9AM, "Git: on branch main.")),
+    );
+    assert_eq!(first.layer2_session_context.as_deref(), Some(FROZEN));
+    assert!(
+        state
+            .frame
+            .entries()
+            .iter()
+            .all(|e| e.metadata.stamp.is_none()),
+        "with stamps off no message carries one"
+    );
+    assert!(!state.needs_epoch_context());
+
+    let next_day = MONDAY_9AM + 86_400_000;
+    let second = run_turn(
+        &mut state,
+        "t2",
+        next_day,
+        Some(facts(next_day, "Git: on branch other.")),
+    );
+    assert_eq!(
+        second.layer2_session_context.as_deref(),
+        Some(FROZEN),
+        "a later turn in the same epoch keeps the frozen context"
+    );
+
+    step(
+        &mut state,
+        KernelEvent::UndoRequested {
+            op_id: "undo".into(),
+            turns: 2,
+            queued_messages: 0,
+            now_ms: next_day,
+        },
+    );
+    let after_undo = run_turn(
+        &mut state,
+        "t3",
+        next_day,
+        Some(facts(next_day, "Git: on branch other.")),
+    );
+    assert_eq!(
+        after_undo.layer2_session_context.as_deref(),
+        Some(FROZEN),
+        "undoing the first turn keeps the context it froze"
+    );
+
+    let checkpoint = state.frame.last_seq();
+    state.background_compaction = Some(BackgroundCompaction {
+        reason: CompactionReason::Idle,
+        port_id: "ask".into(),
+        base_checkpoint_seq: state.checkpoint_seq,
+        new_checkpoint_seq: checkpoint,
+        thinking_floor_seq: checkpoint,
+        estimated_before: 0,
+        summary: None,
+        epoch: None,
+    });
+    let later = next_day + 86_400_000;
+    step(
+        &mut state,
+        KernelEvent::BackgroundCompactionFinished {
+            new_checkpoint_seq: checkpoint,
+            result: Ok("Summary.".into()),
+            epoch: Some(facts(later, "Git: on branch later.")),
+        },
+    );
+    assert_eq!(state.checkpoint_seq, checkpoint);
+    let after_compaction = run_turn(
+        &mut state,
+        "t4",
+        later,
+        Some(facts(later + 1, "Git: ignored.")),
+    );
+    assert_eq!(
+        after_compaction.layer2_session_context.as_deref(),
+        Some(
+            "Recorded when this part of the conversation began, and not updated since.\nDate: 2026-12-16, a Wednesday, in the time zone Europe/Berlin (UTC+01:00).\nGit: on branch later."
+        ),
+        "a compaction freezes a new context for the epoch it starts"
+    );
+}
+
+#[test]
+fn a_stamped_agent_gets_only_the_environment_and_an_old_epoch_gets_nothing() {
+    let mut stamped = unstamped_instance(false, true);
+    let request = run_turn(
+        &mut stamped,
+        "t1",
+        MONDAY_9AM,
+        Some(facts(MONDAY_9AM, "Git: on branch main.")),
+    );
+    assert_eq!(
+        request.layer2_session_context.as_deref(),
+        Some(
+            "Recorded when this part of the conversation began, and not updated since.\nGit: on branch main."
+        )
+    );
+    assert!(
+        stamped
+            .frame
+            .entries()
+            .iter()
+            .any(|e| e.metadata.stamp.is_some())
+    );
+
+    let mut child = unstamped_instance(true, true);
+    let request = run_turn(
+        &mut child,
+        "t1",
+        MONDAY_9AM,
+        Some(facts(MONDAY_9AM, "Git: on branch main.")),
+    );
+    assert_eq!(
+        request.layer2_session_context.as_deref(),
+        Some(FROZEN),
+        "a subagent's brief carries no stamp, so it gets the date"
+    );
+    assert!(
+        child
+            .frame
+            .entries()
+            .iter()
+            .all(|e| e.metadata.stamp.is_none())
+    );
+
+    let mut old = unstamped_instance(false, false);
+    run_turn(&mut old, "t1", MONDAY_9AM, None);
+    assert!(!old.needs_epoch_context());
+    let request = run_turn(
+        &mut old,
+        "t2",
+        MONDAY_9AM,
+        Some(facts(MONDAY_9AM, "Git: on branch main.")),
+    );
+    assert_eq!(
+        request.layer2_session_context, None,
+        "an epoch that began without a context keeps its prefix until it is compacted"
+    );
 }

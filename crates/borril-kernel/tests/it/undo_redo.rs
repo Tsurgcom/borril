@@ -88,6 +88,7 @@ fn envelope(turn_id: &str, text: &str, ts: u64, truth: Value) -> Envelope {
 
 fn pop(env: Envelope) -> KernelEvent {
     KernelEvent::MailboxPop {
+        epoch: None,
         turn_spent_before_microdollars: 0,
         now_ms: env.timestamp_ms,
         envelope: env,
@@ -682,6 +683,7 @@ fn a_host_compaction_blocks_head_moves_while_it_runs_and_then_becomes_the_floor(
     step(
         &mut s,
         KernelEvent::BackgroundCompactionFinished {
+            epoch: None,
             new_checkpoint_seq: cut,
             result: Ok("summary".into()),
         },
@@ -735,6 +737,7 @@ fn undo_discards_an_unapplied_summary_that_saw_the_undone_turns() {
         .unwrap()
         .seq;
     let background = |floor: u64| BackgroundCompaction {
+        epoch: None,
         reason: CompactionReason::Background,
         port_id: "ask".into(),
         base_checkpoint_seq: 0,

@@ -344,6 +344,7 @@ pub struct BackgroundCompaction {
     pub thinking_floor_seq: u64,
     pub estimated_before: u32,
     pub summary: Option<String>,
+    pub epoch: Option<crate::time::EpochFacts>,
 }
 
 pub struct InstanceState {
@@ -536,6 +537,20 @@ impl InstanceState {
 
     pub fn frame_holds_uncleared_taint(&self) -> bool {
         self.frame.last_tainted_seq() > self.taint_cleared_through_seq
+    }
+
+    /// Returns whether no message has started a turn in the current epoch, counting messages a
+    /// head move hides.
+    pub fn epoch_is_fresh(&self) -> bool {
+        !self.frame.entries().iter().any(|e| {
+            e.seq > self.checkpoint_seq && matches!(e.kind, FrameEntryKind::UserInput { .. })
+        })
+    }
+
+    /// Returns whether the current epoch still needs its session context, which the runtime
+    /// then gathers for the next turn or compaction.
+    pub fn needs_epoch_context(&self) -> bool {
+        self.epoch_is_fresh() && self.frame.epoch_context(self.checkpoint_seq).is_none()
     }
 
     pub fn epoch_core_profile(&self) -> &CoreProfile {

@@ -536,6 +536,7 @@ struct ChildRun {
     template_generation: u64,
     provider: Arc<dyn ModelProvider>,
     hooks: HookSlot,
+    session_context: Vec<crate::prompts::SessionContextSource>,
     gates: Arc<HashMap<String, Arc<dyn VerifierGateHandler>>>,
     driver: ChildDriver,
     prefix_gate: Option<PrefixGateRole>,
@@ -685,6 +686,7 @@ impl RuntimeInner {
             template_generation: entry.generation,
             provider,
             hooks: HookSlot::new(self.hooks.clone(), entry.plugin_hooks.clone()),
+            session_context: entry.session_context.clone(),
             gates: Arc::new(self.gates.read().await.clone()),
             driver,
             prefix_gate,
@@ -1474,6 +1476,7 @@ struct ChildLoop {
     policy_cache: Option<(u64, Arc<ToolPolicies>)>,
     provider: Arc<dyn ModelProvider>,
     hooks: HookSlot,
+    session_context: Vec<crate::prompts::SessionContextSource>,
     gates: Arc<HashMap<String, Arc<dyn VerifierGateHandler>>>,
     driver: ChildDriver,
     prefix_gate: Option<PrefixGateRole>,
@@ -1498,6 +1501,19 @@ struct ChildLoop {
 }
 
 impl ChildLoop {
+    async fn epoch_facts(&self, now_ms: u64) -> borril_kernel::EpochFacts {
+        let root_zone = match self.rt.residents.read().await.get(&self.record.root_id) {
+            Some(root) => root
+                .timezone
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            None => None,
+        };
+        let zone = root_zone.or_else(|| self.template.time.timezone.clone());
+        crate::prompts::epoch_facts(&self.session_context, zone.as_deref(), now_ms).await
+    }
+
     fn new(
         rt: Arc<RuntimeInner>,
         run: ChildRun,
@@ -1522,6 +1538,7 @@ impl ChildLoop {
             policy_cache: None,
             provider: run.provider,
             hooks: run.hooks,
+            session_context: run.session_context,
             gates: run.gates,
             driver: run.driver,
             prefix_gate: run.prefix_gate,
@@ -1787,6 +1804,11 @@ impl ChildLoop {
         };
         self.turn_id = format!("{}.{run_number}", self.record.subagent_id);
         let now_ms = now_epoch_ms();
+        let epoch = if state.needs_epoch_context() {
+            Some(self.epoch_facts(now_ms).await)
+        } else {
+            None
+        };
         let envelope = Envelope {
             turn_id: self.turn_id.clone(),
             port_id: self.record.port_id.clone(),
@@ -1807,6 +1829,7 @@ impl ChildLoop {
                     zone: None,
                     turn_started_at_ms: None,
                     turn_spent_before_microdollars: 0,
+                    epoch,
                 },
             )
             .await;
@@ -2387,6 +2410,7 @@ impl ChildLoop {
                         KernelEvent::CompactionCompleted {
                             summary,
                             new_checkpoint_seq,
+                            epoch: Some(self.epoch_facts(now_epoch_ms()).await),
                         },
                     ));
                 }

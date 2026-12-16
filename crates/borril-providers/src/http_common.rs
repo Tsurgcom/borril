@@ -508,6 +508,8 @@ fn push_section(out: &mut String, section: &str) {
     out.push_str(section);
 }
 
+const INSTRUCTION_TAGS: [&str; 2] = ["project_instructions", "plugin"];
+
 pub fn render_layer1_system(req: &ProjectedRequest) -> String {
     let prompt = &req.layer1_prompt;
     let mut out = String::new();
@@ -573,7 +575,10 @@ pub fn render_layer1_system(req: &ProjectedRequest) -> String {
             block.push_str(&format!(
                 "\n<{tag} {attr}=\"{}\">\n{}\n</{tag}>",
                 escape_attr(&item.source),
-                borril_kernel::neutralise_wrapper_tags(item.text.trim_end())
+                borril_kernel::neutralise_tags(
+                    &borril_kernel::neutralise_wrapper_tags(item.text.trim_end()),
+                    &INSTRUCTION_TAGS
+                )
             ));
         }
         block.push_str("\n</app_instructions>");
@@ -660,12 +665,25 @@ pub fn render_layer2_epoch(req: &ProjectedRequest) -> Option<String> {
         Value::Object(m) => !m.is_empty(),
         _ => true,
     };
-    if !has_profile && !has_truth {
+    let session = req
+        .layer2_session_context
+        .as_deref()
+        .map(str::trim_end)
+        .filter(|text| !text.is_empty());
+    if !has_profile && !has_truth && session.is_none() {
         return None;
     }
 
     let mut out = String::new();
+    if let Some(session) = session {
+        out.push_str("<session_context>\n");
+        out.push_str(session);
+        out.push_str("\n</session_context>");
+    }
     if has_profile {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
         out.push_str("<core_profile>\n");
         out.push_str(&serde_json::to_string(&req.layer2_core_profile).unwrap_or_default());
         out.push_str("\n</core_profile>");

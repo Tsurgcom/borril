@@ -18,7 +18,9 @@ use crate::state::{
     BackgroundCompaction, InstanceState, LifecycleState, PendingToolCall, ResumePoint, StreamState,
     SuspendedSnapshot, ToolCallResult, ToolCallSlot, TurnPhase, TurnState,
 };
-use crate::time::{ZoneOffset, render_budget_note, render_message_stamp};
+use crate::time::{
+    EpochFacts, ZoneOffset, render_budget_note, render_epoch_date, render_message_stamp,
+};
 use crate::tool_call::ResolvedToolCall;
 use crate::types::{
     CancelReason, CompactionReason, ConcurrencyClass, DenialSource, Envelope, FailureCode,
@@ -51,11 +53,12 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             zone,
             turn_started_at_ms,
             turn_spent_before_microdollars,
+            epoch,
         } => {
             if !state.is_child_subagent {
                 state.tree_budget.seed_spent(turn_spent_before_microdollars);
             }
-            handle_mailbox_pop(state, envelope, now_ms, zone, turn_started_at_ms)
+            handle_mailbox_pop(state, envelope, now_ms, zone, turn_started_at_ms, epoch)
         }
         KernelEvent::SteeringArrived(steer) => handle_steering(state, steer),
         KernelEvent::NoticeArrived(notice) => handle_notice(state, notice),
@@ -135,12 +138,14 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
         KernelEvent::CompactionCompleted {
             summary,
             new_checkpoint_seq,
-        } => handle_compaction_completed(state, summary, new_checkpoint_seq, false),
+            epoch,
+        } => handle_compaction_completed(state, summary, new_checkpoint_seq, false, epoch),
         KernelEvent::CompactionFailed { detail } => handle_compaction_failed(state, detail, false),
         KernelEvent::BackgroundCompactionFinished {
             new_checkpoint_seq,
             result,
-        } => handle_background_compaction_finished(state, new_checkpoint_seq, result),
+            epoch,
+        } => handle_background_compaction_finished(state, new_checkpoint_seq, result, epoch),
         KernelEvent::IdleTimerFired { now_ms } => handle_idle_timer(state, now_ms),
         KernelEvent::IdleCompactionDue {
             port_id,
@@ -205,6 +210,7 @@ fn handle_mailbox_pop(
     now_ms: u64,
     zone: Option<ZoneOffset>,
     turn_started_at_ms: Option<u64>,
+    epoch: Option<EpochFacts>,
 ) -> Vec<Effect> {
     if state.active_turn.is_some() || state.lifecycle == LifecycleState::Suspended {
         return Vec::new();
@@ -244,7 +250,7 @@ fn handle_mailbox_pop(
         ];
     }
 
-    start_turn(state, env, now_ms, zone, turn_started_at_ms)
+    start_turn(state, env, now_ms, zone, turn_started_at_ms, epoch)
 }
 
 fn start_turn(
@@ -253,6 +259,7 @@ fn start_turn(
     now_ms: u64,
     zone: Option<ZoneOffset>,
     turn_started_at_ms: Option<u64>,
+    epoch: Option<EpochFacts>,
 ) -> Vec<Effect> {
     let mut effects = Vec::new();
     let mut new_entries = Vec::new();
@@ -318,6 +325,13 @@ fn start_turn(
         }
     }
 
+    if !already_has_user_input
+        && state.epoch_is_fresh()
+        && let Some(entry) = push_epoch_context(state, &env.turn_id, epoch)
+    {
+        new_entries.push(entry);
+    }
+
     if !already_has_user_input {
         for preamble in env.preamble {
             if preamble
@@ -341,7 +355,7 @@ fn start_turn(
             state.history_version += 1;
         }
         let stamp = zone
-            .filter(|_| state.template.time.timestamps)
+            .filter(|_| state.template.time.timestamps && !state.is_child_subagent)
             .map(|zone| render_message_stamp(env.timestamp_ms, &zone, state.last_message_at_ms));
         let previous_message_at_ms = state.last_message_at_ms;
         state.last_message_at_ms = Some(
@@ -575,6 +589,7 @@ fn start_background_compaction(
         None,
     );
     state.background_compaction = Some(BackgroundCompaction {
+        epoch: None,
         reason: CompactionReason::Background,
         port_id: port_id.to_string(),
         base_checkpoint_seq: state.checkpoint_seq,
@@ -639,6 +654,7 @@ fn handle_idle_compaction_due(
         None,
     );
     state.background_compaction = Some(BackgroundCompaction {
+        epoch: None,
         reason: CompactionReason::Idle,
         port_id: port_id.to_string(),
         base_checkpoint_seq: state.checkpoint_seq,
@@ -687,6 +703,7 @@ fn handle_compact_requested(
     );
     state.background_compaction_stalled = false;
     state.background_compaction = Some(BackgroundCompaction {
+        epoch: None,
         reason: CompactionReason::Manual,
         port_id: port_id.to_string(),
         base_checkpoint_seq: state.checkpoint_seq,
@@ -775,6 +792,7 @@ fn apply_compaction(
     summary: String,
     new_checkpoint_seq: u64,
     thinking_floor_seq: u64,
+    epoch: Option<EpochFacts>,
 ) -> Vec<FrameEntry> {
     let old_checkpoint_seq = state.checkpoint_seq;
     let slice_had_taint = state.frame.entries().iter().any(|e| {
@@ -797,9 +815,72 @@ fn apply_compaction(
     state.checkpoint_seq = new_checkpoint_seq;
     state.compaction_summary = Some(summary);
     state.frame.invalidate_usage_anchor();
-    let carried = carry_loaded_skills(state, old_checkpoint_seq);
+    let mut carried = carry_loaded_skills(state, old_checkpoint_seq);
+    if let Some(turn_id) = epoch_turn_id(state)
+        && let Some(entry) = push_epoch_context(state, &turn_id, epoch)
+    {
+        carried.push(entry);
+    }
     state.frame.forget_before(new_checkpoint_seq);
     carried
+}
+
+const EPOCH_CONTEXT_NOTE: &str =
+    "Recorded when this part of the conversation began, and not updated since.";
+
+fn epoch_turn_id(state: &InstanceState) -> Option<String> {
+    match (state.active_turn.as_ref(), state.frame.entries().last()) {
+        (Some(turn), _) => Some(turn.turn_id.clone()),
+        (None, Some(last)) => Some(last.turn_id.clone()),
+        (None, None) => None,
+    }
+}
+
+fn epoch_context_text(state: &InstanceState, facts: &EpochFacts) -> Option<String> {
+    let mut lines = Vec::new();
+    if !state.template.time.timestamps || state.is_child_subagent {
+        lines.push(format!(
+            "Date: {}.",
+            render_epoch_date(facts.now_ms, &facts.zone).replace('<', "&lt;")
+        ));
+    }
+    lines.extend(
+        facts
+            .environment
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .map(|line| line.replace('<', "&lt;")),
+    );
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!("{EPOCH_CONTEXT_NOTE}\n{}", lines.join("\n")))
+}
+
+fn push_epoch_context(
+    state: &mut InstanceState,
+    turn_id: &str,
+    epoch: Option<EpochFacts>,
+) -> Option<FrameEntry> {
+    let facts = epoch?;
+    if state.frame.epoch_context(state.checkpoint_seq).is_some() {
+        return None;
+    }
+    let text = epoch_context_text(state, &facts)?;
+    let entry = state.frame.push(
+        turn_id.to_string(),
+        FrameEntryKind::EpochContext {
+            checkpoint_seq: state.checkpoint_seq,
+            text,
+        },
+        EntryMetadata {
+            timestamp_ms: Some(facts.now_ms),
+            ..Default::default()
+        },
+    );
+    state.history_version += 1;
+    Some(entry)
 }
 
 fn persist_carried(state: &InstanceState, carried: Vec<FrameEntry>) -> Option<Effect> {
@@ -829,6 +910,7 @@ fn apply_background_summary(state: &mut InstanceState) -> Vec<Effect> {
         thinking_floor_seq,
         estimated_before,
         summary: Some(summary),
+        epoch,
     }) = state.background_compaction.take()
     else {
         return Vec::new();
@@ -836,7 +918,13 @@ fn apply_background_summary(state: &mut InstanceState) -> Vec<Effect> {
     if base_checkpoint_seq != state.checkpoint_seq {
         return Vec::new();
     }
-    let carried = apply_compaction(state, summary, new_checkpoint_seq, thinking_floor_seq);
+    let carried = apply_compaction(
+        state,
+        summary,
+        new_checkpoint_seq,
+        thinking_floor_seq,
+        epoch,
+    );
     state.background_compaction_stalled =
         estimate_current_tokens(state, &port_id) >= estimated_before;
     let mut effects: Vec<Effect> = persist_carried(state, carried).into_iter().collect();
@@ -848,6 +936,7 @@ fn handle_background_compaction_finished(
     state: &mut InstanceState,
     new_checkpoint_seq: u64,
     result: Result<String, String>,
+    epoch: Option<EpochFacts>,
 ) -> Vec<Effect> {
     let Some(bg) = state.background_compaction.as_mut() else {
         return Vec::new();
@@ -876,10 +965,11 @@ fn handle_background_compaction_finished(
         }
         Ok(summary) if adopted => {
             state.background_compaction = None;
-            handle_compaction_completed(state, summary, new_checkpoint_seq, true)
+            handle_compaction_completed(state, summary, new_checkpoint_seq, true, epoch)
         }
         Ok(summary) => {
             bg.summary = Some(summary);
+            bg.epoch = epoch;
             if state.active_turn.is_some() {
                 Vec::new()
             } else {
@@ -3610,6 +3700,7 @@ fn handle_compaction_completed(
     summary: String,
     new_checkpoint_seq: u64,
     from_background: bool,
+    epoch: Option<EpochFacts>,
 ) -> Vec<Effect> {
     let (port_id, reason, estimated_before, thinking_floor_seq) = match state.active_turn.as_ref() {
         Some(t) => match t.phase {
@@ -3634,7 +3725,13 @@ fn handle_compaction_completed(
         None => return Vec::new(),
     };
 
-    let carried = apply_compaction(state, summary, new_checkpoint_seq, thinking_floor_seq);
+    let carried = apply_compaction(
+        state,
+        summary,
+        new_checkpoint_seq,
+        thinking_floor_seq,
+        epoch,
+    );
     let mut effects: Vec<Effect> = persist_carried(state, carried).into_iter().collect();
     if from_background {
         effects.push(persist_checkpoint_effect(state));

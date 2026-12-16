@@ -26,8 +26,8 @@ pub use frame::{
     BudgetNotice, EntryMetadata, FrameEntry, FrameEntryKind, FrameLog, HiddenRanges,
     ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole, RedoStash, WRAPPER_TAGS,
     compute_host_truth_diff, deterministic_repair_id, estimate_static_overhead_tokens,
-    neutralise_wrapper_tags, project_request, select_compaction_cut, system_notice,
-    unmark_untrusted,
+    neutralise_tags, neutralise_wrapper_tags, project_request, select_compaction_cut,
+    system_notice, unmark_untrusted,
 };
 pub use guardrails::{
     GuardrailConfig, GuardrailState, OutcomeObservation, OutcomeReport, PreExecVerdict,
@@ -53,8 +53,9 @@ pub use step::{
     WRAP_UP_NOTICE, WRAP_UP_WARNING_NOTICE, step,
 };
 pub use time::{
-    ActiveHours, ClockTime, DEFAULT_PROACTIVE_MAX_PER_DAY, MIN_PROACTIVE_INTERVAL,
-    ProactiveSettings, TimeSettings, ZoneOffset, render_budget_note, render_message_stamp,
+    ActiveHours, ClockTime, DEFAULT_PROACTIVE_MAX_PER_DAY, EpochFacts, MIN_PROACTIVE_INTERVAL,
+    ProactiveSettings, TimeSettings, ZoneOffset, render_budget_note, render_epoch_date,
+    render_message_stamp,
 };
 pub use tool_call::{
     CALL_TOOL_NAME, ResolvedToolCall, SEARCH_TOOLS_NAME, closest_name, edit_distance,

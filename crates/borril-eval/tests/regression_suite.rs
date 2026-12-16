@@ -3475,6 +3475,7 @@ fn meta_wire_validator_and_prefix_stability_catch_violations() {
         stream_gen: 1,
         layer2_core_profile: CoreProfile::default(),
         layer2_host_truth_baseline: json!({}),
+        layer2_session_context: None,
         compaction_summary: summary.map(ToOwned::to_owned),
         layer3_messages: messages,
         estimated_input_tokens: 10,
@@ -4054,4 +4055,158 @@ async fn eval_undo_and_edit_are_explicit_prefix_boundaries() {
         !validate_prefix_after_rewind(&seen[..3], &persona_changed).is_empty(),
         "a head move back to the start still keeps the system prompt"
     );
+}
+
+async fn ask(rt: &BorrilRuntime, id: &InstanceId, q: &str) {
+    let (_, mut rx) = rt
+        .dispatch(id, "ask", json!({ "q": q }), None, None)
+        .await
+        .unwrap();
+    collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+}
+
+fn session_context(request: &ProjectedRequest) -> String {
+    request
+        .layer2_session_context
+        .clone()
+        .expect("the request carries a session context")
+}
+
+#[tokio::test]
+async fn the_frozen_date_keeps_the_prefix_across_turns_restart_undo_and_compaction() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let mut template = base_template("primary");
+    template.time.timestamps = false;
+    template.time.timezone = Some("Europe/Berlin".into());
+    template.budget_policy.compact_keep_recent_tokens = 10;
+    template.budget_policy.compaction_enabled = true;
+    template.allowed_subagents = vec!["critic".into()];
+    let mut critic = base_template("child");
+    critic.id = "critic".into();
+    critic.persona = "You are a strict physics critic.".into();
+    let id = InstanceId::new("tutor", "eval-frozen-date");
+
+    let primary = Arc::new(RecordingProvider::new(
+        "primary",
+        vec![
+            RecordingProvider::text_turn("first answer"),
+            RecordingProvider::tool_call_turn(vec![(
+                "c_sub".into(),
+                "spawn_subagent".into(),
+                json!({"template_id": "critic", "brief": "Check F = ma", "warm_fork": false}),
+            )]),
+            RecordingProvider::text_turn("second answer"),
+        ],
+    ));
+    let child = Arc::new(RecordingProvider::new(
+        "child",
+        vec![
+            RecordingProvider::tool_call_turn(vec![(
+                "c_none".into(),
+                "no_such_tool".into(),
+                json!({}),
+            )]),
+            RecordingProvider::text_turn("Dimensions check out."),
+        ],
+    ));
+    let rt = BorrilRuntime::new(store.clone(), OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    rt.register_provider(child.clone()).await;
+    rt.register_template(template.clone()).await.unwrap();
+    rt.register_template(critic.clone()).await.unwrap();
+    ask(&rt, &id, "first question").await;
+    ask(&rt, &id, "second question").await;
+
+    let requests = primary.seen_requests();
+    let frozen = session_context(&requests[0]);
+    assert!(frozen.contains("\nDate: "), "{frozen}");
+    assert!(
+        frozen.contains("in the time zone Europe/Berlin (UTC+0"),
+        "{frozen}"
+    );
+    for request in &requests {
+        assert_eq!(session_context(request), frozen);
+        assert_eq!(
+            render_layer2_for_check(request),
+            render_layer2_for_check(&requests[0])
+        );
+    }
+    let child_requests = child.seen_requests();
+    assert_eq!(child_requests.len(), 2);
+    let child_context = session_context(&child_requests[0]);
+    assert!(
+        child_context.contains("\nDate: "),
+        "a fresh subagent gets the date: {child_context}"
+    );
+    assert_eq!(session_context(&child_requests[1]), child_context);
+    for provider in [&primary, &child] {
+        assert!(
+            provider.wire_violations().is_empty(),
+            "{:?}",
+            provider.wire_violations()
+        );
+        assert!(
+            provider.prefix_violations().is_empty(),
+            "{:?}",
+            provider.prefix_violations()
+        );
+    }
+    rt.shutdown().await;
+
+    let restarted = Arc::new(RecordingProvider::new(
+        "primary",
+        vec![
+            RecordingProvider::text_turn("third answer"),
+            RecordingProvider::text_turn("answer after undo"),
+            RecordingProvider::text_turn("another answer"),
+            RecordingProvider::text_turn("<summary>The user asked about mechanics.</summary>"),
+            RecordingProvider::text_turn("answer after compaction"),
+        ],
+    ));
+    let rt2 = BorrilRuntime::new(store, OutputHygiene::default());
+    rt2.register_provider(restarted.clone()).await;
+    rt2.register_provider(child.clone()).await;
+    rt2.register_template(template).await.unwrap();
+    rt2.register_template(critic).await.unwrap();
+    ask(&rt2, &id, "third question").await;
+    let after_restart = restarted.seen_requests().remove(0);
+    assert_eq!(session_context(&after_restart), frozen);
+    let across = [requests.last().unwrap().clone(), after_restart];
+    assert!(validate_prefix_stability(&across).is_empty());
+    let history = [render_for_prefix_check(&across[0])];
+    let errors = validate_wire_prefix(&history, &render_for_prefix_check(&across[1]));
+    assert!(errors.is_empty(), "{errors:?}");
+
+    rt2.undo(&id, 3).await.unwrap();
+    ask(&rt2, &id, "a new first question").await;
+    let after_undo = restarted.seen_requests().remove(1);
+    assert_eq!(
+        session_context(&after_undo),
+        frozen,
+        "undoing the first turn keeps the context it froze"
+    );
+
+    ask(&rt2, &id, "a follow-up").await;
+    let report = rt2.compact(&id, None).await.unwrap();
+    assert!(report.checkpoint_seq > 0, "{report:?}");
+    ask(&rt2, &id, "after compaction").await;
+    let seen = restarted.seen_requests();
+    let after_compaction = seen.last().unwrap();
+    assert!(after_compaction.compaction_summary.is_some());
+    assert!(session_context(after_compaction).contains("\nDate: "));
+    assert!(
+        restarted.wire_violations().is_empty(),
+        "{:?}",
+        restarted.wire_violations()
+    );
+    assert!(
+        restarted.prefix_violations().is_empty(),
+        "{:?}",
+        restarted.prefix_violations()
+    );
+    rt2.shutdown().await;
+}
+
+fn render_layer2_for_check(request: &ProjectedRequest) -> Option<String> {
+    borril_providers::http_common::render_layer2_epoch(request)
 }

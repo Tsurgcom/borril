@@ -116,6 +116,13 @@ pub enum FrameEntryKind {
     Redo {
         rewind_seq: u64,
     },
+    /// The session context frozen for the epoch that starts after `checkpoint_seq`: the date
+    /// for an agent without stamps and the environment the plugins reported. It is projected
+    /// into the epoch snapshot, never as a message, and a head move never hides it.
+    EpochContext {
+        checkpoint_seq: u64,
+        text: String,
+    },
 }
 
 impl FrameEntryKind {
@@ -302,7 +309,11 @@ impl FrameLog {
     fn hide_suffix(&mut self, rewind_seq: u64, from_seq: u64) -> Vec<FrameEntry> {
         let entries = Arc::make_mut(&mut self.entries);
         let split = entries.partition_point(|e| e.seq < from_seq);
-        let hidden = entries.split_off(split);
+        let (kept, hidden): (Vec<FrameEntry>, Vec<FrameEntry>) = entries
+            .split_off(split)
+            .into_iter()
+            .partition(|e| matches!(e.kind, FrameEntryKind::EpochContext { .. }));
+        entries.extend(kept);
         if self
             .usage_anchor
             .as_ref()
@@ -322,7 +333,9 @@ impl FrameLog {
         let Some(stash) = self.redo_stack.pop() else {
             return Vec::new();
         };
-        Arc::make_mut(&mut self.entries).extend(stash.entries.iter().cloned());
+        let entries = Arc::make_mut(&mut self.entries);
+        entries.extend(stash.entries.iter().cloned());
+        entries.sort_by_key(|e| e.seq);
         self.usage_anchor = None;
         self.head_moved = true;
         stash.entries
@@ -346,6 +359,18 @@ impl FrameLog {
 
     pub fn last_seq(&self) -> u64 {
         self.next_seq.saturating_sub(1)
+    }
+
+    /// Returns the session context frozen for the epoch after `checkpoint_seq`, whether or not
+    /// a head move hides the entry that holds it.
+    pub fn epoch_context(&self, checkpoint_seq: u64) -> Option<&str> {
+        self.entries.iter().rev().find_map(|e| match &e.kind {
+            FrameEntryKind::EpochContext {
+                checkpoint_seq: epoch,
+                text,
+            } if *epoch == checkpoint_seq && e.seq > checkpoint_seq => Some(text.as_str()),
+            _ => None,
+        })
     }
 
     pub fn push(
@@ -547,6 +572,7 @@ pub(crate) fn estimate_entry_tokens(entry: &FrameEntry) -> u32 {
             ProfilePatch::Retire { slot, key } => slot.len() + key.len() + 8,
         },
         FrameEntryKind::SystemNotice { text } => text.len(),
+        FrameEntryKind::EpochContext { text, .. } => text.len() + 40,
         FrameEntryKind::ContextEdit { .. }
         | FrameEntryKind::Rewind { .. }
         | FrameEntryKind::Redo { .. } => 0,
@@ -685,6 +711,10 @@ pub struct ProjectedRequest {
 
     pub layer2_core_profile: CoreProfile,
     pub layer2_host_truth_baseline: Value,
+    /// The session context frozen for this epoch, such as the date for an agent without
+    /// stamps and a snapshot of the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer2_session_context: Option<String>,
     #[serde(default)]
     pub compaction_summary: Option<String>,
 
@@ -800,6 +830,12 @@ fn frame_steer(text: &str) -> String {
 /// the text cannot end the wrapper it sits in or open another one. The result depends only on
 /// `text`, so a stored entry renders to the same bytes on every request.
 pub fn neutralise_wrapper_tags(text: &str) -> String {
+    neutralise_tags(text, &WRAPPER_TAGS)
+}
+
+/// Rewrites every opening or closing tag named in `tags` in `text`, in any letter case, as
+/// [`neutralise_wrapper_tags`] does for the wrapper tags.
+pub fn neutralise_tags(text: &str, tags: &[&str]) -> String {
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
@@ -812,7 +848,7 @@ pub fn neutralise_wrapper_tags(text: &str) -> String {
             start + 1
         };
         let rest = &lower[name_at..];
-        let is_wrapper = WRAPPER_TAGS.iter().any(|tag| {
+        let is_wrapper = tags.iter().any(|tag| {
             rest.starts_with(tag)
                 && !rest[tag.len()..]
                     .chars()
@@ -1181,7 +1217,8 @@ pub fn project_request(
             }
             FrameEntryKind::ContextEdit { .. }
             | FrameEntryKind::Rewind { .. }
-            | FrameEntryKind::Redo { .. } => {}
+            | FrameEntryKind::Redo { .. }
+            | FrameEntryKind::EpochContext { .. } => {}
             FrameEntryKind::RecalledContext { fragments } => {
                 if let Some(text) = render_recalled_fragments(fragments) {
                     messages.push(ProjectedMessage {
@@ -1211,6 +1248,7 @@ pub fn project_request(
         stream_gen,
         layer2_core_profile: core_profile.clone(),
         layer2_host_truth_baseline: host_truth_baseline.clone(),
+        layer2_session_context: frame.epoch_context(checkpoint_seq).map(ToOwned::to_owned),
         compaction_summary: compaction_summary.map(ToOwned::to_owned),
         layer3_messages: messages,
         estimated_input_tokens: frame.estimated_tokens_with_overhead(

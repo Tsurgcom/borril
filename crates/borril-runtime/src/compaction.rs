@@ -218,6 +218,7 @@ pub async fn run_compaction_summary(
             stream_gen: 1,
             layer2_core_profile: CoreProfile::default(),
             layer2_host_truth_baseline: Value::Object(Default::default()),
+            layer2_session_context: None,
             compaction_summary: None,
             layer3_messages: vec![ProjectedMessage {
                 seq: 1,
@@ -491,7 +492,8 @@ fn format_entry_line(entry: &FrameEntry, max_chars: usize) -> Option<String> {
         }
         FrameEntryKind::ContextEdit { .. }
         | FrameEntryKind::Rewind { .. }
-        | FrameEntryKind::Redo { .. } => return None,
+        | FrameEntryKind::Redo { .. }
+        | FrameEntryKind::EpochContext { .. } => return None,
         FrameEntryKind::RecalledContext { fragments } => {
             let text: Vec<&str> = fragments.iter().map(|f| f.text.trim()).collect();
             format!(
@@ -648,6 +650,7 @@ mod tests {
             layer1_output_schema: None,
             layer2_core_profile: CoreProfile::default(),
             layer2_host_truth_baseline: Value::Null,
+            layer2_session_context: None,
             compaction_summary: None,
             layer3_messages: vec![ProjectedMessage {
                 seq: 1,

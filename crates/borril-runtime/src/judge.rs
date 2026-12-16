@@ -79,6 +79,7 @@ pub(crate) fn judge_projection(request: &JudgeRequest) -> ProjectedRequest {
         stream_gen: 0,
         layer2_core_profile: CoreProfile::default(),
         layer2_host_truth_baseline: Value::Null,
+        layer2_session_context: None,
         compaction_summary: None,
         layer3_messages: vec![ProjectedMessage {
             seq: 1,

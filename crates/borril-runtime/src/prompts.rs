@@ -38,6 +38,9 @@ impl BasePrompt {
 
 /// The `<environment>` block at the end of the system prompt.
 ///
+/// Whatever the choice, plugins the agent enables add their own lines after it, such as the
+/// coding plugin's working directory, platform and shell.
+///
 /// On the wire a preset is a string (`"default"` or `"none"`) and your own text is
 /// `{"custom": "..."}`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,5 +168,42 @@ pub(crate) fn add_project_instructions(prompt: &mut PromptLayers, source: &str, 
     };
     if !prompt.app_instructions.contains(&block) {
         prompt.app_instructions.push(block);
+    }
+}
+
+pub(crate) fn add_plugin_environment(prompt: &mut PromptLayers, text: &str) {
+    let text = text.trim();
+    if text.is_empty() || prompt.environment.lines().any(|line| line == text) {
+        return;
+    }
+    if !prompt.environment.is_empty() {
+        prompt.environment.push('\n');
+    }
+    prompt.environment.push_str(text);
+}
+
+pub(crate) type SessionContextSource = std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+const SESSION_CONTEXT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub(crate) async fn epoch_facts(
+    sources: &[SessionContextSource],
+    timezone: Option<&str>,
+    now_ms: u64,
+) -> borril_kernel::EpochFacts {
+    let mut environment = Vec::new();
+    for source in sources {
+        let source = source.clone();
+        let task = tokio::task::spawn_blocking(move || source());
+        match tokio::time::timeout(SESSION_CONTEXT_TIMEOUT, task).await {
+            Ok(Ok(lines)) => environment.extend(lines),
+            Ok(Err(e)) => tracing::warn!(error = %e, "a session context source failed"),
+            Err(_) => tracing::warn!("a session context source took too long and was left out"),
+        }
+    }
+    borril_kernel::EpochFacts {
+        now_ms,
+        zone: crate::time::zone_offset_at(timezone, now_ms),
+        environment,
     }
 }

@@ -3,7 +3,7 @@ use crate::frame::{FrameEntry, ProjectedRequest};
 use crate::permissions::{JudgeDecision, JudgeRequest};
 use crate::rewind::{HeadMoveRefusal, HeadMoveReport};
 use crate::state::{PendingToolCall, SuspendedSnapshot};
-use crate::time::ZoneOffset;
+use crate::time::{EpochFacts, ZoneOffset};
 use crate::types::{
     CancelReason, CompactionReason, ConcurrencyClass, CoreProfile, Envelope, HostNotice,
     InstanceId, PendingInteraction, ProfilePatch, ReasoningBlock, ResumeDecision, SteerMessage,
@@ -173,6 +173,9 @@ pub enum KernelEvent {
         zone: Option<ZoneOffset>,
         turn_started_at_ms: Option<u64>,
         turn_spent_before_microdollars: u64,
+        /// What the session context of a new epoch is frozen from. The runtime sends it when
+        /// the current epoch has none yet.
+        epoch: Option<EpochFacts>,
     },
     SteeringArrived(SteerMessage),
     /// A notice from the host, such as a plugin reporting that background work finished.
@@ -261,6 +264,8 @@ pub enum KernelEvent {
     CompactionCompleted {
         summary: String,
         new_checkpoint_seq: u64,
+        /// What the session context of the epoch the compaction starts is frozen from.
+        epoch: Option<EpochFacts>,
     },
     CompactionFailed {
         detail: String,
@@ -268,6 +273,8 @@ pub enum KernelEvent {
     BackgroundCompactionFinished {
         new_checkpoint_seq: u64,
         result: Result<String, String>,
+        /// What the session context of the epoch the compaction starts is frozen from.
+        epoch: Option<EpochFacts>,
     },
 
     IdleTimerFired {

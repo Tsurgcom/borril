@@ -25,6 +25,7 @@ impl SplitMix64 {
 
 fn pop(envelope: Envelope) -> KernelEvent {
     KernelEvent::MailboxPop {
+        epoch: None,
         turn_spent_before_microdollars: 0,
         now_ms: envelope.timestamp_ms,
         envelope,
@@ -505,6 +506,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                         }
                     } else {
                         KernelEvent::CompactionCompleted {
+                            epoch: None,
                             summary: "compact summary".into(),
                             new_checkpoint_seq: seq,
                         }

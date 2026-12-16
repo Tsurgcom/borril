@@ -310,6 +310,59 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
+const WEEKDAY_NAMES: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
+/// What the runtime knows when a context epoch begins, for the session context frozen into it.
+///
+/// The kernel renders the date from `now_ms` and `zone` when the agent gets no stamps, and adds
+/// the `environment` lines, such as a plugin's snapshot of the project, as they are.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochFacts {
+    /// When the epoch begins, in milliseconds since the Unix epoch.
+    pub now_ms: u64,
+    /// The instance's time zone at `now_ms`.
+    pub zone: ZoneOffset,
+    /// Lines that describe the environment at `now_ms`.
+    #[serde(default)]
+    pub environment: Vec<String>,
+}
+
+/// Renders the local date, weekday, UTC offset and zone at `timestamp_ms`, without the time.
+///
+/// # Examples
+///
+/// ```
+/// use borril_kernel::{ZoneOffset, render_epoch_date};
+///
+/// let zone = ZoneOffset { name: "Europe/Berlin".into(), utc_offset_minutes: 60 };
+/// assert_eq!(
+///     render_epoch_date(1_797_235_500_000, &zone),
+///     "2026-12-14, a Monday, in the time zone Europe/Berlin (UTC+01:00)",
+/// );
+/// ```
+pub fn render_epoch_date(timestamp_ms: u64, zone: &ZoneOffset) -> String {
+    let local_secs = (timestamp_ms / 1000) as i64 + i64::from(zone.utc_offset_minutes) * 60;
+    let days = local_secs.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let weekday = WEEKDAY_NAMES[(days + 3).rem_euclid(7) as usize];
+    let offset = zone.utc_offset_minutes;
+    let sign = if offset < 0 { '-' } else { '+' };
+    format!(
+        "{year:04}-{month:02}-{day:02}, a {weekday}, in the time zone {} (UTC{sign}{:02}:{:02})",
+        zone.name,
+        offset.unsigned_abs() / 60,
+        offset.unsigned_abs() % 60,
+    )
+}
+
 /// Renders the stamp that prefixes a message which starts a turn.
 ///
 /// The stamp gives the local date, weekday, time, UTC offset and zone at `timestamp_ms`, plus the

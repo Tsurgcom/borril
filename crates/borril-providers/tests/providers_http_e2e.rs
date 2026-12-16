@@ -68,6 +68,7 @@ fn sample_projected_request() -> ProjectedRequest {
         stream_gen: 1,
         layer2_core_profile: CoreProfile::default(),
         layer2_host_truth_baseline: json!({"subject": "physics", "level": "A-level"}),
+        layer2_session_context: None,
         compaction_summary: None,
         layer3_messages: vec![
             ProjectedMessage {

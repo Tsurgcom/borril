@@ -125,6 +125,8 @@ pub struct PluginRegistrar {
     skill_resources: SkillResources,
     instructions: Vec<String>,
     project_instructions: Vec<crate::ProjectInstructions>,
+    environment: Vec<String>,
+    session_context: Vec<crate::prompts::SessionContextSource>,
     hooks: Vec<Arc<dyn HookHandler>>,
     checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
     commands: Vec<crate::Command>,
@@ -266,6 +268,36 @@ impl PluginRegistrar {
         self
     }
 
+    /// Adds lines to the `<environment>` block of every agent that enables the plugin, such as
+    /// the working directory and the platform.
+    ///
+    /// They are fixed when the plugin is registered, so they belong to the cached prefix: give
+    /// only what stays the same for the life of the process. Text that is empty or only
+    /// whitespace is ignored.
+    pub fn environment(&mut self, text: impl Into<String>) -> &mut Self {
+        let text = text.into();
+        if !text.trim().is_empty() {
+            self.environment.push(text.trim().to_owned());
+        }
+        self
+    }
+
+    /// Adds a source of session context: lines about an environment that changes during a
+    /// session, such as the state of a project's repository.
+    ///
+    /// Borril calls `source` when a context epoch begins, at the first turn and after each
+    /// compaction, and freezes its lines with the epoch, so they stay in the cached prefix until
+    /// the next compaction. Say in the lines that they are a snapshot. `source` runs on a
+    /// blocking thread and should return within a second or two; one that takes longer than
+    /// five seconds is left out of the epoch.
+    pub fn session_context(
+        &mut self,
+        source: impl Fn() -> Vec<String> + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.session_context.push(Arc::new(source));
+        self
+    }
+
     /// Adds hooks that run only for instances whose template enables the plugin.
     pub fn hooks(&mut self, hooks: Arc<dyn HookHandler>) -> &mut Self {
         self.hooks.push(hooks);
@@ -325,6 +357,8 @@ pub(crate) struct LoadedPlugin {
     pub(crate) checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
     pub(crate) commands: Vec<crate::Command>,
     pub(crate) project_instructions: Vec<crate::ProjectInstructions>,
+    pub(crate) environment: Vec<String>,
+    pub(crate) session_context: Vec<crate::prompts::SessionContextSource>,
     pub(crate) plugin: Arc<dyn Plugin>,
 }
 
@@ -448,6 +482,8 @@ pub(crate) fn load_plugin(
         checkpoints: registrar.checkpoints,
         commands: registrar.commands,
         project_instructions: registrar.project_instructions,
+        environment: registrar.environment,
+        session_context: registrar.session_context,
         plugin,
     })
 }
@@ -465,6 +501,7 @@ pub(crate) struct PluginExpansion {
     pub(crate) meta: BTreeMap<String, PluginToolMeta>,
     pub(crate) hooks: Option<Arc<dyn HookHandler>>,
     pub(crate) checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
+    pub(crate) session_context: Vec<crate::prompts::SessionContextSource>,
 }
 
 pub(crate) fn expand_plugins(
@@ -477,6 +514,7 @@ pub(crate) fn expand_plugins(
         meta: BTreeMap::new(),
         hooks: None,
         checkpoints: None,
+        session_context: Vec::new(),
     };
     let mut hooks = Vec::new();
     let mut checkpoints_owner: Option<&str> = None;
@@ -558,6 +596,12 @@ pub(crate) fn expand_plugins(
                 &block.text,
             );
         }
+        for line in &plugin.environment {
+            crate::prompts::add_plugin_environment(&mut template.prompt, line);
+        }
+        expansion
+            .session_context
+            .extend(plugin.session_context.iter().cloned());
         if let Some(h) = &plugin.hooks {
             hooks.push(h.clone());
         }

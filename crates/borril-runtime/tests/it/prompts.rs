@@ -1,5 +1,5 @@
 use borril_kernel::{PortSpec, ProjectedRequest, StopReason, StreamMode, TokenUsage};
-use borril_providers::http_common::render_layer1_system;
+use borril_providers::http_common::{render_layer1_system, render_layer2_epoch};
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
 use borril_runtime::{BasePrompt, EnvironmentPrompt, PluginRegistrar};
@@ -169,4 +169,29 @@ async fn an_output_schema_is_explained() {
         rendered.contains("<port_output_schema>\nYour final answer must be a single JSON value")
     );
     check_snapshot("output_schema", &rendered);
+}
+
+#[tokio::test]
+async fn an_agent_without_stamps_gets_the_date_frozen_into_the_epoch() {
+    let (_, request) = system_prompt(coach("coach").purpose(PURPOSE).time(TimeSettings {
+        timestamps: false,
+        timezone: Some("Europe/Berlin".into()),
+        ..Default::default()
+    }))
+    .await;
+    let layer1 = render_layer1_system(&request);
+    assert!(!layer1.contains("bracketed stamp"));
+    let epoch = render_layer2_epoch(&request).expect("an epoch block");
+    let date_at = epoch.find("Date: ").expect("a date line");
+    let date_end = date_at + epoch[date_at..].find('\n').unwrap();
+    let date = &epoch[date_at..date_end];
+    assert!(
+        date.contains(", in the time zone Europe/Berlin (UTC+0"),
+        "{date}"
+    );
+    let normalised = epoch.replace(
+        date,
+        "Date: 2026-12-14, a Monday, in the time zone Europe/Berlin (UTC+01:00).",
+    );
+    check_snapshot("frozen_date", &format!("{layer1}\n\n{normalised}"));
 }

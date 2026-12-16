@@ -114,6 +114,7 @@ pub(crate) struct TemplateEntry {
     pub(crate) plugin_tool_meta: std::collections::BTreeMap<String, crate::plugin::PluginToolMeta>,
     pub(crate) plugin_hooks: Option<Arc<dyn HookHandler>>,
     pub(crate) checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
+    pub(crate) session_context: Vec<crate::prompts::SessionContextSource>,
     plugins: Vec<Arc<LoadedPlugin>>,
     pub(crate) commands: crate::commands::CommandRegistry,
     pub(crate) generation: u64,
@@ -2106,6 +2107,7 @@ impl BorrilRuntime {
             plugin_tool_meta: expansion.meta,
             plugin_hooks: expansion.hooks,
             checkpoints: expansion.checkpoints,
+            session_context: expansion.session_context,
             plugins: loaded,
             commands,
             generation: self
