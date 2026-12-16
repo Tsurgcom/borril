@@ -370,7 +370,10 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(term.wait(), 0)
 
     async def test_a_host_killed_mid_turn_ends_the_interface(self) -> None:
-        self.mock._responses[:] = [tool_use("c1", "slow", {"seconds": 30})]
+        self.mock._responses[:] = [
+            tool_use("c1", "slow", {"seconds": 5}),
+            text_reply("Back."),
+        ]
         path = self.write_agent()
         term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
         await term.expect("(login name)")
@@ -448,10 +451,32 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b.wait(), 0)
         self.assertEqual(len(self.mock.seen_bodies), 6)
 
-    async def test_an_attached_repl_takes_over_a_turn_its_owner_left(self) -> None:
+    async def test_an_attached_repl_reruns_a_turn_its_owner_was_killed_in(
+        self,
+    ) -> None:
+        await self.mock.stop()
+        self.mock = HeldFirstReply([text_reply("Recovered.")])
+        await self.mock.start()
+        path = self.write_agent()
+        db = str(Path(self.dir.name) / "shared.db")
+        argv = [str(CLI_BIN), "repl", str(path), "--db", db]
+        a = Pty(argv, _env(), self.dir.name)
+        await a.expect("(login name)")
+        b = Pty(argv, _env(), self.dir.name)
+        await b.expect("attached: another process holds this agent")
+        a.send("wait\r")
+        await asyncio.wait_for(self.mock.held.wait(), 20)
+        os.kill(a.pid, signal.SIGKILL)
+        os.waitpid(a.pid, 0)
+        await b.expect("went away")
+        await b.expect("Recovered.", timeout=60)
+        b.send("/exit\r")
+        self.assertEqual(b.wait(), 0)
+
+    async def test_a_tool_cut_off_by_a_killed_owner_needs_recovery(self) -> None:
         self.mock._responses[:] = [
-            tool_use("c1", "slow", {"seconds": 4}),
-            text_reply("Recovered."),
+            tool_use("c1", "slow", {"seconds": 5}),
+            text_reply("Back."),
         ]
         path = self.write_agent()
         db = str(Path(self.dir.name) / "shared.db")
@@ -461,11 +486,17 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         b = Pty(argv, _env(), self.dir.name)
         await b.expect("attached: another process holds this agent")
         a.send("wait\r")
-        await b.expect("slow")
+        await b.expect("running slow")
         os.kill(a.pid, signal.SIGKILL)
         os.waitpid(a.pid, 0)
         await b.expect("went away")
-        await b.expect("Recovered.", timeout=60)
+        await b.expect("you: wait", after="went away", timeout=60)
+        b.send("hello\r")
+        await b.expect("Back.")
+        self.assertEqual(len(self.mock.seen_bodies), 2)
+        replayed = json.dumps(self.mock.seen_bodies[1])
+        self.assertIn("c1", replayed)
+        self.assertNotIn("waited", replayed)
         b.send("/exit\r")
         self.assertEqual(b.wait(), 0)
 
