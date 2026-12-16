@@ -775,7 +775,7 @@ impl<W: Write> Ui<W> {
             Mode::Normal if self.plan => format!("plan {PROMPT}"),
             Mode::Normal => PROMPT.to_string(),
             Mode::Approve(interaction, Some(view)) if interaction.kind == ASK_USER_KIND => {
-                view.prompt()
+                view.prompt().replace(" › ", " · Esc declines › ")
             }
             Mode::Approve(interaction, _) => self.approver.prompt(interaction),
             Mode::Confirm { view, .. } => view.prompt(),
@@ -1060,6 +1060,21 @@ impl<W: Write> Ui<W> {
         }
         if self.writable() {
             self.mode = Mode::Approve(interaction, view);
+        }
+    }
+
+    /// Declines the question the model asked, telling it why when `reason` says.
+    fn decline_question(&mut self, reason: Option<&str>) {
+        let Mode::Approve(interaction, _) = std::mem::replace(&mut self.mode, Mode::Normal) else {
+            return;
+        };
+        let reason = reason
+            .filter(|r| !r.is_empty())
+            .unwrap_or("declined by user")
+            .to_string();
+        self.say(format!("  ✗ declined: {}", clean_line(&reason)), Tone::Dim);
+        if let Some(session) = self.session.clone() {
+            self.queue_job(Job::Resume(session, interaction, Decision::Reject(reason)));
         }
     }
 
@@ -1452,6 +1467,10 @@ impl<W: Write> Ui<W> {
             }
             Action::Exit => self.exit = true,
             Action::Expand => self.expand(1),
+            Action::Escape if matches!(&self.mode, Mode::Approve(i, _) if i.kind == ASK_USER_KIND) =>
+            {
+                self.decline_question(None);
+            }
             Action::Escape => {
                 self.interrupt_turn();
             }
@@ -1546,6 +1565,10 @@ impl<W: Write> Ui<W> {
             }
             Action::Submit(line) if matches!(&self.mode, Mode::Approve(i, Some(_)) if i.kind == ASK_USER_KIND) =>
             {
+                if let Some(reason) = line.trim().strip_prefix("/decline") {
+                    self.decline_question(Some(reason.trim()));
+                    return;
+                }
                 let Some(answers) = self.answer_line(&line) else {
                     return;
                 };

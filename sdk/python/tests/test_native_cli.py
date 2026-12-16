@@ -367,6 +367,8 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         self.mock._responses[:] = [
             tool_use("q1", "ask_user", COLOUR_QUESTION),
             text_reply("Blue it is."),
+            tool_use("q2", "ask_user", COLOUR_QUESTION),
+            text_reply("Fine, I'll pick."),
         ]
         path = self.write_agent("agent.ask_user = True\n")
         term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
@@ -380,6 +382,11 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await term.expect("Blue it is.")
         self.assertIn("Which colour should the logo be? → Blue", _plain(term.text()))
         self.assertIn('"label": "Blue"', json.dumps(self.mock.seen_bodies[-1]))
+        term.send("and the font?\r")
+        await term.expect("declines", after="font")
+        term.send("/decline you choose\r")
+        await term.expect("Fine, I'll pick.")
+        self.assertIn("you choose", json.dumps(self.mock.seen_bodies[-1]))
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
 
