@@ -129,8 +129,8 @@ pub struct TrustPrompt {
     pub confirm_option: String,
     /// Set once the user trusts it; the prompt is not shown while it is set.
     pub trusted: Arc<std::sync::atomic::AtomicBool>,
-    /// Records the trust, or returns why it couldn't.
-    pub on_confirm: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    /// Records the answer, `true` to trust, or returns why it couldn't.
+    pub on_answer: Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>,
 }
 
 impl std::fmt::Debug for TrustPrompt {
@@ -1262,22 +1262,32 @@ impl<W: Write> Ui<W> {
         }
         self.who = Some(who);
         self.open().await;
-        if !attached
-            && matches!(self.mode, Mode::Normal)
-            && let Some(prompt) = self.opts.trust.take()
+        if let Some(prompt) = self.opts.trust.take()
             && !prompt.trusted.load(std::sync::atomic::Ordering::SeqCst)
         {
-            let view = DialogView::new(prompt.dialog.clone());
-            let mut lines = view.header();
-            if self.opts.output == Output::Plain {
-                lines.extend(view.question_lines(false));
+            if attached || !matches!(self.mode, Mode::Normal) {
+                self.say(
+                    "⚠ this project's hooks are not trusted yet and are skipped; you'll be \
+                     asked about them when this terminal runs the agent with nothing waiting",
+                    Tone::Notice,
+                );
+            } else {
+                self.show_trust(prompt);
             }
-            self.print(lines);
-            self.mode = Mode::Trust(prompt, view);
         }
         while let Some(action) = self.pending.pop_front() {
             self.on_action(action).await;
         }
+    }
+
+    fn show_trust(&mut self, prompt: TrustPrompt) {
+        let view = DialogView::new(prompt.dialog.clone());
+        let mut lines = view.header();
+        if self.opts.output == Output::Plain {
+            lines.extend(view.question_lines(false));
+        }
+        self.print(lines);
+        self.mode = Mode::Trust(prompt, view);
     }
 
     fn command_kind(&self, name: &str) -> Option<CommandKind> {
@@ -1626,13 +1636,16 @@ impl<W: Write> Ui<W> {
                 let Mode::Trust(prompt, _) = std::mem::replace(&mut self.mode, Mode::Normal) else {
                     return;
                 };
-                let chosen = answers.first().and_then(|a| a.selected.first());
-                if chosen != Some(&prompt.confirm_option) {
-                    self.say("the project's hooks are skipped this time", Tone::Dim);
-                    return;
-                }
-                match (prompt.on_confirm)() {
-                    Ok(()) => self.say("the project's hooks are trusted and run", Tone::Dim),
+                let trust = answers.first().and_then(|a| a.selected.first())
+                    == Some(&prompt.confirm_option);
+                match (prompt.on_answer)(trust) {
+                    Ok(()) if trust => {
+                        self.say("the project's hooks are trusted and run", Tone::Dim)
+                    }
+                    Ok(()) => self.say(
+                        "the project's hooks are skipped until they change",
+                        Tone::Dim,
+                    ),
                     Err(e) => self.say(format!("✗ {}", clean_line(&e)), Tone::Error),
                 }
             }

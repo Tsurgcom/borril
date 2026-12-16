@@ -235,13 +235,12 @@ impl Extensions {
         Ok(out)
     }
 
-    /// Adds the skills and commands to `agent`. A project skill replaces a user skill of the
-    /// same name.
+    /// Adds the skills to `agent`. A project skill replaces a user skill of the same name.
     ///
     /// # Errors
     ///
     /// Returns the error when a skill clashes with one the agent already has.
-    pub fn apply(&self, mut agent: AgentDef) -> Result<AgentDef, String> {
+    pub fn with_skills(&self, mut agent: AgentDef) -> Result<AgentDef, String> {
         let mut seen: Vec<&str> = Vec::new();
         for folder in &self.skills {
             for name in folder.catalog.names() {
@@ -254,10 +253,25 @@ impl Extensions {
                 seen.push(name);
             }
         }
+        Ok(agent)
+    }
+
+    /// Adds the commands to `agent`, except those named as in `taken`, such as the commands
+    /// of the agent's plugins, which are skipped with a warning.
+    pub fn with_commands(&self, mut agent: AgentDef, taken: &[String]) -> (AgentDef, Vec<String>) {
+        let mut warnings = Vec::new();
         for command in &self.commands {
+            if taken.contains(&command.name) {
+                warnings.push(format!(
+                    "{}: /{} is built in, so this command is not loaded",
+                    command.path.display(),
+                    command.name
+                ));
+                continue;
+            }
             agent = agent.command(command.command());
         }
-        Ok(agent)
+        (agent, warnings)
     }
 }
 

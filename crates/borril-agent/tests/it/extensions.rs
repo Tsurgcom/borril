@@ -305,9 +305,13 @@ async fn project_hooks_run_only_once_trusted_and_a_change_asks_again() {
     };
     let trusted = store.is_trusted(project.path(), &digest());
     assert!(!trusted);
+    assert_eq!(store.answer(project.path(), &digest()), None);
     assert_eq!(one_turn(&project, trusted).await, None);
+    store.record(project.path(), &digest(), false).unwrap();
+    assert_eq!(store.answer(project.path(), &digest()), Some(false));
+    assert!(!store.is_trusted(project.path(), &digest()));
 
-    store.trust(project.path(), &digest()).unwrap();
+    store.record(project.path(), &digest(), true).unwrap();
     let trusted = store.is_trusted(project.path(), &digest());
     assert!(trusted);
     assert!(
@@ -317,7 +321,7 @@ async fn project_hooks_run_only_once_trusted_and_a_change_asks_again() {
     );
 
     marker_hook(project.path(), "second");
-    assert!(!store.is_trusted(project.path(), &digest()));
+    assert_eq!(store.answer(project.path(), &digest()), None);
     let _ = std::fs::remove_file(store.path());
 }
 
@@ -364,7 +368,11 @@ async fn skills_and_commands_from_both_folders_reach_the_agent() {
         .build()
         .await
         .unwrap();
-    let definition = ext.apply(AgentDef::new(AGENT_ID).model("mock/m1")).unwrap();
+    let definition = ext
+        .with_skills(AgentDef::new(AGENT_ID).model("mock/m1"))
+        .unwrap();
+    let (definition, warnings) = ext.with_commands(definition, &[]);
+    assert!(warnings.is_empty(), "{warnings:?}");
     rt.register_agent(definition).await.unwrap();
     let commands = rt.commands(AGENT_ID).await.unwrap();
     let find = |name: &str| commands.iter().find(|c| c.name == name).unwrap();
@@ -386,5 +394,58 @@ async fn skills_and_commands_from_both_folders_reach_the_agent() {
     assert!(seen.contains("Commit as fix now."), "{seen}");
     assert!(seen.contains("Project style rules."));
     assert!(!seen.contains("User style rules."));
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_command_may_not_take_a_plugin_commands_name() {
+    let project = Project::new(&[(".borril/commands/checkpoints.md", "List nothing.")]);
+    let ext = Extensions::load(
+        project.path(),
+        None,
+        &borril_runtime::builtin_command_names(),
+    )
+    .unwrap();
+    assert_eq!(ext.commands.len(), 1);
+    let provider = Arc::new(borril_providers::ScriptedProvider::new("mock", Vec::new()));
+    let rt = BorrilRuntime::builder()
+        .provider(provider)
+        .plugin(borril_agent::coding_plugin(
+            project.path(),
+            &AgentConfig::default(),
+            Some(borril_plugins::Checkpoints::new(
+                project.path().join(".git").join("checkpoints"),
+            )),
+        ))
+        .plugin(borril_plugins::WebPlugin::new())
+        .build()
+        .await
+        .unwrap();
+    rt.register_agent(borril_agent::definition(
+        &AgentConfig::default(),
+        "mock/m1",
+        &[],
+    ))
+    .await
+    .unwrap();
+    let taken: Vec<String> = rt
+        .commands(AGENT_ID)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert!(taken.contains(&"checkpoints".to_string()), "{taken:?}");
+    let definition = borril_agent::definition(&AgentConfig::default(), "mock/m1", &[]);
+    let (definition, warnings) = ext.with_commands(definition, &taken);
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("/checkpoints is built in"),
+        "{warnings:?}"
+    );
+    rt.register_agent(definition).await.unwrap();
+    let commands = rt.commands(AGENT_ID).await.unwrap();
+    let checkpoints = commands.iter().find(|c| c.name == "checkpoints").unwrap();
+    assert_eq!(checkpoints.kind, borril_runtime::CommandKind::Handler);
     rt.shutdown().await;
 }

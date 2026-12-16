@@ -170,10 +170,10 @@ pub fn hooks_digest(hooks: &[HookDef]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The projects whose hooks the user trusted, kept in one file outside every project.
+/// The user's answers about projects' hooks, kept in one file outside every project.
 ///
 /// Each project is keyed by its canonical root and remembers the digest of the hooks the
-/// user saw, so a change to them asks again.
+/// user saw and whether they trusted them, so a change to the hooks asks again.
 #[derive(Clone, Debug)]
 pub struct HookTrust {
     path: PathBuf,
@@ -190,30 +190,42 @@ impl HookTrust {
         &self.path
     }
 
-    fn read(&self) -> BTreeMap<String, String> {
+    fn read(&self) -> BTreeMap<String, Value> {
         std::fs::read_to_string(&self.path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
     }
 
-    /// Returns whether the user trusted exactly these hooks for the project at `root`.
-    pub fn is_trusted(&self, root: &Path, digest: &str) -> bool {
-        self.read()
-            .get(&root.to_string_lossy().into_owned())
-            .is_some_and(|d| d == digest)
+    /// Returns what the user answered about exactly these hooks for the project at `root`:
+    /// `Some(true)` when they trusted them, `Some(false)` when they declined, `None` when
+    /// they have not been asked or the hooks changed since.
+    pub fn answer(&self, root: &Path, digest: &str) -> Option<bool> {
+        let all = self.read();
+        let entry = all.get(&root.to_string_lossy().into_owned())?;
+        (entry["digest"] == digest)
+            .then(|| entry["trusted"].as_bool())
+            .flatten()
     }
 
-    /// Records that the user trusts the hooks with `digest` for the project at `root`,
-    /// replacing what was trusted for it before.
+    /// Returns whether the user trusted exactly these hooks for the project at `root`.
+    pub fn is_trusted(&self, root: &Path, digest: &str) -> bool {
+        self.answer(root, digest) == Some(true)
+    }
+
+    /// Records the user's answer about the hooks with `digest` for the project at `root`,
+    /// replacing any earlier answer for it.
     ///
     /// # Errors
     ///
     /// Returns the error when the store can't be written.
-    pub fn trust(&self, root: &Path, digest: &str) -> std::io::Result<()> {
+    pub fn record(&self, root: &Path, digest: &str, trusted: bool) -> std::io::Result<()> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let mut all = self.read();
-        all.insert(root.to_string_lossy().into_owned(), digest.to_string());
+        all.insert(
+            root.to_string_lossy().into_owned(),
+            json!({ "digest": digest, "trusted": trusted }),
+        );
         if let Some(dir) = self.path.parent() {
             std::fs::DirBuilder::new()
                 .recursive(true)

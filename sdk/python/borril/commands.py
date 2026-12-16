@@ -6,7 +6,7 @@ from typing import Any, Callable, Optional, TypedDict
 
 from .tools import Tool, _parse_docstring
 
-_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,63}$")
 HANDLER_TOOL_PREFIX = "command__"
 
 
@@ -79,7 +79,7 @@ class Command:
         if not _NAME_RE.match(name):
             raise ValueError(
                 f"invalid command name {name!r}: use lowercase letters, digits, "
-                "'-', '_' and '.'"
+                "'-', '_', '.' and ':'"
             )
         self.name = name
         self.kind = kind

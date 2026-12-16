@@ -1256,6 +1256,13 @@ class TestAgentExtensions(unittest.IsolatedAsyncioTestCase):
             '[[agent.hooks]]\nevent = "after_turn"\ncommand = "echo ran >> hook-ran"\n'
         )
         self.marker = self.project / "hook-ran"
+        self.user_marker = self.project / "user-hook-ran"
+        self.config = base / "config" / "borril" / "borril.toml"
+        self.config.parent.mkdir(parents=True)
+        self.config.write_text(
+            '[[agent.hooks]]\nevent = "after_turn"\n'
+            'command = "echo user >> user-hook-ran"\n'
+        )
         self.mock = MockSseServer(
             [
                 text_reply("Headless done."),
@@ -1292,12 +1299,26 @@ class TestAgentExtensions(unittest.IsolatedAsyncioTestCase):
         self.assertIn("hooks you have not trusted", once.stderr)
         self.assertEqual(once.stderr.count("not trusted"), 1, once.stderr)
         self.assertFalse(self.marker.exists())
+        self.assertEqual(self.user_marker.read_text(), "user\n")
+
+        doctor = await asyncio.to_thread(
+            subprocess.run,
+            [str(CLI_BIN), "doctor"],
+            env=self.env(),
+            cwd=str(self.project),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+        self.assertIn(f"agent config {self.config}", doctor.stdout)
+        self.assertIn(str(self.project / ".borril" / "commands"), doctor.stdout)
 
         a = Pty(argv, self.env(), str(self.project))
         await a.expect("Run this project's 1 hook?")
         self.assertIn("echo ran >> hook-ran", a.text())
         a.send("1\r")
-        await a.expect("hooks are skipped this time")
+        await a.expect("hooks are skipped until they change")
         a.send("/help\r")
         await a.expect("Check the notes (project)")
         a.send("/notes:check spelling\r")
@@ -1309,6 +1330,15 @@ class TestAgentExtensions(unittest.IsolatedAsyncioTestCase):
         a.send("/exit\r")
         self.assertEqual(a.wait(), 0)
 
+        b = Pty(argv, self.env(), str(self.project))
+        await b.expect("hooks you chose not to trust")
+        b.send("/exit\r")
+        self.assertEqual(b.wait(), 0)
+
+        (self.project / ".borril" / "borril.toml").write_text(
+            '[[agent.hooks]]\nevent = "after_turn"\n'
+            'command = "echo ran >> hook-ran"\ntimeout = 30\n'
+        )
         b = Pty(argv, self.env(), str(self.project))
         await b.expect("Run this project's 1 hook?")
         b.send("2\r")

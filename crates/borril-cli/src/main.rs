@@ -190,17 +190,19 @@ struct ProjectHooks {
     trusted: Arc<AtomicBool>,
     store: Option<HookTrust>,
     digest: String,
+    answer: Option<bool>,
 }
 
 impl ProjectHooks {
     fn new(root: &Path, extensions: &Extensions) -> Self {
         let digest = hooks_digest(&extensions.project.hooks);
         let store = trust_store_path(env_var).ok().map(HookTrust::new);
-        let trusted = store.as_ref().is_some_and(|s| s.is_trusted(root, &digest));
+        let answer = store.as_ref().and_then(|s| s.answer(root, &digest));
         Self {
-            trusted: Arc::new(AtomicBool::new(trusted)),
+            trusted: Arc::new(AtomicBool::new(answer == Some(true))),
             store,
             digest,
+            answer,
         }
     }
 }
@@ -584,7 +586,7 @@ async fn register_coding(
             coding.config.hooks.clone(),
             coding.extensions.project.hooks.clone(),
             coding.hooks.trusted.clone(),
-            notices,
+            notices.clone(),
         );
         rt.set_hook_timeout(hooks.time_budget());
         rt.register_hooks(Arc::new(hooks)).await;
@@ -602,11 +604,32 @@ async fn register_coding(
         .iter()
         .map(|server| format!("mcp-{}", server.name))
         .collect();
-    let agent = coding.extensions.apply(borril_agent::definition(
+    let agent = coding.extensions.with_skills(borril_agent::definition(
         &coding.config,
         &coding.model,
         &mcp,
     ))?;
+    let agent = if coding.extensions.commands.is_empty() {
+        agent
+    } else {
+        rt.register_agent(agent.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        let taken: Vec<String> = rt
+            .commands(borril_agent::AGENT_ID)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|c| c.source != borril_runtime::CommandSource::Skill)
+            .map(|c| c.name)
+            .chain(reserved_commands())
+            .collect();
+        let (agent, warnings) = coding.extensions.with_commands(agent, &taken);
+        for warning in warnings {
+            notices(format!("⚠ {warning}"));
+        }
+        agent
+    };
     rt.register_agent(agent).await.map_err(|e| e.to_string())?;
     if coding.plan {
         let id = borril_kernel::InstanceId::new(borril_agent::AGENT_ID, &who.user);
@@ -817,23 +840,31 @@ fn untrusted_hooks(coding: &Coding) -> bool {
 fn extension_warnings(coding: &Coding) -> Vec<String> {
     let mut warnings = coding.extensions.warnings.clone();
     if untrusted_hooks(coding) {
-        warnings.push(format!(
-            "{} has hooks you have not trusted, so they are skipped; run borril agent in a \
-             terminal to review them",
-            coding
-                .extensions
-                .project
-                .path
-                .as_deref()
-                .unwrap_or(Path::new(".borril/borril.toml"))
-                .display()
-        ));
+        let file = coding
+            .extensions
+            .project
+            .path
+            .as_deref()
+            .unwrap_or(Path::new(".borril/borril.toml"))
+            .display()
+            .to_string();
+        warnings.push(match (coding.hooks.answer, &coding.hooks.store) {
+            (Some(false), Some(store)) => format!(
+                "{file} has hooks you chose not to trust, so they are skipped; remove this \
+                 project from {} to be asked again",
+                store.path().display()
+            ),
+            _ => format!(
+                "{file} has hooks you have not trusted, so they are skipped; run borril agent \
+                 in a terminal to review them"
+            ),
+        });
     }
     warnings
 }
 
 fn trust_prompt(coding: &Coding) -> Option<ui::TrustPrompt> {
-    if !untrusted_hooks(coding) {
+    if !untrusted_hooks(coding) || coding.hooks.answer.is_some() {
         return None;
     }
     let store = coding.hooks.store.clone()?;
@@ -847,12 +878,12 @@ fn trust_prompt(coding: &Coding) -> Option<ui::TrustPrompt> {
         let matcher = hook
             .matcher
             .as_deref()
-            .map(|m| format!(" on `{m}`"))
+            .map(|m| format!(" on {m:?}"))
             .unwrap_or_default();
         body.push_str(&format!(
-            "- {}{matcher}: `{}`\n",
+            "- {}{matcher}: {:?}\n",
             hook.event.name(),
-            hook.command.replace('`', "'")
+            hook.command
         ));
     }
     let root = coding.root.clone();
@@ -874,7 +905,9 @@ fn trust_prompt(coding: &Coding) -> Option<ui::TrustPrompt> {
                     borril_kernel::DialogOption {
                         id: "skip".into(),
                         label: "Skip them".into(),
-                        description: Some("Run the agent without the project's hooks".into()),
+                        description: Some(
+                            "Remembered too; the hooks never run until they change".into(),
+                        ),
                     },
                     borril_kernel::DialogOption {
                         id: "trust".into(),
@@ -889,11 +922,11 @@ fn trust_prompt(coding: &Coding) -> Option<ui::TrustPrompt> {
         },
         confirm_option: "trust".into(),
         trusted: trusted.clone(),
-        on_confirm: Arc::new(move || {
-            store
-                .trust(&root, &digest)
-                .map_err(|e| format!("cannot save the trust in {}: {e}", store.path().display()))?;
-            trusted.store(true, Ordering::SeqCst);
+        on_answer: Arc::new(move |trust| {
+            store.record(&root, &digest, trust).map_err(|e| {
+                format!("cannot save the answer in {}: {e}", store.path().display())
+            })?;
+            trusted.store(trust, Ordering::SeqCst);
             Ok(())
         }),
     })
