@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use borril_kernel::{CompactionReason, PendingInteraction, ToolExecutionOutcome};
+use borril_kernel::{CompactionReason, PendingInteraction, ToolExecutionOutcome, TurnOutcome};
 use borril_providers::ProviderRequestOverrides;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -88,6 +88,44 @@ pub struct AfterCompactInput {
     pub summary_chars: usize,
 }
 
+/// A turn that ended, passed to [`HookHandler::after_turn`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AfterTurnInput {
+    /// The instance whose turn ended.
+    pub instance_id: String,
+    /// The turn that ended.
+    pub turn_id: String,
+    /// How it ended: completed, failed, cancelled or out of budget, never suspended.
+    pub outcome: TurnOutcome,
+}
+
+/// Which operation moved a conversation's head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadMoveKind {
+    /// Turns were taken back.
+    Undo,
+    /// Turns an undo took back were brought back.
+    Redo,
+    /// Turns were hidden so an edited message can run in their place.
+    Edit,
+}
+
+/// A head move that was committed, passed to [`HookHandler::after_head_move`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadMoveInput {
+    /// The instance whose head moved.
+    pub instance_id: String,
+    /// Undo, redo or edit.
+    pub kind: HeadMoveKind,
+    /// The turns undone, redone or hidden by the edit, oldest first.
+    pub turn_ids: Vec<String>,
+    /// The last turn still visible after the move, or `None` when none is.
+    pub head_turn_id: Option<String>,
+    /// For an edit, the turn the edited message runs as.
+    pub new_turn_id: Option<String>,
+}
+
 #[async_trait]
 pub trait HookHandler: Send + Sync {
     async fn before_provider_request(
@@ -118,6 +156,17 @@ pub trait HookHandler: Send + Sync {
     }
 
     async fn after_compact(&self, _input: AfterCompactInput) {}
+
+    /// Runs after a turn ends and is stored, whatever its outcome, but not when it suspends.
+    ///
+    /// The next turn of the instance waits for it, up to the hook timeout.
+    async fn after_turn(&self, _input: AfterTurnInput) {}
+
+    /// Runs after undo, redo or an edit moves the conversation's head and the move is stored.
+    ///
+    /// The caller of the head move gets its result after this returns, up to the hook
+    /// timeout. It never runs for a refused move.
+    async fn after_head_move(&self, _input: HeadMoveInput) {}
 }
 
 /// The hooks that apply to one instance: the host's hooks and those of its template's plugins.
@@ -158,6 +207,7 @@ impl HookSlot {
 /// arguments on to the next. `after_tool` passes each handler's outcome to the next.
 /// `on_yield` and `before_compact` take the first decision other than the default.
 /// `before_provider_request` merges overrides, later handlers winning on conflicts.
+/// `after_compact`, `after_turn` and `after_head_move` run every handler.
 pub struct ComposedHooks {
     handlers: Vec<Arc<dyn HookHandler>>,
 }
@@ -243,6 +293,18 @@ impl HookHandler for ComposedHooks {
     async fn after_compact(&self, input: AfterCompactInput) {
         for handler in &self.handlers {
             handler.after_compact(input.clone()).await;
+        }
+    }
+
+    async fn after_turn(&self, input: AfterTurnInput) {
+        for handler in &self.handlers {
+            handler.after_turn(input.clone()).await;
+        }
+    }
+
+    async fn after_head_move(&self, input: HeadMoveInput) {
+        for handler in &self.handlers {
+            handler.after_head_move(input.clone()).await;
         }
     }
 }

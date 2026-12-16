@@ -3,6 +3,7 @@
 pub mod actor;
 pub mod agent_def;
 pub mod builder;
+mod checkpoints;
 pub mod commands;
 pub mod compaction;
 pub mod config_file;
@@ -49,6 +50,10 @@ pub use borril_kernel::{
     TimeSettings, ToolDetail, UndoneSideEffect,
 };
 pub use builder::RuntimeBuilder;
+pub use checkpoints::{
+    CheckpointError, CheckpointInfo, CheckpointSide, CheckpointTarget, FileChange, FileChangeKind,
+    FileCheckpoints, RestorePlan, RestoreRequest,
+};
 pub use commands::{
     Command, CommandInfo, CommandKind, CommandOutcome, CommandSet, CommandSource, ParsedInput,
     Submitted,
@@ -62,9 +67,9 @@ pub use context::ActorContext;
 pub use events::{AgentEvent, GapChannel, SequencedAgentEvent, ToolProgress};
 pub use fn_tool::{FnTool, tool_fn};
 pub use hooks::{
-    AfterCompactInput, AfterToolInput, BeforeCompactDecision, BeforeCompactInput,
-    BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, ComposedHooks, HookHandler,
-    OnYieldDecision, OnYieldInput,
+    AfterCompactInput, AfterToolInput, AfterTurnInput, BeforeCompactDecision, BeforeCompactInput,
+    BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, ComposedHooks, HeadMoveInput,
+    HeadMoveKind, HookHandler, OnYieldDecision, OnYieldInput,
 };
 pub use mcp::{McpError, McpStdioClient, McpStdioConfig, McpToolPolicy};
 pub use models::{AllowedModel, ModelStatus, ModelSwitch};

@@ -76,6 +76,8 @@ impl ProgressSink {
 pub struct ToolCx {
     /// ID of the tool call, unique within the turn.
     pub call_id: String,
+    /// ID of the turn the call belongs to.
+    pub turn_id: String,
     /// The instance whose model made the call. For a subagent, its own instance.
     pub instance_id: InstanceId,
     /// The session the call belongs to: the instance a host talks to through
@@ -676,6 +678,7 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
 
         let cx = ToolCx {
             call_id,
+            turn_id: ctx.turn_id.clone(),
             instance_id: ctx.instance_id.clone(),
             session: ctx.root_instance_id.clone(),
             cancel: ctx.cancel.clone(),

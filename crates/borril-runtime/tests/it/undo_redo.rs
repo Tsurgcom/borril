@@ -194,3 +194,94 @@ async fn a_head_move_survives_a_restart_and_answers_for_an_unloaded_instance() {
     ));
     rt.shutdown().await;
 }
+
+#[derive(Default)]
+struct HeadMoves {
+    moves: std::sync::Mutex<Vec<borril_runtime::HeadMoveInput>>,
+    turns: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl HookHandler for HeadMoves {
+    async fn after_head_move(&self, input: borril_runtime::HeadMoveInput) {
+        self.moves.lock().unwrap().push(input);
+    }
+
+    async fn after_turn(&self, input: borril_runtime::AfterTurnInput) {
+        self.turns.lock().unwrap().push(input.turn_id);
+    }
+}
+
+struct Watcher(Arc<HeadMoves>);
+
+impl Plugin for Watcher {
+    fn name(&self) -> &str {
+        "watcher"
+    }
+
+    fn register(&self, plugin: &mut PluginRegistrar) {
+        plugin.hooks(self.0.clone());
+    }
+}
+
+#[tokio::test]
+async fn head_move_and_turn_end_hooks_reach_host_and_plugin_hooks() {
+    use borril_runtime::{HeadMoveInput, HeadMoveKind};
+    let host = Arc::new(HeadMoves::default());
+    let plugin = Arc::new(HeadMoves::default());
+    let rt = BorrilRuntime::builder()
+        .provider(scripted(&["one", "two", "three", "edited"]))
+        .hooks(host.clone())
+        .plugin(Watcher(plugin.clone()))
+        .agent(
+            AgentDef::new("assistant")
+                .model("scripted/model")
+                .plugin("watcher"),
+        )
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("assistant", "user-1");
+    let id = session.instance_id().canonical();
+    let t1 = session.run("first").await.unwrap().turn_id;
+    let t2 = session.run("second").await.unwrap().turn_id;
+    let t3 = session.run("third").await.unwrap().turn_id;
+    assert!(session.redo().await.is_err());
+
+    session.undo(1).await.unwrap();
+    session.redo().await.unwrap();
+    let (_, stream) = session.edit(&t2, "second, edited").await.unwrap();
+    let t4 = stream.collect_result().await.unwrap().turn_id;
+
+    let expected = vec![
+        HeadMoveInput {
+            instance_id: id.clone(),
+            kind: HeadMoveKind::Undo,
+            turn_ids: vec![t3.clone()],
+            head_turn_id: Some(t2.clone()),
+            new_turn_id: None,
+        },
+        HeadMoveInput {
+            instance_id: id.clone(),
+            kind: HeadMoveKind::Redo,
+            turn_ids: vec![t3.clone()],
+            head_turn_id: Some(t3.clone()),
+            new_turn_id: None,
+        },
+        HeadMoveInput {
+            instance_id: id.clone(),
+            kind: HeadMoveKind::Edit,
+            turn_ids: vec![t2.clone(), t3.clone()],
+            head_turn_id: Some(t1.clone()),
+            new_turn_id: Some(t4.clone()),
+        },
+    ];
+    for hooks in [&host, &plugin] {
+        assert_eq!(*hooks.moves.lock().unwrap(), expected);
+        assert_eq!(
+            *hooks.turns.lock().unwrap(),
+            vec![t1.clone(), t2.clone(), t3.clone(), t4.clone()]
+        );
+    }
+    rt.shutdown().await;
+}

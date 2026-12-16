@@ -469,6 +469,32 @@ impl Session {
         self.runtime.redo(&self.instance_id).await
     }
 
+    /// Lists the turns whose files can be restored, oldest first. See
+    /// [`BorrilRuntime::list_checkpoints`](crate::BorrilRuntime::list_checkpoints).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Checkpoint`] when the agent keeps no file checkpoints or they
+    /// can't work here.
+    pub async fn checkpoints(&self) -> Result<Vec<crate::CheckpointInfo>, RuntimeError> {
+        self.runtime.list_checkpoints(&self.instance_id).await
+    }
+
+    /// Puts the project's files back to a checkpoint, or reports what that would change. See
+    /// [`BorrilRuntime::restore_files`](crate::BorrilRuntime::restore_files).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::RestoreWhileBusy`] while a turn runs, and
+    /// [`RuntimeError::Checkpoint`] when there is no such checkpoint or checkpoints are
+    /// unavailable.
+    pub async fn restore_files(
+        &self,
+        request: crate::RestoreRequest,
+    ) -> Result<crate::RestorePlan, RuntimeError> {
+        self.runtime.restore_files(&self.instance_id, request).await
+    }
+
     /// Replaces the user message of `turn_id` with `input` and runs it as a new turn.
     ///
     /// Every turn from `turn_id` on is hidden first, in the same write that queues the new

@@ -125,6 +125,7 @@ pub struct PluginRegistrar {
     instructions: Vec<String>,
     project_instructions: Vec<crate::ProjectInstructions>,
     hooks: Vec<Arc<dyn HookHandler>>,
+    checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
     commands: Vec<crate::Command>,
     errors: Vec<String>,
 }
@@ -267,6 +268,14 @@ impl PluginRegistrar {
         self
     }
 
+    /// Provides file checkpoints for agents that enable the plugin, which the host lists and
+    /// restores through [`BorrilRuntime::list_checkpoints`] and
+    /// [`BorrilRuntime::restore_files`]. A template can enable only one plugin that does.
+    pub fn file_checkpoints(&mut self, checkpoints: Arc<dyn crate::FileCheckpoints>) -> &mut Self {
+        self.checkpoints = Some(checkpoints);
+        self
+    }
+
     /// Adds a slash command to every agent that enables the plugin.
     ///
     /// It overrides a built-in of the same name, and the host can override or disable it.
@@ -308,6 +317,7 @@ pub(crate) struct LoadedPlugin {
     pub(crate) pinned_skills: Vec<SkillSummary>,
     pub(crate) skill_resources: SkillResources,
     pub(crate) hooks: Option<Arc<dyn HookHandler>>,
+    pub(crate) checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
     pub(crate) commands: Vec<crate::Command>,
     pub(crate) project_instructions: Vec<crate::ProjectInstructions>,
     pub(crate) plugin: Arc<dyn Plugin>,
@@ -429,6 +439,7 @@ pub(crate) fn load_plugin(
         pinned_skills,
         skill_resources: registrar.skill_resources,
         hooks,
+        checkpoints: registrar.checkpoints,
         commands: registrar.commands,
         project_instructions: registrar.project_instructions,
         plugin,
@@ -446,6 +457,7 @@ pub(crate) struct PluginExpansion {
     pub(crate) handlers: BTreeMap<String, Arc<dyn ToolHandler>>,
     pub(crate) meta: BTreeMap<String, PluginToolMeta>,
     pub(crate) hooks: Option<Arc<dyn HookHandler>>,
+    pub(crate) checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
 }
 
 pub(crate) fn expand_plugins(
@@ -457,8 +469,10 @@ pub(crate) fn expand_plugins(
         handlers: BTreeMap::new(),
         meta: BTreeMap::new(),
         hooks: None,
+        checkpoints: None,
     };
     let mut hooks = Vec::new();
+    let mut checkpoints_owner: Option<&str> = None;
     let mut owners: BTreeMap<String, String> = BTreeMap::new();
     for plugin in plugins {
         let pname = &plugin.info.name;
@@ -538,6 +552,16 @@ pub(crate) fn expand_plugins(
         }
         if let Some(h) = &plugin.hooks {
             hooks.push(h.clone());
+        }
+        if let Some(c) = &plugin.checkpoints {
+            if let Some(other) = checkpoints_owner {
+                return Err(RuntimeError::Validation(format!(
+                    "template '{}' enables plugins '{other}' and '{pname}', which both provide file checkpoints",
+                    template.id
+                )));
+            }
+            checkpoints_owner = Some(pname);
+            expansion.checkpoints = Some(c.clone());
         }
     }
     expansion.hooks = match hooks.len() {

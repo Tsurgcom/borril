@@ -2298,6 +2298,14 @@ async fn handle_actor_command(
             let queued_messages = u32::try_from(pending).unwrap_or(u32::MAX);
             let now_ms = now_epoch_ms();
             let op_id = format!("headmove_{}", uuid::Uuid::new_v4().simple());
+            let (move_kind, new_turn_id) = match &request {
+                HeadMoveRequest::Undo { .. } => (crate::hooks::HeadMoveKind::Undo, None),
+                HeadMoveRequest::Redo => (crate::hooks::HeadMoveKind::Redo, None),
+                HeadMoveRequest::Edit { envelope, .. } => (
+                    crate::hooks::HeadMoveKind::Edit,
+                    Some(envelope.turn_id.clone()),
+                ),
+            };
             let event = match request {
                 HeadMoveRequest::Undo { turns } => KernelEvent::UndoRequested {
                     op_id,
@@ -2425,6 +2433,22 @@ async fn handle_actor_command(
                 session.reset_continuation(HEAD_MOVED_RESET).await;
             }
             exec.cancel_background_review();
+            if let Some(hook) = handles.hooks.snapshot().await {
+                let input = crate::hooks::HeadMoveInput {
+                    instance_id: state.id.canonical(),
+                    kind: move_kind,
+                    turn_ids: report.turn_ids.clone(),
+                    head_turn_id: state.frame.entries().last().map(|e| e.turn_id.clone()),
+                    new_turn_id,
+                };
+                let hook_timeout = handles.config_snapshot().hook_timeout;
+                if tokio::time::timeout(hook_timeout, hook.after_head_move(input))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(instance_id = %state.id.canonical(), "after_head_move hook timed out");
+                }
+            }
             handles.events.emit_host(event);
             let _ = sender.send(Ok(report));
             drive_effects(
@@ -2934,6 +2958,32 @@ async fn fail_turn_on_store_error(
     true
 }
 
+async fn run_after_turn_hook(
+    handles: &ActorHandles,
+    instance_id: &InstanceId,
+    turn_id: &str,
+    outcome: &TurnOutcome,
+) {
+    if matches!(outcome, TurnOutcome::Suspended { .. }) {
+        return;
+    }
+    let Some(hook) = handles.hooks.snapshot().await else {
+        return;
+    };
+    let input = crate::hooks::AfterTurnInput {
+        instance_id: instance_id.canonical(),
+        turn_id: turn_id.to_string(),
+        outcome: outcome.clone(),
+    };
+    let hook_timeout = handles.config_snapshot().hook_timeout;
+    if tokio::time::timeout(hook_timeout, hook.after_turn(input))
+        .await
+        .is_err()
+    {
+        tracing::warn!(instance_id = %instance_id.canonical(), "after_turn hook timed out");
+    }
+}
+
 async fn fail_turn_on_fatal_error(
     state: &mut InstanceState,
     handles: &ActorHandles,
@@ -2960,6 +3010,7 @@ async fn fail_turn_on_fatal_error(
             )
         })
         .await;
+        run_after_turn_hook(handles, &state.id, &turn.turn_id, &outcome).await;
         handles.events.emit_host(HostEvent::TurnFinished {
             turn_id: turn.turn_id,
             outcome,
@@ -3339,6 +3390,7 @@ async fn drive_effects(
                                 review_cancel,
                             );
                         }
+                        run_after_turn_hook(handles, &state.id, &turn_id, &outcome).await;
                         KernelEvent::TurnCommitted {
                             turn_id,
                             now_ms: now,

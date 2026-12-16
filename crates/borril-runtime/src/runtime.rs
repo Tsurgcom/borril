@@ -113,6 +113,7 @@ pub(crate) struct TemplateEntry {
     builtins: HashMap<String, Arc<dyn ToolHandler>>,
     pub(crate) plugin_tool_meta: std::collections::BTreeMap<String, crate::plugin::PluginToolMeta>,
     pub(crate) plugin_hooks: Option<Arc<dyn HookHandler>>,
+    pub(crate) checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
     plugins: Vec<Arc<LoadedPlugin>>,
     pub(crate) commands: crate::commands::CommandRegistry,
     pub(crate) generation: u64,
@@ -181,6 +182,12 @@ pub enum RuntimeError {
         /// Milliseconds until a new turn can start.
         resets_in_ms: u64,
     },
+    /// File checkpoints could not be listed or restored.
+    #[error(transparent)]
+    Checkpoint(#[from] crate::CheckpointError),
+    /// Files can't be restored while a turn of the instance runs or waits for an answer.
+    #[error("files can't be restored while instance '{0}' has a turn running or waiting")]
+    RestoreWhileBusy(String),
     /// Undo, redo or an edit was refused, for example because a turn is running.
     #[error("{0}")]
     HeadMoveRefused(borril_kernel::HeadMoveRefusal),
@@ -1989,6 +1996,7 @@ impl BorrilRuntime {
             builtins,
             plugin_tool_meta: expansion.meta,
             plugin_hooks: expansion.hooks,
+            checkpoints: expansion.checkpoints,
             plugins: loaded,
             commands,
             generation: self
@@ -2841,6 +2849,72 @@ impl BorrilRuntime {
                 events,
             },
         })
+    }
+
+    async fn file_checkpoints(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Arc<dyn crate::FileCheckpoints>, RuntimeError> {
+        let entry = self.inner.template_entry(&instance_id.template_id).await?;
+        entry.checkpoints.clone().ok_or_else(|| {
+            crate::CheckpointError::Unavailable(format!(
+                "agent '{}' enables no plugin that keeps file checkpoints",
+                instance_id.template_id
+            ))
+            .into()
+        })
+    }
+
+    /// Lists the turns of a conversation whose files can be restored, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Checkpoint`] with [`CheckpointError::Unavailable`] when the
+    /// agent enables no plugin that keeps file checkpoints, or they can't work here, for
+    /// example without `git`.
+    ///
+    /// [`CheckpointError::Unavailable`]: crate::CheckpointError::Unavailable
+    pub async fn list_checkpoints(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<crate::CheckpointInfo>, RuntimeError> {
+        Ok(self
+            .file_checkpoints(instance_id)
+            .await?
+            .list(instance_id)
+            .await?)
+    }
+
+    /// Puts the project's files back to a checkpoint, or with `dry_run` reports what that
+    /// would change.
+    ///
+    /// Undo, redo and edit move only the conversation. Call this afterwards, once the user
+    /// agrees, with `to: None` to make the files match the new head. Only files the agent
+    /// changed are touched. A file that also changed outside the agent since its last turn
+    /// is a conflict, and nothing is restored while any remain unless each is listed in
+    /// `force`. A file the agent did not create is never deleted.
+    ///
+    /// An edit starts its new turn at once, so to restore before an edit, call this first
+    /// with [`CheckpointTarget::before`](crate::CheckpointTarget::before) the edited turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::RestoreWhileBusy`] when a turn is running or waiting for an
+    /// answer, and [`RuntimeError::Checkpoint`] when there is no such checkpoint or
+    /// checkpoints are unavailable.
+    pub async fn restore_files(
+        &self,
+        instance_id: &InstanceId,
+        request: crate::RestoreRequest,
+    ) -> Result<crate::RestorePlan, RuntimeError> {
+        let checkpoints = self.file_checkpoints(instance_id).await?;
+        if !request.dry_run
+            && let Some(info) = self.inspect(instance_id).await?
+            && (info.active_turn.is_some() || info.suspended_interaction.is_some())
+        {
+            return Err(RuntimeError::RestoreWhileBusy(instance_id.canonical()));
+        }
+        Ok(checkpoints.restore(instance_id, request).await?)
     }
 
     pub async fn cancel(&self, instance_id: &InstanceId, scope: CancelScope) {
