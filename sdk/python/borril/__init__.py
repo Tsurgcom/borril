@@ -1,5 +1,11 @@
 from .agent import Agent, Session, TurnStream
-from .client import VALID_HOOK_NAMES, BorrilClient, ToolGroup
+from .client import (
+    VALID_HOOK_NAMES,
+    BorrilClient,
+    ToolGroup,
+    attach,
+    attach_socket_path,
+)
 from .commands import Command, CommandInfo, CommandResult, command
 from .events import (
     TOOL_DETAIL_TYPES,
@@ -81,6 +87,8 @@ __all__ = [
     "Agent",
     "AgentEvent",
     "BorrilClient",
+    "attach",
+    "attach_socket_path",
     "BorrilEvent",
     "CustomPrompt",
     "BorrilDailyLimitError",

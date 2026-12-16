@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
+from test_tools_and_skills import text_reply
+
+from borril import Agent, BorrilRpcError, ProviderSpec, attach, attach_socket_path
+
+
+@unittest.skipUnless(BORRILD_BIN.is_file(), "build borrild: cargo build --bin borrild")
+class TestAttach(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        runtime = Path(self.dir.name) / "runtime"
+        runtime.mkdir(mode=0o700)
+        self.env = mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(runtime)})
+        self.env.start()
+        self.mock = MockSseServer(
+            [text_reply("From the app."), text_reply("From the client.")]
+        )
+        await self.mock.start()
+
+    async def asyncTearDown(self) -> None:
+        await self.mock.stop()
+        self.env.stop()
+        self.dir.cleanup()
+
+    async def test_a_client_joins_the_app_that_holds_the_database(self) -> None:
+        db = Path(self.dir.name) / "app.db"
+        async with Agent(
+            name="app",
+            model="anthropic_mock/claude-sonnet-4-5",
+            provider=ProviderSpec(
+                id="anthropic_mock",
+                kind="anthropic",
+                base_url=self.mock.base_url,
+                api_key="sk-mock",
+            ),
+            db=db,
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            instance = f"{agent.template_id}:u1"
+            socket = attach_socket_path(db)
+            self.assertTrue(socket.startswith(os.environ["XDG_RUNTIME_DIR"]))
+            self.assertTrue(Path(socket).exists())
+
+            async with attach(db, label="notebook") as client:
+                events: list[dict] = []
+
+                async def follow() -> None:
+                    async for event in client.watch(instance):
+                        events.append(event)
+                        if (
+                            event["type"] == "turn_finished"
+                            and len([e for e in events if e["type"] == "turn_finished"])
+                            == 2
+                        ):
+                            return
+
+                watching = asyncio.create_task(follow())
+                await asyncio.sleep(0.2)
+                reply = await agent.session("u1").run("hello")
+                self.assertEqual(reply.text, "From the app.")
+
+                sent = await client.dispatch(instance, "chat", {"message": "hi"})
+                self.assertTrue(sent)
+                await asyncio.wait_for(watching, 20)
+                texts = [e.get("text") for e in events if e["type"] == "message_end"]
+                self.assertEqual(texts, ["From the app.", "From the client."])
+                self.assertIn("usage", [e["type"] for e in events])
+
+                with self.assertRaises(BorrilRpcError) as refused:
+                    await client.upsert_template(id="other", model="anthropic_mock/x")
+                self.assertIn("only the host", str(refused.exception))
+
+            async with attach(db, read_only=True) as viewer:
+                with self.assertRaises(BorrilRpcError):
+                    await viewer.dispatch(instance, "chat", {"message": "no"})
+        self.assertFalse(Path(socket).exists())
+        self.assertEqual(len(self.mock.seen_bodies), 2)

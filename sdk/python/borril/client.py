@@ -149,6 +149,71 @@ def _default_socket_path() -> str:
     )
 
 
+def attach_socket_path(db_path: str | Path) -> str:
+    """Returns the attach socket of the process that holds a SQLite database.
+
+    The socket lives in ``$XDG_RUNTIME_DIR/borril``, else in ``/tmp/borril-UID``, and is
+    named after a hash of the database's canonical path, the same way ``borrild`` and the
+    ``borril`` CLI name it.
+
+    Args:
+        db_path: The database file.
+
+    Returns:
+        The socket's path.
+
+    Raises:
+        FileNotFoundError: If the database does not exist.
+    """
+    import hashlib
+
+    canonical = os.path.realpath(os.fspath(db_path))
+    if not os.path.exists(canonical):
+        raise FileNotFoundError(canonical)
+    digest = hashlib.sha256(os.fsencode(canonical)).digest()[:8].hex()
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if runtime:
+        directory = os.path.join(runtime, "borril")
+    else:
+        directory = f"/tmp/borril-{os.geteuid()}"
+    return os.path.join(directory, f"attach-{digest}.sock")
+
+
+def attach(
+    db_path: str | Path,
+    *,
+    read_only: bool = False,
+    label: Optional[str] = None,
+    rpc_timeout: float = 30.0,
+) -> "BorrilClient":
+    """Returns a client of the process that holds a SQLite database, such as a running app or ``borril repl``.
+
+    The client joins that process's agents: it can send and steer messages, answer
+    approvals, undo and redo, switch models and follow every event with
+    :meth:`BorrilClient.watch`, but never register tools, templates or plugins. Connect
+    it with ``async with``.
+
+    Args:
+        db_path: The database the other process holds.
+        read_only: Join as an observer that reads state and events and changes nothing.
+        label: The name other terminals see when this client answers an approval.
+        rpc_timeout: Seconds to wait for each reply.
+
+    Returns:
+        A client that is not connected yet.
+
+    Raises:
+        FileNotFoundError: If the database does not exist.
+    """
+    return BorrilClient(
+        socket=attach_socket_path(db_path),
+        host_id=f"attach-{os.getpid()}",
+        role="observer" if read_only else "client",
+        label=label,
+        rpc_timeout=rpc_timeout,
+    )
+
+
 def _verify_socket_owner(socket_path: str) -> None:
 
     if not hasattr(os, "geteuid"):
@@ -251,8 +316,11 @@ class BorrilClient:
         stream_queue_size: int = 512,
         auto_reconnect: bool = False,
         max_reconnect_attempts: int = 5,
+        label: Optional[str] = None,
     ) -> None:
         self._explicit_socket: Optional[str] = socket
+        self.label = label
+        self._watches: dict[str, list[asyncio.Queue[Any]]] = {}
         self.socket_path: Optional[str] = socket
         self.host_id = host_id
         self._explicit_role: Optional[str] = role
@@ -760,6 +828,8 @@ class BorrilClient:
                 "opt_out_notifications": self.opt_out_notifications,
             },
         }
+        if self.label is not None:
+            hello_params["label"] = self.label
         if self.role == "host" and self._proactive_cursors:
             hello_params["proactive_cursors"] = dict(self._proactive_cursors)
             hello_params["event_log"] = self._event_log
@@ -1836,6 +1906,37 @@ class BorrilClient:
         if stream_id is not None:
             params["stream_id"] = stream_id
         return await self._rpc("instance.subscribe", params)
+
+    async def watch(self, instance_id: str) -> AsyncIterator[dict[str, Any]]:
+        """Follows every event of an instance, whatever started the work.
+
+        Turns started by any client, scheduled and proactive turns, compaction, answers to
+        approvals and permission mode changes all arrive, as the runtime's event objects
+        with a ``type`` such as ``"message_delta"`` or ``"interaction_answered"``. Needs a
+        daemon that speaks protocol 0.13.
+
+        Args:
+            instance_id: The instance to follow, as ``"template:key"``.
+
+        Returns:
+            An async iterator of event dictionaries that ends when the connection closes.
+
+        Raises:
+            BorrilRpcError: If the daemon refuses, such as when it is older than 0.13.
+        """
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        self._watches.setdefault(instance_id, []).append(queue)
+        try:
+            await self._rpc("instance.watch", {"instance_id": instance_id})
+            while True:
+                event = await queue.get()
+                if isinstance(event, _StreamClosed):
+                    return
+                yield event
+        finally:
+            queues = self._watches.get(instance_id, [])
+            if queue in queues:
+                queues.remove(queue)
 
     async def unsubscribe(self, subscription_id: str) -> dict[str, Any]:
         return await self._rpc(
@@ -3135,6 +3236,10 @@ class BorrilClient:
                     pass
         self._subscribers.clear()
         self._streams.clear()
+        for queues in self._watches.values():
+            for queue in queues:
+                queue.put_nowait(sentinel)
+        self._watches.clear()
 
     async def _rpc(
         self,
@@ -3344,6 +3449,10 @@ class BorrilClient:
                                 cb_task.cancel()
                     elif method.startswith("proactive.") or method in _REPLY_METHODS:
                         self._dispatch_proactive(method, params)
+                    elif method == "agent.event":
+                        inst = str(params.get("instance_id", ""))
+                        for queue in self._watches.get(inst, []):
+                            queue.put_nowait(params.get("event") or {})
                     else:
                         if method == "turn.suspended":
                             self._cache_asked_args(params.get("interaction"))
