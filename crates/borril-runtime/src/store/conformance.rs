@@ -424,14 +424,14 @@ async fn a_decided_tool_call_is_durable_before_it_runs<B: ConformanceBackend>(
     );
     assert_eq!(
         store
-            .reap_orphaned_leases("second-boot", 33_000)
+            .reap_orphaned_leases("second-boot", 33_000, false)
             .await
             .unwrap(),
         [id.canonical()]
     );
     assert!(
         store
-            .reap_orphaned_leases("second-boot", 34_000)
+            .reap_orphaned_leases("second-boot", 34_000, false)
             .await
             .unwrap()
             .is_empty()
@@ -2263,8 +2263,21 @@ async fn approval_snapshot_survives_interruption_until_cleared<B: ConformanceBac
         .clear_suspension_fenced(&id, after_approval.fence, 1_006)
         .await
         .unwrap();
+    for (boot, exclusive) in [("boot-2", false), ("boot-1", true)] {
+        assert!(
+            store
+                .reap_orphaned_leases(boot, 1_007, exclusive)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a live lease stays unless another boot left it in an exclusive store"
+        );
+    }
     assert_eq!(
-        store.reap_orphaned_leases("boot-2", 32_000).await.unwrap(),
+        store
+            .reap_orphaned_leases("boot-2", 1_007, true)
+            .await
+            .unwrap(),
         [id.canonical()]
     );
     let completed = store.inspect_instance(&id).await.unwrap().unwrap();
@@ -2309,13 +2322,13 @@ async fn mailbox_poison_pill_dead_letters_after_max_attempts<B: ConformanceBacke
 
         let next_boot = format!("boot-{}", cycle + 1);
         let not_yet = store
-            .reap_orphaned_leases(&next_boot, base_ts + 500)
+            .reap_orphaned_leases(&next_boot, base_ts + 500, false)
             .await
             .expect("reap live");
         assert!(not_yet.is_empty());
 
         let reaped = store
-            .reap_orphaned_leases(&next_boot, base_ts + 35_000)
+            .reap_orphaned_leases(&next_boot, base_ts + 35_000, false)
             .await
             .expect("reap expired");
         assert_eq!(reaped, vec![id.canonical()]);
@@ -2350,6 +2363,7 @@ async fn mailbox_poison_pill_dead_letters_after_max_attempts<B: ConformanceBacke
         .reap_orphaned_leases(
             &format!("boot-{}", max + 1),
             100_000 * u64::from(max) + 35_000,
+            false,
         )
         .await
         .expect("reap 3");

@@ -2615,6 +2615,7 @@ impl BorrilStore for SqliteStore {
         &self,
         current_boot_id: &str,
         now_ms: u64,
+        exclusive: bool,
     ) -> Result<Vec<String>, StoreError> {
         let boot_id = current_boot_id.to_owned();
         self.run_blocking(move |conn| {
@@ -2625,12 +2626,12 @@ impl BorrilStore for SqliteStore {
                 .prepare(
                     "SELECT instance_id, suspended_state_json, next_event_seq FROM instances
                      WHERE lifecycle = 'active'
-                       AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?1)
+                       AND (?3 OR lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?1)
                        AND (owner_boot_id IS NULL OR owner_boot_id != ?2)",
                 )
                 .map_err(map_sql_err)?;
             let orphaned: Vec<(String, Option<String>, i64)> = stmt
-                .query_map(params![now_ms as i64, boot_id], |r| {
+                .query_map(params![now_ms as i64, boot_id, exclusive], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })
                 .map_err(map_sql_err)?

@@ -1878,6 +1878,7 @@ impl BorrilStore for PostgresStore {
         &self,
         current_boot_id: &str,
         now_ms: u64,
+        exclusive: bool,
     ) -> Result<Vec<String>, StoreError> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
@@ -1885,11 +1886,11 @@ impl BorrilStore for PostgresStore {
             .query(
                 "SELECT instance_id, suspended_state_json, next_event_seq FROM instances
                  WHERE lifecycle = 'active'
-                   AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms < $1)
+                   AND ($3 OR lease_expires_at_ms IS NULL OR lease_expires_at_ms < $1)
                    AND (owner_boot_id IS NULL OR owner_boot_id <> $2)
                  ORDER BY instance_id
                  FOR UPDATE",
-                &[&(now_ms as i64), &current_boot_id],
+                &[&(now_ms as i64), &current_boot_id, &exclusive],
             )
             .await
             .map_err(map_pg_err)?;

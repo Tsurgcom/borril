@@ -870,10 +870,14 @@ pub trait BorrilStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<DurableEventRecord>, StoreError>;
 
+    /// Releases the leases of active instances that another boot left: those that expired
+    /// by `now_ms`, or, when `exclusive` says no other process can use the store, all of
+    /// them. Returns the instances it released.
     async fn reap_orphaned_leases(
         &self,
         current_boot_id: &str,
         now_ms: u64,
+        exclusive: bool,
     ) -> Result<Vec<String>, StoreError>;
 
     async fn checkpoint_wal(&self) -> Result<(), StoreError>;

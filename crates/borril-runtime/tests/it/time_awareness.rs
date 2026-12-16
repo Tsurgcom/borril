@@ -652,9 +652,10 @@ impl BorrilStore for CountingStore {
         &self,
         current_boot_id: &str,
         now_ms: u64,
+        exclusive: bool,
     ) -> Result<Vec<String>, StoreError> {
         self.inner
-            .reap_orphaned_leases(current_boot_id, now_ms)
+            .reap_orphaned_leases(current_boot_id, now_ms, exclusive)
             .await
     }
     async fn checkpoint_wal(&self) -> Result<(), StoreError> {

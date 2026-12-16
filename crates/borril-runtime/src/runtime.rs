@@ -2367,15 +2367,11 @@ impl BorrilRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_or_insert(before);
-        let orphaned_before = if self.inner.config_snapshot().exclusive_store {
-            i64::MAX as u64
-        } else {
-            now_epoch_ms()
-        };
+        let exclusive = self.inner.config_snapshot().exclusive_store;
         let reaped = self
             .inner
             .store
-            .reap_orphaned_leases(&self.inner.boot_id, orphaned_before)
+            .reap_orphaned_leases(&self.inner.boot_id, now_epoch_ms(), exclusive)
             .await?;
         if !reaped.is_empty() {
             self.inner
