@@ -1408,6 +1408,7 @@ impl<W: Write> Ui<W> {
                 format!("↷ redid {} turn(s)", report.turn_ids.len()),
                 Tone::Dim,
             ),
+            AgentEvent::InteractionAnswered { .. } | AgentEvent::PermissionModeChanged { .. } => {}
         }
     }
 

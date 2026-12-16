@@ -3318,6 +3318,47 @@ fn wall_ms() -> u64 {
 }
 
 #[tokio::test]
+async fn idle_compaction_of_a_hibernated_instance_reaches_its_subscribers() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let primary = idle_compaction_primary();
+    let utility = Arc::new(ScriptedProvider::new("utility", vec![]));
+    let rt = idle_compaction_runtime(store, primary.clone(), utility, Some(50)).await;
+    let id = InstanceId::new("tutor", "idle-compaction-watched");
+    run_idle_compaction_turns(&rt, &id, &["Explain orbital energy", "And in one line?"]).await;
+    let (due, _) = armed_deadline(&rt, &id).await;
+    wait_until_hibernated(&rt, &id).await;
+
+    let mut events = rt.instance_events(&id);
+    primary.push_script(scripted_answer(&format!(
+        "<summary>{IDLE_COMPACTION_SUMMARY}</summary>"
+    )));
+    assert_eq!(rt.sweep_idle_compactions_at(due).await, 1);
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = events.recv().await {
+            let done = matches!(event, AgentEvent::Compaction { .. });
+            seen.push(event);
+            if done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the compaction finishes");
+    assert!(matches!(
+        seen.first(),
+        Some(AgentEvent::CompactionStarted { turn_id, reason: CompactionReason::Idle }) if turn_id.is_empty()
+    ));
+    assert!(matches!(
+        seen.last(),
+        Some(AgentEvent::Compaction {
+            reason: CompactionReason::Idle,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
 async fn e2e_idle_compaction_wakes_a_hibernated_instance_before_its_cache_expires() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let primary = idle_compaction_primary();

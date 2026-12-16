@@ -1,7 +1,7 @@
 use borril_kernel::state::ContextUsage;
 use borril_kernel::{
-    CompactionReason, HeadMoveReport, HostEvent, JudgeDecision, PendingInteraction, TokenUsage,
-    TurnOutcome,
+    CompactionReason, HeadMoveReport, HostEvent, JudgeDecision, PendingInteraction, PermissionMode,
+    TokenUsage, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -189,6 +189,24 @@ pub enum AgentEvent {
     TurnsRedone {
         report: HeadMoveReport,
     },
+    /// Someone answered the question the turn was waiting on, and the turn goes on.
+    ///
+    /// The first valid answer wins, from the host or any attached client; every subscriber
+    /// gets this, so an interface that also showed the question can mark it answered.
+    InteractionAnswered {
+        turn_id: String,
+        interaction_id: String,
+        /// Whether the answer let the call or plan go ahead.
+        approved: bool,
+        /// Who answered, when the answer named itself, such as an attached terminal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// The session's permission mode changed: set by the host or a client, or left when a
+    /// plan was approved. `mode` is the mode the session's next call is decided in.
+    PermissionModeChanged {
+        mode: PermissionMode,
+    },
 }
 
 impl AgentEvent {
@@ -212,8 +230,12 @@ impl AgentEvent {
             | Self::StreamReset { turn_id, .. }
             | Self::Suspended { turn_id, .. }
             | Self::ToolJudged { turn_id, .. }
+            | Self::InteractionAnswered { turn_id, .. }
             | Self::TurnFinished { turn_id, .. } => Some(turn_id.as_str()),
-            Self::Gap { .. } | Self::TurnsUndone { .. } | Self::TurnsRedone { .. } => None,
+            Self::Gap { .. }
+            | Self::TurnsUndone { .. }
+            | Self::TurnsRedone { .. }
+            | Self::PermissionModeChanged { .. } => None,
         }
     }
 

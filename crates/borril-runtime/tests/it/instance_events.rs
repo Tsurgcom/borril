@@ -1,0 +1,248 @@
+use borril_kernel::{InstanceId, PermissionMode, ResumeDecision, StopReason, TokenUsage};
+use borril_providers::{ProviderEvent, ScriptedProvider};
+use borril_runtime::prelude::*;
+use borril_runtime::{InstanceEvents, RuntimeError, ScheduleAt, SqliteStore};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(serde::Deserialize, JsonSchema)]
+struct WipeArgs {
+    #[allow(dead_code)]
+    target: String,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn answer(text: &str) -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::TextDelta(text.into()),
+        ProviderEvent::Completed {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 10,
+                ..Default::default()
+            },
+        },
+    ]
+}
+
+fn call(call_id: &str, name: &str, args: Value) -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::ToolCallReady {
+            index: 0,
+            call_id: call_id.into(),
+            name: name.into(),
+            args,
+        },
+        ProviderEvent::Completed {
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage::default(),
+        },
+    ]
+}
+
+async fn runtime(provider: Arc<ScriptedProvider>, agent: AgentDef) -> BorrilRuntime {
+    BorrilRuntime::builder()
+        .store(Arc::new(SqliteStore::open_in_memory().unwrap()))
+        .provider(provider)
+        .schedule_sweep_interval(Duration::from_secs(3600))
+        .agent(agent)
+        .build()
+        .await
+        .unwrap()
+}
+
+async fn next(events: &mut InstanceEvents) -> AgentEvent {
+    tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("an event arrives")
+        .expect("the subscription stays open")
+}
+
+async fn until(events: &mut InstanceEvents, wanted: impl Fn(&AgentEvent) -> bool) -> AgentEvent {
+    loop {
+        let event = next(events).await;
+        if wanted(&event) {
+            return event;
+        }
+    }
+}
+
+async fn wait_hibernated(rt: &BorrilRuntime, id: &InstanceId) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rt.is_resident(id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the instance hibernates");
+}
+
+#[tokio::test]
+async fn a_subscriber_sees_turns_it_did_not_start_across_hibernation() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![answer("first"), answer("woke up")],
+    ));
+    let rt = runtime(
+        provider,
+        AgentDef::new("assistant")
+            .model("scripted/model")
+            .idle_evict(Duration::from_millis(50)),
+    )
+    .await;
+    let watcher = rt.session("assistant", "ada");
+    let id = watcher.instance_id().clone();
+    let mut events = watcher.events();
+
+    rt.session("assistant", "ada").run("hello").await.unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let event = next(&mut events).await;
+        let done = matches!(event, AgentEvent::TurnFinished { .. });
+        seen.push(event);
+        if done {
+            break;
+        }
+    }
+    assert!(matches!(seen[0], AgentEvent::TurnStarted { .. }));
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, AgentEvent::MessageDelta { delta, .. } if delta == "first"))
+    );
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, AgentEvent::Usage { usage, .. } if usage.input_tokens == 100))
+    );
+
+    wait_hibernated(&rt, &id).await;
+    let due = now_ms() + 3_600_000;
+    watcher
+        .schedule_once(ScheduleAt::EpochMs(due), "wake up")
+        .await
+        .unwrap();
+    assert_eq!(rt.sweep_schedules_at(due).await, 1);
+    let started = until(&mut events, |e| matches!(e, AgentEvent::TurnStarted { .. })).await;
+    let AgentEvent::TurnStarted { turn_id, .. } = started else {
+        unreachable!()
+    };
+    let text = until(&mut events, |e| matches!(e, AgentEvent::MessageEnd { .. })).await;
+    assert!(matches!(text, AgentEvent::MessageEnd { text, .. } if text == "woke up"));
+    let finished = until(&mut events, |e| {
+        matches!(e, AgentEvent::TurnFinished { .. })
+    })
+    .await;
+    assert_eq!(finished.turn_id(), Some(turn_id.as_str()));
+}
+
+#[tokio::test]
+async fn the_first_answer_wins_and_every_subscriber_learns_who_gave_it() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![
+            call("c1", "wipe", json!({ "target": "cache" })),
+            answer("wiped"),
+        ],
+    ));
+    let wipe = tool_fn("wipe", |_: WipeArgs, _: ToolCx| async {
+        Ok::<_, ToolError>("done".to_string())
+    })
+    .permission(Permission::Ask);
+    let rt = runtime(
+        provider,
+        AgentDef::new("assistant")
+            .model("scripted/model")
+            .with_tool(wipe),
+    )
+    .await;
+    let owner = rt.session("assistant", "ada").with_label("terminal A");
+    let id = owner.instance_id().clone();
+    let mut events = owner.events();
+    let mut stream = owner.send("clean up").await.unwrap();
+    while let Some(event) = futures::StreamExt::next(&mut stream).await {
+        if event.is_terminal() {
+            break;
+        }
+    }
+    let interaction = rt
+        .inspect(&id)
+        .await
+        .unwrap()
+        .unwrap()
+        .suspended_interaction
+        .expect("the turn waits for approval");
+
+    rt.resume_as(
+        &id,
+        interaction.interaction_id.clone(),
+        ResumeDecision::Approve,
+        "terminal B",
+    )
+    .await
+    .unwrap();
+    let late = owner
+        .resume(interaction.interaction_id.clone(), ResumeDecision::Approve)
+        .await;
+    assert!(matches!(late, Err(RuntimeError::InvalidResume { .. })));
+
+    let answered = until(&mut events, |e| {
+        matches!(e, AgentEvent::InteractionAnswered { .. })
+    })
+    .await;
+    let AgentEvent::InteractionAnswered {
+        interaction_id,
+        approved,
+        by,
+        ..
+    } = answered
+    else {
+        unreachable!()
+    };
+    assert_eq!(interaction_id, interaction.interaction_id);
+    assert!(approved);
+    assert_eq!(by.as_deref(), Some("terminal B"));
+    let finished = until(&mut events, |e| {
+        matches!(e, AgentEvent::TurnFinished { .. })
+    })
+    .await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            outcome: borril_kernel::TurnOutcome::Completed { .. },
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn a_permission_mode_change_reaches_subscribers_of_an_idle_agent() {
+    let provider = Arc::new(ScriptedProvider::new("scripted", vec![answer("hi")]));
+    let rt = runtime(provider, AgentDef::new("assistant").model("scripted/model")).await;
+    let session = rt.session("assistant", "ada");
+    session.run("hello").await.unwrap();
+    let mut events = session.events();
+    session
+        .set_permission_mode(Some(PermissionMode::Plan))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        AgentEvent::PermissionModeChanged {
+            mode: PermissionMode::Plan
+        }
+    ));
+    session.set_permission_mode(None).await.unwrap();
+    let template_mode = rt.template_permission_mode("assistant");
+    assert_ne!(template_mode, PermissionMode::Plan);
+    assert!(matches!(
+        next(&mut events).await,
+        AgentEvent::PermissionModeChanged { mode } if mode == template_mode
+    ));
+}

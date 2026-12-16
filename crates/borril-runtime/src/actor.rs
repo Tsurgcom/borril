@@ -109,6 +109,7 @@ pub struct EventBus {
     pub delta_tx: broadcast::Sender<TextDeltaEvent>,
     pub agent_tx: broadcast::Sender<SequencedAgentEvent>,
     observer: Option<HostEventObserver>,
+    relay: Option<Box<EventBus>>,
 }
 
 impl EventBus {
@@ -122,6 +123,7 @@ impl EventBus {
             delta_tx,
             agent_tx,
             observer: None,
+            relay: None,
         }
     }
 
@@ -132,7 +134,19 @@ impl EventBus {
         }
     }
 
+    pub(crate) fn relaying_to(mut self, relay: EventBus) -> Self {
+        self.relay = Some(Box::new(relay));
+        self
+    }
+
+    fn live_relay(&self) -> Option<&EventBus> {
+        self.relay.as_deref().filter(|relay| relay.has_receivers())
+    }
+
     pub fn emit_delta(&self, turn_id: String, stream_gen: u64, delta: String) {
+        if let Some(relay) = self.live_relay() {
+            relay.emit_delta(turn_id.clone(), stream_gen, delta.clone());
+        }
         let seq = self.seq.fetch_add(1, Ordering::AcqRel);
         let _ = self.delta_tx.send(TextDeltaEvent {
             seq,
@@ -144,6 +158,9 @@ impl EventBus {
     }
 
     pub fn emit_reasoning_delta(&self, turn_id: String, stream_gen: u64, delta: String) {
+        if let Some(relay) = self.live_relay() {
+            relay.emit_reasoning_delta(turn_id.clone(), stream_gen, delta.clone());
+        }
         let seq = self.seq.fetch_add(1, Ordering::AcqRel);
         let _ = self.delta_tx.send(TextDeltaEvent {
             seq,
@@ -158,6 +175,9 @@ impl EventBus {
         if let Some(observer) = &self.observer {
             observer(&event);
         }
+        if let Some(relay) = self.live_relay() {
+            relay.emit_host(event.clone());
+        }
         if let Some(rich) = AgentEvent::from_host_event(&event) {
             let seq = self.seq.fetch_add(1, Ordering::AcqRel);
             let _ = self.agent_tx.send(SequencedAgentEvent {
@@ -171,6 +191,9 @@ impl EventBus {
     }
 
     pub fn emit_agent_event(&self, event: AgentEvent) {
+        if let Some(relay) = self.live_relay() {
+            relay.emit_agent_event(event.clone());
+        }
         let seq = self.seq.fetch_add(1, Ordering::AcqRel);
         let _ = self.agent_tx.send(SequencedAgentEvent {
             seq,
@@ -187,13 +210,21 @@ impl EventBus {
             buffered_host: None,
             buffered_delta: None,
             missed_events: 0,
+            _watch: None,
         }
     }
 
     pub fn subscribe_agent_events(&self) -> AgentEventSubscription {
         AgentEventSubscription {
             rx: self.agent_tx.subscribe(),
+            _watch: None,
         }
+    }
+
+    pub(crate) fn has_receivers(&self) -> bool {
+        self.host_tx.receiver_count() > 0
+            || self.delta_tx.receiver_count() > 0
+            || self.agent_tx.receiver_count() > 0
     }
 }
 
@@ -205,6 +236,7 @@ impl Default for EventBus {
 
 pub struct AgentEventSubscription {
     pub rx: broadcast::Receiver<SequencedAgentEvent>,
+    _watch: Option<crate::watch::WatchGuard>,
 }
 
 impl AgentEventSubscription {
@@ -310,11 +342,24 @@ pub struct EventSubscription {
     buffered_host: Option<SequencedHostEvent>,
     buffered_delta: Option<TextDeltaEvent>,
     missed_events: u64,
+    _watch: Option<crate::watch::WatchGuard>,
 }
 
 impl EventSubscription {
     pub fn missed_events(&self) -> u64 {
         self.missed_events
+    }
+
+    pub(crate) fn guarded(mut self, guard: crate::watch::WatchGuard) -> Self {
+        self._watch = Some(guard);
+        self
+    }
+
+    pub(crate) fn agent_only(self) -> AgentEventSubscription {
+        AgentEventSubscription {
+            rx: self.agent_rx,
+            _watch: self._watch,
+        }
     }
 
     pub fn for_turn(self, turn_id: impl Into<String>) -> TurnEventSubscription {

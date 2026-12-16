@@ -293,6 +293,7 @@ pub struct Session {
     runtime: BorrilRuntime,
     instance_id: InstanceId,
     port_id: Option<String>,
+    label: Option<String>,
 }
 
 impl Session {
@@ -301,6 +302,7 @@ impl Session {
             runtime,
             instance_id,
             port_id: None,
+            label: None,
         }
     }
 
@@ -311,6 +313,19 @@ impl Session {
     pub fn with_port(mut self, port_id: impl Into<String>) -> Self {
         self.port_id = Some(port_id.into());
         self
+    }
+
+    /// Names who answers approvals through this session, such as a terminal, so every
+    /// subscriber's [`AgentEvent::InteractionAnswered`] says who answered.
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Subscribes to every event of this session's agent, whatever started the work. See
+    /// [`BorrilRuntime::instance_events`].
+    pub fn events(&self) -> crate::InstanceEvents {
+        self.runtime.instance_events(&self.instance_id)
     }
 
     async fn resolve_port_id(&self) -> String {
@@ -675,7 +690,13 @@ impl Session {
     ) -> Result<TurnStream, RuntimeError> {
         let (turn_id, sub) = self
             .runtime
-            .resume_agent_events(&self.instance_id, interaction_id, decision, None)
+            .resume_agent_events(
+                &self.instance_id,
+                interaction_id,
+                decision,
+                None,
+                self.label.clone(),
+            )
             .await?;
         Ok(TurnStream::new(
             self.runtime.clone(),
@@ -716,6 +737,7 @@ impl Session {
                 interaction_id,
                 ResumeDecision::Approve,
                 Some(mode),
+                self.label.clone(),
             )
             .await?;
         Ok(TurnStream::new(

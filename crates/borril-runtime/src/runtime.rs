@@ -244,6 +244,11 @@ pub struct ResumeHandle {
     pub events: EventSubscription,
 }
 
+enum Answered {
+    Proxied { turn_id: String },
+    Suspended { turn_id: String },
+}
+
 impl ResumeHandle {
     pub fn into_turn_events(self) -> TurnEventSubscription {
         self.events.for_turn(self.turn_id)
@@ -271,6 +276,8 @@ pub(crate) struct RuntimeInner {
     pub(crate) templates: RwLock<HashMap<String, Arc<TemplateEntry>>>,
     pub(crate) plugins: RwLock<HashMap<String, Arc<LoadedPlugin>>>,
     pub(crate) residents: Arc<RwLock<HashMap<String, ResidentEntry>>>,
+    pub(crate) buses: crate::watch::InstanceBuses,
+    answers: StdMutex<HashMap<String, String>>,
     instance_locks: RwLock<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     pub(crate) active_subagents: Arc<StdMutex<HashMap<String, ActiveSubagentEntry>>>,
     pub(crate) proxied_interactions: ProxiedInteractionMap,
@@ -288,6 +295,49 @@ pub(crate) struct RuntimeInner {
 }
 
 impl RuntimeInner {
+    fn claim_answer(&self, instance: &InstanceId, interaction_id: &str) -> bool {
+        let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        let key = instance.canonical();
+        if answers
+            .get(&key)
+            .is_some_and(|answered| answered == interaction_id)
+        {
+            return false;
+        }
+        answers.insert(key, interaction_id.to_string());
+        true
+    }
+
+    fn release_answer(&self, instance: &InstanceId, interaction_id: &str) {
+        let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        let key = instance.canonical();
+        if answers
+            .get(&key)
+            .is_some_and(|answered| answered == interaction_id)
+        {
+            answers.remove(&key);
+        }
+    }
+
+    fn announce_answer(
+        &self,
+        instance: &InstanceId,
+        turn_id: &str,
+        interaction_id: &str,
+        approved: bool,
+        by: Option<String>,
+    ) {
+        self.buses.emit_agent_event(
+            instance,
+            AgentEvent::InteractionAnswered {
+                turn_id: turn_id.to_string(),
+                interaction_id: interaction_id.to_string(),
+                approved,
+                by,
+            },
+        );
+    }
+
     pub(crate) fn park_notices(
         &self,
         instance: &InstanceId,
@@ -602,6 +652,12 @@ impl RuntimeInner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = mode;
         }
+        let effective =
+            mode.unwrap_or_else(|| self.template_permissions(&instance_id.template_id).mode);
+        self.buses.emit_agent_event(
+            instance_id,
+            AgentEvent::PermissionModeChanged { mode: effective },
+        );
         Ok(())
     }
 
@@ -972,10 +1028,9 @@ impl RuntimeInner {
         let initial_guard = residency_gate.clone().read_owned().await;
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
-        let events = EventBus::with_observer(crate::actor::turn_observer(
-            instance_id.clone(),
-            Arc::downgrade(self),
-        ));
+        let events = self.buses.enter_residency(self, instance_id);
+        let residency_key = instance_id.canonical();
+        let buses_owner = Arc::downgrade(self);
         let arm_proactive = state
             .template
             .time
@@ -1046,6 +1101,9 @@ impl RuntimeInner {
                 ctrl_rx,
             )
             .await;
+            if let Some(runtime) = buses_owner.upgrade() {
+                runtime.buses.leave_residency(&residency_key);
+            }
         });
 
         if let Some(template) = arm_proactive {
@@ -1185,6 +1243,8 @@ impl BorrilRuntime {
                     templates: RwLock::new(HashMap::new()),
                     plugins: RwLock::new(HashMap::new()),
                     residents: Arc::new(RwLock::new(HashMap::new())),
+                    buses: Default::default(),
+                    answers: StdMutex::new(HashMap::new()),
                     instance_locks: RwLock::new(HashMap::new()),
                     active_subagents: Arc::new(StdMutex::new(HashMap::new())),
                     proxied_interactions: Arc::new(StdMutex::new(HashMap::new())),
@@ -2633,69 +2693,47 @@ impl BorrilRuntime {
         interaction_id: impl Into<String>,
         decision: ResumeDecision,
         plan_exit: Option<Option<PermissionMode>>,
+        by: Option<String>,
     ) -> Result<(String, AgentEventSubscription), RuntimeError> {
         let interaction_id = interaction_id.into();
-        let proxy_key = (instance_id.canonical(), interaction_id.clone());
-
-        let proxied_entry = {
-            let mut map = self
-                .inner
-                .proxied_interactions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&proxy_key)
-        };
-        if let Some(entry) = proxied_entry {
-            let events = {
-                let map = self.inner.residents.read().await;
-                map.get(&instance_id.canonical())
-                    .map(|e| e.events.subscribe_agent_events())
-                    .unwrap_or_else(|| EventBus::new().subscribe_agent_events())
-            };
-            let _ = entry.sender.send(decision);
-            return Ok((entry.parent_turn_id, events));
-        }
-
-        let inspected = self.inner.store.inspect_instance(instance_id).await?;
-        let Some(info) = inspected else {
-            return Err(RuntimeError::InvalidResume {
-                instance_id: instance_id.canonical(),
-                interaction_id,
-            });
-        };
-        let valid_interaction = info
-            .suspended_interaction
-            .as_ref()
-            .is_some_and(|i| i.interaction_id == interaction_id);
-        if !valid_interaction {
-            return Err(RuntimeError::InvalidResume {
-                instance_id: instance_id.canonical(),
-                interaction_id,
-            });
-        }
-        self.settle_plan_approval(instance_id, &info, &decision, plan_exit)
-            .await?;
-
-        let (tx, guard, _live, agent_events) = self
-            .inner
-            .ensure_resident_with_agent_events(instance_id)
-            .await?;
-        if tx
-            .send(ActorCommand::Resume {
-                interaction_id: interaction_id.clone(),
-                decision: decision.clone(),
-                _residency_guard: guard,
-            })
-            .await
-            .is_err()
+        let turn_id = match self
+            .answer_interaction(instance_id, &interaction_id, &decision, plan_exit, by)
+            .await?
         {
+            Answered::Proxied { turn_id } => {
+                let events = {
+                    let map = self.inner.residents.read().await;
+                    map.get(&instance_id.canonical())
+                        .map(|e| e.events.subscribe_agent_events())
+                        .unwrap_or_else(|| EventBus::new().subscribe_agent_events())
+                };
+                return Ok((turn_id, events));
+            }
+            Answered::Suspended { turn_id } => turn_id,
+        };
+        let sent = async {
+            let (tx, guard, _live, agent_events) = self
+                .inner
+                .ensure_resident_with_agent_events(instance_id)
+                .await?;
+            if tx
+                .send(ActorCommand::Resume {
+                    interaction_id: interaction_id.clone(),
+                    decision: decision.clone(),
+                    _residency_guard: guard,
+                })
+                .await
+                .is_ok()
+            {
+                return Ok(agent_events);
+            }
             let (tx2, guard2, _live2, retry_events) = self
                 .inner
                 .ensure_resident_with_agent_events(instance_id)
                 .await?;
             tx2.send(ActorCommand::Resume {
                 interaction_id: interaction_id.clone(),
-                decision,
+                decision: decision.clone(),
                 _residency_guard: guard2,
             })
             .await
@@ -2705,17 +2743,74 @@ impl BorrilRuntime {
                     instance_id.canonical()
                 ))
             })?;
-            let turn_id = self
+            Ok(retry_events)
+        }
+        .await;
+        match sent {
+            Ok(events) => Ok((turn_id, events)),
+            Err(error) => {
+                self.inner.release_answer(instance_id, &interaction_id);
+                Err(error)
+            }
+        }
+    }
+
+    async fn answer_interaction(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: &str,
+        decision: &ResumeDecision,
+        plan_exit: Option<Option<PermissionMode>>,
+        by: Option<String>,
+    ) -> Result<Answered, RuntimeError> {
+        let approved = !matches!(decision, ResumeDecision::Reject { .. });
+        let proxy_key = (instance_id.canonical(), interaction_id.to_string());
+        let proxied_entry = {
+            let mut map = self
                 .inner
-                .store
-                .events_since(instance_id, info.latest_event_seq.saturating_sub(1), 4)
-                .await
-                .ok()
-                .and_then(|evs| evs.into_iter().last().map(|e| e.turn_id))
-                .unwrap_or_default();
-            return Ok((turn_id, retry_events));
+                .proxied_interactions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&proxy_key)
+        };
+        if let Some(entry) = proxied_entry {
+            self.inner.announce_answer(
+                instance_id,
+                &entry.parent_turn_id,
+                interaction_id,
+                approved,
+                by,
+            );
+            let _ = entry.sender.send(decision.clone());
+            return Ok(Answered::Proxied {
+                turn_id: entry.parent_turn_id,
+            });
         }
 
+        let invalid = || RuntimeError::InvalidResume {
+            instance_id: instance_id.canonical(),
+            interaction_id: interaction_id.to_string(),
+        };
+        let info = self
+            .inner
+            .store
+            .inspect_instance(instance_id)
+            .await?
+            .ok_or_else(invalid)?;
+        let valid_interaction = info
+            .suspended_interaction
+            .as_ref()
+            .is_some_and(|i| i.interaction_id == interaction_id);
+        if !valid_interaction || !self.inner.claim_answer(instance_id, interaction_id) {
+            return Err(invalid());
+        }
+        if let Err(error) = self
+            .settle_plan_approval(instance_id, &info, decision, plan_exit)
+            .await
+        {
+            self.inner.release_answer(instance_id, interaction_id);
+            return Err(error);
+        }
         let turn_id = self
             .inner
             .store
@@ -2724,8 +2819,9 @@ impl BorrilRuntime {
             .ok()
             .and_then(|evs| evs.into_iter().last().map(|e| e.turn_id))
             .unwrap_or_default();
-
-        Ok((turn_id, agent_events))
+        self.inner
+            .announce_answer(instance_id, &turn_id, interaction_id, approved, by);
+        Ok(Answered::Suspended { turn_id })
     }
 
     /// Adds a message to the running turn, returning `true` when the model will read it there.
@@ -3074,8 +3170,64 @@ impl BorrilRuntime {
         interaction_id: impl Into<String>,
         decision: ResumeDecision,
     ) -> Result<ResumeHandle, RuntimeError> {
-        self.resume_inner(instance_id, interaction_id.into(), decision, None)
+        self.resume_inner(instance_id, interaction_id.into(), decision, None, None)
             .await
+    }
+
+    /// Answers a suspended turn as [`resume_with_meta`](Self::resume_with_meta) does, naming
+    /// who answered.
+    ///
+    /// Every subscriber of the instance gets [`AgentEvent::InteractionAnswered`] with `by`,
+    /// so a client that also showed the question can say who answered it. The first valid
+    /// answer wins; a later answer to the same question fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::InvalidResume`] when the turn is not waiting on that
+    /// interaction, including when another answer already resumed it.
+    pub async fn resume_as(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: impl Into<String>,
+        decision: ResumeDecision,
+        by: impl Into<String>,
+    ) -> Result<ResumeHandle, RuntimeError> {
+        self.resume_inner(
+            instance_id,
+            interaction_id.into(),
+            decision,
+            None,
+            Some(by.into()),
+        )
+        .await
+    }
+
+    /// Approves a plan as [`approve_plan`](Self::approve_plan) does, naming who answered as
+    /// [`resume_as`](Self::resume_as) does.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`approve_plan`](Self::approve_plan) returns.
+    pub async fn approve_plan_as(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: impl Into<String>,
+        mode: Option<PermissionMode>,
+        by: impl Into<String>,
+    ) -> Result<ResumeHandle, RuntimeError> {
+        if mode == Some(PermissionMode::Plan) {
+            return Err(RuntimeError::Validation(
+                "approving a plan leaves plan mode; choose another mode".into(),
+            ));
+        }
+        self.resume_inner(
+            instance_id,
+            interaction_id.into(),
+            ResumeDecision::Approve,
+            Some(mode),
+            Some(by.into()),
+        )
+        .await
     }
 
     /// Approves a plan the model presented with `propose_plan`, ends plan mode and lets the
@@ -3108,6 +3260,7 @@ impl BorrilRuntime {
             interaction_id.into(),
             ResumeDecision::Approve,
             Some(mode),
+            None,
         )
         .await
     }
@@ -3160,71 +3313,39 @@ impl BorrilRuntime {
         interaction_id: String,
         decision: ResumeDecision,
         plan_exit: Option<Option<PermissionMode>>,
+        by: Option<String>,
     ) -> Result<ResumeHandle, RuntimeError> {
-        let proxy_key = (instance_id.canonical(), interaction_id.clone());
-
-        let proxied_entry = {
-            let mut map = self
-                .inner
-                .proxied_interactions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&proxy_key)
+        let turn_id = match self
+            .answer_interaction(instance_id, &interaction_id, &decision, plan_exit, by)
+            .await?
+        {
+            Answered::Proxied { turn_id } => {
+                let events = {
+                    let map = self.inner.residents.read().await;
+                    map.get(&instance_id.canonical())
+                        .map(|e| e.events.subscribe())
+                        .unwrap_or_else(|| EventBus::new().subscribe())
+                };
+                return Ok(ResumeHandle { turn_id, events });
+            }
+            Answered::Suspended { turn_id } => turn_id,
         };
-        if let Some(entry) = proxied_entry {
-            let events = {
-                let map = self.inner.residents.read().await;
-                map.get(&instance_id.canonical())
-                    .map(|e| e.events.subscribe())
-                    .unwrap_or_else(|| EventBus::new().subscribe())
-            };
-            let _ = entry.sender.send(decision);
-            return Ok(ResumeHandle {
-                turn_id: entry.parent_turn_id,
-                events,
-            });
-        }
-
-        let inspected = self.inner.store.inspect_instance(instance_id).await?;
-        let Some(info) = inspected else {
-            return Err(RuntimeError::InvalidResume {
-                instance_id: instance_id.canonical(),
-                interaction_id,
-            });
-        };
-        let valid_interaction = info
-            .suspended_interaction
-            .as_ref()
-            .is_some_and(|i| i.interaction_id == interaction_id);
-        if !valid_interaction {
-            return Err(RuntimeError::InvalidResume {
-                instance_id: instance_id.canonical(),
-                interaction_id,
-            });
-        }
-        self.settle_plan_approval(instance_id, &info, &decision, plan_exit)
-            .await?;
-
         let iid_clone = interaction_id.clone();
-        let events = self
+        match self
             .inner
             .send_command_with_retry(instance_id, move |guard| ActorCommand::Resume {
                 interaction_id: iid_clone.clone(),
                 decision: decision.clone(),
                 _residency_guard: guard,
             })
-            .await?;
-
-        let turn_id = self
-            .inner
-            .store
-            .events_since(instance_id, info.latest_event_seq.saturating_sub(1), 4)
             .await
-            .ok()
-            .and_then(|evs| evs.into_iter().last().map(|e| e.turn_id))
-            .unwrap_or_default();
-
-        Ok(ResumeHandle { turn_id, events })
+        {
+            Ok(events) => Ok(ResumeHandle { turn_id, events }),
+            Err(error) => {
+                self.inner.release_answer(instance_id, &interaction_id);
+                Err(error)
+            }
+        }
     }
 
     pub async fn resume(

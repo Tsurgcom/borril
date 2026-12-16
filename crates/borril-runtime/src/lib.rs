@@ -39,6 +39,7 @@ pub mod telemetry;
 pub mod time;
 pub mod tools;
 pub mod typed_tool;
+mod watch;
 
 pub use actor::{
     AgentEventSubscription, EventBus, EventSubscription, LiveStreamEvent, LiveStreamItem,
@@ -135,3 +136,4 @@ pub use typed_tool::{
     ToolOutput, ToolProgressCallback, ToolRegistrationMeta, TypedToolAdapter, args_schema,
     tool_spec_of,
 };
+pub use watch::InstanceEvents;

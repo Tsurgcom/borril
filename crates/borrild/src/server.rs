@@ -555,7 +555,7 @@ enum PostReplyForward {
         subscribe_deltas: bool,
         fanout_rx: broadcast::Receiver<FanoutEvent>,
         initial_durable_seq: u64,
-        pump_events: Option<EventSubscription>,
+        pump_events: Option<Box<EventSubscription>>,
     },
     ReplayTerminal {
         conn_id: u64,
@@ -3139,7 +3139,7 @@ async fn handle_dispatch(
         pump_events: if handle.deduplicated {
             None
         } else {
-            Some(handle.events)
+            Some(Box::new(handle.events))
         },
     };
     (Ok(reply), Some(fwd))
@@ -4033,7 +4033,7 @@ async fn handle_instance_edit(
         subscribe_deltas: p.subscribe_deltas,
         fanout_rx,
         initial_durable_seq,
-        pump_events: Some(handle.dispatch.events),
+        pump_events: Some(Box::new(handle.dispatch.events)),
     };
     (Ok(reply), Some(fwd))
 }
@@ -4185,7 +4185,7 @@ async fn handle_resume(
         subscribe_deltas: p.subscribe_deltas,
         fanout_rx,
         initial_durable_seq,
-        pump_events: Some(handle.events),
+        pump_events: Some(Box::new(handle.events)),
     };
     (Ok(reply), Some(fwd))
 }
@@ -5054,7 +5054,7 @@ fn spawn_event_forwarder(
                         instance_id.clone(),
                         filter_turn_id.clone(),
                         initial_durable_seq,
-                        events,
+                        *events,
                     );
                 }
                 forward_fanout_to_peer(
