@@ -25,7 +25,15 @@ const SECRET_WORDS: &[&str] = &[
     "TOKEN",
 ];
 
-const SECRET_SUFFIXES: &[&str] = &["TOKEN", "APIKEY", "SECRET", "PASSWORD", "PASSWD"];
+const SECRET_SUFFIXES: &[&str] = &[
+    "TOKEN",
+    "APIKEY",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "CREDENTIALS",
+];
 
 const KEY_QUALIFIERS: &[&str] = &[
     "API",
@@ -37,6 +45,9 @@ const KEY_QUALIFIERS: &[&str] = &[
     "SIGNING",
     "MASTER",
     "CLIENT",
+    "AUTH",
+    "AUTHORIZATION",
+    "REFRESH",
 ];
 
 const POINTER_WORDS: &[&str] = &["PATH", "FILE", "DIR", "SOCK", "SOCKET"];
@@ -66,6 +77,20 @@ const TOKENS: &[Token] = &[
     },
     Token {
         prefix: "rk_live_",
+        min: 16,
+        max: usize::MAX,
+        extra: "",
+        upper_only: false,
+    },
+    Token {
+        prefix: "sk_test_",
+        min: 16,
+        max: usize::MAX,
+        extra: "",
+        upper_only: false,
+    },
+    Token {
+        prefix: "rk_test_",
         min: 16,
         max: usize::MAX,
         extra: "",
@@ -209,12 +234,31 @@ fn words(name: &str) -> Vec<String> {
     out
 }
 
+fn qualified_key_word(word: &str) -> bool {
+    ["KEY", "KEYS", "TOKENS"].iter().any(|suffix| {
+        word.strip_suffix(suffix)
+            .is_some_and(|prefix| !prefix.is_empty() && KEY_QUALIFIERS.contains(&prefix))
+    })
+}
+
+fn package_like(name: &str) -> bool {
+    let lower = name.chars().all(|c| {
+        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.' | '/' | '@')
+    });
+    lower
+        && (name.starts_with('@')
+            || name.contains('/')
+            || name.contains('-')
+            || (!name.contains('_') && !name.contains('.')))
+}
+
 /// Returns whether a variable or key called `name` holds a credential, judging by the name
 /// alone: an API key, token, password, secret, private or access key, credential or DSN.
 ///
 /// Names are split into words, so `MAX_TOKENS`, `TOKENIZERS_PARALLELISM`, `AUTHOR` and
 /// `PASSTHROUGH` are not credentials, and a name ending in `PATH`, `FILE`, `DIR` or `SOCK`
-/// points at one rather than holding it.
+/// points at one rather than holding it. `PWD` counts only as the last word of a compound
+/// name, such as `MYSQL_PWD`, so `PWD` and `OLDPWD` are not credentials.
 pub fn secret_name(name: &str) -> bool {
     let words = words(name);
     if words
@@ -223,14 +267,34 @@ pub fn secret_name(name: &str) -> bool {
     {
         return false;
     }
+    let package = package_like(name);
     words.iter().enumerate().any(|(i, word)| {
-        SECRET_WORDS.contains(&word.as_str())
-            || (word.len() > 6
+        let qualified_before = i > 0 && KEY_QUALIFIERS.contains(&words[i - 1].as_str());
+        let secret_word = SECRET_WORDS.contains(&word.as_str())
+            && (!package
+                || (i == 0 && words.len() == 1)
+                || matches!(
+                    word.as_str(),
+                    "PASSWORD"
+                        | "PASSWORDS"
+                        | "PASSWD"
+                        | "PASS"
+                        | "PASSPHRASE"
+                        | "APIKEY"
+                        | "APIKEYS"
+                        | "DSN"
+                ));
+        secret_word
+            || (!package
                 && SECRET_SUFFIXES
                     .iter()
-                    .any(|suffix| word.ends_with(suffix) && !word.ends_with("TOKENS")))
-            || (word == "KEY" && i > 0 && KEY_QUALIFIERS.contains(&words[i - 1].as_str()))
-            || ((word == "AUTH" || word == "AUTHORIZATION") && i + 1 == words.len())
+                    .any(|suffix| word.len() > suffix.len() && word.ends_with(suffix))
+                && !word.ends_with("TOKENS"))
+            || (matches!(word.as_str(), "KEY" | "KEYS" | "TOKENS" | "TOKEN") && qualified_before)
+            || qualified_key_word(word)
+            || (!package && (word == "AUTH" || word == "AUTHORIZATION") && i + 1 == words.len())
+            || (word == "AUTH" && words.get(i + 1).is_some_and(|w| w == "CONFIG"))
+            || (word == "PWD" && i > 0 && i + 1 == words.len())
             || (word == "COOKIE" && words.get(i + 1).is_some_and(|w| w == "SECRET"))
     })
 }
@@ -296,6 +360,21 @@ fn url_password(value: &str) -> Option<Range<usize>> {
     }
     let from = start + colon + 1;
     Some(from..from + password.len())
+}
+
+fn url_passwords(line: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut at = 0;
+    while let Some(found) = line[at..].find("://") {
+        let scheme_start = line[..at + found]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
+            .map_or(0, |i| i + 1);
+        if let Some(password) = url_password(&line[scheme_start..]) {
+            ranges.push(scheme_start + password.start..scheme_start + password.end);
+        }
+        at += found + 3;
+    }
+    ranges
 }
 
 fn token_char(c: char) -> bool {
@@ -381,8 +460,8 @@ fn tokens(text: &str) -> Vec<Range<usize>> {
 /// that holds it, if any.
 ///
 /// A value is a credential when it has the shape of a known token, such as an OpenAI,
-/// Anthropic, GitHub, GitLab, Slack, AWS, Google, Hugging Face, npm or Stripe key or a JWT,
-/// whatever its name; when it is a URL, only its password is; and otherwise when
+/// Anthropic, GitHub, GitLab, Slack, AWS, Google, Hugging Face, npm, Stripe live or test key,
+/// or a JWT, whatever its name; when it is a URL, only its password is; and otherwise when
 /// [`secret_name`] says its name holds one. Empty values, booleans, short numbers,
 /// references such as `$OTHER` and paths to a file are never credentials.
 pub fn secret_span(name: Option<&str>, value: &str) -> Option<Range<usize>> {
@@ -438,7 +517,9 @@ fn name_char(c: char) -> bool {
 fn line_start(before: &str) -> bool {
     let rest = before.trim_start();
     let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-    let rest = rest.trim_start_matches(['\t', ' ', ':', '-', '|']);
+    let rest = rest.trim_start_matches(['\t', ' ', ':', '|']);
+    let rest = rest.strip_prefix('-').unwrap_or(rest);
+    let rest = rest.trim_start_matches(['\t', ' ']);
     let rest = rest.strip_prefix("export ").unwrap_or(rest).trim_start();
     rest.is_empty()
 }
@@ -456,6 +537,14 @@ fn looks_literal(value: &str) -> bool {
         || value
             .chars()
             .any(|c| c.is_ascii_digit() || !(c.is_alphanumeric() || c == '-' || c == '_'))
+}
+
+fn looks_identifier(value: &str) -> bool {
+    value.starts_with(|c: char| c.is_ascii_uppercase())
+        && value.chars().any(|c| c.is_ascii_lowercase())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/'))
 }
 
 fn quoted_end(line: &str, from: usize, quote: char) -> usize {
@@ -528,7 +617,11 @@ fn assignments(line: &str, out: &mut Vec<Range<usize>>) {
             None => (value_start, unquoted_end(line, value_start)),
         };
         let value = &line[start..end];
-        if quote.is_none() && (reference(value) || (colon && !looks_literal(value))) {
+        if quote.is_none()
+            && (reference(value)
+                || (colon
+                    && (!looks_literal(value) || (name == "PASS" && looks_identifier(value)))))
+        {
             at = end.max(at + 1);
             continue;
         }
@@ -561,23 +654,320 @@ fn mask_ranges(line: &str, mut ranges: Vec<Range<usize>>) -> String {
     out
 }
 
-type EntryFinder<'a> = &'a dyn Fn(&str, &mut Vec<Range<usize>>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaskMode {
+    Text,
+    SecretFile,
+    ConfigFile,
+}
 
-fn mask_line(line: &str, entry: Option<EntryFinder<'_>>) -> String {
-    let mut ranges = tokens(line);
-    let mut at = 0;
-    while let Some(found) = line[at..].find("://") {
-        let scheme_start = line[..at + found]
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
-            .map_or(0, |i| i + 1);
-        if let Some(password) = url_password(&line[scheme_start..]) {
-            ranges.push(scheme_start + password.start..scheme_start + password.end);
+const DEPENDENCY_SECTIONS: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
+
+const DEPENDENCY_KEYS: &[&str] = &[
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies",
+    "bundleDependencies",
+    "bundledDependencies",
+    "dev-dependencies",
+    "build-dependencies",
+];
+
+#[derive(Clone, Debug, Default)]
+struct ConfigTracker {
+    toml_dependency: bool,
+    dependency_depth: isize,
+}
+
+fn dependency_key(key: &str) -> bool {
+    let key = key.trim_matches(['"', '\'']);
+    DEPENDENCY_KEYS
+        .iter()
+        .any(|candidate| key.eq_ignore_ascii_case(candidate))
+}
+
+impl ConfigTracker {
+    fn begin_line(&mut self, line: &str) -> bool {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('[') && !trimmed.contains('{') {
+            let header = trimmed.trim_start_matches('[');
+            if let Some(end) = header.find(']') {
+                let section = header[..end].trim();
+                self.toml_dependency = section.split('.').any(|part| {
+                    let part = part.trim().trim_matches(['"', '\'']);
+                    DEPENDENCY_SECTIONS.contains(&part)
+                });
+                self.dependency_depth = 0;
+                return true;
+            }
         }
-        at += found + 3;
+        self.toml_dependency
     }
+}
+
+fn version_like(value: &str) -> bool {
+    let value = value
+        .trim()
+        .trim_start_matches(['^', '~', '=', '>', '<', ' ', 'v']);
+    if value.is_empty() || !value.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    let mut parts = value.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty()
+        || !first
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '-' | '+'))
+    {
+        return false;
+    }
+    let mut count = 1;
+    for part in parts {
+        count += 1;
+        if part.is_empty()
+            || !part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+'))
+        {
+            return false;
+        }
+    }
+    count >= 2
+}
+
+fn secret_file_entry(line: &str, ranges: &mut Vec<Range<usize>>) {
+    if let Some((key, span)) = entry(line)
+        && let Some(found) = secret_span(Some(key), &line[span.clone()])
+    {
+        ranges.push(span.start + found.start..span.start + found.end);
+    }
+}
+
+fn skip_spaces(line: &str, mut at: usize) -> usize {
+    while at < line.len() {
+        let c = line[at..].chars().next().unwrap();
+        if c == ' ' || c == '\t' {
+            at += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+fn quoted_end_at(line: &str, at: usize, quote: char) -> Option<usize> {
+    let mut index = at + quote.len_utf8();
+    while index < line.len() {
+        let c = line[index..].chars().next().unwrap();
+        if c == '\\' && quote != '\'' {
+            index += c.len_utf8();
+            if index < line.len() {
+                index += line[index..].chars().next().unwrap().len_utf8();
+            }
+        } else if c == quote {
+            return Some(index + c.len_utf8());
+        } else {
+            index += c.len_utf8();
+        }
+    }
+    None
+}
+
+fn config_key_at(line: &str, at: usize) -> Option<(&str, usize)> {
+    let mut end = at;
+    while end < line.len() {
+        let c = line[end..].chars().next().unwrap();
+        if c == '=' || c == ':' {
+            break;
+        }
+        if c.is_whitespace() || matches!(c, '{' | '}' | '[' | ']' | ',' | '"' | '\'' | '#' | ';') {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    if end == at {
+        return None;
+    }
+    let key = &line[at..end];
+    let sep_at = if line[end..].starts_with(['=', ':']) {
+        end
+    } else {
+        skip_spaces(line, end)
+    };
+    let sep = line[sep_at..].chars().next()?;
+    if sep != '=' && sep != ':' {
+        return None;
+    }
+    if line[sep_at + 1..].starts_with(['=', ':']) {
+        return None;
+    }
+    Some((key, sep_at))
+}
+
+fn config_value(
+    line: &str,
+    start: usize,
+    key: &str,
+    config: &mut ConfigTracker,
+    ranges: &mut Vec<Range<usize>>,
+) -> usize {
+    if start >= line.len() {
+        return start;
+    }
+    let c = line[start..].chars().next().unwrap();
+    let dependency = dependency_key(key);
+    if c == '{' {
+        if dependency || config.dependency_depth > 0 {
+            config.dependency_depth += 1;
+        }
+        return start + 1;
+    }
+    if c == '[' {
+        return start + 1;
+    }
+    if matches!(c, '&' | '*' | '|' | '>') {
+        return line.len();
+    }
+    let (value_start, value_end, next) = if matches!(c, '"' | '\'' | '`') {
+        if let Some(end) = quoted_end_at(line, start, c) {
+            (start + c.len_utf8(), end - c.len_utf8(), end)
+        } else {
+            (start + c.len_utf8(), line.len(), line.len())
+        }
+    } else {
+        let mut end = start;
+        while end < line.len() {
+            let ch = line[end..].chars().next().unwrap();
+            if matches!(ch, ',' | '}' | ']') {
+                break;
+            }
+            if (ch == '#' || ch == ';')
+                && (end == start
+                    || line[..end]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_whitespace))
+            {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        let trimmed = line[start..end].trim_end().len();
+        (start, start + trimmed, end)
+    };
+    let active = config.dependency_depth > 0 || dependency;
+    let value = &line[value_start..value_end];
+    if !active
+        && !version_like(value)
+        && let Some(found) = secret_span(Some(key), value)
+    {
+        ranges.push(value_start + found.start..value_start + found.end);
+    }
+    next
+}
+
+fn config_entries(line: &str, config: &mut ConfigTracker, ranges: &mut Vec<Range<usize>>) {
+    if config.begin_line(line) {
+        return;
+    }
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#')
+        || trimmed.starts_with(';')
+        || (trimmed.starts_with('/') && !trimmed.starts_with("//"))
+    {
+        return;
+    }
+    if trimmed.starts_with("//") {
+        if let Some((key, span)) = config_entry(line) {
+            let value = &line[span.clone()];
+            if !version_like(value)
+                && let Some(found) = secret_span(Some(key), value)
+            {
+                ranges.push(span.start + found.start..span.start + found.end);
+            }
+        }
+        return;
+    }
+    let mut at = 0;
+    while at < line.len() {
+        let c = line[at..].chars().next().unwrap();
+        match c {
+            ' ' | '\t' | '\r' | ',' | '[' | ']' | '=' | ':' => {
+                at += c.len_utf8();
+            }
+            '#' | ';' => break,
+            '{' => {
+                if config.dependency_depth > 0 {
+                    config.dependency_depth += 1;
+                }
+                at += 1;
+            }
+            '}' => {
+                if config.dependency_depth > 0 {
+                    config.dependency_depth -= 1;
+                }
+                at += 1;
+            }
+            '"' | '\'' => {
+                if let Some(end) = quoted_end_at(line, at, c) {
+                    let after = skip_spaces(line, end);
+                    if line[after..].starts_with([':', '=']) {
+                        let key = &line[at + c.len_utf8()..end - c.len_utf8()];
+                        let value_start = skip_spaces(line, after + 1);
+                        at = config_value(line, value_start, key, config, ranges);
+                    } else {
+                        at = end;
+                    }
+                } else {
+                    break;
+                }
+            }
+            _ => {
+                if let Some((key, sep_at)) = config_key_at(line, at) {
+                    let value_start = skip_spaces(line, sep_at + 1);
+                    at = config_value(line, value_start, key, config, ranges);
+                } else {
+                    let end = line[at..]
+                        .char_indices()
+                        .skip(1)
+                        .find(|(_, ch)| {
+                            ch.is_whitespace()
+                                || matches!(
+                                    ch,
+                                    '{' | '}'
+                                        | '['
+                                        | ']'
+                                        | ','
+                                        | '"'
+                                        | '\''
+                                        | '#'
+                                        | ';'
+                                        | '='
+                                        | ':'
+                                )
+                        })
+                        .map_or(line.len(), |(i, _)| at + i);
+                    at = end;
+                }
+            }
+        }
+    }
+}
+
+fn mask_body(line: &str, mode: MaskMode, config: &mut ConfigTracker) -> String {
+    let mut ranges = tokens(line);
+    ranges.extend(url_passwords(line));
     assignments(line, &mut ranges);
-    if let Some(entry) = entry {
-        entry(line, &mut ranges);
+    match mode {
+        MaskMode::Text => {}
+        MaskMode::SecretFile => secret_file_entry(line, &mut ranges),
+        MaskMode::ConfigFile => {
+            config_entries(line, config, &mut ranges);
+            netrc_passwords(line, &mut ranges);
+        }
     }
     mask_ranges(line, ranges)
 }
@@ -600,53 +990,165 @@ fn pem_begin(line: &str) -> Option<(usize, usize)> {
     None
 }
 
-fn mask_lines(text: &str, entry: Option<EntryFinder<'_>>) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_key = false;
-    for line in text.split_inclusive('\n') {
+fn pem_prefix(before: &str) -> bool {
+    if line_start(before) {
+        return true;
+    }
+    let trimmed_start = before.trim_start();
+    if trimmed_start.starts_with('#') || trimmed_start.starts_with("//") {
+        return false;
+    }
+    let trimmed = before.trim_end();
+    let Some(last) = trimmed.chars().next_back() else {
+        return true;
+    };
+    if last == '"' || last == '\'' {
+        let rest = trimmed[..trimmed.len() - last.len_utf8()].trim_end();
+        return rest.is_empty() || rest.ends_with(['=', ':']);
+    }
+    last == '=' || last == ':'
+}
+
+fn mask_lines(text: &str, mode: MaskMode) -> String {
+    LineMasker::new(mode).mask_str(text)
+}
+
+/// Masks credentials one line at a time while keeping state across lines, such as whether it
+/// is inside a multi-line private key and which dependency section a configuration file is in.
+#[derive(Clone, Debug)]
+pub struct LineMasker {
+    mode: MaskMode,
+    in_key: bool,
+    config: ConfigTracker,
+}
+
+impl LineMasker {
+    fn new(mode: MaskMode) -> Self {
+        Self {
+            mode,
+            in_key: false,
+            config: ConfigTracker::default(),
+        }
+    }
+
+    /// Returns a masker for a file called `name`, using the same masking style as [`mask_file`]:
+    /// a secret file when `secret` is true or the name is a `.env` file, a configuration file
+    /// when [`config_file`] recognises it, and ordinary text otherwise.
+    pub fn for_file(name: &str, secret: bool) -> Self {
+        let base = name.rsplit('/').next().unwrap_or(name);
+        let lower = base.to_ascii_lowercase();
+        if secret || lower.starts_with(".env") || lower.ends_with(".env") {
+            Self::secret_file()
+        } else if config_file(name) {
+            Self::config_file()
+        } else {
+            Self::text()
+        }
+    }
+
+    /// Returns a masker that masks text as [`mask_text`] does.
+    pub fn text() -> Self {
+        Self::new(MaskMode::Text)
+    }
+
+    /// Returns a masker that masks a secret file as [`mask_secret_file`] does.
+    pub fn secret_file() -> Self {
+        Self::new(MaskMode::SecretFile)
+    }
+
+    /// Returns a masker that masks a configuration file as [`mask_config_file`] does.
+    pub fn config_file() -> Self {
+        Self::new(MaskMode::ConfigFile)
+    }
+
+    /// Masks one line and keeps the state needed for the next line.
+    ///
+    /// A body line of a multi-line private key becomes [`MASK`], while its `BEGIN` and `END`
+    /// lines stay as they are. A trailing `\n` on `line` is preserved.
+    pub fn mask_line(&mut self, line: &str) -> String {
         let (body, newline) = match line.strip_suffix('\n') {
             Some(body) => (body, "\n"),
             None => (line, ""),
         };
-        if in_key {
+        let masked = if self.in_key {
             if body.contains("-----END ") {
-                in_key = false;
-                out.push_str(line);
+                self.in_key = false;
+                body.to_string()
+            } else if body.is_empty() {
+                String::new()
+            } else {
+                MASK.to_string()
             }
-            continue;
-        }
-        if let Some((begin, marker_end)) = pem_begin(body) {
+        } else if let Some((begin, marker_end)) = pem_begin(body) {
             let rest = &body[marker_end..];
             if let Some(end) = rest.find("-----END ") {
                 let mut ranges = Vec::new();
                 if !rest[..end].is_empty() && &rest[..end] != MASK {
                     ranges.push(marker_end..marker_end + end);
                 }
-                let masked = mask_ranges(body, ranges);
-                out.push_str(&masked);
-                out.push_str(newline);
-                continue;
+                mask_ranges(body, ranges)
+            } else if pem_prefix(&body[..begin]) {
+                self.in_key = true;
+                body.to_string()
+            } else {
+                format!("{}{MASK}", &body[..marker_end])
             }
-            if line_start(&body[..begin]) {
-                in_key = true;
-                out.push_str(body);
-                out.push('\n');
-                out.push_str(MASK);
-                out.push_str(newline);
-                if newline.is_empty() {
-                    break;
+        } else {
+            mask_body(body, self.mode, &mut self.config)
+        };
+        let mut out = masked;
+        out.push_str(newline);
+        out
+    }
+
+    /// Masks `text` as [`mask_file`] would from this masker's current state, keeping multi-line
+    /// private key state for subsequent calls.
+    pub fn mask_str(&mut self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let (body, newline) = match line.strip_suffix('\n') {
+                Some(body) => (body, "\n"),
+                None => (line, ""),
+            };
+            if self.in_key {
+                if body.contains("-----END ") {
+                    self.in_key = false;
+                    out.push_str(line);
                 }
                 continue;
             }
-            out.push_str(&body[..marker_end]);
-            out.push_str(MASK);
+            if let Some((begin, marker_end)) = pem_begin(body) {
+                let rest = &body[marker_end..];
+                if let Some(end) = rest.find("-----END ") {
+                    let mut ranges = Vec::new();
+                    if !rest[..end].is_empty() && &rest[..end] != MASK {
+                        ranges.push(marker_end..marker_end + end);
+                    }
+                    out.push_str(&mask_ranges(body, ranges));
+                    out.push_str(newline);
+                    continue;
+                }
+                if pem_prefix(&body[..begin]) {
+                    self.in_key = true;
+                    out.push_str(body);
+                    out.push('\n');
+                    out.push_str(MASK);
+                    out.push_str(newline);
+                    if newline.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                out.push_str(&body[..marker_end]);
+                out.push_str(MASK);
+                out.push_str(newline);
+                continue;
+            }
+            out.push_str(&mask_body(body, self.mode, &mut self.config));
             out.push_str(newline);
-            continue;
         }
-        out.push_str(&mask_line(body, entry));
-        out.push_str(newline);
+        out
     }
-    out
 }
 
 /// Returns `text` with every credential it shows replaced by [`MASK`]: private key blocks,
@@ -656,7 +1158,7 @@ fn mask_lines(text: &str, entry: Option<EntryFinder<'_>>) -> String {
 /// Only literal values are masked, so source code such as `API_KEY = os.environ["API_KEY"]`
 /// or `password: String` reads as it is. Masking is idempotent.
 pub fn mask_text(text: &str) -> String {
-    mask_lines(text, None)
+    mask_lines(text, MaskMode::Text)
 }
 
 fn entry(line: &str) -> Option<(&str, Range<usize>)> {
@@ -684,13 +1186,30 @@ fn entry(line: &str) -> Option<(&str, Range<usize>)> {
     let mut start = lead + sep + 1;
     start += line[start..].len() - line[start..].trim_start().len();
     let mut end = line.trim_end().len().max(start);
-    let value = &line[start..end];
-    if let Some(q) = value.chars().next().filter(|c| "\"'`".contains(*c))
-        && value.len() >= 2
-        && value.ends_with(q)
-    {
-        start += 1;
-        end -= 1;
+    if start >= end {
+        return Some((key, start..end));
+    }
+    let first = line[start..end].chars().next().unwrap();
+    if "\"'`".contains(first) {
+        if let Some(close) = quoted_end_at(line, start, first) {
+            let inner_start = start + first.len_utf8();
+            let inner_end = close - first.len_utf8();
+            if inner_end >= inner_start {
+                return Some((key, inner_start..inner_end));
+            }
+        }
+    } else {
+        for (offset, c) in line[start..end].char_indices() {
+            if c == '#'
+                && line[..start + offset]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace)
+            {
+                end = start + line[start..start + offset].trim_end().len();
+                break;
+            }
+        }
     }
     Some((key, start..end))
 }
@@ -699,16 +1218,7 @@ fn entry(line: &str) -> Option<(&str, Range<usize>)> {
 /// name or value is a credential replaced by [`MASK`], whatever the case of the name, and
 /// everything [`mask_text`] masks.
 pub fn mask_secret_file(text: &str) -> String {
-    mask_lines(
-        text,
-        Some(&|line: &str, ranges: &mut Vec<Range<usize>>| {
-            if let Some((key, span)) = entry(line)
-                && let Some(found) = secret_span(Some(key), &line[span.clone()])
-            {
-                ranges.push(span.start + found.start..span.start + found.end);
-            }
-        }),
-    )
+    mask_lines(text, MaskMode::SecretFile)
 }
 
 const CONFIG_EXTENSIONS: &[&str] = &[
@@ -724,15 +1234,27 @@ const CONFIG_EXTENSIONS: &[&str] = &[
     "json5",
 ];
 
-const CONFIG_NAMES: &[&str] = &[".npmrc", ".netrc", "_netrc", ".pypirc", ".yarnrc"];
+const CONFIG_NAMES: &[&str] = &[
+    ".npmrc",
+    ".netrc",
+    "_netrc",
+    ".pypirc",
+    ".yarnrc",
+    ".git-credentials",
+    "credentials",
+];
 
 /// Returns whether a file called `name` is a configuration file whose entries are masked by
 /// name whatever their case: YAML, TOML, INI, properties and JSON files, `.npmrc`, `.netrc`,
-/// `.pypirc` and `.yarnrc`.
+/// `.pypirc`, `.yarnrc`, `.git-credentials`, `credentials` and `.kube/config`.
 pub fn config_file(name: &str) -> bool {
-    let name = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
-    CONFIG_NAMES.contains(&name.as_str())
-        || name
+    let name = name.replace('\\', "/").to_ascii_lowercase();
+    if name == ".kube/config" || name.ends_with("/.kube/config") {
+        return true;
+    }
+    let base = name.rsplit('/').next().unwrap_or(&name);
+    CONFIG_NAMES.contains(&base)
+        || base
             .rsplit_once('.')
             .is_some_and(|(stem, ext)| !stem.is_empty() && CONFIG_EXTENSIONS.contains(&ext))
 }
@@ -796,19 +1318,10 @@ fn netrc_passwords(line: &str, ranges: &mut Vec<Range<usize>>) {
 /// Returns the text of a configuration file, as [`config_file`] recognises one, with the
 /// literal value of every entry whose name, in any case, or value is a credential replaced by
 /// [`MASK`], and everything [`mask_text`] masks. A reference such as `${DB_PASSWORD}`,
-/// `$VAR` or `env("X")` stays as written.
+/// `$VAR` or `env("X")` stays as written. Dependency entries in Cargo.toml and package.json
+/// stay visible.
 pub fn mask_config_file(text: &str) -> String {
-    mask_lines(
-        text,
-        Some(&|line: &str, ranges: &mut Vec<Range<usize>>| {
-            if let Some((key, span)) = config_entry(line)
-                && let Some(found) = secret_span(Some(key), &line[span.clone()])
-            {
-                ranges.push(span.start + found.start..span.start + found.end);
-            }
-            netrc_passwords(line, ranges);
-        }),
-    )
+    mask_lines(text, MaskMode::ConfigFile)
 }
 
 /// Returns the text of a file called `name` masked for the model: a `.env` file as
@@ -816,9 +1329,10 @@ pub fn mask_config_file(text: &str) -> String {
 /// other file, such as source code, as [`mask_text`] does.
 pub fn mask_file(name: &str, text: &str) -> String {
     let base = name.rsplit('/').next().unwrap_or(name);
-    if base.starts_with(".env") {
+    let lower = base.to_ascii_lowercase();
+    if lower.starts_with(".env") || lower.ends_with(".env") {
         mask_secret_file(text)
-    } else if config_file(base) {
+    } else if config_file(name) {
         mask_config_file(text)
     } else {
         mask_text(text)
@@ -829,20 +1343,64 @@ pub fn mask_file(name: &str, text: &str) -> String {
 /// if it has one: what [`mask_secret_file`] would hide, for recording.
 pub fn secret_file_values(text: &str) -> Vec<(Option<String>, String)> {
     let mut out = Vec::new();
-    for line in text.lines() {
-        match entry(line) {
-            Some((key, span)) => {
-                if let Some(part) = secret_part(Some(key), &line[span]) {
-                    out.push((Some(key.to_string()), part.to_string()));
-                }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        if let Some((begin, marker_end)) = pem_begin(line)
+            && !line[marker_end..].contains("-----END ")
+            && pem_prefix(&line[..begin])
+        {
+            let key = entry(line).map(|(key, _)| key.to_string());
+            let mut body = Vec::new();
+            let rest = line[marker_end..].trim();
+            if !rest.is_empty() && rest != "\"" && rest != "'" {
+                body.push(rest.to_string());
             }
-            None if !line.trim_start().starts_with('#') => {
-                for range in tokens(line) {
-                    out.push((None, line[range].to_string()));
+            index += 1;
+            while index < lines.len() {
+                let current = lines[index];
+                index += 1;
+                if let Some(end) = current.find("-----END ") {
+                    let before = current[..end].trim();
+                    if !before.is_empty() {
+                        body.push(before.to_string());
+                    }
+                    break;
                 }
+                body.push(current.to_string());
             }
-            None => {}
+            if !body.is_empty() {
+                out.push((key, body.join("\n")));
+            }
+            continue;
         }
+        let mut recorded = false;
+        if let Some((key, span)) = entry(line)
+            && let Some(part) = secret_part(Some(key), &line[span])
+        {
+            out.push((Some(key.to_string()), part.to_string()));
+            recorded = true;
+        }
+        if !recorded && !line.trim_start().starts_with('#') {
+            let mut ranges = tokens(line);
+            ranges.extend(url_passwords(line));
+            ranges.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
+            let mut merged: Vec<Range<usize>> = Vec::new();
+            for range in ranges {
+                if let Some(last) = merged.last_mut()
+                    && range.start < last.end
+                {
+                    last.end = last.end.max(range.end);
+                } else {
+                    merged.push(range);
+                }
+            }
+            for range in merged {
+                out.push((None, line[range].to_string()));
+            }
+        }
+        index += 1;
     }
     out
 }
@@ -861,7 +1419,21 @@ mod tests {
             "HF_TOKEN",
             "DB_PASSWORD",
             "MYSQL_PASS",
+            "MYSQL_PWD",
+            "mysqlPwd",
             "PGPASSWORD",
+            "DOCKER_AUTH_CONFIG",
+            "AUTH_CONFIG",
+            "SECRETKEY",
+            "SECRETKEYS",
+            "MYCREDENTIAL",
+            "MYCREDENTIALS",
+            "XTOKEN",
+            "API_KEYS",
+            "AUTH_KEY",
+            "API_TOKENS",
+            "AUTH_TOKENS",
+            "SECRETTOKENS",
             "JWT_SECRET",
             "COOKIE_SECRET",
             "AWS_SECRET_ACCESS_KEY",
@@ -875,11 +1447,16 @@ mod tests {
             "apiKey",
             "accessToken",
             "client_secret",
+            "password",
+            "api-key",
+            "auth-token",
+            "db-password",
         ] {
             assert!(secret_name(name), "{name}");
         }
         for name in [
             "MAX_TOKENS",
+            "MAXTOKENS",
             "TOKENIZERS_PARALLELISM",
             "NODE_ENV",
             "PORT",
@@ -889,14 +1466,25 @@ mod tests {
             "PASSTHROUGH",
             "BYPASS_CACHE",
             "PUBLIC_KEY",
+            "PUBLICKEY",
             "SORT_KEY",
+            "SORTKEY",
             "PWD",
+            "OLDPWD",
+            "PWD_PATH",
+            "PWD_HOME",
             "SSH_AUTH_SOCK",
             "PASSWORD_FILE",
             "GOOGLE_APPLICATION_CREDENTIALS_PATH",
             "AUTH_URL",
+            "AUTH_ENABLED",
             "KEYBOARD",
             "MONKEY_ISLAND",
+            "jsonwebtoken",
+            "csrf-token",
+            "secret-service",
+            "@aws-sdk/credential-providers",
+            "token-store",
         ] {
             assert!(!secret_name(name), "{name}");
         }
@@ -946,6 +1534,10 @@ mod tests {
                 "***",
             ),
             ("SENTRY_DSN", "https://abc123@o1.ingest.sentry.io/1", "***"),
+            ("FOO", "sk_live_4eC39HqLyjWDarjtT1zdp7dc", "***"),
+            ("FOO", "rk_live_4eC39HqLyjWDarjtT1zdp7dc", "***"),
+            ("FOO", "sk_test_4eC39HqLyjWDarjtT1zdp7dc", "***"),
+            ("FOO", "rk_test_4eC39HqLyjWDarjtT1zdp7dc", "***"),
         ] {
             assert_eq!(mask_value(Some(name), value), masked, "{name}={value}");
         }
@@ -1051,6 +1643,59 @@ mod tests {
     }
 
     #[test]
+    fn quoted_private_keys_mask_their_body_and_end_quote() {
+        let env = "OTHER=1\nPRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----\n\
+                   MIIEowIBAAKCAQEA1234\nAAAA5678BBBB\n-----END RSA PRIVATE KEY-----\"\n\
+                   API_KEY=abc12345\n";
+        let masked = "OTHER=1\nPRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----\n***\n\
+                      -----END RSA PRIVATE KEY-----\"\nAPI_KEY=***\n";
+        assert_eq!(mask_text(env), masked);
+        assert_eq!(mask_secret_file(env), masked);
+        assert_eq!(mask_file(".env", env), masked);
+        assert_eq!(mask_text(masked), masked);
+        assert_eq!(mask_secret_file(masked), masked);
+        assert_eq!(mask_file(".env", masked), masked);
+        let single = "KEY='-----BEGIN PRIVATE KEY-----\nMIIEv\n-----END PRIVATE KEY-----'\n";
+        assert_eq!(
+            mask_text(single),
+            "KEY='-----BEGIN PRIVATE KEY-----\n***\n-----END PRIVATE KEY-----'\n"
+        );
+        let unquoted = "KEY=-----BEGIN PRIVATE KEY-----\nMIIEv\n-----END PRIVATE KEY-----\n";
+        assert_eq!(
+            mask_text(unquoted),
+            "KEY=-----BEGIN PRIVATE KEY-----\n***\n-----END PRIVATE KEY-----\n"
+        );
+        assert_eq!(
+            mask_text("PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\nMIIEv\n"),
+            "PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\n***\n"
+        );
+        assert_eq!(
+            mask_secret_file("PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\nMIIEv\n"),
+            "PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\n***\n"
+        );
+    }
+
+    #[test]
+    fn go_test_status_lines_stay_visible() {
+        for line in [
+            "--- PASS: TestParseConfig (0.00s)",
+            "--- PASS: TestParseConfig/subtest (0.00s)",
+            "PASS: TestParseConfig (0.00s)",
+            "    --- PASS: TestParseConfig (0.00s)",
+            "--- FAIL: TestParseConfig (0.00s)",
+        ] {
+            assert_eq!(mask_text(line), line, "{line}");
+        }
+        assert_eq!(mask_text("PASS=hunter2"), "PASS=***");
+        assert_eq!(mask_text("DB_PASS: hunter2"), "DB_PASS: ***");
+        assert_eq!(mask_text("PASS: s3cretpass"), "PASS: ***");
+        assert_eq!(
+            mask_text("--- PASS: TestParseConfig (0.00s)\nDB_PASSWORD: hunter2\n"),
+            "--- PASS: TestParseConfig (0.00s)\nDB_PASSWORD: ***\n"
+        );
+    }
+
+    #[test]
     fn config_files_mask_entries_of_any_case_but_not_references() {
         let cases = [
             (
@@ -1128,5 +1773,267 @@ mod tests {
                 (Some("auth_token".into()), "xyz".into()),
             ]
         );
+    }
+
+    #[test]
+    fn config_dependencies_stay_visible_but_secrets_are_masked() {
+        let package = "{\n  \"name\": \"app\",\n  \"dependencies\": {\n    \"jsonwebtoken\": \"^9.0.0\",\n    \"@aws-sdk/credential-providers\": \"^3.0.0\",\n    \"secret-service\": \"^4.0.0\",\n    \"csrf-token\": \"^1.0.0\",\n    \"token-store\": \"latest\"\n  },\n  \"password\": \"hunter2\"\n}\n";
+        assert_eq!(
+            mask_file("package.json", package),
+            "{\n  \"name\": \"app\",\n  \"dependencies\": {\n    \"jsonwebtoken\": \"^9.0.0\",\n    \"@aws-sdk/credential-providers\": \"^3.0.0\",\n    \"secret-service\": \"^4.0.0\",\n    \"csrf-token\": \"^1.0.0\",\n    \"token-store\": \"latest\"\n  },\n  \"password\": \"***\"\n}\n"
+        );
+        let cargo = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\njsonwebtoken = \"9.3\"\nsecret-service = \"4.0.0\"\nserde = \"1.0\"\n\n[db]\npassword = \"hunter2\"\n";
+        assert_eq!(
+            mask_file("Cargo.toml", cargo),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\njsonwebtoken = \"9.3\"\nsecret-service = \"4.0.0\"\nserde = \"1.0\"\n\n[db]\npassword = \"***\"\n"
+        );
+        for (name, value) in [
+            ("jsonwebtoken", "^9.0.0"),
+            ("secret-service", "4.0.0"),
+            ("csrf-token", "^1.0.0"),
+            ("@aws-sdk/credential-providers", "^3.0.0"),
+        ] {
+            let line = format!("\"{name}\": \"{value}\"");
+            assert_eq!(mask_config_file(&line), line, "{line}");
+        }
+        assert_eq!(
+            mask_config_file("jsonwebtoken = \"9.3\""),
+            "jsonwebtoken = \"9.3\""
+        );
+        assert_eq!(
+            mask_config_file("password: hunter2\napi_key: \"abc\"\n"),
+            "password: ***\napi_key: \"***\"\n"
+        );
+        for (input, expected) in [
+            ("jsonwebtoken = \"9.3\"", "jsonwebtoken = \"9.3\""),
+            ("password = \"hunter2\"", "password = \"***\""),
+            ("token = \"1.2.3\"", "token = \"1.2.3\""),
+            ("secret = \"hunter2\"", "secret = \"***\""),
+        ] {
+            assert_eq!(mask_config_file(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn secret_file_values_record_private_key_bodies() {
+        let env = "OTHER=1\nPRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----\n\
+                   MIIEowIBAAKCAQEA1234\nAAAA5678BBBB\n-----END RSA PRIVATE KEY-----\"\n\
+                   API_KEY=abc12345\n";
+        assert_eq!(
+            secret_file_values(env),
+            vec![
+                (
+                    Some("PRIVATE_KEY".into()),
+                    "MIIEowIBAAKCAQEA1234\nAAAA5678BBBB".into()
+                ),
+                (Some("API_KEY".into()), "abc12345".into()),
+            ]
+        );
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
+        assert_eq!(
+            secret_file_values(pem),
+            vec![(None, "b3BlbnNzaC1rZXk\nAAAA".into())]
+        );
+    }
+
+    #[test]
+    fn line_masker_matches_file_masking_and_keeps_key_state() {
+        let env = "PRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----\n\
+                   MIIEowIBAAKCAQEA1234\nAAAA5678BBBB\n-----END RSA PRIVATE KEY-----\"\n\
+                   API_KEY=abc12345\n";
+        let mut masker = LineMasker::for_file(".env", false);
+        let lines: Vec<String> = env.lines().map(|line| masker.mask_line(line)).collect();
+        assert_eq!(
+            lines,
+            vec![
+                "PRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----",
+                "***",
+                "***",
+                "-----END RSA PRIVATE KEY-----\"",
+                "API_KEY=***",
+            ]
+        );
+        let mut whole = LineMasker::for_file(".env", false);
+        assert_eq!(whole.mask_str(env), mask_file(".env", env));
+        let mut seed = LineMasker::secret_file();
+        assert_eq!(
+            seed.mask_line("PRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----"),
+            "PRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----"
+        );
+        assert_eq!(seed.mask_line("MIIEowIBAAKCAQEA1234"), "***");
+        assert_eq!(
+            seed.mask_line("-----END RSA PRIVATE KEY-----\""),
+            "-----END RSA PRIVATE KEY-----\""
+        );
+        assert_eq!(seed.mask_line("API_KEY=abc12345"), "API_KEY=***");
+        let cargo = "[dependencies]\njsonwebtoken = \"9.3\"\n[db]\npassword = \"hunter2\"\n";
+        let mut config = LineMasker::for_file("Cargo.toml", false);
+        assert_eq!(config.mask_str(cargo), mask_file("Cargo.toml", cargo));
+        let mut config_lines = LineMasker::for_file("Cargo.toml", false);
+        let masked_lines: Vec<String> = cargo.lines().map(|l| config_lines.mask_line(l)).collect();
+        assert_eq!(
+            masked_lines,
+            vec![
+                "[dependencies]",
+                "jsonwebtoken = \"9.3\"",
+                "[db]",
+                "password = \"***\"",
+            ]
+        );
+        let mut text = LineMasker::text();
+        assert_eq!(
+            text.mask_line("--- PASS: TestParseConfig (0.00s)"),
+            "--- PASS: TestParseConfig (0.00s)"
+        );
+        assert_eq!(text.mask_line("DB_PASSWORD=hunter2"), "DB_PASSWORD=***");
+    }
+
+    #[test]
+    fn config_lines_mask_multiple_entries_and_inline_tables() {
+        assert_eq!(
+            mask_config_file(
+                "{\"username\":\"app\",\"password\":\"hunter2\",\"nested\":{\"api_key\":\"abc\"}}"
+            ),
+            "{\"username\":\"app\",\"password\":\"***\",\"nested\":{\"api_key\":\"***\"}}"
+        );
+        assert_eq!(
+            mask_config_file("db = { host = \"localhost\", password = \"hunter2\" }"),
+            "db = { host = \"localhost\", password = \"***\" }"
+        );
+        assert_eq!(
+            mask_config_file("servers = [{ password = \"hunter2\" }, { token = \"abc\" }]"),
+            "servers = [{ password = \"***\" }, { token = \"***\" }]"
+        );
+        let minified = "{\"dependencies\":{\"jsonwebtoken\":\"latest\",\"secret-service\":\"latest\"},\"password\":\"hunter2\"}";
+        assert_eq!(
+            mask_config_file(minified),
+            "{\"dependencies\":{\"jsonwebtoken\":\"latest\",\"secret-service\":\"latest\"},\"password\":\"***\"}"
+        );
+        let closing = "{\n  \"dependencies\": {\n    \"jsonwebtoken\": \"latest\" }, \"password\": \"hunter2\"\n}\n";
+        assert_eq!(
+            mask_config_file(closing),
+            "{\n  \"dependencies\": {\n    \"jsonwebtoken\": \"latest\" }, \"password\": \"***\"\n}\n"
+        );
+        assert_eq!(
+            mask_config_file("{\"password\": \"hunter2\", \"version\": \"1.2.3\"}"),
+            "{\"password\": \"***\", \"version\": \"1.2.3\"}"
+        );
+        assert_eq!(
+            mask_config_file(
+                "dependencies = { jsonwebtoken = \"latest\", serde = \"1.0\" }\npassword = \"hunter2\"\n"
+            ),
+            "dependencies = { jsonwebtoken = \"latest\", serde = \"1.0\" }\npassword = \"***\"\n"
+        );
+    }
+
+    #[test]
+    fn common_credential_files_use_the_right_masking_style() {
+        for name in [
+            "credentials",
+            "~/.aws/credentials",
+            "/home/me/.aws/credentials",
+            ".git-credentials",
+            ".kube/config",
+            "~/.kube/config",
+            "/home/me/.kube/config",
+        ] {
+            assert!(config_file(name), "{name}");
+        }
+        assert!(!config_file("config"));
+        assert!(!config_file("/home/me/config"));
+        let aws = "[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n";
+        assert_eq!(
+            mask_file("~/.aws/credentials", aws),
+            "[default]\naws_access_key_id = ***\naws_secret_access_key = ***\n"
+        );
+        assert_eq!(
+            mask_file(".git-credentials", "https://me:token12345@github.com\n"),
+            "https://me:***@github.com\n"
+        );
+        assert_eq!(mask_file("prof.env", "api_key=abc12345\n"), "api_key=***\n");
+        assert_eq!(
+            mask_file("prod.env", "API_KEY=abc12345 # prod\n"),
+            "API_KEY=*** # prod\n"
+        );
+        assert_eq!(
+            mask_file("/home/me/.kube/config", "token: abc12345\n"),
+            "token: ***\n"
+        );
+        let mut env = LineMasker::for_file("prod.env", false);
+        assert_eq!(env.mask_line("api_key=abc12345"), "api_key=***");
+        let mut aws = LineMasker::for_file("/home/me/.aws/credentials", false);
+        assert_eq!(
+            aws.mask_line("aws_secret_access_key = wJalrXUtnFEMI"),
+            "aws_secret_access_key = ***"
+        );
+        let mut kube = LineMasker::for_file("/home/me/.kube/config", false);
+        assert_eq!(kube.mask_line("token: abc12345"), "token: ***");
+        let mut plain = LineMasker::for_file("config", false);
+        assert_eq!(plain.mask_line("password = hunter2"), "password = hunter2");
+    }
+
+    #[test]
+    fn secret_files_parse_comments_and_keyless_url_passwords() {
+        let env =
+            "API_KEY=supersecret123 # prod\nDB_PASSWORD=\"hunter2\" # local\nPORT=3000 # web\n";
+        assert_eq!(
+            mask_secret_file(env),
+            "API_KEY=*** # prod\nDB_PASSWORD=\"***\" # local\nPORT=3000 # web\n"
+        );
+        assert_eq!(
+            secret_file_values(env),
+            vec![
+                (Some("API_KEY".into()), "supersecret123".into()),
+                (Some("DB_PASSWORD".into()), "hunter2".into()),
+            ]
+        );
+        let url = "postgres://app:s3cret@db/app\n";
+        assert_eq!(mask_secret_file(url), "postgres://app:***@db/app\n");
+        assert_eq!(secret_file_values(url), vec![(None, "s3cret".into())]);
+        let both = "postgres://u:pw12345@h https://u:token12345@h\n";
+        assert_eq!(
+            secret_file_values(both),
+            vec![(None, "pw12345".into()), (None, "token12345".into())]
+        );
+        assert_eq!(
+            mask_secret_file(both),
+            "postgres://u:***@h https://u:***@h\n"
+        );
+        let commented = "API_KEY=supersecret123\n# local note\n";
+        assert_eq!(mask_secret_file(commented), "API_KEY=***\n# local note\n");
+        assert_eq!(
+            secret_file_values(commented),
+            vec![(Some("API_KEY".into()), "supersecret123".into())]
+        );
+    }
+
+    #[test]
+    fn compound_credential_names_are_scrubbed_from_child_env() {
+        for name in [
+            "SECRETKEY",
+            "MYCREDENTIAL",
+            "XTOKEN",
+            "API_KEYS",
+            "AUTH_KEY",
+            "MYCREDENTIALS",
+            "API_TOKENS",
+        ] {
+            assert!(secret_name(name), "{name}");
+            assert!(is_secret(Some(name), "value123"), "{name}");
+        }
+        for name in [
+            "MAX_TOKENS",
+            "TOKENIZERS_PARALLELISM",
+            "PUBLIC_KEY",
+            "SORT_KEY",
+            "AUTHOR",
+            "PASSTHROUGH",
+            "PATH",
+            "jsonwebtoken",
+            "csrf-token",
+        ] {
+            assert!(!secret_name(name), "{name}");
+            assert!(!is_secret(Some(name), "value123"), "{name}");
+        }
     }
 }

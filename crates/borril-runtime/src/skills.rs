@@ -5,7 +5,8 @@ use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,9 +29,16 @@ pub type SkillResources = BTreeMap<String, Resources>;
 const RESOURCE_HINT: &str = "\n\nFor listed paths, use `read_skill_resource` with this skill ID. Omit the path to list available text resources.";
 
 #[derive(Default)]
-struct DiscoveryBudget {
+struct DiscoveryBudget<'a> {
     bytes: usize,
     entries: usize,
+    follow: Option<&'a dyn Fn(&Path) -> bool>,
+    visited: HashSet<PathBuf>,
+}
+
+enum Linked {
+    Dir(Dir),
+    File(Dir, OsString),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -63,49 +71,116 @@ struct Frontmatter {
 }
 
 impl FileSkillCatalog {
+    /// Reads each `<name>/SKILL.md` under `root`, with the text files in its `assets` and
+    /// `references` folders, as a catalog.
+    ///
+    /// Links inside `root` are not followed: a linked skill folder is skipped, and a linked
+    /// `SKILL.md`, resource folder or resource is an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileSkillError`] when a skill can't be read or breaks the format or size
+    /// rules.
     pub fn discover(root: impl AsRef<Path>) -> Result<Self, FileSkillError> {
-        let root = root.as_ref();
+        Self::scan(root.as_ref(), DiscoveryBudget::default())
+    }
+
+    /// Reads a catalog like [`discover`](Self::discover), but follows links to skill folders,
+    /// `SKILL.md` files, resource folders and resources wherever they point.
+    ///
+    /// Every file read, linked or not, is resolved first and must be accepted by `allow`, so
+    /// a link can't make a file the caller treats as secret into a skill or a resource. A
+    /// link back into a folder already read is skipped, and a broken link to a skill folder
+    /// is skipped.
+    ///
+    /// # Errors
+    ///
+    /// As [`discover`](Self::discover), and [`FileSkillError::Invalid`] when a file `allow`
+    /// refuses would be read.
+    pub fn discover_following_links(
+        root: impl AsRef<Path>,
+        allow: &dyn Fn(&Path) -> bool,
+    ) -> Result<Self, FileSkillError> {
+        Self::scan(
+            root.as_ref(),
+            DiscoveryBudget {
+                follow: Some(allow),
+                ..DiscoveryBudget::default()
+            },
+        )
+    }
+
+    fn scan(root: &Path, mut budget: DiscoveryBudget<'_>) -> Result<Self, FileSkillError> {
         let dir =
             Dir::open_ambient_dir(root, ambient_authority()).map_err(|err| io_error(root, err))?;
+        let root_real = if budget.follow.is_some() {
+            let real = std::fs::canonicalize(root).map_err(|err| io_error(root, err))?;
+            if let Some(allow) = budget.follow
+                && !allow(&real)
+            {
+                return Err(invalid(root, "skill folder may not be read"));
+            }
+            budget.visited.insert(real.clone());
+            Some(real)
+        } else {
+            None
+        };
         let mut catalog = Self::default();
-        let mut budget = DiscoveryBudget::default();
         for entry in sorted_entries(&dir, root, &mut budget)? {
             let child_path = root.join(entry.file_name());
-            if !entry
+            let kind = entry
                 .file_type()
-                .map_err(|err| io_error(&child_path, err))?
-                .is_dir()
-            {
-                continue;
-            }
-            let child = dir
-                .open_dir(entry.file_name())
                 .map_err(|err| io_error(&child_path, err))?;
+            let child = if kind.is_dir() {
+                if !first_visit(&child_path, &mut budget) {
+                    continue;
+                }
+                dir.open_dir(entry.file_name())
+                    .map_err(|err| io_error(&child_path, err))?
+            } else if kind.is_symlink() {
+                match follow_link(&child_path, &mut budget)? {
+                    Some(Linked::Dir(linked)) => linked,
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
             let file_path = child_path.join("SKILL.md");
             let metadata = match child.symlink_metadata("SKILL.md") {
                 Ok(metadata) => metadata,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(io_error(&file_path, err)),
             };
-            if !metadata.is_file() {
-                return Err(invalid(&file_path, "SKILL.md must be a regular file"));
-            }
             if catalog.skills.len() >= MAX_SKILLS {
                 return Err(invalid(
                     root,
                     format!("catalog has more than {MAX_SKILLS} skills"),
                 ));
             }
-            let source = read_text(&child, "SKILL.md", &file_path, MAX_SKILL_BYTES)?;
+            let source = if metadata.is_file() {
+                check_allowed(&file_path, &budget)?;
+                read_text(&child, "SKILL.md", &file_path, MAX_SKILL_BYTES)?
+            } else if metadata.is_symlink()
+                && let Some(Linked::File(parent, name)) = follow_link(&file_path, &mut budget)?
+            {
+                read_text(&parent, name, &file_path, MAX_SKILL_BYTES)?
+            } else {
+                return Err(invalid(&file_path, "SKILL.md must be a regular file"));
+            };
             let mut summary = parse_skill(&source, &file_path)?;
             account_bytes(root, &mut budget, source.len())?;
             let mut resources = Resources::new();
             for folder in ["assets", "references"] {
                 let path = child_path.join(folder);
-                match child.symlink_metadata(folder) {
+                let subdir = match child.symlink_metadata(folder) {
                     Ok(metadata) if metadata.is_dir() => {
-                        let subdir = child.open_dir(folder).map_err(|err| io_error(&path, err))?;
-                        read_resources(&subdir, &path, folder, 1, &mut resources, &mut budget)?;
+                        Some(child.open_dir(folder).map_err(|err| io_error(&path, err))?)
+                    }
+                    Ok(metadata) if metadata.is_symlink() && budget.follow.is_some() => {
+                        match follow_link(&path, &mut budget)? {
+                            Some(Linked::Dir(linked)) => Some(linked),
+                            _ => None,
+                        }
                     }
                     Ok(_) => {
                         return Err(invalid(
@@ -113,8 +188,11 @@ impl FileSkillCatalog {
                             "resource directory must be a real directory",
                         ));
                     }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => None,
                     Err(err) => return Err(io_error(&path, err)),
+                };
+                if let Some(subdir) = subdir {
+                    read_resources(&subdir, &path, folder, 1, &mut resources, &mut budget)?;
                 }
             }
             if !resources.is_empty() {
@@ -123,6 +201,10 @@ impl FileSkillCatalog {
             catalog
                 .skills
                 .insert(summary.id.clone(), FileSkill { summary, resources });
+            if let Some(root_real) = &root_real {
+                budget.visited.clear();
+                budget.visited.insert(root_real.clone());
+            }
         }
         Ok(catalog)
     }
@@ -211,7 +293,7 @@ fn parse_skill(source: &str, path: &Path) -> Result<SkillSummary, FileSkillError
 fn sorted_entries(
     dir: &Dir,
     path: &Path,
-    budget: &mut DiscoveryBudget,
+    budget: &mut DiscoveryBudget<'_>,
 ) -> Result<Vec<cap_std::fs::DirEntry>, FileSkillError> {
     let mut entries = Vec::new();
     for entry in dir.entries().map_err(|err| io_error(path, err))? {
@@ -237,7 +319,7 @@ fn read_resources(
     prefix: &str,
     depth: usize,
     resources: &mut Resources,
-    budget: &mut DiscoveryBudget,
+    budget: &mut DiscoveryBudget<'_>,
 ) -> Result<(), FileSkillError> {
     for entry in sorted_entries(dir, path, budget)? {
         let name = entry.file_name();
@@ -253,59 +335,140 @@ fn read_resources(
         let ty = entry
             .file_type()
             .map_err(|err| io_error(&entry_path, err))?;
-        if ty.is_symlink() {
+        let nested = if ty.is_symlink() {
+            if budget.follow.is_none() {
+                return Err(invalid(
+                    &entry_path,
+                    "symlinked skill resources are not supported",
+                ));
+            }
+            match follow_link(&entry_path, budget)? {
+                Some(Linked::Dir(linked)) => linked,
+                Some(Linked::File(parent, target)) => {
+                    if is_resource(&entry_path) {
+                        add_resource(&parent, target, &entry_path, relative, resources, budget)?;
+                    }
+                    continue;
+                }
+                None => continue,
+            }
+        } else if ty.is_dir() {
+            if !first_visit(&entry_path, budget) {
+                continue;
+            }
+            dir.open_dir(&name)
+                .map_err(|err| io_error(&entry_path, err))?
+        } else {
+            if ty.is_file() && is_resource(&entry_path) {
+                check_allowed(&entry_path, budget)?;
+                add_resource(dir, &name, &entry_path, relative, resources, budget)?;
+            }
+            continue;
+        };
+        if depth >= MAX_RESOURCE_DEPTH {
             return Err(invalid(
                 &entry_path,
-                "symlinked skill resources are not supported",
+                "skill resource directory nesting is too deep",
             ));
         }
-        if ty.is_dir() {
-            if depth >= MAX_RESOURCE_DEPTH {
-                return Err(invalid(
-                    &entry_path,
-                    "skill resource directory nesting is too deep",
-                ));
-            }
-            let nested = dir
-                .open_dir(&name)
-                .map_err(|err| io_error(&entry_path, err))?;
-            read_resources(
-                &nested,
-                &entry_path,
-                &relative,
-                depth + 1,
-                resources,
-                budget,
-            )?;
-        } else if ty.is_file()
-            && entry_path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    matches!(
-                        extension.to_ascii_lowercase().as_str(),
-                        "md" | "txt" | "json" | "yaml" | "yml" | "toml" | "csv" | "tsv" | "xml"
-                    )
-                })
-        {
-            if resources.len() >= MAX_RESOURCE_FILES {
-                return Err(invalid(
-                    &entry_path,
-                    format!("skill has more than {MAX_RESOURCE_FILES} resources"),
-                ));
-            }
-            if relative.len() > 220 || relative.contains('"') {
-                return Err(invalid(
-                    &entry_path,
-                    "resource path must be at most 220 bytes and contain no double quotes",
-                ));
-            }
-            let content = read_text(dir, &name, &entry_path, MAX_RESOURCE_BYTES)?;
-            account_bytes(path, budget, content.len())?;
-            resources.insert(relative, Arc::from(content));
-        }
+        read_resources(
+            &nested,
+            &entry_path,
+            &relative,
+            depth + 1,
+            resources,
+            budget,
+        )?;
     }
     Ok(())
+}
+
+fn is_resource(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "md" | "txt" | "json" | "yaml" | "yml" | "toml" | "csv" | "tsv" | "xml"
+            )
+        })
+}
+
+fn add_resource(
+    dir: &Dir,
+    name: impl AsRef<Path>,
+    path: &Path,
+    relative: String,
+    resources: &mut Resources,
+    budget: &mut DiscoveryBudget<'_>,
+) -> Result<(), FileSkillError> {
+    if resources.len() >= MAX_RESOURCE_FILES {
+        return Err(invalid(
+            path,
+            format!("skill has more than {MAX_RESOURCE_FILES} resources"),
+        ));
+    }
+    if relative.len() > 220 || relative.contains('"') {
+        return Err(invalid(
+            path,
+            "resource path must be at most 220 bytes and contain no double quotes",
+        ));
+    }
+    let content = read_text(dir, name, path, MAX_RESOURCE_BYTES)?;
+    account_bytes(path, budget, content.len())?;
+    resources.insert(relative, Arc::from(content));
+    Ok(())
+}
+
+fn first_visit(path: &Path, budget: &mut DiscoveryBudget<'_>) -> bool {
+    if budget.follow.is_none() {
+        return true;
+    }
+    std::fs::canonicalize(path).is_ok_and(|real| budget.visited.insert(real))
+}
+
+fn check_allowed(path: &Path, budget: &DiscoveryBudget<'_>) -> Result<(), FileSkillError> {
+    let Some(allow) = budget.follow else {
+        return Ok(());
+    };
+    let real = std::fs::canonicalize(path).map_err(|err| io_error(path, err))?;
+    if allow(&real) {
+        Ok(())
+    } else {
+        Err(invalid(path, "resolves to a file that may not be read"))
+    }
+}
+
+fn follow_link(
+    path: &Path,
+    budget: &mut DiscoveryBudget<'_>,
+) -> Result<Option<Linked>, FileSkillError> {
+    let Some(allow) = budget.follow else {
+        return Ok(None);
+    };
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return Ok(None);
+    };
+    if !allow(&real) {
+        return Err(invalid(path, "links to a file that may not be read"));
+    }
+    let metadata = std::fs::metadata(&real).map_err(|err| io_error(path, err))?;
+    if metadata.is_dir() {
+        if !budget.visited.insert(real.clone()) {
+            return Ok(None);
+        }
+        let dir =
+            Dir::open_ambient_dir(&real, ambient_authority()).map_err(|err| io_error(path, err))?;
+        return Ok(Some(Linked::Dir(dir)));
+    }
+    if metadata.is_file()
+        && let (Some(parent), Some(name)) = (real.parent(), real.file_name())
+    {
+        let parent = Dir::open_ambient_dir(parent, ambient_authority())
+            .map_err(|err| io_error(path, err))?;
+        return Ok(Some(Linked::File(parent, name.to_owned())));
+    }
+    Ok(None)
 }
 
 /// Tells the model how to read a skill's resources, by appending a note to its instructions.
@@ -379,7 +542,7 @@ pub fn skill_resources_from_text(
 
 fn account_bytes(
     path: &Path,
-    budget: &mut DiscoveryBudget,
+    budget: &mut DiscoveryBudget<'_>,
     count: usize,
 ) -> Result<(), FileSkillError> {
     budget.bytes += count;

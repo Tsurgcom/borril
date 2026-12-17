@@ -17,7 +17,7 @@ use crate::tools::{ScopedToolRegistry, ToolHandler, VerifierGateHandler, review_
 use async_trait::async_trait;
 use borril_kernel::{
     CancelReason, CancelScope, CompactionReason, ConcurrencyClass, CoreProfile, Effect, Envelope,
-    ExecutionTreeBudget, FailureCode, FrameEntryKind, FrameLog, HostEvent, InstanceId,
+    ExecutionTreeBudget, FailureCode, FrameEntryKind, FrameLog, HostEvent, InputOrigin, InstanceId,
     InstanceState, JUDGE_INTERACTION_KIND, KernelEvent, LifecycleState, Limit, ModelRef,
     PendingInteraction, PermissionMode, PermissionSettings, ResumeDecision, SenderRef, SpawnMode,
     TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolSpec, TrustLevel, TurnOutcome,
@@ -416,6 +416,14 @@ fn seed_from(fork: Option<WarmForkSnapshot>, child_template: &TemplateSpec) -> S
         seed.compaction_summary = fork.compaction_summary;
     }
     seed.frame_entries = frame.entries().to_vec();
+    for entry in &mut seed.frame_entries {
+        let is_input = matches!(entry.kind, FrameEntryKind::UserInput { .. })
+            || (entry.metadata.is_steer
+                && matches!(entry.kind, FrameEntryKind::SystemNotice { .. }));
+        if is_input && entry.metadata.origin.is_host() {
+            entry.metadata.origin = InputOrigin::Instance;
+        }
+    }
     seed
 }
 
@@ -2106,6 +2114,7 @@ impl ChildLoop {
                 }
                 Effect::ReviewToolCalls { batch_id, calls } => {
                     let hooks = self.hooks.snapshot().await;
+                    let hygiene = self.rt.hygiene.clone();
                     let timeout = self.config.hook_timeout;
                     let instance_id = self.instance_id.canonical();
                     let turn_id = state
@@ -2115,8 +2124,15 @@ impl ChildLoop {
                         .unwrap_or_else(|| self.turn_id.clone());
                     let tx = self.internal_tx.clone();
                     tokio::spawn(async move {
-                        let reviews =
-                            review_tool_calls(hooks, instance_id, turn_id, calls, timeout).await;
+                        let reviews = review_tool_calls(
+                            hooks,
+                            &hygiene,
+                            instance_id,
+                            turn_id,
+                            calls,
+                            timeout,
+                        )
+                        .await;
                         let _ = tx
                             .send(KernelEvent::ToolCallsReviewed { batch_id, reviews })
                             .await;

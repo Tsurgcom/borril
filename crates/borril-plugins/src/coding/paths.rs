@@ -63,7 +63,7 @@ fn real_path(path: &Path) -> PathBuf {
 }
 
 impl Project {
-    pub(crate) fn expand(&self, raw: &str) -> PathBuf {
+    fn named(&self, raw: &str) -> PathBuf {
         let raw = raw.trim();
         let raw = if raw.is_empty() { "." } else { raw };
         let expanded = match (raw.strip_prefix('~'), home()) {
@@ -72,10 +72,18 @@ impl Project {
             _ => PathBuf::from(raw),
         };
         if expanded.is_absolute() {
-            lexical(&expanded)
+            expanded
         } else {
-            lexical(&self.root.join(expanded))
+            self.root.join(expanded)
         }
+    }
+
+    pub(crate) fn expand(&self, raw: &str) -> PathBuf {
+        lexical(&self.named(raw))
+    }
+
+    pub(crate) fn resolve_real(&self, raw: &str) -> PathBuf {
+        real_path(&self.named(raw))
     }
 
     pub(crate) fn resolve(&self, raw: &str) -> Result<Resolved, ToolError> {
@@ -180,6 +188,32 @@ mod tests {
             outside.real,
             canonical_root(&dir.join("outside")).join("x.txt")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_resolution_follows_links_outside_the_root() {
+        let dir = std::env::temp_dir().join(format!("borril-paths-{}-secret", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("proj")).unwrap();
+        std::fs::create_dir_all(dir.join("outside/sub")).unwrap();
+        std::fs::write(dir.join("outside/.env"), "API_KEY=x\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("outside/.env"), dir.join("proj/link")).unwrap();
+        std::os::unix::fs::symlink(dir.join("outside"), dir.join("proj/out")).unwrap();
+        let project = Project {
+            root: canonical_root(&dir.join("proj")),
+            protected: Vec::new(),
+            guard: None,
+        };
+        let outside_env = canonical_root(&dir.join("outside")).join(".env");
+        assert_eq!(project.resolve_real("link"), outside_env);
+        assert_eq!(project.resolve_real("out/.env"), outside_env);
+        assert_eq!(project.resolve_real("out/sub/../.env"), outside_env);
+        assert_eq!(
+            project.resolve_real("new/file.txt"),
+            project.root.join("new/file.txt")
+        );
+        assert!(project.resolve("link").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

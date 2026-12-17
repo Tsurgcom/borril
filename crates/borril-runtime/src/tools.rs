@@ -887,11 +887,26 @@ fn replace_all(input: &str, values: &[String]) -> String {
     out
 }
 
+fn lossy_env_vars(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(String, String)> {
+    vars.into_iter()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
+}
+
 impl OutputHygiene {
     /// Returns the default hygiene with the credentials in this process's environment masked,
     /// as [`with_env`](Self::with_env) finds them.
+    ///
+    /// Environment variables whose names or values are not valid UTF-8 are read lossily.
     pub fn from_env() -> Self {
-        Self::default().with_env(std::env::vars())
+        Self::default().with_env(lossy_env_vars(std::env::vars_os()))
     }
 
     /// Adds the credentials among `vars`, environment variables as name and value, to
@@ -968,7 +983,7 @@ impl OutputHygiene {
         envelope
     }
 
-    fn known(&self) -> Vec<String> {
+    pub(crate) fn known(&self) -> Vec<String> {
         let mut known = self.learned.values();
         known.extend(self.secret_values.iter().cloned());
         known.sort_by_key(|v| std::cmp::Reverse(v.len()));
@@ -984,27 +999,32 @@ impl OutputHygiene {
     /// Returns tool output with [`mask_str`](Self::mask_str) applied to every string, and the
     /// string value of every key that names a credential, such as `"password"`, masked whole.
     pub fn mask_value(&self, value: Value) -> Value {
-        self.mask_with(value, &self.known())
+        self.mask_with(value, &self.known(), None)
     }
 
-    fn mask_with(&self, value: Value, known: &[String]) -> Value {
+    fn mask_with(&self, value: Value, known: &[String], secret_key: Option<&str>) -> Value {
         match value {
-            Value::String(s) => Value::String(borril_kernel::mask_text(&replace_all(&s, known))),
+            Value::String(s) => {
+                let masked = borril_kernel::mask_text(&replace_all(&s, known));
+                Value::String(match secret_key {
+                    Some(key) => borril_kernel::mask_value(Some(key), &masked),
+                    None => masked,
+                })
+            }
             Value::Array(arr) => Value::Array(
                 arr.into_iter()
-                    .map(|item| self.mask_with(item, known))
+                    .map(|item| self.mask_with(item, known, secret_key))
                     .collect(),
             ),
             Value::Object(map) => {
                 let mut out = serde_json::Map::with_capacity(map.len());
                 for (k, v) in map {
-                    let v = match v {
-                        Value::String(text) => Value::String(borril_kernel::mask_value(
-                            Some(&k),
-                            &borril_kernel::mask_text(&replace_all(&text, known)),
-                        )),
-                        other => self.mask_with(other, known),
+                    let nested_key = if borril_kernel::secret_name(&k) {
+                        Some(k.as_str())
+                    } else {
+                        secret_key
                     };
+                    let v = self.mask_with(v, known, nested_key);
                     out.insert(replace_all(&k, known), v);
                 }
                 Value::Object(out)
@@ -1035,7 +1055,7 @@ impl OutputHygiene {
         now_ms: u64,
     ) -> (Value, usize) {
         let known = self.known();
-        let redacted_val = self.mask_with(value, &known);
+        let redacted_val = self.mask_with(value, &known, None);
         let raw_serialized = serde_json::to_string(&redacted_val).unwrap_or_default();
         let redacted_str = replace_all(&raw_serialized, &known);
         let byte_len = redacted_str.len();
@@ -1112,7 +1132,7 @@ impl OutputHygiene {
         let details = details.filter(|d| !d.is_null())?;
         let known = self.known();
         let redacted = replace_all(
-            &serde_json::to_string(&self.mask_with(details, &known)).ok()?,
+            &serde_json::to_string(&self.mask_with(details, &known, None)).ok()?,
             &known,
         );
         let byte_len = redacted.len();
@@ -1262,18 +1282,24 @@ pub(crate) async fn review_call(
     hook: &dyn HookHandler,
     input: BeforeToolInput,
     timeout: Duration,
+    hygiene: &OutputHygiene,
 ) -> HookVerdict {
     let tool_name = input.tool_name.clone();
     let call_id = input.call_id.clone();
     match tokio::time::timeout(timeout, hook.before_tool(input)).await {
         Ok(BeforeToolDecision::Allow) => HookVerdict::Allow,
         Ok(BeforeToolDecision::EditArgs { args }) => HookVerdict::EditArgs { args },
-        Ok(BeforeToolDecision::Deny { reason }) => HookVerdict::Deny { reason },
+        Ok(BeforeToolDecision::Deny { reason }) => HookVerdict::Deny {
+            reason: hygiene.mask_str(&reason),
+        },
         Ok(BeforeToolDecision::Suspend { interaction }) => HookVerdict::Suspend { interaction },
         Err(_) => {
             tracing::warn!(tool = %tool_name, call_id = %call_id, "before_tool hook timed out");
             HookVerdict::Deny {
-                reason: format!("before_tool hook timed out after {}ms", timeout.as_millis()),
+                reason: hygiene.mask_str(&format!(
+                    "before_tool hook timed out after {}ms",
+                    timeout.as_millis()
+                )),
             }
         }
     }
@@ -1281,6 +1307,7 @@ pub(crate) async fn review_call(
 
 pub(crate) async fn review_tool_calls(
     hook: Option<Arc<dyn HookHandler>>,
+    hygiene: &OutputHygiene,
     instance_id: String,
     turn_id: String,
     calls: Vec<ExecutableToolCall>,
@@ -1298,7 +1325,7 @@ pub(crate) async fn review_tool_calls(
                     args: call.args.clone(),
                     approved: call.approved,
                 };
-                review_call(hook.as_ref(), input, timeout).await
+                review_call(hook.as_ref(), input, timeout, hygiene).await
             }
             None => HookVerdict::Allow,
         };
@@ -1600,7 +1627,7 @@ async fn run_single_tool_call(
                 args: effective_args.clone(),
                 approved: call.approved,
             };
-            match review_call(hook.as_ref(), input, opts.hook_timeout).await {
+            match review_call(hook.as_ref(), input, opts.hook_timeout, &hygiene).await {
                 HookVerdict::Allow => None,
                 HookVerdict::EditArgs { args } => {
                     effective_args = args;
@@ -2009,6 +2036,54 @@ mod tests {
         assert_eq!(
             unknown_tool_message("deploy", &registry, &HashMap::new()),
             "Tool 'deploy' does not exist."
+        );
+    }
+
+    #[test]
+    fn mask_value_carries_credential_names_into_nested_values() {
+        let hygiene = OutputHygiene::default();
+        let masked = hygiene.mask_value(json!({
+            "password": {"value": "hunter2"},
+            "token": ["abc", {"nested": "deep-secret"}],
+            "record": {"api_key": ["keyvalue"], "name": "visible"},
+            "list": [{"secret": {"value": "hidden"}}],
+            "safe": "visible"
+        }));
+        assert_eq!(masked["password"]["value"], "***");
+        assert_eq!(masked["token"][0], "***");
+        assert_eq!(masked["token"][1]["nested"], "***");
+        assert_eq!(masked["record"]["api_key"][0], "***");
+        assert_eq!(masked["record"]["name"], "visible");
+        assert_eq!(masked["list"][0]["secret"]["value"], "***");
+        assert_eq!(masked["safe"], "visible");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_vars_that_are_not_utf8_are_read_lossily() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let pairs = lossy_env_vars([
+            (
+                OsString::from("GITHUB_TOKEN"),
+                OsString::from_vec(b"ghp_0123456789abcdefghijABCDEFGHIJ012345\xff".to_vec()),
+            ),
+            (
+                OsString::from_vec(b"BAD\xff".to_vec()),
+                OsString::from_vec(b"value\xfe".to_vec()),
+            ),
+        ]);
+        let hygiene = OutputHygiene::default().with_env(pairs.clone());
+        assert!(pairs[0].1.contains('\u{fffd}'));
+        assert!(pairs[1].0.contains('\u{fffd}'));
+        assert!(pairs[1].1.contains('\u{fffd}'));
+        assert!(
+            hygiene
+                .secret_values
+                .iter()
+                .any(|secret| secret.starts_with("ghp_0123456789abcdefghijABCDEFGHIJ012345")),
+            "{:?}",
+            hygiene.secret_values
         );
     }
 }

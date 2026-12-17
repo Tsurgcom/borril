@@ -188,9 +188,7 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
-        let config = file
-            .file_name()
-            .is_some_and(|name| borril_kernel::config_file(&name.to_string_lossy()));
+        let config = borril_kernel::config_file(&file.to_string_lossy());
         let text = if access == Access::Masked {
             std::borrow::Cow::Owned(borril_kernel::mask_secret_file(&text))
         } else if config {
@@ -208,6 +206,10 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
         if hits.is_empty() {
             continue;
         }
+        if results.len() >= limit {
+            truncated = true;
+            break 'files;
+        }
         matched_files += 1;
         let shown = project.show(&file);
         match query.mode {
@@ -219,9 +221,17 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
                     let from = hit.saturating_sub(context).max(printed_to);
                     let to = (hit + context + 1).min(lines.len());
                     if from > printed_to && printed_to > 0 && context > 0 {
+                        if results.len() >= limit {
+                            truncated = true;
+                            break 'files;
+                        }
                         results.push("--".into());
                     }
                     for (i, line) in lines.iter().enumerate().take(to).skip(from) {
+                        if results.len() >= limit {
+                            truncated = true;
+                            break 'files;
+                        }
                         let sep = if i == hit || regex.is_match(line) {
                             ':'
                         } else {
@@ -234,19 +244,11 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
                             (*line).to_string()
                         };
                         results.push(format!("{shown}{sep}{}{sep}{line}", i + 1));
-                        if results.len() >= limit {
-                            truncated = true;
-                            break 'files;
-                        }
                     }
                     printed_to = to;
                 }
                 continue;
             }
-        }
-        if results.len() >= limit {
-            truncated = true;
-            break;
         }
     }
     let mut out = json!({

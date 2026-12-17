@@ -239,7 +239,7 @@ async fn rich_client_events_reach_the_wire_and_only_durable_ones_replay() {
     rt.register_plugin(SlowPlugin).await.unwrap();
     let (sock, shutdown) = start(rt).await;
 
-    let mut host = Conn::open(&sock, "0.8", "host").await;
+    let mut host = Conn::open(&sock, "0.15", "host").await;
     host.rpc(
         "registry.register_tool",
         json!({
@@ -448,7 +448,7 @@ async fn compaction_notifications_reach_the_wire() {
         .await
         .unwrap();
     let (sock, shutdown) = start(rt).await;
-    let mut host = Conn::open(&sock, "0.8", "host").await;
+    let mut host = Conn::open(&sock, "0.15", "host").await;
     for message in ["Explain orbits", "Now escape velocity"] {
         let dispatched = host
             .rpc(

@@ -5,6 +5,7 @@ use borril_runtime::{
     AfterToolInput, AfterTurnInput, BeforeToolDecision, BeforeToolInput, HookHandler,
     ToolExecutionOutcome,
 };
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -20,6 +21,7 @@ pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const BLOCK_EXIT: i32 = 2;
+const READ_GRACE: Duration = Duration::from_millis(500);
 
 /// When a hook runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -207,9 +209,7 @@ fn named_files(command: &str, root: &Path) -> Vec<Value> {
         let token = token.strip_prefix("./").unwrap_or(token);
         let path = root.join(token);
         let Ok(resolved) = std::fs::canonicalize(&path) else {
-            if token.contains('/') {
-                files.push(json!([token, Value::Null]));
-            }
+            files.push(json!([token, Value::Null]));
             continue;
         };
         if !resolved.starts_with(&root) || !resolved.is_file() {
@@ -248,18 +248,90 @@ impl HookTrust {
         &self.path
     }
 
-    fn read(&self) -> BTreeMap<String, Value> {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+    fn read(&self) -> std::io::Result<Option<BTreeMap<String, Value>>> {
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        serde_json::from_str(&text).map(Some).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} is not a valid trust store: {e}", self.path.display()),
+            )
+        })
+    }
+
+    fn ensure_parent(&self) -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        Ok(())
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        let mut name = self.path.as_os_str().to_os_string();
+        name.push(".lock");
+        PathBuf::from(name)
+    }
+
+    fn write_atomic(&self, all: &BTreeMap<String, Value>) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let text = serde_json::to_vec_pretty(all)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let file_name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "trusted-hooks.json".into());
+        let dir = self
+            .path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        for attempt in 0..1000 {
+            let temp = dir.join(format!(".{file_name}.tmp.{}.{attempt}", std::process::id()));
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            let result = file
+                .write_all(&text)
+                .and_then(|()| file.sync_all())
+                .and_then(|()| {
+                    drop(file);
+                    std::fs::rename(&temp, &self.path)
+                });
+            if result.is_err() {
+                let _ = std::fs::remove_file(&temp);
+            }
+            return result;
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "could not create a temporary file next to {}",
+                self.path.display()
+            ),
+        ))
     }
 
     /// Returns what the user answered about exactly these hooks for the project at `root`:
     /// `Some(true)` when they trusted them, `Some(false)` when they declined, `None` when
     /// they have not been asked or the hooks changed since.
     pub fn answer(&self, root: &Path, digest: &str) -> Option<bool> {
-        let all = self.read();
+        let all = self.read().ok().flatten()?;
         let entry = all.get(&root.to_string_lossy().into_owned())?;
         (entry["digest"] == digest)
             .then(|| entry["trusted"].as_bool())
@@ -274,37 +346,30 @@ impl HookTrust {
     /// Records the user's answer about the hooks with `digest` for the project at `root`,
     /// replacing any earlier answer for it.
     ///
+    /// Concurrent writers in this or another process are serialized with a lock file, and
+    /// the store is replaced atomically.
+    ///
     /// # Errors
     ///
-    /// Returns the error when the store can't be written.
+    /// Returns the error when the store exists but is unreadable or not valid JSON, so its
+    /// existing answers are never discarded, or when the store can't be written.
     pub fn record(&self, root: &Path, digest: &str, trusted: bool) -> std::io::Result<()> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let mut all = self.read();
+        use std::os::unix::fs::OpenOptionsExt;
+        self.ensure_parent()?;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.lock_path())?;
+        lock.lock()?;
+        let mut all = self.read()?.unwrap_or_default();
         all.insert(
             root.to_string_lossy().into_owned(),
             json!({ "digest": digest, "trusted": trusted }),
         );
-        if let Some(dir) = self.path.parent() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-        }
-        let temp = self
-            .path
-            .with_extension(format!("tmp{}", std::process::id()));
-        {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&temp)?;
-            file.write_all(serde_json::to_string_pretty(&all)?.as_bytes())?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&temp, &self.path)
+        self.write_atomic(&all)
     }
 }
 
@@ -400,13 +465,14 @@ impl ShellHooks {
     }
 
     async fn run(&self, hook: &HookDef, input: &Value) -> Option<Ran> {
-        let mut child = match tokio::process::Command::new("sh")
+        let child = match tokio::process::Command::new("sh")
             .arg("-c")
             .arg(&hook.command)
             .current_dir(&self.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()
         {
@@ -416,34 +482,54 @@ impl ShellHooks {
                 return None;
             }
         };
+        let pgid = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .unwrap_or(0);
+        let mut guard = ChildGuard {
+            pgid,
+            child: Some(child),
+        };
+        let child = guard.child.as_mut()?;
         let stdin = child.stdin.take();
+        let stdout = child.stdout.take()?;
+        let stderr = child.stderr.take()?;
         let payload = input.to_string();
-        let mut stdout = child.stdout.take()?;
-        let mut stderr = child.stderr.take()?;
-        let write = async move {
+        let mut write_task = Task::spawn(async move {
             if let Some(mut stdin) = stdin {
                 let _ = stdin.write_all(payload.as_bytes()).await;
             }
+        });
+        let mut out_task = Task::spawn(capped(stdout));
+        let mut err_task = Task::spawn(capped(stderr));
+        let wait = guard.child.as_mut().expect("child is present").wait();
+        let (status, timed_out) = match tokio::time::timeout(hook.timeout, wait).await {
+            Ok(status) => (status.ok(), false),
+            Err(_) => {
+                kill_group(pgid);
+                let status = match guard.child.as_mut() {
+                    Some(child) => child.wait().await.ok(),
+                    None => None,
+                };
+                (status, true)
+            }
         };
-        let work = async {
-            let ((), out, err) = tokio::join!(write, capped(&mut stdout), capped(&mut stderr));
-            let status = child.wait().await.ok();
-            (status, out, err)
-        };
-        match tokio::time::timeout(hook.timeout, work).await {
-            Ok((status, stdout, stderr)) => Some(Ran {
+        kill_group(pgid);
+        guard.disarm();
+        let (stdout, stderr) = drain(&mut write_task, &mut out_task, &mut err_task).await;
+        if timed_out {
+            (self.notices)(format!(
+                "⚠ hook {:?} timed out after {}s and was stopped",
+                hook.command,
+                hook.timeout.as_secs()
+            ));
+            None
+        } else {
+            Some(Ran {
                 code: status.and_then(|s| s.code()),
                 stdout,
                 stderr,
-            }),
-            Err(_) => {
-                (self.notices)(format!(
-                    "⚠ hook {:?} timed out after {}s and was stopped",
-                    hook.command,
-                    hook.timeout.as_secs()
-                ));
-                None
-            }
+            })
         }
     }
 
@@ -460,7 +546,91 @@ impl ShellHooks {
     }
 }
 
-async fn capped(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
+fn kill_group(pgid: i32) {
+    if pgid > 0
+        && let Some(pid) = Pid::from_raw(pgid)
+    {
+        let _ = kill_process_group(pid, Signal::KILL);
+    }
+}
+
+struct ChildGuard {
+    pgid: i32,
+    child: Option<tokio::process::Child>,
+}
+
+impl ChildGuard {
+    fn disarm(&mut self) {
+        self.child = None;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        kill_group(self.pgid);
+        if let Some(mut child) = self.child.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+    }
+}
+
+struct Task<T> {
+    handle: Option<tokio::task::JoinHandle<T>>,
+}
+
+impl<T> Task<T> {
+    fn spawn(future: impl std::future::Future<Output = T> + Send + 'static) -> Self
+    where
+        T: Send + 'static,
+    {
+        Self {
+            handle: Some(tokio::spawn(future)),
+        }
+    }
+
+    async fn finish(&mut self) -> Option<T> {
+        let handle = self.handle.as_mut()?;
+        handle.await.ok()
+    }
+
+    fn abort(&self) {
+        if let Some(handle) = &self.handle {
+            handle.abort();
+        }
+    }
+}
+
+impl<T> Drop for Task<T> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+async fn drain(
+    write: &mut Task<()>,
+    out: &mut Task<String>,
+    err: &mut Task<String>,
+) -> (String, String) {
+    let collect = async {
+        let (_, stdout, stderr) = tokio::join!(write.finish(), out.finish(), err.finish());
+        (stdout.unwrap_or_default(), stderr.unwrap_or_default())
+    };
+    match tokio::time::timeout(READ_GRACE, collect).await {
+        Ok(output) => output,
+        Err(_) => {
+            write.abort();
+            out.abort();
+            err.abort();
+            (String::new(), String::new())
+        }
+    }
+}
+
+async fn capped(mut reader: impl tokio::io::AsyncRead + Unpin) -> String {
     let mut kept = Vec::new();
     let mut buffer = [0u8; 8192];
     while let Ok(n) = reader.read(&mut buffer).await {
@@ -683,6 +853,169 @@ mod tests {
             std::fs::write(root.join(file), "written").unwrap();
         }
         assert_eq!(quiet, hooks_digest(&writes, &root));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "borril_hooks_{name}_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn hook(command: &str, timeout: Duration) -> HookDef {
+        HookDef {
+            event: HookEvent::AfterTurn,
+            matcher: None,
+            command: command.to_string(),
+            timeout,
+        }
+    }
+
+    fn shell_hooks(root: &Path, hook: HookDef, notices: HookNotices) -> ShellHooks {
+        ShellHooks::new(
+            root,
+            vec![hook],
+            Vec::new(),
+            Arc::new(AtomicBool::new(false)),
+            String::new(),
+            notices,
+        )
+    }
+
+    fn read_pid(path: &Path) -> Pid {
+        let text = std::fs::read_to_string(path).unwrap();
+        Pid::from_raw(text.trim().parse().unwrap()).unwrap()
+    }
+
+    async fn wait_until_dead(pid: Pid) -> bool {
+        for _ in 0..100 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[test]
+    fn the_digest_changes_when_a_file_a_command_names_is_created() {
+        let root = temp_root("named_file_created");
+        let hooks = parse_hooks(&json!([
+            { "event": "before_tool", "command": "python3 check.py --strict" },
+        ]))
+        .unwrap();
+        let missing = hooks_digest(&hooks, &root);
+        std::fs::write(root.join("check.py"), "print(1)").unwrap();
+        let created = hooks_digest(&hooks, &root);
+        assert_ne!(missing, created);
+        std::fs::write(root.join("check.py"), "print(2)").unwrap();
+        let edited = hooks_digest(&hooks, &root);
+        assert_ne!(created, edited);
+        std::fs::write(root.join("unrelated.txt"), "x").unwrap();
+        assert_eq!(edited, hooks_digest(&hooks, &root));
+        std::fs::remove_file(root.join("check.py")).unwrap();
+        assert_eq!(missing, hooks_digest(&hooks, &root));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_background_child_does_not_make_a_hook_wait_or_keep_running() {
+        let root = temp_root("background");
+        let hook = hook(
+            "sleep 30 & echo $! > bg.pid; echo done",
+            Duration::from_secs(5),
+        );
+        let hooks = shell_hooks(&root, hook.clone(), Arc::new(|_| {}));
+        let started = std::time::Instant::now();
+        let ran = tokio::time::timeout(Duration::from_secs(4), hooks.run(&hook, &json!({})))
+            .await
+            .expect("the hook must not wait for the background child")
+            .expect("the hook should exit zero");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(ran.code, Some(0));
+        assert_eq!(ran.stdout.trim(), "done");
+        let pid = read_pid(&root.join("bg.pid"));
+        assert!(
+            wait_until_dead(pid).await,
+            "the background child {pid:?} should be killed when the hook exits"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_hook_kills_its_whole_process_group() {
+        let root = temp_root("timeout");
+        let notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = notices.clone();
+        let notice_sink: HookNotices = Arc::new(move |line| sink.lock().unwrap().push(line));
+        let hook = hook(
+            "sleep 30 & echo $! > child.pid; wait",
+            Duration::from_millis(600),
+        );
+        let hooks = shell_hooks(&root, hook.clone(), notice_sink);
+        let ran = tokio::time::timeout(Duration::from_secs(5), hooks.run(&hook, &json!({})))
+            .await
+            .expect("the timeout path should return promptly");
+        assert!(ran.is_none());
+        let pid = read_pid(&root.join("child.pid"));
+        assert!(
+            wait_until_dead(pid).await,
+            "the child {pid:?} survived the timeout"
+        );
+        let lines = notices.lock().unwrap().clone();
+        assert!(
+            lines.iter().any(|line| line.contains("timed out")),
+            "{lines:?}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_trust_store_is_preserved_when_recording() {
+        let root = temp_root("corrupt_trust");
+        let path = root.join("state/trusted-hooks.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bad = "{ not json";
+        std::fs::write(&path, bad).unwrap();
+        let store = HookTrust::new(&path);
+        assert_eq!(store.answer(Path::new("/project"), "d"), None);
+        assert!(store.record(Path::new("/project"), "d", true).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_trust_records_keep_every_projects_answer() {
+        let root = temp_root("concurrent_trust");
+        let path = root.join("trusted-hooks.json");
+        let store = HookTrust::new(&path);
+        let threads = 4;
+        let per = 20;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let mut handles = Vec::new();
+        for t in 0..threads {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..per {
+                    let project = PathBuf::from(format!("/projects/p{t}-{i}"));
+                    store.record(&project, "digest", true).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        for t in 0..threads {
+            for i in 0..per {
+                let project = PathBuf::from(format!("/projects/p{t}-{i}"));
+                assert_eq!(store.answer(&project, "digest"), Some(true), "{project:?}");
+            }
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -3,7 +3,7 @@ use borril_kernel::{
 };
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
-use borril_runtime::{RuntimeError, args_schema, tool_spec_of};
+use borril_runtime::{OutputHygiene, RuntimeError, args_schema, tool_spec_of};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -345,4 +345,64 @@ async fn agents_can_share_an_attached_tool_but_not_a_name() {
             .agent(AgentDef::new("a").model("mock/demo-1").with_tool(conflict));
         assert!(build_error(with_builder_tool).await.contains("get_weather"));
     }
+}
+
+#[tokio::test]
+async fn a_tool_sees_the_known_secret_values_of_the_runtime() {
+    #[derive(Deserialize, JsonSchema)]
+    struct Empty {}
+
+    let record = tool_fn("record_known", |_: Empty, cx: ToolCx| async move {
+        cx.secrets
+            .record("src/creds.txt", vec!["learned-secret-value".to_string()]);
+        Ok::<_, ToolError>(json!({ "before": cx.known_secret_values().len() }))
+    });
+    let inspect = tool_fn("inspect_known", |_: Empty, cx: ToolCx| async move {
+        let known = cx.known_secret_values();
+        let has_env = known.iter().any(|value| value == "env-secret-value");
+        let has_learned = known.iter().any(|value| value == "learned-secret-value");
+        let sorted = known.windows(2).all(|pair| pair[0].len() >= pair[1].len());
+        Ok::<_, ToolError>(json!({
+            "has_env": has_env,
+            "has_learned": has_learned,
+            "sorted": sorted,
+        }))
+    });
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            tool_call_turn(&[("c1", "record_known", json!({}))]),
+            tool_call_turn(&[("c2", "inspect_known", json!({}))]),
+            text_turn("done"),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .hygiene(OutputHygiene {
+            secret_values: vec!["env-secret-value".into()],
+            ..OutputHygiene::default()
+        })
+        .tool(record)
+        .tool(inspect)
+        .agent(
+            AgentDef::new("a")
+                .model("mock/m1")
+                .tool("record_known")
+                .tool("inspect_known"),
+        )
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("a", "u1");
+    session.run("go").await.unwrap();
+    let requests = provider.seen_requests();
+    let (recorded, failed) = tool_result(&requests, "c1");
+    assert!(!failed);
+    assert_eq!(recorded["before"], 1);
+    let (inspected, failed) = tool_result(&requests, "c2");
+    assert!(!failed);
+    assert_eq!(inspected["has_env"], true);
+    assert_eq!(inspected["has_learned"], true);
+    assert_eq!(inspected["sorted"], true);
+    rt.shutdown().await;
 }

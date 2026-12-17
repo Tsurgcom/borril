@@ -6,6 +6,7 @@ import re
 import sys
 from typing import Any, Optional, TextIO
 
+from .dialogs import is_tool_approval
 from .events import (
     AgentEvent,
     Cost,
@@ -273,7 +274,7 @@ def describe_suspension(event: Suspended) -> str:
     tool_name = payload.get("tool") or payload.get("tool_name")
     args = payload.get("args")
     call = _full_call(str(tool_name), args if isinstance(args, dict) else {})
-    if tool_name and event.kind == "tool_approval":
+    if tool_name and is_tool_approval(event.kind):
         return f"Allow {call}?"
     if tool_name and event.prompt:
         return f"{strip_controls(event.prompt)}\n  {call}"

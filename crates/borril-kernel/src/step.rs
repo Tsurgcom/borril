@@ -2778,7 +2778,7 @@ fn handle_suspension_persisted(state: &mut InstanceState, interaction_id: String
 
 pub const JUDGE_INTERACTION_KIND: &str = "judge_tool_call";
 
-const MEMORY_WRITE_REFUSED: &str = "Not saved: a memory write needs a call that was reviewed and approved first, and this one was not. A tool that writes memory must be declared mutating and keep a permission that reviews it; a tool set to allow cannot write memory outside allow_all.";
+const MEMORY_WRITE_REFUSED: &str = "Not saved: a memory write is kept in allow_all, when the call was approved by the judge or a person, or when a permission rule or session grant allowed the call; this call had none of those. A tool that writes memory must be declared mutating and keep a permission that reviews it.";
 
 const UNATTENDED_DENIAL: &str =
     "Not run: this call needs a person's approval and no one is available to give it.";

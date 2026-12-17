@@ -117,6 +117,70 @@ fn rejects_symlinked_skill_files_and_resources() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn following_links_loads_linked_skills_and_resources_but_not_refused_targets() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let skill = |name: &str| format!("---\nname: {name}\ndescription: Example\n---\nRead.");
+    fixture.write("shared/team/SKILL.md", &skill("team"));
+    fixture.write("shared/team/references/guide.md", "Guide.");
+    fixture.write("shared/solo.md", &skill("solo"));
+    fixture.write("shared/data.json", "{}");
+    fixture.write("skills/local/SKILL.md", &skill("local"));
+    fixture.write("skills/local/references/own.md", "Own.");
+    fixture.write("secret/creds.json", "{\"key\": \"x\"}");
+    let root = fixture.path().join("skills");
+    fs::create_dir(root.join("solo")).unwrap();
+    symlink(fixture.path().join("shared/team"), root.join("team")).unwrap();
+    symlink(
+        fixture.path().join("shared/solo.md"),
+        root.join("solo/SKILL.md"),
+    )
+    .unwrap();
+    symlink(
+        fixture.path().join("shared/data.json"),
+        root.join("local/references/data.json"),
+    )
+    .unwrap();
+    symlink(&root, root.join("local/references/loop")).unwrap();
+    symlink(fixture.path().join("missing"), root.join("gone")).unwrap();
+
+    assert!(FileSkillCatalog::discover(&root).is_err());
+    let allow_all = |_: &Path| true;
+    let catalog = FileSkillCatalog::discover_following_links(&root, &allow_all).unwrap();
+    assert_eq!(
+        catalog.names().collect::<Vec<_>>(),
+        ["local", "solo", "team"]
+    );
+    let local = catalog.resources("local").unwrap();
+    assert_eq!(
+        local.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["references/data.json", "references/own.md"]
+    );
+    assert_eq!(
+        catalog
+            .resources("team")
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["references/guide.md"]
+    );
+
+    symlink(
+        fixture.path().join("secret/creds.json"),
+        root.join("team/references/creds.json"),
+    )
+    .unwrap();
+    let secret = fixture.path().join("secret");
+    let refuse_secret = |path: &Path| !path.starts_with(&secret);
+    assert!(matches!(
+        FileSkillCatalog::discover_following_links(&root, &refuse_secret),
+        Err(FileSkillError::Invalid { .. })
+    ));
+}
+
 fn tool_turn(call_id: &str, name: &str, args: serde_json::Value) -> Vec<ProviderEvent> {
     vec![
         ProviderEvent::ToolCallReady {

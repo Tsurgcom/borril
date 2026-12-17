@@ -42,6 +42,7 @@ from borril import (
     parse_wire_event,
     tool,
 )
+from borril.wire import WireError, read_frame
 
 
 class Units(str, Enum):
@@ -544,6 +545,16 @@ class TestSdkHardeningAndAgentDxE2E(unittest.IsolatedAsyncioTestCase):
             proc.send_signal(signal.SIGTERM)
             await asyncio.wait_for(proc.wait(), timeout=5.0)
             await mock_llm.stop()
+
+
+class TestWireFrames(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_utf8_and_json_raise_wire_error(self) -> None:
+        for body in (b"\xff", b"{not json"):
+            reader = asyncio.StreamReader()
+            reader.feed_data(len(body).to_bytes(4, "big") + body)
+            reader.feed_eof()
+            with self.assertRaises(WireError):
+                await read_frame(reader)
 
 
 class TestAgentNames(unittest.TestCase):

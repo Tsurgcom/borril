@@ -1,7 +1,9 @@
-use borril_kernel::{FrameEntry, FrameEntryKind, HeadMoveRefusal, HostEvent, InstanceId};
+use borril_kernel::{
+    ContentPart, FrameEntry, FrameEntryKind, HeadMoveRefusal, HostEvent, InstanceId,
+};
 use borril_providers::ScriptedProvider;
 use borril_runtime::prelude::*;
-use borril_runtime::{RuntimeError, SqliteStore, VaultEntry};
+use borril_runtime::{OutputHygiene, RuntimeError, SqliteStore, VaultEntry};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
@@ -150,6 +152,46 @@ async fn undo_redo_and_edit_move_the_head_of_a_session() {
 
     session.delete().await.unwrap();
     assert!(session.export().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_edit_masks_credentials_before_storing_and_sending() {
+    const SECRET: &str = "opaque-edit-secret-123";
+    const TOKEN: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+    let provider = scripted(&["one", "edited reply"]);
+    let rt = BorrilRuntime::builder()
+        .store(Arc::new(SqliteStore::open_in_memory().unwrap()))
+        .provider(provider.clone())
+        .hygiene(OutputHygiene {
+            secret_values: vec![SECRET.into()],
+            ..Default::default()
+        })
+        .agent(AgentDef::new("assistant").model("scripted/model"))
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("assistant", "user-edit-mask");
+    let id = session.instance_id().clone();
+    let t1 = session.run("first message").await.unwrap().turn_id;
+    let input =
+        TurnInput::text(format!("replacement {SECRET} and {TOKEN}")).with_attachments(vec![
+            ContentPart::Text {
+                text: format!("attachment {SECRET}"),
+            },
+        ]);
+    let (_, stream) = session.edit(&t1, input).await.unwrap();
+    let edited = stream.collect_result().await.unwrap();
+    assert_eq!(edited.text, "edited reply");
+    let history =
+        serde_json::to_string(&rt.list_frame_entries(&id, 0, 1_000).await.unwrap()).unwrap();
+    assert!(!history.contains(SECRET), "{history}");
+    assert!(!history.contains(TOKEN), "{history}");
+    assert!(history.contains("***"), "{history}");
+    let request = last_request_text(&provider);
+    assert!(!request.contains(SECRET), "{request}");
+    assert!(!request.contains(TOKEN), "{request}");
+    assert!(request.contains("***"), "{request}");
+    rt.shutdown().await;
 }
 
 #[tokio::test]

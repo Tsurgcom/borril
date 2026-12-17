@@ -2,7 +2,9 @@ use borril_kernel::{FrameEntryKind, ProjectedRequest, StopReason, TokenUsage};
 use borril_providers::anthropic::build_anthropic_request_body;
 use borril_providers::{CacheRetention, ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
-use borril_runtime::{BorrilStore, OutputHygiene, TraceQuery, VaultEntry};
+use borril_runtime::{
+    BeforeToolDecision, BeforeToolInput, BorrilStore, OutputHygiene, TraceQuery, VaultEntry,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -279,6 +281,71 @@ async fn declared_secrets_do_not_reach_the_log_or_export() {
         "the traces record the call's arguments"
     );
     assert!(leaks.is_empty(), "the declared secret reached {leaks:?}");
+}
+
+struct DenyingHookWithSecret {
+    reason: String,
+}
+
+#[async_trait]
+impl HookHandler for DenyingHookWithSecret {
+    async fn before_tool(&self, _input: BeforeToolInput) -> BeforeToolDecision {
+        BeforeToolDecision::Deny {
+            reason: self.reason.clone(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_before_tool_hook_denial_masks_credentials() {
+    const KNOWN: &str = "known-hook-secret-value";
+    const TOKEN: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            tool_call_turn("call_denied", "read_doc", json!({})),
+            completed_turn("done"),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .hygiene(OutputHygiene {
+            secret_values: vec![KNOWN.into()],
+            ..Default::default()
+        })
+        .hooks(Arc::new(DenyingHookWithSecret {
+            reason: format!("stderr: failed with {KNOWN} and {TOKEN}"),
+        }))
+        .tool(
+            tool_fn("read_doc", |_: NoArgs, _cx: ToolCx| async move {
+                Ok::<_, ToolError>("content".to_string())
+            })
+            .description("Read a document."),
+        )
+        .agent(AgentDef::new("reader").model("mock/m1").tools(["read_doc"]))
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("reader", "alice");
+    let mut stream = session.send("read it").await.unwrap();
+    let mut finished = Vec::new();
+    while let Some(event) = stream.next().await {
+        if matches!(&event, AgentEvent::ToolCallFinished { call_id, .. } if call_id == "call_denied")
+        {
+            finished.push(event);
+        }
+    }
+    assert_eq!(finished.len(), 1);
+    let event_text = serde_json::to_string(&finished).unwrap();
+    assert!(!event_text.contains(KNOWN), "{event_text}");
+    assert!(!event_text.contains(TOKEN), "{event_text}");
+    assert!(event_text.contains("***"), "{event_text}");
+    let requests = provider.seen_requests();
+    let result_text = serde_json::to_string(requests.last().unwrap()).unwrap();
+    assert!(!result_text.contains(KNOWN), "{result_text}");
+    assert!(!result_text.contains(TOKEN), "{result_text}");
+    assert!(result_text.contains("***"), "{result_text}");
+    rt.shutdown().await;
 }
 
 async fn review_after_reading_a_page(

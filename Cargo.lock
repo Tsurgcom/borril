@@ -258,6 +258,7 @@ dependencies = [
  "borril-plugins",
  "borril-providers",
  "borril-runtime",
+ "rustix",
  "serde_json",
  "sha2 0.10.9",
  "tokio",

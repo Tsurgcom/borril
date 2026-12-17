@@ -58,6 +58,43 @@ pub const SECRET_PATHS: &[&str] = &[
     "~/.config/gh/hosts.yml",
 ];
 
+/// Whether `path`, an absolute path with links resolved, is one of the [`SECRET_PATHS`],
+/// with `~` standing for `home`.
+pub fn is_secret_path(path: &Path, home: Option<&Path>) -> bool {
+    let defaults: Vec<String> = SECRET_PATHS.iter().map(|p| (*p).to_string()).collect();
+    is_secret_path_against(path, home, &defaults)
+}
+
+/// Whether `path`, an absolute path with links resolved, matches any of `patterns`, with
+/// `~` standing for `home`, which is resolved through links first when it exists.
+pub fn is_secret_path_against(path: &Path, home: Option<&Path>, patterns: &[String]) -> bool {
+    let home = home.map(|home| std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()));
+    let text = path.to_string_lossy();
+    patterns.iter().any(|pattern| {
+        let pattern = match pattern.strip_prefix("~/") {
+            Some(rest) => match home.as_deref() {
+                Some(home) => format!("{}/{rest}", home.display()),
+                None => return false,
+            },
+            None => pattern.clone(),
+        };
+        let folder = pattern.strip_suffix("/**").is_some_and(|folder| {
+            borril_kernel::glob_match(folder, &text, true)
+                || text
+                    .strip_prefix(folder)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+        folder || borril_kernel::glob_match(&pattern, &text, true)
+    })
+}
+
+/// The user's home folder, from `HOME`.
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
 /// The file tools that reveal what a file holds, which the secret rules cover.
 pub const SECRET_TOOLS: &[&str] = &["read", "grep", "edit", "multi_edit"];
 

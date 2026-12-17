@@ -37,7 +37,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conn<R, W> {
         self.rpc(
             "host.hello",
             json!({
-                "protocol_version": "0.13",
+                "protocol_version": "0.15",
                 "host_id": format!("{role}-{}", Uuid::new_v4().simple()),
                 "role": role,
                 "label": label,

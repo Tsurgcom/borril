@@ -695,10 +695,11 @@ fn coding_target(args: &CodingArgs) -> Result<Target, String> {
         }
         db.to_string_lossy().into_owned()
     };
-    let extensions = Extensions::load(
+    let extensions = Extensions::load_against(
         &root,
         user_config_dir(env_var).as_deref(),
         &reserved_commands(),
+        &config.secret_paths,
     )?;
     let hooks = ProjectHooks::new(&root, &extensions);
     Ok(Target::Coding(Box::new(Coding {
@@ -873,7 +874,9 @@ fn trust_prompt(coding: &Coding) -> Option<ui::TrustPrompt> {
     let mut body = String::from(
         "This project's `.borril/borril.toml` runs these commands as you, outside the \
          sandbox, in the project root. A hook can refuse a call or add to its result, but \
-         never approve one.\n\n",
+         never approve one.\n\nTrust covers the literal project files named in these \
+         commands; files those commands read indirectly (Makefiles, package manifests, \
+         build scripts, sourced files) are not covered.\n\n",
     );
     for hook in hooks {
         let matcher = hook
@@ -901,7 +904,8 @@ fn trust_prompt(coding: &Coding) -> Option<ui::TrustPrompt> {
             body,
             questions: vec![borril_kernel::DialogQuestion {
                 id: "trust".into(),
-                text: "Trust these hooks? Any change to them asks again.".into(),
+                text: "Trust these hooks? Any change to them or the files they name asks again."
+                    .into(),
                 options: vec![
                     borril_kernel::DialogOption {
                         id: "skip".into(),
@@ -1897,6 +1901,7 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
 
 fn agent_extensions_report(doctor: &mut Doctor) -> Value {
     let config = user_config_file(env_var);
+    let mut secret_paths = borril_agent::AgentConfig::default().secret_paths;
     if let Some(path) = &config {
         let checked = borril_runtime::ConfigFile::load(path)
             .map_err(|e| e.to_string())
@@ -1904,8 +1909,9 @@ fn agent_extensions_report(doctor: &mut Doctor) -> Value {
                 borril_agent::AgentConfig::from_table(&file.agent)
                     .map_err(|e| format!("{}: {e}", path.display()))
             });
-        if let Err(e) = checked {
-            doctor.check("fail", "agent config", e);
+        match checked {
+            Ok(config) => secret_paths = config.secret_paths,
+            Err(e) => doctor.check("fail", "agent config", e),
         }
     }
     let root = std::env::current_dir()
@@ -1913,10 +1919,11 @@ fn agent_extensions_report(doctor: &mut Doctor) -> Value {
         .and_then(|cwd| borril_agent::project_root(&cwd).ok());
     let mut folders = Vec::new();
     if let Some(root) = &root {
-        match Extensions::load(
+        match Extensions::load_against(
             root,
             user_config_dir(env_var).as_deref(),
             &reserved_commands(),
+            &secret_paths,
         ) {
             Ok(ext) => {
                 folders = ext

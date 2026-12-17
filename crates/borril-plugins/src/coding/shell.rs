@@ -921,12 +921,60 @@ async fn relay_progress(pending: Arc<Mutex<Vec<u8>>>, progress: ProgressSink) {
             }
         };
         if !chunk.is_empty() {
-            let keep = match chunk.len().checked_sub(4096) {
-                Some(cut) if cut > 0 => after_newline(&chunk, cut),
-                _ => 0,
-            };
-            progress.send_text(String::from_utf8_lossy(&chunk[keep..]).into_owned());
+            progress.send_text(progress_chunk(&chunk));
         }
+    }
+}
+
+fn progress_chunk(chunk: &[u8]) -> String {
+    let keep = match chunk.len().checked_sub(4096) {
+        Some(cut) if cut > 0 => after_newline(chunk, cut),
+        _ => 0,
+    };
+    String::from_utf8_lossy(&chunk[keep..]).into_owned()
+}
+
+struct ProgressMasker {
+    masker: borril_kernel::LineMasker,
+    partial: Vec<u8>,
+    long_line: bool,
+}
+
+impl ProgressMasker {
+    fn new() -> Self {
+        Self {
+            masker: borril_kernel::LineMasker::text(),
+            partial: Vec::new(),
+            long_line: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        if self.long_line {
+            if let Some(at) = bytes.iter().position(|b| *b == b'\n') {
+                self.long_line = false;
+                out.push(b'\n');
+                start = at + 1;
+            } else {
+                return out;
+            }
+        }
+        self.partial.extend_from_slice(&bytes[start..]);
+        while let Some(at) = self.partial.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.partial.drain(..=at).collect();
+            let text = String::from_utf8_lossy(&line);
+            out.extend_from_slice(self.masker.mask_line(&text).as_bytes());
+        }
+        if self.partial.len() >= MAX_PARTIAL_LINE {
+            let line = std::mem::take(&mut self.partial);
+            let text = String::from_utf8_lossy(&line);
+            let masked = self.masker.mask_line(&text);
+            out.extend_from_slice(masked.as_bytes());
+            self.long_line = true;
+        }
+        out
     }
 }
 
@@ -937,6 +985,7 @@ fn collect_output(mut reader: impl Read, max: usize, pending: &Mutex<Vec<u8>>) -
     let mut tail: VecDeque<u8> = VecDeque::new();
     let mut total = 0usize;
     let mut buf = [0u8; 8192];
+    let mut progress = ProgressMasker::new();
     loop {
         let n = match reader.read(&mut buf) {
             Ok(0) => break,
@@ -945,9 +994,10 @@ fn collect_output(mut reader: impl Read, max: usize, pending: &Mutex<Vec<u8>>) -
             Err(_) => break,
         };
         total += n;
-        {
+        let masked = progress.push(&buf[..n]);
+        if !masked.is_empty() {
             let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.extend_from_slice(&buf[..n]);
+            pending.extend_from_slice(&masked);
             if pending.len() > 2 * 4096 {
                 let excess = after_newline(&pending, pending.len() - 4096);
                 pending.drain(..excess);
@@ -1150,5 +1200,101 @@ mod tests {
                 || l.starts_with("TOKEN=")),
             "{out}"
         );
+    }
+
+    fn rsa_key(body_bytes: usize) -> String {
+        let encoded = body_bytes.div_ceil(3) * 4;
+        let body = "Q".repeat(encoded);
+        let lines: Vec<&str> = body
+            .as_bytes()
+            .chunks(64)
+            .map(|chunk| std::str::from_utf8(chunk).unwrap())
+            .collect();
+        format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\n",
+            lines.join("\n")
+        )
+    }
+
+    #[test]
+    fn progress_masks_a_private_key_before_a_tail_cut_can_drop_its_begin_line() {
+        let key = rsa_key(3200);
+        let notes = "note line\n".repeat(20);
+        let input = format!("{notes}{key}");
+        assert!(input.len() > 4096);
+        let raw_tail = super::progress_chunk(input.as_bytes());
+        assert!(!raw_tail.contains("-----BEGIN"), "{raw_tail}");
+        assert!(
+            raw_tail.contains("QQQQ"),
+            "the raw tail cut exposes the body"
+        );
+        let mut masker = super::ProgressMasker::new();
+        let masked = masker.push(input.as_bytes());
+        let masked = String::from_utf8(masked).unwrap();
+        assert!(!masked.contains("QQQQQQQQ"), "{masked}");
+        assert!(
+            masked.contains("-----BEGIN RSA PRIVATE KEY-----"),
+            "{masked}"
+        );
+        let shown = super::progress_chunk(masked.as_bytes());
+        assert!(!shown.contains("QQQQQQQQ"), "{shown}");
+        assert!(shown.contains("***"), "{shown}");
+        assert!(!raw_tail.contains("***"), "{raw_tail}");
+        assert!(!shown.contains("QQQQ"), "{shown}");
+    }
+
+    #[test]
+    fn progress_keeps_private_key_state_across_a_tick_boundary() {
+        let key = rsa_key(120);
+        let input = format!("start\n{key}after\n");
+        let begin = input.find("\nQ").unwrap() + 1;
+        let split = begin + 12;
+        let mut masker = super::ProgressMasker::new();
+        let first = String::from_utf8(masker.push(&input.as_bytes()[..split])).unwrap();
+        let second = String::from_utf8(masker.push(&input.as_bytes()[split..])).unwrap();
+        assert!(!first.contains("QQQQ"), "{first}");
+        assert!(!second.contains("QQQQ"), "{second}");
+        let joined = format!("{first}{second}");
+        assert!(joined.contains("***"), "{joined}");
+        assert!(joined.contains("-----END RSA PRIVATE KEY-----"), "{joined}");
+        assert!(joined.ends_with("after\n"), "{joined}");
+    }
+
+    #[test]
+    fn progress_preserves_normal_text_across_chunks() {
+        let mut masker = super::ProgressMasker::new();
+        let first = masker.push(b"first\nsec");
+        let second = masker.push(b"ond\nthird\n");
+        assert_eq!(String::from_utf8(first).unwrap(), "first\n");
+        assert_eq!(String::from_utf8(second).unwrap(), "second\nthird\n");
+        assert_eq!(super::progress_chunk(b"first\nsecond\n"), "first\nsecond\n");
+    }
+
+    #[test]
+    fn progress_masks_a_long_partial_private_key_line() {
+        let mut masker = super::ProgressMasker::new();
+        let first = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{}",
+            "Q".repeat(super::MAX_PARTIAL_LINE + 512)
+        );
+        let first = String::from_utf8(masker.push(first.as_bytes())).unwrap();
+        assert!(!first.contains("QQQQ"), "{first}");
+        let second = format!("{}\n-----END RSA PRIVATE KEY-----\n", "Q".repeat(80));
+        let second = String::from_utf8(masker.push(second.as_bytes())).unwrap();
+        assert!(!second.contains("QQQQ"), "{second}");
+        let joined = format!("{first}{second}");
+        assert!(joined.contains("***"), "{joined}");
+        assert!(joined.contains("-----END RSA PRIVATE KEY-----"), "{joined}");
+    }
+
+    #[test]
+    fn collected_progress_is_masked_while_final_output_is_unchanged() {
+        let input = "first\nDB_PASSWORD=hunter2\nlast\n";
+        let pending = std::sync::Mutex::new(Vec::new());
+        let (output, total) = super::collect_output(input.as_bytes(), 1024, &pending);
+        assert_eq!(output, input);
+        assert_eq!(total, input.len());
+        let seen = String::from_utf8(pending.into_inner().unwrap()).unwrap();
+        assert_eq!(seen, "first\nDB_PASSWORD=***\nlast\n");
     }
 }

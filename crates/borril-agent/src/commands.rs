@@ -1,7 +1,7 @@
 //! Custom slash commands: Markdown files whose text becomes the user's message.
 
 use borril_runtime::Command;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const MAX_COMMAND_FILES: usize = 500;
@@ -31,9 +31,9 @@ impl Origin {
 /// A slash command read from a Markdown file.
 ///
 /// The file `commands/git/commit.md` is `/git:commit`. Its text, after an optional
-/// frontmatter block, is the message the command sends, with `$ARGUMENTS` and `$1` to `$9`
-/// filled in from the rest of the line. A command is prompt text only: it never carries
-/// permissions.
+/// frontmatter block, is the message the command sends, with `$ARGUMENTS` and positional
+/// forms such as `$1` and `$10` filled in from the rest of the line. A command is prompt text
+/// only: it never carries permissions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustomCommand {
     /// The name typed after `/`.
@@ -168,13 +168,68 @@ fn command_name(relative: &Path) -> Option<String> {
 
 /// Reads every `*.md` file under `dir` as a command, naming each by its path.
 ///
-/// A missing folder holds no commands. Links are not followed, so a link in a project's
-/// folder can't turn a file outside it, such as a credentials file, into a message. Files
-/// over 64 KiB, names that are not lowercase letters, digits, `-`, `_` and `.`, and more
-/// than 500 files are skipped with a warning.
+/// A missing folder holds no commands. Links are followed, to folders and to files, so a
+/// folder of commands can be shared between projects; a command is named by its path under
+/// `dir`, not by where a link points. A file that resolves to one of the
+/// [`SECRET_PATHS`](crate::SECRET_PATHS), or for a project's folder a link that leaves the
+/// project, is skipped with a warning, so a link can't turn an outside credentials file into
+/// a message. A folder reached a second time through a link is skipped. Files over 64 KiB,
+/// names that are not lowercase letters, digits, `-`, `_` and `.`, and more than 500 files
+/// are skipped with a warning.
 pub fn load_commands(dir: &Path, origin: Origin) -> (Vec<CustomCommand>, Vec<String>) {
+    let defaults: Vec<String> = crate::SECRET_PATHS
+        .iter()
+        .map(|p| (*p).to_string())
+        .collect();
+    let derived_root = dir.parent().and_then(Path::parent);
+    let root = if origin == Origin::Project {
+        derived_root
+    } else {
+        None
+    };
+    load_commands_against(dir, origin, root, &defaults)
+}
+
+pub(crate) fn load_commands_against(
+    dir: &Path,
+    origin: Origin,
+    project_root: Option<&Path>,
+    secret_patterns: &[String],
+) -> (Vec<CustomCommand>, Vec<String>) {
     let mut commands = Vec::new();
     let mut warnings = Vec::new();
+    let home = crate::home_dir();
+    let root =
+        project_root.map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    let allowed = |real: &Path, path: &Path, warnings: &mut Vec<String>| -> bool {
+        if origin == Origin::Project
+            && let Some(root) = root.as_deref()
+            && !real.starts_with(root)
+        {
+            warnings.push(format!(
+                "{}: resolves outside the project, skipped",
+                path.display()
+            ));
+            return false;
+        }
+        if crate::is_secret_path_against(real, home.as_deref(), secret_patterns) {
+            warnings.push(format!(
+                "{}: resolves to a secret file, skipped",
+                path.display()
+            ));
+            return false;
+        }
+        true
+    };
+    if let Ok(real) = std::fs::canonicalize(dir)
+        && !allowed(&real, dir, &mut warnings)
+    {
+        return (commands, warnings);
+    }
+    let mut visited = HashSet::new();
+    if let Ok(real) = std::fs::canonicalize(dir) {
+        visited.insert(real);
+    }
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
     let mut files = 0usize;
     while let Some((folder, depth)) = stack.pop() {
@@ -185,20 +240,26 @@ pub fn load_commands(dir: &Path, origin: Origin) -> (Vec<CustomCommand>, Vec<Str
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let path = entry.path();
-            let Ok(kind) = entry.file_type() else {
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                warnings.push(format!("{}: a broken link, skipped", path.display()));
                 continue;
             };
-            if kind.is_symlink() {
-                warnings.push(format!("{}: a link, not followed", path.display()));
+            let Ok(real) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !allowed(&real, &path, &mut warnings) {
                 continue;
             }
-            if kind.is_dir() {
-                if depth + 1 < MAX_DEPTH {
+            if metadata.is_dir() {
+                if depth + 1 < MAX_DEPTH && visited.insert(real) {
                     stack.push((path, depth + 1));
                 }
                 continue;
             }
-            if !kind.is_file() || path.extension().is_none_or(|e| e != "md") {
+            if !metadata.is_file()
+                || path.extension().is_none_or(|e| e != "md")
+                || real.extension().is_none_or(|e| e != "md")
+            {
                 continue;
             }
             files += 1;
@@ -217,11 +278,11 @@ pub fn load_commands(dir: &Path, origin: Origin) -> (Vec<CustomCommand>, Vec<Str
                 ));
                 continue;
             };
-            if entry.metadata().is_ok_and(|m| m.len() > MAX_COMMAND_BYTES) {
+            if metadata.len() > MAX_COMMAND_BYTES {
                 warnings.push(format!("{}: larger than 64 KiB, skipped", path.display()));
                 continue;
             }
-            match std::fs::read_to_string(&path) {
+            match std::fs::read_to_string(&real) {
                 Ok(text) => {
                     let (command, problems) = CustomCommand::parse(&name, &text, origin, &path);
                     warnings.extend(problems);
@@ -261,6 +322,149 @@ pub fn merge_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_folders_and_files_load_but_secret_targets_and_loops_do_not() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("borril_cmd_links_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let shared = base.join("shared");
+        let commands = base.join("commands");
+        std::fs::create_dir_all(shared.join("git")).unwrap();
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(shared.join("git/commit.md"), "Commit.").unwrap();
+        std::fs::write(shared.join("review.md"), "Review.").unwrap();
+        std::fs::write(base.join("deploy.pem"), "-----BEGIN KEY-----").unwrap();
+        symlink(&shared, commands.join("team")).unwrap();
+        symlink(shared.join("review.md"), commands.join("check.md")).unwrap();
+        symlink(base.join("deploy.pem"), commands.join("leak.md")).unwrap();
+        symlink(&commands, commands.join("again")).unwrap();
+        symlink(base.join("missing"), commands.join("gone.md")).unwrap();
+
+        let (loaded, warnings) = load_commands(&commands, Origin::Project);
+        let names: Vec<&str> = loaded.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["check", "team:git:commit", "team:review"],
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("leak.md") && w.contains("secret")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("gone.md")),
+            "{warnings:?}"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_command_links_may_not_leave_the_project_but_user_links_can_share() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "borril_cmd_root_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = base.join("project");
+        let outside = base.join("outside");
+        let user = base.join("user");
+        std::fs::create_dir_all(project.join(".borril/commands")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(project.join(".borril/commands/local.md"), "Local.").unwrap();
+        std::fs::write(outside.join("shared.md"), "Shared.").unwrap();
+        std::fs::write(outside.join("deploy.pem"), "secret").unwrap();
+        std::fs::write(outside.join("secret.md"), "secret").unwrap();
+        symlink(
+            outside.join("shared.md"),
+            project.join(".borril/commands/escape.md"),
+        )
+        .unwrap();
+        symlink(outside.join("shared.md"), user.join("shared.md")).unwrap();
+        symlink(outside.join("deploy.pem"), user.join("leak.md")).unwrap();
+        symlink(outside.join("secret.md"), user.join("custom.md")).unwrap();
+
+        let defaults: Vec<String> = crate::SECRET_PATHS
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect();
+        let (project_cmds, project_warnings) = load_commands_against(
+            &project.join(".borril/commands"),
+            Origin::Project,
+            Some(&project),
+            &defaults,
+        );
+        assert_eq!(
+            project_cmds
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["local"]
+        );
+        assert!(
+            project_warnings
+                .iter()
+                .any(|w| w.contains("escape.md") && w.contains("outside the project")),
+            "{project_warnings:?}"
+        );
+        let (user_cmds, user_warnings) =
+            load_commands_against(&user, Origin::User, None, &defaults);
+        assert_eq!(
+            user_cmds
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["custom", "shared"]
+        );
+        assert!(
+            user_warnings
+                .iter()
+                .any(|w| w.contains("leak.md") && w.contains("secret")),
+            "{user_warnings:?}"
+        );
+        let (custom, custom_warnings) =
+            load_commands_against(&user, Origin::User, None, &["**/secret.md".to_string()]);
+        assert_eq!(
+            custom.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["shared"]
+        );
+        assert!(
+            custom_warnings
+                .iter()
+                .any(|w| w.contains("custom.md") && w.contains("secret")),
+            "{custom_warnings:?}"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn secret_paths_match_with_home_expanded() {
+        let home = Some(Path::new("/home/u"));
+        assert!(crate::is_secret_path(
+            Path::new("/home/u/.ssh/id_ed25519"),
+            home
+        ));
+        assert!(crate::is_secret_path(Path::new("/home/u/.aws"), home));
+        assert!(crate::is_secret_path(Path::new("/srv/app/tls.key"), home));
+        assert!(crate::is_secret_path(
+            Path::new("/srv/app/.env.local"),
+            home
+        ));
+        assert!(!crate::is_secret_path(
+            Path::new("/home/u/notes/review.md"),
+            home
+        ));
+        assert!(!crate::is_secret_path(Path::new("/home/u/.ssh/x"), None));
+    }
 
     #[test]
     fn names_come_from_the_path() {

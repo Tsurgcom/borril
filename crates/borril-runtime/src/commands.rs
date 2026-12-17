@@ -169,11 +169,11 @@ impl Command {
 
     /// Sends `template` as the message, with the rest of the line filled in.
     ///
-    /// `$ARGUMENTS` becomes the whole rest of the line and `$1` to `$9` its words, where a
-    /// word in double quotes may hold spaces. When the template names neither, a non-empty
-    /// rest of the line is added after it as `ARGUMENTS: ...`. The command is listed as a
-    /// prompt command and may follow other prompt and skill commands, but takes the rest of
-    /// the line itself.
+    /// `$ARGUMENTS` becomes the whole rest of the line and `$1`, `$2` and so on its words by
+    /// position, where a word in double quotes may hold spaces. A missing word becomes
+    /// empty. When the template names neither, a non-empty rest of the line is added after
+    /// it as `ARGUMENTS: ...`. The command is listed as a prompt command and may follow
+    /// other prompt and skill commands, but takes the rest of the line itself.
     ///
     /// # Examples
     ///
@@ -346,11 +346,23 @@ pub(crate) fn expand_template(template: &str, rest: &str) -> String {
             out.push_str(rest);
             used = true;
             tail = next;
-        } else if let Some(digit) = after.chars().next().filter(|c| ('1'..='9').contains(c)) {
-            let index = digit as usize - '1' as usize;
-            out.push_str(words.get(index).map_or("", String::as_str));
+        } else if after
+            .chars()
+            .next()
+            .is_some_and(|c| ('1'..='9').contains(&c))
+        {
+            let len: usize = after
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .map(char::len_utf8)
+                .sum();
+            let index = after[..len]
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1));
+            out.push_str(index.and_then(|i| words.get(i)).map_or("", String::as_str));
             used = true;
-            tail = &after[1..];
+            tail = &after[len..];
         } else {
             out.push('$');
             tail = after;

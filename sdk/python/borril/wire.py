@@ -47,7 +47,10 @@ async def read_frame(reader: asyncio.StreamReader) -> Optional[dict[str, Any]]:
     except asyncio.IncompleteReadError as exc:
         raise WireError("unexpected EOF reading frame body") from exc
 
-    return json.loads(body.decode("utf-8"))
+    try:
+        return json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WireError(f"invalid frame body: {exc}") from exc
 
 
 def encode_frame(payload: dict[str, Any]) -> bytes:

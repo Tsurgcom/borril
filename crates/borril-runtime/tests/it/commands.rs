@@ -71,6 +71,11 @@ fn agent() -> AgentDef {
             "Commit with message $1 then say $ARGUMENTS.",
         ))
         .command(Command::template("plain", "No placeholders", "Tidy up."))
+        .command(Command::template(
+            "positions",
+            "Positional words",
+            "[$1][$2][$10][$12][$100][$0] $ARGUMENTS",
+        ))
         .disable_command("fork")
         .time(TimeSettings {
             proactive: Some(ProactiveSettings::on_demand("Watch for events.")),
@@ -219,6 +224,22 @@ async fn template_commands_fill_in_the_rest_of_the_line_as_the_message() {
     );
     assert_eq!(turn(&session, "/plain").await, "three");
     assert_eq!(request(&provider, 2).matches("ARGUMENTS").count(), 1);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn template_positional_words_past_nine_expand() {
+    let (rt, _) = runtime(memory(), vec![]).await;
+    let line = "/positions one \"two words\" three four five six seven eight nine ten eleven \"twelve words\"";
+    let borril_runtime::ParsedInput::Message { text, .. } =
+        rt.parse_input("assistant", line).await.unwrap()
+    else {
+        panic!("{line} is a template command");
+    };
+    assert_eq!(
+        text,
+        "[one][two words][ten][twelve words][][$0] one \"two words\" three four five six seven eight nine ten eleven \"twelve words\""
+    );
     rt.shutdown().await;
 }
 

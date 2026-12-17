@@ -4118,6 +4118,7 @@ async fn drive_effects(
             }
             Effect::ReviewToolCalls { batch_id, calls } => {
                 let hooks = handles.hooks.snapshot().await;
+                let hygiene = handles.hygiene.clone();
                 let timeout = handles.config_snapshot().hook_timeout;
                 let instance_id = state.id.canonical();
                 let turn_id = state
@@ -4128,7 +4129,8 @@ async fn drive_effects(
                 let tx = kernel_bridge_tx.clone();
                 tokio::spawn(async move {
                     let reviews =
-                        review_tool_calls(hooks, instance_id, turn_id, calls, timeout).await;
+                        review_tool_calls(hooks, &hygiene, instance_id, turn_id, calls, timeout)
+                            .await;
                     let _ = tx
                         .send(KernelEvent::ToolCallsReviewed { batch_id, reviews })
                         .await;
@@ -4302,7 +4304,7 @@ async fn drive_effects(
                     let from = state.id.clone();
                     rt.spawn_tracked_bus_send(from, target, port_id, payload);
                 } else {
-                    let env = borril_kernel::Envelope {
+                    let env = handles.hygiene.mask_envelope(borril_kernel::Envelope {
                         turn_id: format!("bus_{}", uuid::Uuid::new_v4().simple()),
                         port_id,
                         sender: borril_kernel::SenderRef::Instance(state.id.clone()),
@@ -4312,7 +4314,7 @@ async fn drive_effects(
                         timestamp_ms: now_epoch_ms(),
                         preamble: Vec::new(),
                         provenance: borril_kernel::Provenance::default(),
-                    };
+                    });
                     let _ = handles.store.enqueue_mailbox(&target, &env, None).await;
                 }
             }

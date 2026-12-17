@@ -9,6 +9,7 @@ multiple-choice questions and the turn suspends until a person answers with
 `Session.answer` or declines."""
 ASK_USER_KIND = "ask_user"
 TOOL_APPROVAL_KIND = "tool_approval"
+_LEGACY_TOOL_APPROVAL_KIND = "tainted_tool_approval"
 APPROVAL_QUESTION = "decision"
 APPROVE_OPTION = "approve"
 ALWAYS_OPTION = "always"
@@ -216,6 +217,21 @@ def _truncate(text: str, limit: int) -> str:
     return text[: limit - 1] + "…"
 
 
+def is_tool_approval(kind: str) -> bool:
+    """Returns whether an interaction kind asks for tool approval.
+
+    Accepts the pre-0.15 `tainted_tool_approval` kind from older daemons as
+    well as `tool_approval`.
+
+    Args:
+        kind: The interaction's kind.
+
+    Returns:
+        Whether the kind is a tool approval.
+    """
+    return kind in (TOOL_APPROVAL_KIND, _LEGACY_TOOL_APPROVAL_KIND)
+
+
 def interaction_dialog(
     kind: str, interaction_id: str, prompt: str, payload: Any
 ) -> Optional[Dialog]:
@@ -243,7 +259,7 @@ def interaction_dialog(
             return None
         dialog = Dialog.from_wire(raw)
         return dialog if dialog.id == interaction_id else None
-    if kind == TOOL_APPROVAL_KIND:
+    if is_tool_approval(kind):
         tool = payload.get("tool_name")
         tool = tool if isinstance(tool, str) else "the tool"
         return Dialog(

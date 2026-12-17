@@ -136,7 +136,7 @@ async fn templates_enable_builtin_and_host_plugins_by_name() {
     };
     conn.rpc(
         "host.hello",
-        json!({"protocol_version": "0.2", "host_id": "plugins-host", "role": "host"}),
+        json!({"protocol_version": "0.15", "host_id": "plugins-host", "role": "host"}),
     )
     .await
     .unwrap();

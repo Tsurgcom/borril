@@ -614,6 +614,7 @@ struct ConnSession {
     label: StdMutex<Option<String>>,
     rich_events: AtomicBool,
     ordered_requests: AtomicBool,
+    legacy_tool_permissions: AtomicBool,
 }
 
 impl ConnSession {
@@ -626,6 +627,7 @@ impl ConnSession {
             label: StdMutex::new(None),
             rich_events: AtomicBool::new(false),
             ordered_requests: AtomicBool::new(false),
+            legacy_tool_permissions: AtomicBool::new(false),
         }
     }
 
@@ -1095,6 +1097,7 @@ fn is_client_allowed_method(method: &str) -> bool {
                 | "instance.set_reasoning_effort"
                 | "instance.reset_model"
                 | "instance.set_permission_mode"
+                | "instance.clear_taint"
                 | "instance.suggest_rule"
                 | "instance.add_permission_rule"
                 | "command.invoke"
@@ -1173,7 +1176,7 @@ async fn handle_request(
         "registry.register_provider" => (handle_register_provider(state, params).await, None),
         "registry.register_pricing" => (handle_register_pricing(state, params), None),
         "registry.register_skill" => (handle_register_skill(state, params).await, None),
-        "registry.register_tool" => (handle_register_tool(state, conn_id, params).await, None),
+        "registry.register_tool" => (handle_register_tool(state, session, params).await, None),
         "registry.register_mount" => (handle_register_mount(state, params).await, None),
         "registry.register_plugin" => (handle_register_plugin(state, params).await, None),
         "registry.load_wasm_plugin" => (
@@ -1216,6 +1219,7 @@ async fn handle_request(
         "instance.set_timezone" => (handle_set_timezone(state, params).await, None),
         "instance.set_permission_mode" => (handle_set_permission_mode(state, params).await, None),
         "instance.permission_mode" => (handle_permission_mode(state, params).await, None),
+        "instance.clear_taint" => (handle_clear_taint(params), None),
         "instance.add_permission_rule" => (handle_add_permission_rule(state, params).await, None),
         "instance.remove_permission_rule" => {
             (handle_remove_permission_rule(state, params).await, None)
@@ -1362,6 +1366,10 @@ async fn handle_hello(
     };
     session.set_role(role);
     session.rich_events.store(rich_events, Ordering::Release);
+    session.legacy_tool_permissions.store(
+        !crate::wire::version_at_least(&negotiated, "0.15"),
+        Ordering::Release,
+    );
     *session.label.lock().unwrap_or_else(|e| e.into_inner()) = p
         .label
         .map(|label| crate::agent_wire::clean_label(&label))
@@ -1802,11 +1810,13 @@ impl From<WireTrust> for TrustLevel {
 
 async fn handle_register_tool(
     state: &DaemonState,
-    conn_id: u64,
+    session: &ConnSession,
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: RegisterToolParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let conn_id = session.conn_id;
+    let legacy_tool_permissions = session.legacy_tool_permissions.load(Ordering::Acquire);
 
     let spec = ToolSpec {
         name: p.name.clone(),
@@ -1822,11 +1832,16 @@ async fn handle_register_tool(
         tool.max_wall_ms = mw;
     }
     tool.progress = Some(state.runtime.tool_progress_callback());
-    let permission = p.permission.unwrap_or(match p.approval {
-        Some(true) => Permission::Ask,
-        Some(false) => Permission::Allow,
-        None => Permission::default(),
-    });
+    let permission = match p.permission {
+        Some(Permission::Allow) if legacy_tool_permissions => Permission::AskIfMutating,
+        Some(permission) => permission,
+        None => match p.approval {
+            Some(true) => Permission::Ask,
+            Some(false) if legacy_tool_permissions => Permission::AskIfMutating,
+            Some(false) => Permission::Allow,
+            None => Permission::default(),
+        },
+    };
     let settings = HostToolSettings {
         timeout_ms: tool.timeout_ms,
         max_wall_ms: tool.max_wall_ms,
@@ -3729,6 +3744,11 @@ async fn handle_permission_mode(state: &DaemonState, params: Value) -> Result<Va
         .await
         .map_err(permission_rpc_error)?;
     Ok(json!({ "mode": mode }))
+}
+
+fn handle_clear_taint(params: Value) -> Result<Value, RpcError> {
+    InstanceKeyParams::parse(params)?;
+    Ok(json!({ "ok": true }))
 }
 
 #[derive(Deserialize)]

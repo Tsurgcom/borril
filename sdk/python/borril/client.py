@@ -1556,7 +1556,9 @@ class BorrilClient:
                 `spawn_subagent` tool.
             manage_subagents: Also give the model `list_subagents`,
                 `resume_subagent` and `discard_subagent` for the subagents it
-                spawned. Needs `subagents`.
+                spawned. Needs `subagents`. Spawning, resuming and discarding
+                are mutating calls, so they are judged in `auto` and ask a
+                person in `ask`.
             commands: Slash commands for the template. One with the name of a
                 built-in, skill or plugin command replaces it. Handler
                 commands are registered first if needed.

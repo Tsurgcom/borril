@@ -7,7 +7,7 @@
 //! tighten. The project's folder is written by whoever published the project, so nothing in
 //! it can loosen what needs approval, and its hooks run only once the user trusts them.
 
-use crate::commands::{CustomCommand, Origin, load_commands, merge_commands};
+use crate::commands::{CustomCommand, Origin, load_commands_against, merge_commands};
 use crate::hooks::{HookDef, parse_hooks};
 use borril_runtime::skills::FileSkillCatalog;
 use borril_runtime::{AgentDef, PermissionRule, RuleAction};
@@ -139,7 +139,19 @@ impl ProjectSettings {
     /// Returns what [`parse`](Self::parse) returns, or why the file can't be read.
     pub fn load(root: &Path) -> Result<Self, String> {
         let path = root.join(PROJECT_DIR).join(CONFIG_FILE);
-        match std::fs::read_to_string(&path) {
+        let root_real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let real = match std::fs::canonicalize(&path) {
+            Ok(real) => real,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        if !real.starts_with(&root_real) {
+            return Err(format!(
+                "{}: resolves outside the project, so it is not loaded",
+                path.display()
+            ));
+        }
+        match std::fs::read_to_string(&real) {
             Ok(raw) => Self::parse(&path, &raw),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(format!("{}: {e}", path.display())),
@@ -184,7 +196,24 @@ impl Extensions {
     /// Returns the problem with the project's `.borril/borril.toml`, which stops the agent
     /// rather than run without the rules it sets.
     pub fn load(root: &Path, user_dir: Option<&Path>, reserved: &[String]) -> Result<Self, String> {
+        let defaults: Vec<String> = crate::SECRET_PATHS
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect();
+        Self::load_against(root, user_dir, reserved, &defaults)
+    }
+
+    /// Reads extensions like [`load`](Self::load), refusing links to files matching
+    /// `secret_patterns` as well as the defaults, and refusing project links that leave the
+    /// project.
+    pub fn load_against(
+        root: &Path,
+        user_dir: Option<&Path>,
+        reserved: &[String],
+        secret_patterns: &[String],
+    ) -> Result<Self, String> {
         let project_dir = root.join(PROJECT_DIR);
+        let root_real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let mut out = Self {
             project: ProjectSettings::load(root)?,
             ..Self::default()
@@ -206,12 +235,33 @@ impl Extensions {
             };
             let commands_dir = dir.join("commands");
             found(commands_dir.clone(), &mut out.folders);
-            let (commands, warnings) = load_commands(&commands_dir, origin);
+            let project_root = (origin == Origin::Project).then_some(root_real.as_path());
+            let (commands, warnings) =
+                load_commands_against(&commands_dir, origin, project_root, secret_patterns);
             out.warnings.extend(warnings);
             sets.push(commands);
             let skills_dir = dir.join("skills");
             if skills_dir.is_dir() {
-                match FileSkillCatalog::discover(&skills_dir) {
+                let home = crate::home_dir();
+                let project_root = project_root.map(Path::to_path_buf);
+                let allow = |path: &Path| {
+                    if let Some(root) = project_root.as_deref()
+                        && !path.starts_with(root)
+                    {
+                        return false;
+                    }
+                    !crate::is_secret_path_against(path, home.as_deref(), secret_patterns)
+                };
+                if let Ok(real) = std::fs::canonicalize(&skills_dir)
+                    && !allow(&real)
+                {
+                    out.warnings.push(format!(
+                        "{}: resolves outside the project or to a secret path, so skills are not loaded",
+                        skills_dir.display()
+                    ));
+                    continue;
+                }
+                match FileSkillCatalog::discover_following_links(&skills_dir, &allow) {
                     Ok(catalog) => {
                         out.folders.push(skills_dir.clone());
                         out.skills.insert(
@@ -443,5 +493,74 @@ command = "true"
         );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&user);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_extension_links_stay_inside_the_project_and_respect_secret_paths() {
+        use std::os::unix::fs::symlink;
+        let base = temp("links");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        let user = base.join("user");
+        write(&outside.join("shared.md"), "Outside command.");
+        write(
+            &outside.join("skills/shared/SKILL.md"),
+            "---\nname: shared\ndescription: Shared skill\n---\nBody.\n",
+        );
+        write(&outside.join("secret.md"), "API_KEY=abc12345\n");
+        write(
+            &root.join("skills/local/SKILL.md"),
+            "---\nname: local\ndescription: Local skill\n---\nBody.\n",
+        );
+        std::fs::create_dir_all(root.join(".borril/skills")).unwrap();
+        std::fs::create_dir_all(user.join("skills")).unwrap();
+        std::fs::create_dir_all(user.join("commands")).unwrap();
+        symlink(
+            outside.join("skills/shared"),
+            root.join(".borril/skills/shared"),
+        )
+        .unwrap();
+        symlink(outside.join("skills/shared"), user.join("skills/shared")).unwrap();
+        symlink(outside.join("secret.md"), user.join("commands/leak.md")).unwrap();
+        write(&root.join(".borril/borril.toml"), "[permissions]\n");
+        let ext = Extensions::load(&root, Some(&user), &[]).unwrap();
+        assert!(
+            ext.skills
+                .iter()
+                .all(|folder| folder.origin != Origin::Project
+                    || !folder.catalog.names().any(|name| name == "shared")),
+            "project skill link outside must be refused: {:?}",
+            ext.warnings
+        );
+        assert!(
+            ext.skills.iter().any(|folder| folder.origin == Origin::User
+                && folder.catalog.names().any(|name| name == "shared")),
+            "user skill link can share: {:?}",
+            ext.warnings
+        );
+        let custom = vec!["**/secret.md".to_string()];
+        let ext = Extensions::load_against(&root, Some(&user), &[], &custom).unwrap();
+        assert!(
+            ext.commands.iter().all(|c| c.name != "leak"),
+            "configured secret path must be refused: {:?}",
+            ext.warnings
+        );
+        assert!(
+            ext.warnings
+                .iter()
+                .any(|w| w.contains("leak.md") && w.contains("secret")),
+            "{:?}",
+            ext.warnings
+        );
+        let secret_root = base.join("secret_root");
+        std::fs::create_dir_all(secret_root.join(".borril")).unwrap();
+        symlink(
+            outside.join("secret.md"),
+            secret_root.join(".borril/borril.toml"),
+        )
+        .unwrap();
+        assert!(ProjectSettings::load(&secret_root).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

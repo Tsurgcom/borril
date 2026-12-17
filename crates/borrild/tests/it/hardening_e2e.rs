@@ -343,7 +343,7 @@ async fn p0_2_cross_connection_callback_reply_forgery_is_rejected() {
         &mut h_r,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "owner-host", "role": "host" }),
+        json!({ "protocol_version": "0.15", "host_id": "owner-host", "role": "host" }),
         &mut h_notes,
     )
     .await

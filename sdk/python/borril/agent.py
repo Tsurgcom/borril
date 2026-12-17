@@ -1759,6 +1759,8 @@ class Agent:
             manage_subagents: Also give the model `list_subagents`,
                 `resume_subagent` and `discard_subagent` for the subagents it
                 spawned. Needs `subagents`; registration fails if it is empty.
+                Spawning, resuming and discarding are mutating calls, so they
+                are judged in `auto` and ask a person in `ask`.
             commands: Slash commands users can type, built with `Command` or
                 the `@command` decorator. Parsed only by `Session.submit` and
                 `submit_stream` (and the REPL/CLI); `run`, `stream` and `print`

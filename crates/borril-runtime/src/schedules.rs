@@ -232,7 +232,7 @@ impl BorrilRuntime {
             next_fire_at_ms: Some(schedule.first_fire_at_ms),
             interval_ms: schedule.interval.map(duration_ms),
             port_id: schedule.port_id.unwrap_or(default_port),
-            message: schedule.payload,
+            message: self.inner().hygiene.mask_value(schedule.payload),
             created_by: ScheduleCreator::Host,
             fire_count: 0,
             last_dispatch_id: None,
@@ -310,7 +310,7 @@ impl BorrilRuntime {
 }
 
 async fn deliver_firing(inner: &std::sync::Arc<RuntimeInner>, firing: DueSchedule) -> bool {
-    let envelope = Envelope {
+    let envelope = inner.hygiene.mask_envelope(Envelope {
         turn_id: turn_id_for_dispatch(&firing.dispatch_id),
         port_id: firing.port_id.clone(),
         sender: SenderRef::Host,
@@ -323,7 +323,7 @@ async fn deliver_firing(inner: &std::sync::Arc<RuntimeInner>, firing: DueSchedul
             wake: true,
             ..Default::default()
         },
-    };
+    });
     if let Err(error) = inner
         .check_daily_spend(&firing.instance_id, now_epoch_ms())
         .await
@@ -553,6 +553,7 @@ async fn schedule_wakeup(
     if message.is_empty() {
         return tool_err("`message` is required");
     }
+    let message = inner.hygiene.mask_str(message);
     if message.chars().count() > MAX_AGENT_MESSAGE_CHARS {
         return tool_err(format!(
             "`message` must be at most {MAX_AGENT_MESSAGE_CHARS} characters"

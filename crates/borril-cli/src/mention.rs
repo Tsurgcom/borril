@@ -27,11 +27,8 @@ const IMAGES: &[(&str, &str)] = &[
 ];
 
 fn masked(path: &Path, text: &str) -> String {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    borril_kernel::mask_file(&name, text)
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    borril_kernel::mask_file(&real.to_string_lossy(), text)
 }
 
 /// Wraps a mentioned file's contents for the model.
@@ -319,6 +316,34 @@ mod tests {
                 },
                 ContentPart::Text {
                     text: "<file path=\"cfg.sh\">\nexport GITHUB_TOKEN=***\n\n</file>".into()
+                },
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_mentions_are_masked_by_their_real_file_name() {
+        let dir = std::env::temp_dir().join(format!("borril-mention-links-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "db_password=abc\nPORT=1\n").unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            "{\n  \"password\": \"hunter2\",\n  \"name\": \"app\"\n}\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(dir.join(".env"), dir.join("notes.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.join("config.json"), dir.join("settings.txt")).unwrap();
+        let found = collect("@notes.txt @settings.txt", &dir);
+        assert_eq!(
+            found.attachments,
+            [
+                ContentPart::Text {
+                    text: "<file path=\"notes.txt\">\ndb_password=***\nPORT=1\n\n</file>".into()
+                },
+                ContentPart::Text {
+                    text: "<file path=\"settings.txt\">\n{\n  \"password\": \"***\",\n  \"name\": \"app\"\n}\n\n</file>".into()
                 },
             ]
         );

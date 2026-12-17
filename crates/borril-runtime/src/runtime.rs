@@ -1536,7 +1536,9 @@ impl BorrilRuntime {
         let inner = Arc::downgrade(&self.inner);
         let notify_inner = inner.clone();
         let secret_inner = inner.clone();
+        let hygiene = self.inner.hygiene.clone();
         TypedToolAdapter::new(tool)
+            .with_known_secrets_source(Arc::new(move || hygiene.known()))
             .with_secret_sink(Arc::new(move |session, source, values| {
                 if let Some(inner) = secret_inner.upgrade() {
                     inner.record_secrets(session, &source, values);
@@ -3050,7 +3052,7 @@ impl BorrilRuntime {
         attachments: Vec<ContentPart>,
         host_truth: Option<Value>,
     ) -> Result<EditHandle, RuntimeError> {
-        let envelope = Envelope {
+        let envelope = self.inner.hygiene.mask_envelope(Envelope {
             turn_id: format!("turn_{}", Uuid::new_v4().simple()),
             port_id: port_id.into(),
             sender: SenderRef::Host,
@@ -3060,7 +3062,7 @@ impl BorrilRuntime {
             timestamp_ms: now_epoch_ms(),
             preamble: Vec::new(),
             provenance: Default::default(),
-        };
+        });
         let turn_id = envelope.turn_id.clone();
         self.inner
             .check_daily_spend(instance_id, now_epoch_ms())

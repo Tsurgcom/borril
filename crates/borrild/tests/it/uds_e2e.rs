@@ -439,7 +439,7 @@ async fn uds_e2e_suspend_zero_ram_evict_and_resume_over_uds() {
         &mut reader,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.1", "host_id": "example-api" }),
+        json!({ "protocol_version": "0.15", "host_id": "example-api" }),
         &mut notes,
     )
     .await

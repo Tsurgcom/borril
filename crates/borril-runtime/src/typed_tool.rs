@@ -115,6 +115,7 @@ pub struct ToolCx {
     /// A call that runs under a grant or a permission rule, even one a person added, leaves
     /// this unset, because nobody looked at it. Implies [`approved`](Self::approved).
     pub approved_by_person: bool,
+    known_secrets: Vec<String>,
 }
 
 impl ToolCx {
@@ -137,6 +138,18 @@ impl ToolCx {
             subject,
             crate::permissions::home_dir().as_deref(),
         )
+    }
+
+    /// Returns the secret values known when the call started: the credentials from the
+    /// host's environment and the values earlier calls recorded with [`secrets`](Self::secrets),
+    /// longest first.
+    ///
+    /// The runtime masks these values in tool results and errors, so a tool that reads its own
+    /// output or checks that a write does not put `***` in place of a masked value applies the
+    /// same values. Values shorter than
+    /// [`MIN_SECRET_CHARS`](borril_kernel::MIN_SECRET_CHARS) are not included.
+    pub fn known_secret_values(&self) -> &[String] {
+        &self.known_secrets
     }
 }
 
@@ -576,6 +589,8 @@ pub type NoticeCallback = Arc<dyn Fn(&InstanceId, String) + Send + Sync>;
 
 pub type SecretCallback = Arc<dyn Fn(&InstanceId, String, Vec<String>) + Send + Sync>;
 
+pub type KnownSecretsSource = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
 /// Records secret values a tool read, so that a later call that would send one off the
 /// machine asks a person first.
 ///
@@ -682,6 +697,7 @@ pub struct TypedToolAdapter<T: Tool> {
     rules: Option<RulesSource>,
     notices: Option<NoticeCallback>,
     secrets: Option<SecretCallback>,
+    known_secrets: Option<KnownSecretsSource>,
 }
 
 impl<T: Tool> TypedToolAdapter<T> {
@@ -694,6 +710,7 @@ impl<T: Tool> TypedToolAdapter<T> {
             rules: None,
             notices: None,
             secrets: None,
+            known_secrets: None,
         }
     }
 
@@ -709,6 +726,13 @@ impl<T: Tool> TypedToolAdapter<T> {
 
     pub fn with_secret_sink(mut self, send: SecretCallback) -> Self {
         self.secrets = Some(send);
+        self
+    }
+
+    /// Sets the source that returns the secret values known to the runtime, which tools read
+    /// through [`ToolCx::known_secret_values`].
+    pub fn with_known_secrets_source(mut self, source: KnownSecretsSource) -> Self {
+        self.known_secrets = Some(source);
         self
     }
 
@@ -802,6 +826,11 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
             approved,
             plan_mode: ctx.plan_mode,
             approved_by_person: approved && ctx.approved_by_person,
+            known_secrets: self
+                .known_secrets
+                .as_ref()
+                .map(|source| source())
+                .unwrap_or_default(),
         };
 
         let res = self.tool.call(typed_args, cx).await;

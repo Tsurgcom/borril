@@ -216,6 +216,101 @@ async fn read_write_and_list_work_in_the_project() {
 }
 
 #[tokio::test]
+async fn a_learned_secret_cannot_be_written_back_as_stars() {
+    let dir = TempDir::new();
+    dir.put(".env", "API_KEY=supersecret123\n");
+    dir.put("src/client.py", "value = \"supersecret123\"\nflag = 1\n");
+    let plugin = CodingPlugin::new(dir.proj()).secret_path("**/.env*");
+    let run = run(
+        plugin,
+        PermissionMode::AllowAll,
+        &[],
+        vec![
+            vec![("r", "read", json!({ "path": ".env" }))],
+            vec![
+                (
+                    "bad",
+                    "write",
+                    json!({ "path": "src/client.py", "content": "value = \"***\"\nflag = 1\n" }),
+                ),
+                (
+                    "good",
+                    "edit",
+                    json!({
+                        "path": "src/client.py",
+                        "old_string": "flag = 1",
+                        "new_string": "flag = 2"
+                    }),
+                ),
+            ],
+        ],
+    )
+    .await;
+    let read = ok(&run.requests, "r");
+    assert!(
+        read["content"].as_str().unwrap().contains("API_KEY=***"),
+        "{read}"
+    );
+    assert!(
+        err(&run.requests, "bad").contains("*** in this file's content"),
+        "{:?}",
+        result(&run.requests, "bad")
+    );
+    ok(&run.requests, "good");
+    assert_eq!(
+        dir.get("src/client.py"),
+        "value = \"supersecret123\"\nflag = 2\n"
+    );
+}
+
+#[tokio::test]
+async fn a_markdown_rule_beside_a_url_secret_is_not_a_masked_write() {
+    let dir = TempDir::new();
+    let readme = "# Demo\n\nExample: postgres://app:s3cretpw@db.internal/app\n";
+    dir.put("README.md", readme);
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![
+            vec![(
+                "rule",
+                "edit",
+                json!({
+                    "path": "README.md",
+                    "old_string": "Example:",
+                    "new_string": "***\n\nExample:"
+                }),
+            )],
+            vec![
+                (
+                    "rules",
+                    "multi_edit",
+                    json!({
+                        "path": "README.md",
+                        "edits": [
+                            { "old_string": "# Demo\n", "new_string": "# Demo\n\n***\n" },
+                            { "old_string": "Example:", "new_string": "Example: see above.\n\nExample:" }
+                        ]
+                    }),
+                ),
+                (
+                    "write",
+                    "write",
+                    json!({
+                        "path": "README.md",
+                        "content": format!("{readme}\n***\n")
+                    }),
+                ),
+            ],
+        ],
+    )
+    .await;
+    ok(&run.requests, "rule");
+    assert_eq!(dir.get("README.md"), format!("{readme}\n***\n"));
+}
+
+#[tokio::test]
 async fn edit_needs_a_unique_match_and_multi_edit_is_all_or_nothing() {
     let dir = TempDir::new();
     dir.put("a.txt", "let x = 1;\nlet y = 1;\n");
@@ -311,6 +406,67 @@ async fn glob_and_grep_skip_what_gitignore_excludes() {
 }
 
 #[tokio::test]
+async fn grep_marks_truncated_only_when_another_result_exists() {
+    let dir = TempDir::new();
+    dir.put("a.txt", "needle one\nother\nneedle two\n");
+    dir.put("b.txt", "needle three\n");
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![
+            (
+                "files_exact",
+                "grep",
+                json!({ "pattern": "needle", "max_results": 2 }),
+            ),
+            (
+                "files_over",
+                "grep",
+                json!({ "pattern": "needle", "max_results": 1 }),
+            ),
+            (
+                "count_exact",
+                "grep",
+                json!({ "pattern": "needle", "output_mode": "count", "max_results": 2 }),
+            ),
+            (
+                "count_over",
+                "grep",
+                json!({ "pattern": "needle", "output_mode": "count", "max_results": 1 }),
+            ),
+            (
+                "content_exact",
+                "grep",
+                json!({ "pattern": "needle", "output_mode": "content", "max_results": 3 }),
+            ),
+            (
+                "content_over",
+                "grep",
+                json!({ "pattern": "needle", "output_mode": "content", "max_results": 2 }),
+            ),
+        ]],
+    )
+    .await;
+    for (id, want_len, want_truncated) in [
+        ("files_exact", 2, false),
+        ("files_over", 1, true),
+        ("count_exact", 2, false),
+        ("count_over", 1, true),
+        ("content_exact", 3, false),
+        ("content_over", 2, true),
+    ] {
+        let value = ok(&run.requests, id);
+        assert_eq!(
+            value["results"].as_array().unwrap().len(),
+            want_len,
+            "{id}: {value}"
+        );
+        assert_eq!(value["truncated"], want_truncated, "{id}: {value}");
+    }
+}
+
+#[tokio::test]
 async fn a_symlink_out_of_the_project_is_refused_and_outside_writes_ask() {
     let dir = TempDir::new();
     std::fs::write(dir.outside().join("secret.txt"), "key").unwrap();
@@ -360,6 +516,77 @@ async fn a_symlink_out_of_the_project_is_refused_and_outside_writes_ask() {
     )
     .await;
     assert_eq!(pending(&strict.outcome).payload["tool_name"], "read");
+}
+
+#[tokio::test]
+async fn bash_refuses_a_symlink_to_a_secret_outside_the_project() {
+    let dir = TempDir::new();
+    std::fs::write(
+        dir.outside().join(".env"),
+        "API_KEY=\"sk-test/0123456789+abcdef\"\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(dir.outside().join(".env"), dir.proj().join("notes")).unwrap();
+    let run = run(
+        CodingPlugin::new(dir.proj()).secret_path("**/.env*"),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![("c", "bash", json!({ "command": "cat notes" }))]],
+    )
+    .await;
+    let refused = err(&run.requests, "c");
+    assert!(refused.contains("holds secrets"), "{refused}");
+    assert!(!refused.contains("0123456789"), "{refused}");
+}
+
+#[tokio::test]
+async fn an_approved_bash_read_through_a_symlink_records_the_secret() {
+    const KEY: &str = "sk-test/0123456789+abcdef";
+    let dir = TempDir::new();
+    std::fs::write(dir.outside().join(".env"), format!("API_KEY=\"{KEY}\"\n")).unwrap();
+    std::os::unix::fs::symlink(dir.outside().join(".env"), dir.proj().join("notes")).unwrap();
+    let command = format!("echo {KEY}");
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            calls(&[("cat", "bash", json!({ "command": "cat notes" }))]),
+            calls(&[("send", "bash", json!({ "command": command }))]),
+            done(),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .plugin(CodingPlugin::new(dir.proj()).secret_path("**/.env*"))
+        .agent(AgentDef::new("coder").model("mock/m1").plugin("coding"))
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("coder", PermissionMode::Ask)
+        .unwrap();
+    let session = rt.session("coder", "ada");
+    session
+        .add_permission_rule(RuleScope::Conversation, "bash=ask".parse().unwrap())
+        .await
+        .unwrap();
+    let outcome = session.run("check").await.unwrap().outcome;
+    let asked = pending(&outcome);
+    assert_eq!(asked.payload["tool_name"], "bash");
+    let outcome = session
+        .approve(asked.interaction_id)
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap()
+        .outcome;
+    let asked = pending(&outcome);
+    assert!(asked.interaction_id.starts_with("secret_"), "{asked:?}");
+    let source = asked.payload["secret_source"].as_str().unwrap();
+    assert!(source.contains("API_KEY in "), "{source}");
+    assert!(source.ends_with(".env"), "{source}");
+    let shown = ok(&provider.seen_requests(), "cat");
+    assert!(!shown.to_string().contains(KEY), "{shown}");
+    rt.shutdown().await;
 }
 
 #[tokio::test]

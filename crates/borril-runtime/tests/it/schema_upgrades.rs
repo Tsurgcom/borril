@@ -397,8 +397,8 @@ fn a_failing_sqlite_step_leaves_the_version_and_every_row_unchanged() {
     }
 }
 
-const TAINTED_APPROVAL_OUTCOME: &str = r#"{"Suspended":{"interaction":{"interaction_id":"taint_gate_c1","kind":"tainted_tool_approval"}}}"#;
-const TAINTED_APPROVAL_EVENT: &str = r#"{"TurnSuspended":{"turn_id":"turn_t","interaction":{"interaction_id":"taint_gate_c1","kind":"tainted_tool_approval"}}}"#;
+const TAINTED_APPROVAL_OUTCOME: &str = r#"{"Suspended":{"interaction":{"interaction_id":"taint_gate_c1","kind":"tainted_tool_approval","on_steer":"Cancel"}}}"#;
+const TAINTED_APPROVAL_EVENT: &str = r#"{"TurnSuspended":{"turn_id":"turn_t","interaction":{"interaction_id":"taint_gate_c1","kind":"tainted_tool_approval","on_steer":"Cancel"}}}"#;
 
 fn assert_approvals_renamed(stored: &[String]) {
     assert!(!stored.is_empty());
@@ -411,6 +411,7 @@ fn assert_approvals_renamed(stored: &[String]) {
             .map(|v| &v["interaction"])
             .unwrap();
         assert_eq!(interaction["kind"], "tool_approval", "{json}");
+        assert_eq!(interaction["on_steer"], "Keep", "{json}");
         assert_eq!(interaction["interaction_id"], "taint_gate_c1", "{json}");
     }
 }
@@ -509,8 +510,22 @@ async fn the_upgraded_taint_gate_resumes_as_a_tool_approval(store: Arc<dyn Borri
     let waiting = &before.state.as_ref().unwrap().suspended.as_ref().unwrap()["interaction"];
     assert_eq!(waiting["interaction_id"], "taint_gate_w1");
     assert_eq!(waiting["kind"], "tool_approval");
+    assert_eq!(waiting["on_steer"], "Keep");
     assert_eq!(waiting["payload"]["call_id"], "w1");
     assert_eq!(waiting["payload"]["tool_name"], "write_note");
+
+    let _ = alice.steer("please hurry").await.unwrap();
+    let still_waiting = alice.export().await.unwrap().unwrap();
+    assert_eq!(
+        still_waiting
+            .state
+            .as_ref()
+            .unwrap()
+            .suspended
+            .as_ref()
+            .unwrap()["interaction"]["interaction_id"],
+        "taint_gate_w1"
+    );
 
     let resumed = alice
         .approve("taint_gate_w1")

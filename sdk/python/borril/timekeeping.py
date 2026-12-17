@@ -95,7 +95,9 @@ class TimeSettings:
     Attributes:
         scheduling: Give the model the `schedule_wakeup`, `list_schedules` and
             `cancel_schedule` tools so it can follow up later on its own. Use a
-            database file so schedules survive a restart.
+            database file so schedules survive a restart. Scheduling and
+            cancelling a wake-up are mutating calls, so they are judged in
+            `auto` and ask a person in `ask`.
         timestamps: Stamp messages that start a turn. On by default.
         timezone: IANA time zone for new sessions, such as `Europe/Berlin`.
             `None` means UTC. `Session.set_timezone` overrides it per session.

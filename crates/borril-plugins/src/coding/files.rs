@@ -69,9 +69,7 @@ pub(crate) const MASKED_WRITE: &str = "*** in this file's content as you read it
      secret value themselves.";
 
 fn masker(path: &Path, secret: bool) -> fn(&str) -> String {
-    let config = path
-        .file_name()
-        .is_some_and(|name| borril_kernel::config_file(&name.to_string_lossy()));
+    let config = borril_kernel::config_file(&path.to_string_lossy());
     if secret {
         borril_kernel::mask_secret_file
     } else if config {
@@ -81,14 +79,128 @@ fn masker(path: &Path, secret: bool) -> fn(&str) -> String {
     }
 }
 
+fn replace_known(input: &str, known: &[String]) -> String {
+    let mut out = input.to_string();
+    let mut values: Vec<&String> = known.iter().filter(|value| !value.is_empty()).collect();
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    for secret in values {
+        if out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), borril_kernel::MASK);
+        }
+    }
+    out
+}
+
+fn masked(mask: fn(&str) -> String, known: &[String], text: &str) -> String {
+    mask(&replace_known(text, known))
+}
+
+fn hidden_spans(old: &str, masked: &str) -> Vec<std::ops::Range<usize>> {
+    let token = borril_kernel::MASK;
+    if masked == old {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    let mut parts = masked.split(token);
+    let Some(prefix) = parts.next() else {
+        return Vec::new();
+    };
+    if !old[cursor..].starts_with(prefix) {
+        spans.push(0..old.len());
+        return spans;
+    }
+    cursor += prefix.len();
+    for part in parts {
+        if part.is_empty() {
+            continue;
+        }
+        match old[cursor..].find(part) {
+            Some(at) => {
+                let end = cursor + at;
+                if end > cursor && &old[cursor..end] != token {
+                    spans.push(cursor..end);
+                }
+                cursor = end + part.len();
+            }
+            None => {
+                if cursor < old.len() && &old[cursor..] != token {
+                    spans.push(cursor..old.len());
+                }
+                cursor = old.len();
+                break;
+            }
+        }
+    }
+    if cursor < old.len() && &old[cursor..] != token {
+        spans.push(cursor..old.len());
+    }
+    spans
+}
+
+fn replaced_by_stars(old: &str, new: &str, span: &std::ops::Range<usize>) -> bool {
+    let token = borril_kernel::MASK;
+    let line_start = old[..span.start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = old[span.end..]
+        .find('\n')
+        .map_or(old.len(), |i| span.end + i);
+    let replaced = format!(
+        "{}{token}{}",
+        &old[line_start..span.start],
+        &old[span.end..line_end]
+    );
+    let trimmed = replaced.trim();
+    !trimmed.is_empty() && trimmed != token && new.contains(trimmed)
+}
+
+fn credential_placeholder_line(line: &str) -> bool {
+    let token = borril_kernel::MASK;
+    let Some(at) = line.find(token) else {
+        return false;
+    };
+    let before = &line[..at];
+    let Some(sep) = before.rfind(['=', ':']) else {
+        return false;
+    };
+    let key = before[..sep]
+        .trim()
+        .trim_start_matches("export ")
+        .trim()
+        .trim_matches(['"', '\'', '-', ' ']);
+    !key.is_empty() && !key.contains(char::is_whitespace) && borril_kernel::secret_name(key)
+}
+
+fn placeholder_lines(text: &str) -> usize {
+    let token = borril_kernel::MASK;
+    text.lines()
+        .filter(|line| line.contains(token) && credential_placeholder_line(line))
+        .count()
+}
+
 fn check_masked_write(
     shown: &str,
     old: &str,
     new: &str,
     mask: fn(&str) -> String,
+    known: &[String],
 ) -> Result<(), ToolError> {
     let token = borril_kernel::MASK;
-    if new.matches(token).count() > old.matches(token).count() && mask(old) != old {
+    let masked_old = masked(mask, known, old);
+    let spans = hidden_spans(old, &masked_old);
+    if spans.is_empty() {
+        return Ok(());
+    }
+    let lost: Vec<_> = spans
+        .into_iter()
+        .filter(|span| {
+            let secret = &old[span.clone()];
+            new.matches(secret).count() < old.matches(secret).count()
+        })
+        .collect();
+    let replaced = lost.iter().any(|span| replaced_by_stars(old, new, span));
+    let added_placeholders = new.matches(token).count() > old.matches(token).count()
+        && placeholder_lines(new) > placeholder_lines(old);
+    if replaced || added_placeholders {
         return Err(ToolError::model(format!(
             "Not written to {shown}: {MASKED_WRITE}"
         )));
@@ -102,14 +214,13 @@ pub(crate) fn read(
     offset: Option<usize>,
     limit: Option<usize>,
     secret: SecretCheck<'_>,
+    known: &[String],
 ) -> Result<ToolOutput, ToolError> {
     let resolved = project.resolve(raw)?;
     let path = &resolved.real;
-    let line_mask = (secret(path)
-        || path
-            .file_name()
-            .is_some_and(|name| borril_kernel::config_file(&name.to_string_lossy())))
-    .then(|| masker(path, secret(path)));
+    let is_secret = secret(path);
+    let name = path.to_string_lossy();
+    let mut line_masker = borril_kernel::LineMasker::for_file(&name, is_secret);
     let meta = std::fs::metadata(path).map_err(|e| io_error(project, path, e))?;
     if meta.is_dir() {
         return Err(ToolError::model(format!(
@@ -143,6 +254,7 @@ pub(crate) fn read(
     }
     let start = offset.unwrap_or(1).max(1);
     let limit = limit.unwrap_or(DEFAULT_READ_LINES).max(1);
+    let end = start.saturating_add(limit);
     let reader = BufReader::new(std::io::Cursor::new(head).chain(file));
     let mut content = String::new();
     let mut total = 0usize;
@@ -152,21 +264,21 @@ pub(crate) fn read(
     for line in reader.split(b'\n') {
         let line = line.map_err(|e| io_error(project, path, e))?;
         total += 1;
-        if total < start || total >= start + limit || cut_short {
-            continue;
-        }
         let text = String::from_utf8_lossy(&line);
         let text = text.strip_suffix('\r').unwrap_or(&text);
-        let text = if let Some(mask) = line_mask {
-            std::borrow::Cow::Owned(mask(text))
+        let masked = if total < start || (total < end && !cut_short) {
+            line_masker.mask_line(&replace_known(text, known))
         } else {
-            std::borrow::Cow::Borrowed(text)
+            String::new()
         };
-        let shown: String = if text.chars().count() > MAX_LINE_CHARS {
-            let kept: String = text.chars().take(MAX_LINE_CHARS).collect();
+        if total < start || total >= end || cut_short {
+            continue;
+        }
+        let shown: String = if masked.chars().count() > MAX_LINE_CHARS {
+            let kept: String = masked.chars().take(MAX_LINE_CHARS).collect();
             format!("{kept}… [line cut at {MAX_LINE_CHARS} characters]")
         } else {
-            text.to_string()
+            masked
         };
         let numbered = format!("{total:>6}\t{shown}\n");
         let cost = serde_json::to_string(&numbered).map_or(numbered.len(), |j| j.len());
@@ -260,6 +372,7 @@ pub(crate) fn write(
     raw: &str,
     content: &str,
     secret: SecretCheck<'_>,
+    known: &[String],
 ) -> Result<ToolOutput, ToolError> {
     let resolved = project.resolve_for_write(raw)?;
     if resolved.real.is_dir() {
@@ -269,16 +382,30 @@ pub(crate) fn write(
         )));
     }
     let shown = project.show(&resolved.real);
-    let before = read_text(project, &resolved.real).unwrap_or_default();
+    let before = match std::fs::metadata(&resolved.real) {
+        Ok(_) => Some(read_text(project, &resolved.real)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io_error(project, &resolved.real, e)),
+    };
     let mask = masker(&resolved.real, secret(&resolved.real));
-    check_masked_write(&shown, &before, content, mask)?;
+    if let Some(old) = before.as_deref() {
+        check_masked_write(&shown, old, content, mask, known)?;
+    }
     let created = write_atomically(project, &resolved.real, content)?;
     let result = json!({
         "path": shown,
         "bytes_written": content.len(),
         "created": created,
     });
-    Ok(with_diff(result, &shown, &mask(&before), &mask(content)))
+    let old_masked = before
+        .as_deref()
+        .map_or_else(String::new, |old| masked(mask, known, old));
+    Ok(with_diff(
+        result,
+        &shown,
+        &old_masked,
+        &masked(mask, known, content),
+    ))
 }
 
 /// One exact replacement in a file.
@@ -334,16 +461,22 @@ pub(crate) fn edit(
     raw: &str,
     edit: &Replacement,
     secret: SecretCheck<'_>,
+    known: &[String],
 ) -> Result<ToolOutput, ToolError> {
     let resolved = project.resolve_for_write(raw)?;
     let shown = project.show(&resolved.real);
     let text = read_text(project, &resolved.real)?;
     let (updated, replaced) = apply(&text, edit, &shown, None)?;
     let mask = masker(&resolved.real, secret(&resolved.real));
-    check_masked_write(&shown, &text, &updated, mask)?;
+    check_masked_write(&shown, &text, &updated, mask, known)?;
     write_atomically(project, &resolved.real, &updated)?;
     let result = json!({ "path": shown, "replacements": replaced });
-    Ok(with_diff(result, &shown, &mask(&text), &mask(&updated)))
+    Ok(with_diff(
+        result,
+        &shown,
+        &masked(mask, known, &text),
+        &masked(mask, known, &updated),
+    ))
 }
 
 pub(crate) fn multi_edit(
@@ -351,6 +484,7 @@ pub(crate) fn multi_edit(
     raw: &str,
     edits: &[Replacement],
     secret: SecretCheck<'_>,
+    known: &[String],
 ) -> Result<ToolOutput, ToolError> {
     if edits.is_empty() {
         return Err(ToolError::model("edits is empty; give at least one edit"));
@@ -371,11 +505,16 @@ pub(crate) fn multi_edit(
         replaced += n;
     }
     let mask = masker(&resolved.real, secret(&resolved.real));
-    check_masked_write(&shown, &original, &text, mask)
+    check_masked_write(&shown, &original, &text, mask, known)
         .map_err(|e| ToolError::model(format!("{e} No edit was made: the file is unchanged.")))?;
     write_atomically(project, &resolved.real, &text)?;
     let result = json!({ "path": shown, "edits": edits.len(), "replacements": replaced });
-    Ok(with_diff(result, &shown, &mask(&original), &mask(&text)))
+    Ok(with_diff(
+        result,
+        &shown,
+        &masked(mask, known, &original),
+        &masked(mask, known, &text),
+    ))
 }
 
 pub(crate) fn list(
@@ -492,5 +631,263 @@ mod tests {
     fn binary_files_are_recognised_by_a_nul_byte() {
         assert!(looks_binary(b"\x7fELF\0\0"));
         assert!(!looks_binary("plain text é".as_bytes()));
+    }
+
+    fn temp_project(name: &str) -> (std::path::PathBuf, Project) {
+        let root = std::env::temp_dir().join(format!("borril-files-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        let project = Project {
+            root: canonical,
+            protected: Vec::new(),
+            guard: None,
+        };
+        (root, project)
+    }
+
+    #[test]
+    fn a_masked_write_cannot_replace_a_known_secret_with_stars() {
+        let known = vec!["supersecret123".to_string()];
+        let old = "value = \"supersecret123\"\n";
+        assert!(
+            check_masked_write(
+                "src/client.py",
+                old,
+                "value = \"***\"\n",
+                borril_kernel::mask_text,
+                &known,
+            )
+            .is_err()
+        );
+        assert!(
+            check_masked_write(
+                "src/client.py",
+                old,
+                "value = \"supersecret123\"\n# edited\n",
+                borril_kernel::mask_text,
+                &known,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_masked_write(
+                "src/client.py",
+                old,
+                "value = \"supersecret123\"\n\n***\n",
+                borril_kernel::mask_text,
+                &known,
+            )
+            .is_ok()
+        );
+        let with_rule = "***\nvalue = \"supersecret123\"\n";
+        assert!(
+            check_masked_write(
+                "src/client.py",
+                with_rule,
+                "value = \"***\"\n",
+                borril_kernel::mask_text,
+                &known,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_masked_write_may_add_a_markdown_rule_beside_a_secret() {
+        let old = "# Example\n\npostgres://app:s3cretpw@db.internal/app\n";
+        let kept = "# Example\n\npostgres://app:s3cretpw@db.internal/app\n\n***\n";
+        assert!(check_masked_write("README.md", old, kept, borril_kernel::mask_text, &[]).is_ok());
+        let written_back = "# Example\n\npostgres://app:***@db.internal/app\n\n***\n";
+        assert!(
+            check_masked_write(
+                "README.md",
+                old,
+                written_back,
+                borril_kernel::mask_text,
+                &[],
+            )
+            .is_err()
+        );
+        let old_rule = "***\n\npostgres://app:s3cretpw@db.internal/app\n";
+        let more_rules = "***\n\n***\n\npostgres://app:s3cretpw@db.internal/app\n";
+        assert!(
+            check_masked_write(
+                "README.md",
+                old_rule,
+                more_rules,
+                borril_kernel::mask_text,
+                &[]
+            )
+            .is_ok()
+        );
+        let literal_only = "alpha\n***\n";
+        assert!(
+            check_masked_write(
+                "README.md",
+                literal_only,
+                "alpha\n***\n***\n",
+                borril_kernel::mask_text,
+                &[],
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_write_cannot_replace_a_learned_secret_with_stars() {
+        let (root, project) = temp_project("learned-secret");
+        let path = root.join("src/client.py");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "value = \"supersecret123\"\n";
+        std::fs::write(&path, original).unwrap();
+        let known = vec!["supersecret123".to_string()];
+        let secret = |_: &Path| false;
+        let err = write(
+            &project,
+            "src/client.py",
+            "value = \"***\"\n",
+            &secret,
+            &known,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ToolError::Model(ref msg) if msg.contains(MASKED_WRITE)),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let updated = "value = \"supersecret123\"\n# edited\n";
+        write(&project, "src/client.py", updated, &secret, &known).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writing_an_existing_file_that_cannot_be_read_as_text_is_refused() {
+        let (root, project) = temp_project("unreadable");
+        let secret = |_: &Path| false;
+        let invalid = root.join("invalid.txt");
+        let invalid_bytes = b"value = \xff\xfe\n";
+        std::fs::write(&invalid, invalid_bytes).unwrap();
+        let err = write(&project, "invalid.txt", "replacement\n", &secret, &[]).unwrap_err();
+        assert!(
+            matches!(err, ToolError::Model(ref msg) if msg.contains("UTF-8")),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&invalid).unwrap(), invalid_bytes);
+        let binary = root.join("binary.dat");
+        let binary_bytes = b"header\0payload";
+        std::fs::write(&binary, binary_bytes).unwrap();
+        let err = write(&project, "binary.dat", "replacement\n", &secret, &[]).unwrap_err();
+        assert!(
+            matches!(err, ToolError::Model(ref msg) if msg.contains("binary")),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&binary).unwrap(), binary_bytes);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writing_an_oversized_existing_file_is_refused() {
+        let (root, project) = temp_project("oversized");
+        let path = root.join("big.txt");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_EDIT_BYTES + 1).unwrap();
+        let secret = |_: &Path| false;
+        let err = write(&project, "big.txt", "replacement\n", &secret, &[]).unwrap_err();
+        assert!(
+            matches!(err, ToolError::Model(ref msg) if msg.contains("larger than")),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_EDIT_BYTES + 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writing_a_new_file_needs_no_existing_content() {
+        let (root, project) = temp_project("new-file");
+        let secret = |_: &Path| false;
+        let out = write(&project, "nested/new.txt", "fresh\n", &secret, &[]).unwrap();
+        assert_eq!(out.content["created"], true);
+        assert_eq!(
+            std::fs::read_to_string(root.join("nested/new.txt")).unwrap(),
+            "fresh\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reading_a_quoted_env_key_masks_body_lines_and_preserves_lines() {
+        let (root, project) = temp_project("multiline-key");
+        let env = "OTHER=1\nPRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----\n\
+                   MIIEowIBAAKCAQEA1234\nAAAA5678BBBB\n-----END RSA PRIVATE KEY-----\"\n\
+                   API_KEY=abc12345\n";
+        std::fs::write(root.join(".env"), env).unwrap();
+        let secret = |_: &Path| false;
+        let out = read(&project, ".env", None, None, &secret, &[]).unwrap();
+        let content = out.content["content"].as_str().unwrap();
+        assert_eq!(
+            content,
+            "     1\tOTHER=1\n\
+             \x20    2\tPRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----\n\
+             \x20    3\t***\n\
+             \x20    4\t***\n\
+             \x20    5\t-----END RSA PRIVATE KEY-----\"\n\
+             \x20    6\tAPI_KEY=***\n"
+        );
+        assert_eq!(out.content["total_lines"], 6);
+        assert_eq!(out.content["first_line"], 1);
+        assert_eq!(out.content["last_line"], 6);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reading_from_an_offset_inside_a_private_key_keeps_masking_state() {
+        let (root, project) = temp_project("offset-in-key");
+        let env = "OTHER=1\nPRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----\n\
+                   MIIEowIBAAKCAQEA1234\nAAAA5678BBBB\n-----END RSA PRIVATE KEY-----\"\n\
+                   API_KEY=abc12345\n";
+        std::fs::write(root.join(".env"), env).unwrap();
+        let secret = |_: &Path| false;
+        let out = read(&project, ".env", Some(4), Some(2), &secret, &[]).unwrap();
+        assert_eq!(
+            out.content["content"],
+            "     4\t***\n     5\t-----END RSA PRIVATE KEY-----\"\n"
+        );
+        assert_eq!(out.content["first_line"], 4);
+        assert_eq!(out.content["last_line"], 5);
+        assert_eq!(out.content["total_lines"], 6);
+        let out = read(&project, ".env", Some(3), Some(1), &secret, &[]).unwrap();
+        assert_eq!(out.content["content"], "     3\t***\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reading_a_source_file_masks_secrets_and_known_values() {
+        let (root, project) = temp_project("source-masking");
+        let known = vec!["knownsecretvalue".to_string()];
+        let source = "API_KEY = \"sk-test/0123456789+abcdef\"\n\
+                      value = \"knownsecretvalue\"\n\
+                      -----BEGIN RSA PRIVATE KEY-----\n\
+                      MIIEbodyline1234\n\
+                      -----END RSA PRIVATE KEY-----\n";
+        std::fs::write(root.join("app.py"), source).unwrap();
+        let secret = |_: &Path| false;
+        let out = read(&project, "app.py", None, None, &secret, &known).unwrap();
+        let content = out.content["content"].as_str().unwrap();
+        assert!(!content.contains("knownsecretvalue"), "{content}");
+        assert!(!content.contains("sk-test/0123456789+abcdef"), "{content}");
+        assert!(!content.contains("MIIEbodyline1234"), "{content}");
+        assert!(content.contains("     2\tvalue = \"***\"\n"), "{content}");
+        assert!(
+            content.contains(
+                "     3\t-----BEGIN RSA PRIVATE KEY-----\n\
+                 \x20    4\t***\n\
+                 \x20    5\t-----END RSA PRIVATE KEY-----\n"
+            ),
+            "{content}"
+        );
+        assert_eq!(out.content["total_lines"], 5);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

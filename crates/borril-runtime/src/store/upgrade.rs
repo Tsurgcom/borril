@@ -78,6 +78,7 @@ pub struct UpgradeReport {
 }
 
 const TAINTED_TOOL_APPROVAL_KIND: &str = "tainted_tool_approval";
+const ON_STEER_KEEP: &str = "Keep";
 
 fn rename_tainted_approvals(value: &mut serde_json::Value) -> bool {
     match value {
@@ -85,11 +86,16 @@ fn rename_tainted_approvals(value: &mut serde_json::Value) -> bool {
             let mut changed = false;
             if map.get("kind").and_then(serde_json::Value::as_str)
                 == Some(TAINTED_TOOL_APPROVAL_KIND)
+                && map
+                    .get("interaction_id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
             {
                 map.insert(
                     "kind".into(),
                     borril_kernel::dialog::TOOL_APPROVAL_KIND.into(),
                 );
+                map.insert("on_steer".into(), ON_STEER_KEEP.into());
                 changed = true;
             }
             for item in map.values_mut() {
@@ -156,7 +162,7 @@ pub(crate) fn suspension_without_taint(stored: &str) -> Result<Option<String>, s
 
 #[cfg(test)]
 mod tests {
-    use super::suspension_without_taint;
+    use super::{json_without_tainted_approvals, suspension_without_taint};
     use serde_json::{Value, json};
 
     fn upgraded(stored: Value) -> Value {
@@ -187,9 +193,83 @@ mod tests {
             json!([{"slot": "facts", "op": "b"}])
         );
         assert_eq!(after["interaction"]["kind"], json!("tool_approval"));
+        assert_eq!(after["interaction"]["on_steer"], json!("Keep"));
         assert_eq!(
             after["interaction"]["interaction_id"],
             json!("taint_gate_c1")
+        );
+    }
+
+    #[test]
+    fn a_tainted_approval_cancelled_on_steer_becomes_kept_and_nested_ones_are_rewritten() {
+        let after = upgraded(json!({
+            "tainted": true,
+            "interaction": {
+                "interaction_id": "taint_gate_c1",
+                "kind": "tainted_tool_approval",
+                "on_steer": "Cancel",
+            },
+            "batch_slots": [{
+                "AwaitingResume": {
+                    "interaction": {
+                        "interaction_id": "taint_gate_c2",
+                        "kind": "tainted_tool_approval",
+                        "on_steer": "Cancel",
+                    },
+                },
+            }],
+            "other": {
+                "interaction_id": "plan_1",
+                "kind": "plan_approval",
+                "on_steer": "Cancel",
+            },
+        }));
+        assert_eq!(after["interaction"]["kind"], json!("tool_approval"));
+        assert_eq!(after["interaction"]["on_steer"], json!("Keep"));
+        assert_eq!(
+            after["batch_slots"][0]["AwaitingResume"]["interaction"]["kind"],
+            json!("tool_approval")
+        );
+        assert_eq!(
+            after["batch_slots"][0]["AwaitingResume"]["interaction"]["on_steer"],
+            json!("Keep")
+        );
+        assert_eq!(
+            after["other"],
+            json!({
+                "interaction_id": "plan_1",
+                "kind": "plan_approval",
+                "on_steer": "Cancel",
+            })
+        );
+    }
+
+    #[test]
+    fn a_tool_payload_that_mentions_tainted_tool_approval_is_left_alone() {
+        let payload = json!({
+            "kind": "tainted_tool_approval",
+            "note": "data from a tool",
+            "nested": [{"kind": "tainted_tool_approval", "interaction_id": 7}],
+        });
+        let after = upgraded(json!({
+            "interaction": {
+                "interaction_id": "taint_gate_c1",
+                "kind": "tainted_tool_approval",
+                "payload": {"output": payload.clone()},
+            },
+            "pending_profile_patches": [],
+        }));
+        assert_eq!(after["interaction"]["kind"], json!("tool_approval"));
+        assert_eq!(after["interaction"]["payload"]["output"], payload);
+
+        let only_payload = json!({
+            "ToolFinished": {
+                "content": payload,
+            },
+        });
+        assert_eq!(
+            json_without_tainted_approvals(&only_payload.to_string()).unwrap(),
+            None
         );
     }
 

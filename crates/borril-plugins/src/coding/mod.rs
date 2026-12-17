@@ -459,7 +459,7 @@ fn secret_file(
     if rules.is_empty() {
         return None;
     }
-    let real = project.resolve(raw).ok()?.real;
+    let real = project.resolve_real(raw);
     if !is_secret(rules, subject, &real) {
         return None;
     }
@@ -485,22 +485,37 @@ fn is_secret(rules: &[ScopedRule], subject: &RuleSubject, real: &Path) -> bool {
         return false;
     }
     let home = std::env::var("HOME").ok();
-    matches!(
-        borril_kernel::evaluate_rules(
-            rules,
-            "read",
-            &json!({ "path": real.display().to_string() }),
-            Some(subject),
-            home.as_deref(),
-        ),
-        RuleVerdict::Deny(_)
-    )
+    let args = json!({ "path": real.display().to_string() });
+    let denies = |subject: &RuleSubject| {
+        matches!(
+            borril_kernel::evaluate_rules(rules, "read", &args, Some(subject), home.as_deref()),
+            RuleVerdict::Deny(_)
+        )
+    };
+    if denies(subject) {
+        return true;
+    }
+    if let RuleSubject::Path {
+        arg,
+        root,
+        write,
+        ask_outside_root,
+    } = subject
+        && real.strip_prefix(Path::new(root)).is_err()
+    {
+        let lifted = RuleSubject::Path {
+            arg: arg.clone(),
+            root: "/".into(),
+            write: *write,
+            ask_outside_root: *ask_outside_root,
+        };
+        return denies(&lifted);
+    }
+    false
 }
 
 fn names_secret(project: &Project, rules: &[ScopedRule], subject: &RuleSubject, raw: &str) -> bool {
-    let real = project
-        .resolve(raw)
-        .map_or_else(|_| PathBuf::from(raw), |resolved| resolved.real);
+    let real = project.resolve_real(raw);
     is_secret(rules, subject, &real)
 }
 
@@ -695,9 +710,11 @@ impl Plugin for CodingPlugin {
                 let subject = path_subject(&p.root, "path", false, ask_outside);
                 async move {
                     let p = guarded(&p, &cx, "read", subject.clone());
+                    let known = cx.known_secret_values().to_vec();
                     let (result, found) = blocking(move || {
                         let secret = |real: &Path| is_secret(&secrets, &subject, real);
-                        let result = files::read(&p, &args.path, args.offset, args.limit, &secret)?;
+                        let result =
+                            files::read(&p, &args.path, args.offset, args.limit, &secret, &known)?;
                         let found = secret_file(&p, &secrets, &subject, &args.path);
                         Ok((result, found))
                     })
@@ -727,9 +744,10 @@ impl Plugin for CodingPlugin {
                 async move {
                     checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
                     let p = guarded(&p, &cx, "write", subject);
+                    let known = cx.known_secret_values().to_vec();
                     let result = blocking(move || {
                         let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
-                        files::write(&p, &args.path, &args.content, &secret)
+                        files::write(&p, &args.path, &args.content, &secret, &known)
                     })
                     .await?;
                     Ok::<_, ToolError>(result)
@@ -760,9 +778,10 @@ impl Plugin for CodingPlugin {
                         new_string: args.new_string,
                         replace_all: args.replace_all,
                     };
+                    let known = cx.known_secret_values().to_vec();
                     let result = blocking(move || {
                         let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
-                        files::edit(&p, &args.path, &replacement, &secret)
+                        files::edit(&p, &args.path, &replacement, &secret, &known)
                     })
                     .await?;
                     Ok::<_, ToolError>(result)
@@ -788,9 +807,10 @@ impl Plugin for CodingPlugin {
                 async move {
                     checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
                     let p = guarded(&p, &cx, "multi_edit", subject);
+                    let known = cx.known_secret_values().to_vec();
                     let result = blocking(move || {
                         let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
-                        files::multi_edit(&p, &args.path, &args.edits, &secret)
+                        files::multi_edit(&p, &args.path, &args.edits, &secret, &known)
                     })
                     .await?;
                     Ok::<_, ToolError>(result)
