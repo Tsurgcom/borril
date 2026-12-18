@@ -13,6 +13,50 @@ use std::time::Duration;
 
 pub const DEFAULT_PORT_ID: &str = "ask";
 
+/// Parses `provider/model` into a [`ModelRef`], using `default_provider` when no provider is
+/// given.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Validation`] when the provider or model is missing or empty.
+pub fn parse_model_reference(
+    spec: &str,
+    default_provider: Option<&str>,
+    effort: Option<ReasoningEffort>,
+) -> Result<ModelRef, RuntimeError> {
+    if let Some((provider, model)) = spec.split_once('/') {
+        let provider = provider.trim();
+        let model = model.trim();
+        if provider.is_empty() || model.is_empty() {
+            return Err(RuntimeError::Validation(format!(
+                "invalid model '{spec}': both provider and model must be non-empty"
+            )));
+        }
+        return Ok(ModelRef {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            reasoning_effort: effort,
+        });
+    }
+    let Some(provider) = default_provider else {
+        return Err(RuntimeError::Validation(format!(
+            "invalid model '{spec}': expected 'provider/model' (e.g. 'anthropic/claude-sonnet-5')"
+        )));
+    };
+    let provider = provider.trim();
+    let model = spec.trim();
+    if provider.is_empty() || model.is_empty() {
+        return Err(RuntimeError::Validation(format!(
+            "invalid model '{spec}': both provider and model must be non-empty"
+        )));
+    }
+    Ok(ModelRef {
+        provider: provider.to_string(),
+        model: model.to_string(),
+        reasoning_effort: effort,
+    })
+}
+
 type ToolRegistration = Arc<dyn Fn(BorrilRuntime) -> BoxFuture<'static, ()> + Send + Sync>;
 
 #[derive(Clone)]
@@ -366,13 +410,14 @@ impl AgentDef {
     /// ```
     pub fn with_tool<T: Tool>(mut self, tool: T) -> Self {
         let spec = tool_spec_of(&tool);
+        let attributes = crate::typed_tool::ToolAttributes::of_tool(&tool);
         let meta = ToolRegistrationMeta {
             spec: Some(spec.clone()),
-            permission: tool.permission(),
-            speculative_safe: tool.speculative_safe(),
-            runs_in_plan_mode: tool.runs_in_plan_mode(),
-            sends_data: tool.sends_data(),
-            rule_subject: tool.rule_subject(),
+            permission: attributes.permission,
+            speculative_safe: attributes.speculative_safe,
+            runs_in_plan_mode: attributes.runs_in_plan_mode,
+            sends_data: attributes.sends_data,
+            rule_subject: attributes.rule_subject,
         };
         let tool = Arc::new(tool);
         let register: ToolRegistration = Arc::new(move |rt: BorrilRuntime| {
@@ -733,22 +778,9 @@ impl AgentDef {
             RuntimeError::Validation(format!("agent '{}' requires .model(...)", self.id))
         })?;
 
-        let parse_opt_model = |raw: Option<String>| -> Option<ModelRef> {
-            raw.map(|r| {
-                if let Some((p, m)) = r.split_once('/') {
-                    ModelRef {
-                        provider: p.to_string(),
-                        model: m.to_string(),
-                        reasoning_effort: None,
-                    }
-                } else {
-                    ModelRef {
-                        provider: primary_provider.clone(),
-                        model: r,
-                        reasoning_effort: None,
-                    }
-                }
-            })
+        let parse_opt_model = |raw: Option<String>| -> Result<Option<ModelRef>, RuntimeError> {
+            raw.map(|r| parse_model_reference(&r, Some(&primary_provider), None))
+                .transpose()
         };
 
         let mut tools = self.explicit_tool_specs;
@@ -758,16 +790,8 @@ impl AgentDef {
             }
             if let Some(spec) = registered_specs.get(&name) {
                 tools.push(spec.clone());
-            } else if name == "read_artifact" {
-                tools.push(crate::tools::BorrilReadArtifactHandler::tool_spec());
-            } else if name == "recall_vault" {
-                tools.push(crate::tools::BorrilVaultRecallHandler::tool_spec());
-            } else if name == crate::search::WEB_SEARCH_TOOL {
-                tools.push(crate::search::tool_spec());
-            } else if name == crate::plan::PROPOSE_PLAN_TOOL {
-                tools.push(crate::plan::tool_spec());
-            } else if name == crate::ask::ASK_USER_TOOL {
-                tools.push(crate::ask::tool_spec());
+            } else if let Some(spec) = crate::builtins::tool_spec(&name) {
+                tools.push(spec);
             } else {
                 return Err(RuntimeError::Validation(format!(
                     "agent '{}' references unknown tool '{name}' (register it with .tool(...) or pass .tool_spec(...))",
@@ -825,15 +849,13 @@ impl AgentDef {
             self.ports
         };
 
-        let utility = parse_opt_model(self.utility_model);
-        let fallback = parse_opt_model(self.fallback_model);
+        let utility = parse_opt_model(self.utility_model)?;
+        let fallback = parse_opt_model(self.fallback_model)?;
         let mut switchable: Vec<ModelRef> = Vec::new();
-        for model in self
-            .switchable_models
-            .into_iter()
-            .filter_map(|raw| parse_opt_model(Some(raw)))
-        {
-            if !switchable.contains(&model) {
+        for raw in self.switchable_models {
+            if let Some(model) = parse_opt_model(Some(raw))?
+                && !switchable.contains(&model)
+            {
                 switchable.push(model);
             }
         }

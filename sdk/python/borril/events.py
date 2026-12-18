@@ -201,6 +201,13 @@ class ToolResult:
 
     def to_wire(self) -> dict[str, Any]:
         """Returns the result as the daemon expects a tool reply."""
+        if self.is_error or self.status == "error":
+            message = (
+                self.content
+                if isinstance(self.content, str)
+                else json.dumps(self.content)
+            )
+            return {"kind": "error", "message": message}
         out: dict[str, Any] = {"kind": "ok", "content": self.content}
         if self.profile_patch is not None:
             out["profile_patch"] = self.profile_patch

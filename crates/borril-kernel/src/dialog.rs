@@ -23,6 +23,9 @@ pub const PLAN_APPROVAL_KIND: &str = "plan_approval";
 /// The [`PendingInteraction::kind`] of an ordinary tool approval.
 pub const TOOL_APPROVAL_KIND: &str = "tool_approval";
 
+/// The [`PendingInteraction::kind`] of a tool call waiting for the judge.
+pub const JUDGE_INTERACTION_KIND: &str = "judge_tool_call";
+
 /// The question id of the single question an approval dialog asks.
 pub const APPROVAL_QUESTION: &str = "decision";
 /// The option of an approval dialog that runs the call, or approves the plan, once.

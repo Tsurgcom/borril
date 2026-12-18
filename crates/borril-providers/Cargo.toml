@@ -16,4 +16,4 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v4"] }

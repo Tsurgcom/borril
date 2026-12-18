@@ -14,11 +14,8 @@ pub(crate) struct InstructionFile {
 }
 
 pub(crate) fn default_user_file() -> Option<PathBuf> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(config.join("borril").join("AGENTS.md"))
+    borril_runtime::paths::config_dir(|name| std::env::var(name).ok())
+        .map(|config| config.join("AGENTS.md"))
 }
 
 pub(crate) fn instruction_files(root: &Path, user_file: Option<&Path>) -> Vec<InstructionFile> {
@@ -97,7 +94,7 @@ fn display_path(root: &Path, path: &Path) -> String {
     if let Ok(relative) = path.strip_prefix(root) {
         return relative.display().to_string();
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+    if let Some(home) = borril_runtime::paths::home_dir(|name| std::env::var(name).ok())
         && let Ok(relative) = path.strip_prefix(&home)
     {
         return format!("~/{}", relative.display());

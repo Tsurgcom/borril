@@ -6,9 +6,7 @@ use borril_kernel::{
 };
 use serde_json::{Value, json};
 
-/// Name of the built-in tool that presents a plan to a person, who decides whether plan mode
-/// ends. A template lists it by name.
-pub const PROPOSE_PLAN_TOOL: &str = "propose_plan";
+pub use crate::builtins::PROPOSE_PLAN_TOOL;
 
 pub use borril_kernel::PLAN_APPROVAL_KIND;
 

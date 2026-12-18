@@ -151,8 +151,8 @@ new one. Hosts that touch workspace files themselves can hold a [`WorkspaceLease
 `SandboxPlugin::lease_workspace`.
 
 `SandboxPlugin::remove_workspace` deletes one instance's workspace, waiting for calls that
-are using it. The runtime has no instance deletion yet, so nothing calls it automatically;
-hosts that delete a user's data call it themselves.
+are using it. The runtime calls it through `Plugin::on_instance_deleted` when an instance is
+deleted, and hosts that remove data themselves can call it directly.
 
 ### Network per template
 
@@ -161,8 +161,9 @@ variant under another name with `SandboxPlugin::named`, and enable one or the ot
 agent. Variants that share a root share workspaces and leases. With the network on, `bash`
 results are marked untrusted.
 
-`borrild` always registers `sandbox`, which never has the network. Only the operator who
-starts the daemon decides whether agents may have it: with `--sandbox-network` it also
+`borrild` registers `sandbox` by default, which never has the network; `--no-sandbox` or
+`[daemon] sandbox = false` in its config turns it off. Only the operator who starts the
+daemon decides whether agents may have the network: with `--sandbox-network` it also
 registers `sandbox-net`, with the network on. Without the flag, a template that enables
 `sandbox-net` is rejected with an error naming the flag, and no host can register a plugin
 of that name. A Python host that starts its own daemon passes the flag with
@@ -182,29 +183,10 @@ Agent(
 
 ### `borrild` flags
 
-| Flag | Sets |
-| --- | --- |
-| `--sandbox-root DIR` | where workspaces live, `<db>.sandbox` by default |
-| `--sandbox-network` | offer `sandbox-net`; `sandbox` stays offline |
-| `--sandbox-bwrap PATH` | the `bwrap` executable |
-| `--sandbox-cgroup DIR` | a delegated cgroup v2 directory for per-command cgroups |
-| `--sandbox-cpu-secs N` | CPU time per process |
-| `--sandbox-memory-mib N` | memory |
-| `--sandbox-max-procs N` | processes and threads |
-| `--sandbox-max-file-mib N` | largest file |
-| `--sandbox-max-open-files N` | open files per process |
-| `--sandbox-quota-mib N` | workspace quota |
-| `--sandbox-expire-days N` | days unused before a workspace is removed |
-
-`0` turns a sandbox numeric limit off. Python limits must be positive.
-
-| Flag | Sets |
-| --- | --- |
-| `--python-timeout-secs N` | execution time per Python call |
-| `--python-max-code-bytes N` | largest code argument |
-| `--python-max-output-bytes N` | largest printed output or result |
-| `--python-max-recursion N` | deepest Python call stack |
-| `--python-max-concurrency N` | Python calls running at once |
+`borrild --help` lists the `--sandbox-*`, `--python-*` and `--wasm-*` flags; their single
+definition and parsing live in [`launch.rs`](../borrild/src/launch.rs) (usage line and
+`BuiltinPlugins::apply_flag`) and [`lib.rs`](../borrild/src/lib.rs). `0` turns a sandbox
+numeric limit off; Python limits must be positive.
 
 ## Writing a plugin in Rust
 
@@ -367,8 +349,9 @@ instance memory. [`WasmLimits`] bounds each call:
 | Result size, in bytes of JSON | 1 MiB | 1 B to 8 MiB | `--wasm-max-output-bytes N` | `max_output_bytes=` | `max_output_bytes` |
 | Calls of the plugin running at once | 4 | 1 to 256 | `--wasm-max-concurrency N` | `max_concurrency=` | `max_concurrent_calls` |
 
-The flags set the daemon's defaults. `registry.load_wasm_plugin {path, limits}` overrides
-any of them for one plugin, and its reply reports the plugin's `name`, `digest`,
+The flags set the daemon's defaults; `borrild --help` and
+[`launch.rs`](../borrild/src/launch.rs) list them. `registry.load_wasm_plugin {path, limits}`
+overrides any of them for one plugin, and its reply reports the plugin's `name`, `digest`,
 `abi_version`, the `limits` in effect and whether the load `changed` anything:
 
 ```python

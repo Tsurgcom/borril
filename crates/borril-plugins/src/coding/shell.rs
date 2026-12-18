@@ -1,6 +1,8 @@
+use crate::bwrap::{self, ProbeError};
+use crate::output::{self, MAX_PARTIAL_LINE, ProgressMasker, after_newline, progress_chunk, tail};
+use crate::process::kill_group;
 use borril_kernel::{OnSteerPolicy, PendingInteraction};
 use borril_runtime::{NoticeSink, ProgressSink, ToolCx, ToolDetail, ToolError, ToolOutput};
-use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -13,7 +15,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OnceCell, watch};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const JOB_BUFFER_BYTES: usize = 1 << 20;
 const MAX_JOBS: usize = 16;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
@@ -68,27 +69,13 @@ impl OsSandbox {
     /// or can't create the namespaces it needs.
     pub async fn check(&self) -> Result<PathBuf, String> {
         let bwrap = self.found()?;
-        let probe = tokio::process::Command::new(&bwrap)
-            .args(PROBE_ARGS)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output();
-        match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
-            Ok(Ok(out)) if out.status.success() => Ok(bwrap),
-            Ok(Ok(out)) => Err(format!(
-                "bubblewrap could not create a sandbox ({}); it needs unprivileged user \
-                 namespaces",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )),
-            Ok(Err(e)) => Err(format!("bubblewrap could not start: {e}")),
-            Err(_) => Err("bubblewrap did not start in time".into()),
-        }
+        let args: Vec<OsString> = bwrap::PROBE_ARGS.iter().map(OsString::from).collect();
+        let result = bwrap::run_probe(&bwrap, &args, false).await;
+        probe_outcome(bwrap, result)
     }
 
     fn found(&self) -> Result<PathBuf, String> {
-        find_on_path(&self.bwrap).ok_or_else(|| {
+        bwrap::find(&self.bwrap).ok_or_else(|| {
             format!(
                 "bubblewrap was not found at '{}'; install it (apt install bubblewrap, \
                  dnf install bubblewrap or pacman -S bubblewrap)",
@@ -99,51 +86,26 @@ impl OsSandbox {
 
     pub(crate) fn check_blocking(&self) -> Result<PathBuf, String> {
         let bwrap = self.found()?;
-        let mut child = std::process::Command::new(&bwrap)
-            .args(PROBE_ARGS)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("bubblewrap could not start: {e}"))?;
-        let deadline = Instant::now() + PROBE_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(bwrap),
-                Ok(Some(_)) => {
-                    let mut stderr = String::new();
-                    if let Some(mut pipe) = child.stderr.take() {
-                        let _ = pipe.read_to_string(&mut stderr);
-                    }
-                    return Err(format!(
-                        "bubblewrap could not create a sandbox ({}); it needs unprivileged user \
-                         namespaces",
-                        stderr.trim()
-                    ));
-                }
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("bubblewrap did not start in time".into());
-                }
-                Err(e) => return Err(format!("bubblewrap could not start: {e}")),
-            }
-        }
+        let args: Vec<OsString> = bwrap::PROBE_ARGS.iter().map(OsString::from).collect();
+        let result = bwrap::run_probe_blocking(&bwrap, &args);
+        probe_outcome(bwrap, result)
     }
 }
 
-const PROBE_ARGS: [&str; 7] = [
-    "--ro-bind",
-    "/",
-    "/",
-    "--dev",
-    "/dev",
-    "--unshare-pid",
-    "true",
-];
+fn probe_outcome(
+    bwrap: PathBuf,
+    result: Result<bwrap::ProbeOutput, ProbeError>,
+) -> Result<PathBuf, String> {
+    match result {
+        Ok(out) if out.status.success() => Ok(bwrap),
+        Ok(out) => Err(format!(
+            "bubblewrap could not create a sandbox ({}); it needs unprivileged user namespaces",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(ProbeError::Spawn(e)) => Err(format!("bubblewrap could not start: {e}")),
+        Err(ProbeError::TimedOut) => Err("bubblewrap did not start in time".into()),
+    }
+}
 
 const SKIPPED_DIRS: &[&str] = &[
     ".git",
@@ -153,7 +115,6 @@ const SKIPPED_DIRS: &[&str] = &[
     "venv",
     "__pycache__",
 ];
-const MAX_PARTIAL_LINE: usize = 4096;
 const MASK_WALK_DEPTH: usize = 8;
 const MASK_WALK_ENTRIES: usize = 50_000;
 fn scrubbed(name: &OsStr, value: &OsStr) -> bool {
@@ -364,23 +325,6 @@ impl Drop for Shell {
             }
         }
     }
-}
-
-fn kill_group(pgid: i32) {
-    if let Some(pid) = Pid::from_raw(pgid) {
-        let _ = kill_process_group(pid, Signal::KILL);
-    }
-}
-
-fn find_on_path(configured: &Path) -> Option<PathBuf> {
-    if configured.components().count() > 1 || configured.is_absolute() {
-        return configured.is_file().then(|| configured.to_path_buf());
-    }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join(configured))
-            .find(|candidate| candidate.is_file())
-    })
 }
 
 enum Ending {
@@ -887,24 +831,6 @@ fn finish_notice(job: &Job) -> String {
     )
 }
 
-fn after_newline(bytes: &[u8], from: usize) -> usize {
-    bytes[from.min(bytes.len())..]
-        .iter()
-        .position(|b| *b == b'\n')
-        .map_or(from, |at| from + at + 1)
-}
-
-fn tail(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut start = after_newline(text.as_bytes(), text.len() - max);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    format!("[{} earlier bytes not shown]\n{}", start, &text[start..])
-}
-
 async fn relay_progress(pending: Arc<Mutex<Vec<u8>>>, progress: ProgressSink) {
     let mut tick = tokio::time::interval(PROGRESS_EVERY);
     loop {
@@ -926,75 +852,10 @@ async fn relay_progress(pending: Arc<Mutex<Vec<u8>>>, progress: ProgressSink) {
     }
 }
 
-fn progress_chunk(chunk: &[u8]) -> String {
-    let keep = match chunk.len().checked_sub(4096) {
-        Some(cut) if cut > 0 => after_newline(chunk, cut),
-        _ => 0,
-    };
-    String::from_utf8_lossy(&chunk[keep..]).into_owned()
-}
-
-struct ProgressMasker {
-    masker: borril_kernel::LineMasker,
-    partial: Vec<u8>,
-    long_line: bool,
-}
-
-impl ProgressMasker {
-    fn new() -> Self {
-        Self {
-            masker: borril_kernel::LineMasker::text(),
-            partial: Vec::new(),
-            long_line: false,
-        }
-    }
-
-    fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut start = 0;
-        if self.long_line {
-            if let Some(at) = bytes.iter().position(|b| *b == b'\n') {
-                self.long_line = false;
-                out.push(b'\n');
-                start = at + 1;
-            } else {
-                return out;
-            }
-        }
-        self.partial.extend_from_slice(&bytes[start..]);
-        while let Some(at) = self.partial.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.partial.drain(..=at).collect();
-            let text = String::from_utf8_lossy(&line);
-            out.extend_from_slice(self.masker.mask_line(&text).as_bytes());
-        }
-        if self.partial.len() >= MAX_PARTIAL_LINE {
-            let line = std::mem::take(&mut self.partial);
-            let text = String::from_utf8_lossy(&line);
-            let masked = self.masker.mask_line(&text);
-            out.extend_from_slice(masked.as_bytes());
-            self.long_line = true;
-        }
-        out
-    }
-}
-
-fn collect_output(mut reader: impl Read, max: usize, pending: &Mutex<Vec<u8>>) -> (String, usize) {
-    let head_cap = max / 2;
-    let tail_cap = max - head_cap;
-    let mut head: Vec<u8> = Vec::new();
-    let mut tail: VecDeque<u8> = VecDeque::new();
-    let mut total = 0usize;
-    let mut buf = [0u8; 8192];
+fn collect_output(reader: impl Read, max: usize, pending: &Mutex<Vec<u8>>) -> (String, usize) {
     let mut progress = ProgressMasker::new();
-    loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        };
-        total += n;
-        let masked = progress.push(&buf[..n]);
+    output::collect_output(reader, max, true, |bytes| {
+        let masked = progress.push(bytes);
         if !masked.is_empty() {
             let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.extend_from_slice(&masked);
@@ -1003,40 +864,7 @@ fn collect_output(mut reader: impl Read, max: usize, pending: &Mutex<Vec<u8>>) -
                 pending.drain(..excess);
             }
         }
-        let mut chunk = &buf[..n];
-        if head.len() < head_cap {
-            let take = (head_cap - head.len()).min(chunk.len());
-            head.extend_from_slice(&chunk[..take]);
-            chunk = &chunk[take..];
-        }
-        tail.extend(chunk);
-        if tail.len() > tail_cap {
-            let excess = tail.len() - tail_cap;
-            tail.drain(..excess);
-        }
-    }
-    let tail: Vec<u8> = tail.into();
-    if total <= max {
-        head.extend_from_slice(&tail);
-        return (String::from_utf8_lossy(&head).into_owned(), total);
-    }
-    let partial = |len: usize| if len > MAX_PARTIAL_LINE { 0 } else { len };
-    let head_end = head
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(head.len() - partial(head.len()), |at| at + 1);
-    let tail_start = tail
-        .iter()
-        .position(|b| *b == b'\n')
-        .map_or(partial(tail.len()), |at| at + 1);
-    let (head, tail) = (&head[..head_end], &tail[tail_start..]);
-    let text = format!(
-        "{}\n[output truncated: {} of {total} bytes omitted]\n{}",
-        String::from_utf8_lossy(head),
-        total - head.len() - tail.len(),
-        String::from_utf8_lossy(tail)
-    );
-    (text, total)
+    })
 }
 
 #[cfg(test)]

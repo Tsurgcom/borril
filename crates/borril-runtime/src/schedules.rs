@@ -1,8 +1,8 @@
-use crate::actor::now_epoch_ms;
 use crate::context::ActorContext;
 use crate::proactive::is_proactive_schedule;
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
 use crate::store::{BorrilStore, DueSchedule, Schedule, ScheduleCreator, ScheduleKind, StoreError};
+use crate::time::now_epoch_ms;
 use crate::tools::ToolHandler;
 use async_trait::async_trait;
 use borril_kernel::{
@@ -15,12 +15,7 @@ use std::sync::Weak;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-/// Name of the built-in tool an agent uses to schedule a message to itself.
-pub const SCHEDULE_WAKEUP_TOOL: &str = "schedule_wakeup";
-/// Name of the built-in tool an agent uses to list its active schedules.
-pub const LIST_SCHEDULES_TOOL: &str = "list_schedules";
-/// Name of the built-in tool an agent uses to cancel a schedule it created.
-pub const CANCEL_SCHEDULE_TOOL: &str = "cancel_schedule";
+pub use crate::builtins::{CANCEL_SCHEDULE_TOOL, LIST_SCHEDULES_TOOL, SCHEDULE_WAKEUP_TOOL};
 
 /// Latest time a schedule may fire, 9999-12-31T23:59:59.999Z in milliseconds since the epoch.
 pub const MAX_SCHEDULE_TIME_MS: u64 = 253_402_300_799_999;
@@ -53,7 +48,7 @@ pub fn is_scheduled_turn(turn_id: &str) -> bool {
     turn_id.starts_with(SCHEDULED_TURN_PREFIX)
 }
 const SWEEP_PAGE_SIZE: usize = 64;
-const MAX_CONCURRENT_WAKES: usize = 4;
+pub(crate) const MAX_CONCURRENT_WAKES: usize = 4;
 
 /// When a one-off schedule fires: at an absolute time, or after a delay from now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

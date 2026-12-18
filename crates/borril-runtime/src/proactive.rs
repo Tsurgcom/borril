@@ -1,10 +1,11 @@
-use crate::actor::{ActorCommand, now_epoch_ms};
+use crate::actor::ActorCommand;
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
 use crate::store::{
     DueSchedule, ProactiveEventRecord, Schedule, ScheduleCreator, ScheduleKind, StoreError,
-    TraceRecord,
+    TRACE_PROACTIVE_CHECK, TraceRecord,
 };
-use crate::stream::FenceScrubber;
+use crate::stream::{FenceScrubber, collect_provider_stream};
+use crate::time::now_epoch_ms;
 use crate::time::zone_offset_at;
 use borril_kernel::{
     ClockTime, Envelope, HostEvent, InstanceId, PendingInteraction, ProactiveSettings,
@@ -12,10 +13,8 @@ use borril_kernel::{
     TurnOutcome, ZoneOffset,
 };
 use borril_providers::{
-    CacheRetention, ModelProvider, PricingRegistry, ProviderEvent, ProviderRequestOverrides,
-    SessionConfig,
+    CacheRetention, ModelProvider, PricingRegistry, ProviderRequestOverrides, SessionConfig,
 };
-use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -707,7 +706,7 @@ impl RuntimeInner {
             turn_id: check_turn_id.clone(),
             root_turn_id: check_turn_id,
             step_index: 0,
-            event_type: "proactive_check".into(),
+            event_type: TRACE_PROACTIVE_CHECK.into(),
             provider: Some(provider_id),
             model: Some(model),
             tokens_in: usage.input_tokens,
@@ -831,40 +830,24 @@ async fn stream_decision(
         .stream_with_overrides(request, overrides, cancel.clone())
         .await
         .map_err(|e| format!("the model request failed: {e}"))?;
-    let mut scrubber = FenceScrubber::default();
-    let mut text = String::new();
-    let mut usage = TokenUsage::default();
-    let mut called_tools = false;
-    loop {
-        let next = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Ok(None),
-            ev = stream.next() => ev,
-        };
-        match next {
-            None => break,
-            Some(ProviderEvent::TextDelta(chunk)) => text.push_str(&scrubber.push(&chunk)),
-            Some(ProviderEvent::ToolCallReady { .. }) => called_tools = true,
-            Some(ProviderEvent::Completed {
-                stop_reason: StopReason::Length,
-                ..
-            }) => {
-                return Err(format!(
-                    "the decision was cut off at {PROACTIVE_CHECK_MAX_OUTPUT_TOKENS} output tokens"
-                ));
-            }
-            Some(ProviderEvent::Completed { usage: u, .. }) => {
-                usage = u;
-                break;
-            }
-            Some(ProviderEvent::Error(error)) => {
-                return Err(format!("the model request failed: {error}"));
-            }
-            Some(_) => {}
-        }
+    let mut scrubber = FenceScrubber::with_reasoning_tags();
+    let collected = collect_provider_stream(&mut stream, &mut scrubber, &cancel).await;
+    if collected.cancelled {
+        return Ok(None);
     }
-    text.push_str(&scrubber.finish());
-    Ok(Some((text, usage, called_tools)))
+    if let Some(error) = collected.error {
+        return Err(format!("the model request failed: {error}"));
+    }
+    if collected.stop_reason == Some(StopReason::Length) {
+        return Err(format!(
+            "the decision was cut off at {PROACTIVE_CHECK_MAX_OUTPUT_TOKENS} output tokens"
+        ));
+    }
+    Ok(Some((
+        collected.text,
+        collected.usage,
+        collected.tool_call_ready,
+    )))
 }
 
 impl BorrilRuntime {

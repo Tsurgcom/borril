@@ -315,6 +315,29 @@ async fn truncates_large_results() {
 }
 
 #[tokio::test]
+async fn invalid_limits_fail_registration_instead_of_panicking() {
+    let provider = Arc::new(ScriptedProvider::new("mock", vec![]));
+    let result = BorrilRuntime::builder()
+        .provider(provider)
+        .plugin(PythonPlugin::new().limits(PythonLimits {
+            timeout: Duration::from_millis(1),
+            ..PythonLimits::default()
+        }))
+        .agent(
+            AgentDef::new("analyst")
+                .model("mock/demo-1")
+                .plugin("python"),
+        )
+        .build()
+        .await;
+    let err = match result {
+        Ok(_) => panic!("invalid limits must fail registration"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("timeout"), "{err}");
+}
+
+#[tokio::test]
 async fn cancels_running_code() {
     let provider = Arc::new(ScriptedProvider::new(
         "mock",

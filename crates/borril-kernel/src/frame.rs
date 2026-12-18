@@ -135,24 +135,57 @@ pub struct HiddenRanges {
     ranges: Vec<(u64, u64, u64)>,
 }
 
+trait MarkerReplay {
+    fn push_entry(&mut self, entry: FrameEntry);
+    fn rewind_marker(&mut self, marker_seq: u64, from_seq: u64, to_seq: u64);
+    fn redo_marker(&mut self, rewind_seq: u64);
+}
+
+fn apply_marker<T: MarkerReplay>(target: &mut T, entry: FrameEntry) {
+    match &entry.kind {
+        FrameEntryKind::Rewind { from_seq, to_seq } => {
+            target.rewind_marker(entry.seq, *from_seq, *to_seq);
+        }
+        FrameEntryKind::Redo { rewind_seq } => target.redo_marker(*rewind_seq),
+        _ => target.push_entry(entry),
+    }
+}
+
+fn epoch_context_kept(entry: &FrameEntry) -> bool {
+    matches!(entry.kind, FrameEntryKind::EpochContext { .. })
+}
+
+impl MarkerReplay for HiddenRanges {
+    fn push_entry(&mut self, _entry: FrameEntry) {}
+
+    fn rewind_marker(&mut self, marker_seq: u64, from_seq: u64, to_seq: u64) {
+        self.ranges.push((marker_seq, from_seq, to_seq));
+    }
+
+    fn redo_marker(&mut self, rewind_seq: u64) {
+        if self
+            .ranges
+            .last()
+            .is_some_and(|range| range.0 == rewind_seq)
+        {
+            self.ranges.pop();
+        }
+    }
+}
+
 impl HiddenRanges {
     pub fn from_markers<'a>(entries: impl IntoIterator<Item = &'a FrameEntry>) -> Self {
-        let mut markers: Vec<&FrameEntry> = entries
+        let mut markers: Vec<FrameEntry> = entries
             .into_iter()
             .filter(|e| e.kind.is_head_move())
+            .cloned()
             .collect();
         markers.sort_by_key(|e| e.seq);
-        let mut ranges: Vec<(u64, u64, u64)> = Vec::new();
+        let mut ranges = Self::default();
         for marker in markers {
-            match marker.kind {
-                FrameEntryKind::Rewind { from_seq, to_seq } => {
-                    ranges.push((marker.seq, from_seq, to_seq))
-                }
-                FrameEntryKind::Redo { rewind_seq } => ranges.retain(|r| r.0 != rewind_seq),
-                _ => {}
-            }
+            apply_marker(&mut ranges, marker);
         }
-        Self { ranges }
+        ranges
     }
 
     pub fn is_empty(&self) -> bool {
@@ -160,7 +193,7 @@ impl HiddenRanges {
     }
 
     pub fn hides(&self, entry: &FrameEntry) -> bool {
-        entry.kind.is_head_move() || self.hides_seq(entry.seq)
+        entry.kind.is_head_move() || (!epoch_context_kept(entry) && self.hides_seq(entry.seq))
     }
 
     pub fn hides_seq(&self, seq: u64) -> bool {
@@ -228,25 +261,7 @@ impl FrameLog {
             head_moved: false,
         };
         for entry in raw {
-            match entry.kind {
-                FrameEntryKind::Rewind { from_seq, .. } => {
-                    log.hide_suffix(entry.seq, from_seq);
-                }
-                FrameEntryKind::Redo { rewind_seq } => {
-                    if log
-                        .redo_stack
-                        .last()
-                        .is_some_and(|top| top.rewind_seq == rewind_seq)
-                    {
-                        log.restore_top();
-                    }
-                }
-                _ => {
-                    log.redo_stack.clear();
-                    log.head_moved = false;
-                    Arc::make_mut(&mut log.entries).push(entry);
-                }
-            }
+            apply_marker(&mut log, entry);
         }
         log
     }
@@ -284,7 +299,7 @@ impl FrameLog {
         metadata: EntryMetadata,
     ) -> Option<(FrameEntry, Vec<FrameEntry>)> {
         let rewind_seq = self.redo_stack.last()?.rewind_seq;
-        let restored = self.restore_top();
+        let restored = self.restore_redo(rewind_seq)?;
         let seq = self.next_seq;
         self.next_seq += 1;
         let entry = FrameEntry {
@@ -302,7 +317,7 @@ impl FrameLog {
         let (kept, hidden): (Vec<FrameEntry>, Vec<FrameEntry>) = entries
             .split_off(split)
             .into_iter()
-            .partition(|e| matches!(e.kind, FrameEntryKind::EpochContext { .. }));
+            .partition(epoch_context_kept);
         entries.extend(kept);
         if self
             .usage_anchor
@@ -317,6 +332,14 @@ impl FrameLog {
         });
         self.head_moved = true;
         hidden
+    }
+
+    fn restore_redo(&mut self, rewind_seq: u64) -> Option<Vec<FrameEntry>> {
+        let top = self.redo_stack.last()?;
+        if top.rewind_seq != rewind_seq {
+            return None;
+        }
+        Some(self.restore_top())
     }
 
     fn restore_top(&mut self) -> Vec<FrameEntry> {
@@ -407,10 +430,6 @@ impl FrameLog {
         self.usage_anchor = None;
     }
 
-    pub fn record_provider_usage(&mut self, usage: &TokenUsage) {
-        self.record_provider_usage_since(usage, 0, None);
-    }
-
     pub fn record_provider_usage_since(
         &mut self,
         usage: &TokenUsage,
@@ -440,18 +459,6 @@ impl FrameLog {
             anchor_seq: self.last_seq(),
             calibrated_ratio: ratio,
         });
-    }
-
-    pub fn estimated_tokens(&self) -> u32 {
-        self.estimated_tokens_since(0, None)
-    }
-
-    pub fn estimated_tokens_since(
-        &self,
-        checkpoint_seq: u64,
-        compaction_summary: Option<&str>,
-    ) -> u32 {
-        self.estimated_tokens_with_overhead(checkpoint_seq, compaction_summary, 0)
     }
 
     pub fn estimated_tokens_with_overhead(
@@ -495,6 +502,22 @@ impl FrameLog {
             .map(|s| (s.len() as u32).div_ceil(4).saturating_add(4))
             .unwrap_or(0);
         entries_tokens.saturating_add(summary_tokens)
+    }
+}
+
+impl MarkerReplay for FrameLog {
+    fn push_entry(&mut self, entry: FrameEntry) {
+        self.redo_stack.clear();
+        self.head_moved = false;
+        Arc::make_mut(&mut self.entries).push(entry);
+    }
+
+    fn rewind_marker(&mut self, marker_seq: u64, from_seq: u64, _to_seq: u64) {
+        self.hide_suffix(marker_seq, from_seq);
+    }
+
+    fn redo_marker(&mut self, rewind_seq: u64) {
+        self.restore_redo(rewind_seq);
     }
 }
 
@@ -796,12 +819,28 @@ pub fn compute_host_truth_diff(baseline: &Value, current: &Value) -> Option<Valu
 
 const TURN_ABORTED_NOTICE: &str = "The previous turn was interrupted on purpose. If any tools or commands were aborted, they may have partially executed.";
 
-/// Tags Borril wraps model-facing text in. Text placed inside one never contains them.
-pub const WRAPPER_TAGS: [&str; 4] = [
+/// Tags Borril wraps model-facing text or data in. Text placed inside one never contains them.
+pub const WRAPPER_TAGS: [&str; 20] = [
     "app_instructions",
+    "available_skills",
     "compaction_summary",
+    "core_profile",
+    "deferred_tools",
+    "developer_guidance",
+    "environment",
+    "host_truth_baseline",
+    "parent_agent_requests",
+    "pinned_skills",
+    "plugin",
+    "port_output_schema",
+    "project_instructions",
+    "recalled_memory",
+    "session_context",
+    "skill",
     "system_notice",
+    "tool_call",
     "untrusted_data",
+    "user_requests",
 ];
 
 const STEER_NOTICE: &str = include_str!("../prompts/steer_notice.md");
@@ -910,9 +949,9 @@ const RECALL_OPEN: &str = "<recalled_memory>";
 const RECALL_CLOSE: &str = "</recalled_memory>";
 
 fn render_recalled_fragments(fragments: &[ContextFragment]) -> Option<String> {
-    let body: Vec<&str> = fragments
+    let body: Vec<String> = fragments
         .iter()
-        .map(|f| f.text.trim())
+        .map(|f| neutralise_wrapper_tags(f.text.trim()))
         .filter(|t| !t.is_empty())
         .collect();
     if body.is_empty() {

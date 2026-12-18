@@ -1,5 +1,8 @@
 //! One-off web searches run by a provider's own search tool.
 
+use crate::http_common::{
+    AnthropicUsageFields, OpenAiUsageFields, json_u32, send_post_json_checked,
+};
 use borril_kernel::TokenUsage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -52,17 +55,7 @@ pub(crate) async fn post_json(
     body: &Value,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Value, crate::ProviderError> {
-    let resp = crate::http_common::send_post_json(client, url, headers, body, cancel).await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let err_body = crate::http_common::read_error_body(resp, cancel).await?;
-        return Err(crate::http_common::classify_http_error(
-            status,
-            &resp_headers,
-            &err_body,
-        ));
-    }
+    let resp = send_post_json_checked(client, url, headers, body, cancel).await?;
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(crate::ProviderError::TransientNetwork {
@@ -143,13 +136,6 @@ fn push_source(
     });
 }
 
-fn u32_at(value: &Value, pointer: &str) -> u32 {
-    value
-        .pointer(pointer)
-        .and_then(Value::as_u64)
-        .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
-}
-
 pub(crate) fn parse_anthropic(body: &Value) -> NativeSearchResponse {
     let mut out = NativeSearchResponse::default();
     let mut errors = Vec::new();
@@ -189,14 +175,8 @@ pub(crate) fn parse_anthropic(body: &Value) -> NativeSearchResponse {
     if out.answer.trim().is_empty() && !errors.is_empty() {
         out.answer = format!("The search failed: {}", errors.join(", "));
     }
-    out.usage = TokenUsage {
-        input_tokens: u32_at(body, "/usage/input_tokens"),
-        cached_read_tokens: u32_at(body, "/usage/cache_read_input_tokens"),
-        cache_write_tokens: u32_at(body, "/usage/cache_creation_input_tokens"),
-        output_tokens: u32_at(body, "/usage/output_tokens"),
-        reasoning_tokens: 0,
-    };
-    out.searches = u32_at(body, "/usage/server_tool_use/web_search_requests");
+    out.usage = AnthropicUsageFields::from_json(&body["usage"]).total_input_usage();
+    out.searches = json_u32(body, "/usage/server_tool_use/web_search_requests");
     out
 }
 
@@ -242,14 +222,7 @@ pub(crate) fn parse_openai(body: &Value) -> NativeSearchResponse {
     for (url, title) in found {
         push_source(&mut out.sources, &url, title.as_deref(), None);
     }
-    let cached = u32_at(body, "/usage/input_tokens_details/cached_tokens");
-    out.usage = TokenUsage {
-        input_tokens: u32_at(body, "/usage/input_tokens").saturating_sub(cached),
-        cached_read_tokens: cached,
-        cache_write_tokens: 0,
-        output_tokens: u32_at(body, "/usage/output_tokens"),
-        reasoning_tokens: u32_at(body, "/usage/output_tokens_details/reasoning_tokens"),
-    };
+    out.usage = OpenAiUsageFields::from_responses_usage(&body["usage"]).total_input_usage();
     out
 }
 
@@ -300,6 +273,37 @@ mod tests {
     }
 
     #[test]
+    fn search_usage_uses_total_input_with_cache_and_reasoning_tokens() {
+        let anthropic = parse_anthropic(&json!({
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {
+                "input_tokens": 100,
+                "cache_read_input_tokens": 10,
+                "cache_creation_input_tokens": 5,
+                "output_tokens": 20,
+                "output_tokens_details": {"thinking_tokens": 7}
+            }
+        }));
+        assert_eq!(anthropic.usage.input_tokens, 115);
+        assert_eq!(anthropic.usage.cached_read_tokens, 10);
+        assert_eq!(anthropic.usage.cache_write_tokens, 5);
+        assert_eq!(anthropic.usage.reasoning_tokens, 7);
+
+        let openai = parse_openai(&json!({
+            "output": [],
+            "usage": {
+                "input_tokens": 50,
+                "output_tokens": 10,
+                "input_tokens_details": {"cached_tokens": 5},
+                "output_tokens_details": {"reasoning_tokens": 3}
+            }
+        }));
+        assert_eq!(openai.usage.input_tokens, 50);
+        assert_eq!(openai.usage.cached_read_tokens, 5);
+        assert_eq!(openai.usage.reasoning_tokens, 3);
+    }
+
+    #[test]
     fn openai_search_round_trip() {
         let body = openai_body(&request());
         assert_eq!(body["tools"][0]["type"], "web_search");
@@ -323,6 +327,7 @@ mod tests {
         assert_eq!(parsed.sources[0].url, "https://blog.rust-lang.org/a");
         assert_eq!(parsed.sources[1].url, "https://rust-lang.org/b");
         assert_eq!(parsed.searches, 1);
-        assert_eq!(parsed.usage.input_tokens, 45);
+        assert_eq!(parsed.usage.input_tokens, 50);
+        assert_eq!(parsed.usage.cached_read_tokens, 5);
     }
 }

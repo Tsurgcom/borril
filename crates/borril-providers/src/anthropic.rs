@@ -1,11 +1,14 @@
-use crate::catalog::{ModelCatalog, ModelInfo};
+use crate::catalog::{
+    DEFAULT_ANTHROPIC_API_VERSION, DEFAULT_ANTHROPIC_BASE_URL, ModelCatalog, ModelInfo,
+};
 use crate::http_common::{
-    HttpTransportConfig, MAX_IMAGE_BYTES, PreparedImage, SseDialectHandler, StreamControl,
-    build_auth_header_value, classify_http_error, classify_stream_error, drive_sse_stream,
-    format_value_text, insert_header_pairs, is_system_notice, prepare_image_block,
-    prepare_strict_json_schema, read_error_body, redact_headers, redact_secret,
-    render_compaction_summary, render_fragment_text, render_layer1_system, render_layer2_epoch,
-    send_post_json, strip_data_url_base64, truncated_tool_args, try_build_http_client,
+    AnthropicUsageFields, HttpTransportConfig, MAX_IMAGE_BYTES, PreparedImage, RedactedHeaders,
+    RedactedSecret, SseDialectHandler, StreamControl, build_auth_header_value,
+    build_http_client_or_default, build_sse_headers, classify_stream_error, drive_sse_stream,
+    endpoint_url, env_non_empty, format_value_text, is_system_notice, prepare_image_block,
+    prepare_strict_json_schema, render_compaction_summary, render_fragment_text,
+    render_layer1_system, render_layer2_epoch, required_env_non_empty, send_post_json_checked,
+    strip_data_url_base64, truncated_tool_args,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -17,7 +20,7 @@ use borril_kernel::{
     FragmentRole, ProjectedBlock, ProjectedRequest, ProjectedRole, ReasoningBlock, ReasoningEffort,
     StopReason, TokenUsage,
 };
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt;
@@ -41,10 +44,10 @@ impl fmt::Debug for AnthropicConfig {
         f.debug_struct("AnthropicConfig")
             .field("id", &self.id)
             .field("base_url", &self.base_url)
-            .field("api_key", &redact_secret(&self.api_key))
+            .field("api_key", &RedactedSecret(&self.api_key))
             .field("api_version", &self.api_version)
             .field("max_tokens", &self.max_tokens)
-            .field("extra_headers", &redact_headers(&self.extra_headers))
+            .field("extra_headers", &RedactedHeaders(&self.extra_headers))
             .field("transport", &self.transport)
             .field("strict_tools", &self.strict_tools)
             .field("eager_input_streaming", &self.eager_input_streaming)
@@ -60,16 +63,21 @@ impl AnthropicConfig {
             .map(|p| {
                 let ver = p
                     .option_str("api_version")
-                    .unwrap_or("2026-10-21")
+                    .unwrap_or(DEFAULT_ANTHROPIC_API_VERSION)
                     .to_string();
                 let url = if p.base_url.is_empty() {
-                    "https://api.anthropic.com".to_string()
+                    DEFAULT_ANTHROPIC_BASE_URL.to_string()
                 } else {
                     p.base_url
                 };
                 (url, ver)
             })
-            .unwrap_or_else(|| ("https://api.anthropic.com".into(), "2026-10-21".into()));
+            .unwrap_or_else(|| {
+                (
+                    DEFAULT_ANTHROPIC_BASE_URL.into(),
+                    DEFAULT_ANTHROPIC_API_VERSION.into(),
+                )
+            });
 
         Self {
             id: "anthropic".into(),
@@ -85,19 +93,10 @@ impl AnthropicConfig {
     }
 
     pub fn from_env() -> Result<Self, ProviderError> {
-        let key = std::env::var("ANTHROPIC_API_KEY")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ProviderError::AuthFatal {
-                detail: "ANTHROPIC_API_KEY environment variable is not set".into(),
-            })?;
+        let key = required_env_non_empty("ANTHROPIC_API_KEY")?;
         let mut cfg = Self::new(key);
-        if let Ok(url) = std::env::var("ANTHROPIC_BASE_URL") {
-            let trimmed = url.trim();
-            if !trimmed.is_empty() {
-                cfg.base_url = trimmed.to_string();
-            }
+        if let Some(url) = env_non_empty("ANTHROPIC_BASE_URL") {
+            cfg.base_url = url;
         }
         Ok(cfg)
     }
@@ -115,8 +114,7 @@ impl AnthropicMessagesProvider {
     }
 
     pub fn with_catalog(config: AnthropicConfig, catalog: ModelCatalog) -> Self {
-        let client =
-            try_build_http_client(&config.transport).unwrap_or_else(|_| reqwest::Client::new());
+        let client = build_http_client_or_default(&config.transport);
         Self {
             config,
             client,
@@ -178,7 +176,7 @@ impl ModelProvider for AnthropicMessagesProvider {
         };
         let mut headers = session.build_headers(&ProviderRequestOverrides::default())?;
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        let url = format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'));
+        let url = endpoint_url(&self.config.base_url, "/v1/messages");
         let body = crate::search::anthropic_body(&request);
         let reply = crate::search::post_json(&self.client, &url, &headers, &body, &cancel).await?;
         Ok(crate::search::parse_anthropic(&reply))
@@ -209,21 +207,21 @@ impl AnthropicSession {
         &self,
         overrides: &ProviderRequestOverrides,
     ) -> Result<HeaderMap, ProviderError> {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        let mut provider_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
         if let Some(v) = build_auth_header_value(&self.config.api_key, "")? {
-            headers.insert(HeaderName::from_static("x-api-key"), v);
+            provider_headers.push((HeaderName::from_static("x-api-key"), v));
         }
         let ver = self.config.api_version.trim();
         if !ver.is_empty()
             && let Ok(v) = HeaderValue::from_str(ver)
         {
-            headers.insert(HeaderName::from_static("anthropic-version"), v);
+            provider_headers.push((HeaderName::from_static("anthropic-version"), v));
         }
-        insert_header_pairs(&mut headers, &self.config.extra_headers);
-        insert_header_pairs(&mut headers, &overrides.extra_headers);
-        Ok(headers)
+        Ok(build_sse_headers(
+            &provider_headers,
+            &self.config.extra_headers,
+            &overrides.extra_headers,
+        ))
     }
 
     fn build_body(
@@ -277,16 +275,9 @@ impl ProviderSession for AnthropicSession {
     ) -> Result<ProviderEventStream, ProviderError> {
         let headers = self.build_headers(&overrides)?;
         let body = self.build_body(&request, &overrides);
-        let url = format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'));
+        let url = endpoint_url(&self.config.base_url, "/v1/messages");
 
-        let resp = send_post_json(&self.client, &url, &headers, &body, &cancel).await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let resp_headers = resp.headers().clone();
-            let err_body = read_error_body(resp, &cancel).await?;
-            return Err(classify_http_error(status, &resp_headers, &err_body));
-        }
+        let resp = send_post_json_checked(&self.client, &url, &headers, &body, &cancel).await?;
 
         Ok(drive_sse_stream(
             resp,
@@ -864,41 +855,35 @@ impl Default for AnthropicStreamHandler {
 
 impl AnthropicStreamHandler {
     fn recompute_total_input(&mut self) {
-        self.usage.input_tokens = self
-            .uncached_input
-            .saturating_add(self.usage.cached_read_tokens)
-            .saturating_add(self.usage.cache_write_tokens);
+        self.usage.input_tokens = AnthropicUsageFields::streaming_total_input(
+            self.uncached_input,
+            self.usage.cached_read_tokens,
+            self.usage.cache_write_tokens,
+        );
     }
 
     fn merge_usage_object(&mut self, u: &Value) -> bool {
-        let mut changed = false;
-        if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
-            self.uncached_input = v as u32;
-            changed = true;
+        let fields = AnthropicUsageFields::from_json(u);
+        if !fields.has_any() {
+            return false;
         }
-        if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
-            self.usage.cached_read_tokens = v as u32;
-            changed = true;
+        if let Some(v) = fields.input_tokens {
+            self.uncached_input = v;
         }
-        if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
-            self.usage.cache_write_tokens = v as u32;
-            changed = true;
+        if let Some(v) = fields.cached_read_tokens {
+            self.usage.cached_read_tokens = v;
         }
-        if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
-            self.usage.output_tokens = v as u32;
-            changed = true;
+        if let Some(v) = fields.cache_write_tokens {
+            self.usage.cache_write_tokens = v;
         }
-        if let Some(v) = u
-            .pointer("/output_tokens_details/thinking_tokens")
-            .and_then(Value::as_u64)
-        {
-            self.usage.reasoning_tokens = v as u32;
-            changed = true;
+        if let Some(v) = fields.output_tokens {
+            self.usage.output_tokens = v;
         }
-        if changed {
-            self.recompute_total_input();
+        if let Some(v) = fields.reasoning_tokens {
+            self.usage.reasoning_tokens = v;
         }
-        changed
+        self.recompute_total_input();
+        true
     }
 }
 

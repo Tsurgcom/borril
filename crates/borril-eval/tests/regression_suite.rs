@@ -3260,7 +3260,7 @@ async fn ci_full_regression_suite_100_percent_gate() {
     assert!(md.contains("pos_basic_completion"));
     assert!(md.contains("pos_turn_aborted_fragment_projected"));
 
-    let json_report = suite.to_json();
+    let json_report = suite.to_json().unwrap();
     assert_eq!(json_report["total"], 34);
     assert_eq!(json_report["passed"], 34);
     assert_eq!(json_report["failed"], 0);
@@ -3424,7 +3424,7 @@ async fn meta_gate_records_failures_without_panicking_and_reports_n_of_m() {
     let md = suite.to_markdown_table();
     assert!(md.contains("1/2 passed (50.0%)"));
     assert!(md.contains("| `case_bad` | FAIL |"));
-    let json = suite.to_json();
+    let json = suite.to_json().unwrap();
     assert_eq!(json["total"], 2);
     assert_eq!(json["passed"], 1);
     assert_eq!(json["failed"], 1);
@@ -3714,7 +3714,7 @@ fn meta_pass_pow_k_reporting_for_repeated_runs() {
         md.contains("pass^3` = 50.0%"),
         "markdown missing pass^3: {md}"
     );
-    let json = suite.to_json();
+    let json = suite.to_json().unwrap();
     assert_eq!(json["max_trials_per_case"], 3);
     assert!((json["pass_pow_k"].as_f64().unwrap() - 0.5).abs() < 1e-9);
 }

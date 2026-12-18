@@ -6,13 +6,23 @@ import os
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence, TextIO
+from typing import (
+    Any,
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Mapping,
+    Optional,
+    Sequence,
+    TextIO,
+    TypeVar,
+    overload,
+)
 
 from .client import (
     BorrilClient,
     ProactiveCallback,
     ReplyCallback,
-    _StreamClosed,
     _SubscriberSlot,
 )
 from .commands import Command, CommandInfo, CommandResult
@@ -26,7 +36,15 @@ from .events import (
     parse_wire_event,
 )
 from .limits import Limit, MoneyLimit, Profile
-from .plugins import McpServer, Plugin, PluginSource, WasmPlugin, resolve_plugins
+from .plugins import (
+    McpServer,
+    Plugin,
+    PluginSource,
+    WasmPlugin,
+    plugin_name,
+    reload_entries,
+    resolve_plugins,
+)
 from .prompts import PromptChoice, prompt_to_wire
 from .sandbox import Sandbox
 from .schedules import Interval, Schedule
@@ -133,6 +151,7 @@ class TurnStream:
         self._resume_decision = resume_decision
 
         self._slot: Optional[_SubscriberSlot] = None
+        self._events: Optional[AsyncGenerator[BorrilEvent, None]] = None
         self._started = False
         self._closed = False
         self._terminal_seen = False
@@ -156,7 +175,9 @@ class TurnStream:
         self._started = True
         self._loop = asyncio.get_running_loop()
         slot = _SubscriberSlot(
-            queue=asyncio.Queue(maxsize=self._client.stream_queue_size)
+            queue=asyncio.Queue(maxsize=self._client.stream_queue_size),
+            subscribe_deltas=self._subscribe_deltas,
+            until_terminal=True,
         )
         self._slot = slot
         self._client._subscribe_slot(self._instance_id, slot)
@@ -188,7 +209,7 @@ class TurnStream:
                     self.command = res["command"]
                     self._terminal_seen = True
                     self._closed = True
-                    self._cleanup_slot()
+                    await self._cleanup_slot()
                     return
                 self.turn_id = str(res.get("turn_id") or "") or None
             elif self._edit_turn_id is not None:
@@ -217,14 +238,24 @@ class TurnStream:
                 )
             slot.turn_id = self.turn_id
         except BaseException:
-            self._cleanup_slot()
+            await self._cleanup_slot()
             self._closed = True
             raise
 
-    def _cleanup_slot(self) -> None:
-        if self._slot is not None:
-            self._client._unsubscribe_slot(self._instance_id, self._slot)
-            self._slot = None
+    async def _cleanup_slot(self) -> None:
+        slot = self._slot
+        self._slot = None
+        if slot is not None:
+            await self._client._teardown_slot(self._instance_id, slot)
+
+    async def _close_events(self) -> None:
+        events = self._events
+        self._events = None
+        if events is not None:
+            try:
+                await events.aclose()
+            except Exception:
+                pass
 
     async def steer(self, content: str) -> dict[str, Any]:
         """Adds a message to the running turn of this stream.
@@ -261,12 +292,12 @@ class TurnStream:
         if self._closed:
             return
         self._closed = True
-        self._cleanup_slot()
+        await self._cleanup_slot()
+        await self._close_events()
         if self._started and not self._terminal_seen and not self._cancelled:
             await self.cancel()
 
     def __del__(self) -> None:
-
         if (
             self._started
             and not self._terminal_seen
@@ -274,17 +305,26 @@ class TurnStream:
             and not self._closed
         ):
             self._closed = True
-            self._cleanup_slot()
             self._cancelled = True
+            slot = self._slot
+            self._slot = None
             loop = self._loop
+            client = self._client
+            if slot is not None:
+                client._unsubscribe_slot(self._instance_id, slot)
             if (
                 loop is not None
                 and not loop.is_closed()
-                and self._client._writer is not None
-                and not self._client._closing
+                and client._writer is not None
+                and not client._closing
             ):
+                if slot is not None:
+                    try:
+                        loop.create_task(client._teardown_slot(self._instance_id, slot))
+                    except RuntimeError:
+                        pass
                 try:
-                    loop.create_task(self._client.cancel(self._instance_id))
+                    loop.create_task(client.cancel(self._instance_id))
                 except RuntimeError:
                     pass
 
@@ -294,41 +334,44 @@ class TurnStream:
         await self._ensure_started()
         assert self._slot is not None
         try:
-            while True:
-                item = await self._client._next_stream_item(
-                    self._slot.queue, self._instance_id, self._idle_timeout
+            events = self._events
+            if events is None:
+                events = self._client._consume_stream(
+                    self._slot,
+                    self._instance_id,
+                    idle_timeout=self._idle_timeout,
+                    close_message="connection closed before turn completed",
                 )
-                if isinstance(item, _StreamClosed):
-                    self._cleanup_slot()
-                    self._closed = True
-                    if item.error is not None:
-                        raise item.error
-                    raise ConnectionError("connection closed before turn completed")
-                assert isinstance(item, BorrilEvent)
-                if self.turn_id and item.turn_id and item.turn_id != self.turn_id:
-                    continue
-                if item.type == "tool.started" and not isinstance(
-                    item.data.get("args"), dict
-                ):
-                    await self._client._wait_for_tool_args(
-                        str(item.data.get("call_id", "")),
-                        str(item.data.get("tool_name", "")),
-                    )
-                ev = parse_wire_event(
-                    item.type,
-                    item.instance_id,
-                    item.turn_id,
-                    item.data,
-                    tool_args_by_call=self._client._tool_args_cache,
-                    tool_results_by_call=self._client._tool_results_cache,
+                self._events = events
+            try:
+                item = await events.__anext__()
+            except StopAsyncIteration:
+                self._terminal_seen = True
+                await self._cleanup_slot()
+                self._closed = True
+                raise
+            if item.type == "tool.started" and not isinstance(
+                item.data.get("args"), dict
+            ):
+                await self._client._wait_for_tool_args(
+                    str(item.data.get("call_id", "")),
+                    str(item.data.get("tool_name", "")),
                 )
-                if item.is_terminal:
-                    self._terminal_seen = True
-                    self._cleanup_slot()
-                    self._closed = True
-                return ev
+            ev = parse_wire_event(
+                item.type,
+                item.instance_id,
+                item.turn_id,
+                item.data,
+                tool_args_by_call=self._client._tool_args_cache,
+                tool_results_by_call=self._client._tool_results_cache,
+            )
+            if item.is_terminal:
+                self._terminal_seen = True
+                await self._cleanup_slot()
+                self._closed = True
+                await self._close_events()
+            return ev
         except asyncio.CancelledError:
-            self._cleanup_slot()
             self._closed = True
             if not self._terminal_seen and not self._cancelled:
                 self._cancelled = True
@@ -339,6 +382,11 @@ class TurnStream:
                         )
                     except RuntimeError:
                         pass
+            await self._cleanup_slot()
+            raise
+        except BaseException:
+            await self._cleanup_slot()
+            self._closed = True
             raise
 
 
@@ -1474,23 +1522,21 @@ class Session:
         return target
 
 
+_Entry = TypeVar("_Entry")
+
+
+@overload
+def _source_list(entries: Sequence[_Entry]) -> list[_Entry]: ...
+
+
+@overload
+def _source_list(entries: _Entry) -> list[_Entry]: ...
+
+
 def _source_list(entries: Any) -> list[Any]:
     if isinstance(entries, (str, os.PathLike, Skill, Plugin, WasmPlugin)):
         return [entries]
     return list(entries)
-
-
-def _reread(entries: list[Any]) -> list[Any]:
-    out: list[Any] = []
-    for entry in entries:
-        path = getattr(entry, "_path", None)
-        if isinstance(entry, Skill) and path is not None:
-            out.append(Skill.from_path(path))
-        elif isinstance(entry, Plugin) and path is not None:
-            out.append(Plugin.from_path(path))
-        else:
-            out.append(entry)
-    return out
 
 
 class Agent:
@@ -1697,7 +1743,7 @@ class Agent:
             wrap_up_allowance_usd: Dollars the root agent may spend to wrap up
                 once the turn reaches `max_turn_spend_usd`; no call ever passes
                 the limit plus this allowance. 0 stops strictly at the limit.
-                `None` leaves it to the profile: $2 in development, $0.50 in
+                `None` leaves it to the profile: $10 in development, $2.50 in
                 production.
             wrap_up_steps: Extra model calls the agent may use to wrap up once the
                 turn reaches `max_steps_per_turn`. `None` leaves it to the
@@ -1952,20 +1998,24 @@ class Agent:
         """
         self._attach_callbacks(self.template_id)
         self.skills, self.pinned_skills = resolve_skills(
-            _reread(self._skill_sources), _reread(self._pinned_skill_sources)
+            reload_entries(self._skill_sources),
+            reload_entries(self._pinned_skill_sources),
         )
-        self.plugins = resolve_plugins(_reread(self._plugin_sources))
-        for prov in self._providers:
-            self.client.add_provider(prov)
-        for t in self._host_tools():
-            self.client.add_tool(t)
-        for sk in [*self.skills, *self.pinned_skills]:
-            self.client.add_skill(sk)
+        self.plugins = resolve_plugins(reload_entries(self._plugin_sources))
+        host_tools = self._host_tools()
+        all_skills = [*self.skills, *self.pinned_skills]
         host_plugins = [p for p in self.plugins if isinstance(p, Plugin)]
-        for plugin in host_plugins:
-            self.client.add_plugin(plugin)
+        wasm_plugins = [p for p in self.plugins if isinstance(p, WasmPlugin)]
         mcp_servers = [p for p in self.plugins if isinstance(p, McpServer)]
         if self._owns_client:
+            for prov in self._providers:
+                self.client.add_provider(prov)
+            for t in host_tools:
+                self.client.add_tool(t)
+            for sk in all_skills:
+                self.client.add_skill(sk)
+            for plugin in host_plugins:
+                self.client.add_plugin(plugin)
             for server in mcp_servers:
                 self.client.add_mcp_server(server)
 
@@ -1973,19 +2023,15 @@ class Agent:
             if self._owns_client:
                 await self.client.connect()
             else:
-                for prov in self._providers:
-                    await self.client.register_provider(prov)
-                for t in self._host_tools():
-                    await self.client.register_tool(t)
-                for sk in [*self.skills, *self.pinned_skills]:
-                    await self.client.register_skill(sk)
-                for plugin in host_plugins:
-                    await self.client.register_plugin(plugin)
-                for server in mcp_servers:
-                    await self.client.register_mcp_server(server)
-            for entry in self.plugins:
-                if isinstance(entry, WasmPlugin):
-                    await self.client.load_wasm_plugin(entry)
+                await self.client._register_definitions(
+                    providers=self._providers,
+                    skills=all_skills,
+                    tools=host_tools,
+                    plugins=host_plugins,
+                    mcp_servers=mcp_servers,
+                )
+            for wasm in wasm_plugins:
+                await self.client.load_wasm_plugin(wasm)
 
             await self._upsert_template(self.template_id, self.model)
         except BaseException:
@@ -2040,14 +2086,7 @@ class Agent:
             max_context_tokens=self.max_context_tokens,
             idle_evict_ms=self.idle_evict_ms,
             time=self.time,
-            plugins=[
-                p
-                if isinstance(p, str)
-                else p.plugin_name
-                if isinstance(p, McpServer)
-                else p.name
-                for p in self.plugins
-            ],
+            plugins=[plugin_name(p) for p in self.plugins],
             subagents=self.subagents,
             manage_subagents=self.manage_subagents,
             commands=self.commands,

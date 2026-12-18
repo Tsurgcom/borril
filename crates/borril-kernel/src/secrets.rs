@@ -1009,6 +1009,19 @@ fn pem_prefix(before: &str) -> bool {
     last == '=' || last == ':'
 }
 
+fn file_mask_mode(name: &str, secret: bool) -> Option<MaskMode> {
+    let normalized = name.replace('\\', "/");
+    let base = normalized.rsplit('/').next().unwrap_or(&normalized);
+    let lower = base.to_ascii_lowercase();
+    if secret || lower.starts_with(".env") || lower.ends_with(".env") {
+        Some(MaskMode::SecretFile)
+    } else if config_file(name) {
+        Some(MaskMode::ConfigFile)
+    } else {
+        None
+    }
+}
+
 fn mask_lines(text: &str, mode: MaskMode) -> String {
     LineMasker::new(mode).mask_str(text)
 }
@@ -1035,15 +1048,7 @@ impl LineMasker {
     /// a secret file when `secret` is true or the name is a `.env` file, a configuration file
     /// when [`config_file`] recognises it, and ordinary text otherwise.
     pub fn for_file(name: &str, secret: bool) -> Self {
-        let base = name.rsplit('/').next().unwrap_or(name);
-        let lower = base.to_ascii_lowercase();
-        if secret || lower.starts_with(".env") || lower.ends_with(".env") {
-            Self::secret_file()
-        } else if config_file(name) {
-            Self::config_file()
-        } else {
-            Self::text()
-        }
+        Self::new(file_mask_mode(name, secret).unwrap_or(MaskMode::Text))
     }
 
     /// Returns a masker that masks text as [`mask_text`] does.
@@ -1070,7 +1075,28 @@ impl LineMasker {
             Some(body) => (body, "\n"),
             None => (line, ""),
         };
-        let masked = if self.in_key {
+        let mut out = self.mask_body_line(body);
+        out.push_str(newline);
+        out
+    }
+
+    /// Masks `text` as [`mask_file`] would from this masker's current state, keeping multi-line
+    /// private key state for subsequent calls.
+    pub fn mask_str(&mut self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let (body, newline) = match line.strip_suffix('\n') {
+                Some(body) => (body, "\n"),
+                None => (line, ""),
+            };
+            out.push_str(&self.mask_body_line(body));
+            out.push_str(newline);
+        }
+        out
+    }
+
+    fn mask_body_line(&mut self, body: &str) -> String {
+        if self.in_key {
             if body.contains("-----END ") {
                 self.in_key = false;
                 body.to_string()
@@ -1095,59 +1121,7 @@ impl LineMasker {
             }
         } else {
             mask_body(body, self.mode, &mut self.config)
-        };
-        let mut out = masked;
-        out.push_str(newline);
-        out
-    }
-
-    /// Masks `text` as [`mask_file`] would from this masker's current state, keeping multi-line
-    /// private key state for subsequent calls.
-    pub fn mask_str(&mut self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        for line in text.split_inclusive('\n') {
-            let (body, newline) = match line.strip_suffix('\n') {
-                Some(body) => (body, "\n"),
-                None => (line, ""),
-            };
-            if self.in_key {
-                if body.contains("-----END ") {
-                    self.in_key = false;
-                    out.push_str(line);
-                }
-                continue;
-            }
-            if let Some((begin, marker_end)) = pem_begin(body) {
-                let rest = &body[marker_end..];
-                if let Some(end) = rest.find("-----END ") {
-                    let mut ranges = Vec::new();
-                    if !rest[..end].is_empty() && &rest[..end] != MASK {
-                        ranges.push(marker_end..marker_end + end);
-                    }
-                    out.push_str(&mask_ranges(body, ranges));
-                    out.push_str(newline);
-                    continue;
-                }
-                if pem_prefix(&body[..begin]) {
-                    self.in_key = true;
-                    out.push_str(body);
-                    out.push('\n');
-                    out.push_str(MASK);
-                    out.push_str(newline);
-                    if newline.is_empty() {
-                        break;
-                    }
-                    continue;
-                }
-                out.push_str(&body[..marker_end]);
-                out.push_str(MASK);
-                out.push_str(newline);
-                continue;
-            }
-            out.push_str(&mask_body(body, self.mode, &mut self.config));
-            out.push_str(newline);
         }
-        out
     }
 }
 
@@ -1328,15 +1302,8 @@ pub fn mask_config_file(text: &str) -> String {
 /// [`mask_secret_file`] masks it, a configuration file as [`mask_config_file`] does, and any
 /// other file, such as source code, as [`mask_text`] does.
 pub fn mask_file(name: &str, text: &str) -> String {
-    let base = name.rsplit('/').next().unwrap_or(name);
-    let lower = base.to_ascii_lowercase();
-    if lower.starts_with(".env") || lower.ends_with(".env") {
-        mask_secret_file(text)
-    } else if config_file(name) {
-        mask_config_file(text)
-    } else {
-        mask_text(text)
-    }
+    let mode = file_mask_mode(name, false).unwrap_or(MaskMode::Text);
+    mask_lines(text, mode)
 }
 
 /// Returns the credentials in the text of a secret file, each with the name of its entry
@@ -1624,7 +1591,7 @@ mod tests {
         let pem = "a\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\nAAAA\n-----END OPENSSH PRIVATE KEY-----\nz\n";
         assert_eq!(
             mask_text(pem),
-            "a\n-----BEGIN OPENSSH PRIVATE KEY-----\n***\n-----END OPENSSH PRIVATE KEY-----\nz\n"
+            "a\n-----BEGIN OPENSSH PRIVATE KEY-----\n***\n***\n-----END OPENSSH PRIVATE KEY-----\nz\n"
         );
         assert_eq!(
             mask_text("-----BEGIN RSA PRIVATE KEY-----\nMIIE\n"),
@@ -1647,7 +1614,7 @@ mod tests {
         let env = "OTHER=1\nPRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----\n\
                    MIIEowIBAAKCAQEA1234\nAAAA5678BBBB\n-----END RSA PRIVATE KEY-----\"\n\
                    API_KEY=abc12345\n";
-        let masked = "OTHER=1\nPRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----\n***\n\
+        let masked = "OTHER=1\nPRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----\n***\n***\n\
                       -----END RSA PRIVATE KEY-----\"\nAPI_KEY=***\n";
         assert_eq!(mask_text(env), masked);
         assert_eq!(mask_secret_file(env), masked);

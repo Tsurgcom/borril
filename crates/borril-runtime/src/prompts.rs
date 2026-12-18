@@ -190,21 +190,38 @@ pub(crate) type SecretSource =
 
 const SESSION_CONTEXT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+enum SessionContextResult {
+    Lines(Vec<String>),
+    Failed(String),
+    TimedOut,
+}
+
 pub(crate) async fn epoch_facts(
     sources: &[SessionContextSource],
     timezone: Option<&str>,
     now_ms: u64,
 ) -> borril_kernel::EpochFacts {
-    let mut environment = Vec::new();
-    for source in sources {
-        let source = source.clone();
+    let tasks = sources.iter().cloned().map(|source| async move {
         let task = tokio::task::spawn_blocking(move || source());
         match tokio::time::timeout(SESSION_CONTEXT_TIMEOUT, task).await {
-            Ok(Ok(lines)) => {
+            Ok(Ok(lines)) => SessionContextResult::Lines(lines),
+            Ok(Err(error)) => SessionContextResult::Failed(error.to_string()),
+            Err(_) => SessionContextResult::TimedOut,
+        }
+    });
+    let results = futures::future::join_all(tasks).await;
+    let mut environment = Vec::new();
+    for result in results {
+        match result {
+            SessionContextResult::Lines(lines) => {
                 environment.extend(lines.iter().map(|line| borril_kernel::mask_text(line)));
             }
-            Ok(Err(e)) => tracing::warn!(error = %e, "a session context source failed"),
-            Err(_) => tracing::warn!("a session context source took too long and was left out"),
+            SessionContextResult::Failed(error) => {
+                tracing::warn!(error = %error, "a session context source failed");
+            }
+            SessionContextResult::TimedOut => {
+                tracing::warn!("a session context source took too long and was left out");
+            }
         }
     }
     borril_kernel::EpochFacts {

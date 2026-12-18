@@ -1,12 +1,22 @@
-use crate::stream::FenceScrubber;
+use crate::actor::EventBus;
+use crate::events::AgentEvent;
+use crate::hooks::{AfterCompactInput, BeforeCompactDecision, BeforeCompactInput, HookHandler};
+use crate::spend_gate::{Gated, HeldSpend, OUTPUT_RESERVATION_CAP, SpendGate};
+use crate::store::{BorrilStore, TraceRecord};
+use crate::stream::{FenceScrubber, collect_provider_stream};
+use crate::telemetry::{GenAiSpan, new_span_id, now_unix_nano, trace_id_from_seed};
+use crate::time::now_epoch_ms;
 use borril_kernel::{
-    CoreProfile, FrameEntry, FrameEntryKind, ModelRef, ProjectedBlock, ProjectedMessage,
-    ProjectedRequest, ProjectedRole, StreamMode, TokenUsage,
+    CompactionReason, CoreProfile, FrameEntry, FrameEntryKind, InstanceId, ModelRef,
+    ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole, StreamMode, TokenUsage,
 };
-use borril_providers::{CacheRetention, ModelProvider, ProviderEvent, SessionConfig};
-use futures::StreamExt;
+use borril_providers::PricingRegistry;
+#[cfg(test)]
+use borril_providers::ProviderEvent;
+use borril_providers::{CacheRetention, ModelProvider, SessionConfig};
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// How a compaction requested with [`BorrilRuntime::compact`](crate::BorrilRuntime::compact) ended.
@@ -50,6 +60,178 @@ const MAX_FALLBACK_SUMMARY_CHARS: usize = 3_500;
 const MIN_COMPACTION_PROMPT_CHARS: usize = 48_000;
 const MAX_COMPACTION_PROMPT_CHARS: usize = 300_000;
 const MAX_OVERFLOW_RETRIES: usize = 3;
+const PROMPT_CACHE_EXPIRY_MARGIN_MS: u64 = 30_000;
+
+pub(crate) const COMPACTION_UNAFFORDABLE: &str =
+    "not compacted: the turn's spending limit has no room left for a summary";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CompactionPlan {
+    pub(crate) cache_cold: bool,
+    pub(crate) reuse_cache: bool,
+    pub(crate) attempts: u32,
+    pub(crate) window_bound: u32,
+}
+
+pub(crate) fn prompt_cache_cold(
+    last_model_call_ms: Option<u64>,
+    now_ms: u64,
+    ttl_secs: u32,
+) -> bool {
+    let ttl_ms = u64::from(ttl_secs) * 1_000;
+    last_model_call_ms.is_some_and(|t| {
+        now_ms.saturating_sub(t) > ttl_ms.saturating_sub(PROMPT_CACHE_EXPIRY_MARGIN_MS)
+    })
+}
+
+pub(crate) fn derive_compaction_plan(
+    reason: CompactionReason,
+    idle: bool,
+    last_model_call_ms: Option<u64>,
+    now_ms: u64,
+    cache_ttl_secs: u32,
+    conversation_window: u32,
+    has_retry_transcript: bool,
+) -> CompactionPlan {
+    let cache_cold = prompt_cache_cold(last_model_call_ms, now_ms, cache_ttl_secs);
+    let reuse_cache = idle || (reason != CompactionReason::Overflow && !cache_cold);
+    let attempts = u32::from(reuse_cache) + 1 + u32::from(has_retry_transcript);
+    CompactionPlan {
+        cache_cold,
+        reuse_cache,
+        attempts,
+        window_bound: conversation_window / 2 + 1_024,
+    }
+}
+
+pub(crate) fn transcript_retry_target(
+    conversation_provider: &Arc<dyn ModelProvider>,
+    conversation_model: &ModelRef,
+    transcript_model: &ModelRef,
+    conversation_window: u32,
+) -> Option<(Arc<dyn ModelProvider>, ModelRef, Option<u32>)> {
+    (transcript_model != conversation_model).then(|| {
+        (
+            conversation_provider.clone(),
+            conversation_model.clone(),
+            Some(conversation_window),
+        )
+    })
+}
+
+pub(crate) async fn run_before_compact_hook(
+    hook: Option<&Arc<dyn HookHandler>>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    input: BeforeCompactInput,
+) -> Option<BeforeCompactDecision> {
+    let Some(hook) = hook else {
+        return Some(BeforeCompactDecision::Proceed);
+    };
+    let instance_id = input.instance_id.clone();
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        res = tokio::time::timeout(timeout, hook.before_compact(input)) => Some(match res {
+            Ok(decision) => decision,
+            Err(_) => {
+                tracing::warn!(
+                    instance_id = %instance_id,
+                    "before_compact hook timed out; proceeding with compaction"
+                );
+                BeforeCompactDecision::Proceed
+            }
+        }),
+    }
+}
+
+pub(crate) async fn run_after_compact_hook(
+    hook: Option<&Arc<dyn HookHandler>>,
+    timeout: Duration,
+    input: AfterCompactInput,
+) {
+    if let Some(hook) = hook {
+        let _ = tokio::time::timeout(timeout, hook.after_compact(input)).await;
+    }
+}
+
+pub(crate) fn emit_compaction_started(
+    bus: Option<&EventBus>,
+    turn_id: &str,
+    reason: CompactionReason,
+) {
+    if let Some(bus) = bus {
+        bus.emit_agent_event(AgentEvent::CompactionStarted {
+            turn_id: turn_id.to_string(),
+            reason,
+        });
+    }
+}
+
+pub(crate) fn emit_compaction_finished(
+    bus: Option<&EventBus>,
+    turn_id: &str,
+    reason: CompactionReason,
+    new_checkpoint_seq: u64,
+    degraded: bool,
+    summary_chars: usize,
+) {
+    if let Some(bus) = bus {
+        bus.emit_agent_event(AgentEvent::Compaction {
+            turn_id: turn_id.to_string(),
+            reason,
+            new_checkpoint_seq,
+            degraded,
+            summary_chars,
+        });
+    }
+}
+
+pub(crate) fn emit_compaction_failed(
+    bus: Option<&EventBus>,
+    turn_id: &str,
+    reason: CompactionReason,
+    detail: &str,
+) {
+    if let Some(bus) = bus {
+        bus.emit_agent_event(AgentEvent::CompactionFailed {
+            turn_id: turn_id.to_string(),
+            reason,
+            detail: detail.to_string(),
+        });
+    }
+}
+
+pub(crate) fn compaction_custom_span(
+    trace_seed_turn_id: &str,
+    instance_id: &InstanceId,
+    turn_id: &str,
+    start_ns: u64,
+) -> GenAiSpan {
+    GenAiSpan {
+        trace_id: trace_id_from_seed(trace_seed_turn_id),
+        span_id: new_span_id(),
+        parent_span_id: None,
+        name: "compact".into(),
+        operation_name: "compact".into(),
+        provider_name: None,
+        request_model: None,
+        finish_reasons: Vec::new(),
+        input_tokens: None,
+        output_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        tool_name: None,
+        tool_call_id: None,
+        conversation_id: Some(instance_id.canonical()),
+        turn_id: Some(turn_id.to_string()),
+        cost_usd: None,
+        is_error: false,
+        error_message: None,
+        start_time_unix_nano: start_ns,
+        end_time_unix_nano: now_unix_nano(),
+    }
+}
 
 /// Why the cache-reusing summary request produced no summary.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,38 +302,21 @@ pub async fn run_cached_compaction(
         Err(e) => return Err(CachedCompactionError::Provider(e.to_string())),
     };
     let mut scrubber = FenceScrubber::with_reasoning_tags();
-    let mut collected = String::new();
-    let mut usage = TokenUsage::default();
-    let mut called_tool = false;
-    loop {
-        let next = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(CachedCompactionError::Cancelled),
-            ev = stream.next() => ev,
-        };
-        let Some(ev) = next else {
-            break;
-        };
-        match ev {
-            ProviderEvent::TextDelta(chunk) => collected.push_str(&scrubber.push(&chunk)),
-            ProviderEvent::Usage(u) => usage = u,
-            ProviderEvent::Completed { usage: u, .. } => {
-                usage = u;
-                break;
-            }
-            ProviderEvent::Error(borril_providers::ProviderError::ContextOverflow { .. }) => {
-                return Err(CachedCompactionError::ContextOverflow);
-            }
-            ProviderEvent::Error(e) => return Err(CachedCompactionError::Provider(e.to_string())),
-            ProviderEvent::ToolCallStarted { .. } | ProviderEvent::ToolCallReady { .. } => {
-                called_tool = true;
-            }
-            _ => {}
-        }
+    let collected = collect_provider_stream(&mut stream, &mut scrubber, &cancel).await;
+    if collected.cancelled {
+        return Err(CachedCompactionError::Cancelled);
     }
-    collected.push_str(&scrubber.finish());
-    let summary = extract_summary(&collected);
+    if let Some(error) = collected.error {
+        return Err(match error {
+            borril_providers::ProviderError::ContextOverflow { .. } => {
+                CachedCompactionError::ContextOverflow
+            }
+            other => CachedCompactionError::Provider(other.to_string()),
+        });
+    }
+    let summary = extract_summary(&collected.text);
     if summary.is_empty() {
+        let called_tool = collected.tool_call_started || collected.tool_call_ready;
         let detail = if called_tool {
             "the model called a tool instead of writing a summary"
         } else {
@@ -163,7 +328,7 @@ pub async fn run_cached_compaction(
         summary,
         provider_id,
         model,
-        usage,
+        usage: collected.usage,
         used_fallback_digest: false,
     })
 }
@@ -175,6 +340,291 @@ pub struct CompactionSummaryOutput {
     pub model: String,
     pub usage: TokenUsage,
     pub used_fallback_digest: bool,
+}
+
+pub(crate) struct CompactionReservation {
+    pub held: HeldSpend,
+    pub per_call_output: Option<u32>,
+}
+
+pub(crate) enum CompactionReserveOutcome {
+    Reserved(CompactionReservation),
+    Cancelled,
+    Unaffordable,
+}
+
+pub(crate) async fn reserve_compaction_spend(
+    gate: &SpendGate,
+    model: &ModelRef,
+    estimated_input_tokens: u32,
+    window_bound: u32,
+    attempts: u32,
+    cancel: &CancellationToken,
+) -> CompactionReserveOutcome {
+    let input = estimated_input_tokens
+        .max(window_bound)
+        .saturating_mul(attempts);
+    match gate
+        .reserve(
+            &model.provider,
+            &model.model,
+            input,
+            OUTPUT_RESERVATION_CAP.saturating_mul(attempts),
+            cancel,
+        )
+        .await
+    {
+        Gated::Run(held) => {
+            let per_call_output = held
+                .granted_output()
+                .map(|output| (output / attempts).max(1));
+            CompactionReserveOutcome::Reserved(CompactionReservation {
+                held,
+                per_call_output,
+            })
+        }
+        Gated::Cancelled => CompactionReserveOutcome::Cancelled,
+        Gated::Unaffordable => CompactionReserveOutcome::Unaffordable,
+    }
+}
+
+pub(crate) struct CompactionPipeline<'a> {
+    pub conversation_provider: Arc<dyn ModelProvider>,
+    pub conversation_model: ModelRef,
+    pub prompt_cache_key: String,
+    pub transcript_provider: Arc<dyn ModelProvider>,
+    pub transcript_model: ModelRef,
+    pub transcript_window: Option<u32>,
+    pub retry_transcript: Option<(Arc<dyn ModelProvider>, ModelRef, Option<u32>)>,
+    pub entries: &'a [FrameEntry],
+    pub previous_summary: Option<&'a str>,
+    pub instructions: Option<&'a str>,
+    pub per_call_output: Option<u32>,
+    pub cancel: CancellationToken,
+    pub reuse_cache: bool,
+    pub idle: bool,
+    pub log_instance_id: String,
+}
+
+pub(crate) enum CompactionPipelineError {
+    Cancelled,
+    Failed(String),
+}
+
+pub(crate) async fn run_compaction_pipeline(
+    pipeline: CompactionPipeline<'_>,
+    request: ProjectedRequest,
+) -> Result<CompactionSummaryOutput, CompactionPipelineError> {
+    let cached = if pipeline.reuse_cache {
+        match run_cached_compaction(
+            pipeline.conversation_provider,
+            SessionConfig {
+                model: pipeline.conversation_model.model.clone(),
+                prompt_cache_key: Some(pipeline.prompt_cache_key.clone()),
+                cache_retention: CacheRetention::Standard,
+            },
+            request,
+            pipeline.per_call_output,
+            pipeline.cancel.clone(),
+        )
+        .await
+        {
+            Ok(out) => Some(out),
+            Err(CachedCompactionError::Cancelled) => {
+                return Err(CompactionPipelineError::Cancelled);
+            }
+            Err(err) if pipeline.idle => {
+                return Err(CompactionPipelineError::Failed(err.to_string()));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    instance_id = %pipeline.log_instance_id,
+                    error = %err,
+                    "cache-reusing compaction failed; summarizing a transcript instead"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let out = match cached {
+        Some(out) => out,
+        None => {
+            let out = run_compaction_summary(
+                pipeline.transcript_provider,
+                &pipeline.transcript_model,
+                pipeline.transcript_window,
+                pipeline.entries,
+                pipeline.previous_summary,
+                pipeline.instructions,
+                pipeline.per_call_output,
+                pipeline.cancel.clone(),
+            )
+            .await;
+            match pipeline.retry_transcript {
+                Some((provider, model, window))
+                    if out.used_fallback_digest && !pipeline.cancel.is_cancelled() =>
+                {
+                    tracing::warn!(
+                        instance_id = %pipeline.log_instance_id,
+                        utility_model = %pipeline.transcript_model.model,
+                        "utility model could not summarize; using the conversation model"
+                    );
+                    run_compaction_summary(
+                        provider,
+                        &model,
+                        window,
+                        pipeline.entries,
+                        pipeline.previous_summary,
+                        pipeline.instructions,
+                        pipeline.per_call_output,
+                        pipeline.cancel.clone(),
+                    )
+                    .await
+                }
+                _ => out,
+            }
+        }
+    };
+    if pipeline.cancel.is_cancelled() {
+        return Err(CompactionPipelineError::Cancelled);
+    }
+    Ok(out)
+}
+
+pub(crate) fn compaction_success_span(
+    trace_seed_turn_id: &str,
+    instance_id: &InstanceId,
+    turn_id: &str,
+    start_ns: u64,
+    out: &CompactionSummaryOutput,
+    cost_usd: f64,
+) -> GenAiSpan {
+    GenAiSpan {
+        trace_id: trace_id_from_seed(trace_seed_turn_id),
+        span_id: new_span_id(),
+        parent_span_id: None,
+        name: "compact".into(),
+        operation_name: "compact".into(),
+        provider_name: Some(out.provider_id.clone()),
+        request_model: Some(out.model.clone()),
+        finish_reasons: Vec::new(),
+        input_tokens: Some(u64::from(out.usage.input_tokens)),
+        output_tokens: Some(u64::from(out.usage.output_tokens)),
+        cache_read_tokens: Some(u64::from(out.usage.cached_read_tokens)),
+        cache_write_tokens: Some(u64::from(out.usage.cache_write_tokens)),
+        tool_name: None,
+        tool_call_id: None,
+        conversation_id: Some(instance_id.canonical()),
+        turn_id: Some(turn_id.to_string()),
+        cost_usd: Some(cost_usd),
+        is_error: false,
+        error_message: None,
+        start_time_unix_nano: start_ns,
+        end_time_unix_nano: now_unix_nano(),
+    }
+}
+
+pub(crate) fn compaction_failure_span(
+    trace_seed_turn_id: &str,
+    instance_id: &InstanceId,
+    turn_id: &str,
+    start_ns: u64,
+    detail: String,
+    used_provider: Option<&str>,
+    used_model: Option<&str>,
+) -> GenAiSpan {
+    GenAiSpan {
+        trace_id: trace_id_from_seed(trace_seed_turn_id),
+        span_id: new_span_id(),
+        parent_span_id: None,
+        name: "compact".into(),
+        operation_name: "compact".into(),
+        provider_name: used_provider.map(str::to_string),
+        request_model: used_model.map(str::to_string),
+        finish_reasons: Vec::new(),
+        input_tokens: None,
+        output_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        tool_name: None,
+        tool_call_id: None,
+        conversation_id: Some(instance_id.canonical()),
+        turn_id: Some(turn_id.to_string()),
+        cost_usd: None,
+        is_error: true,
+        error_message: Some(detail),
+        start_time_unix_nano: start_ns,
+        end_time_unix_nano: now_unix_nano(),
+    }
+}
+
+pub(crate) async fn record_compaction_cost(
+    store: &dyn BorrilStore,
+    pricing: &PricingRegistry,
+    instance_id: &InstanceId,
+    turn_id: &str,
+    root_turn_id: &str,
+    out: &CompactionSummaryOutput,
+    latency_ms: u64,
+) -> u64 {
+    let cost = pricing.calculate(&out.provider_id, &out.model, &out.usage);
+    let trace = TraceRecord {
+        id: 0,
+        instance_id: instance_id.canonical(),
+        turn_id: turn_id.to_string(),
+        root_turn_id: root_turn_id.to_string(),
+        step_index: 0,
+        event_type: "compaction_call".into(),
+        provider: Some(out.provider_id.clone()),
+        model: Some(out.model.clone()),
+        tokens_in: out.usage.input_tokens,
+        tokens_cached: out.usage.cached_read_tokens,
+        tokens_cache_write: out.usage.cache_write_tokens,
+        tokens_out: out.usage.output_tokens,
+        tokens_reasoning: out.usage.reasoning_tokens,
+        cost_microdollars: cost.cost_microdollars,
+        latency_ms,
+        payload: serde_json::json!({
+            "cost_usd": cost.total_usd,
+            "pricing_known": cost.pricing_known,
+            "fallback_digest": out.used_fallback_digest,
+        }),
+        created_at_ms: now_epoch_ms(),
+    };
+    if let Err(error) = store.append_instance_trace(&trace).await {
+        tracing::warn!(%error, instance_id = %instance_id.canonical(), "compaction trace not recorded");
+    }
+    u64::try_from(cost.cost_microdollars).unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn settle_compaction_cost(
+    store: &dyn BorrilStore,
+    pricing: &PricingRegistry,
+    instance_id: &InstanceId,
+    turn_id: &str,
+    root_turn_id: &str,
+    out: &CompactionSummaryOutput,
+    start_ns: u64,
+    held: Option<HeldSpend>,
+) -> f64 {
+    let cost = pricing.calculate(&out.provider_id, &out.model, &out.usage);
+    let cost_microdollars = record_compaction_cost(
+        store,
+        pricing,
+        instance_id,
+        turn_id,
+        root_turn_id,
+        out,
+        now_unix_nano().saturating_sub(start_ns) / 1_000_000,
+    )
+    .await;
+    if let Some(held) = held {
+        held.settle(cost_microdollars);
+    }
+    cost.total_usd
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -263,50 +713,13 @@ pub async fn run_compaction_summary(
         };
 
         let mut scrubber = FenceScrubber::with_reasoning_tags();
-        let mut collected = String::new();
-        let mut usage = TokenUsage::default();
-        let mut overflowed = false;
-        let mut had_error = false;
-
-        loop {
-            let next_ev = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    had_error = true;
-                    break;
-                }
-                ev = stream.next() => ev,
-            };
-            let Some(ev) = next_ev else {
-                break;
-            };
-            match ev {
-                ProviderEvent::TextDelta(chunk) => {
-                    collected.push_str(&scrubber.push(&chunk));
-                }
-                ProviderEvent::Usage(u) => {
-                    usage = u;
-                }
-                ProviderEvent::Completed { usage: final_u, .. } => {
-                    usage = final_u;
-                    break;
-                }
-                ProviderEvent::Error(borril_providers::ProviderError::ContextOverflow {
-                    ..
-                }) => {
-                    overflowed = true;
-                    had_error = true;
-                    break;
-                }
-                ProviderEvent::Error(_) => {
-                    had_error = true;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        collected.push_str(&scrubber.finish());
-        total_usage.accumulate(&usage);
+        let collected = collect_provider_stream(&mut stream, &mut scrubber, &cancel).await;
+        total_usage.accumulate(&collected.usage);
+        let overflowed = matches!(
+            collected.error,
+            Some(borril_providers::ProviderError::ContextOverflow { .. })
+        );
+        let had_error = collected.cancelled || collected.error.is_some();
 
         if overflowed && attempt + 1 < MAX_OVERFLOW_RETRIES {
             if slice.len() > 1 {
@@ -316,7 +729,7 @@ pub async fn run_compaction_summary(
             continue;
         }
 
-        let trimmed = collected.trim();
+        let trimmed = collected.text.trim();
         if !had_error && !trimmed.is_empty() {
             return CompactionSummaryOutput {
                 summary: trimmed.to_string(),

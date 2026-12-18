@@ -140,7 +140,7 @@ impl BorrilRuntime {
     /// Returns [`RuntimeError::Store`] when the store cannot be read.
     pub async fn daily_spend(&self, key: &str) -> Result<DailySpend, RuntimeError> {
         self.inner()
-            .daily_spend(key, crate::actor::now_epoch_ms())
+            .daily_spend(key, crate::time::now_epoch_ms())
             .await
     }
 
@@ -185,7 +185,7 @@ impl BorrilRuntime {
         Ok(self
             .inner()
             .store
-            .set_daily_spend_cap(key, cap, crate::actor::now_epoch_ms())
+            .set_daily_spend_cap(key, cap, crate::time::now_epoch_ms())
             .await?)
     }
 }

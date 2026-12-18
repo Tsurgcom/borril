@@ -2,6 +2,15 @@ use crate::runtime::{BorrilRuntime, RuntimeError};
 use borril_kernel::{InstanceId, ZoneOffset};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Returns the current wall-clock time as milliseconds since the Unix epoch.
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 fn lookup(name: &str) -> Result<TimeZone, RuntimeError> {
     let trimmed = name.trim();
@@ -85,6 +94,26 @@ impl BorrilRuntime {
         instance_id: &InstanceId,
         timezone: Option<&str>,
     ) -> Result<Option<String>, RuntimeError> {
+        self.ensure_timezone_template(instance_id).await?;
+        let canonical = timezone.map(canonical_timezone).transpose()?;
+        self.store_instance_timezone(instance_id, canonical.as_deref())
+            .await?;
+        Ok(canonical)
+    }
+
+    pub(crate) async fn set_session_timezone(
+        &self,
+        instance_id: &InstanceId,
+        timezone: &str,
+    ) -> Result<String, RuntimeError> {
+        self.ensure_timezone_template(instance_id).await?;
+        let canonical = canonical_timezone(timezone)?;
+        self.store_instance_timezone(instance_id, Some(&canonical))
+            .await?;
+        Ok(canonical)
+    }
+
+    async fn ensure_timezone_template(&self, instance_id: &InstanceId) -> Result<(), RuntimeError> {
         if self
             .default_port_for_template(&instance_id.template_id)
             .await
@@ -94,10 +123,7 @@ impl BorrilRuntime {
                 instance_id.template_id.clone(),
             ));
         }
-        let canonical = timezone.map(canonical_timezone).transpose()?;
-        self.store_instance_timezone(instance_id, canonical.as_deref())
-            .await?;
-        Ok(canonical)
+        Ok(())
     }
 
     /// Returns the time zone the instance's next message will be stamped in.

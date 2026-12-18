@@ -2,8 +2,14 @@
 pub mod conformance;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+pub(crate) mod shared;
 pub mod sqlite;
 pub mod upgrade;
+
+pub(crate) use shared::{
+    TRACE_JUDGE_CALL, TRACE_MODEL_CALL, TRACE_PROACTIVE_CHECK, TRACE_REVIEW_CALL,
+    TRACE_SUBAGENT_MODEL_CALL, TRACE_WEB_SEARCH_CALL,
+};
 
 use async_trait::async_trait;
 use borril_kernel::{

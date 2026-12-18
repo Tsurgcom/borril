@@ -24,7 +24,7 @@ StateDirectoryMode=0700
 RuntimeDirectory=borril
 RuntimeDirectoryMode=0700
 ConfigurationDirectory=borril
-ExecStart=/usr/local/bin/borrild --profile production --config /etc/borril/borril.toml
+ExecStart=/usr/local/bin/borrild
 ExecStartPost=/bin/sh -c 'for i in $(seq 50); do /usr/local/bin/borrild health --socket /run/borril/borril.sock && exit 0; sleep 0.2; done; exit 1'
 Restart=on-failure
 RestartSec=2s
@@ -53,7 +53,7 @@ AmbientCapabilities=
 UMask=0077
 LimitNOFILE=65536
 # bwrap needs unprivileged user namespaces: keep RestrictNamespaces and
-# PrivateUsers off, and leave MemoryDenyWriteExecute off for the WebAssembly JIT.
+# PrivateUsers off. WebAssembly plugins run in the wasmi interpreter, not a JIT.
 
 [Install]
 WantedBy=multi-user.target

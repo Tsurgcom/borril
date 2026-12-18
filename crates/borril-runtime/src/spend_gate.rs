@@ -28,6 +28,14 @@ pub(crate) fn padded_input_tokens(estimated: u32) -> u64 {
     u64::from(estimated) * 6 / 5 + 256
 }
 
+pub(crate) fn spend_limit_for(budget: &ExecutionTreeBudget) -> SpendLimit {
+    if budget.in_wrap_up() {
+        SpendLimit::Ceiling
+    } else {
+        SpendLimit::Cap
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct SpendGate {
     pub budget: Arc<ExecutionTreeBudget>,

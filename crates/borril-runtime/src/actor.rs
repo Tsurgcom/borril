@@ -1,6 +1,10 @@
 use crate::compaction::{
-    CachedCompactionError, CompactionReport, CompactionStatus, run_cached_compaction,
-    run_compaction_summary,
+    COMPACTION_UNAFFORDABLE, CompactionPipeline, CompactionPipelineError, CompactionReport,
+    CompactionReserveOutcome, CompactionStatus, compaction_custom_span, compaction_failure_span,
+    compaction_success_span, derive_compaction_plan, emit_compaction_failed,
+    emit_compaction_finished, emit_compaction_started, prompt_cache_cold, reserve_compaction_spend,
+    run_after_compact_hook, run_before_compact_hook, run_compaction_pipeline,
+    settle_compaction_cost, transcript_retry_target,
 };
 use crate::context::ActorContext;
 use crate::events::{
@@ -19,7 +23,10 @@ use crate::proactive::{
     proactive_event_for_host_event,
 };
 use crate::runtime::{GlobalTools, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
-use crate::store::{BorrilStore, LiveTurnStatus, StoreError, TraceRecord, VaultEntry};
+use crate::store::{
+    BorrilStore, LiveTurnStatus, StoreError, TRACE_MODEL_CALL, TRACE_REVIEW_CALL,
+    TRACE_SUBAGENT_MODEL_CALL, TraceRecord, VaultEntry,
+};
 use crate::stream::{FenceScrubber, RunawayStreamWatch};
 use crate::subagent::{PrefixGateRole, WarmForkSnapshot};
 use crate::telemetry::{
@@ -50,7 +57,7 @@ use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -703,26 +710,14 @@ async fn refresh_tool_policies(
     exec: &mut ActorExecutionState,
 ) {
     let generation = handles.registry_generation.load(Ordering::SeqCst);
-    if exec
-        .tool_policies
-        .as_ref()
-        .is_none_or(|(seen, _)| *seen != generation)
+    if let Some((seen, policies)) = exec.tool_policies.as_ref()
+        && *seen == generation
     {
-        step_tools(state, handles, exec).await;
+        let policies = policies.clone();
+        refresh_permissions(state, handles, &policies).await;
         return;
     }
-    let own = *handles
-        .permission_mode
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    state.permissions.mode = match own {
-        Some(mode) => mode,
-        None => handles
-            .runtime
-            .upgrade()
-            .map(|rt| rt.template_permissions(&state.template.id).mode)
-            .unwrap_or(state.permissions.mode),
-    };
+    step_tools(state, handles, exec).await;
 }
 
 async fn refresh_permissions(
@@ -746,39 +741,19 @@ async fn refresh_permissions(
             .is_some(),
         None => false,
     };
-    let rules = match &rt {
-        Some(rt) => rt.effective_rules(&state.id).await,
-        None => Vec::new(),
-    };
-    state.permissions = PermissionSettings {
-        mode: own.unwrap_or(template.mode),
-        tools: policies
-            .permissions
-            .iter()
-            .map(|(name, permission)| (name.clone(), *permission))
-            .collect(),
-        session_grants: rt
-            .as_ref()
-            .map(|rt| policies.granted(&rt.session_grants_for(&state.id)))
-            .unwrap_or_default()
-            .into_iter()
-            .collect(),
+    let inputs = rt
+        .as_ref()
+        .map(|rt| rt.permission_scope(&state.id, policies))
+        .unwrap_or_default();
+    state.permissions = crate::permissions::permission_settings(
+        own.unwrap_or(template.mode),
+        policies,
         judge_available,
-        review_calls: handles.hooks.snapshot().await.is_some(),
-        rules,
-        subjects: policies
-            .subjects
-            .iter()
-            .map(|(name, subject)| (name.clone(), subject.clone()))
-            .collect(),
-        home: crate::permissions::home_dir(),
-        plan_safe: policies.plan_safe.iter().cloned().collect(),
-        egress: policies.egress.iter().cloned().collect(),
-        secrets: rt
-            .as_ref()
-            .map(|rt| rt.secrets_of(&state.id))
-            .unwrap_or_default(),
-    };
+        handles.hooks.snapshot().await.is_some(),
+        inputs.rules,
+        inputs.session_grants,
+        inputs.secrets,
+    );
 }
 
 pub(crate) const PERMISSION_CHANGED: &str =
@@ -854,6 +829,7 @@ async fn spawn_judge(
     handles: &ActorHandles,
     request: JudgeRequest,
     tx: mpsc::Sender<KernelEvent>,
+    cancel: CancellationToken,
 ) {
     let template = handles
         .runtime
@@ -876,12 +852,9 @@ async fn spawn_judge(
         crate::spend_gate::SpendGate {
             budget: state.tree_budget.clone(),
             pricing: handles.pricing.clone(),
-            limit: if state.tree_budget.in_wrap_up() {
-                SpendLimit::Ceiling
-            } else {
-                SpendLimit::Cap
-            },
+            limit: crate::spend_gate::spend_limit_for(&state.tree_budget),
         },
+        cancel,
         tx,
     );
 }
@@ -918,45 +891,6 @@ async fn step_tools(
     refresh_permissions(state, handles, &policies).await;
     exec.tool_policies = Some((generation, policies.clone()));
     (registry, policies)
-}
-
-pub(crate) async fn record_compaction_cost(
-    store: &dyn BorrilStore,
-    pricing: &PricingRegistry,
-    instance_id: &InstanceId,
-    turn_id: &str,
-    root_turn_id: &str,
-    out: &crate::compaction::CompactionSummaryOutput,
-    latency_ms: u64,
-) -> u64 {
-    let cost = pricing.calculate(&out.provider_id, &out.model, &out.usage);
-    let trace = TraceRecord {
-        id: 0,
-        instance_id: instance_id.canonical(),
-        turn_id: turn_id.to_string(),
-        root_turn_id: root_turn_id.to_string(),
-        step_index: 0,
-        event_type: "compaction_call".into(),
-        provider: Some(out.provider_id.clone()),
-        model: Some(out.model.clone()),
-        tokens_in: out.usage.input_tokens,
-        tokens_cached: out.usage.cached_read_tokens,
-        tokens_cache_write: out.usage.cache_write_tokens,
-        tokens_out: out.usage.output_tokens,
-        tokens_reasoning: out.usage.reasoning_tokens,
-        cost_microdollars: cost.cost_microdollars,
-        latency_ms,
-        payload: serde_json::json!({
-            "cost_usd": cost.total_usd,
-            "pricing_known": cost.pricing_known,
-            "fallback_digest": out.used_fallback_digest,
-        }),
-        created_at_ms: now_epoch_ms(),
-    };
-    if let Err(error) = store.append_instance_trace(&trace).await {
-        tracing::warn!(%error, instance_id = %instance_id.canonical(), "compaction trace not recorded");
-    }
-    u64::try_from(cost.cost_microdollars).unwrap_or(0)
 }
 
 pub(crate) async fn spent_by_turn_tree(store: &dyn BorrilStore, root_turn_id: &str) -> u64 {
@@ -999,33 +933,9 @@ pub(crate) fn fresh_turn_tree_budget(template: &TemplateSpec) -> Arc<ExecutionTr
     ))
 }
 
-pub(crate) async fn retry_store_op<T, F, Fut>(mut op: F) -> Result<T, StoreError>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, StoreError>>,
-{
-    const BACKOFFS_MS: [u64; 3] = [10, 30, 90];
-    let mut attempt = 0usize;
-    loop {
-        match op().await {
-            Ok(v) => return Ok(v),
-            Err(e) if e.is_transient() && attempt < BACKOFFS_MS.len() => {
-                let delay = BACKOFFS_MS[attempt];
-                attempt += 1;
-                tracing::warn!(attempt, delay_ms = delay, error = %e, "retrying transient SQLite busy error");
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
+pub(crate) use crate::store::shared::retry_store_op;
 
-pub fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+pub use crate::time::now_epoch_ms;
 
 pub fn build_instance_state(
     hydrated: crate::store::HydratedInstance,
@@ -1122,10 +1032,15 @@ impl ResidentPanicCleanup {
         }
         self.remove_now().await;
         *self.live_turn.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let _ = self
-            .store
-            .release_lease_on_crash_fenced(&self.instance_id, self.fence, now_epoch_ms(), true)
-            .await;
+        let _ = retry_store_op(|| {
+            self.store.release_lease_on_crash_fenced(
+                &self.instance_id,
+                self.fence,
+                now_epoch_ms(),
+                true,
+            )
+        })
+        .await;
     }
 }
 
@@ -1162,9 +1077,10 @@ impl Drop for ResidentPanicCleanup {
                         map.remove(&key);
                     }
                 }
-                let _ = store
-                    .release_lease_on_crash_fenced(&instance_id, fence, now_epoch_ms(), true)
-                    .await;
+                let _ = retry_store_op(|| {
+                    store.release_lease_on_crash_fenced(&instance_id, fence, now_epoch_ms(), true)
+                })
+                .await;
             });
         }
     }
@@ -1202,11 +1118,6 @@ enum CompactionTaskOutcome {
     FenceLost { expected: u64, observed: u64 },
 }
 
-const PROMPT_CACHE_EXPIRY_MARGIN_MS: u64 = 30_000;
-
-const COMPACTION_UNAFFORDABLE: &str =
-    "not compacted: the turn's spending limit has no room left for a summary";
-
 pub(crate) const IDLE_COMPACTION_MISSED_MARGIN_MS: u64 = 10_000;
 
 fn idle_compaction_deadline(last_model_call_ms: u64, ttl_secs: u32) -> (u64, u64) {
@@ -1229,13 +1140,6 @@ fn proactive_check_cache_warm(
     last_model_call_ms.is_some() && !prompt_cache_cold(last_model_call_ms, now_epoch_ms(), ttl_secs)
 }
 
-fn prompt_cache_cold(last_model_call_ms: Option<u64>, now_ms: u64, ttl_secs: u32) -> bool {
-    let ttl_ms = u64::from(ttl_secs) * 1_000;
-    last_model_call_ms.is_some_and(|t| {
-        now_ms.saturating_sub(t) > ttl_ms.saturating_sub(PROMPT_CACHE_EXPIRY_MARGIN_MS)
-    })
-}
-
 struct ActorExecutionState {
     turn_spent_before_microdollars: u64,
     active_stream: Option<ActiveStreamTask>,
@@ -1249,6 +1153,7 @@ struct ActorExecutionState {
     active_recall_cancel: Option<CancellationToken>,
     active_review_cancel: Option<CancellationToken>,
     active_proactive_cancel: Option<CancellationToken>,
+    active_judge_cancel: Option<CancellationToken>,
     last_model_call_ms: Option<u64>,
     speculative_reads: Arc<Mutex<SpeculativeMap>>,
     speculative_cancel: CancellationToken,
@@ -1282,6 +1187,7 @@ impl ActorExecutionState {
             active_recall_cancel: None,
             active_review_cancel: None,
             active_proactive_cancel: None,
+            active_judge_cancel: None,
             last_model_call_ms: None,
             speculative_reads: Arc::new(Mutex::new(HashMap::new())),
             speculative_cancel: CancellationToken::new(),
@@ -1312,6 +1218,12 @@ impl ActorExecutionState {
         }
     }
 
+    fn cancel_judge(&mut self) {
+        if let Some(c) = self.active_judge_cancel.take() {
+            c.cancel();
+        }
+    }
+
     fn proactive_check_running(&self) -> bool {
         self.active_proactive_cancel
             .as_ref()
@@ -1333,6 +1245,7 @@ impl ActorExecutionState {
             c.cancel();
         }
         self.auto_recall_in_flight = false;
+        self.cancel_judge();
         if let Some(stream) = self.active_stream.take() {
             stream.cancel_gracefully().await;
         }
@@ -1357,6 +1270,2222 @@ impl ActorExecutionState {
         {
             h.abort();
         }
+    }
+}
+
+struct ActorDriver<'a> {
+    handles: &'a ActorHandles,
+    residency_gate: &'a Arc<RwLock<()>>,
+    kernel_bridge_tx: &'a mpsc::Sender<KernelEvent>,
+    internal_tx: &'a mpsc::Sender<ActorInternalEvent>,
+    exec: &'a mut ActorExecutionState,
+    provider_session: &'a SharedProviderSession,
+    fallback_session: &'a SharedProviderSession,
+    cleanup: &'a mut ResidentPanicCleanup,
+    cmd_rx: &'a mut mpsc::Receiver<ActorCommand>,
+}
+
+enum EffectStep {
+    Done,
+    SkipSync,
+    Return(bool),
+}
+
+impl<'a> ActorDriver<'a> {
+    async fn fail_turn_on_fatal_error(&mut self, state: &mut InstanceState, detail: &str) -> bool {
+        fail_turn_on_fatal_error(state, self.handles, self.exec, detail).await
+    }
+
+    async fn start_mailbox_turn(
+        &mut self,
+        state: &mut InstanceState,
+        item: crate::store::QueuedMailboxItem,
+    ) -> bool {
+        if self.exec.idle_compaction_maybe_stored {
+            match retry_store_op(|| self.handles.store.clear_idle_compaction(&state.id)).await {
+                Ok(()) => self.exec.idle_compaction_maybe_stored = false,
+                Err(err) => tracing::warn!(
+                    instance_id = %state.id.canonical(),
+                    error = %err,
+                    "could not clear the idle compaction deadline"
+                ),
+            }
+        }
+        self.exec.cancel_background_review();
+        self.exec.yield_continuations = 0;
+        self.exec
+            .speculative_dedup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.exec.pending_user_message =
+            Some(user_message_event(&item.envelope, &self.handles.hygiene));
+        self.exec.turn_spent_before_microdollars = if item.attempts > 0 {
+            spent_by_turn_tree(self.handles.store.as_ref(), &item.envelope.turn_id).await
+        } else {
+            0
+        };
+
+        if state.template.auto_recall_vault {
+            self.exec.auto_recall_in_flight = true;
+            self.exec.active_mailbox_row = Some(item.row_id);
+            let cancel = CancellationToken::new();
+            self.exec.active_recall_cancel = Some(cancel.clone());
+            spawn_auto_recall_task(
+                state.id.clone(),
+                state.template.auto_recall_limit.max(1),
+                item.row_id,
+                item.envelope,
+                item.turn_started_at_ms,
+                self.handles.store.clone(),
+                self.handles.telemetry.clone(),
+                self.handles.config_snapshot().hook_timeout,
+                self.internal_tx.clone(),
+                cancel,
+                self.handles.runtime.upgrade(),
+            );
+            return false;
+        }
+
+        state.recalled_context.clear();
+        self.exec.active_mailbox_row = Some(item.row_id);
+        self.exec.turn_started_ms = Some(now_epoch_ms());
+        if !state.is_child_subagent {
+            state.tree_budget = fresh_turn_tree_budget(&state.template);
+        }
+        let zone = inbound_zone(state, self.handles, item.envelope.timestamp_ms);
+        refresh_tool_policies(state, self.handles, self.exec).await;
+        let now_ms = now_epoch_ms();
+        let epoch = epoch_facts_if_needed(state, self.handles, now_ms).await;
+        let effects = borril_kernel::step(
+            state,
+            KernelEvent::MailboxPop {
+                envelope: item.envelope,
+                now_ms,
+                zone,
+                epoch,
+                turn_started_at_ms: item.turn_started_at_ms,
+                turn_spent_before_microdollars: std::mem::take(
+                    &mut self.exec.turn_spent_before_microdollars,
+                ),
+            },
+        );
+        sync_live_turn(state, &self.handles.live_turn, self.exec.turn_started_ms);
+        self.drive_effects(state, effects, false).await
+    }
+
+    async fn handle_actor_command(&mut self, state: &mut InstanceState, cmd: ActorCommand) -> bool {
+        refresh_tool_policies(state, self.handles, self.exec).await;
+        match &cmd {
+            ActorCommand::MailboxWake { .. }
+            | ActorCommand::Steer { .. }
+            | ActorCommand::Notice { .. } => self.handle_message_command(state, cmd).await,
+            ActorCommand::HeadMove { .. } => self.handle_head_move_command(state, cmd).await,
+            ActorCommand::Resume { .. } | ActorCommand::Cancel { .. } => {
+                self.handle_resume_command(state, cmd).await
+            }
+            ActorCommand::Prewarm { .. }
+            | ActorCommand::IdleCompaction { .. }
+            | ActorCommand::Compact { .. } => self.handle_compaction_command(state, cmd).await,
+            ActorCommand::RecordProactiveFailure { .. } | ActorCommand::ProactiveCheck { .. } => {
+                self.handle_proactive_command(state, cmd).await
+            }
+            ActorCommand::SwitchModel { .. } | ActorCommand::SnapshotForWarmFork { .. } => {
+                self.handle_model_command(state, cmd).await
+            }
+        }
+    }
+
+    async fn handle_message_command(
+        &mut self,
+        state: &mut InstanceState,
+        cmd: ActorCommand,
+    ) -> bool {
+        match cmd {
+            ActorCommand::MailboxWake { .. } => {
+                if state.active_turn.is_none()
+                    && !self.exec.auto_recall_in_flight
+                    && state.lifecycle == LifecycleState::Active
+                {
+                    match retry_store_op(|| {
+                        self.handles
+                            .store
+                            .pop_mailbox_fenced(&state.id, state.fence)
+                    })
+                    .await
+                    {
+                        Ok(Some(item)) => {
+                            return self.start_mailbox_turn(state, item).await;
+                        }
+                        Err(StoreError::FenceLost {
+                            expected, observed, ..
+                        }) => {
+                            let effects = borril_kernel::step(
+                                state,
+                                KernelEvent::FenceLost { expected, observed },
+                            );
+                            return self.drive_effects(state, effects, false).await;
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            }
+            ActorCommand::Steer {
+                steer, by, reply, ..
+            } => {
+                if let Some(stream_task) = self.exec.active_stream.as_ref()
+                    && stream_task.output_emitted.load(Ordering::Acquire)
+                {
+                    let _ = borril_kernel::step(
+                        state,
+                        KernelEvent::ModelOutputStarted {
+                            request_id: stream_task.request_id,
+                        },
+                    );
+                }
+                let mut steer = steer;
+                let judging = state
+                    .suspended
+                    .as_ref()
+                    .filter(|s| s.interaction.kind == JUDGE_INTERACTION_KIND)
+                    .map(|s| s.turn_id.clone());
+                let mut applied = state.accepts_steer() || judging.is_some();
+                if applied
+                    && let Some(turn_id) =
+                        judging.or_else(|| state.active_turn.as_ref().map(|t| t.turn_id.clone()))
+                {
+                    match retry_store_op(|| {
+                        self.handles.store.insert_pending_steer_fenced(
+                            &state.id,
+                            state.fence,
+                            &turn_id,
+                            &steer,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(seq) => steer.seq = seq,
+                        Err(e) => {
+                            tracing::warn!(instance_id = %state.id.canonical(), "could not persist a steer: {e}");
+                            applied = false;
+                        }
+                    }
+                }
+                let echo = applied
+                    .then(|| state.active_turn.as_ref().map(|t| t.turn_id.clone()))
+                    .flatten()
+                    .or_else(|| {
+                        applied
+                            .then(|| state.suspended.as_ref().map(|s| s.turn_id.clone()))
+                            .flatten()
+                    })
+                    .map(|turn_id| AgentEvent::UserMessage {
+                        turn_id,
+                        text: self.handles.hygiene.mask_str(&steer.content),
+                        attachments: Vec::new(),
+                        source: MessageSource::Host { by },
+                        steer: true,
+                    });
+                let effects = if applied || !state.accepts_steer() {
+                    borril_kernel::step(state, KernelEvent::SteeringArrived(steer))
+                } else {
+                    Vec::new()
+                };
+                if let Some(echo) = echo {
+                    self.handles.events.emit_agent_event(echo);
+                }
+                if let Some(sender) = take_reply(&reply) {
+                    let _ = sender.send(applied);
+                }
+                sync_live_turn(state, &self.handles.live_turn, self.exec.turn_started_ms);
+                self.drive_effects(state, effects, false).await
+            }
+            ActorCommand::Notice { notice, reply, .. } => {
+                let effects = borril_kernel::step(state, KernelEvent::NoticeArrived(notice));
+                let done = self.drive_effects(state, effects, false).await;
+                if let Some(sender) = take_reply(&reply) {
+                    let _ = sender.send(true);
+                }
+                done
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    async fn handle_head_move_command(
+        &mut self,
+        state: &mut InstanceState,
+        cmd: ActorCommand,
+    ) -> bool {
+        match cmd {
+            ActorCommand::HeadMove { request, reply, .. } => {
+                let Some(sender) = take_reply(&reply) else {
+                    return false;
+                };
+                let pending =
+                    match retry_store_op(|| self.handles.store.pending_mailbox_count(&state.id))
+                        .await
+                    {
+                        Ok(n) => n,
+                        Err(err) => {
+                            let _ = sender.send(Err(err.into()));
+                            return false;
+                        }
+                    };
+                let queued_messages = u32::try_from(pending).unwrap_or(u32::MAX);
+                let now_ms = now_epoch_ms();
+                let op_id = format!("headmove_{}", uuid::Uuid::new_v4().simple());
+                let (move_kind, new_turn_id) = match &request {
+                    HeadMoveRequest::Undo { .. } => (crate::hooks::HeadMoveKind::Undo, None),
+                    HeadMoveRequest::Redo => (crate::hooks::HeadMoveKind::Redo, None),
+                    HeadMoveRequest::Edit { envelope, .. } => (
+                        crate::hooks::HeadMoveKind::Edit,
+                        Some(envelope.turn_id.clone()),
+                    ),
+                };
+                let event = match request {
+                    HeadMoveRequest::Undo { turns } => KernelEvent::UndoRequested {
+                        op_id,
+                        turns,
+                        queued_messages,
+                        now_ms,
+                    },
+                    HeadMoveRequest::Redo => KernelEvent::RedoRequested {
+                        op_id,
+                        queued_messages,
+                        now_ms,
+                    },
+                    HeadMoveRequest::Edit {
+                        replaces_turn_id,
+                        envelope,
+                    } => KernelEvent::EditRequested {
+                        replaces_turn_id,
+                        envelope: *envelope,
+                        queued_messages,
+                        now_ms,
+                    },
+                };
+                let snapshot = HeadMoveSnapshot::take(state);
+                let mut effects = borril_kernel::step(state, event);
+                if effects.is_empty() {
+                    let _ = sender.send(Err(crate::RuntimeError::Validation(format!(
+                        "instance '{}' was unloaded before the change was made",
+                        state.id.canonical()
+                    ))));
+                    return false;
+                }
+                let (fence, entries, last_message_at_ms, event, dispatch) = match effects.remove(0)
+                {
+                    Effect::HeadMoveRefused { refusal, .. } => {
+                        let _ = sender.send(Err(crate::RuntimeError::HeadMoveRefused(refusal)));
+                        return false;
+                    }
+                    Effect::PersistHeadMove {
+                        fence,
+                        entries,
+                        last_message_at_ms,
+                        event,
+                        dispatch,
+                    } => (fence, entries, last_message_at_ms, event, dispatch),
+                    other => {
+                        snapshot.restore(state);
+                        let _ = sender.send(Err(crate::RuntimeError::Validation(format!(
+                            "unexpected kernel effect for a head move: {other:?}"
+                        ))));
+                        return false;
+                    }
+                };
+                let report = match &event {
+                    HostEvent::TurnsUndone(report) | HostEvent::TurnsRedone(report) => {
+                        report.clone()
+                    }
+                    other => {
+                        snapshot.restore(state);
+                        let _ = sender.send(Err(crate::RuntimeError::Validation(format!(
+                            "unexpected host event for a head move: {other:?}"
+                        ))));
+                        return false;
+                    }
+                };
+                let res = retry_store_op(|| {
+                    self.handles.store.apply_head_move_fenced(
+                        &state.id,
+                        fence,
+                        &entries,
+                        &event,
+                        last_message_at_ms,
+                        dispatch.as_ref(),
+                        self.handles.lease_ms,
+                        now_epoch_ms(),
+                    )
+                })
+                .await;
+                match res {
+                    Ok(()) => {}
+                    Err(StoreError::MailboxBusy { pending, .. }) => {
+                        snapshot.restore(state);
+                        let _ = sender.send(Err(crate::RuntimeError::HeadMoveRefused(
+                            HeadMoveRefusal::QueuedMessages {
+                                count: u32::try_from(pending).unwrap_or(u32::MAX),
+                            },
+                        )));
+                        return false;
+                    }
+                    Err(StoreError::FenceLost {
+                        instance_id,
+                        expected,
+                        observed,
+                    }) => {
+                        let _ = sender.send(Err(StoreError::FenceLost {
+                            instance_id,
+                            expected,
+                            observed,
+                        }
+                        .into()));
+                        let effects = borril_kernel::step(
+                            state,
+                            KernelEvent::FenceLost { expected, observed },
+                        );
+                        return self.drive_effects(state, effects, false).await;
+                    }
+                    Err(err) => {
+                        snapshot.restore(state);
+                        let _ = sender.send(Err(err.into()));
+                        return false;
+                    }
+                }
+                if let Some(session) = self.provider_session.lock().await.as_mut() {
+                    session.reset_continuation(HEAD_MOVED_RESET).await;
+                }
+                if let Some(session) = self.fallback_session.lock().await.as_mut() {
+                    session.reset_continuation(HEAD_MOVED_RESET).await;
+                }
+                self.exec.cancel_background_review();
+                if let Some(hook) = self.handles.hooks.snapshot().await {
+                    let input = crate::hooks::HeadMoveInput {
+                        instance_id: state.id.canonical(),
+                        kind: move_kind,
+                        turn_ids: report.turn_ids.clone(),
+                        head_turn_id: state.frame.entries().last().map(|e| e.turn_id.clone()),
+                        new_turn_id,
+                    };
+                    let hook_timeout = self.handles.config_snapshot().hook_timeout;
+                    if tokio::time::timeout(hook_timeout, hook.after_head_move(input))
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(instance_id = %state.id.canonical(), "after_head_move hook timed out");
+                    }
+                }
+                self.handles.events.emit_host(event);
+                let _ = sender.send(Ok(report));
+                self.drive_effects(state, effects, false).await
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    async fn handle_resume_command(
+        &mut self,
+        state: &mut InstanceState,
+        cmd: ActorCommand,
+    ) -> bool {
+        match cmd {
+            ActorCommand::Resume {
+                interaction_id,
+                decision,
+                ..
+            } => {
+                self.exec.cancel_background_review();
+                self.exec.yield_continuations = 0;
+                self.exec.turn_started_ms = Some(now_epoch_ms());
+                if !state.is_child_subagent {
+                    state.tree_budget = fresh_turn_tree_budget(&state.template);
+                }
+                if let Some(suspended) = &state.suspended {
+                    crate::hooks::run_before_resume_hook(
+                        &self.handles.hooks,
+                        self.handles.config_snapshot().hook_timeout,
+                        &state.id,
+                        &suspended.turn_id,
+                    )
+                    .await;
+                }
+                let effects = borril_kernel::step(
+                    state,
+                    KernelEvent::HostResume {
+                        interaction_id,
+                        decision,
+                        now_ms: now_epoch_ms(),
+                    },
+                );
+                sync_live_turn(state, &self.handles.live_turn, self.exec.turn_started_ms);
+                self.drive_effects(state, effects, false).await
+            }
+            ActorCommand::Cancel { reason } => {
+                let force_handoff = matches!(reason, CancelReason::DaemonHandoff);
+                let kev = prepare_cancel_event(state, reason, self.handles, self.exec);
+                let effects = borril_kernel::step(state, kev);
+                sync_live_turn(state, &self.handles.live_turn, self.exec.turn_started_ms);
+                self.drive_effects(state, effects, force_handoff).await
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    async fn handle_compaction_command(
+        &mut self,
+        state: &mut InstanceState,
+        cmd: ActorCommand,
+    ) -> bool {
+        match cmd {
+            ActorCommand::Prewarm { .. } => {
+                if self.provider_session.lock().await.is_none() {
+                    let provider = self.handles.provider();
+                    let model = state.template.model_policy.primary.model.clone();
+                    let key = state.id.canonical();
+                    let tx = self.internal_tx.clone();
+                    let fut = async move {
+                        let opened = provider
+                            .open_session(SessionConfig {
+                                model,
+                                prompt_cache_key: Some(key),
+                                cache_retention: CacheRetention::Standard,
+                            })
+                            .await
+                            .ok();
+                        let _ = tx
+                            .send(ActorInternalEvent::PrewarmSessionOpened(opened))
+                            .await;
+                    };
+                    if let Some(rt) = self.handles.runtime.upgrade() {
+                        rt.spawn_background_task(fut);
+                    } else {
+                        tokio::spawn(fut);
+                    }
+                }
+                state.idle_since_ms = Some(now_epoch_ms());
+                false
+            }
+            ActorCommand::IdleCompaction {
+                port_id,
+                use_fallback,
+                cache_expires_at_ms,
+                ..
+            } => {
+                if now_epoch_ms().saturating_add(IDLE_COMPACTION_MISSED_MARGIN_MS)
+                    >= cache_expires_at_ms
+                {
+                    return false;
+                }
+                let effects = borril_kernel::step(
+                    state,
+                    KernelEvent::IdleCompactionDue {
+                        port_id,
+                        use_fallback,
+                    },
+                );
+                self.drive_effects(state, effects, false).await
+            }
+            ActorCommand::Compact {
+                instructions,
+                reply,
+                _residency_guard,
+            } => {
+                if state.lifecycle == LifecycleState::Suspended {
+                    if let Some(sender) = take_reply(&reply) {
+                        let _ = sender.send(Err(
+                            "the instance is suspended on an interaction; resolve it first".into(),
+                        ));
+                    }
+                    return false;
+                }
+                if let Some(bg) = state.background_compaction.as_ref() {
+                    if let Some(sender) = take_reply(&reply) {
+                        self.exec.compact_waiters.push(CompactWaiter {
+                            reply: sender,
+                            target_seq: bg.new_checkpoint_seq,
+                            joined: true,
+                        });
+                    }
+                    return false;
+                }
+                if state.active_turn.is_some() {
+                    self.exec
+                        .deferred_compactions
+                        .push_back(ActorCommand::Compact {
+                            instructions,
+                            reply,
+                            _residency_guard,
+                        });
+                    return false;
+                }
+                let Some(sender) = take_reply(&reply) else {
+                    return false;
+                };
+                let Some(port_id) = state.template.ports.first().map(|p| p.id.clone()) else {
+                    let _ = sender.send(Err("the template has no input port".into()));
+                    return false;
+                };
+                self.exec.last_background_compaction_error = None;
+                let effects = borril_kernel::step(
+                    state,
+                    KernelEvent::CompactRequested {
+                        port_id,
+                        use_fallback: false,
+                        instructions,
+                    },
+                );
+                match state.background_compaction.as_ref() {
+                    Some(bg) if bg.reason == CompactionReason::Manual && bg.summary.is_none() => {
+                        self.exec.compact_waiters.push(CompactWaiter {
+                            reply: sender,
+                            target_seq: bg.new_checkpoint_seq,
+                            joined: false,
+                        });
+                    }
+                    _ => {
+                        let _ = sender.send(Ok(CompactionReport {
+                            status: CompactionStatus::NothingToCompact,
+                            joined: false,
+                            checkpoint_seq: state.checkpoint_seq,
+                            detail: None,
+                        }));
+                    }
+                }
+                self.drive_effects(state, effects, false).await
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    async fn handle_proactive_command(
+        &mut self,
+        state: &mut InstanceState,
+        cmd: ActorCommand,
+    ) -> bool {
+        match cmd {
+            ActorCommand::RecordProactiveFailure {
+                check_id,
+                error,
+                reply,
+                ..
+            } => {
+                let event = HostEvent::ProactiveCheckFailed { check_id, error };
+                let recorded = retry_store_op(|| {
+                    self.handles.store.append_frame_fenced(
+                        &state.id,
+                        state.fence,
+                        &[],
+                        std::slice::from_ref(&event),
+                        None,
+                        self.handles.lease_ms,
+                        now_epoch_ms(),
+                    )
+                })
+                .await
+                .is_ok();
+                if recorded {
+                    self.handles.events.emit_host(event);
+                }
+                let sender = reply.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(sender) = sender {
+                    let _ = sender.send(recorded);
+                }
+                false
+            }
+            ActorCommand::ProactiveCheck {
+                instructions,
+                context,
+                zone,
+                port_id,
+                now_ms,
+                reply,
+                ..
+            } => {
+                let prep = if state.lifecycle == LifecycleState::Suspended {
+                    ProactivePrep::Suspended
+                } else if state.lifecycle != LifecycleState::Active
+                    || state.active_turn.is_some()
+                    || self.exec.auto_recall_in_flight
+                    || self.exec.pending_mailbox_item.is_some()
+                    || self.exec.proactive_check_running()
+                {
+                    ProactivePrep::Busy
+                } else {
+                    let cancel = CancellationToken::new();
+                    self.exec.active_proactive_cancel = Some(cancel.clone());
+                    let instruction = check_instruction(
+                        &instructions,
+                        &borril_kernel::render_message_stamp(
+                            now_ms,
+                            &zone,
+                            state.last_message_at_ms,
+                        ),
+                        context.as_deref(),
+                    );
+                    ProactivePrep::Ready(Box::new(proactive_request(
+                        state,
+                        self.handles,
+                        instruction,
+                        port_id,
+                        now_ms,
+                        self.exec.last_model_call_ms,
+                        cancel,
+                    )))
+                };
+                let sender = reply.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(sender) = sender
+                    && let Err(ProactivePrep::Ready(request)) = sender.send(prep)
+                {
+                    request.cancel.cancel();
+                }
+                false
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    async fn handle_model_command(&mut self, state: &mut InstanceState, cmd: ActorCommand) -> bool {
+        match cmd {
+            ActorCommand::SwitchModel {
+                choice,
+                provider,
+                guard,
+                reply,
+                _residency_guard,
+            } => {
+                if state.lifecycle == LifecycleState::Suspended || state.suspended.is_some() {
+                    if let Some(sender) = take_reply(&reply) {
+                        let _ = sender.send(Err(RuntimeError::Validation(
+                        "the session is suspended on an interaction; resolve it before switching models"
+                            .into(),
+                    )));
+                    }
+                    return false;
+                }
+                if state.active_turn.is_some() {
+                    self.exec
+                        .deferred_compactions
+                        .push_back(ActorCommand::SwitchModel {
+                            choice,
+                            provider,
+                            guard,
+                            reply,
+                            _residency_guard,
+                        });
+                    return false;
+                }
+                let Some(sender) = take_reply(&reply) else {
+                    return false;
+                };
+                let result = switch_model_now(
+                    state,
+                    self.handles,
+                    self.exec,
+                    self.provider_session,
+                    choice,
+                    provider,
+                    guard,
+                )
+                .await;
+                let _ = sender.send(result);
+                false
+            }
+            ActorCommand::SnapshotForWarmFork { reply, .. } => {
+                let _ = reply.send(WarmForkSnapshot {
+                    frame: state.frame.clone(),
+                    host_truth_baseline: state.host_truth_baseline.clone(),
+                    core_profile: state.core_profile.clone(),
+                    core_profile_baseline: state.core_profile_baseline.clone(),
+                    checkpoint_seq: state.checkpoint_seq,
+                    compaction_summary: state.compaction_summary.clone(),
+                    thinking_floor_seq: state.thinking_floor_seq,
+                    template: self.handles.template.spec.clone(),
+                    prompt_cache_key: state.id.canonical(),
+                });
+                false
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    async fn drive_persistence_effects(
+        &mut self,
+        state: &mut InstanceState,
+        effect: Effect,
+        effects: &mut Vec<Effect>,
+        idx: usize,
+    ) -> EffectStep {
+        match effect {
+            Effect::PersistFrameAppend { fence, entries } => {
+                let res = retry_store_op(|| {
+                    self.handles.store.append_frame_fenced(
+                        &state.id,
+                        fence,
+                        &entries,
+                        &[],
+                        Some(&state.host_truth_baseline),
+                        self.handles.lease_ms,
+                        now_epoch_ms(),
+                    )
+                })
+                .await;
+                match res {
+                    Ok(()) => {}
+                    Err(StoreError::FenceLost {
+                        expected, observed, ..
+                    }) => {
+                        effects.extend(borril_kernel::step(
+                            state,
+                            KernelEvent::FenceLost { expected, observed },
+                        ));
+                    }
+                    Err(err) => {
+                        return EffectStep::Return(
+                            fail_turn_on_store_error(
+                                state,
+                                self.handles,
+                                self.exec,
+                                self.cleanup,
+                                &err,
+                            )
+                            .await,
+                        );
+                    }
+                }
+            }
+            Effect::PersistToolCalls {
+                fence,
+                batch_id,
+                assistant_entry,
+            } => {
+                let res = retry_store_op(|| {
+                    self.handles.store.append_frame_fenced(
+                        &state.id,
+                        fence,
+                        std::slice::from_ref(&assistant_entry),
+                        &[],
+                        None,
+                        self.handles.lease_ms,
+                        now_epoch_ms(),
+                    )
+                })
+                .await;
+                let ack_ev = match res {
+                    Ok(()) => KernelEvent::ToolCallsPersisted { batch_id },
+                    Err(StoreError::FenceLost {
+                        expected, observed, ..
+                    }) => KernelEvent::FenceLost { expected, observed },
+                    Err(err) => {
+                        return EffectStep::Return(
+                            fail_turn_on_store_error(
+                                state,
+                                self.handles,
+                                self.exec,
+                                self.cleanup,
+                                &err,
+                            )
+                            .await,
+                        );
+                    }
+                };
+                effects.extend(borril_kernel::step(state, ack_ev));
+            }
+            Effect::PersistCheckpoint {
+                fence,
+                checkpoint_seq,
+                summary,
+                core_profile_baseline,
+                host_truth_baseline,
+                thinking_floor_seq,
+            } => {
+                reset_provider_sessions(
+                    &[self.provider_session, self.fallback_session],
+                    "compacted",
+                )
+                .await;
+                let res = retry_store_op(|| {
+                    self.handles.store.advance_checkpoint_fenced(
+                        &state.id,
+                        fence,
+                        checkpoint_seq,
+                        &summary,
+                        &core_profile_baseline,
+                        &host_truth_baseline,
+                        thinking_floor_seq,
+                        now_epoch_ms(),
+                    )
+                })
+                .await;
+                match res {
+                    Ok(()) => {}
+                    Err(StoreError::FenceLost {
+                        expected, observed, ..
+                    }) => {
+                        effects.truncate(idx);
+                        effects.extend(borril_kernel::step(
+                            state,
+                            KernelEvent::FenceLost { expected, observed },
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            instance_id = %state.id.canonical(),
+                            error = %err,
+                            "could not persist a background compaction; it will be redone"
+                        );
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        EffectStep::Done
+    }
+
+    async fn drive_model_effects(
+        &mut self,
+        state: &mut InstanceState,
+        effect: Effect,
+    ) -> EffectStep {
+        match effect {
+            Effect::CallModel {
+                request_id,
+                request,
+                use_fallback,
+                spend_limit,
+            } => {
+                self.exec.last_model_call_ms = Some(now_epoch_ms());
+                if let Some(prev) = self.exec.active_stream.take() {
+                    prev.cancel_gracefully().await;
+                }
+                self.exec.speculative_cancel.cancel();
+                clear_speculative_reads(&self.exec.speculative_reads).await;
+                self.exec.speculative_reads = Arc::new(Mutex::new(HashMap::new()));
+                self.exec.speculative_cancel = CancellationToken::new();
+
+                let resolved = if use_fallback
+                    && let Some(fb) = state.template.model_policy.fallback.as_ref()
+                {
+                    resolve_provider_for_id(&fb.provider, self.handles)
+                        .await
+                        .map(|fb_provider| {
+                            (fb_provider, fb.model.clone(), self.fallback_session.clone())
+                        })
+                } else {
+                    Ok((
+                        self.handles.provider(),
+                        state.template.model_policy.primary.model.clone(),
+                        self.provider_session.clone(),
+                    ))
+                };
+                let (effective_provider, effective_model, effective_session_slot) = match resolved {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        let _ = self
+                            .kernel_bridge_tx
+                            .send(KernelEvent::ModelFailed {
+                                request_id,
+                                error: ModelError::InvalidRequest {
+                                    detail: error.to_string(),
+                                },
+                                now_ms: now_epoch_ms(),
+                            })
+                            .await;
+                        return EffectStep::Done;
+                    }
+                };
+
+                let stream_cancel = CancellationToken::new();
+                let output_emitted = Arc::new(AtomicBool::new(false));
+                let visible_text = Arc::new(StdMutex::new(String::new()));
+                let turn_id = state
+                    .active_turn
+                    .as_ref()
+                    .map(|t| t.turn_id.clone())
+                    .unwrap_or_default();
+                let step_index = state
+                    .active_turn
+                    .as_ref()
+                    .map(|t| t.step_index)
+                    .unwrap_or(0);
+
+                let (dynamic_tools, policies) = step_tools(state, self.handles, self.exec).await;
+                let cfg = self.handles.config_snapshot();
+
+                let handle = spawn_model_stream_task(ModelStreamParams {
+                    request_id,
+                    turn_id: turn_id.clone(),
+                    root_turn_id: turn_id,
+                    step_index,
+                    depth: u8::from(state.is_child_subagent),
+                    instance_id: state.id.clone(),
+                    root_instance_id: state.id.clone(),
+                    fence: state.fence,
+                    prompt_cache_key: state.id.canonical(),
+                    model_name: effective_model,
+                    template: state.template.clone(),
+                    template_generation: self.handles.template.generation,
+                    tree_budget: state.tree_budget.clone(),
+                    spend_limit,
+                    runtime: Some(self.handles.runtime.clone()),
+                    request,
+                    session_slot: effective_session_slot,
+                    provider: effective_provider,
+                    pricing: self.handles.pricing.clone(),
+                    tools: dynamic_tools,
+                    store: self.handles.store.clone(),
+                    hygiene: self.handles.hygiene.clone(),
+                    hooks: self.handles.hooks.clone(),
+                    telemetry: self.handles.telemetry.clone(),
+                    events: Some(self.handles.events.clone()),
+                    context: state.context_usage(),
+                    internal_tx: self.kernel_bridge_tx.clone(),
+                    speculative_reads: self.exec.speculative_reads.clone(),
+                    speculative_cancel: self.exec.speculative_cancel.clone(),
+                    speculative_dedup: self.exec.speculative_dedup.clone(),
+                    speculative_enabled: cfg.speculative_execution,
+                    speculative_safe_tools: policies.speculative_safe.clone(),
+                    tool_permissions: policies.permissions.clone(),
+                    scrub_tags: cfg.scrub_tags,
+                    tool_timeout: cfg.tool_timeout,
+                    max_tool_timeout: cfg.max_tool_timeout,
+                    hook_timeout: cfg.hook_timeout,
+                    max_error_bytes: cfg.max_tool_error_bytes,
+                    output_emitted: output_emitted.clone(),
+                    visible_text: visible_text.clone(),
+                    prefix_gate: None,
+                    cancel: stream_cancel.clone(),
+                });
+                self.exec.active_stream = Some(ActiveStreamTask {
+                    request_id,
+                    cancel: stream_cancel,
+                    output_emitted,
+                    visible_text,
+                    handle: Some(handle),
+                });
+            }
+            Effect::CancelModelStream { .. } => {
+                if let Some(prev) = self.exec.active_stream.take() {
+                    prev.cancel_gracefully().await;
+                }
+                self.exec.speculative_cancel.cancel();
+                clear_speculative_reads(&self.exec.speculative_reads).await;
+                self.exec.speculative_reads = Arc::new(Mutex::new(HashMap::new()));
+                self.exec.speculative_cancel = CancellationToken::new();
+                reset_provider_sessions(
+                    &[self.provider_session, self.fallback_session],
+                    "stream_cancelled",
+                )
+                .await;
+            }
+            Effect::ScheduleBackoff {
+                turn_id,
+                generation,
+                retry_at_ms,
+            } => {
+                if let Some(c) = self.exec.active_backoff_cancel.take() {
+                    c.cancel();
+                }
+                clear_speculative_reads(&self.exec.speculative_reads).await;
+                let backoff_cancel = CancellationToken::new();
+                self.exec.active_backoff_cancel = Some(backoff_cancel.clone());
+                let wait_ms = retry_at_ms.saturating_sub(now_epoch_ms());
+                let attempt = state
+                    .active_turn
+                    .as_ref()
+                    .map(|t| t.model_retries)
+                    .unwrap_or(1);
+                self.handles.events.emit_agent_event(AgentEvent::Retrying {
+                    turn_id: turn_id.clone(),
+                    attempt,
+                    delay_ms: wait_ms,
+                    reason: "transient model error backoff".into(),
+                });
+                let tx = self.kernel_bridge_tx.clone();
+                let fut = async move {
+                    tokio::select! {
+                        biased;
+                        () = backoff_cancel.cancelled() => {}
+                        () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {
+                            let _ = tx.send(KernelEvent::BackoffElapsed { turn_id, generation }).await;
+                        }
+                    }
+                };
+                if let Some(rt) = self.handles.runtime.upgrade() {
+                    rt.spawn_background_task(fut);
+                } else {
+                    tokio::spawn(fut);
+                }
+            }
+            _ => unreachable!(),
+        }
+        EffectStep::Done
+    }
+
+    async fn drive_tool_effects(
+        &mut self,
+        state: &mut InstanceState,
+        effect: Effect,
+    ) -> EffectStep {
+        match effect {
+            Effect::ReviewToolCalls { batch_id, calls } => {
+                let hooks = self.handles.hooks.snapshot().await;
+                let hygiene = self.handles.hygiene.clone();
+                let timeout = self.handles.config_snapshot().hook_timeout;
+                let instance_id = state.id.canonical();
+                let turn_id = state
+                    .active_turn
+                    .as_ref()
+                    .map(|t| t.turn_id.clone())
+                    .unwrap_or_default();
+                let tx = self.kernel_bridge_tx.clone();
+                tokio::spawn(async move {
+                    let reviews =
+                        review_tool_calls(hooks, &hygiene, instance_id, turn_id, calls, timeout)
+                            .await;
+                    let _ = tx
+                        .send(KernelEvent::ToolCallsReviewed { batch_id, reviews })
+                        .await;
+                });
+            }
+            Effect::JudgeToolCall { request } => {
+                if let Some(c) = self.exec.active_judge_cancel.take() {
+                    c.cancel();
+                }
+                let judge_cancel = CancellationToken::new();
+                self.exec.active_judge_cancel = Some(judge_cancel.clone());
+                spawn_judge(
+                    state,
+                    self.handles,
+                    request,
+                    self.kernel_bridge_tx.clone(),
+                    judge_cancel,
+                )
+                .await;
+            }
+            Effect::ExecuteToolBatch { batch_id, calls } => {
+                let tool_cancel = CancellationToken::new();
+                self.exec.active_tool_cancel = Some(tool_cancel.clone());
+                let spec_cancel = self.exec.speculative_cancel.clone();
+                let turn_id = state
+                    .active_turn
+                    .as_ref()
+                    .map(|t| t.turn_id.clone())
+                    .unwrap_or_default();
+                let budget_deadline = state
+                    .turn_budget_deadline_ms()
+                    .map(|deadline_ms| (turn_id.clone(), deadline_ms));
+                let step_index = state
+                    .active_turn
+                    .as_ref()
+                    .map(|t| t.step_index)
+                    .unwrap_or(0);
+                let ctx = ActorContext::new(
+                    state.id.clone(),
+                    state.id.clone(),
+                    state.fence,
+                    turn_id.clone(),
+                    turn_id,
+                    u8::from(state.is_child_subagent),
+                    self.handles.template.generation,
+                    None,
+                    state.tree_budget.clone(),
+                    tool_cancel,
+                    false,
+                    false,
+                );
+                let (registry, policies) = step_tools(state, self.handles, self.exec).await;
+                let calls = tighten_calls(calls, &policies);
+                let (calls, refused) = recheck_permissions(&state.permissions, calls);
+                refuse_calls(batch_id, refused, self.kernel_bridge_tx.clone());
+                let batch_opts = tool_batch_options(
+                    &self.handles.config_snapshot(),
+                    &policies,
+                    Some(self.handles.events.clone()),
+                    step_index,
+                );
+                let store = self.handles.store.clone();
+                let hygiene = self.handles.hygiene.clone();
+                let hooks = self.handles.hooks.snapshot().await;
+                let telemetry = self.handles.telemetry.clone();
+                let tx = self.kernel_bridge_tx.clone();
+                let fatal_tx = self.internal_tx.clone();
+                let speculative = SpeculativeBatch {
+                    reads: self.exec.speculative_reads.clone(),
+                    cancel: spec_cancel,
+                    policies,
+                };
+
+                let budget_tx = tx.clone();
+                let handle = tokio::spawn(run_tool_batch_within_budget(
+                    run_tool_batch_with_speculative_opts(
+                        batch_id,
+                        calls,
+                        registry,
+                        store,
+                        hygiene,
+                        hooks,
+                        Some(telemetry),
+                        ctx,
+                        speculative,
+                        tx,
+                        Some(fatal_tx),
+                        batch_opts,
+                    ),
+                    batch_id,
+                    budget_deadline,
+                    budget_tx,
+                ));
+                self.exec.active_tool_handle = Some(handle);
+            }
+            Effect::CancelToolBatch { .. } => {
+                self.exec.speculative_cancel.cancel();
+                if let Some(c) = self.exec.active_tool_cancel.take() {
+                    c.cancel();
+                }
+            }
+            _ => unreachable!(),
+        }
+        EffectStep::Done
+    }
+
+    async fn drive_suspension_commit_compaction_effects(
+        &mut self,
+        state: &mut InstanceState,
+        effect: Effect,
+        effects: &mut Vec<Effect>,
+        idx: usize,
+    ) -> EffectStep {
+        match effect {
+            Effect::PersistSuspension { fence, snapshot }
+                if snapshot.interaction.kind == JUDGE_INTERACTION_KIND =>
+            {
+                let interaction_id = snapshot.interaction.interaction_id.clone();
+                let res = retry_store_op(|| {
+                    self.handles.store.persist_judge_wait_fenced(
+                        &state.id,
+                        fence,
+                        &snapshot,
+                        now_epoch_ms(),
+                    )
+                })
+                .await;
+                let ack_ev = match res {
+                    Ok(()) => KernelEvent::SuspensionPersisted { interaction_id },
+                    Err(StoreError::FenceLost {
+                        expected, observed, ..
+                    }) => KernelEvent::FenceLost { expected, observed },
+                    Err(err) => {
+                        return EffectStep::Return(
+                            fail_turn_on_store_error(
+                                state,
+                                self.handles,
+                                self.exec,
+                                self.cleanup,
+                                &err,
+                            )
+                            .await,
+                        );
+                    }
+                };
+                effects.extend(borril_kernel::step(state, ack_ev));
+            }
+            Effect::PersistSuspension { fence, snapshot } => {
+                let ev = HostEvent::TurnSuspended {
+                    turn_id: snapshot.turn_id.clone(),
+                    interaction: snapshot.interaction.clone(),
+                };
+                let interaction_id = snapshot.interaction.interaction_id.clone();
+                let res = retry_store_op(|| {
+                    self.handles.store.persist_suspension_fenced(
+                        &state.id,
+                        fence,
+                        &snapshot,
+                        std::slice::from_ref(&ev),
+                        now_epoch_ms(),
+                    )
+                })
+                .await;
+                let ack_ev = match res {
+                    Ok(()) => {
+                        match self.handles.runtime.upgrade() {
+                            Some(rt) => {
+                                let _inst_lock = rt.acquire_instance_lock(&state.id).await;
+                                self.cleanup.remove_now().await;
+                            }
+                            None => self.cleanup.remove_now().await,
+                        }
+                        crate::hooks::run_after_suspend_hook(
+                            &self.handles.hooks,
+                            self.handles.config_snapshot().hook_timeout,
+                            &state.id,
+                            &snapshot.turn_id,
+                        )
+                        .await;
+                        KernelEvent::SuspensionPersisted { interaction_id }
+                    }
+                    Err(StoreError::FenceLost {
+                        expected, observed, ..
+                    }) => KernelEvent::FenceLost { expected, observed },
+                    Err(err) => {
+                        return EffectStep::Return(
+                            fail_turn_on_store_error(
+                                state,
+                                self.handles,
+                                self.exec,
+                                self.cleanup,
+                                &err,
+                            )
+                            .await,
+                        );
+                    }
+                };
+                effects.extend(borril_kernel::step(state, ack_ev));
+            }
+            Effect::CancelBackgroundCompaction => {
+                if let Some(c) = self.exec.background_compaction_cancel.take() {
+                    c.cancel();
+                }
+            }
+            Effect::ArmIdleCompaction {
+                fence,
+                port_id,
+                use_fallback,
+            } => {
+                let Some(last_call_ms) = self.exec.last_model_call_ms else {
+                    return EffectStep::SkipSync;
+                };
+                let model = match state.template.model_policy.fallback.as_ref() {
+                    Some(fb) if use_fallback => fb.clone(),
+                    _ => state.template.model_policy.primary.clone(),
+                };
+                let provider = if use_fallback {
+                    match resolve_provider_for_id(&model.provider, self.handles).await {
+                        Ok(provider) => provider,
+                        Err(error) => {
+                            tracing::warn!(
+                                instance_id = %state.id.canonical(),
+                                error = %error,
+                                "could not arm idle compaction"
+                            );
+                            return EffectStep::SkipSync;
+                        }
+                    }
+                } else {
+                    self.handles.provider()
+                };
+                let Some(ttl_secs) = provider.capabilities(&model.model).idle_compaction_ttl_secs
+                else {
+                    return EffectStep::SkipSync;
+                };
+                let (due_at_ms, cache_expires_at_ms) =
+                    idle_compaction_deadline(last_call_ms, ttl_secs);
+                let res = retry_store_op(|| {
+                    self.handles.store.arm_idle_compaction_fenced(
+                        &state.id,
+                        fence,
+                        due_at_ms,
+                        cache_expires_at_ms,
+                        &port_id,
+                        use_fallback,
+                        now_epoch_ms(),
+                    )
+                })
+                .await;
+                match res {
+                    Ok(()) => self.exec.idle_compaction_maybe_stored = true,
+                    Err(StoreError::FenceLost {
+                        expected, observed, ..
+                    }) => {
+                        effects.truncate(idx);
+                        effects.extend(borril_kernel::step(
+                            state,
+                            KernelEvent::FenceLost { expected, observed },
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            instance_id = %state.id.canonical(),
+                            error = %err,
+                            "could not arm idle compaction"
+                        );
+                    }
+                }
+            }
+            Effect::ClearSuspension { fence } => {
+                let res = retry_store_op(|| {
+                    self.handles
+                        .store
+                        .clear_suspension_fenced(&state.id, fence, now_epoch_ms())
+                })
+                .await;
+                if let Err(err) = res {
+                    match err {
+                        StoreError::FenceLost {
+                            expected, observed, ..
+                        } => {
+                            effects.truncate(idx);
+                            effects.extend(borril_kernel::step(
+                                state,
+                                KernelEvent::FenceLost { expected, observed },
+                            ));
+                        }
+                        other => {
+                            return EffectStep::Return(
+                                fail_turn_on_store_error(
+                                    state,
+                                    self.handles,
+                                    self.exec,
+                                    self.cleanup,
+                                    &other,
+                                )
+                                .await,
+                            );
+                        }
+                    }
+                }
+            }
+            Effect::CommitTurn {
+                fence,
+                turn_id,
+                outcome,
+                ..
+            } => {
+                let now = now_epoch_ms();
+                let turn_port_id = state
+                    .active_turn
+                    .as_ref()
+                    .map(|t| t.port_id.clone())
+                    .or_else(|| state.template.ports.first().map(|p| p.id.clone()))
+                    .unwrap_or_default();
+                let should_spawn_review = state.template.background_review
+                    && !state.is_child_subagent
+                    && matches!(outcome, TurnOutcome::Completed { .. });
+
+                let res = retry_store_op(|| {
+                    self.handles.store.commit_turn_fenced(
+                        &state.id,
+                        fence,
+                        &turn_id,
+                        &outcome,
+                        &state.core_profile,
+                        state.core_profile_baseline.as_ref(),
+                        self.handles.lease_ms,
+                        now,
+                    )
+                })
+                .await;
+                self.exec.active_mailbox_row = None;
+                self.exec.turn_started_ms = None;
+                self.exec.yield_continuations = 0;
+                state.recalled_context.clear();
+                if let Some(c) = self.exec.active_gate_cancel.take() {
+                    c.cancel();
+                }
+                if let Some(c) = self.exec.active_backoff_cancel.take() {
+                    c.cancel();
+                }
+                clear_speculative_reads(&self.exec.speculative_reads).await;
+                let ack_ev = match res {
+                    Ok(()) => {
+                        if should_spawn_review {
+                            self.exec.cancel_background_review();
+                            let review_cancel = CancellationToken::new();
+                            self.exec.active_review_cancel = Some(review_cancel.clone());
+                            spawn_background_review(
+                                state,
+                                self.handles,
+                                turn_id.clone(),
+                                turn_port_id,
+                                review_cancel,
+                            )
+                            .await;
+                        }
+                        run_after_turn_hook(self.handles, &state.id, &turn_id, &outcome).await;
+                        KernelEvent::TurnCommitted {
+                            turn_id,
+                            now_ms: now,
+                        }
+                    }
+                    Err(StoreError::FenceLost {
+                        expected, observed, ..
+                    }) => KernelEvent::FenceLost { expected, observed },
+                    Err(err) => {
+                        return EffectStep::Return(
+                            fail_turn_on_store_error(
+                                state,
+                                self.handles,
+                                self.exec,
+                                self.cleanup,
+                                &err,
+                            )
+                            .await,
+                        );
+                    }
+                };
+                effects.extend(borril_kernel::step(state, ack_ev));
+            }
+            Effect::CompactContext {
+                fence,
+                reason,
+                new_checkpoint_seq,
+                entries_to_summarize,
+                previous_summary,
+                instructions,
+                request,
+                use_fallback,
+                thinking_floor_seq,
+                host_truth_baseline,
+                core_profile_baseline,
+            } => {
+                let idle = reason == CompactionReason::Idle;
+                let background = matches!(
+                    reason,
+                    CompactionReason::Background
+                        | CompactionReason::Idle
+                        | CompactionReason::Manual
+                );
+                let slot = if background {
+                    &mut self.exec.background_compaction_cancel
+                } else {
+                    &mut self.exec.active_compaction_cancel
+                };
+                if let Some(prev) = slot.take() {
+                    prev.cancel();
+                }
+                let compact_cancel = CancellationToken::new();
+                *slot = Some(compact_cancel.clone());
+
+                let start_ns = now_unix_nano();
+                let turn_id = state
+                    .active_turn
+                    .as_ref()
+                    .map(|t| t.turn_id.clone())
+                    .unwrap_or_default();
+                emit_compaction_started(Some(&self.handles.events), &turn_id, reason);
+                let instance_id = state.id.clone();
+                let conversation_model = match state.template.model_policy.fallback.as_ref() {
+                    Some(fb) if use_fallback => fb.clone(),
+                    _ => state.template.model_policy.primary.clone(),
+                };
+                let conversation_provider = match if use_fallback {
+                    resolve_provider_for_id(&conversation_model.provider, self.handles).await
+                } else {
+                    Ok(self.handles.provider())
+                } {
+                    Ok(provider) => provider,
+                    Err(error) => {
+                        let detail = error.to_string();
+                        self.handles.telemetry.emit(compaction_failure_span(
+                            &turn_id,
+                            &instance_id,
+                            &turn_id,
+                            start_ns,
+                            detail.clone(),
+                            None,
+                            None,
+                        ));
+                        let _ = self
+                            .internal_tx
+                            .send(ActorInternalEvent::CompactionTaskDone {
+                                turn_id,
+                                reason,
+                                new_checkpoint_seq,
+                                outcome: CompactionTaskOutcome::Failed { detail },
+                            })
+                            .await;
+                        return EffectStep::Done;
+                    }
+                };
+                let conversation_caps =
+                    conversation_provider.capabilities(&conversation_model.model);
+                let transcript_model = state
+                    .template
+                    .model_policy
+                    .utility
+                    .clone()
+                    .unwrap_or_else(|| conversation_model.clone());
+                let transcript_provider =
+                    match resolve_provider_for_id(&transcript_model.provider, self.handles).await {
+                        Ok(provider) => provider,
+                        Err(error) => {
+                            let detail = error.to_string();
+                            self.handles.telemetry.emit(compaction_failure_span(
+                                &turn_id,
+                                &instance_id,
+                                &turn_id,
+                                start_ns,
+                                detail.clone(),
+                                Some(&conversation_model.provider),
+                                Some(&conversation_model.model),
+                            ));
+                            let _ = self
+                                .internal_tx
+                                .send(ActorInternalEvent::CompactionTaskDone {
+                                    turn_id,
+                                    reason,
+                                    new_checkpoint_seq,
+                                    outcome: CompactionTaskOutcome::Failed { detail },
+                                })
+                                .await;
+                            return EffectStep::Done;
+                        }
+                    };
+                let transcript_window = transcript_provider
+                    .capabilities(&transcript_model.model)
+                    .max_context_tokens;
+                let retry_transcript = transcript_retry_target(
+                    &conversation_provider,
+                    &conversation_model,
+                    &transcript_model,
+                    conversation_caps.max_context_tokens,
+                );
+                let plan = derive_compaction_plan(
+                    reason,
+                    idle,
+                    self.exec.last_model_call_ms,
+                    now_epoch_ms(),
+                    conversation_caps.default_cache_ttl_secs,
+                    conversation_caps.max_context_tokens,
+                    retry_transcript.is_some(),
+                );
+                let hook = self.handles.hooks.snapshot().await;
+                let store = self.handles.store.clone();
+                let pricing = self.handles.pricing.clone();
+                let telemetry = self.handles.telemetry.clone();
+                let hook_timeout = self.handles.config_snapshot().hook_timeout;
+                let tx = self.internal_tx.clone();
+                let estimated_input_tokens = request.estimated_input_tokens;
+                let gate = (!background && state.active_turn.is_some()).then(|| {
+                    (
+                        crate::spend_gate::SpendGate {
+                            budget: state.tree_budget.clone(),
+                            pricing: pricing.clone(),
+                            limit: SpendLimit::Cap,
+                        },
+                        conversation_model.clone(),
+                        plan.attempts,
+                    )
+                });
+
+                let fut = async move {
+                    let mut held = None;
+                    let mut per_call_output = None;
+                    if let Some((gate, model, attempts)) = gate {
+                        match reserve_compaction_spend(
+                            &gate,
+                            &model,
+                            estimated_input_tokens,
+                            plan.window_bound,
+                            attempts,
+                            &compact_cancel,
+                        )
+                        .await
+                        {
+                            CompactionReserveOutcome::Reserved(reservation) => {
+                                held = Some(reservation.held);
+                                per_call_output = reservation.per_call_output;
+                            }
+                            CompactionReserveOutcome::Cancelled => return,
+                            CompactionReserveOutcome::Unaffordable => {
+                                let _ = tx
+                                    .send(ActorInternalEvent::CompactionTaskDone {
+                                        turn_id,
+                                        reason,
+                                        new_checkpoint_seq,
+                                        outcome: CompactionTaskOutcome::Failed {
+                                            detail: COMPACTION_UNAFFORDABLE.into(),
+                                        },
+                                    })
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+                    let Some(decision) = run_before_compact_hook(
+                        hook.as_ref(),
+                        hook_timeout,
+                        &compact_cancel,
+                        BeforeCompactInput {
+                            instance_id: instance_id.canonical(),
+                            turn_id: turn_id.clone(),
+                            reason,
+                            entries_count: entries_to_summarize.len(),
+                            new_checkpoint_seq,
+                            previous_summary: previous_summary.clone(),
+                        },
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+
+                    let (summary, degraded, cost_usd, out) = match decision {
+                        BeforeCompactDecision::Decline => {
+                            let detail = "declined by before_compact hook".to_string();
+                            if let Some(held) = held.take() {
+                                held.release();
+                            }
+                            telemetry.emit(compaction_failure_span(
+                                &turn_id,
+                                &instance_id,
+                                &turn_id,
+                                start_ns,
+                                detail.clone(),
+                                None,
+                                None,
+                            ));
+                            let _ = tx
+                                .send(ActorInternalEvent::CompactionTaskDone {
+                                    turn_id,
+                                    reason,
+                                    new_checkpoint_seq,
+                                    outcome: CompactionTaskOutcome::Declined { detail },
+                                })
+                                .await;
+                            return;
+                        }
+                        BeforeCompactDecision::CustomSummary { summary } => {
+                            if let Some(held) = held.take() {
+                                held.release();
+                            }
+                            (summary, false, None, None)
+                        }
+                        BeforeCompactDecision::Proceed => {
+                            let conversation_model_name = conversation_model.model.clone();
+                            let conversation_provider_id = conversation_model.provider.clone();
+                            let out = match run_compaction_pipeline(
+                                CompactionPipeline {
+                                    conversation_provider,
+                                    conversation_model,
+                                    prompt_cache_key: instance_id.canonical(),
+                                    transcript_provider,
+                                    transcript_model,
+                                    transcript_window: Some(transcript_window),
+                                    retry_transcript,
+                                    entries: &entries_to_summarize,
+                                    previous_summary: previous_summary.as_deref(),
+                                    instructions: instructions.as_deref(),
+                                    per_call_output,
+                                    cancel: compact_cancel.clone(),
+                                    reuse_cache: plan.reuse_cache,
+                                    idle,
+                                    log_instance_id: instance_id.canonical(),
+                                },
+                                request,
+                            )
+                            .await
+                            {
+                                Ok(out) => out,
+                                Err(CompactionPipelineError::Cancelled) => return,
+                                Err(CompactionPipelineError::Failed(detail)) => {
+                                    telemetry.emit(compaction_failure_span(
+                                        &turn_id,
+                                        &instance_id,
+                                        &turn_id,
+                                        start_ns,
+                                        detail.clone(),
+                                        Some(&conversation_provider_id),
+                                        Some(&conversation_model_name),
+                                    ));
+                                    let _ = tx
+                                        .send(ActorInternalEvent::CompactionTaskDone {
+                                            turn_id,
+                                            reason,
+                                            new_checkpoint_seq,
+                                            outcome: CompactionTaskOutcome::Failed { detail },
+                                        })
+                                        .await;
+                                    return;
+                                }
+                            };
+                            let cost_usd = settle_compaction_cost(
+                                store.as_ref(),
+                                &pricing,
+                                &instance_id,
+                                &turn_id,
+                                &turn_id,
+                                &out,
+                                start_ns,
+                                held.take(),
+                            )
+                            .await;
+                            (
+                                out.summary.clone(),
+                                out.used_fallback_digest,
+                                Some(cost_usd),
+                                Some(out),
+                            )
+                        }
+                    };
+
+                    if compact_cancel.is_cancelled() {
+                        return;
+                    }
+
+                    let persist_res = if background {
+                        Ok(())
+                    } else {
+                        retry_store_op(|| {
+                            store.advance_checkpoint_fenced(
+                                &instance_id,
+                                fence,
+                                new_checkpoint_seq,
+                                &summary,
+                                &core_profile_baseline,
+                                &host_truth_baseline,
+                                thinking_floor_seq,
+                                now_epoch_ms(),
+                            )
+                        })
+                        .await
+                    };
+
+                    match persist_res {
+                        Ok(()) => {
+                            run_after_compact_hook(
+                                hook.as_ref(),
+                                hook_timeout,
+                                AfterCompactInput {
+                                    instance_id: instance_id.canonical(),
+                                    turn_id: turn_id.clone(),
+                                    reason,
+                                    new_checkpoint_seq,
+                                    summary_chars: summary.chars().count(),
+                                },
+                            )
+                            .await;
+                            match out.as_ref() {
+                                Some(out) => telemetry.emit(compaction_success_span(
+                                    &turn_id,
+                                    &instance_id,
+                                    &turn_id,
+                                    start_ns,
+                                    out,
+                                    cost_usd.unwrap_or(0.0),
+                                )),
+                                None => telemetry.emit(compaction_custom_span(
+                                    &turn_id,
+                                    &instance_id,
+                                    &turn_id,
+                                    start_ns,
+                                )),
+                            }
+                            let _ = tx
+                                .send(ActorInternalEvent::CompactionTaskDone {
+                                    turn_id,
+                                    reason,
+                                    new_checkpoint_seq,
+                                    outcome: CompactionTaskOutcome::Completed { summary, degraded },
+                                })
+                                .await;
+                        }
+                        Err(StoreError::FenceLost {
+                            expected, observed, ..
+                        }) => {
+                            let _ = tx
+                                .send(ActorInternalEvent::CompactionTaskDone {
+                                    turn_id,
+                                    reason,
+                                    new_checkpoint_seq,
+                                    outcome: CompactionTaskOutcome::FenceLost {
+                                        expected,
+                                        observed,
+                                    },
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            let detail = err.to_string();
+                            telemetry.emit(compaction_failure_span(
+                                &turn_id,
+                                &instance_id,
+                                &turn_id,
+                                start_ns,
+                                detail.clone(),
+                                out.as_ref().map(|out| out.provider_id.as_str()),
+                                out.as_ref().map(|out| out.model.as_str()),
+                            ));
+                            let _ = tx
+                                .send(ActorInternalEvent::CompactionTaskDone {
+                                    turn_id,
+                                    reason,
+                                    new_checkpoint_seq,
+                                    outcome: CompactionTaskOutcome::Failed { detail },
+                                })
+                                .await;
+                        }
+                    }
+                };
+
+                if let Some(rt) = self.handles.runtime.upgrade() {
+                    rt.spawn_background_task(fut);
+                } else {
+                    tokio::spawn(fut);
+                }
+            }
+            _ => unreachable!(),
+        }
+        EffectStep::Done
+    }
+
+    async fn drive_port_bus_effects(
+        &mut self,
+        state: &mut InstanceState,
+        effect: Effect,
+    ) -> EffectStep {
+        match effect {
+            Effect::RunPortGate {
+                turn_id,
+                generation,
+                port_id,
+                draft,
+                attempt,
+            } => {
+                if let Some(c) = self.exec.active_gate_cancel.take() {
+                    c.cancel();
+                }
+                let gate_cancel = CancellationToken::new();
+                self.exec.active_gate_cancel = Some(gate_cancel.clone());
+
+                let gate_key = format!("{}:{}", state.template.id, port_id);
+                let gate = self
+                    .handles
+                    .gates
+                    .get(&gate_key)
+                    .or_else(|| self.handles.gates.get(&port_id))
+                    .cloned();
+                let ctx = ActorContext::new(
+                    state.id.clone(),
+                    state.id.clone(),
+                    state.fence,
+                    turn_id.clone(),
+                    turn_id.clone(),
+                    u8::from(state.is_child_subagent),
+                    self.handles.template.generation,
+                    None,
+                    state.tree_budget.clone(),
+                    gate_cancel.clone(),
+                    false,
+                    false,
+                );
+                let tx = self.kernel_bridge_tx.clone();
+                let fut = async move {
+                    let verdict = tokio::select! {
+                        biased;
+                        () = gate_cancel.cancelled() => return,
+                        v = async {
+                            match gate {
+                                Some(handler) => handler.verify(&ctx, &port_id, &draft, attempt).await,
+                                None => borril_kernel::GateVerdict::Pass {
+                                    normalized_output: None,
+                                },
+                            }
+                        } => v,
+                    };
+                    let _ = tx
+                        .send(KernelEvent::PortGateResult {
+                            turn_id,
+                            generation,
+                            verdict,
+                        })
+                        .await;
+                };
+                if let Some(rt) = self.handles.runtime.upgrade() {
+                    rt.spawn_background_task(fut);
+                } else {
+                    tokio::spawn(fut);
+                }
+            }
+            Effect::EmitHostEvent(ev) => {
+                let started = match &ev {
+                    HostEvent::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
+                    _ => None,
+                };
+                self.handles.events.emit_host(ev);
+                if let Some(turn_id) = started
+                    && let Some(message) = self.exec.pending_user_message.take()
+                    && message.turn_id() == Some(turn_id.as_str())
+                {
+                    self.handles.events.emit_agent_event(message);
+                }
+            }
+            Effect::SendBusMessage {
+                target,
+                port_id,
+                payload,
+            } => {
+                if let Some(rt) = self.handles.runtime.upgrade() {
+                    let from = state.id.clone();
+                    rt.spawn_tracked_bus_send(from, target, port_id, payload);
+                } else {
+                    let env = self.handles.hygiene.mask_envelope(borril_kernel::Envelope {
+                        turn_id: format!("bus_{}", uuid::Uuid::new_v4().simple()),
+                        port_id,
+                        sender: borril_kernel::SenderRef::Instance(state.id.clone()),
+                        payload,
+                        attachments: Vec::new(),
+                        host_truth: None,
+                        timestamp_ms: now_epoch_ms(),
+                        preamble: Vec::new(),
+                        provenance: borril_kernel::Provenance::default(),
+                    });
+                    let _ = self
+                        .handles
+                        .store
+                        .enqueue_mailbox(&target, &env, None)
+                        .await;
+                }
+            }
+            _ => unreachable!(),
+        }
+        EffectStep::Done
+    }
+
+    async fn drive_cancel_abort_effects(
+        &mut self,
+        state: &mut InstanceState,
+        effect: Effect,
+        effects: &mut Vec<Effect>,
+        force_handoff_evict: bool,
+    ) -> EffectStep {
+        match effect {
+            Effect::SuspendAndEvict { .. } => {
+                self.exec.cancel_all_inflight().await;
+                if let Some(rt) = self.handles.runtime.upgrade() {
+                    rt.park_notices(&state.id, state.pending_notices.drain(..));
+                    let _inst_lock = rt.acquire_instance_lock(&state.id).await;
+                    self.cleanup.remove_now().await;
+                    drop(_inst_lock);
+                    rt.prune_instance_lock(&state.id).await;
+                } else {
+                    self.cleanup.remove_now().await;
+                }
+                sync_live_turn(state, &self.handles.live_turn, None);
+                EffectStep::Return(true)
+            }
+            Effect::EvictToHibernation => {
+                let is_shutting_down = force_handoff_evict
+                    || self
+                        .handles
+                        .runtime
+                        .upgrade()
+                        .is_some_and(|rt| rt.is_shutting_down());
+
+                let inst_lock = if let Some(rt) = self.handles.runtime.upgrade() {
+                    rt.park_notices(&state.id, state.pending_notices.drain(..));
+                    Some(rt.acquire_instance_lock(&state.id).await)
+                } else {
+                    None
+                };
+
+                let evict_guard = if is_shutting_down {
+                    None
+                } else {
+                    match self.residency_gate.clone().try_write_owned() {
+                        Ok(g) => Some(g),
+                        Err(_) => {
+                            drop(inst_lock);
+                            return EffectStep::SkipSync;
+                        }
+                    }
+                };
+
+                if !is_shutting_down {
+                    let mut saw_work = false;
+                    while let Ok(cmd) = self.cmd_rx.try_recv() {
+                        match cmd {
+                            ActorCommand::Cancel { .. } => {}
+                            other => {
+                                saw_work = true;
+                                self.exec.pending_commands.push_back(other);
+                            }
+                        }
+                    }
+                    if saw_work {
+                        drop(evict_guard);
+                        drop(inst_lock);
+                        return EffectStep::SkipSync;
+                    }
+
+                    if state.lifecycle == LifecycleState::Active {
+                        match self
+                            .handles
+                            .store
+                            .pop_mailbox_fenced(&state.id, state.fence)
+                            .await
+                        {
+                            Ok(Some(item)) => {
+                                self.exec.pending_mailbox_item = Some(item);
+                                drop(evict_guard);
+                                drop(inst_lock);
+                                return EffectStep::SkipSync;
+                            }
+                            Err(StoreError::FenceLost {
+                                expected, observed, ..
+                            }) => {
+                                drop(evict_guard);
+                                drop(inst_lock);
+                                effects.extend(borril_kernel::step(
+                                    state,
+                                    KernelEvent::FenceLost { expected, observed },
+                                ));
+                                return EffectStep::SkipSync;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                self.exec.cancel_all_inflight().await;
+                if let Some(rt) = self.handles.runtime.upgrade() {
+                    rt.cancel_children_of(&state.id);
+                }
+                self.cleanup.remove_now().await;
+                let handed_off_turn = force_handoff_evict
+                    && state.lifecycle != LifecycleState::Suspended
+                    && self.exec.active_mailbox_row.take().is_some();
+                if handed_off_turn {
+                    let _ = retry_store_op(|| {
+                        self.handles.store.release_lease_on_crash_fenced(
+                            &state.id,
+                            state.fence,
+                            now_epoch_ms(),
+                            false,
+                        )
+                    })
+                    .await;
+                } else {
+                    if state.lifecycle != LifecycleState::Suspended
+                        && let Some(row_id) = self.exec.active_mailbox_row.take()
+                    {
+                        let _ = self
+                            .handles
+                            .store
+                            .set_mailbox_status_fenced(&state.id, state.fence, row_id, "queued")
+                            .await;
+                    }
+                    let target_lifecycle = if state.lifecycle == LifecycleState::Suspended {
+                        "suspended"
+                    } else {
+                        "hibernated"
+                    };
+                    let _ = retry_store_op(|| {
+                        self.handles.store.release_lease_fenced(
+                            &state.id,
+                            state.fence,
+                            target_lifecycle,
+                            now_epoch_ms(),
+                        )
+                    })
+                    .await;
+                }
+                sync_live_turn(state, &self.handles.live_turn, None);
+                drop(evict_guard);
+                drop(inst_lock);
+
+                let mut needs_rewake = false;
+                while let Ok(cmd) = self.cmd_rx.try_recv() {
+                    if !matches!(cmd, ActorCommand::Cancel { .. }) {
+                        needs_rewake = true;
+                    }
+                }
+                if let Some(rt) = self.handles.runtime.upgrade() {
+                    rt.prune_instance_lock(&state.id).await;
+                    if needs_rewake && !is_shutting_down {
+                        rt.spawn_wake_instance(state.id.clone());
+                    }
+                }
+                EffectStep::Return(true)
+            }
+            Effect::AbortOnFenceLost => {
+                self.exec.cancel_all_inflight().await;
+                if let Some(rt) = self.handles.runtime.upgrade() {
+                    rt.cancel_children_of(&state.id);
+                }
+                self.cleanup.remove_now().await;
+                let _ = retry_store_op(|| {
+                    self.handles.store.release_lease_fenced(
+                        &state.id,
+                        state.fence,
+                        "hibernated",
+                        now_epoch_ms(),
+                    )
+                })
+                .await;
+                sync_live_turn(state, &self.handles.live_turn, None);
+                EffectStep::Return(true)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    async fn drive_effects(
+        &mut self,
+        state: &mut InstanceState,
+        mut effects: Vec<Effect>,
+        force_handoff_evict: bool,
+    ) -> bool {
+        let mut idx = 0;
+        while idx < effects.len() {
+            let effect = effects[idx].clone();
+            idx += 1;
+            refresh_tool_policies(state, self.handles, self.exec).await;
+            let step = match &effect {
+                Effect::PersistFrameAppend { .. }
+                | Effect::PersistToolCalls { .. }
+                | Effect::PersistCheckpoint { .. } => {
+                    self.drive_persistence_effects(state, effect, &mut effects, idx)
+                        .await
+                }
+                Effect::CallModel { .. }
+                | Effect::CancelModelStream { .. }
+                | Effect::ScheduleBackoff { .. } => self.drive_model_effects(state, effect).await,
+                Effect::ReviewToolCalls { .. }
+                | Effect::JudgeToolCall { .. }
+                | Effect::ExecuteToolBatch { .. }
+                | Effect::CancelToolBatch { .. } => self.drive_tool_effects(state, effect).await,
+                Effect::PersistSuspension { .. }
+                | Effect::ClearSuspension { .. }
+                | Effect::CommitTurn { .. }
+                | Effect::CompactContext { .. }
+                | Effect::CancelBackgroundCompaction
+                | Effect::ArmIdleCompaction { .. } => {
+                    self.drive_suspension_commit_compaction_effects(
+                        state,
+                        effect,
+                        &mut effects,
+                        idx,
+                    )
+                    .await
+                }
+                Effect::RunPortGate { .. }
+                | Effect::SendBusMessage { .. }
+                | Effect::EmitHostEvent(_) => self.drive_port_bus_effects(state, effect).await,
+                Effect::SuspendAndEvict { .. }
+                | Effect::EvictToHibernation
+                | Effect::AbortOnFenceLost => {
+                    self.drive_cancel_abort_effects(
+                        state,
+                        effect,
+                        &mut effects,
+                        force_handoff_evict,
+                    )
+                    .await
+                }
+                Effect::PersistHeadMove { .. } | Effect::HeadMoveRefused { .. } => EffectStep::Done,
+            };
+            match step {
+                EffectStep::Done => {
+                    sync_live_turn(state, &self.handles.live_turn, self.exec.turn_started_ms)
+                }
+                EffectStep::SkipSync => {}
+                EffectStep::Return(value) => return value,
+            }
+        }
+        false
     }
 }
 
@@ -1431,20 +3560,19 @@ async fn run_instance_actor_inner(
         });
     }
     exec.last_model_call_ms = last_active_at_ms;
-    let primary_ctx_window = handles
-        .provider()
-        .capabilities(&state.template.model_policy.primary.model)
-        .max_context_tokens;
-    state.set_model_context_window(Some(primary_ctx_window));
-    if let Some(fallback) = state.template.model_policy.fallback.as_ref()
-        && let Some(provider) = registered_provider_for_id(&fallback.provider, &handles).await
-    {
-        state.set_fallback_model_context_window(Some(
-            provider.capabilities(&fallback.model).max_context_tokens,
-        ));
-    }
     let provider_session: SharedProviderSession = Arc::new(Mutex::new(None));
     let fallback_session: SharedProviderSession = Arc::new(Mutex::new(None));
+    let mut driver = ActorDriver {
+        handles: &handles,
+        residency_gate: &residency_gate,
+        kernel_bridge_tx: &kernel_bridge_tx,
+        internal_tx: &internal_tx,
+        exec: &mut exec,
+        provider_session: &provider_session,
+        fallback_session: &fallback_session,
+        cleanup,
+        cmd_rx: &mut cmd_rx,
+    };
 
     let bridge_tx = internal_tx.clone();
     tokio::spawn(async move {
@@ -1475,22 +3603,7 @@ async fn run_instance_actor_inner(
     for (turn_id, steers) in by_turn {
         let effects =
             borril_kernel::step(&mut state, KernelEvent::SteersRecovered { turn_id, steers });
-        if drive_effects(
-            &mut state,
-            effects,
-            &handles,
-            &residency_gate,
-            &kernel_bridge_tx,
-            &internal_tx,
-            &mut exec,
-            &provider_session,
-            &fallback_session,
-            cleanup,
-            &mut cmd_rx,
-            false,
-        )
-        .await
-        {
+        if driver.drive_effects(&mut state, effects, false).await {
             return;
         }
     }
@@ -1502,22 +3615,7 @@ async fn run_instance_actor_inner(
         .unwrap_or_default();
     for notice in parked {
         let effects = borril_kernel::step(&mut state, KernelEvent::NoticeArrived(notice));
-        if drive_effects(
-            &mut state,
-            effects,
-            &handles,
-            &residency_gate,
-            &kernel_bridge_tx,
-            &internal_tx,
-            &mut exec,
-            &provider_session,
-            &fallback_session,
-            cleanup,
-            &mut cmd_rx,
-            false,
-        )
-        .await
-        {
+        if driver.drive_effects(&mut state, effects, false).await {
             return;
         }
     }
@@ -1525,21 +3623,7 @@ async fn run_instance_actor_inner(
     if state.lifecycle == LifecycleState::Active && state.active_turn.is_none() {
         match retry_store_op(|| handles.store.pop_mailbox_fenced(&state.id, state.fence)).await {
             Ok(Some(item)) => {
-                if start_mailbox_turn(
-                    &mut state,
-                    item,
-                    &handles,
-                    &residency_gate,
-                    &kernel_bridge_tx,
-                    &internal_tx,
-                    &mut exec,
-                    &provider_session,
-                    &fallback_session,
-                    cleanup,
-                    &mut cmd_rx,
-                )
-                .await
-                {
+                if driver.start_mailbox_turn(&mut state, item).await {
                     return;
                 }
             }
@@ -1548,21 +3632,7 @@ async fn run_instance_actor_inner(
             }) => {
                 let effects =
                     borril_kernel::step(&mut state, KernelEvent::FenceLost { expected, observed });
-                let _ = drive_effects(
-                    &mut state,
-                    effects,
-                    &handles,
-                    &residency_gate,
-                    &kernel_bridge_tx,
-                    &internal_tx,
-                    &mut exec,
-                    &provider_session,
-                    &fallback_session,
-                    cleanup,
-                    &mut cmd_rx,
-                    true,
-                )
-                .await;
+                let _ = driver.drive_effects(&mut state, effects, true).await;
                 return;
             }
             Err(err) => {
@@ -1583,75 +3653,33 @@ async fn run_instance_actor_inner(
 
     loop {
         let context_marker = (state.history_version, state.checkpoint_seq);
-        if exec.context_marker != Some(context_marker) {
-            exec.context_marker = Some(context_marker);
+        if driver.exec.context_marker != Some(context_marker) {
+            driver.exec.context_marker = Some(context_marker);
             *handles
                 .context_usage
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = state.context_usage();
         }
-        settle_compact_waiters(&state, &mut exec);
+        settle_compact_waiters(&state, &mut *driver.exec);
         if state.active_turn.is_none()
-            && let Some(cmd) = exec.deferred_compactions.pop_front()
+            && let Some(cmd) = driver.exec.deferred_compactions.pop_front()
         {
-            if handle_actor_command(
-                cmd,
-                &mut state,
-                &handles,
-                &residency_gate,
-                &kernel_bridge_tx,
-                &internal_tx,
-                &mut exec,
-                &provider_session,
-                &fallback_session,
-                cleanup,
-                &mut cmd_rx,
-            )
-            .await
-            {
+            if driver.handle_actor_command(&mut state, cmd).await {
                 return;
             }
             continue;
         }
-        if let Some(item) = exec.pending_mailbox_item.take()
+        if let Some(item) = driver.exec.pending_mailbox_item.take()
             && state.active_turn.is_none()
             && state.lifecycle == LifecycleState::Active
         {
-            if start_mailbox_turn(
-                &mut state,
-                item,
-                &handles,
-                &residency_gate,
-                &kernel_bridge_tx,
-                &internal_tx,
-                &mut exec,
-                &provider_session,
-                &fallback_session,
-                cleanup,
-                &mut cmd_rx,
-            )
-            .await
-            {
+            if driver.start_mailbox_turn(&mut state, item).await {
                 return;
             }
             continue;
         }
-        if let Some(cmd) = exec.pending_commands.pop_front() {
-            if handle_actor_command(
-                cmd,
-                &mut state,
-                &handles,
-                &residency_gate,
-                &kernel_bridge_tx,
-                &internal_tx,
-                &mut exec,
-                &provider_session,
-                &fallback_session,
-                cleanup,
-                &mut cmd_rx,
-            )
-            .await
-            {
+        if let Some(cmd) = driver.exec.pending_commands.pop_front() {
+            if driver.handle_actor_command(&mut state, cmd).await {
                 return;
             }
             continue;
@@ -1671,7 +3699,7 @@ async fn run_instance_actor_inner(
                             &mut state,
                             reason,
                             &handles,
-                            &mut exec,
+                            &mut *driver.exec,
                         )))
                     }
                 }
@@ -1680,30 +3708,18 @@ async fn run_instance_actor_inner(
             Some(ev) = internal_rx.recv() => {
                 if let ActorInternalEvent::Kernel(ref kev) = ev {
                     if matches!(kev, KernelEvent::ModelCompleted { .. } | KernelEvent::ModelFailed { .. }) {
-                        exec.active_stream = None;
+                        driver.exec.active_stream = None;
                     }
                     if matches!(kev, KernelEvent::ModelFailed { .. }) {
-                        exec.speculative_cancel.cancel();
-                        clear_speculative_reads(&exec.speculative_reads).await;
+                        driver.exec.speculative_cancel.cancel();
+                        clear_speculative_reads(&driver.exec.speculative_reads).await;
                     }
                 }
                 Some(ev)
             }
 
-            Some(cmd) = cmd_rx.recv() => {
-                if handle_actor_command(
-                    cmd,
-                    &mut state,
-                    &handles,
-                    &residency_gate,
-                    &kernel_bridge_tx,
-                    &internal_tx,
-                    &mut exec,
-                    &provider_session,
-                    &fallback_session,
-                    cleanup,
-                    &mut cmd_rx,
-                )
+            Some(cmd) = driver.cmd_rx.recv() => {
+                if driver.handle_actor_command(&mut state, cmd)
                 .await
                 {
                     return;
@@ -1738,24 +3754,12 @@ async fn run_instance_actor_inner(
 
             _ = idle_interval.tick() => {
                 if state.active_turn.is_none()
-                    && !exec.auto_recall_in_flight
+                    && !driver.exec.auto_recall_in_flight
                     && state.lifecycle == LifecycleState::Active
                 {
                     match retry_store_op(|| handles.store.pop_mailbox_fenced(&state.id, state.fence)).await {
                         Ok(Some(item)) => {
-                            if start_mailbox_turn(
-                                &mut state,
-                                item,
-                                &handles,
-                                &residency_gate,
-                                &kernel_bridge_tx,
-                                &internal_tx,
-                                &mut exec,
-                                &provider_session,
-                                &fallback_session,
-                                cleanup,
-                                &mut cmd_rx,
-                            )
+                            if driver.start_mailbox_turn(&mut state, item)
                             .await
                             {
                                 return;
@@ -1800,13 +3804,15 @@ async fn run_instance_actor_inner(
                 turn_started_at_ms,
                 recalled,
             } => {
-                exec.auto_recall_in_flight = false;
-                exec.active_recall_cancel = None;
+                driver.exec.auto_recall_in_flight = false;
+                driver.exec.active_recall_cancel = None;
                 state.recalled_context = recalled;
-                exec.active_mailbox_row = Some(row_id);
-                exec.turn_started_ms = Some(now_epoch_ms());
-                exec.yield_continuations = 0;
-                exec.speculative_dedup
+                driver.exec.active_mailbox_row = Some(row_id);
+                driver.exec.turn_started_ms = Some(now_epoch_ms());
+                driver.exec.yield_continuations = 0;
+                driver
+                    .exec
+                    .speculative_dedup
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
@@ -1822,7 +3828,7 @@ async fn run_instance_actor_inner(
                     zone,
                     turn_started_at_ms,
                     turn_spent_before_microdollars: std::mem::take(
-                        &mut exec.turn_spent_before_microdollars,
+                        &mut driver.exec.turn_spent_before_microdollars,
                     ),
                     epoch,
                 })
@@ -1832,22 +3838,24 @@ async fn run_instance_actor_inner(
                 response,
                 decision,
             } => {
-                exec.active_yield_cancel = None;
-                match apply_on_yield_decision(
-                    &mut state, request_id, response, decision, &handles, &mut exec,
-                )
-                .await
-                {
-                    Ok(ev) => Some(ev),
-                    Err(err) => {
-                        if fail_turn_on_store_error(&mut state, &handles, &mut exec, cleanup, &err)
-                            .await
-                        {
-                            return;
+                driver.exec.active_yield_cancel = None;
+                Some(match decision {
+                    OnYieldDecision::Finish => KernelEvent::ModelCompleted {
+                        request_id,
+                        response,
+                        now_ms: now_epoch_ms(),
+                    },
+                    OnYieldDecision::Continue { message } => {
+                        driver.exec.yield_continuations =
+                            driver.exec.yield_continuations.saturating_add(1);
+                        KernelEvent::OnYieldContinue {
+                            request_id,
+                            response,
+                            message,
+                            now_ms: now_epoch_ms(),
                         }
-                        None
                     }
-                }
+                })
             }
             ActorInternalEvent::CompactionTaskDone {
                 turn_id,
@@ -1858,8 +3866,8 @@ async fn run_instance_actor_inner(
                 new_checkpoint_seq,
                 outcome,
             } => {
-                exec.background_compaction_cancel = None;
-                exec.last_background_compaction_error = match &outcome {
+                driver.exec.background_compaction_cancel = None;
+                driver.exec.last_background_compaction_error = match &outcome {
                     CompactionTaskOutcome::Declined { detail }
                     | CompactionTaskOutcome::Failed { detail, .. } => Some(detail.clone()),
                     _ => None,
@@ -1868,13 +3876,14 @@ async fn run_instance_actor_inner(
                     CompactionTaskOutcome::Completed {
                         summary, degraded, ..
                     } => {
-                        handles.events.emit_agent_event(AgentEvent::Compaction {
-                            turn_id,
+                        emit_compaction_finished(
+                            Some(&handles.events),
+                            &turn_id,
                             reason,
                             new_checkpoint_seq,
                             degraded,
-                            summary_chars: summary.chars().count(),
-                        });
+                            summary.chars().count(),
+                        );
                         Some(KernelEvent::BackgroundCompactionFinished {
                             new_checkpoint_seq,
                             result: Ok(summary),
@@ -1883,13 +3892,7 @@ async fn run_instance_actor_inner(
                     }
                     CompactionTaskOutcome::Declined { detail }
                     | CompactionTaskOutcome::Failed { detail, .. } => {
-                        handles
-                            .events
-                            .emit_agent_event(AgentEvent::CompactionFailed {
-                                turn_id,
-                                reason,
-                                detail: detail.clone(),
-                            });
+                        emit_compaction_failed(Some(&handles.events), &turn_id, reason, &detail);
                         Some(KernelEvent::BackgroundCompactionFinished {
                             new_checkpoint_seq,
                             result: Err(detail),
@@ -1908,7 +3911,7 @@ async fn run_instance_actor_inner(
                 outcome,
                 ..
             } => {
-                exec.active_compaction_cancel = None;
+                driver.exec.active_compaction_cancel = None;
                 match outcome {
                     CompactionTaskOutcome::Completed { summary, degraded } => {
                         if let Some(session) = provider_session.lock().await.as_mut() {
@@ -1917,13 +3920,14 @@ async fn run_instance_actor_inner(
                         if let Some(session) = fallback_session.lock().await.as_mut() {
                             session.reset_continuation("compacted").await;
                         }
-                        handles.events.emit_agent_event(AgentEvent::Compaction {
-                            turn_id,
+                        emit_compaction_finished(
+                            Some(&handles.events),
+                            &turn_id,
                             reason,
                             new_checkpoint_seq,
                             degraded,
-                            summary_chars: summary.chars().count(),
-                        });
+                            summary.chars().count(),
+                        );
                         Some(KernelEvent::CompactionCompleted {
                             summary,
                             new_checkpoint_seq,
@@ -1932,13 +3936,7 @@ async fn run_instance_actor_inner(
                     }
                     CompactionTaskOutcome::Declined { detail }
                     | CompactionTaskOutcome::Failed { detail } => {
-                        handles
-                            .events
-                            .emit_agent_event(AgentEvent::CompactionFailed {
-                                turn_id,
-                                reason,
-                                detail: detail.clone(),
-                            });
+                        emit_compaction_failed(Some(&handles.events), &turn_id, reason, &detail);
                         Some(KernelEvent::CompactionFailed { detail })
                     }
                     CompactionTaskOutcome::FenceLost { expected, observed } => {
@@ -1947,8 +3945,8 @@ async fn run_instance_actor_inner(
                 }
             }
             ActorInternalEvent::FatalToolError { detail } => {
-                if fail_turn_on_fatal_error(&mut state, &handles, &mut exec, &detail).await {
-                    cleanup.remove_now().await;
+                if driver.fail_turn_on_fatal_error(&mut state, &detail).await {
+                    driver.cleanup.remove_now().await;
                     sync_live_turn(&state, &handles.live_turn, None);
                     return;
                 }
@@ -1961,7 +3959,7 @@ async fn run_instance_actor_inner(
                     now_ms,
                 } = ev
                 {
-                    if is_on_yield_candidate(&state, request_id, &response, &exec)
+                    if is_on_yield_candidate(&state, request_id, &response, &*driver.exec)
                         && let Some(hook) = handles.hooks.snapshot().await
                     {
                         spawn_on_yield_task(
@@ -1971,7 +3969,7 @@ async fn run_instance_actor_inner(
                             hook,
                             &handles,
                             &internal_tx,
-                            &mut exec,
+                            &mut *driver.exec,
                         );
                         None
                     } else {
@@ -1991,25 +3989,13 @@ async fn run_instance_actor_inner(
             continue;
         };
 
-        refresh_tool_policies(&mut state, &handles, &mut exec).await;
+        refresh_tool_policies(&mut state, &handles, &mut *driver.exec).await;
         let effects = borril_kernel::step(&mut state, event);
 
-        sync_live_turn(&state, &handles.live_turn, exec.turn_started_ms);
-        if drive_effects(
-            &mut state,
-            effects,
-            &handles,
-            &residency_gate,
-            &kernel_bridge_tx,
-            &internal_tx,
-            &mut exec,
-            &provider_session,
-            &fallback_session,
-            cleanup,
-            &mut cmd_rx,
-            force_handoff_evict,
-        )
-        .await
+        sync_live_turn(&state, &handles.live_turn, driver.exec.turn_started_ms);
+        if driver
+            .drive_effects(&mut state, effects, force_handoff_evict)
+            .await
         {
             return;
         }
@@ -2031,6 +4017,9 @@ fn prepare_cancel_event(
     if let Some(c) = exec.active_recall_cancel.take() {
         c.cancel();
         exec.auto_recall_in_flight = false;
+    }
+    if let Some(c) = exec.active_judge_cancel.take() {
+        c.cancel();
     }
     if let Some(stream_task) = exec.active_stream.as_ref() {
         let partial = stream_task
@@ -2103,810 +4092,6 @@ fn inbound_zone(
     Some(crate::time::zone_offset_at(name.as_deref(), timestamp_ms))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn start_mailbox_turn(
-    state: &mut InstanceState,
-    item: crate::store::QueuedMailboxItem,
-    handles: &ActorHandles,
-    residency_gate: &Arc<RwLock<()>>,
-    kernel_bridge_tx: &mpsc::Sender<KernelEvent>,
-    internal_tx: &mpsc::Sender<ActorInternalEvent>,
-    exec: &mut ActorExecutionState,
-    provider_session: &SharedProviderSession,
-    fallback_session: &SharedProviderSession,
-    cleanup: &mut ResidentPanicCleanup,
-    cmd_rx: &mut mpsc::Receiver<ActorCommand>,
-) -> bool {
-    if exec.idle_compaction_maybe_stored {
-        match handles.store.clear_idle_compaction(&state.id).await {
-            Ok(()) => exec.idle_compaction_maybe_stored = false,
-            Err(err) => tracing::warn!(
-                instance_id = %state.id.canonical(),
-                error = %err,
-                "could not clear the idle compaction deadline"
-            ),
-        }
-    }
-    exec.cancel_background_review();
-    exec.yield_continuations = 0;
-    exec.speculative_dedup
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    exec.pending_user_message = Some(user_message_event(&item.envelope, &handles.hygiene));
-    exec.turn_spent_before_microdollars = if item.attempts > 0 {
-        spent_by_turn_tree(handles.store.as_ref(), &item.envelope.turn_id).await
-    } else {
-        0
-    };
-
-    if state.template.auto_recall_vault {
-        exec.auto_recall_in_flight = true;
-        exec.active_mailbox_row = Some(item.row_id);
-        let cancel = CancellationToken::new();
-        exec.active_recall_cancel = Some(cancel.clone());
-        spawn_auto_recall_task(
-            state.id.clone(),
-            state.template.auto_recall_limit.max(1),
-            item.row_id,
-            item.envelope,
-            item.turn_started_at_ms,
-            handles.store.clone(),
-            handles.telemetry.clone(),
-            handles.config_snapshot().hook_timeout,
-            internal_tx.clone(),
-            cancel,
-            handles.runtime.upgrade(),
-        );
-        return false;
-    }
-
-    state.recalled_context.clear();
-    exec.active_mailbox_row = Some(item.row_id);
-    exec.turn_started_ms = Some(now_epoch_ms());
-    if !state.is_child_subagent {
-        state.tree_budget = fresh_turn_tree_budget(&state.template);
-    }
-    let zone = inbound_zone(state, handles, item.envelope.timestamp_ms);
-    refresh_tool_policies(state, handles, exec).await;
-    let now_ms = now_epoch_ms();
-    let epoch = epoch_facts_if_needed(state, handles, now_ms).await;
-    let effects = borril_kernel::step(
-        state,
-        KernelEvent::MailboxPop {
-            envelope: item.envelope,
-            now_ms,
-            zone,
-            epoch,
-            turn_started_at_ms: item.turn_started_at_ms,
-            turn_spent_before_microdollars: std::mem::take(
-                &mut exec.turn_spent_before_microdollars,
-            ),
-        },
-    );
-    sync_live_turn(state, &handles.live_turn, exec.turn_started_ms);
-    drive_effects(
-        state,
-        effects,
-        handles,
-        residency_gate,
-        kernel_bridge_tx,
-        internal_tx,
-        exec,
-        provider_session,
-        fallback_session,
-        cleanup,
-        cmd_rx,
-        false,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_actor_command(
-    cmd: ActorCommand,
-    state: &mut InstanceState,
-    handles: &ActorHandles,
-    residency_gate: &Arc<RwLock<()>>,
-    kernel_bridge_tx: &mpsc::Sender<KernelEvent>,
-    internal_tx: &mpsc::Sender<ActorInternalEvent>,
-    exec: &mut ActorExecutionState,
-    provider_session: &SharedProviderSession,
-    fallback_session: &SharedProviderSession,
-    cleanup: &mut ResidentPanicCleanup,
-    cmd_rx: &mut mpsc::Receiver<ActorCommand>,
-) -> bool {
-    refresh_tool_policies(state, handles, exec).await;
-    match cmd {
-        ActorCommand::MailboxWake { .. } => {
-            if state.active_turn.is_none()
-                && !exec.auto_recall_in_flight
-                && state.lifecycle == LifecycleState::Active
-            {
-                match retry_store_op(|| handles.store.pop_mailbox_fenced(&state.id, state.fence))
-                    .await
-                {
-                    Ok(Some(item)) => {
-                        return start_mailbox_turn(
-                            state,
-                            item,
-                            handles,
-                            residency_gate,
-                            kernel_bridge_tx,
-                            internal_tx,
-                            exec,
-                            provider_session,
-                            fallback_session,
-                            cleanup,
-                            cmd_rx,
-                        )
-                        .await;
-                    }
-                    Err(StoreError::FenceLost {
-                        expected, observed, ..
-                    }) => {
-                        let effects = borril_kernel::step(
-                            state,
-                            KernelEvent::FenceLost { expected, observed },
-                        );
-                        return drive_effects(
-                            state,
-                            effects,
-                            handles,
-                            residency_gate,
-                            kernel_bridge_tx,
-                            internal_tx,
-                            exec,
-                            provider_session,
-                            fallback_session,
-                            cleanup,
-                            cmd_rx,
-                            false,
-                        )
-                        .await;
-                    }
-                    _ => {}
-                }
-            }
-            false
-        }
-        ActorCommand::Steer {
-            steer, by, reply, ..
-        } => {
-            if let Some(stream_task) = exec.active_stream.as_ref()
-                && stream_task.output_emitted.load(Ordering::Acquire)
-            {
-                let _ = borril_kernel::step(
-                    state,
-                    KernelEvent::ModelOutputStarted {
-                        request_id: stream_task.request_id,
-                    },
-                );
-            }
-            let mut steer = steer;
-            let judging = state
-                .suspended
-                .as_ref()
-                .filter(|s| s.interaction.kind == JUDGE_INTERACTION_KIND)
-                .map(|s| s.turn_id.clone());
-            let mut applied = state.accepts_steer() || judging.is_some();
-            if applied
-                && let Some(turn_id) =
-                    judging.or_else(|| state.active_turn.as_ref().map(|t| t.turn_id.clone()))
-            {
-                match retry_store_op(|| {
-                    handles.store.insert_pending_steer_fenced(
-                        &state.id,
-                        state.fence,
-                        &turn_id,
-                        &steer,
-                    )
-                })
-                .await
-                {
-                    Ok(seq) => steer.seq = seq,
-                    Err(e) => {
-                        tracing::warn!(instance_id = %state.id.canonical(), "could not persist a steer: {e}");
-                        applied = false;
-                    }
-                }
-            }
-            let echo = applied
-                .then(|| state.active_turn.as_ref().map(|t| t.turn_id.clone()))
-                .flatten()
-                .or_else(|| {
-                    applied
-                        .then(|| state.suspended.as_ref().map(|s| s.turn_id.clone()))
-                        .flatten()
-                })
-                .map(|turn_id| AgentEvent::UserMessage {
-                    turn_id,
-                    text: handles.hygiene.mask_str(&steer.content),
-                    attachments: Vec::new(),
-                    source: MessageSource::Host { by },
-                    steer: true,
-                });
-            let effects = if applied || !state.accepts_steer() {
-                borril_kernel::step(state, KernelEvent::SteeringArrived(steer))
-            } else {
-                Vec::new()
-            };
-            if let Some(echo) = echo {
-                handles.events.emit_agent_event(echo);
-            }
-            if let Some(sender) = take_reply(&reply) {
-                let _ = sender.send(applied);
-            }
-            sync_live_turn(state, &handles.live_turn, exec.turn_started_ms);
-            drive_effects(
-                state,
-                effects,
-                handles,
-                residency_gate,
-                kernel_bridge_tx,
-                internal_tx,
-                exec,
-                provider_session,
-                fallback_session,
-                cleanup,
-                cmd_rx,
-                false,
-            )
-            .await
-        }
-        ActorCommand::Notice { notice, reply, .. } => {
-            let effects = borril_kernel::step(state, KernelEvent::NoticeArrived(notice));
-            let done = drive_effects(
-                state,
-                effects,
-                handles,
-                residency_gate,
-                kernel_bridge_tx,
-                internal_tx,
-                exec,
-                provider_session,
-                fallback_session,
-                cleanup,
-                cmd_rx,
-                false,
-            )
-            .await;
-            if let Some(sender) = take_reply(&reply) {
-                let _ = sender.send(true);
-            }
-            done
-        }
-        ActorCommand::HeadMove { request, reply, .. } => {
-            let Some(sender) = take_reply(&reply) else {
-                return false;
-            };
-            let pending =
-                match retry_store_op(|| handles.store.pending_mailbox_count(&state.id)).await {
-                    Ok(n) => n,
-                    Err(err) => {
-                        let _ = sender.send(Err(err.into()));
-                        return false;
-                    }
-                };
-            let queued_messages = u32::try_from(pending).unwrap_or(u32::MAX);
-            let now_ms = now_epoch_ms();
-            let op_id = format!("headmove_{}", uuid::Uuid::new_v4().simple());
-            let (move_kind, new_turn_id) = match &request {
-                HeadMoveRequest::Undo { .. } => (crate::hooks::HeadMoveKind::Undo, None),
-                HeadMoveRequest::Redo => (crate::hooks::HeadMoveKind::Redo, None),
-                HeadMoveRequest::Edit { envelope, .. } => (
-                    crate::hooks::HeadMoveKind::Edit,
-                    Some(envelope.turn_id.clone()),
-                ),
-            };
-            let event = match request {
-                HeadMoveRequest::Undo { turns } => KernelEvent::UndoRequested {
-                    op_id,
-                    turns,
-                    queued_messages,
-                    now_ms,
-                },
-                HeadMoveRequest::Redo => KernelEvent::RedoRequested {
-                    op_id,
-                    queued_messages,
-                    now_ms,
-                },
-                HeadMoveRequest::Edit {
-                    replaces_turn_id,
-                    envelope,
-                } => KernelEvent::EditRequested {
-                    replaces_turn_id,
-                    envelope: *envelope,
-                    queued_messages,
-                    now_ms,
-                },
-            };
-            let snapshot = HeadMoveSnapshot::take(state);
-            let mut effects = borril_kernel::step(state, event);
-            if effects.is_empty() {
-                let _ = sender.send(Err(crate::RuntimeError::Validation(format!(
-                    "instance '{}' was unloaded before the change was made",
-                    state.id.canonical()
-                ))));
-                return false;
-            }
-            let (fence, entries, last_message_at_ms, event, dispatch) = match effects.remove(0) {
-                Effect::HeadMoveRefused { refusal, .. } => {
-                    let _ = sender.send(Err(crate::RuntimeError::HeadMoveRefused(refusal)));
-                    return false;
-                }
-                Effect::PersistHeadMove {
-                    fence,
-                    entries,
-                    last_message_at_ms,
-                    event,
-                    dispatch,
-                } => (fence, entries, last_message_at_ms, event, dispatch),
-                other => {
-                    snapshot.restore(state);
-                    let _ = sender.send(Err(crate::RuntimeError::Validation(format!(
-                        "unexpected kernel effect for a head move: {other:?}"
-                    ))));
-                    return false;
-                }
-            };
-            let report = match &event {
-                HostEvent::TurnsUndone(report) | HostEvent::TurnsRedone(report) => report.clone(),
-                other => {
-                    snapshot.restore(state);
-                    let _ = sender.send(Err(crate::RuntimeError::Validation(format!(
-                        "unexpected host event for a head move: {other:?}"
-                    ))));
-                    return false;
-                }
-            };
-            let res = retry_store_op(|| {
-                handles.store.apply_head_move_fenced(
-                    &state.id,
-                    fence,
-                    &entries,
-                    &event,
-                    last_message_at_ms,
-                    dispatch.as_ref(),
-                    handles.lease_ms,
-                    now_epoch_ms(),
-                )
-            })
-            .await;
-            match res {
-                Ok(()) => {}
-                Err(StoreError::MailboxBusy { pending, .. }) => {
-                    snapshot.restore(state);
-                    let _ = sender.send(Err(crate::RuntimeError::HeadMoveRefused(
-                        HeadMoveRefusal::QueuedMessages {
-                            count: u32::try_from(pending).unwrap_or(u32::MAX),
-                        },
-                    )));
-                    return false;
-                }
-                Err(StoreError::FenceLost {
-                    instance_id,
-                    expected,
-                    observed,
-                }) => {
-                    let _ = sender.send(Err(StoreError::FenceLost {
-                        instance_id,
-                        expected,
-                        observed,
-                    }
-                    .into()));
-                    let effects =
-                        borril_kernel::step(state, KernelEvent::FenceLost { expected, observed });
-                    return drive_effects(
-                        state,
-                        effects,
-                        handles,
-                        residency_gate,
-                        kernel_bridge_tx,
-                        internal_tx,
-                        exec,
-                        provider_session,
-                        fallback_session,
-                        cleanup,
-                        cmd_rx,
-                        false,
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    snapshot.restore(state);
-                    let _ = sender.send(Err(err.into()));
-                    return false;
-                }
-            }
-            if let Some(session) = provider_session.lock().await.as_mut() {
-                session.reset_continuation(HEAD_MOVED_RESET).await;
-            }
-            if let Some(session) = fallback_session.lock().await.as_mut() {
-                session.reset_continuation(HEAD_MOVED_RESET).await;
-            }
-            exec.cancel_background_review();
-            if let Some(hook) = handles.hooks.snapshot().await {
-                let input = crate::hooks::HeadMoveInput {
-                    instance_id: state.id.canonical(),
-                    kind: move_kind,
-                    turn_ids: report.turn_ids.clone(),
-                    head_turn_id: state.frame.entries().last().map(|e| e.turn_id.clone()),
-                    new_turn_id,
-                };
-                let hook_timeout = handles.config_snapshot().hook_timeout;
-                if tokio::time::timeout(hook_timeout, hook.after_head_move(input))
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!(instance_id = %state.id.canonical(), "after_head_move hook timed out");
-                }
-            }
-            handles.events.emit_host(event);
-            let _ = sender.send(Ok(report));
-            drive_effects(
-                state,
-                effects,
-                handles,
-                residency_gate,
-                kernel_bridge_tx,
-                internal_tx,
-                exec,
-                provider_session,
-                fallback_session,
-                cleanup,
-                cmd_rx,
-                false,
-            )
-            .await
-        }
-        ActorCommand::Resume {
-            interaction_id,
-            decision,
-            ..
-        } => {
-            exec.cancel_background_review();
-            exec.yield_continuations = 0;
-            exec.turn_started_ms = Some(now_epoch_ms());
-            if !state.is_child_subagent {
-                state.tree_budget = fresh_turn_tree_budget(&state.template);
-            }
-            if let Some(suspended) = &state.suspended
-                && let Some(hook) = handles.hooks.snapshot().await
-            {
-                let input = crate::hooks::SuspendInput {
-                    instance_id: state.id.canonical(),
-                    turn_id: suspended.turn_id.clone(),
-                };
-                let hook_timeout = handles.config_snapshot().hook_timeout;
-                if tokio::time::timeout(hook_timeout, hook.before_resume(input))
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!(instance_id = %state.id.canonical(), "before_resume hook timed out");
-                }
-            }
-            let effects = borril_kernel::step(
-                state,
-                KernelEvent::HostResume {
-                    interaction_id,
-                    decision,
-                    now_ms: now_epoch_ms(),
-                },
-            );
-            sync_live_turn(state, &handles.live_turn, exec.turn_started_ms);
-            drive_effects(
-                state,
-                effects,
-                handles,
-                residency_gate,
-                kernel_bridge_tx,
-                internal_tx,
-                exec,
-                provider_session,
-                fallback_session,
-                cleanup,
-                cmd_rx,
-                false,
-            )
-            .await
-        }
-        ActorCommand::Cancel { reason } => {
-            let force_handoff = matches!(reason, CancelReason::DaemonHandoff);
-            let kev = prepare_cancel_event(state, reason, handles, exec);
-            let effects = borril_kernel::step(state, kev);
-            sync_live_turn(state, &handles.live_turn, exec.turn_started_ms);
-            drive_effects(
-                state,
-                effects,
-                handles,
-                residency_gate,
-                kernel_bridge_tx,
-                internal_tx,
-                exec,
-                provider_session,
-                fallback_session,
-                cleanup,
-                cmd_rx,
-                force_handoff,
-            )
-            .await
-        }
-        ActorCommand::Prewarm { .. } => {
-            if provider_session.lock().await.is_none() {
-                let provider = handles.provider();
-                let model = state.template.model_policy.primary.model.clone();
-                let key = state.id.canonical();
-                let tx = internal_tx.clone();
-                let fut = async move {
-                    let opened = provider
-                        .open_session(SessionConfig {
-                            model,
-                            prompt_cache_key: Some(key),
-                            cache_retention: CacheRetention::Standard,
-                        })
-                        .await
-                        .ok();
-                    let _ = tx
-                        .send(ActorInternalEvent::PrewarmSessionOpened(opened))
-                        .await;
-                };
-                if let Some(rt) = handles.runtime.upgrade() {
-                    rt.spawn_background_task(fut);
-                } else {
-                    tokio::spawn(fut);
-                }
-            }
-            state.idle_since_ms = Some(now_epoch_ms());
-            false
-        }
-        ActorCommand::IdleCompaction {
-            port_id,
-            use_fallback,
-            cache_expires_at_ms,
-            ..
-        } => {
-            if now_epoch_ms().saturating_add(IDLE_COMPACTION_MISSED_MARGIN_MS)
-                >= cache_expires_at_ms
-            {
-                return false;
-            }
-            let effects = borril_kernel::step(
-                state,
-                KernelEvent::IdleCompactionDue {
-                    port_id,
-                    use_fallback,
-                },
-            );
-            drive_effects(
-                state,
-                effects,
-                handles,
-                residency_gate,
-                kernel_bridge_tx,
-                internal_tx,
-                exec,
-                provider_session,
-                fallback_session,
-                cleanup,
-                cmd_rx,
-                false,
-            )
-            .await
-        }
-        ActorCommand::Compact {
-            instructions,
-            reply,
-            _residency_guard,
-        } => {
-            if state.lifecycle == LifecycleState::Suspended {
-                if let Some(sender) = take_reply(&reply) {
-                    let _ = sender.send(Err(
-                        "the instance is suspended on an interaction; resolve it first".into(),
-                    ));
-                }
-                return false;
-            }
-            if let Some(bg) = state.background_compaction.as_ref() {
-                if let Some(sender) = take_reply(&reply) {
-                    exec.compact_waiters.push(CompactWaiter {
-                        reply: sender,
-                        target_seq: bg.new_checkpoint_seq,
-                        joined: true,
-                    });
-                }
-                return false;
-            }
-            if state.active_turn.is_some() {
-                exec.deferred_compactions.push_back(ActorCommand::Compact {
-                    instructions,
-                    reply,
-                    _residency_guard,
-                });
-                return false;
-            }
-            let Some(sender) = take_reply(&reply) else {
-                return false;
-            };
-            let Some(port_id) = state.template.ports.first().map(|p| p.id.clone()) else {
-                let _ = sender.send(Err("the template has no input port".into()));
-                return false;
-            };
-            exec.last_background_compaction_error = None;
-            let effects = borril_kernel::step(
-                state,
-                KernelEvent::CompactRequested {
-                    port_id,
-                    use_fallback: false,
-                    instructions,
-                },
-            );
-            match state.background_compaction.as_ref() {
-                Some(bg) if bg.reason == CompactionReason::Manual && bg.summary.is_none() => {
-                    exec.compact_waiters.push(CompactWaiter {
-                        reply: sender,
-                        target_seq: bg.new_checkpoint_seq,
-                        joined: false,
-                    });
-                }
-                _ => {
-                    let _ = sender.send(Ok(CompactionReport {
-                        status: CompactionStatus::NothingToCompact,
-                        joined: false,
-                        checkpoint_seq: state.checkpoint_seq,
-                        detail: None,
-                    }));
-                }
-            }
-            drive_effects(
-                state,
-                effects,
-                handles,
-                residency_gate,
-                kernel_bridge_tx,
-                internal_tx,
-                exec,
-                provider_session,
-                fallback_session,
-                cleanup,
-                cmd_rx,
-                false,
-            )
-            .await
-        }
-        ActorCommand::RecordProactiveFailure {
-            check_id,
-            error,
-            reply,
-            ..
-        } => {
-            let event = HostEvent::ProactiveCheckFailed { check_id, error };
-            let recorded = handles
-                .store
-                .append_frame_fenced(
-                    &state.id,
-                    state.fence,
-                    &[],
-                    std::slice::from_ref(&event),
-                    None,
-                    handles.lease_ms,
-                    now_epoch_ms(),
-                )
-                .await
-                .is_ok();
-            if recorded {
-                handles.events.emit_host(event);
-            }
-            let sender = reply.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(sender) = sender {
-                let _ = sender.send(recorded);
-            }
-            false
-        }
-        ActorCommand::ProactiveCheck {
-            instructions,
-            context,
-            zone,
-            port_id,
-            now_ms,
-            reply,
-            ..
-        } => {
-            let prep = if state.lifecycle == LifecycleState::Suspended {
-                ProactivePrep::Suspended
-            } else if state.lifecycle != LifecycleState::Active
-                || state.active_turn.is_some()
-                || exec.auto_recall_in_flight
-                || exec.pending_mailbox_item.is_some()
-                || exec.proactive_check_running()
-            {
-                ProactivePrep::Busy
-            } else {
-                let cancel = CancellationToken::new();
-                exec.active_proactive_cancel = Some(cancel.clone());
-                let instruction = check_instruction(
-                    &instructions,
-                    &borril_kernel::render_message_stamp(now_ms, &zone, state.last_message_at_ms),
-                    context.as_deref(),
-                );
-                ProactivePrep::Ready(Box::new(proactive_request(
-                    state,
-                    handles,
-                    instruction,
-                    port_id,
-                    now_ms,
-                    exec.last_model_call_ms,
-                    cancel,
-                )))
-            };
-            let sender = reply.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(sender) = sender
-                && let Err(ProactivePrep::Ready(request)) = sender.send(prep)
-            {
-                request.cancel.cancel();
-            }
-            false
-        }
-        ActorCommand::SwitchModel {
-            choice,
-            provider,
-            guard,
-            reply,
-            _residency_guard,
-        } => {
-            if state.lifecycle == LifecycleState::Suspended || state.suspended.is_some() {
-                if let Some(sender) = take_reply(&reply) {
-                    let _ = sender.send(Err(RuntimeError::Validation(
-                        "the session is suspended on an interaction; resolve it before switching models"
-                            .into(),
-                    )));
-                }
-                return false;
-            }
-            if state.active_turn.is_some() {
-                exec.deferred_compactions
-                    .push_back(ActorCommand::SwitchModel {
-                        choice,
-                        provider,
-                        guard,
-                        reply,
-                        _residency_guard,
-                    });
-                return false;
-            }
-            let Some(sender) = take_reply(&reply) else {
-                return false;
-            };
-            let result = switch_model_now(
-                state,
-                handles,
-                exec,
-                provider_session,
-                choice,
-                provider,
-                guard,
-            )
-            .await;
-            let _ = sender.send(result);
-            false
-        }
-        ActorCommand::SnapshotForWarmFork { reply, .. } => {
-            let _ = reply.send(WarmForkSnapshot {
-                frame: state.frame.clone(),
-                host_truth_baseline: state.host_truth_baseline.clone(),
-                core_profile: state.core_profile.clone(),
-                core_profile_baseline: state.core_profile_baseline.clone(),
-                checkpoint_seq: state.checkpoint_seq,
-                compaction_summary: state.compaction_summary.clone(),
-                thinking_floor_seq: state.thinking_floor_seq,
-                template: handles.template.spec.clone(),
-                prompt_cache_key: state.id.canonical(),
-            });
-            false
-        }
-    }
-}
-
 async fn switch_model_now(
     state: &mut InstanceState,
     handles: &ActorHandles,
@@ -2926,29 +4111,18 @@ async fn switch_model_now(
         guard.check(&previous, &current, usage.tokens, &handles.pricing)?;
     }
     let window = provider.capabilities(&current.model).max_context_tokens;
-    let budget = &template.budget_policy;
     let tokens = state.context_usage().map_or(0, |usage| usage.tokens);
-    let context = borril_kernel::state::ContextUsage {
-        tokens,
-        compaction_threshold: budget.effective_compaction_threshold(Some(window)),
-        context_window: budget.effective_context_window(Some(window)),
-    };
-    if !budget.compaction_enabled && tokens > context.context_window {
-        return Err(RuntimeError::Validation(format!(
-            "the conversation holds about {tokens} tokens, more than the {} tokens {}/{} takes, and agent '{}' does not compact; pick a model with a larger context window",
-            context.context_window, current.provider, current.model, template.id
-        )));
-    }
-    let compacts = budget.compaction_enabled && tokens > context.compaction_threshold;
-    handles
-        .store
-        .set_instance_model(
+    let (context, compacts) =
+        crate::models::checked_switch_context(&template, provider.as_ref(), &current, tokens)?;
+    retry_store_op(|| {
+        handles.store.set_instance_model(
             &state.id,
             Some(state.fence),
             choice.as_ref(),
             now_epoch_ms(),
         )
-        .await?;
+    })
+    .await?;
     let model_changed = !crate::models::same_model(&previous, &current);
     state.template = template;
     state.set_model_context_window(Some(window));
@@ -2957,7 +4131,7 @@ async fn switch_model_now(
         *provider_session.lock().await = None;
         exec.last_model_call_ms = Some(0);
         if exec.idle_compaction_maybe_stored {
-            match handles.store.clear_idle_compaction(&state.id).await {
+            match retry_store_op(|| handles.store.clear_idle_compaction(&state.id)).await {
                 Ok(()) => exec.idle_compaction_maybe_stored = false,
                 Err(err) => tracing::warn!(
                     instance_id = %state.id.canonical(),
@@ -3054,10 +4228,12 @@ async fn fail_turn_on_store_error(
     } else {
         None
     };
-    let _ = handles
-        .store
-        .release_lease_fenced(&state.id, state.fence, "hibernated", now_epoch_ms())
-        .await;
+    let _ = retry_store_op(|| {
+        handles
+            .store
+            .release_lease_fenced(&state.id, state.fence, "hibernated", now_epoch_ms())
+    })
+    .await;
     cleanup.remove_now().await;
     sync_live_turn(state, &handles.live_turn, None);
     if let Some(finished) = finished {
@@ -3072,24 +4248,14 @@ async fn run_after_turn_hook(
     turn_id: &str,
     outcome: &TurnOutcome,
 ) {
-    if matches!(outcome, TurnOutcome::Suspended { .. }) {
-        return;
-    }
-    let Some(hook) = handles.hooks.snapshot().await else {
-        return;
-    };
-    let input = crate::hooks::AfterTurnInput {
-        instance_id: instance_id.canonical(),
-        turn_id: turn_id.to_string(),
-        outcome: outcome.clone(),
-    };
-    let hook_timeout = handles.config_snapshot().hook_timeout;
-    if tokio::time::timeout(hook_timeout, hook.after_turn(input))
-        .await
-        .is_err()
-    {
-        tracing::warn!(instance_id = %instance_id.canonical(), "after_turn hook timed out");
-    }
+    crate::hooks::run_after_turn_hook(
+        &handles.hooks,
+        handles.config_snapshot().hook_timeout,
+        instance_id,
+        turn_id,
+        outcome,
+    )
+    .await;
 }
 
 async fn fail_turn_on_fatal_error(
@@ -3161,1327 +4327,6 @@ fn sync_live_turn(
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = next;
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn drive_effects(
-    state: &mut InstanceState,
-    mut effects: Vec<Effect>,
-    handles: &ActorHandles,
-    residency_gate: &Arc<RwLock<()>>,
-    kernel_bridge_tx: &mpsc::Sender<KernelEvent>,
-    internal_tx: &mpsc::Sender<ActorInternalEvent>,
-    exec: &mut ActorExecutionState,
-    provider_session: &SharedProviderSession,
-    fallback_session: &SharedProviderSession,
-    cleanup: &mut ResidentPanicCleanup,
-    cmd_rx: &mut mpsc::Receiver<ActorCommand>,
-    force_handoff_evict: bool,
-) -> bool {
-    let mut idx = 0;
-    while idx < effects.len() {
-        let effect = effects[idx].clone();
-        idx += 1;
-        refresh_tool_policies(state, handles, exec).await;
-
-        match effect {
-            Effect::PersistFrameAppend { fence, entries } => {
-                let res = retry_store_op(|| {
-                    handles.store.append_frame_fenced(
-                        &state.id,
-                        fence,
-                        &entries,
-                        &[],
-                        Some(&state.host_truth_baseline),
-                        handles.lease_ms,
-                        now_epoch_ms(),
-                    )
-                })
-                .await;
-                match res {
-                    Ok(()) => {}
-                    Err(StoreError::FenceLost {
-                        expected, observed, ..
-                    }) => {
-                        effects.extend(borril_kernel::step(
-                            state,
-                            KernelEvent::FenceLost { expected, observed },
-                        ));
-                    }
-                    Err(err) => {
-                        return fail_turn_on_store_error(state, handles, exec, cleanup, &err).await;
-                    }
-                }
-            }
-            Effect::PersistToolCalls {
-                fence,
-                batch_id,
-                assistant_entry,
-            } => {
-                let res = retry_store_op(|| {
-                    handles.store.append_frame_fenced(
-                        &state.id,
-                        fence,
-                        std::slice::from_ref(&assistant_entry),
-                        &[],
-                        None,
-                        handles.lease_ms,
-                        now_epoch_ms(),
-                    )
-                })
-                .await;
-                let ack_ev = match res {
-                    Ok(()) => KernelEvent::ToolCallsPersisted { batch_id },
-                    Err(StoreError::FenceLost {
-                        expected, observed, ..
-                    }) => KernelEvent::FenceLost { expected, observed },
-                    Err(err) => {
-                        return fail_turn_on_store_error(state, handles, exec, cleanup, &err).await;
-                    }
-                };
-                effects.extend(borril_kernel::step(state, ack_ev));
-            }
-            Effect::PersistSuspension { fence, snapshot }
-                if snapshot.interaction.kind == JUDGE_INTERACTION_KIND =>
-            {
-                let interaction_id = snapshot.interaction.interaction_id.clone();
-                let res = retry_store_op(|| {
-                    handles.store.persist_judge_wait_fenced(
-                        &state.id,
-                        fence,
-                        &snapshot,
-                        now_epoch_ms(),
-                    )
-                })
-                .await;
-                let ack_ev = match res {
-                    Ok(()) => KernelEvent::SuspensionPersisted { interaction_id },
-                    Err(StoreError::FenceLost {
-                        expected, observed, ..
-                    }) => KernelEvent::FenceLost { expected, observed },
-                    Err(err) => {
-                        return fail_turn_on_store_error(state, handles, exec, cleanup, &err).await;
-                    }
-                };
-                effects.extend(borril_kernel::step(state, ack_ev));
-            }
-            Effect::PersistSuspension { fence, snapshot } => {
-                let ev = HostEvent::TurnSuspended {
-                    turn_id: snapshot.turn_id.clone(),
-                    interaction: snapshot.interaction.clone(),
-                };
-                let interaction_id = snapshot.interaction.interaction_id.clone();
-                let res = retry_store_op(|| {
-                    handles.store.persist_suspension_fenced(
-                        &state.id,
-                        fence,
-                        &snapshot,
-                        std::slice::from_ref(&ev),
-                        now_epoch_ms(),
-                    )
-                })
-                .await;
-                let ack_ev = match res {
-                    Ok(()) => {
-                        match handles.runtime.upgrade() {
-                            Some(rt) => {
-                                let _inst_lock = rt.acquire_instance_lock(&state.id).await;
-                                cleanup.remove_now().await;
-                            }
-                            None => cleanup.remove_now().await,
-                        }
-                        if let Some(hook) = handles.hooks.snapshot().await {
-                            let input = crate::hooks::SuspendInput {
-                                instance_id: state.id.canonical(),
-                                turn_id: snapshot.turn_id.clone(),
-                            };
-                            let hook_timeout = handles.config_snapshot().hook_timeout;
-                            if tokio::time::timeout(hook_timeout, hook.after_suspend(input))
-                                .await
-                                .is_err()
-                            {
-                                tracing::warn!(instance_id = %state.id.canonical(), "after_suspend hook timed out");
-                            }
-                        }
-                        KernelEvent::SuspensionPersisted { interaction_id }
-                    }
-                    Err(StoreError::FenceLost {
-                        expected, observed, ..
-                    }) => KernelEvent::FenceLost { expected, observed },
-                    Err(err) => {
-                        return fail_turn_on_store_error(state, handles, exec, cleanup, &err).await;
-                    }
-                };
-                effects.extend(borril_kernel::step(state, ack_ev));
-            }
-            Effect::PersistCheckpoint {
-                fence,
-                checkpoint_seq,
-                summary,
-                core_profile_baseline,
-                host_truth_baseline,
-                thinking_floor_seq,
-            } => {
-                if let Some(session) = provider_session.lock().await.as_mut() {
-                    session.reset_continuation("compacted").await;
-                }
-                if let Some(session) = fallback_session.lock().await.as_mut() {
-                    session.reset_continuation("compacted").await;
-                }
-                let res = retry_store_op(|| {
-                    handles.store.advance_checkpoint_fenced(
-                        &state.id,
-                        fence,
-                        checkpoint_seq,
-                        &summary,
-                        &core_profile_baseline,
-                        &host_truth_baseline,
-                        thinking_floor_seq,
-                        now_epoch_ms(),
-                    )
-                })
-                .await;
-                match res {
-                    Ok(()) => {}
-                    Err(StoreError::FenceLost {
-                        expected, observed, ..
-                    }) => {
-                        effects.truncate(idx);
-                        effects.extend(borril_kernel::step(
-                            state,
-                            KernelEvent::FenceLost { expected, observed },
-                        ));
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            instance_id = %state.id.canonical(),
-                            error = %err,
-                            "could not persist a background compaction; it will be redone"
-                        );
-                    }
-                }
-            }
-            Effect::CancelBackgroundCompaction => {
-                if let Some(c) = exec.background_compaction_cancel.take() {
-                    c.cancel();
-                }
-            }
-            Effect::ArmIdleCompaction {
-                fence,
-                port_id,
-                use_fallback,
-            } => {
-                let Some(last_call_ms) = exec.last_model_call_ms else {
-                    continue;
-                };
-                let model = match state.template.model_policy.fallback.as_ref() {
-                    Some(fb) if use_fallback => fb.clone(),
-                    _ => state.template.model_policy.primary.clone(),
-                };
-                let provider = if use_fallback {
-                    resolve_provider_for_id(&model.provider, handles).await
-                } else {
-                    handles.provider()
-                };
-                let Some(ttl_secs) = provider.capabilities(&model.model).idle_compaction_ttl_secs
-                else {
-                    continue;
-                };
-                let (due_at_ms, cache_expires_at_ms) =
-                    idle_compaction_deadline(last_call_ms, ttl_secs);
-                let res = retry_store_op(|| {
-                    handles.store.arm_idle_compaction_fenced(
-                        &state.id,
-                        fence,
-                        due_at_ms,
-                        cache_expires_at_ms,
-                        &port_id,
-                        use_fallback,
-                        now_epoch_ms(),
-                    )
-                })
-                .await;
-                match res {
-                    Ok(()) => exec.idle_compaction_maybe_stored = true,
-                    Err(StoreError::FenceLost {
-                        expected, observed, ..
-                    }) => {
-                        effects.truncate(idx);
-                        effects.extend(borril_kernel::step(
-                            state,
-                            KernelEvent::FenceLost { expected, observed },
-                        ));
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            instance_id = %state.id.canonical(),
-                            error = %err,
-                            "could not arm idle compaction"
-                        );
-                    }
-                }
-            }
-            Effect::ClearSuspension { fence } => {
-                let res = retry_store_op(|| {
-                    handles
-                        .store
-                        .clear_suspension_fenced(&state.id, fence, now_epoch_ms())
-                })
-                .await;
-                if let Err(err) = res {
-                    match err {
-                        StoreError::FenceLost {
-                            expected, observed, ..
-                        } => {
-                            effects.truncate(idx);
-                            effects.extend(borril_kernel::step(
-                                state,
-                                KernelEvent::FenceLost { expected, observed },
-                            ));
-                        }
-                        other => {
-                            return fail_turn_on_store_error(state, handles, exec, cleanup, &other)
-                                .await;
-                        }
-                    }
-                }
-            }
-            Effect::CommitTurn {
-                fence,
-                turn_id,
-                outcome,
-                ..
-            } => {
-                let now = now_epoch_ms();
-                let turn_port_id = state
-                    .active_turn
-                    .as_ref()
-                    .map(|t| t.port_id.clone())
-                    .or_else(|| state.template.ports.first().map(|p| p.id.clone()))
-                    .unwrap_or_default();
-                let should_spawn_review = state.template.background_review
-                    && !state.is_child_subagent
-                    && matches!(outcome, TurnOutcome::Completed { .. });
-
-                let res = retry_store_op(|| {
-                    handles.store.commit_turn_fenced(
-                        &state.id,
-                        fence,
-                        &turn_id,
-                        &outcome,
-                        &state.core_profile,
-                        state.core_profile_baseline.as_ref(),
-                        handles.lease_ms,
-                        now,
-                    )
-                })
-                .await;
-                exec.active_mailbox_row = None;
-                exec.turn_started_ms = None;
-                exec.yield_continuations = 0;
-                state.recalled_context.clear();
-                if let Some(c) = exec.active_gate_cancel.take() {
-                    c.cancel();
-                }
-                if let Some(c) = exec.active_backoff_cancel.take() {
-                    c.cancel();
-                }
-                clear_speculative_reads(&exec.speculative_reads).await;
-                let ack_ev = match res {
-                    Ok(()) => {
-                        if should_spawn_review {
-                            exec.cancel_background_review();
-                            let review_cancel = CancellationToken::new();
-                            exec.active_review_cancel = Some(review_cancel.clone());
-                            spawn_background_review(
-                                state,
-                                handles,
-                                turn_id.clone(),
-                                turn_port_id,
-                                review_cancel,
-                            )
-                            .await;
-                        }
-                        run_after_turn_hook(handles, &state.id, &turn_id, &outcome).await;
-                        KernelEvent::TurnCommitted {
-                            turn_id,
-                            now_ms: now,
-                        }
-                    }
-                    Err(StoreError::FenceLost {
-                        expected, observed, ..
-                    }) => KernelEvent::FenceLost { expected, observed },
-                    Err(err) => {
-                        return fail_turn_on_store_error(state, handles, exec, cleanup, &err).await;
-                    }
-                };
-                effects.extend(borril_kernel::step(state, ack_ev));
-            }
-            Effect::CompactContext {
-                fence,
-                reason,
-                new_checkpoint_seq,
-                entries_to_summarize,
-                previous_summary,
-                instructions,
-                request,
-                use_fallback,
-                thinking_floor_seq,
-                host_truth_baseline,
-                core_profile_baseline,
-            } => {
-                let idle = reason == CompactionReason::Idle;
-                let background = matches!(
-                    reason,
-                    CompactionReason::Background
-                        | CompactionReason::Idle
-                        | CompactionReason::Manual
-                );
-                let slot = if background {
-                    &mut exec.background_compaction_cancel
-                } else {
-                    &mut exec.active_compaction_cancel
-                };
-                if let Some(prev) = slot.take() {
-                    prev.cancel();
-                }
-                let compact_cancel = CancellationToken::new();
-                *slot = Some(compact_cancel.clone());
-
-                let start_ns = now_unix_nano();
-                let turn_id = state
-                    .active_turn
-                    .as_ref()
-                    .map(|t| t.turn_id.clone())
-                    .unwrap_or_default();
-                handles
-                    .events
-                    .emit_agent_event(AgentEvent::CompactionStarted {
-                        turn_id: turn_id.clone(),
-                        reason,
-                    });
-                let instance_id = state.id.clone();
-                let conversation_model = match state.template.model_policy.fallback.as_ref() {
-                    Some(fb) if use_fallback => fb.clone(),
-                    _ => state.template.model_policy.primary.clone(),
-                };
-                let conversation_provider = if use_fallback {
-                    resolve_provider_for_id(&conversation_model.provider, handles).await
-                } else {
-                    handles.provider()
-                };
-                let cache_cold = prompt_cache_cold(
-                    exec.last_model_call_ms,
-                    now_epoch_ms(),
-                    conversation_provider
-                        .capabilities(&conversation_model.model)
-                        .default_cache_ttl_secs,
-                );
-                let reuse_cache = idle || (reason != CompactionReason::Overflow && !cache_cold);
-                let transcript_model = state
-                    .template
-                    .model_policy
-                    .utility
-                    .clone()
-                    .unwrap_or_else(|| conversation_model.clone());
-                let transcript_provider =
-                    resolve_provider_for_id(&transcript_model.provider, handles).await;
-                let transcript_window = transcript_provider
-                    .capabilities(&transcript_model.model)
-                    .max_context_tokens;
-                let retry_transcript = (transcript_model != conversation_model).then(|| {
-                    (
-                        conversation_provider.clone(),
-                        conversation_model.clone(),
-                        conversation_provider
-                            .capabilities(&conversation_model.model)
-                            .max_context_tokens,
-                    )
-                });
-                let cached_session = SessionConfig {
-                    model: conversation_model.model.clone(),
-                    prompt_cache_key: Some(state.id.canonical()),
-                    cache_retention: CacheRetention::Standard,
-                };
-                let hook = handles.hooks.snapshot().await;
-                let store = handles.store.clone();
-                let pricing = handles.pricing.clone();
-                let telemetry = handles.telemetry.clone();
-                let hook_timeout = handles.config_snapshot().hook_timeout;
-                let tx = internal_tx.clone();
-                let gate = (!background && state.active_turn.is_some()).then(|| {
-                    let attempts =
-                        u32::from(reuse_cache) + 1 + u32::from(retry_transcript.is_some());
-                    let input = request
-                        .estimated_input_tokens
-                        .max(transcript_window / 2 + 1_024)
-                        .saturating_mul(attempts);
-                    (
-                        crate::spend_gate::SpendGate {
-                            budget: state.tree_budget.clone(),
-                            pricing: pricing.clone(),
-                            limit: SpendLimit::Cap,
-                        },
-                        conversation_model.clone(),
-                        input,
-                        attempts,
-                    )
-                });
-
-                let fut = async move {
-                    let mut held = None;
-                    let mut per_call_output = None;
-                    if let Some((gate, model, input, attempts)) = gate {
-                        match gate
-                            .reserve(
-                                &model.provider,
-                                &model.model,
-                                input,
-                                crate::spend_gate::OUTPUT_RESERVATION_CAP.saturating_mul(attempts),
-                                &compact_cancel,
-                            )
-                            .await
-                        {
-                            crate::spend_gate::Gated::Run(h) => {
-                                per_call_output = h.granted_output().map(|o| (o / attempts).max(1));
-                                held = Some(h);
-                            }
-                            crate::spend_gate::Gated::Cancelled => return,
-                            crate::spend_gate::Gated::Unaffordable => {
-                                let _ = tx
-                                    .send(ActorInternalEvent::CompactionTaskDone {
-                                        turn_id,
-                                        reason,
-                                        new_checkpoint_seq,
-                                        outcome: CompactionTaskOutcome::Failed {
-                                            detail: COMPACTION_UNAFFORDABLE.into(),
-                                        },
-                                    })
-                                    .await;
-                                return;
-                            }
-                        }
-                    }
-                    let decision = if let Some(ref h) = hook {
-                        let input = BeforeCompactInput {
-                            instance_id: instance_id.canonical(),
-                            turn_id: turn_id.clone(),
-                            reason,
-                            entries_count: entries_to_summarize.len(),
-                            new_checkpoint_seq,
-                            previous_summary: previous_summary.clone(),
-                        };
-                        tokio::select! {
-                            biased;
-                            () = compact_cancel.cancelled() => {
-                                return;
-                            }
-                            res = tokio::time::timeout(hook_timeout, h.before_compact(input)) => {
-                                match res {
-                                    Ok(d) => d,
-                                    Err(_) => {
-                                        tracing::warn!(
-                                            instance_id = %instance_id.canonical(),
-                                            "before_compact hook timed out; proceeding with compaction"
-                                        );
-                                        BeforeCompactDecision::Proceed
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        BeforeCompactDecision::Proceed
-                    };
-
-                    let (summary, degraded, used_provider, used_model, used_usage, cost_usd) =
-                        match decision {
-                            BeforeCompactDecision::Decline => {
-                                let detail = "declined by before_compact hook".to_string();
-                                telemetry.emit(GenAiSpan {
-                                    trace_id: trace_id_from_seed(&turn_id),
-                                    span_id: new_span_id(),
-                                    parent_span_id: None,
-                                    name: "compact".into(),
-                                    operation_name: "compact".into(),
-                                    provider_name: None,
-                                    request_model: None,
-                                    finish_reasons: Vec::new(),
-                                    input_tokens: None,
-                                    output_tokens: None,
-                                    cache_read_tokens: None,
-                                    cache_write_tokens: None,
-                                    tool_name: None,
-                                    tool_call_id: None,
-                                    conversation_id: Some(instance_id.canonical()),
-                                    turn_id: Some(turn_id.clone()),
-                                    cost_usd: None,
-                                    is_error: true,
-                                    error_message: Some(detail.clone()),
-                                    start_time_unix_nano: start_ns,
-                                    end_time_unix_nano: now_unix_nano(),
-                                });
-                                let _ = tx
-                                    .send(ActorInternalEvent::CompactionTaskDone {
-                                        turn_id,
-                                        reason,
-                                        new_checkpoint_seq,
-                                        outcome: CompactionTaskOutcome::Declined { detail },
-                                    })
-                                    .await;
-                                return;
-                            }
-                            BeforeCompactDecision::CustomSummary { summary } => {
-                                (summary, false, None, None, None, None)
-                            }
-                            BeforeCompactDecision::Proceed => {
-                                let cached = if reuse_cache {
-                                    match run_cached_compaction(
-                                        conversation_provider,
-                                        cached_session,
-                                        request,
-                                        per_call_output,
-                                        compact_cancel.clone(),
-                                    )
-                                    .await
-                                    {
-                                        Ok(out) => Some(out),
-                                        Err(CachedCompactionError::Cancelled) => return,
-                                        Err(err) if idle => {
-                                            let _ = tx
-                                                .send(ActorInternalEvent::CompactionTaskDone {
-                                                    turn_id,
-                                                    reason,
-                                                    new_checkpoint_seq,
-                                                    outcome: CompactionTaskOutcome::Failed {
-                                                        detail: err.to_string(),
-                                                    },
-                                                })
-                                                .await;
-                                            return;
-                                        }
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                instance_id = %instance_id.canonical(),
-                                                error = %err,
-                                                "cache-reusing compaction failed; summarizing a transcript instead"
-                                            );
-                                            None
-                                        }
-                                    }
-                                } else {
-                                    None
-                                };
-                                let out = match cached {
-                                    Some(out) => out,
-                                    None => {
-                                        let out = run_compaction_summary(
-                                            transcript_provider,
-                                            &transcript_model,
-                                            Some(transcript_window),
-                                            &entries_to_summarize,
-                                            previous_summary.as_deref(),
-                                            instructions.as_deref(),
-                                            per_call_output,
-                                            compact_cancel.clone(),
-                                        )
-                                        .await;
-                                        match retry_transcript {
-                                            Some((provider, model, window))
-                                                if out.used_fallback_digest
-                                                    && !compact_cancel.is_cancelled() =>
-                                            {
-                                                tracing::warn!(
-                                                    instance_id = %instance_id.canonical(),
-                                                    utility_model = %transcript_model.model,
-                                                    "utility model could not summarize; using the conversation model"
-                                                );
-                                                run_compaction_summary(
-                                                    provider,
-                                                    &model,
-                                                    Some(window),
-                                                    &entries_to_summarize,
-                                                    previous_summary.as_deref(),
-                                                    instructions.as_deref(),
-                                                    per_call_output,
-                                                    compact_cancel.clone(),
-                                                )
-                                                .await
-                                            }
-                                            _ => out,
-                                        }
-                                    }
-                                };
-                                if compact_cancel.is_cancelled() {
-                                    return;
-                                }
-                                let cost =
-                                    pricing.calculate(&out.provider_id, &out.model, &out.usage);
-                                let cost_microdollars = record_compaction_cost(
-                                    store.as_ref(),
-                                    &pricing,
-                                    &instance_id,
-                                    &turn_id,
-                                    &turn_id,
-                                    &out,
-                                    now_unix_nano().saturating_sub(start_ns) / 1_000_000,
-                                )
-                                .await;
-                                if let Some(h) = held.take() {
-                                    h.settle(cost_microdollars);
-                                }
-                                (
-                                    out.summary,
-                                    out.used_fallback_digest,
-                                    Some(out.provider_id),
-                                    Some(out.model),
-                                    Some(out.usage),
-                                    Some(cost.total_usd),
-                                )
-                            }
-                        };
-
-                    if compact_cancel.is_cancelled() {
-                        return;
-                    }
-
-                    let persist_res = if background {
-                        Ok(())
-                    } else {
-                        retry_store_op(|| {
-                            store.advance_checkpoint_fenced(
-                                &instance_id,
-                                fence,
-                                new_checkpoint_seq,
-                                &summary,
-                                &core_profile_baseline,
-                                &host_truth_baseline,
-                                thinking_floor_seq,
-                                now_epoch_ms(),
-                            )
-                        })
-                        .await
-                    };
-
-                    match persist_res {
-                        Ok(()) => {
-                            if let Some(ref h) = hook {
-                                let input = AfterCompactInput {
-                                    instance_id: instance_id.canonical(),
-                                    turn_id: turn_id.clone(),
-                                    reason,
-                                    new_checkpoint_seq,
-                                    summary_chars: summary.chars().count(),
-                                };
-                                let _ = tokio::time::timeout(hook_timeout, h.after_compact(input))
-                                    .await;
-                            }
-                            telemetry.emit(GenAiSpan {
-                                trace_id: trace_id_from_seed(&turn_id),
-                                span_id: new_span_id(),
-                                parent_span_id: None,
-                                name: "compact".into(),
-                                operation_name: "compact".into(),
-                                provider_name: used_provider,
-                                request_model: used_model,
-                                finish_reasons: Vec::new(),
-                                input_tokens: used_usage.map(|u| u64::from(u.input_tokens)),
-                                output_tokens: used_usage.map(|u| u64::from(u.output_tokens)),
-                                cache_read_tokens: used_usage
-                                    .map(|u| u64::from(u.cached_read_tokens)),
-                                cache_write_tokens: used_usage
-                                    .map(|u| u64::from(u.cache_write_tokens)),
-                                tool_name: None,
-                                tool_call_id: None,
-                                conversation_id: Some(instance_id.canonical()),
-                                turn_id: Some(turn_id.clone()),
-                                cost_usd,
-                                is_error: false,
-                                error_message: None,
-                                start_time_unix_nano: start_ns,
-                                end_time_unix_nano: now_unix_nano(),
-                            });
-                            let _ = tx
-                                .send(ActorInternalEvent::CompactionTaskDone {
-                                    turn_id,
-                                    reason,
-                                    new_checkpoint_seq,
-                                    outcome: CompactionTaskOutcome::Completed { summary, degraded },
-                                })
-                                .await;
-                        }
-                        Err(StoreError::FenceLost {
-                            expected, observed, ..
-                        }) => {
-                            let _ = tx
-                                .send(ActorInternalEvent::CompactionTaskDone {
-                                    turn_id,
-                                    reason,
-                                    new_checkpoint_seq,
-                                    outcome: CompactionTaskOutcome::FenceLost {
-                                        expected,
-                                        observed,
-                                    },
-                                })
-                                .await;
-                        }
-                        Err(err) => {
-                            let detail = err.to_string();
-                            telemetry.emit(GenAiSpan {
-                                trace_id: trace_id_from_seed(&turn_id),
-                                span_id: new_span_id(),
-                                parent_span_id: None,
-                                name: "compact".into(),
-                                operation_name: "compact".into(),
-                                provider_name: used_provider,
-                                request_model: used_model,
-                                finish_reasons: Vec::new(),
-                                input_tokens: None,
-                                output_tokens: None,
-                                cache_read_tokens: None,
-                                cache_write_tokens: None,
-                                tool_name: None,
-                                tool_call_id: None,
-                                conversation_id: Some(instance_id.canonical()),
-                                turn_id: Some(turn_id.clone()),
-                                cost_usd: None,
-                                is_error: true,
-                                error_message: Some(detail.clone()),
-                                start_time_unix_nano: start_ns,
-                                end_time_unix_nano: now_unix_nano(),
-                            });
-                            let _ = tx
-                                .send(ActorInternalEvent::CompactionTaskDone {
-                                    turn_id,
-                                    reason,
-                                    new_checkpoint_seq,
-                                    outcome: CompactionTaskOutcome::Failed { detail },
-                                })
-                                .await;
-                        }
-                    }
-                };
-
-                if let Some(rt) = handles.runtime.upgrade() {
-                    rt.spawn_background_task(fut);
-                } else {
-                    tokio::spawn(fut);
-                }
-            }
-            Effect::CallModel {
-                request_id,
-                request,
-                use_fallback,
-                spend_limit,
-            } => {
-                exec.last_model_call_ms = Some(now_epoch_ms());
-                if let Some(prev) = exec.active_stream.take() {
-                    prev.cancel_gracefully().await;
-                }
-                exec.speculative_cancel.cancel();
-                clear_speculative_reads(&exec.speculative_reads).await;
-                exec.speculative_reads = Arc::new(Mutex::new(HashMap::new()));
-                exec.speculative_cancel = CancellationToken::new();
-
-                let (effective_provider, effective_model, effective_session_slot) = if use_fallback
-                    && let Some(fb) = state.template.model_policy.fallback.as_ref()
-                {
-                    let fb_provider = resolve_provider_for_id(&fb.provider, handles).await;
-                    (fb_provider, fb.model.clone(), fallback_session.clone())
-                } else {
-                    (
-                        handles.provider(),
-                        state.template.model_policy.primary.model.clone(),
-                        provider_session.clone(),
-                    )
-                };
-
-                let stream_cancel = CancellationToken::new();
-                let output_emitted = Arc::new(AtomicBool::new(false));
-                let visible_text = Arc::new(StdMutex::new(String::new()));
-                let turn_id = state
-                    .active_turn
-                    .as_ref()
-                    .map(|t| t.turn_id.clone())
-                    .unwrap_or_default();
-                let step_index = state
-                    .active_turn
-                    .as_ref()
-                    .map(|t| t.step_index)
-                    .unwrap_or(0);
-
-                let (dynamic_tools, policies) = step_tools(state, handles, exec).await;
-                let cfg = handles.config_snapshot();
-
-                let handle = spawn_model_stream_task(ModelStreamParams {
-                    request_id,
-                    turn_id: turn_id.clone(),
-                    root_turn_id: turn_id,
-                    step_index,
-                    depth: u8::from(state.is_child_subagent),
-                    instance_id: state.id.clone(),
-                    root_instance_id: state.id.clone(),
-                    fence: state.fence,
-                    prompt_cache_key: state.id.canonical(),
-                    model_name: effective_model,
-                    template: state.template.clone(),
-                    template_generation: handles.template.generation,
-                    tree_budget: state.tree_budget.clone(),
-                    spend_limit,
-                    runtime: Some(handles.runtime.clone()),
-                    request,
-                    session_slot: effective_session_slot,
-                    provider: effective_provider,
-                    pricing: handles.pricing.clone(),
-                    tools: dynamic_tools,
-                    store: handles.store.clone(),
-                    hygiene: handles.hygiene.clone(),
-                    hooks: handles.hooks.clone(),
-                    telemetry: handles.telemetry.clone(),
-                    events: Some(handles.events.clone()),
-                    context: state.context_usage(),
-                    internal_tx: kernel_bridge_tx.clone(),
-                    speculative_reads: exec.speculative_reads.clone(),
-                    speculative_cancel: exec.speculative_cancel.clone(),
-                    speculative_dedup: exec.speculative_dedup.clone(),
-                    speculative_enabled: cfg.speculative_execution,
-                    speculative_safe_tools: policies.speculative_safe.clone(),
-                    tool_permissions: policies.permissions.clone(),
-                    scrub_tags: cfg.scrub_tags,
-                    tool_timeout: cfg.tool_timeout,
-                    max_tool_timeout: cfg.max_tool_timeout,
-                    hook_timeout: cfg.hook_timeout,
-                    max_error_bytes: cfg.max_tool_error_bytes,
-                    output_emitted: output_emitted.clone(),
-                    visible_text: visible_text.clone(),
-                    prefix_gate: None,
-                    cancel: stream_cancel.clone(),
-                });
-                exec.active_stream = Some(ActiveStreamTask {
-                    request_id,
-                    cancel: stream_cancel,
-                    output_emitted,
-                    visible_text,
-                    handle: Some(handle),
-                });
-            }
-            Effect::CancelModelStream { .. } => {
-                if let Some(prev) = exec.active_stream.take() {
-                    prev.cancel_gracefully().await;
-                }
-                exec.speculative_cancel.cancel();
-                clear_speculative_reads(&exec.speculative_reads).await;
-                exec.speculative_reads = Arc::new(Mutex::new(HashMap::new()));
-                exec.speculative_cancel = CancellationToken::new();
-                if let Some(session) = provider_session.lock().await.as_mut() {
-                    session.reset_continuation("stream_cancelled").await;
-                }
-                if let Some(session) = fallback_session.lock().await.as_mut() {
-                    session.reset_continuation("stream_cancelled").await;
-                }
-            }
-            Effect::ScheduleBackoff {
-                turn_id,
-                generation,
-                retry_at_ms,
-            } => {
-                if let Some(c) = exec.active_backoff_cancel.take() {
-                    c.cancel();
-                }
-                clear_speculative_reads(&exec.speculative_reads).await;
-                let backoff_cancel = CancellationToken::new();
-                exec.active_backoff_cancel = Some(backoff_cancel.clone());
-                let wait_ms = retry_at_ms.saturating_sub(now_epoch_ms());
-                let attempt = state
-                    .active_turn
-                    .as_ref()
-                    .map(|t| t.model_retries)
-                    .unwrap_or(1);
-                handles.events.emit_agent_event(AgentEvent::Retrying {
-                    turn_id: turn_id.clone(),
-                    attempt,
-                    delay_ms: wait_ms,
-                    reason: "transient model error backoff".into(),
-                });
-                let tx = kernel_bridge_tx.clone();
-                let fut = async move {
-                    tokio::select! {
-                        biased;
-                        () = backoff_cancel.cancelled() => {}
-                        () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {
-                            let _ = tx.send(KernelEvent::BackoffElapsed { turn_id, generation }).await;
-                        }
-                    }
-                };
-                if let Some(rt) = handles.runtime.upgrade() {
-                    rt.spawn_background_task(fut);
-                } else {
-                    tokio::spawn(fut);
-                }
-            }
-            Effect::ReviewToolCalls { batch_id, calls } => {
-                let hooks = handles.hooks.snapshot().await;
-                let hygiene = handles.hygiene.clone();
-                let timeout = handles.config_snapshot().hook_timeout;
-                let instance_id = state.id.canonical();
-                let turn_id = state
-                    .active_turn
-                    .as_ref()
-                    .map(|t| t.turn_id.clone())
-                    .unwrap_or_default();
-                let tx = kernel_bridge_tx.clone();
-                tokio::spawn(async move {
-                    let reviews =
-                        review_tool_calls(hooks, &hygiene, instance_id, turn_id, calls, timeout)
-                            .await;
-                    let _ = tx
-                        .send(KernelEvent::ToolCallsReviewed { batch_id, reviews })
-                        .await;
-                });
-            }
-            Effect::JudgeToolCall { request } => {
-                spawn_judge(state, handles, request, kernel_bridge_tx.clone()).await;
-            }
-            Effect::ExecuteToolBatch { batch_id, calls } => {
-                let tool_cancel = CancellationToken::new();
-                exec.active_tool_cancel = Some(tool_cancel.clone());
-                let spec_cancel = exec.speculative_cancel.clone();
-                let turn_id = state
-                    .active_turn
-                    .as_ref()
-                    .map(|t| t.turn_id.clone())
-                    .unwrap_or_default();
-                let budget_deadline = state
-                    .turn_budget_deadline_ms()
-                    .map(|deadline_ms| (turn_id.clone(), deadline_ms));
-                let step_index = state
-                    .active_turn
-                    .as_ref()
-                    .map(|t| t.step_index)
-                    .unwrap_or(0);
-                let ctx = ActorContext {
-                    plan_mode: false,
-                    approved_by_person: false,
-                    template_generation: handles.template.generation,
-                    instance_id: state.id.clone(),
-                    root_instance_id: state.id.clone(),
-                    fence: state.fence,
-                    turn_id: turn_id.clone(),
-                    root_turn_id: turn_id,
-                    depth: u8::from(state.is_child_subagent),
-                    tool_call_id: None,
-                    tree_budget: state.tree_budget.clone(),
-                    cancel: tool_cancel,
-                };
-                let (registry, policies) = step_tools(state, handles, exec).await;
-                let calls = tighten_calls(calls, &policies);
-                let (calls, refused) = recheck_permissions(&state.permissions, calls);
-                refuse_calls(batch_id, refused, kernel_bridge_tx.clone());
-                let batch_opts = tool_batch_options(
-                    &handles.config_snapshot(),
-                    &policies,
-                    Some(handles.events.clone()),
-                    step_index,
-                );
-                let store = handles.store.clone();
-                let hygiene = handles.hygiene.clone();
-                let hooks = handles.hooks.snapshot().await;
-                let telemetry = handles.telemetry.clone();
-                let tx = kernel_bridge_tx.clone();
-                let fatal_tx = internal_tx.clone();
-                let speculative = SpeculativeBatch {
-                    reads: exec.speculative_reads.clone(),
-                    cancel: spec_cancel,
-                    policies,
-                };
-
-                let budget_tx = tx.clone();
-                let handle = tokio::spawn(run_tool_batch_within_budget(
-                    run_tool_batch_with_speculative_opts(
-                        batch_id,
-                        calls,
-                        registry,
-                        store,
-                        hygiene,
-                        hooks,
-                        Some(telemetry),
-                        ctx,
-                        speculative,
-                        tx,
-                        Some(fatal_tx),
-                        batch_opts,
-                    ),
-                    batch_id,
-                    budget_deadline,
-                    budget_tx,
-                ));
-                exec.active_tool_handle = Some(handle);
-            }
-            Effect::CancelToolBatch { .. } => {
-                exec.speculative_cancel.cancel();
-                if let Some(c) = exec.active_tool_cancel.take() {
-                    c.cancel();
-                }
-            }
-            Effect::RunPortGate {
-                turn_id,
-                generation,
-                port_id,
-                draft,
-                attempt,
-            } => {
-                if let Some(c) = exec.active_gate_cancel.take() {
-                    c.cancel();
-                }
-                let gate_cancel = CancellationToken::new();
-                exec.active_gate_cancel = Some(gate_cancel.clone());
-
-                let gate_key = format!("{}:{}", state.template.id, port_id);
-                let gate = handles
-                    .gates
-                    .get(&gate_key)
-                    .or_else(|| handles.gates.get(&port_id))
-                    .cloned();
-                let ctx = ActorContext {
-                    plan_mode: false,
-                    approved_by_person: false,
-                    template_generation: handles.template.generation,
-                    instance_id: state.id.clone(),
-                    root_instance_id: state.id.clone(),
-                    fence: state.fence,
-                    turn_id: turn_id.clone(),
-                    root_turn_id: turn_id.clone(),
-                    depth: u8::from(state.is_child_subagent),
-                    tool_call_id: None,
-                    tree_budget: state.tree_budget.clone(),
-                    cancel: gate_cancel.clone(),
-                };
-                let tx = kernel_bridge_tx.clone();
-                let fut = async move {
-                    let verdict = tokio::select! {
-                        biased;
-                        () = gate_cancel.cancelled() => return,
-                        v = async {
-                            match gate {
-                                Some(handler) => handler.verify(&ctx, &port_id, &draft, attempt).await,
-                                None => borril_kernel::GateVerdict::Pass {
-                                    normalized_output: None,
-                                },
-                            }
-                        } => v,
-                    };
-                    let _ = tx
-                        .send(KernelEvent::PortGateResult {
-                            turn_id,
-                            generation,
-                            verdict,
-                        })
-                        .await;
-                };
-                if let Some(rt) = handles.runtime.upgrade() {
-                    rt.spawn_background_task(fut);
-                } else {
-                    tokio::spawn(fut);
-                }
-            }
-            Effect::EmitHostEvent(ev) => {
-                let started = match &ev {
-                    HostEvent::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
-                    _ => None,
-                };
-                handles.events.emit_host(ev);
-                if let Some(turn_id) = started
-                    && let Some(message) = exec.pending_user_message.take()
-                    && message.turn_id() == Some(turn_id.as_str())
-                {
-                    handles.events.emit_agent_event(message);
-                }
-            }
-            Effect::PersistHeadMove { .. } | Effect::HeadMoveRefused { .. } => {}
-            Effect::SendBusMessage {
-                target,
-                port_id,
-                payload,
-            } => {
-                if let Some(rt) = handles.runtime.upgrade() {
-                    let from = state.id.clone();
-                    rt.spawn_tracked_bus_send(from, target, port_id, payload);
-                } else {
-                    let env = handles.hygiene.mask_envelope(borril_kernel::Envelope {
-                        turn_id: format!("bus_{}", uuid::Uuid::new_v4().simple()),
-                        port_id,
-                        sender: borril_kernel::SenderRef::Instance(state.id.clone()),
-                        payload,
-                        attachments: Vec::new(),
-                        host_truth: None,
-                        timestamp_ms: now_epoch_ms(),
-                        preamble: Vec::new(),
-                        provenance: borril_kernel::Provenance::default(),
-                    });
-                    let _ = handles.store.enqueue_mailbox(&target, &env, None).await;
-                }
-            }
-            Effect::SuspendAndEvict { .. } => {
-                exec.cancel_all_inflight().await;
-                if let Some(rt) = handles.runtime.upgrade() {
-                    rt.park_notices(&state.id, state.pending_notices.drain(..));
-                    let _inst_lock = rt.acquire_instance_lock(&state.id).await;
-                    cleanup.remove_now().await;
-                    drop(_inst_lock);
-                    rt.prune_instance_lock(&state.id).await;
-                } else {
-                    cleanup.remove_now().await;
-                }
-                sync_live_turn(state, &handles.live_turn, None);
-                return true;
-            }
-            Effect::EvictToHibernation => {
-                let is_shutting_down = force_handoff_evict
-                    || handles
-                        .runtime
-                        .upgrade()
-                        .is_some_and(|rt| rt.is_shutting_down());
-
-                let inst_lock = if let Some(rt) = handles.runtime.upgrade() {
-                    rt.park_notices(&state.id, state.pending_notices.drain(..));
-                    Some(rt.acquire_instance_lock(&state.id).await)
-                } else {
-                    None
-                };
-
-                let evict_guard = if is_shutting_down {
-                    None
-                } else {
-                    match residency_gate.clone().try_write_owned() {
-                        Ok(g) => Some(g),
-                        Err(_) => {
-                            drop(inst_lock);
-                            continue;
-                        }
-                    }
-                };
-
-                if !is_shutting_down {
-                    let mut saw_work = false;
-                    while let Ok(cmd) = cmd_rx.try_recv() {
-                        match cmd {
-                            ActorCommand::Cancel { .. } => {}
-                            other => {
-                                saw_work = true;
-                                exec.pending_commands.push_back(other);
-                            }
-                        }
-                    }
-                    if saw_work {
-                        drop(evict_guard);
-                        drop(inst_lock);
-                        continue;
-                    }
-
-                    if state.lifecycle == LifecycleState::Active {
-                        match handles
-                            .store
-                            .pop_mailbox_fenced(&state.id, state.fence)
-                            .await
-                        {
-                            Ok(Some(item)) => {
-                                exec.pending_mailbox_item = Some(item);
-                                drop(evict_guard);
-                                drop(inst_lock);
-                                continue;
-                            }
-                            Err(StoreError::FenceLost {
-                                expected, observed, ..
-                            }) => {
-                                drop(evict_guard);
-                                drop(inst_lock);
-                                effects.extend(borril_kernel::step(
-                                    state,
-                                    KernelEvent::FenceLost { expected, observed },
-                                ));
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-
-                exec.cancel_all_inflight().await;
-                if let Some(rt) = handles.runtime.upgrade() {
-                    rt.cancel_children_of(&state.id);
-                }
-                cleanup.remove_now().await;
-                let handed_off_turn = force_handoff_evict
-                    && state.lifecycle != LifecycleState::Suspended
-                    && exec.active_mailbox_row.take().is_some();
-                if handed_off_turn {
-                    let _ = handles
-                        .store
-                        .release_lease_on_crash_fenced(
-                            &state.id,
-                            state.fence,
-                            now_epoch_ms(),
-                            false,
-                        )
-                        .await;
-                } else {
-                    if state.lifecycle != LifecycleState::Suspended
-                        && let Some(row_id) = exec.active_mailbox_row.take()
-                    {
-                        let _ = handles
-                            .store
-                            .set_mailbox_status_fenced(&state.id, state.fence, row_id, "queued")
-                            .await;
-                    }
-                    let target_lifecycle = if state.lifecycle == LifecycleState::Suspended {
-                        "suspended"
-                    } else {
-                        "hibernated"
-                    };
-                    let _ = handles
-                        .store
-                        .release_lease_fenced(
-                            &state.id,
-                            state.fence,
-                            target_lifecycle,
-                            now_epoch_ms(),
-                        )
-                        .await;
-                }
-                sync_live_turn(state, &handles.live_turn, None);
-                drop(evict_guard);
-                drop(inst_lock);
-
-                let mut needs_rewake = false;
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    if !matches!(cmd, ActorCommand::Cancel { .. }) {
-                        needs_rewake = true;
-                    }
-                }
-                if let Some(rt) = handles.runtime.upgrade() {
-                    rt.prune_instance_lock(&state.id).await;
-                    if needs_rewake && !is_shutting_down {
-                        rt.spawn_wake_instance(state.id.clone());
-                    }
-                }
-                return true;
-            }
-            Effect::AbortOnFenceLost => {
-                exec.cancel_all_inflight().await;
-                if let Some(rt) = handles.runtime.upgrade() {
-                    rt.cancel_children_of(&state.id);
-                }
-                cleanup.remove_now().await;
-                let _ = handles
-                    .store
-                    .release_lease_fenced(&state.id, state.fence, "hibernated", now_epoch_ms())
-                    .await;
-                sync_live_turn(state, &handles.live_turn, None);
-                return true;
-            }
-        }
-        sync_live_turn(state, &handles.live_turn, exec.turn_started_ms);
-    }
-    false
-}
-
 pub(crate) fn tighten_calls(
     calls: Vec<borril_kernel::ExecutableToolCall>,
     policies: &ToolPolicies,
@@ -4520,6 +4365,14 @@ pub(crate) fn tool_batch_options(
         schema_conflicts: policies.schema_conflicts.clone(),
         event_bus,
         step_index,
+    }
+}
+
+pub(crate) async fn reset_provider_sessions(slots: &[&SharedProviderSession], reason: &str) {
+    for slot in slots {
+        if let Some(session) = slot.lock().await.as_mut() {
+            session.reset_continuation(reason).await;
+        }
     }
 }
 
@@ -4579,13 +4432,12 @@ pub(crate) async fn run_child_tool_batch(
 }
 
 async fn wait_until_epoch_ms(deadline_ms: u64) -> u64 {
-    loop {
-        let now_ms = now_epoch_ms();
-        if now_ms >= deadline_ms {
-            return now_ms;
-        }
-        tokio::time::sleep(Duration::from_millis(deadline_ms - now_ms)).await;
+    let now_ms = now_epoch_ms();
+    if now_ms >= deadline_ms {
+        return now_ms;
     }
+    tokio::time::sleep(Duration::from_millis(deadline_ms - now_ms)).await;
+    now_epoch_ms().max(deadline_ms)
 }
 
 pub(crate) async fn run_tool_batch_within_budget(
@@ -5195,7 +5047,6 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     if speculative_enabled
                         && !has_hooks
                         && policy != Permission::Ask
-                        && name != "spawn_subagent"
                         && speculative_safe_tools.contains(&name)
                         && let Some(spec) = template.tool(&name)
                         && spec.concurrency == ConcurrencyClass::ReadOnlyParallel
@@ -5207,20 +5058,20 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(call_id.clone())
                     {
-                        let spec_ctx = ActorContext {
-                            plan_mode: false,
-                            approved_by_person: false,
-                            template_generation,
-                            instance_id: instance_id.clone(),
-                            root_instance_id: root_instance_id.clone(),
+                        let spec_ctx = ActorContext::new(
+                            instance_id.clone(),
+                            root_instance_id.clone(),
                             fence,
-                            turn_id: turn_id.clone(),
-                            root_turn_id: root_turn_id.clone(),
+                            turn_id.clone(),
+                            root_turn_id.clone(),
                             depth,
-                            tool_call_id: Some(call_id.clone()),
-                            tree_budget: tree_budget.clone(),
-                            cancel: speculative_cancel.clone(),
-                        };
+                            template_generation,
+                            Some(call_id.clone()),
+                            tree_budget.clone(),
+                            speculative_cancel.clone(),
+                            false,
+                            false,
+                        );
                         let spec_trust = spec.trust;
                         let spec_args = args.clone();
                         let spec_call_id = call_id.clone();
@@ -5529,9 +5380,9 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             root_turn_id,
             step_index,
             event_type: if depth > 0 {
-                "subagent_model_call".into()
+                TRACE_SUBAGENT_MODEL_CALL.into()
             } else {
-                "model_call".into()
+                TRACE_MODEL_CALL.into()
             },
             provider: Some(provider_id),
             model: Some(model_name),
@@ -5610,10 +5461,10 @@ fn session_capabilities_max_output(provider: &dyn ModelProvider, model: &str) ->
 async fn resolve_provider_for_id(
     provider_id: &str,
     handles: &ActorHandles,
-) -> Arc<dyn ModelProvider> {
+) -> Result<Arc<dyn ModelProvider>, RuntimeError> {
     registered_provider_for_id(provider_id, handles)
         .await
-        .unwrap_or_else(|| handles.provider())
+        .ok_or_else(|| RuntimeError::UnknownProvider(provider_id.to_string()))
 }
 
 async fn registered_provider_for_id(
@@ -5842,98 +5693,6 @@ fn spawn_on_yield_task(
     }
 }
 
-async fn apply_on_yield_decision(
-    state: &mut InstanceState,
-    request_id: u64,
-    response: ModelResponse,
-    decision: OnYieldDecision,
-    handles: &ActorHandles,
-    exec: &mut ActorExecutionState,
-) -> Result<KernelEvent, StoreError> {
-    let OnYieldDecision::Continue { message } = decision else {
-        return Ok(KernelEvent::ModelCompleted {
-            request_id,
-            response,
-            now_ms: now_epoch_ms(),
-        });
-    };
-
-    let turn_id = state
-        .active_turn
-        .as_ref()
-        .map(|t| t.turn_id.clone())
-        .unwrap_or_default();
-
-    state.frame.record_provider_usage_since(
-        &response.usage,
-        state.checkpoint_seq,
-        state.compaction_summary.as_deref(),
-    );
-
-    let assistant_text = response
-        .structured_output
-        .as_ref()
-        .map(|v| v.to_string())
-        .or_else(|| response.text.clone())
-        .unwrap_or_default();
-    let now = now_epoch_ms();
-    let assistant_entry = state.frame.push(
-        turn_id.clone(),
-        FrameEntryKind::AssistantText {
-            text: assistant_text,
-            reasoning_blocks: response.reasoning_blocks,
-        },
-        EntryMetadata::default(),
-    );
-    let steer_entry = state.frame.push(
-        turn_id.clone(),
-        FrameEntryKind::SystemNotice { text: message },
-        EntryMetadata {
-            is_steer: true,
-            timestamp_ms: Some(now),
-            ..Default::default()
-        },
-    );
-    state.history_version += 2;
-    exec.yield_continuations = exec.yield_continuations.saturating_add(1);
-
-    let entries = [assistant_entry, steer_entry];
-    let persist_res = retry_store_op(|| {
-        handles.store.append_frame_fenced(
-            &state.id,
-            state.fence,
-            &entries,
-            &[],
-            None,
-            handles.lease_ms,
-            now,
-        )
-    })
-    .await;
-
-    match persist_res {
-        Ok(()) => {
-            let generation = if let Some(turn) = state.active_turn.as_mut() {
-                turn.usage.accumulate(&response.usage);
-                turn.model_retries = 0;
-                turn.activity_generation += 1;
-                turn.phase = TurnPhase::BackoffWait { retry_at_ms: 0 };
-                turn.activity_generation
-            } else {
-                0
-            };
-            Ok(KernelEvent::BackoffElapsed {
-                turn_id,
-                generation,
-            })
-        }
-        Err(StoreError::FenceLost {
-            expected, observed, ..
-        }) => Ok(KernelEvent::FenceLost { expected, observed }),
-        Err(err) => Err(err),
-    }
-}
-
 fn user_message_event(envelope: &borril_kernel::Envelope, hygiene: &OutputHygiene) -> AgentEvent {
     let text = match &envelope.payload {
         Value::String(s) => s.clone(),
@@ -6123,32 +5882,14 @@ async fn spawn_background_review(
         };
 
         let started = Instant::now();
-        let mut usage = TokenUsage::default();
-        let mut scrubber = FenceScrubber::default();
-        let mut collected = String::new();
-        loop {
-            let next_ev = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return,
-                ev = stream.next() => ev,
-            };
-            let Some(ev) = next_ev else {
-                break;
-            };
-            match ev {
-                ProviderEvent::TextDelta(chunk) => {
-                    collected.push_str(&scrubber.push(&chunk));
-                }
-                ProviderEvent::Usage(u) => usage = u,
-                ProviderEvent::Completed { usage: u, .. } => {
-                    usage = u;
-                    break;
-                }
-                ProviderEvent::Error(_) => return,
-                _ => {}
-            }
+        let mut scrubber = FenceScrubber::with_reasoning_tags();
+        let collected =
+            crate::stream::collect_provider_stream(&mut stream, &mut scrubber, &cancel).await;
+        if collected.cancelled || collected.error.is_some() {
+            return;
         }
-        collected.push_str(&scrubber.finish());
+        let usage = collected.usage;
+        let collected = collected.text;
         let model = &template.model_policy.primary;
         let cost = pricing.calculate(&model.provider, &model.model, &usage);
         let trace = TraceRecord {
@@ -6157,7 +5898,7 @@ async fn spawn_background_review(
             turn_id: turn_id.clone(),
             root_turn_id: turn_id.clone(),
             step_index: 0,
-            event_type: "review_call".into(),
+            event_type: TRACE_REVIEW_CALL.into(),
             provider: Some(model.provider.clone()),
             model: Some(model.model.clone()),
             tokens_in: usage.input_tokens,

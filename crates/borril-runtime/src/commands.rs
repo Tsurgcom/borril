@@ -888,20 +888,20 @@ impl BorrilRuntime {
                 })?,
         };
         let turn_id = format!("command_{}", Uuid::new_v4().simple());
-        let ctx = ActorContext {
-            plan_mode: false,
-            approved_by_person: false,
-            instance_id: instance_id.clone(),
-            root_instance_id: instance_id.clone(),
-            fence: 0,
-            turn_id: turn_id.clone(),
-            root_turn_id: turn_id,
-            depth: 0,
-            tool_call_id: None,
-            tree_budget: fresh_turn_tree_budget(&entry.spec),
-            cancel: CancellationToken::new(),
-            template_generation: entry.generation,
-        };
+        let ctx = ActorContext::new(
+            instance_id.clone(),
+            instance_id.clone(),
+            0,
+            turn_id.clone(),
+            turn_id,
+            0,
+            entry.generation,
+            None,
+            fresh_turn_tree_budget(&entry.spec),
+            CancellationToken::new(),
+            false,
+            false,
+        );
         match handler.execute(&ctx, args, true).await {
             ToolExecutionOutcome::Ok { content, .. } => outcome.result = content,
             ToolExecutionOutcome::Error { message } => {

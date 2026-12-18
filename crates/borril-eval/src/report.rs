@@ -1,7 +1,7 @@
 use crate::grader::GradeCheck;
 use crate::runner::RunRecord;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CaseReport {
@@ -224,7 +224,8 @@ impl SuiteReport {
         out
     }
 
-    pub fn to_json(&self) -> Value {
+    /// Serializes the suite report for programmatic consumers.
+    pub fn to_json(&self) -> Result<Value, serde_json::Error> {
         let trials = self.trial_summaries();
         let max_k = trials.iter().map(|s| s.trials).max().unwrap_or(0);
         let pass_pow_k = if max_k > 0 {
@@ -232,34 +233,57 @@ impl SuiteReport {
         } else {
             None
         };
-        json!({
-            "suite_name": self.suite_name,
-            "total": self.total_count(),
-            "passed": self.passed_count(),
-            "failed": self.failed_count(),
-            "pass_rate": self.pass_rate(),
-            "max_trials_per_case": max_k,
-            "pass_pow_k": pass_pow_k,
-            "trial_summaries": trials,
-            "exit_code": self.exit_code(),
-            "cases": self.cases.iter().map(|c| {
-                json!({
-                    "case_id": c.case_id,
-                    "description": c.description,
-                    "passed": c.passed,
-                    "duration_ms": c.duration_ms,
-                    "outcome_kind": c.record.outcome_kind,
-                    "failure_code": c.record.failure_code,
-                    "tool_calls": c.record.recorded_tools.len(),
-                    "compactions": c.record.compactions,
-                    "stream_resets": c.record.stream_resets,
-                    "used_fallback": c.record.used_fallback,
-                    "suspended_interaction_kind": c.record.suspended_interaction_kind,
-                    "wire_violations": c.record.wire_violations,
-                    "prefix_violations": c.record.prefix_violations,
-                    "checks": c.checks,
-                })
-            }).collect::<Vec<_>>()
+        let cases = self
+            .cases
+            .iter()
+            .map(case_json)
+            .collect::<Result<Vec<_>, _>>()?;
+        serde_json::to_value(SuiteJson {
+            suite_name: &self.suite_name,
+            total: self.total_count(),
+            passed: self.passed_count(),
+            failed: self.failed_count(),
+            pass_rate: self.pass_rate(),
+            max_trials_per_case: max_k,
+            pass_pow_k,
+            trial_summaries: trials,
+            exit_code: self.exit_code(),
+            cases,
         })
     }
+}
+
+fn case_json(case: &CaseReport) -> Result<Value, serde_json::Error> {
+    let mut value = serde_json::to_value(case)?;
+    let Value::Object(ref mut map) = value else {
+        return Ok(value);
+    };
+    let mut record = match map.remove("record") {
+        Some(Value::Object(record)) => record,
+        _ => serde_json::Map::new(),
+    };
+    let tool_calls = record
+        .remove("recorded_tools")
+        .and_then(|tools| tools.as_array().map(Vec::len))
+        .unwrap_or(0);
+    record.remove("response_text");
+    record.remove("frame_entries_json");
+    record.remove("last_projected_requests");
+    map.insert("tool_calls".into(), Value::from(tool_calls));
+    map.extend(record);
+    Ok(value)
+}
+
+#[derive(Serialize)]
+struct SuiteJson<'a> {
+    suite_name: &'a str,
+    total: usize,
+    passed: usize,
+    failed: usize,
+    pass_rate: f64,
+    max_trials_per_case: usize,
+    pass_pow_k: Option<f64>,
+    trial_summaries: Vec<CaseTrialSummary>,
+    exit_code: i32,
+    cases: Vec<Value>,
 }

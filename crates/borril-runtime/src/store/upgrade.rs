@@ -1,6 +1,6 @@
 //! How a store's schema is upgraded, shared by SQLite and PostgreSQL.
 
-use super::sqlite::SCHEMA_VERSION;
+use super::shared::SCHEMA_VERSION;
 use std::path::PathBuf;
 
 /// What each schema version added, for `borrild upgrade --check` and its report.

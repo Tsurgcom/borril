@@ -11,10 +11,17 @@ license = "Apache-2.0"
 dependencies = []
 
 [dependency-groups]
-dev = ["ruff==0.17.5"]
+dev = ["mypy==2.5.0", "ruff==0.17.5"]
 
 [tool.uv.build-backend]
 module-root = ""
+
+[tool.mypy]
+python_version = "3.10"
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
 
 [tool.ruff]
 target-version = "py310"

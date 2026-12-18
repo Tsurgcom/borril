@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Check that the Cargo workspace, its internal dependencies and the Python SDK share one
-# version, and print it.
+# version, and that the shared wire, handshake, hook, dialog, builtin-tool and notification
+# constants duplicated in Rust and Python agree; print the version.
 #
 #   .github/scripts/check-versions.sh
 
@@ -37,6 +38,258 @@ if ! grep -q "^name = \"borrild\"$" Cargo.lock ||
 	[ "$(sed -n '/^name = "borrild"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)" != "$cargo_version" ]; then
 	fail "Cargo.lock is stale; run cargo update --workspace"
 fi
+
+wire_rust="crates/borrild/src/wire.rs"
+wire_py="sdk/python/borril/wire.py"
+
+rust_wire_string() {
+	sed -n "s/^pub const $2: &str = \"\(.*\)\";$/\1/p" "$1" | head -n 1
+}
+
+python_string() {
+	sed -n "s/^$2 = \"\(.*\)\"$/\1/p" "$1" | head -n 1
+}
+
+rust_wire_expr() {
+	sed -n "s/^pub const $2: [^=]*= \(.*\);$/\1/p" "$1" | head -n 1
+}
+
+python_expr() {
+	sed -n "s/^$2 = \(.*\)$/\1/p" "$1" | head -n 1
+}
+
+arithmetic_value() {
+	local expr=${1//[[:space:]]/}
+	expr=${expr//_/}
+	[[ "$expr" =~ ^[0-9+*()-]+$ ]] || return 1
+	printf '%s\n' "$(( expr ))"
+}
+
+check_wire_string() {
+	local name="$1" rust_value python_value
+	rust_value="$(rust_wire_string "$wire_rust" "$name")"
+	python_value="$(python_string "$wire_py" "$name")"
+	if [ -z "$rust_value" ]; then
+		fail "$wire_rust has no $name"
+	elif [ -z "$python_value" ]; then
+		fail "$wire_py has no $name"
+	elif [ "$rust_value" != "$python_value" ]; then
+		fail "$name is '$rust_value' in $wire_rust but '$python_value' in $wire_py"
+	fi
+}
+
+check_wire_number() {
+	local name="$1" rust_expr python_expr rust_value python_value
+	rust_expr="$(rust_wire_expr "$wire_rust" "$name")"
+	python_expr="$(python_expr "$wire_py" "$name")"
+	if [ -z "$rust_expr" ]; then
+		fail "$wire_rust has no $name"
+	elif [ -z "$python_expr" ]; then
+		fail "$wire_py has no $name"
+	elif ! rust_value="$(arithmetic_value "$rust_expr")"; then
+		fail "$name in $wire_rust is not a plain number: $rust_expr"
+	elif ! python_value="$(arithmetic_value "$python_expr")"; then
+		fail "$name in $wire_py is not a plain number: $python_expr"
+	elif [ "$rust_value" != "$python_value" ]; then
+		fail "$name is $rust_value in $wire_rust but $python_value in $wire_py"
+	fi
+}
+
+check_wire_string PROTOCOL_VERSION
+check_wire_string MIN_PROTOCOL_VERSION
+check_wire_number MAX_FRAME_BYTES
+
+duration_seconds() {
+	local expr=${1//[[:space:]]/}
+	if [[ "$expr" =~ ^Duration::from_secs\(([0-9]+)\)$ ]]; then
+		printf '%s\n' "${BASH_REMATCH[1]}"
+	elif [[ "$expr" =~ ^([0-9]+)(\.0+)?$ ]]; then
+		printf '%s\n' "${BASH_REMATCH[1]}"
+	else
+		return 1
+	fi
+}
+
+check_timeout() {
+	local name="$1" rust_expr python_expr rust_value python_value
+	rust_expr="$(rust_wire_expr "$wire_rust" "$name")"
+	python_expr="$(python_expr "$wire_py" "$name")"
+	if [ -z "$rust_expr" ]; then
+		fail "$wire_rust has no $name"
+	elif [ -z "$python_expr" ]; then
+		fail "$wire_py has no $name"
+	elif ! rust_value="$(duration_seconds "$rust_expr")"; then
+		fail "$name in $wire_rust is not a Duration::from_secs value: $rust_expr"
+	elif ! python_value="$(duration_seconds "$python_expr")"; then
+		fail "$name in $wire_py is not a number of seconds: $python_expr"
+	elif [ "$rust_value" != "$python_value" ]; then
+		fail "$name is $rust_value seconds in $wire_rust but $python_value in $wire_py"
+	fi
+}
+
+check_timeout DEFAULT_FRAME_BODY_TIMEOUT
+
+check_constant_number() {
+	local rust_file="$1" rust_name="$2" python_file="$3" python_name="$4"
+	local rust_expr python_expr rust_value python_value
+	rust_expr="$(rust_wire_expr "$rust_file" "$rust_name")"
+	python_expr="$(python_expr "$python_file" "$python_name")"
+	if [ -z "$rust_expr" ]; then
+		fail "$rust_file has no $rust_name"
+	elif [ -z "$python_expr" ]; then
+		fail "$python_file has no $python_name"
+	elif ! rust_value="$(arithmetic_value "$rust_expr")"; then
+		fail "$rust_name in $rust_file is not a plain number: $rust_expr"
+	elif ! python_value="$(arithmetic_value "$python_expr")"; then
+		fail "$python_name in $python_file is not a plain number: $python_expr"
+	elif [ "$rust_value" != "$python_value" ]; then
+		fail "$rust_name is $rust_value in $rust_file but $python_name is $python_value in $python_file"
+	fi
+}
+
+check_constant_string() {
+	local rust_file="$1" rust_name="$2" python_file="$3" python_name="$4"
+	local rust_value python_value
+	rust_value="$(rust_wire_string "$rust_file" "$rust_name")"
+	python_value="$(python_string "$python_file" "$python_name")"
+	if [ -z "$rust_value" ]; then
+		fail "$rust_file has no $rust_name"
+	elif [ -z "$python_value" ]; then
+		fail "$python_file has no $python_name"
+	elif [ "$rust_value" != "$python_value" ]; then
+		fail "$rust_name is '$rust_value' in $rust_file but $python_name is '$python_value' in $python_file"
+	fi
+}
+
+check_string_list() {
+	local rust_file="$1" rust_name="$2" python_file="$3" python_name="$4"
+	local rust_list python_list
+	rust_list="$(sed -n "/^pub const $rust_name: &\[&str\] = &\[/,/^\];/p" "$rust_file" |
+		sed -n 's/.*"\([^"]*\)".*/\1/p' | sort)"
+	python_list="$(sed -n "/^$python_name: .* = frozenset(/,/^)/p" "$python_file" |
+		sed -n 's/.*"\([^"]*\)".*/\1/p' | sort)"
+	if [ -z "$rust_list" ]; then
+		fail "$rust_file has no $rust_name list"
+	elif [ -z "$python_list" ]; then
+		fail "$python_file has no $python_name list"
+	elif [ "$rust_list" != "$python_list" ]; then
+		fail "$rust_name in $rust_file and $python_name in $python_file differ"
+	fi
+}
+
+check_constant_number \
+	crates/borril-cli/src/host.rs HANDSHAKE_VERSION \
+	sdk/python/borril/_clihost.py HANDSHAKE_VERSION
+python_set_values() {
+	local python_file="$1" python_name="$2"
+	sed -n "/^$python_name\(: .*\)\? = frozenset(/,/^)/p" "$python_file" |
+		grep -o '"[^"]*"' | tr -d '"' | sort || true
+}
+
+check_notification_set() {
+	local rust_file="$1" pattern="$2" python_file="$3" python_name="$4"
+	local rust_list python_list
+	rust_list="$(sed -n '/^pub const NOTIFICATIONS: &\[NotificationSpec\] = &\[/,/^\];/p' "$rust_file" |
+		sed -n 's/.*"\([^"]*\)".*/\1/p' | grep -E "$pattern" | sort || true)"
+	python_list="$(python_set_values "$python_file" "$python_name")"
+	if [ -z "$rust_list" ]; then
+		fail "$rust_file NOTIFICATIONS has no entries matching '$pattern'"
+	elif [ -z "$python_list" ]; then
+		fail "$python_file has no $python_name list"
+	elif [ "$rust_list" != "$python_list" ]; then
+		fail "$python_name in $python_file does not match the notifications matching '$pattern' in $rust_file"
+	fi
+}
+
+check_string_list \
+	crates/borrild/src/bridge.rs VALID_HOOK_NAMES \
+	sdk/python/borril/client.py VALID_HOOK_NAMES
+check_notification_set \
+	crates/borrild/src/methods.rs '^(proactive|schedule)\.turn_(suspended|finished)$' \
+	sdk/python/borril/client.py _REPLY_METHODS
+check_notification_set \
+	crates/borrild/src/methods.rs '^(stream\.(delta|reasoning_delta)|tool\.(args_delta|progress))$' \
+	sdk/python/borril/client.py _EPHEMERAL_EVENT_TYPES
+check_constant_string \
+	crates/borril-runtime/src/builtins.rs ASK_USER_TOOL \
+	sdk/python/borril/dialogs.py ASK_USER_TOOL
+check_constant_string \
+	crates/borril-runtime/src/builtins.rs PROPOSE_PLAN_TOOL \
+	sdk/python/borril/types.py PROPOSE_PLAN_TOOL
+check_constant_string \
+	crates/borril-kernel/src/dialog.rs ASK_USER_KIND \
+	sdk/python/borril/dialogs.py ASK_USER_KIND
+check_constant_string \
+	crates/borril-kernel/src/dialog.rs TOOL_APPROVAL_KIND \
+	sdk/python/borril/dialogs.py TOOL_APPROVAL_KIND
+check_constant_string \
+	crates/borril-kernel/src/dialog.rs PLAN_APPROVAL_KIND \
+	sdk/python/borril/dialogs.py PLAN_APPROVAL_KIND
+check_constant_string \
+	crates/borril-kernel/src/dialog.rs APPROVAL_QUESTION \
+	sdk/python/borril/dialogs.py APPROVAL_QUESTION
+check_constant_string \
+	crates/borril-kernel/src/dialog.rs APPROVE_OPTION \
+	sdk/python/borril/dialogs.py APPROVE_OPTION
+check_constant_string \
+	crates/borril-kernel/src/dialog.rs ALWAYS_OPTION \
+	sdk/python/borril/dialogs.py ALWAYS_OPTION
+check_constant_string \
+	crates/borril-kernel/src/dialog.rs REJECT_OPTION \
+	sdk/python/borril/dialogs.py REJECT_OPTION
+check_constant_number \
+	crates/borril-kernel/src/dialog.rs MAX_DIALOG_TITLE_CHARS \
+	sdk/python/borril/dialogs.py _MAX_TITLE_CHARS
+check_constant_number \
+	crates/borril-kernel/src/dialog.rs MAX_DIALOG_BODY_CHARS \
+	sdk/python/borril/dialogs.py _MAX_BODY_CHARS
+check_constant_number \
+	crates/borril-kernel/src/dialog.rs MAX_QUESTION_TEXT_CHARS \
+	sdk/python/borril/dialogs.py _MAX_QUESTION_CHARS
+
+# Rust keeps these JSON-RPC error codes in named constants or WireError
+# constructors; the Python SDK duplicates them in wire.py.
+rust_error_code() {
+	local function="$1" name="$2" value code_field
+	value="$(sed -n "s/^pub const $name: i32 = \(-*[0-9][0-9]*\);$/\1/p" "$wire_rust" | head -n 1)"
+	if [ -z "$value" ]; then
+		value="$(sed -n "/pub fn $function(/,/^[[:space:]]*}/p" "$wire_rust" |
+			sed -n 's/^[[:space:]]*code: \(-*[0-9][0-9]*\),$/\1/p' | head -n 1)"
+	fi
+	if [ -z "$value" ]; then
+		code_field="$(sed -n "/pub fn $function(/,/^[[:space:]]*}/p" "$wire_rust" |
+			sed -n 's/^[[:space:]]*code: \([A-Za-z_][A-Za-z0-9_]*\),$/\1/p' | head -n 1)"
+		if [ -n "$code_field" ]; then
+			value="$(sed -n "s/^pub const $code_field: i32 = \(-*[0-9][0-9]*\);$/\1/p" "$wire_rust" | head -n 1)"
+		fi
+	fi
+	printf '%s\n' "$value"
+}
+
+check_python_code() {
+	local rust_code="$1" name="$2" python_code
+	python_code="$(python_expr "$wire_py" "$name")"
+	if [ -z "$rust_code" ]; then
+		fail "cannot find the Rust JSON-RPC error code for $name in $wire_rust"
+	elif [ -z "$python_code" ]; then
+		fail "$wire_py has no $name"
+	elif [ "$rust_code" != "$python_code" ]; then
+		fail "$name is $rust_code in $wire_rust but $python_code in $wire_py"
+	fi
+}
+
+check_error_code() {
+	local function="$1" name="$2"
+	check_python_code "$(rust_error_code "$function" "$name")" "$name"
+}
+
+check_error_code parse_error RPC_PARSE_ERROR
+check_error_code invalid_request RPC_INVALID_REQUEST
+check_error_code method_not_found RPC_METHOD_NOT_FOUND
+check_error_code invalid_params RPC_INVALID_PARAMS
+check_error_code internal RPC_INTERNAL_ERROR
+check_error_code daily_spend_limit DAILY_SPEND_LIMIT_CODE
+check_error_code confirmation_required CONFIRMATION_REQUIRED_CODE
 
 [ "$failed" = 0 ] || exit 1
 echo "$cargo_version"

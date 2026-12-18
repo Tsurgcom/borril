@@ -1,5 +1,64 @@
-use crate::rules::{INTERPRETERS, expand_home, normalize};
 use serde::{Deserialize, Serialize};
+
+pub(crate) const INTERPRETERS: &[&str] = &[
+    "python",
+    "python2",
+    "python3",
+    "pypy",
+    "pypy3",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "ruby",
+    "irb",
+    "perl",
+    "php",
+    "lua",
+    "luajit",
+    "tclsh",
+    "Rscript",
+    "julia",
+    "osascript",
+    "pwsh",
+    "powershell",
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "csh",
+    "tcsh",
+    "busybox",
+];
+
+pub(crate) fn expand_home(raw: &str, home: Option<&str>) -> String {
+    match home {
+        Some(home) if raw == "~" => home.to_string(),
+        Some(home) if raw.starts_with("~/") => {
+            format!("{}/{}", home.trim_end_matches('/'), &raw[2..])
+        }
+        _ => raw.to_string(),
+    }
+}
+
+pub(crate) fn normalize(path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
 
 /// How a shell tool runs its commands, so the permission check can recognise commands that
 /// are safe to run without asking and commands that always ask a person.
@@ -1779,6 +1838,25 @@ pub fn classify_shell(command: &str, policy: &ShellPolicy, home: Option<&str>) -
         floor,
         reads,
     }
+}
+
+const NO_POLICY_ROOT: &str = "/nonexistent-borril-project-root";
+
+pub(crate) fn shell_floor(
+    command: &str,
+    policy: Option<&ShellPolicy>,
+    home: Option<&str>,
+) -> Option<String> {
+    let fallback = ShellPolicy {
+        root: NO_POLICY_ROOT.into(),
+        read_tool: None,
+        sandboxed: false,
+    };
+    let cx = Cx {
+        policy: policy.unwrap_or(&fallback),
+        home,
+    };
+    floor_of(&cx, command, 0)
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
-use crate::actor::{ActorControlCommand, now_epoch_ms};
+use crate::actor::ActorControlCommand;
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
 use crate::store::{EnqueueResult, InstanceDeletion, InstanceExport, StoreError};
+use crate::time::now_epoch_ms;
 use borril_kernel::{CancelReason, Envelope, InstanceId};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -87,7 +88,7 @@ impl RuntimeInner {
             None => false,
         };
         if !retry {
-            self.check_daily_spend(instance_id, crate::actor::now_epoch_ms())
+            self.check_daily_spend(instance_id, crate::time::now_epoch_ms())
                 .await?;
         }
         let envelope = &self.hygiene.mask_envelope(envelope.clone());
@@ -121,26 +122,6 @@ impl RuntimeInner {
                     STOP_TIMEOUT.as_secs()
                 ))
             })
-    }
-
-    fn forget_instance(&self, instance_id: &InstanceId) {
-        let key = instance_id.canonical();
-        self.session_approved_tools
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
-        self.conversation_rules
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
-        self.subagent_semaphores
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
-        self.proxied_interactions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(instance, _), _| instance != &key);
     }
 
     async fn stop_subagents(
@@ -293,7 +274,7 @@ impl RuntimeInner {
                 .delete_instance(instance_id, &self.boot_id, now_epoch_ms())
                 .await?;
             for id in &doomed {
-                self.forget_instance(id);
+                self.forget_instance_state(id).await;
             }
             drop(lock);
             break deletion;
@@ -442,7 +423,7 @@ impl BorrilRuntime {
         }
         self.inner()
             .store
-            .set_daily_spend_cap(key, None, crate::actor::now_epoch_ms())
+            .set_daily_spend_cap(key, None, crate::time::now_epoch_ms())
             .await?;
         Ok(deleted)
     }

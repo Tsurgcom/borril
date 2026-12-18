@@ -33,7 +33,7 @@ syntect = { version = "5.3", default-features = false, features = ["default-synt
 tokio = { workspace = true, features = ["process", "io-std"] }
 tokio-util.workspace = true
 unicode-width = "0.2"
-uuid.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 borril-providers = { path = "../borril-providers" }

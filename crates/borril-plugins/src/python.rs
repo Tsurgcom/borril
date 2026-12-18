@@ -159,6 +159,8 @@ impl PythonPlugin {
     }
 
     /// Sets the resource limits applied to every call.
+    ///
+    /// Invalid limits make registering the plugin fail with a validation error.
     pub fn limits(mut self, limits: PythonLimits) -> Self {
         self.limits = limits;
         self
@@ -180,17 +182,14 @@ impl Plugin for PythonPlugin {
     }
 
     fn register(&self, plugin: &mut PluginRegistrar) {
+        let limits = self.limits.clone();
+        if let Err(err) = limits.validate() {
+            plugin.error(format!("invalid python plugin limits: {err}"));
+            return;
+        }
         let python = Arc::new(Python {
-            limits: PythonLimits {
-                recursion_depth: self.limits.recursion_depth.clamp(1, MAX_RECURSION_DEPTH),
-                max_code_bytes: self.limits.max_code_bytes.max(1),
-                max_output_bytes: self.limits.max_output_bytes.max(1),
-                max_concurrency: self.limits.max_concurrency.clamp(1, MAX_CONCURRENCY),
-                timeout: self.limits.timeout.max(MIN_TIMEOUT),
-            },
-            semaphore: Arc::new(Semaphore::new(
-                self.limits.max_concurrency.clamp(1, MAX_CONCURRENCY),
-            )),
+            semaphore: Arc::new(Semaphore::new(limits.max_concurrency)),
+            limits,
         });
         let p = python.clone();
         plugin.tool(tool_fn("python", move |args: PythonArgs, cx: ToolCx| {
@@ -281,7 +280,7 @@ fn execute(code: &str, limits: &PythonLimits) -> Result<Value, ToolError> {
     });
     let tracker = ResourceTracker::new(ResourceLimits {
         max_feed_duration: Some(limits.timeout),
-        max_recursion_depth: limits.recursion_depth.clamp(1, MAX_RECURSION_DEPTH),
+        max_recursion_depth: limits.recursion_depth,
         ..ResourceLimits::default()
     });
     let mut output = OutputCollector::new(limits.max_output_bytes);

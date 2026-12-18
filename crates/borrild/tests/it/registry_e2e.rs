@@ -591,6 +591,58 @@ async fn pre_0_15_allow_and_approval_false_review_mutating_calls() {
 }
 
 #[tokio::test]
+async fn runtime_managed_builtin_tools_are_rejected_by_name() {
+    let provider = Arc::new(ScriptedProvider::new("scripted", vec![]));
+    let (mut conn, shutdown, sock) = start(provider).await;
+    for tool in [
+        "read_skill_resource",
+        "search_tools",
+        "call_tool",
+        "spawn_subagent",
+    ] {
+        let expected = format!("unregistered tool '{tool}'");
+        let upsert = conn
+            .rpc(
+                "template.upsert",
+                json!({"id": "bad", "model": "scripted/m1", "tools": [tool]}),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            upsert.message.contains(&expected),
+            "{tool}: {}",
+            upsert.message
+        );
+        let register = conn
+            .rpc(
+                "registry.register_template",
+                json!({
+                    "id": "bad",
+                    "version": "0.1.0",
+                    "persona": "p",
+                    "model_policy": { "primary": { "provider": "scripted", "model": "m1" } },
+                    "allowed_tools": [tool],
+                    "ports": [{
+                        "id": "chat",
+                        "stream_mode": "LiveText",
+                        "has_verifier_gate": false,
+                        "max_gate_retries": 0
+                    }]
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            register.message.contains(&expected),
+            "{tool}: {}",
+            register.message
+        );
+    }
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
 async fn legacy_clear_taint_is_a_harmless_noop() {
     let provider = Arc::new(ScriptedProvider::new("scripted", vec![]));
     let (mut conn, shutdown, sock) = start_at(provider, "0.14").await;

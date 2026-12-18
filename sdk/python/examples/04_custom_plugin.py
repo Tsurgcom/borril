@@ -3,9 +3,11 @@
 A `Plugin` bundles tools, skills and instructions under one name. It is
 registered with the daemon once, however many agents enable it, and its
 instructions are added to every agent that does. This one reads pages with
-the standard library and marks its results as untrusted: once page text is in
-a conversation, Borril blocks memory writes and asks for approval before
-mutating tools run, so instructions hidden in a page can't act through them.
+the standard library and marks its results as untrusted: Borril wraps the
+page text as data and hides it from the permission judge, while mutating tool
+calls are reviewed according to the session's permission mode. The mark is
+defence in depth, not a guarantee: the model can still be influenced by text
+in a page, so permission mode and rules decide what runs.
 
     ANTHROPIC_API_KEY=... uv run --project sdk/python \\
         sdk/python/examples/04_custom_plugin.py https://peps.python.org/pep-0008/

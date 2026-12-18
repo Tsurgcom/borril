@@ -23,8 +23,9 @@ pub use budget::{
 pub use details::{MAX_TOOL_DETAILS_BYTES, ToolDetail, cap_tool_details, tool_details_len};
 pub use dialog::{
     ALWAYS_OPTION, APPROVAL_QUESTION, APPROVE_OPTION, ASK_USER_KIND, ApprovalChoice, Dialog,
-    DialogAnswer, DialogOption, DialogQuestion, PLAN_APPROVAL_KIND, REJECT_OPTION,
-    TOOL_APPROVAL_KIND, approval_choice, check_resume, interaction_dialog, is_approval_kind,
+    DialogAnswer, DialogOption, DialogQuestion, JUDGE_INTERACTION_KIND, PLAN_APPROVAL_KIND,
+    REJECT_OPTION, TOOL_APPROVAL_KIND, approval_choice, check_resume, interaction_dialog,
+    is_approval_kind,
 };
 pub use events::{
     Effect, ExecutableToolCall, GateVerdict, HookVerdict, HostEvent, KernelEvent, ModelError,
@@ -38,8 +39,8 @@ pub use frame::{
     system_notice, unmark_untrusted,
 };
 pub use guardrails::{
-    GuardrailConfig, GuardrailState, OutcomeObservation, OutcomeReport, PreExecVerdict,
-    ResultStubDecision, hash_tool_call, hash_tool_result,
+    GuardrailState, OutcomeObservation, OutcomeReport, PreExecVerdict, ResultStubDecision,
+    hash_tool_call, hash_tool_result,
 };
 pub use limit::{Limit, LimitValue};
 pub use permissions::{
@@ -50,11 +51,11 @@ pub use permissions::{
 pub use rewind::{HeadMoveRefusal, HeadMoveReport, UndoneSideEffect};
 pub use rules::{
     PermissionRule, RuleAction, RuleScope, RuleSubject, RuleVerdict, ScopedRule, evaluate_rules,
-    glob_match, outside_root_asks, split_command, suggest_rule, url_host,
+    glob_match, suggest_rule, url_host,
 };
 pub use secrets::{
     LineMasker, MASK, config_file, is_secret, mask_config_file, mask_file, mask_secret_file,
-    mask_text, mask_value, secret_file_values, secret_name, secret_part, secret_span,
+    mask_text, mask_value, secret_file_values, secret_name, secret_part,
 };
 pub use shell::{ShellClass, ShellPolicy, classify_shell};
 pub use state::{
@@ -63,8 +64,8 @@ pub use state::{
     TurnPhase, TurnState, apply_host_truth_diff,
 };
 pub use step::{
-    BUDGET_EXHAUSTED_CLOSING, BackgroundMemoryReview, JUDGE_INTERACTION_KIND, PLAN_MODE_OFF_NOTICE,
-    PLAN_MODE_ON_NOTICE, WRAP_UP_NOTICE, WRAP_UP_WARNING_NOTICE, background_memory_judge_request,
+    BUDGET_EXHAUSTED_CLOSING, BackgroundMemoryReview, PLAN_MODE_OFF_NOTICE, PLAN_MODE_ON_NOTICE,
+    WRAP_UP_NOTICE, WRAP_UP_WARNING_NOTICE, background_memory_judge_request,
     background_memory_review, host_requests, parent_requests, step,
 };
 pub use time::{

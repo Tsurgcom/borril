@@ -11,6 +11,7 @@ mod shell;
 pub use checkpoints::Checkpoints;
 pub use shell::OsSandbox;
 
+use crate::blocking::spawn_blocking_tool;
 use borril_kernel::{
     InstanceId, PermissionRule, RuleAction, RuleScope, RuleSubject, RuleVerdict, ScopedRule,
     TrustLevel,
@@ -29,16 +30,6 @@ use std::time::Duration;
 
 const CALL_MARGIN: Duration = Duration::from_secs(5);
 const SNAPSHOT_LIMIT: Duration = Duration::from_secs(600);
-
-fn snapshot_limit<A>(
-    tool: borril_runtime::FnTool<A>,
-    limit: Option<Duration>,
-) -> borril_runtime::FnTool<A> {
-    match limit {
-        Some(limit) => tool.timeout(limit),
-        None => tool,
-    }
-}
 
 /// Read a text file in the project. Returns numbered lines (`line_number<TAB>text`), from
 /// `offset` for up to `limit` lines, and `next_offset` when the file goes on. A file is read
@@ -484,7 +475,8 @@ fn is_secret(rules: &[ScopedRule], subject: &RuleSubject, real: &Path) -> bool {
     if rules.is_empty() {
         return false;
     }
-    let home = std::env::var("HOME").ok();
+    let home = borril_runtime::paths::home_dir(|name| std::env::var(name).ok())
+        .map(|home| home.display().to_string());
     let args = json!({ "path": real.display().to_string() });
     let denies = |subject: &RuleSubject| {
         matches!(
@@ -601,14 +593,6 @@ fn guarded(project: &Project, cx: &ToolCx, tool: &'static str, subject: RuleSubj
     project
 }
 
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, ToolError> + Send + 'static,
-) -> Result<T, ToolError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|e| ToolError::fatal(format!("file task failed: {e}")))?
-}
-
 impl Plugin for CodingPlugin {
     fn name(&self) -> &str {
         &self.name
@@ -711,7 +695,7 @@ impl Plugin for CodingPlugin {
                 async move {
                     let p = guarded(&p, &cx, "read", subject.clone());
                     let known = cx.known_secret_values().to_vec();
-                    let (result, found) = blocking(move || {
+                    let (result, found) = spawn_blocking_tool(move || {
                         let secret = |real: &Path| is_secret(&secrets, &subject, real);
                         let result =
                             files::read(&p, &args.path, args.offset, args.limit, &secret, &known)?;
@@ -734,93 +718,96 @@ impl Plugin for CodingPlugin {
         let p = project.clone();
         let s = secrets.clone();
         let rs = read_subject.clone();
-        plugin.tool(snapshot_limit(
-            tool_fn("write", move |args: WriteArgs, cx: ToolCx| {
-                let cp = cp.clone();
-                let p = p.clone();
-                let secrets = s.clone();
-                let read_subject = rs.clone();
-                let subject = path_subject(&p.root, "path", true, ask_outside);
-                async move {
-                    checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
-                    let p = guarded(&p, &cx, "write", subject);
-                    let known = cx.known_secret_values().to_vec();
-                    let result = blocking(move || {
-                        let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
-                        files::write(&p, &args.path, &args.content, &secret, &known)
-                    })
-                    .await?;
-                    Ok::<_, ToolError>(result)
-                }
-            })
-            .mutating()
-            .permission(Permission::AskIfMutating)
-            .rule_subject(path_subject(&root, "path", true, ask_outside)),
-            file_limit,
-        ));
+        let tool = tool_fn("write", move |args: WriteArgs, cx: ToolCx| {
+            let cp = cp.clone();
+            let p = p.clone();
+            let secrets = s.clone();
+            let read_subject = rs.clone();
+            let subject = path_subject(&p.root, "path", true, ask_outside);
+            async move {
+                checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
+                let p = guarded(&p, &cx, "write", subject);
+                let known = cx.known_secret_values().to_vec();
+                let result = spawn_blocking_tool(move || {
+                    let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
+                    files::write(&p, &args.path, &args.content, &secret, &known)
+                })
+                .await?;
+                Ok::<_, ToolError>(result)
+            }
+        })
+        .mutating()
+        .permission(Permission::AskIfMutating)
+        .rule_subject(path_subject(&root, "path", true, ask_outside));
+        plugin.tool(match file_limit {
+            Some(limit) => tool.timeout(limit),
+            None => tool,
+        });
 
         let cp = store.clone();
         let p = project.clone();
         let s = secrets.clone();
         let rs = read_subject.clone();
-        plugin.tool(snapshot_limit(
-            tool_fn("edit", move |args: EditArgs, cx: ToolCx| {
-                let cp = cp.clone();
-                let p = p.clone();
-                let secrets = s.clone();
-                let read_subject = rs.clone();
-                let subject = path_subject(&p.root, "path", true, ask_outside);
-                async move {
-                    checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
-                    let p = guarded(&p, &cx, "edit", subject);
-                    let replacement = Replacement {
-                        old_string: args.old_string,
-                        new_string: args.new_string,
-                        replace_all: args.replace_all,
-                    };
-                    let known = cx.known_secret_values().to_vec();
-                    let result = blocking(move || {
-                        let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
-                        files::edit(&p, &args.path, &replacement, &secret, &known)
-                    })
-                    .await?;
-                    Ok::<_, ToolError>(result)
-                }
-            })
-            .mutating()
-            .permission(Permission::AskIfMutating)
-            .rule_subject(path_subject(&root, "path", true, ask_outside)),
-            file_limit,
-        ));
+        let tool = tool_fn("edit", move |args: EditArgs, cx: ToolCx| {
+            let cp = cp.clone();
+            let p = p.clone();
+            let secrets = s.clone();
+            let read_subject = rs.clone();
+            let subject = path_subject(&p.root, "path", true, ask_outside);
+            async move {
+                checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
+                let p = guarded(&p, &cx, "edit", subject);
+                let replacement = Replacement {
+                    old_string: args.old_string,
+                    new_string: args.new_string,
+                    replace_all: args.replace_all,
+                };
+                let known = cx.known_secret_values().to_vec();
+                let result = spawn_blocking_tool(move || {
+                    let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
+                    files::edit(&p, &args.path, &replacement, &secret, &known)
+                })
+                .await?;
+                Ok::<_, ToolError>(result)
+            }
+        })
+        .mutating()
+        .permission(Permission::AskIfMutating)
+        .rule_subject(path_subject(&root, "path", true, ask_outside));
+        plugin.tool(match file_limit {
+            Some(limit) => tool.timeout(limit),
+            None => tool,
+        });
 
         let cp = store.clone();
         let p = project.clone();
         let s = secrets.clone();
         let rs = read_subject.clone();
-        plugin.tool(snapshot_limit(
-            tool_fn("multi_edit", move |args: MultiEditArgs, cx: ToolCx| {
-                let cp = cp.clone();
-                let p = p.clone();
-                let secrets = s.clone();
-                let read_subject = rs.clone();
-                let subject = path_subject(&p.root, "path", true, ask_outside);
-                async move {
-                    checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
-                    let p = guarded(&p, &cx, "multi_edit", subject);
-                    let known = cx.known_secret_values().to_vec();
-                    let result = blocking(move || {
-                        let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
-                        files::multi_edit(&p, &args.path, &args.edits, &secret, &known)
-                    })
-                    .await?;
-                    Ok::<_, ToolError>(result)
-                }
-            })
-            .mutating()
-            .permission(Permission::AskIfMutating)
-            .rule_subject(path_subject(&root, "path", true, ask_outside)),
-            file_limit,
-        ));
+        let tool = tool_fn("multi_edit", move |args: MultiEditArgs, cx: ToolCx| {
+            let cp = cp.clone();
+            let p = p.clone();
+            let secrets = s.clone();
+            let read_subject = rs.clone();
+            let subject = path_subject(&p.root, "path", true, ask_outside);
+            async move {
+                checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
+                let p = guarded(&p, &cx, "multi_edit", subject);
+                let known = cx.known_secret_values().to_vec();
+                let result = spawn_blocking_tool(move || {
+                    let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
+                    files::multi_edit(&p, &args.path, &args.edits, &secret, &known)
+                })
+                .await?;
+                Ok::<_, ToolError>(result)
+            }
+        })
+        .mutating()
+        .permission(Permission::AskIfMutating)
+        .rule_subject(path_subject(&root, "path", true, ask_outside));
+        plugin.tool(match file_limit {
+            Some(limit) => tool.timeout(limit),
+            None => tool,
+        });
 
         let p = project.clone();
         let s = secrets.clone();
@@ -831,7 +818,7 @@ impl Plugin for CodingPlugin {
                 let subject = path_subject(&p.root, "path", false, ask_outside);
                 async move {
                     let p = guarded(&p, &cx, "glob", subject.clone());
-                    let result = blocking(move || {
+                    let result = spawn_blocking_tool(move || {
                         let protected = |file: &Path| protected_file(&cx, &secrets, &subject, file);
                         search::glob(&p, &args.pattern, args.path.as_deref(), &protected)
                     })
@@ -852,7 +839,7 @@ impl Plugin for CodingPlugin {
                 let subject = path_subject(&p.root, "path", false, ask_outside);
                 async move {
                     let p = guarded(&p, &cx, "grep", subject.clone());
-                    let result = blocking(move || {
+                    let result = spawn_blocking_tool(move || {
                         let access = |file: &Path| grep_access(&cx, &secrets, &subject, file);
                         search::grep(
                             &p,
@@ -888,7 +875,7 @@ impl Plugin for CodingPlugin {
                     let p = guarded(&p, &cx, "list", subject.clone());
                     let depth = args.depth.unwrap_or(1).clamp(1, 5);
                     let path = args.path.unwrap_or_else(|| ".".into());
-                    let result = blocking(move || {
+                    let result = spawn_blocking_tool(move || {
                         let protected = |file: &Path| protected_file(&cx, &secrets, &subject, file);
                         files::list(&p, &path, depth, &protected)
                     })
@@ -914,7 +901,7 @@ impl Plugin for CodingPlugin {
                 let subject = subject.clone();
                 async move {
                     let reads = s.reads(&args.command);
-                    let (shown, found) = blocking(move || {
+                    let (shown, found) = spawn_blocking_tool(move || {
                         let shown = reads
                             .iter()
                             .find(|path| names_secret(&p, &rules, &subject, path))

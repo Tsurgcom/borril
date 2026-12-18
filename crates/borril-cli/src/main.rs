@@ -1,5 +1,5 @@
 use borril_agent::extensions::{Extensions, rules_with_project, user_config_dir, user_config_file};
-use borril_agent::hooks::{HookNotices, HookTrust, ShellHooks, hooks_digest};
+use borril_agent::hooks::{HookNotices, HookTrust, ShellHooks, hooks_digest, trust_path};
 use borril_cli::agent_file;
 use borril_cli::agents;
 use borril_cli::cli::{
@@ -15,7 +15,7 @@ use borril_cli::sanitize::{clean, clean_line, truncate};
 use borril_cli::status::{dollars, tokens};
 use borril_cli::terminal::{self, RawTerminal};
 use borril_cli::theme::Theme;
-use borril_cli::ui::{self, HostLink, Ready, TerminalApprover, UiOptions};
+use borril_cli::ui::{self, HostLink, Ready, UiOptions};
 use borril_kernel::{DenialSource, DialogAnswer, ResumeDecision, TurnOutcome};
 use borril_runtime::{AgentDef, AgentEvent, BorrilRuntime};
 use borrild::launch::{DaemonOptions, Launched, launch};
@@ -196,7 +196,7 @@ struct ProjectHooks {
 impl ProjectHooks {
     fn new(root: &Path, extensions: &Extensions) -> Self {
         let digest = hooks_digest(&extensions.project.hooks, root);
-        let store = trust_store_path(env_var).ok().map(HookTrust::new);
+        let store = trust_path(env_var).map(HookTrust::new);
         let answer = store.as_ref().and_then(|s| s.answer(root, &digest));
         Self {
             trusted: Arc::new(AtomicBool::new(answer == Some(true))),
@@ -207,38 +207,16 @@ impl ProjectHooks {
     }
 }
 
-fn data_dir(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
-    chat_db(var).map(|db| db.parent().map(Path::to_path_buf).unwrap_or_default())
-}
-
-fn trust_store_path(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
-    data_dir(var).map(|dir| dir.join("trusted-hooks.json"))
-}
-
 fn reserved_commands() -> Vec<String> {
     let mut names = borril_runtime::builtin_command_names();
-    names.extend(ui::UI_COMMANDS.iter().map(|c| (*c).to_string()));
+    names.extend(ui::ui_command_names());
     names
 }
 
-const CHAT_MODEL: &str = "anthropic/claude-sonnet-5-5";
-
 fn chat_db(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
-    let set = |name: &str| var(name).filter(|v| !v.trim().is_empty());
-    if let Some(home) = set("BORRIL_HOME") {
-        return Ok(PathBuf::from(home).join("chat.db"));
-    }
-    if let Some(data) = set("XDG_DATA_HOME") {
-        return Ok(PathBuf::from(data).join("borril").join("chat.db"));
-    }
-    if let Some(home) = set("HOME") {
-        return Ok(PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("borril")
-            .join("chat.db"));
-    }
-    Err("no place for the chat database; pass --db PATH or set BORRIL_HOME".into())
+    borril_runtime::paths::data_dir(var)
+        .map(|dir| dir.join("chat.db"))
+        .ok_or_else(|| "no place for the chat database; pass --db PATH or set BORRIL_HOME".into())
 }
 
 fn env_chat_db() -> Result<PathBuf, String> {
@@ -262,11 +240,7 @@ fn private_dir(dir: &Path) -> Result<(), String> {
     if dir.as_os_str().is_empty() || dir.is_dir() {
         return Ok(());
     }
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
+    borril_plugins::fsutil::create_private_dir(dir)
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))
 }
 
@@ -307,7 +281,7 @@ fn chat_target(args: &ChatArgs) -> Result<Target, String> {
         .model
         .clone()
         .or_else(|| env_var("BORRIL_MODEL").filter(|m| !m.is_empty()))
-        .unwrap_or_else(|| CHAT_MODEL.to_string());
+        .unwrap_or_else(|| borril_agent::DEFAULT_MODEL.to_string());
     if !model.contains('/') {
         return Err(format!("the model must be provider/model, got {model:?}"));
     }
@@ -381,21 +355,30 @@ fn target(
     ))
 }
 
-async fn local_runtime(db: Option<String>, coding: Option<&Coding>) -> Result<Launched, String> {
-    open_local(db, coding.map(|c| c.config_path.clone()))
-        .await
-        .map_err(|e| e.to_string())
+#[derive(Clone)]
+enum LocalMode {
+    Plain,
+    Coding(Option<PathBuf>),
+}
+
+impl LocalMode {
+    fn for_coding(coding: Option<&Coding>) -> Self {
+        match coding {
+            Some(coding) => Self::Coding(coding.config_path.clone()),
+            None => Self::Plain,
+        }
+    }
 }
 
 async fn open_local(
     db: Option<String>,
-    coding: Option<Option<PathBuf>>,
+    mode: LocalMode,
 ) -> Result<Launched, Box<dyn std::error::Error>> {
     let mut opts = DaemonOptions {
         db: Some(db.unwrap_or_else(|| ":memory:".to_string())),
         ..DaemonOptions::default()
     };
-    if let Some(config_path) = coding {
+    if let LocalMode::Coding(config_path) = mode {
         opts.builtin_plugins.sandbox_enabled = false;
         opts.config_path = config_path;
     }
@@ -437,13 +420,16 @@ async fn own_or_attach(
     attach: bool,
     coding: Option<&Coding>,
 ) -> Result<Result<Launched, (Started, HostLink)>, String> {
+    let local_mode = LocalMode::for_coding(coding);
     if !attach {
-        return local_runtime(Some(db.to_string()), coding).await.map(Ok);
+        return open_local(Some(db.to_string()), local_mode)
+            .await
+            .map(Ok)
+            .map_err(|e| e.to_string());
     }
     let label = terminal_label(&who.user);
-    let config_path = coding.map(|c| c.config_path.clone());
     match open_or_attach(db, !who.writable, &label, || {
-        open_local(Some(db.to_string()), config_path.clone())
+        open_local(Some(db.to_string()), local_mode.clone())
     })
     .await?
     {
@@ -569,6 +555,7 @@ async fn register_coding(
             .map(|dir| borril_plugins::Checkpoints::new(dir.join("checkpoints")).exclude(path)),
         _ => None,
     };
+    let has_checkpoints = checkpoints.is_some();
     let rt = &launched.runtime;
     rt.set_template_permission_mode(borril_agent::AGENT_ID, coding.config.mode.permission_mode())
         .map_err(|e| e.to_string())?;
@@ -610,27 +597,14 @@ async fn register_coding(
         &coding.model,
         &mcp,
     ))?;
-    let agent = if coding.extensions.commands.is_empty() {
-        agent
-    } else {
-        rt.register_agent(agent.clone())
-            .await
-            .map_err(|e| e.to_string())?;
-        let taken: Vec<String> = rt
-            .commands(borril_agent::AGENT_ID)
-            .await
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter(|c| c.source != borril_runtime::CommandSource::Skill)
-            .map(|c| c.name)
-            .chain(reserved_commands())
-            .collect();
-        let (agent, warnings) = coding.extensions.with_commands(agent, &taken);
-        for warning in warnings {
-            notices(format!("⚠ {warning}"));
-        }
-        agent
-    };
+    let mut taken = reserved_commands();
+    if has_checkpoints {
+        taken.push("checkpoints".into());
+    }
+    let (agent, warnings) = coding.extensions.with_commands(agent, &taken);
+    for warning in warnings {
+        notices(format!("⚠ {warning}"));
+    }
     rt.register_agent(agent).await.map_err(|e| e.to_string())?;
     if coding.plan {
         let id = borril_kernel::InstanceId::new(borril_agent::AGENT_ID, &who.user);
@@ -641,19 +615,38 @@ async fn register_coding(
     Ok(())
 }
 
+fn agent_config_from_file(
+    file: &borril_runtime::ConfigFile,
+) -> Result<borril_agent::AgentConfig, String> {
+    borril_agent::AgentConfig::from_table(&file.agent)
+        .map_err(|e| format!("{}: {e}", file.path.display()))
+}
+
+fn load_agent_config(path: Option<&Path>) -> Result<borril_agent::AgentConfig, String> {
+    match path
+        .map(borril_runtime::ConfigFile::load)
+        .transpose()
+        .map_err(|e| e.to_string())?
+    {
+        Some(file) => agent_config_from_file(&file),
+        None => Ok(borril_agent::AgentConfig::default()),
+    }
+}
+
+fn load_extensions(root: &Path, secret_paths: &[String]) -> Result<Extensions, String> {
+    Extensions::load_against(
+        root,
+        user_config_dir(env_var).as_deref(),
+        &reserved_commands(),
+        secret_paths,
+    )
+}
+
 fn coding_config(
     args: &CodingArgs,
     path: Option<&Path>,
 ) -> Result<borril_agent::AgentConfig, String> {
-    let file = path
-        .map(borril_runtime::ConfigFile::load)
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    let mut config = match &file {
-        Some(file) => borril_agent::AgentConfig::from_table(&file.agent)
-            .map_err(|e| format!("{}: {e}", file.path.display()))?,
-        None => borril_agent::AgentConfig::default(),
-    };
+    let mut config = load_agent_config(path)?;
     if let Some(model) = &args.model {
         config.model = Some(model.clone());
     }
@@ -695,12 +688,7 @@ fn coding_target(args: &CodingArgs) -> Result<Target, String> {
         }
         db.to_string_lossy().into_owned()
     };
-    let extensions = Extensions::load_against(
-        &root,
-        user_config_dir(env_var).as_deref(),
-        &reserved_commands(),
-        &config.secret_paths,
-    )?;
+    let extensions = load_extensions(&root, &config.secret_paths)?;
     let hooks = ProjectHooks::new(&root, &extensions);
     Ok(Target::Coding(Box::new(Coding {
         root,
@@ -736,36 +724,24 @@ async fn sandbox_notice(config: &borril_agent::AgentConfig) -> String {
 }
 
 async fn cmd_agent(args: CodingArgs) -> ExitCode {
+    match agent_command(args).await {
+        Ok(code) | Err(code) => code,
+    }
+}
+
+async fn agent_command(args: CodingArgs) -> Result<ExitCode, ExitCode> {
     let output = output_of(&args.turn);
-    let who = match who_of(&args.who) {
-        Ok(w) => w,
-        Err(e) => return turn_error(output, &e),
-    };
-    let target = match coding_target(&args) {
-        Ok(t) => t,
-        Err(e) => return turn_error(output, &e),
-    };
-    let one_turn = args.message.is_some()
-        || output != Output::Text
-        || args.turn.approve
-        || args.turn.reject.is_some()
-        || !args.turn.answer.is_empty()
-        || !args.turn.answer_text.is_empty()
-        || !std::io::stdin().is_terminal()
-        || !std::io::stdout().is_terminal();
+    let who = who_of(&args.who).map_err(|e| turn_error(output, &e))?;
+    let target = coding_target(&args).map_err(|e| turn_error(output, &e))?;
     let Target::Coding(coding) = &target else {
-        return usage_error("not the coding agent");
+        return Err(usage_error("not the coding agent"));
     };
     let warnings = extension_warnings(coding);
-    if one_turn {
+    if is_one_turn(&args.message, &args.turn, output) {
         for line in &warnings {
             eprintln!("borril: {}", clean_line(line));
         }
-        let turn = match OneTurn::new(args.message, &args.turn, &args.display) {
-            Ok(turn) => turn,
-            Err(e) => return turn_error(output, &e),
-        };
-        return run_target(target, who, turn).await;
+        return Ok(run_one_turn(target, who, args.message, &args.turn, &args.display).await);
     }
     let mut owner_only = Vec::new();
     if args.plan || args.mode.is_some() {
@@ -794,37 +770,53 @@ async fn cmd_agent(args: CodingArgs) -> ExitCode {
         owner_only,
         trust,
     };
-    exit_code(interactive_until_exit(target, who, &args.display, "agent".into(), banner).await)
+    Ok(exit_code(
+        interactive_until_exit(target, who, &args.display, "agent".into(), banner).await,
+    ))
 }
 
 async fn cmd_chat(args: ChatArgs) -> ExitCode {
-    let output = output_of(&args.turn);
-    let who = match who_of(&args.who) {
-        Ok(w) => w,
-        Err(e) => return turn_error(output, &e),
-    };
-    let target = match chat_target(&args) {
-        Ok(t) => t,
-        Err(e) => return turn_error(output, &e),
-    };
-    let one_turn = args.message.is_some()
-        || output != Output::Text
-        || args.turn.approve
-        || args.turn.reject.is_some()
-        || !args.turn.answer.is_empty()
-        || !args.turn.answer_text.is_empty()
-        || !std::io::stdin().is_terminal()
-        || !std::io::stdout().is_terminal();
-    if one_turn {
-        let turn = match OneTurn::new(args.message, &args.turn, &args.display) {
-            Ok(turn) => turn,
-            Err(e) => return turn_error(output, &e),
-        };
-        return run_target(target, who, turn).await;
+    match chat_command(args).await {
+        Ok(code) | Err(code) => code,
     }
-    exit_code(
+}
+
+async fn chat_command(args: ChatArgs) -> Result<ExitCode, ExitCode> {
+    let output = output_of(&args.turn);
+    let who = who_of(&args.who).map_err(|e| turn_error(output, &e))?;
+    let target = chat_target(&args).map_err(|e| turn_error(output, &e))?;
+    if is_one_turn(&args.message, &args.turn, output) {
+        return Ok(run_one_turn(target, who, args.message, &args.turn, &args.display).await);
+    }
+    Ok(exit_code(
         interactive_until_exit(target, who, &args.display, "chat".into(), Banner::default()).await,
-    )
+    ))
+}
+
+fn is_one_turn(message: &Option<String>, turn: &TurnArgs, output: Output) -> bool {
+    message.is_some()
+        || output != Output::Text
+        || turn.approve
+        || turn.reject.is_some()
+        || !turn.answer.is_empty()
+        || !turn.answer_text.is_empty()
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+}
+
+async fn run_one_turn(
+    target: Target,
+    who: Who,
+    message: Option<String>,
+    turn_args: &TurnArgs,
+    display: &DisplayArgs,
+) -> ExitCode {
+    let output = output_of(turn_args);
+    let turn = match OneTurn::new(message, turn_args, display) {
+        Ok(turn) => turn,
+        Err(e) => return turn_error(output, &e),
+    };
+    run_target(target, who, turn).await
 }
 
 #[derive(Clone, Default)]
@@ -1016,7 +1008,7 @@ async fn interactive(
         }
     };
     let result = tokio::select! {
-        result = ui::run(link, stdout, size, opts, Box::new(TerminalApprover)) => result,
+        result = ui::run(link, stdout, size, opts) => result,
         () = signalled => Ok(143),
     };
     drop(guard);
@@ -1469,13 +1461,6 @@ async fn locate(agent: Option<&str>, source: &Source) -> Result<(PathBuf, Option
     }
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 async fn agents_list(args: ListArgs) -> Result<(), String> {
     let (db, template) = locate(args.file.as_deref(), &args.source).await?;
     let store = agents::open(&db)?;
@@ -1486,7 +1471,7 @@ async fn agents_list(args: ListArgs) -> Result<(), String> {
     } else if rows.is_empty() {
         println!("no agents in {}", db.display());
     } else {
-        for line in agents::table(&rows, now_ms()) {
+        for line in agents::table(&rows, borril_runtime::time::now_epoch_ms()) {
             println!("{line}");
         }
     }
@@ -1531,7 +1516,7 @@ async fn agents_show(agent: AgentRef) -> Result<(), String> {
     if agent.source.json {
         println!("{}", serde_json::to_value(&row).unwrap_or_default());
     } else {
-        for line in agents::details(&row, now_ms()) {
+        for line in agents::details(&row, borril_runtime::time::now_epoch_ms()) {
             println!("{line}");
         }
     }
@@ -1861,11 +1846,7 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
         Some(db) if db != ":memory:" => schema_info(db, profile_name, &mut doctor).await,
         _ => Value::Null,
     };
-    let bwrap = std::env::var_os("PATH").and_then(|p| {
-        std::env::split_paths(&p)
-            .map(|d| d.join("bwrap"))
-            .find(|p| p.is_file())
-    });
+    let bwrap = borril_plugins::bwrap::find(Path::new("bwrap"));
     if bwrap.is_none() {
         doctor.check(
             "warn",
@@ -1903,13 +1884,7 @@ fn agent_extensions_report(doctor: &mut Doctor) -> Value {
     let config = user_config_file(env_var);
     let mut secret_paths = borril_agent::AgentConfig::default().secret_paths;
     if let Some(path) = &config {
-        let checked = borril_runtime::ConfigFile::load(path)
-            .map_err(|e| e.to_string())
-            .and_then(|file| {
-                borril_agent::AgentConfig::from_table(&file.agent)
-                    .map_err(|e| format!("{}: {e}", path.display()))
-            });
-        match checked {
+        match load_agent_config(Some(path)) {
             Ok(config) => secret_paths = config.secret_paths,
             Err(e) => doctor.check("fail", "agent config", e),
         }
@@ -1919,12 +1894,7 @@ fn agent_extensions_report(doctor: &mut Doctor) -> Value {
         .and_then(|cwd| borril_agent::project_root(&cwd).ok());
     let mut folders = Vec::new();
     if let Some(root) = &root {
-        match Extensions::load_against(
-            root,
-            user_config_dir(env_var).as_deref(),
-            &reserved_commands(),
-            &secret_paths,
-        ) {
+        match load_extensions(root, &secret_paths) {
             Ok(ext) => {
                 folders = ext
                     .folders

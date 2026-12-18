@@ -52,7 +52,7 @@ Both run the same agent, in Rust in-process and from Python through the `borrild
 
 ## Examples
 
-Both examples read `BORRIL_MODEL`, so set it to another provider/model such as `openai/gpt-6-luna` and export that provider's API key. Without it they use `anthropic/claude-sonnet-5-5`.
+The Python examples read `BORRIL_MODEL`, so set it to another provider/model such as `openai/gpt-6-luna` and export that provider's API key; without it they use `anthropic/claude-sonnet-5-5`. The Rust examples use Anthropic's default model and read `ANTHROPIC_API_KEY`.
 
 A fitness coach with a skill, a plugin and no boilerplate:
 

@@ -4,6 +4,7 @@ pub mod actor;
 pub mod agent_def;
 pub mod ask;
 pub mod builder;
+pub mod builtins;
 mod checkpoints;
 pub mod commands;
 pub mod compaction;
@@ -16,6 +17,7 @@ pub mod hooks;
 mod judge;
 pub mod mcp;
 pub mod models;
+pub mod paths;
 pub mod permissions;
 pub mod plan;
 pub mod plugin;
@@ -138,9 +140,8 @@ pub use time::canonical_timezone;
 pub use tools::{
     DEFAULT_HOOK_TIMEOUT, DEFAULT_MAX_TOOL_ERROR_BYTES, DEFAULT_MAX_TOOL_TIMEOUT,
     DEFAULT_TOOL_TIMEOUT, LearnedSecrets, OutputHygiene, ScopedToolRegistry, ToolBatchOptions,
-    ToolHandler, VerifierGateHandler, execute_tool_batch, execute_tool_batch_with_hooks,
-    execute_tool_batch_with_options, json_shape, run_cancellable_tool,
-    run_cancellable_tool_with_timeout,
+    ToolHandler, VerifierGateHandler, execute_tool_batch_with_options, json_shape,
+    run_cancellable_tool, run_cancellable_tool_with_timeout,
 };
 pub use typed_tool::{
     IntoToolOutput, NoticeSink, Permission, ProgressSink, Tool, ToolCx, ToolEffect, ToolError,

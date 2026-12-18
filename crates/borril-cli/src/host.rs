@@ -1,5 +1,7 @@
 use crate::identity::{Who, login_name, resolve};
-use crate::link::{Backend, HELD_PATIENCE, Remote, attach_socket, check_attached, terminal_label};
+use crate::link::{
+    Backend, OpenFailure, Opened, Remote, check_attached, open_or_attach_opt, terminal_label,
+};
 use crate::ui::{HostLink, Ready};
 use borril_runtime::BorrilRuntime;
 use borrild::launch::{DaemonOptions, launch};
@@ -154,47 +156,42 @@ pub async fn serve_host<R, W>(
         }
     };
     let label = terminal_label(&who.user);
-    let deadline = tokio::time::Instant::now() + HELD_PATIENCE;
-    let launched = loop {
-        let opts = match daemon_options(handshake.daemon_args.clone()) {
-            Ok(o) => o,
-            Err(e) => {
-                let _ = ready.send(Err(e));
-                closed.cancel();
-                return;
-            }
-        };
-        let db = opts.db.clone();
-        if let Some(socket) = db.as_deref().and_then(attach_socket)
-            && let Ok(remote) = Remote::connect(&socket, !who.writable, label.clone()).await
-        {
+    let initial = match daemon_options(handshake.daemon_args.clone()) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            closed.cancel();
+            return;
+        }
+    };
+    let db = initial.db.clone();
+    drop(initial);
+    let daemon_args = handshake.daemon_args.clone();
+    let opened = open_or_attach_opt(db.as_deref(), !who.writable, &label, || {
+        let args = daemon_args.clone();
+        async move {
+            let opts = daemon_options(args).map_err(Box::<dyn std::error::Error>::from)?;
+            launch(opts).await
+        }
+    })
+    .await;
+    let launched = match opened {
+        Ok(Opened::Attached(remote)) => {
             drop((reader, writer));
             return attached(remote, handshake.template_id, db, who, ready, closed).await;
         }
-        let outcome = match launch(opts).await {
-            Ok(l) => Ok(l),
-            Err(e) => Err((
-                e.downcast_ref::<borrild::DatabaseHeld>().is_some(),
-                e.to_string(),
-            )),
-        };
-        match outcome {
-            Ok(l) => break l,
-            Err((true, _)) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            Err((true, e)) => {
-                let _ = ready.send(Err(format!(
-                    "{e}, and that process does not answer on its attach socket"
-                )));
-                closed.cancel();
-                return;
-            }
-            Err((false, e)) => {
-                let _ = ready.send(Err(format!("could not start the runtime: {e}")));
-                closed.cancel();
-                return;
-            }
+        Ok(Opened::Owner(launched)) => launched,
+        Err(OpenFailure::Held(e)) => {
+            let _ = ready.send(Err(format!(
+                "{e}, and that process does not answer on its attach socket"
+            )));
+            closed.cancel();
+            return;
+        }
+        Err(OpenFailure::Failed(e)) => {
+            let _ = ready.send(Err(format!("could not start the runtime: {e}")));
+            closed.cancel();
+            return;
         }
     };
     let runtime = launched.runtime.clone();
@@ -320,6 +317,21 @@ fn point_at_sibling_daemon(command: &mut Command) {
     }
 }
 
+fn apply_target_args(command: &mut Command, target: &PythonTarget) {
+    for (flag, value) in [
+        ("--agent", &target.agent),
+        ("--model", &target.model),
+        ("--db", &target.db),
+        ("--default-db", &target.default_db),
+        ("--session", &target.who.as_ref().map(|w| w.user.clone())),
+    ] {
+        if let Some(v) = value {
+            command.arg(flag).arg(v);
+        }
+    }
+    point_at_sibling_daemon(command);
+}
+
 /// Checks that `python` can import the Python SDK that hosts `.py` agents.
 ///
 /// # Errors
@@ -371,19 +383,8 @@ pub async fn python_line_repl(target: &PythonTarget, extra: &[&str]) -> std::io:
         .arg("--line-repl")
         .arg(&target.target)
         .env("BORRIL_REPL", "python");
-    for (flag, value) in [
-        ("--agent", &target.agent),
-        ("--model", &target.model),
-        ("--db", &target.db),
-        ("--default-db", &target.default_db),
-        ("--session", &target.who.as_ref().map(|w| w.user.clone())),
-    ] {
-        if let Some(v) = value {
-            command.arg(flag).arg(v);
-        }
-    }
+    apply_target_args(&mut command, target);
     command.args(extra);
-    point_at_sibling_daemon(&mut command);
     let status = command.status().await?;
     Ok(status.code().unwrap_or(1))
 }
@@ -450,18 +451,7 @@ impl PythonHost {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        for (flag, value) in [
-            ("--agent", &target.agent),
-            ("--model", &target.model),
-            ("--db", &target.db),
-            ("--default-db", &target.default_db),
-            ("--session", &target.who.as_ref().map(|w| w.user.clone())),
-        ] {
-            if let Some(v) = value {
-                command.arg(flag).arg(v);
-            }
-        }
-        point_at_sibling_daemon(&mut command);
+        apply_target_args(&mut command, target);
         let mut child = command.spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");

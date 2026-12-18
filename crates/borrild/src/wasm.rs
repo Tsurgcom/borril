@@ -1,6 +1,7 @@
 use crate::DaemonConfig;
 use crate::server::DaemonState;
 use crate::wire::RpcError;
+use borril_plugins::wasm::MAX_MODULE_BYTES;
 use borril_plugins::{WasmLimits, WasmPlugin};
 use borril_runtime::BorrilRuntime;
 use serde::Deserialize;
@@ -10,8 +11,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::Mutex;
-
-const MAX_MODULE_BYTES: u64 = 64 * 1024 * 1024;
 
 struct LoadedWasm {
     digest: String,

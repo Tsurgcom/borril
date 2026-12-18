@@ -9,9 +9,10 @@ pub mod sse;
 
 pub use anthropic::{AnthropicConfig, AnthropicMessagesProvider};
 pub use catalog::{
-    CapabilitiesPatch, CatalogDocument, CatalogError, ModelCapabilities, ModelCatalog, ModelInfo,
-    ModelPatch, PricingPatch, ProviderApi, ProviderInfo, ProviderPatch, RefreshOutcome,
-    RemoteCatalogFormat, RemoteCatalogSource, build_provider, build_provider_from_env,
+    CapabilitiesPatch, CatalogDocument, CatalogError, DEFAULT_ALLOWED_API_KEY_BASE_URLS,
+    DEFAULT_ALLOWED_API_KEY_ENVS, ModelCapabilities, ModelCatalog, ModelInfo, ModelPatch,
+    PricingPatch, ProviderApi, ProviderInfo, ProviderPatch, RefreshOutcome, RemoteCatalogFormat,
+    RemoteCatalogSource, build_provider, build_provider_from_env,
 };
 pub use http_common::HttpTransportConfig;
 pub use openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
@@ -221,10 +222,30 @@ pub trait ProviderSession: Send {
 /// The next request no longer extends the last one, so stateful continuations must start over.
 pub const HEAD_MOVED_RESET: &str = "head_moved";
 
+/// Builds a dynamic scripted turn's events from the request the runtime sent.
+pub type DynamicTurnFn = Arc<dyn Fn(&ProjectedRequest) -> Vec<ProviderEvent> + Send + Sync>;
+
+/// One scripted turn for [`ScriptedProvider`] and evaluation providers.
+#[derive(Clone)]
+pub enum ScriptedTurn {
+    /// Returns the given events immediately.
+    Immediate(Vec<ProviderEvent>),
+    /// Builds events from the request when the turn runs.
+    Dynamic(DynamicTurnFn),
+    /// Streams text deltas and then waits for cancellation without completing the turn.
+    HoldAfterDeltas { deltas: Vec<String> },
+}
+
+impl From<Vec<ProviderEvent>> for ScriptedTurn {
+    fn from(events: Vec<ProviderEvent>) -> Self {
+        Self::Immediate(events)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ScriptedProvider {
     id: String,
-    scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
+    scripts: Arc<Mutex<VecDeque<ScriptedTurn>>>,
     judge_scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
     seen_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
     seen_judge_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
@@ -241,9 +262,16 @@ pub struct ScriptedProvider {
 
 impl ScriptedProvider {
     pub fn new(id: impl Into<String>, scripts: Vec<Vec<ProviderEvent>>) -> Self {
+        Self::from_turns(
+            id,
+            scripts.into_iter().map(ScriptedTurn::Immediate).collect(),
+        )
+    }
+
+    pub fn from_turns(id: impl Into<String>, turns: Vec<ScriptedTurn>) -> Self {
         Self {
             id: id.into(),
-            scripts: Arc::new(Mutex::new(VecDeque::from(scripts))),
+            scripts: Arc::new(Mutex::new(VecDeque::from(turns))),
             judge_scripts: Arc::new(Mutex::new(VecDeque::new())),
             seen_requests: Arc::new(Mutex::new(Vec::new())),
             seen_judge_requests: Arc::new(Mutex::new(Vec::new())),
@@ -256,6 +284,21 @@ impl ScriptedProvider {
             context_windows: std::collections::HashMap::new(),
             searches: Arc::new(Mutex::new(VecDeque::new())),
             seen_searches: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Returns the default capabilities for scripted providers.
+    pub fn default_capabilities() -> ProviderCapabilities {
+        ProviderCapabilities {
+            supports_ws_continuation: true,
+            cache_mode: CacheMode::ExplicitBreakpoints,
+            default_cache_ttl_secs: 300,
+            idle_compaction_ttl_secs: Some(300),
+            max_cache_breakpoints: 4,
+            supports_mid_convo_system_deltas: true,
+            supports_incremental_tools: true,
+            max_context_tokens: 128_000,
+            max_output_tokens: 8_192,
         }
     }
 
@@ -408,7 +451,14 @@ impl ScriptedProvider {
     }
 
     pub fn push_script(&self, events: Vec<ProviderEvent>) {
-        self.scripts.lock().unwrap().push_back(events);
+        self.push_turn(ScriptedTurn::Immediate(events));
+    }
+
+    pub fn push_turn(&self, turn: ScriptedTurn) {
+        self.scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(turn);
     }
 
     pub fn seen_requests(&self) -> Vec<ProjectedRequest> {
@@ -433,7 +483,7 @@ impl ScriptedProvider {
 }
 
 struct ScriptedSession {
-    scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
+    scripts: Arc<Mutex<VecDeque<ScriptedTurn>>>,
     judge_scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
     seen_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
     seen_judge_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
@@ -443,6 +493,22 @@ struct ScriptedSession {
     quiet: bool,
 }
 
+fn scripted_events_stream(
+    events: Vec<ProviderEvent>,
+    delay: std::time::Duration,
+) -> ProviderEventStream {
+    if delay.is_zero() {
+        return Box::pin(futures::stream::iter(events));
+    }
+    Box::pin(futures::StreamExt::then(
+        futures::stream::iter(events),
+        move |event| async move {
+            tokio::time::sleep(delay).await;
+            event
+        },
+    ))
+}
+
 #[async_trait]
 impl ModelProvider for ScriptedProvider {
     fn id(&self) -> &str {
@@ -450,17 +516,10 @@ impl ModelProvider for ScriptedProvider {
     }
 
     fn capabilities(&self, model: &str) -> ProviderCapabilities {
-        ProviderCapabilities {
-            supports_ws_continuation: true,
-            cache_mode: CacheMode::ExplicitBreakpoints,
-            default_cache_ttl_secs: 300,
-            idle_compaction_ttl_secs: Some(300),
-            max_cache_breakpoints: 4,
-            supports_mid_convo_system_deltas: true,
-            supports_incremental_tools: true,
-            max_context_tokens: self.context_windows.get(model).copied().unwrap_or(128_000),
-            max_output_tokens: 8_192,
-        }
+        let mut capabilities = Self::default_capabilities();
+        capabilities.max_context_tokens =
+            self.context_windows.get(model).copied().unwrap_or(128_000);
+        capabilities
     }
 
     async fn web_search(
@@ -514,16 +573,19 @@ impl ProviderSession for ScriptedSession {
         &mut self,
         request: ProjectedRequest,
         overrides: ProviderRequestOverrides,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<ProviderEventStream, ProviderError> {
         if overrides.purpose == RequestPurpose::Judge {
             if !self.quiet {
-                self.seen_judge_requests.lock().unwrap().push(request);
+                self.seen_judge_requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(request);
             }
             let events = self
                 .judge_scripts
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .pop_front()
                 .ok_or_else(|| ProviderError::InvalidRequest {
                     detail: "no judge script".into(),
@@ -531,26 +593,64 @@ impl ProviderSession for ScriptedSession {
             return Ok(Box::pin(futures::stream::iter(events)));
         }
         if !self.quiet {
-            self.seen_overrides.lock().unwrap().push(overrides);
-            self.seen_requests.lock().unwrap().push(request);
+            self.seen_overrides
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(overrides);
         }
-        let events = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| {
-            vec![ProviderEvent::Completed {
-                stop_reason: StopReason::EndTurn,
-                usage: TokenUsage::default(),
-            }]
-        });
+        let turn = self
+            .scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .unwrap_or_else(|| {
+                ScriptedTurn::Immediate(vec![ProviderEvent::Completed {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                }])
+            });
         let delay = self.token_delay;
-        if delay.is_zero() {
-            return Ok(Box::pin(futures::stream::iter(events)));
+        match turn {
+            ScriptedTurn::Immediate(events) => {
+                if !self.quiet {
+                    self.seen_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(request);
+                }
+                Ok(scripted_events_stream(events, delay))
+            }
+            ScriptedTurn::Dynamic(func) => {
+                let events = func(&request);
+                if !self.quiet {
+                    self.seen_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(request);
+                }
+                Ok(scripted_events_stream(events, delay))
+            }
+            ScriptedTurn::HoldAfterDeltas { deltas } => {
+                if !self.quiet {
+                    self.seen_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(request);
+                }
+                let iter = deltas.into_iter();
+                Ok(Box::pin(futures::stream::unfold(
+                    (iter, cancel),
+                    |(mut iter, cancel)| async move {
+                        if let Some(delta) = iter.next() {
+                            Some((ProviderEvent::TextDelta(delta), (iter, cancel)))
+                        } else {
+                            cancel.cancelled().await;
+                            None
+                        }
+                    },
+                )))
+            }
         }
-        Ok(Box::pin(futures::StreamExt::then(
-            futures::stream::iter(events),
-            move |event| async move {
-                tokio::time::sleep(delay).await;
-                event
-            },
-        )))
     }
 
     async fn reset_continuation(&mut self, reason: &str) {

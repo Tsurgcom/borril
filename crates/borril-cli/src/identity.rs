@@ -74,14 +74,25 @@ impl Who {
 
 /// The database a file agent keeps its users in when none is named.
 ///
-/// It sits beside the file as `STEM.borril.db`, or under `BORRIL_HOME` when that is set.
+/// It sits beside the file as `STEM.borril.db`, or under `BORRIL_HOME` when that is an
+/// absolute path.
 pub fn default_db(file: &Path, borril_home: Option<String>) -> PathBuf {
+    default_db_with(file, |name| {
+        if name == "BORRIL_HOME" {
+            borril_home.clone()
+        } else {
+            None
+        }
+    })
+}
+
+fn default_db_with(file: &Path, var: impl Fn(&str) -> Option<String>) -> PathBuf {
     let stem = file
         .file_stem()
         .map_or_else(|| "agent".into(), |s| s.to_string_lossy().into_owned());
     let name = format!("{stem}.borril.db");
-    match borril_home.filter(|h| !h.trim().is_empty()) {
-        Some(home) => PathBuf::from(home).join(name),
+    match borril_runtime::paths::borril_home(&var) {
+        Some(home) => home.join(name),
         None => file
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -153,6 +164,10 @@ mod tests {
         assert_eq!(
             default_db(Path::new("/w/fitness.py"), Some("/h".into())),
             PathBuf::from("/h/fitness.borril.db")
+        );
+        assert_eq!(
+            default_db(Path::new("/w/fitness.py"), Some("relative".into())),
+            PathBuf::from("/w/fitness.borril.db")
         );
     }
 }

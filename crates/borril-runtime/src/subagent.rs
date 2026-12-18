@@ -1,28 +1,38 @@
 use crate::actor::{
     ActiveStreamTask, EventBus, ModelStreamParams, SharedProviderSession, SpeculativeBatch,
-    SpeculativeMap, build_instance_state, clear_speculative_reads, fresh_turn_tree_budget,
-    judge_model, now_epoch_ms, recheck_permissions, refuse_calls, retry_store_op,
-    run_child_tool_batch, run_tool_batch_within_budget, spawn_model_stream_task, tighten_calls,
-    tool_batch_options,
+    SpeculativeMap, clear_speculative_reads, fresh_turn_tree_budget, judge_model, now_epoch_ms,
+    recheck_permissions, refuse_calls, reset_provider_sessions, run_child_tool_batch,
+    run_tool_batch_within_budget, spawn_model_stream_task, tighten_calls, tool_batch_options,
 };
-use crate::compaction::{CachedCompactionError, run_cached_compaction, run_compaction_summary};
+use crate::compaction::{
+    COMPACTION_UNAFFORDABLE, CompactionPipeline, CompactionPipelineError, CompactionReserveOutcome,
+    compaction_custom_span, compaction_failure_span, compaction_success_span,
+    derive_compaction_plan, emit_compaction_failed, emit_compaction_finished,
+    emit_compaction_started, reserve_compaction_spend, run_after_compact_hook,
+    run_before_compact_hook, run_compaction_pipeline, settle_compaction_cost,
+    transcript_retry_target,
+};
 use crate::context::ActorContext;
-use crate::hooks::HookSlot;
+use crate::hooks::{
+    AfterCompactInput, BeforeCompactDecision, BeforeCompactInput, HookSlot, run_after_suspend_hook,
+    run_after_turn_hook, run_before_resume_hook,
+};
 use crate::judge::launch_judge;
 use crate::policy::{PinnedTools, ToolPolicies};
 use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
+use crate::store::shared::retry_store_op;
 use crate::store::{StoreError, SubagentRecord, SubagentSeed, SubagentStatus};
-use crate::telemetry::{GenAiSpan, new_span_id, now_unix_nano, trace_id_from_seed};
+use crate::telemetry::now_unix_nano;
 use crate::tools::{ScopedToolRegistry, ToolHandler, VerifierGateHandler, review_tool_calls};
 use async_trait::async_trait;
 use borril_kernel::{
     CancelReason, CancelScope, CompactionReason, ConcurrencyClass, CoreProfile, Effect, Envelope,
     ExecutionTreeBudget, FailureCode, FrameEntryKind, FrameLog, HostEvent, InputOrigin, InstanceId,
-    InstanceState, JUDGE_INTERACTION_KIND, KernelEvent, LifecycleState, Limit, ModelRef,
-    PendingInteraction, PermissionMode, PermissionSettings, ResumeDecision, SenderRef, SpawnMode,
+    InstanceState, JUDGE_INTERACTION_KIND, KernelEvent, LifecycleState, Limit, ModelError,
+    ModelRef, PendingInteraction, PermissionMode, ResumeDecision, SenderRef, SpawnMode,
     TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolSpec, TrustLevel, TurnOutcome,
 };
-use borril_providers::{CacheRetention, ModelProvider, SessionConfig};
+use borril_providers::ModelProvider;
 use futures::stream::{FuturesOrdered, StreamExt};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -34,13 +44,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-/// Name of the built-in tool a parent uses to list the subagents it spawned.
-pub const LIST_SUBAGENTS_TOOL: &str = "list_subagents";
-/// Name of the built-in tool a parent uses to continue a subagent.
-pub const RESUME_SUBAGENT_TOOL: &str = "resume_subagent";
-/// Name of the built-in tool a parent uses to delete a subagent and its work.
-pub const DISCARD_SUBAGENT_TOOL: &str = "discard_subagent";
-pub(crate) const PLAN_SAFE_TOOLS: &[&str] = &["spawn_subagent", RESUME_SUBAGENT_TOOL];
+pub use crate::builtins::{DISCARD_SUBAGENT_TOOL, LIST_SUBAGENTS_TOOL, RESUME_SUBAGENT_TOOL};
 /// Longest message, in characters, that may be sent when a subagent is resumed.
 pub const MAX_SUBAGENT_MESSAGE_CHARS: usize = 4_000;
 /// Most subagents `list_subagents` shows, newest first.
@@ -570,7 +574,10 @@ impl RuntimeInner {
         }
     }
 
-    pub(crate) async fn session_mode(&self, instance_id: &InstanceId) -> PermissionMode {
+    pub(crate) async fn session_mode(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<PermissionMode, RuntimeError> {
         let key = instance_id.canonical();
         let template_mode = self.template_permissions(&instance_id.template_id).mode;
         if let Some(entry) = self.residents.read().await.get(&key) {
@@ -578,7 +585,7 @@ impl RuntimeInner {
                 .permission_mode
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            return own.unwrap_or(template_mode);
+            return Ok(own.unwrap_or(template_mode));
         }
         if let Some(mode) = self
             .active_subagents
@@ -587,13 +594,13 @@ impl RuntimeInner {
             .get(&key)
             .map(|entry| entry.mode)
         {
-            return mode;
+            return Ok(mode);
         }
-        match self.store.inspect_instance(instance_id).await {
-            Ok(Some(inspection)) => inspection.permission_mode.unwrap_or(template_mode),
-            Ok(None) => template_mode,
-            Err(_) => PermissionMode::Ask,
-        }
+        let inspection = self.store.inspect_instance(instance_id).await?;
+        Ok(match inspection {
+            Some(inspection) => inspection.permission_mode.unwrap_or(template_mode),
+            None => template_mode,
+        })
     }
 
     async fn resident_events(&self, instance_id: &InstanceId) -> Option<EventBus> {
@@ -608,8 +615,8 @@ impl RuntimeInner {
         self: &Arc<Self>,
         caller: &Caller<'_>,
         template: &TemplateSpec,
-    ) -> ChildDriver {
-        match caller {
+    ) -> Result<ChildDriver, RuntimeError> {
+        Ok(match caller {
             Caller::Parent(ctx) => ChildDriver {
                 sender: SenderRef::Instance(ctx.instance_id.clone()),
                 root_instance_id: ctx.root_instance_id.clone(),
@@ -617,7 +624,7 @@ impl RuntimeInner {
                 tree_budget: ctx.tree_budget.clone(),
                 cancel: ctx.cancel.child_token(),
                 root_events: self.resident_events(&ctx.root_instance_id).await,
-                caller_mode: self.session_mode(&ctx.instance_id).await,
+                caller_mode: self.session_mode(&ctx.instance_id).await?,
             },
             Caller::Host(parent) => ChildDriver {
                 sender: SenderRef::Host,
@@ -626,9 +633,9 @@ impl RuntimeInner {
                 tree_budget: fresh_turn_tree_budget(template),
                 cancel: CancellationToken::new(),
                 root_events: self.resident_events(parent).await,
-                caller_mode: self.session_mode(parent).await,
+                caller_mode: self.session_mode(parent).await?,
             },
-        }
+        })
     }
 
     async fn child_run(
@@ -704,7 +711,7 @@ impl RuntimeInner {
         let max_depth = parent_template
             .max_subagent_depth
             .tighter(entry.spec.max_subagent_depth)
-            .tighter(Limit::At(8))
+            .tighter(Limit::At(crate::profile::MAX_SUBAGENT_DEPTH))
             .value_or_max();
         let child_depth = parent_ctx.depth.saturating_add(1);
         if child_depth > max_depth {
@@ -778,7 +785,7 @@ impl RuntimeInner {
         };
         let driver = self
             .driver_for(&Caller::Parent(parent_ctx), &entry.spec)
-            .await;
+            .await?;
         let tools = entry.resolve_handlers(&self.tools).await;
         let (child_template, _) = effective_template(&entry, &tools, &record);
         let seed = seed_from(warm_fork, &child_template);
@@ -836,7 +843,7 @@ impl RuntimeInner {
             }));
         };
         let entry = self.template_entry(&record.template_id).await?;
-        let driver = self.driver_for(caller, &entry.spec).await;
+        let driver = self.driver_for(caller, &entry.spec).await?;
         let run = self
             .child_run(record, input, entry, driver, prefix_gate)
             .await?;
@@ -1085,7 +1092,7 @@ impl RuntimeInner {
         }
         let caller = Caller::Host(parent.clone());
         let entry = self.template_entry(&record.template_id).await?;
-        let driver = self.driver_for(&caller, &entry.spec).await;
+        let driver = self.driver_for(&caller, &entry.spec).await?;
         let input = ChildInput::Answer {
             interaction_id: interaction_id.to_string(),
             decision,
@@ -1194,7 +1201,7 @@ impl RuntimeInner {
         }
         self.wait_until_idle(&instance_id).await;
         let _lock = self.acquire_instance_lock(&instance_id).await;
-        match self
+        let result = match self
             .store
             .discard_subagent(subagent_id, now_epoch_ms())
             .await
@@ -1204,7 +1211,18 @@ impl RuntimeInner {
                 format!("subagent instance '{instance_id}' is still running"),
             )),
             Err(error) => Err(error.into()),
+        };
+        drop(_lock);
+        self.prune_instance_lock(&instance_id).await;
+        if let Ok(ids) = &result {
+            for canonical in ids {
+                if let Some((template_id, key)) = canonical.split_once(':') {
+                    self.forget_instance_state(&InstanceId::new(template_id, key))
+                        .await;
+                }
+            }
         }
+        result
     }
 }
 
@@ -1442,6 +1460,8 @@ struct ChildLoop {
     active_tool_cancel: Option<CancellationToken>,
     active_gate_cancel: Option<CancellationToken>,
     active_backoff_cancel: Option<CancellationToken>,
+    active_judge_cancel: Option<CancellationToken>,
+    last_model_call_ms: Option<u64>,
     speculative_reads: Arc<Mutex<SpeculativeMap>>,
     speculative_cancel: CancellationToken,
     speculative_dedup: Arc<StdMutex<HashSet<String>>>,
@@ -1497,6 +1517,8 @@ impl ChildLoop {
             active_tool_cancel: None,
             active_gate_cancel: None,
             active_backoff_cancel: None,
+            active_judge_cancel: None,
+            last_model_call_ms: None,
             speculative_reads: Arc::new(Mutex::new(HashMap::new())),
             speculative_cancel,
             speculative_dedup: Arc::new(StdMutex::new(HashSet::new())),
@@ -1546,16 +1568,11 @@ impl ChildLoop {
 
     async fn claim(&mut self) -> Result<InstanceState, Box<SubagentResult>> {
         let lease_ms = self.config.lease_ms;
-        let hydrated = retry_store_op(|| {
-            self.rt.store.claim_and_hydrate(
-                &self.instance_id,
-                &self.rt.boot_id,
-                lease_ms,
-                now_epoch_ms(),
-            )
-        })
-        .await;
-        let hydrated = match hydrated {
+        let hydrated = match self
+            .rt
+            .claim_instance_hydrated(&self.instance_id, lease_ms)
+            .await
+        {
             Ok(h) => h,
             Err(StoreError::AlreadyLeased { .. }) => {
                 return Err(Box::new(self.failed(
@@ -1571,50 +1588,34 @@ impl ChildLoop {
             }
         };
         self.holding_lease = true;
-        self.rt
-            .reseed_secrets(&self.instance_id, &self.driver.root_instance_id)
-            .await;
-        let (template, provider) = self
+        let (state, template, provider) = self
             .rt
-            .instance_model(
-                &self.template,
-                hydrated.model_override.as_ref(),
-                self.provider.clone(),
+            .prepare_claimed_instance(
                 &self.instance_id,
+                &self.driver.root_instance_id,
+                hydrated,
+                self.template.clone(),
+                self.provider.clone(),
+                self.driver.tree_budget.clone(),
+                true,
             )
             .await;
         self.template = template;
         self.provider = provider;
-        let mut state = build_instance_state(
-            hydrated,
-            self.template.clone(),
-            self.driver.tree_budget.clone(),
-            true,
-        );
-        state.set_model_context_window(Some(
-            self.provider
-                .capabilities(&self.template.model_policy.primary.model)
-                .max_context_tokens,
-        ));
-        if let Some(fallback) = self.template.model_policy.fallback.as_ref() {
-            let fallback_provider = self.resolve_provider(&fallback.provider).await;
-            state.set_fallback_model_context_window(Some(
-                fallback_provider
-                    .capabilities(&fallback.model)
-                    .max_context_tokens,
-            ));
-        }
         Ok(state)
     }
 
-    async fn resolve_provider(&self, provider_id: &str) -> Arc<dyn ModelProvider> {
+    async fn resolve_provider(
+        &self,
+        provider_id: &str,
+    ) -> Result<Arc<dyn ModelProvider>, RuntimeError> {
         if provider_id == self.provider.id() {
-            return self.provider.clone();
+            return Ok(self.provider.clone());
         }
         self.rt
             .get_provider(provider_id)
             .await
-            .unwrap_or_else(|| self.provider.clone())
+            .ok_or_else(|| RuntimeError::UnknownProvider(provider_id.to_string()))
     }
 
     fn brief_delivered(&self, state: &InstanceState) -> bool {
@@ -1641,11 +1642,15 @@ impl ChildLoop {
             } else {
                 "hibernated"
             };
-            let _ = self
-                .rt
-                .store
-                .release_lease_fenced(&self.instance_id, state.fence, lifecycle, now_epoch_ms())
-                .await;
+            let _ = retry_store_op(|| {
+                self.rt.store.release_lease_fenced(
+                    &self.instance_id,
+                    state.fence,
+                    lifecycle,
+                    now_epoch_ms(),
+                )
+            })
+            .await;
         }
         self.progress.emit(result.status.as_str());
         result
@@ -1658,16 +1663,15 @@ impl ChildLoop {
                 Some(snapshot) => {
                     self.turn_id = snapshot.turn_id.clone();
                     let interaction = snapshot.interaction.clone();
-                    let _ = self
-                        .rt
-                        .store
-                        .release_lease_fenced(
+                    let _ = retry_store_op(|| {
+                        self.rt.store.release_lease_fenced(
                             &self.instance_id,
                             state.fence,
                             "suspended",
                             now_epoch_ms(),
                         )
-                        .await;
+                    })
+                    .await;
                     self.holding_lease = false;
                     let effects = match self.resume_after_decision(state, interaction).await {
                         Ok(effects) => effects,
@@ -1683,7 +1687,15 @@ impl ChildLoop {
             } => {
                 return match state.suspended.as_ref() {
                     Some(snapshot) if snapshot.interaction.interaction_id == interaction_id => {
-                        self.turn_id = snapshot.turn_id.clone();
+                        let turn_id = snapshot.turn_id.clone();
+                        self.turn_id = turn_id.clone();
+                        run_before_resume_hook(
+                            &self.hooks,
+                            self.config.hook_timeout,
+                            &self.instance_id,
+                            &turn_id,
+                        )
+                        .await;
                         let effects = self
                             .step(
                                 state,
@@ -1794,6 +1806,9 @@ impl ChildLoop {
                 biased;
                 () = cancel.cancelled(), if !self.cancel_sent => {
                     self.cancel_sent = true;
+                    if let Some(c) = self.active_judge_cancel.take() {
+                        c.cancel();
+                    }
                     if state.active_turn.is_none() {
                         return self.failed(FailureCode::Cancelled, "subagent stopped");
                     }
@@ -1909,6 +1924,16 @@ impl ChildLoop {
         };
         self.progress.emit("resumed");
         *state = self.claim().await?;
+        if let Some(suspended) = state.suspended.as_ref() {
+            let turn_id = suspended.turn_id.clone();
+            run_before_resume_hook(
+                &self.hooks,
+                self.config.hook_timeout,
+                &self.instance_id,
+                &turn_id,
+            )
+            .await;
+        }
         Ok(self
             .step(
                 state,
@@ -1929,6 +1954,7 @@ impl ChildLoop {
             &mut self.active_tool_cancel,
             &mut self.active_gate_cancel,
             &mut self.active_backoff_cancel,
+            &mut self.active_judge_cancel,
         ] {
             if let Some(c) = slot.take() {
                 c.cancel();
@@ -1951,20 +1977,20 @@ impl ChildLoop {
         turn_id: String,
         cancel: CancellationToken,
     ) -> ActorContext {
-        ActorContext {
-            plan_mode: false,
-            approved_by_person: false,
-            template_generation: self.template_generation,
-            instance_id: self.instance_id.clone(),
-            root_instance_id: self.driver.root_instance_id.clone(),
-            fence: state.fence,
+        ActorContext::new(
+            self.instance_id.clone(),
+            self.driver.root_instance_id.clone(),
+            state.fence,
             turn_id,
-            root_turn_id: self.driver.root_turn_id.clone(),
-            depth: self.record.depth,
-            tool_call_id: None,
-            tree_budget: self.driver.tree_budget.clone(),
+            self.driver.root_turn_id.clone(),
+            self.record.depth,
+            self.template_generation,
+            None,
+            self.driver.tree_budget.clone(),
             cancel,
-        }
+            false,
+            false,
+        )
     }
 
     async fn refresh_policies(&mut self, state: &mut InstanceState) -> Arc<ToolPolicies> {
@@ -1997,28 +2023,18 @@ impl ChildLoop {
 
     async fn refresh_permissions(&self, state: &mut InstanceState, policies: &ToolPolicies) {
         let judge_available = self.judge(state).await.is_some();
-        let rules = self.rt.effective_rules(&self.driver.root_instance_id).await;
-        state.permissions = PermissionSettings {
-            mode: self.mode,
-            tools: policies
-                .permissions
-                .iter()
-                .map(|(name, permission)| (name.clone(), *permission))
-                .collect(),
-            session_grants: Default::default(),
+        let inputs = self
+            .rt
+            .permission_scope(&self.driver.root_instance_id, policies);
+        state.permissions = crate::permissions::permission_settings(
+            self.mode,
+            policies,
             judge_available,
-            review_calls: self.hooks.snapshot().await.is_some(),
-            rules,
-            subjects: policies
-                .subjects
-                .iter()
-                .map(|(name, subject)| (name.clone(), subject.clone()))
-                .collect(),
-            home: crate::permissions::home_dir(),
-            plan_safe: policies.plan_safe.iter().cloned().collect(),
-            egress: policies.egress.iter().cloned().collect(),
-            secrets: self.rt.secrets_of(&self.driver.root_instance_id),
-        };
+            self.hooks.snapshot().await.is_some(),
+            inputs.rules,
+            inputs.session_grants,
+            inputs.secrets,
+        );
     }
 
     async fn step(&mut self, state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
@@ -2139,6 +2155,11 @@ impl ChildLoop {
                     });
                 }
                 Effect::JudgeToolCall { request } => {
+                    if let Some(c) = self.active_judge_cancel.take() {
+                        c.cancel();
+                    }
+                    let judge_cancel = CancellationToken::new();
+                    self.active_judge_cancel = Some(judge_cancel.clone());
                     let judge = self.judge(state).await;
                     launch_judge(
                         judge,
@@ -2150,8 +2171,9 @@ impl ChildLoop {
                         crate::spend_gate::SpendGate {
                             budget: self.driver.tree_budget.clone(),
                             pricing: self.rt.pricing.clone(),
-                            limit: borril_kernel::SpendLimit::Cap,
+                            limit: crate::spend_gate::spend_limit_for(&self.driver.tree_budget),
                         },
+                        judge_cancel,
                         self.internal_tx.clone(),
                     );
                 }
@@ -2185,6 +2207,13 @@ impl ChildLoop {
                         Err(error) => return Flow::Done(self.store_failure(error)),
                     }
                     self.holding_lease = false;
+                    run_after_suspend_hook(
+                        &self.hooks,
+                        self.config.hook_timeout,
+                        &self.instance_id,
+                        &snapshot.turn_id,
+                    )
+                    .await;
                     let _ = borril_kernel::step(
                         state,
                         KernelEvent::SuspensionPersisted {
@@ -2247,11 +2276,20 @@ impl ChildLoop {
                     if let Some(c) = self.active_backoff_cancel.take() {
                         c.cancel();
                     }
+                    clear_speculative_reads(&self.speculative_reads).await;
                     let ack = match res {
                         Ok(()) => {
                             if turn_id == self.turn_id {
-                                finished = Some(outcome);
+                                finished = Some(outcome.clone());
                             }
+                            run_after_turn_hook(
+                                &self.hooks,
+                                self.config.hook_timeout,
+                                &self.instance_id,
+                                &turn_id,
+                                &outcome,
+                            )
+                            .await;
                             KernelEvent::TurnCommitted {
                                 turn_id,
                                 now_ms: now,
@@ -2272,10 +2310,8 @@ impl ChildLoop {
                     host_truth_baseline,
                     thinking_floor_seq,
                 } => {
-                    if let Err(error) = self
-                        .rt
-                        .store
-                        .advance_checkpoint_fenced(
+                    if let Err(error) = retry_store_op(|| {
+                        self.rt.store.advance_checkpoint_fenced(
                             &self.instance_id,
                             fence,
                             checkpoint_seq,
@@ -2285,7 +2321,8 @@ impl ChildLoop {
                             thinking_floor_seq,
                             now_epoch_ms(),
                         )
-                        .await
+                    })
+                    .await
                     {
                         tracing::warn!(subagent_id = %self.record.subagent_id, %error, "could not persist a subagent checkpoint");
                     }
@@ -2296,20 +2333,28 @@ impl ChildLoop {
                     new_checkpoint_seq,
                     entries_to_summarize,
                     previous_summary,
-                    instructions: _,
+                    instructions,
                     request,
                     use_fallback,
                     thinking_floor_seq,
                     host_truth_baseline,
                     core_profile_baseline,
                 } => {
+                    let turn_id = state
+                        .active_turn
+                        .as_ref()
+                        .map(|t| t.turn_id.clone())
+                        .unwrap_or_else(|| self.turn_id.clone());
                     let summary = match self
                         .compact(
+                            turn_id.clone(),
                             reason,
                             entries_to_summarize,
                             previous_summary,
+                            instructions.as_deref(),
                             request,
                             use_fallback,
+                            new_checkpoint_seq,
                         )
                         .await
                     {
@@ -2322,10 +2367,8 @@ impl ChildLoop {
                             continue;
                         }
                     };
-                    if let Err(error) = self
-                        .rt
-                        .store
-                        .advance_checkpoint_fenced(
+                    match retry_store_op(|| {
+                        self.rt.store.advance_checkpoint_fenced(
                             &self.instance_id,
                             fence,
                             new_checkpoint_seq,
@@ -2335,9 +2378,27 @@ impl ChildLoop {
                             thinking_floor_seq,
                             now_epoch_ms(),
                         )
-                        .await
+                    })
+                    .await
                     {
-                        tracing::warn!(subagent_id = %self.record.subagent_id, %error, "could not persist a subagent compaction");
+                        Ok(()) => {
+                            let hook = self.hooks.snapshot().await;
+                            run_after_compact_hook(
+                                hook.as_ref(),
+                                self.config.hook_timeout,
+                                AfterCompactInput {
+                                    instance_id: self.instance_id.canonical(),
+                                    turn_id,
+                                    reason,
+                                    new_checkpoint_seq,
+                                    summary_chars: summary.chars().count(),
+                                },
+                            )
+                            .await;
+                        }
+                        Err(error) => {
+                            tracing::warn!(subagent_id = %self.record.subagent_id, %error, "could not persist a subagent compaction");
+                        }
                     }
                     effects.extend(borril_kernel::step(
                         state,
@@ -2354,24 +2415,39 @@ impl ChildLoop {
                     use_fallback,
                     spend_limit,
                 } => {
+                    self.last_model_call_ms = Some(now_epoch_ms());
                     if let Some(prev) = self.active_stream.take() {
                         prev.cancel_gracefully().await;
                     }
                     self.reset_speculation().await;
-                    let (provider, model, session_slot) = if use_fallback
+                    let resolved = if use_fallback
                         && let Some(fb) = self.template.model_policy.fallback.as_ref()
                     {
-                        (
-                            self.resolve_provider(&fb.provider).await,
-                            fb.model.clone(),
-                            self.fallback_session.clone(),
-                        )
+                        self.resolve_provider(&fb.provider).await.map(|provider| {
+                            (provider, fb.model.clone(), self.fallback_session.clone())
+                        })
                     } else {
-                        (
+                        Ok((
                             self.provider.clone(),
                             self.template.model_policy.primary.model.clone(),
                             self.provider_session.clone(),
-                        )
+                        ))
+                    };
+                    let (provider, model, session_slot) = match resolved {
+                        Ok(resolved) => resolved,
+                        Err(error) => {
+                            effects.extend(borril_kernel::step(
+                                state,
+                                KernelEvent::ModelFailed {
+                                    request_id,
+                                    error: ModelError::InvalidRequest {
+                                        detail: error.to_string(),
+                                    },
+                                    now_ms: now_epoch_ms(),
+                                },
+                            ));
+                            continue;
+                        }
                     };
                     let stream_cancel = self.driver.cancel.child_token();
                     let output_emitted = Arc::new(AtomicBool::new(false));
@@ -2443,13 +2519,11 @@ impl ChildLoop {
                         prev.cancel_gracefully().await;
                     }
                     self.reset_speculation().await;
-                    for slot in [&self.provider_session, &self.fallback_session] {
-                        if let Some(session) = slot.lock().await.as_mut() {
-                            session
-                                .reset_continuation("subagent_stream_cancelled")
-                                .await;
-                        }
-                    }
+                    reset_provider_sessions(
+                        &[&self.provider_session, &self.fallback_session],
+                        "subagent_stream_cancelled",
+                    )
+                    .await;
                 }
                 Effect::ScheduleBackoff {
                     turn_id,
@@ -2612,144 +2686,253 @@ impl ChildLoop {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn compact(
         &self,
+        turn_id: String,
         reason: CompactionReason,
         entries_to_summarize: Vec<borril_kernel::FrameEntry>,
         previous_summary: Option<String>,
+        instructions: Option<&str>,
         request: borril_kernel::ProjectedRequest,
         use_fallback: bool,
+        new_checkpoint_seq: u64,
     ) -> Result<String, String> {
         let start_ns = now_unix_nano();
+        let bus = self.progress.events.as_ref();
+        emit_compaction_started(bus, &turn_id, reason);
         let conversation_model = match self.template.model_policy.fallback.as_ref() {
             Some(fb) if use_fallback => fb.clone(),
             _ => self.template.model_policy.primary.clone(),
         };
-        let conversation_provider = self.resolve_provider(&conversation_model.provider).await;
-        let window_bound = conversation_provider
-            .capabilities(&conversation_model.model)
-            .max_context_tokens
-            / 2
-            + 1_024;
+        let conversation_provider = match self.resolve_provider(&conversation_model.provider).await
+        {
+            Ok(provider) => provider,
+            Err(error) => {
+                let detail = error.to_string();
+                self.rt.telemetry.emit(compaction_failure_span(
+                    &self.driver.root_turn_id,
+                    &self.instance_id,
+                    &turn_id,
+                    start_ns,
+                    detail.clone(),
+                    None,
+                    None,
+                ));
+                emit_compaction_failed(bus, &turn_id, reason, &detail);
+                return Err(detail);
+            }
+        };
+        let conversation_caps = conversation_provider.capabilities(&conversation_model.model);
+        let transcript_model = self
+            .template
+            .model_policy
+            .utility
+            .clone()
+            .unwrap_or_else(|| conversation_model.clone());
+        let transcript_provider = match self.resolve_provider(&transcript_model.provider).await {
+            Ok(provider) => provider,
+            Err(error) => {
+                let detail = error.to_string();
+                self.rt.telemetry.emit(compaction_failure_span(
+                    &self.driver.root_turn_id,
+                    &self.instance_id,
+                    &turn_id,
+                    start_ns,
+                    detail.clone(),
+                    Some(&conversation_model.provider),
+                    Some(&conversation_model.model),
+                ));
+                emit_compaction_failed(bus, &turn_id, reason, &detail);
+                return Err(detail);
+            }
+        };
+        let transcript_window = transcript_provider
+            .capabilities(&transcript_model.model)
+            .max_context_tokens;
+        let retry_transcript = transcript_retry_target(
+            &conversation_provider,
+            &conversation_model,
+            &transcript_model,
+            conversation_caps.max_context_tokens,
+        );
+        let plan = derive_compaction_plan(
+            reason,
+            false,
+            self.last_model_call_ms,
+            now_epoch_ms(),
+            conversation_caps.default_cache_ttl_secs,
+            conversation_caps.max_context_tokens,
+            retry_transcript.is_some(),
+        );
         let gate = crate::spend_gate::SpendGate {
             budget: self.driver.tree_budget.clone(),
             pricing: self.rt.pricing.clone(),
             limit: borril_kernel::SpendLimit::Cap,
         };
-        let held = match gate
-            .reserve(
-                &conversation_model.provider,
-                &conversation_model.model,
-                request
-                    .estimated_input_tokens
-                    .max(window_bound)
-                    .saturating_mul(2),
-                crate::spend_gate::OUTPUT_RESERVATION_CAP * 2,
-                &self.driver.cancel,
-            )
-            .await
+        let cancel = self.driver.cancel.child_token();
+        let (mut held, per_call_output) = match reserve_compaction_spend(
+            &gate,
+            &conversation_model,
+            request.estimated_input_tokens,
+            plan.window_bound,
+            plan.attempts,
+            &cancel,
+        )
+        .await
         {
-            crate::spend_gate::Gated::Run(held) => held,
-            crate::spend_gate::Gated::Cancelled => return Err("cancelled".into()),
-            crate::spend_gate::Gated::Unaffordable => {
-                return Err(
-                    "not compacted: the turn's spending limit has no room left for a summary"
-                        .into(),
-                );
+            CompactionReserveOutcome::Reserved(reservation) => {
+                (Some(reservation.held), reservation.per_call_output)
+            }
+            CompactionReserveOutcome::Cancelled => return Err("cancelled".into()),
+            CompactionReserveOutcome::Unaffordable => {
+                let detail = COMPACTION_UNAFFORDABLE.to_string();
+                self.rt.telemetry.emit(compaction_failure_span(
+                    &self.driver.root_turn_id,
+                    &self.instance_id,
+                    &turn_id,
+                    start_ns,
+                    detail.clone(),
+                    Some(&conversation_model.provider),
+                    Some(&conversation_model.model),
+                ));
+                emit_compaction_failed(bus, &turn_id, reason, &detail);
+                return Err(detail);
             }
         };
-        let per_call_output = held.granted_output().map(|o| (o / 2).max(1));
-        let cached = if reason == CompactionReason::Overflow {
-            Err(CachedCompactionError::ContextOverflow)
-        } else {
-            run_cached_compaction(
-                conversation_provider,
-                SessionConfig {
-                    model: conversation_model.model.clone(),
-                    prompt_cache_key: Some(self.record.prompt_cache_key.clone()),
-                    cache_retention: CacheRetention::Standard,
-                },
-                request,
-                per_call_output,
-                self.driver.cancel.child_token(),
-            )
-            .await
+        let hook = self.hooks.snapshot().await;
+        let Some(decision) = run_before_compact_hook(
+            hook.as_ref(),
+            self.config.hook_timeout,
+            &cancel,
+            BeforeCompactInput {
+                instance_id: self.instance_id.canonical(),
+                turn_id: turn_id.clone(),
+                reason,
+                entries_count: entries_to_summarize.len(),
+                new_checkpoint_seq,
+                previous_summary: previous_summary.clone(),
+            },
+        )
+        .await
+        else {
+            return Err("cancelled".into());
         };
-        let out = match cached {
-            Ok(out) => out,
-            Err(err) => {
-                tracing::warn!(
-                    subagent_id = %self.record.subagent_id,
-                    error = %err,
-                    "cache-reusing compaction failed; summarizing a transcript instead"
-                );
-                let model_ref = self
-                    .template
-                    .model_policy
-                    .utility
-                    .clone()
-                    .unwrap_or(conversation_model);
-                let compact_provider = self.resolve_provider(&model_ref.provider).await;
-                let window = compact_provider
-                    .capabilities(&model_ref.model)
-                    .max_context_tokens;
-                run_compaction_summary(
-                    compact_provider,
-                    &model_ref,
-                    Some(window),
-                    &entries_to_summarize,
-                    previous_summary.as_deref(),
+        let (summary, degraded, cost_usd, out) = match decision {
+            BeforeCompactDecision::Decline => {
+                let detail = "declined by before_compact hook".to_string();
+                if let Some(held) = held.take() {
+                    held.release();
+                }
+                self.rt.telemetry.emit(compaction_failure_span(
+                    &self.driver.root_turn_id,
+                    &self.instance_id,
+                    &turn_id,
+                    start_ns,
+                    detail.clone(),
                     None,
-                    per_call_output,
-                    self.driver.cancel.child_token(),
+                    None,
+                ));
+                emit_compaction_failed(bus, &turn_id, reason, &detail);
+                return Err(detail);
+            }
+            BeforeCompactDecision::CustomSummary { summary } => {
+                if let Some(held) = held.take() {
+                    held.release();
+                }
+                (summary, false, None, None)
+            }
+            BeforeCompactDecision::Proceed => {
+                let out = match run_compaction_pipeline(
+                    CompactionPipeline {
+                        conversation_provider,
+                        conversation_model,
+                        prompt_cache_key: self.record.prompt_cache_key.clone(),
+                        transcript_provider,
+                        transcript_model,
+                        transcript_window: Some(transcript_window),
+                        retry_transcript,
+                        entries: &entries_to_summarize,
+                        previous_summary: previous_summary.as_deref(),
+                        instructions,
+                        per_call_output,
+                        cancel: cancel.clone(),
+                        reuse_cache: plan.reuse_cache,
+                        idle: false,
+                        log_instance_id: self.instance_id.canonical(),
+                    },
+                    request,
                 )
                 .await
+                {
+                    Ok(out) => out,
+                    Err(CompactionPipelineError::Cancelled) => return Err("cancelled".into()),
+                    Err(CompactionPipelineError::Failed(detail)) => {
+                        self.rt.telemetry.emit(compaction_failure_span(
+                            &self.driver.root_turn_id,
+                            &self.instance_id,
+                            &turn_id,
+                            start_ns,
+                            detail.clone(),
+                            None,
+                            None,
+                        ));
+                        emit_compaction_failed(bus, &turn_id, reason, &detail);
+                        return Err(detail);
+                    }
+                };
+                let cost_usd = settle_compaction_cost(
+                    self.rt.store.as_ref(),
+                    &self.rt.pricing,
+                    &self.instance_id,
+                    &turn_id,
+                    &self.driver.root_turn_id,
+                    &out,
+                    start_ns,
+                    held.take(),
+                )
+                .await;
+                (
+                    out.summary.clone(),
+                    out.used_fallback_digest,
+                    Some(cost_usd),
+                    Some(out),
+                )
             }
         };
-        for slot in [&self.provider_session, &self.fallback_session] {
-            if let Some(session) = slot.lock().await.as_mut() {
-                session.reset_continuation("compacted").await;
-            }
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
         }
-        let cost = self
-            .rt
-            .pricing
-            .calculate(&out.provider_id, &out.model, &out.usage);
-        self.rt.telemetry.emit(GenAiSpan {
-            trace_id: trace_id_from_seed(&self.driver.root_turn_id),
-            span_id: new_span_id(),
-            parent_span_id: None,
-            name: "compact".into(),
-            operation_name: "compact".into(),
-            provider_name: Some(out.provider_id.clone()),
-            request_model: Some(out.model.clone()),
-            finish_reasons: Vec::new(),
-            input_tokens: Some(u64::from(out.usage.input_tokens)),
-            output_tokens: Some(u64::from(out.usage.output_tokens)),
-            cache_read_tokens: Some(u64::from(out.usage.cached_read_tokens)),
-            cache_write_tokens: Some(u64::from(out.usage.cache_write_tokens)),
-            tool_name: None,
-            tool_call_id: None,
-            conversation_id: Some(self.instance_id.canonical()),
-            turn_id: Some(self.turn_id.clone()),
-            cost_usd: Some(cost.total_usd),
-            is_error: false,
-            error_message: None,
-            start_time_unix_nano: start_ns,
-            end_time_unix_nano: now_unix_nano(),
-        });
-        let cost_microdollars = crate::actor::record_compaction_cost(
-            self.rt.store.as_ref(),
-            &self.rt.pricing,
-            &self.instance_id,
-            &self.turn_id,
-            &self.driver.root_turn_id,
-            &out,
-            now_unix_nano().saturating_sub(start_ns) / 1_000_000,
+        reset_provider_sessions(
+            &[&self.provider_session, &self.fallback_session],
+            "compacted",
         )
         .await;
-        held.settle(cost_microdollars);
-        Ok(out.summary)
+        match out.as_ref() {
+            Some(out) => self.rt.telemetry.emit(compaction_success_span(
+                &self.driver.root_turn_id,
+                &self.instance_id,
+                &turn_id,
+                start_ns,
+                out,
+                cost_usd.unwrap_or(0.0),
+            )),
+            None => self.rt.telemetry.emit(compaction_custom_span(
+                &self.driver.root_turn_id,
+                &self.instance_id,
+                &turn_id,
+                start_ns,
+            )),
+        }
+        emit_compaction_finished(
+            bus,
+            &turn_id,
+            reason,
+            new_checkpoint_seq,
+            degraded,
+            summary.chars().count(),
+        );
+        Ok(summary)
     }
 }
 

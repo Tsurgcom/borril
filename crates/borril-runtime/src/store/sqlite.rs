@@ -23,7 +23,15 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub(super) const SCHEMA_VERSION: i32 = 19;
+#[cfg(test)]
+use super::shared::TRACE_MODEL_CALL;
+pub(super) use super::shared::{
+    INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS,
+    SCHEMA_VERSION, SUBAGENT_COLUMNS, SubagentRow, cap_from_sql, cap_to_sql, event_turn_id,
+    interrupted_tool_outcome, model_override_text, next_interval_fire, parse_model_override,
+    parse_permission_mode, parse_schedule_row, parse_subagent_row, permission_mode_text,
+    resolve_mailbox_turn_id, split_canonical,
+};
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -1045,21 +1053,6 @@ impl SqliteStore {
     }
 }
 
-pub(super) fn cap_to_sql(cap: Limit<u64>) -> Option<i64> {
-    cap.value().map(|v| i64::try_from(v).unwrap_or(i64::MAX))
-}
-
-pub(super) fn cap_from_sql(raw: Option<i64>) -> Limit<u64> {
-    match raw {
-        Some(v) => Limit::At(u64::try_from(v).unwrap_or(0)),
-        None => Limit::Unlimited,
-    }
-}
-
-pub(super) const SCHEDULE_COLUMNS: &str =
-    "schedule_id, instance_id, kind, next_fire_at_ms, interval_ms, port_id,
-     message, created_by, fire_count, last_dispatch_id, cancelled_at_ms, created_at_ms";
-
 fn schedule_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Schedule, String)> {
     let kind: String = row.get(2)?;
     let created_by: String = row.get(7)?;
@@ -1091,48 +1084,6 @@ fn schedule_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Schedule, Str
     ))
 }
 
-pub(super) fn parse_schedule_row(pair: (Schedule, String)) -> Result<Schedule, StoreError> {
-    let (mut schedule, message) = pair;
-    schedule.message = serde_json::from_str(&message)?;
-    Ok(schedule)
-}
-
-pub(super) fn next_interval_fire(previous_due_ms: u64, interval_ms: u64, now_ms: u64) -> u64 {
-    let interval = interval_ms.max(1);
-    let missed = now_ms.saturating_sub(previous_due_ms) / interval + 1;
-    previous_due_ms
-        .saturating_add(missed.saturating_mul(interval))
-        .min(i64::MAX as u64)
-}
-
-pub(super) fn split_canonical(canonical: &str) -> Option<InstanceId> {
-    canonical
-        .split_once(':')
-        .map(|(tpl, key)| InstanceId::new(tpl, key))
-}
-
-pub(super) fn interrupted_tool_outcome() -> TurnOutcome {
-    TurnOutcome::Failed {
-        code: FailureCode::RecoveryRequired,
-        detail: "An interrupted turn may already have run tools. Verify external outcomes before retrying.".into(),
-        usage: TokenUsage::default(),
-    }
-}
-
-pub(super) const SUBAGENT_COLUMNS: &str =
-    "subagent_id, template_id, parent_id, root_id, parent_turn_id,
-     parent_call_id, depth, port_id, task_json, warm_fork, allowed_tools_json, max_steps,
-     max_depth, prompt_cache_key, seed_seq, status, outcome_json, runs, created_at_ms,
-     updated_at_ms";
-
-pub(super) type SubagentRow = (
-    SubagentRecord,
-    String,
-    Option<String>,
-    String,
-    Option<String>,
-);
-
 fn subagent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRow> {
     Ok((
         SubagentRecord {
@@ -1162,19 +1113,6 @@ fn subagent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRow> {
         row.get(15)?,
         row.get(16)?,
     ))
-}
-
-pub(super) fn parse_subagent_row(row: SubagentRow) -> Result<SubagentRecord, StoreError> {
-    let (mut record, task, allowed_tools, status, outcome) = row;
-    record.task = serde_json::from_str(&task)?;
-    record.allowed_tools = allowed_tools
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()?;
-    record.status = SubagentStatus::parse(&status)
-        .ok_or_else(|| StoreError::Db(format!("unknown subagent status '{status}'")))?;
-    record.outcome = outcome.as_deref().map(serde_json::from_str).transpose()?;
-    Ok(record)
 }
 
 fn load_subagent(
@@ -1222,17 +1160,6 @@ CREATE TABLE IF NOT EXISTS pending_steers (
 );
 CREATE INDEX IF NOT EXISTS idx_pending_steers_instance ON pending_steers (instance_id, seq);
 ";
-
-pub(super) const INSTANCE_DATA_TABLES: [&str; 8] = [
-    "pending_steers",
-    "frame_entries",
-    "mailbox",
-    "durable_events",
-    "artifacts",
-    "traces",
-    "schedules",
-    "instances",
-];
 
 fn insert_vault_entry(conn: &Connection, entry: &VaultEntry) -> Result<(), StoreError> {
     conn.execute(
@@ -1338,7 +1265,7 @@ fn reconcile_queued_tool_intents(
         });
     }
     if !events.is_empty() {
-        let now_ms = crate::actor::now_epoch_ms();
+        let now_ms = crate::time::now_epoch_ms();
         insert_outbox_events(tx, id_str, &mut next_event_seq, &events, now_ms)?;
         tx.execute(
             "UPDATE instances SET next_event_seq = ?2 WHERE instance_id = ?1",
@@ -1347,16 +1274,6 @@ fn reconcile_queued_tool_intents(
         .map_err(map_sql_err)?;
     }
     Ok(())
-}
-
-pub(super) fn resolve_mailbox_turn_id(row_id: i64, turn_id: String, envelope: &str) -> String {
-    if turn_id.is_empty() {
-        serde_json::from_str::<Envelope>(envelope)
-            .map(|envelope| envelope.turn_id)
-            .unwrap_or_else(|_| format!("mailbox-{row_id}"))
-    } else {
-        turn_id
-    }
 }
 
 fn reconcile_claimed_mailbox_rows(
@@ -1584,26 +1501,6 @@ fn insert_frame_rows(
     Ok(max_seq)
 }
 
-pub(super) fn event_turn_id(ev: &HostEvent) -> &str {
-    match ev {
-        HostEvent::TurnStarted { turn_id, .. }
-        | HostEvent::StreamFlushBarrier { turn_id, .. }
-        | HostEvent::StreamReset { turn_id, .. }
-        | HostEvent::ToolStarted { turn_id, .. }
-        | HostEvent::ToolFinished { turn_id, .. }
-        | HostEvent::ToolSettled { turn_id, .. }
-        | HostEvent::SubagentProgress { turn_id, .. }
-        | HostEvent::GateRetrying { turn_id, .. }
-        | HostEvent::TurnSuspended { turn_id, .. }
-        | HostEvent::TurnFinished { turn_id, .. }
-        | HostEvent::ToolJudged { turn_id, .. }
-        | HostEvent::ProactiveCheckFailed {
-            check_id: turn_id, ..
-        } => turn_id.as_str(),
-        HostEvent::TurnsUndone(report) | HostEvent::TurnsRedone(report) => report.op_id.as_str(),
-    }
-}
-
 fn extend_lease_if_due(
     tx: &rusqlite::Transaction<'_>,
     id_str: &str,
@@ -1651,18 +1548,17 @@ fn insert_outbox_events(
     Ok(())
 }
 
-pub(super) const MODEL_CALL_EVENTS: &str =
-    "('model_call', 'subagent_model_call', 'proactive_check', 'judge_call', 'web_search_call')";
-
 fn query_last_model_call(
     conn: &Connection,
     id_str: &str,
 ) -> Result<Option<(String, u64)>, StoreError> {
     conn.query_row(
-        "SELECT root_turn_id, MAX(created_at_ms - latency_ms, 0)
-         FROM traces
-         WHERE instance_id = ?1 AND event_type IN ('model_call', 'proactive_check')
-         ORDER BY id DESC LIMIT 1",
+        &format!(
+            "SELECT root_turn_id, MAX(created_at_ms - latency_ms, 0)
+             FROM traces
+             WHERE instance_id = ?1 AND event_type IN {LAST_MODEL_CALL_EVENTS}
+             ORDER BY id DESC LIMIT 1"
+        ),
         params![id_str],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)),
     )
@@ -1850,25 +1746,6 @@ fn load_inspection_for_row(
         model_override: model_override.as_deref().and_then(parse_model_override),
         model: None,
     })
-}
-
-pub(super) fn parse_model_override(raw: &str) -> Option<ModelRef> {
-    serde_json::from_str(raw).ok()
-}
-
-pub(super) fn model_override_text(model: Option<&ModelRef>) -> Option<String> {
-    model.and_then(|m| serde_json::to_string(m).ok())
-}
-
-pub(super) fn parse_permission_mode(raw: &str) -> Option<PermissionMode> {
-    Some(serde_json::from_value(Value::String(raw.to_string())).unwrap_or(PermissionMode::Ask))
-}
-
-pub(super) fn permission_mode_text(mode: PermissionMode) -> String {
-    match serde_json::to_value(mode) {
-        Ok(Value::String(text)) => text,
-        _ => String::new(),
-    }
 }
 
 #[async_trait]
@@ -2140,7 +2017,7 @@ impl BorrilStore for SqliteStore {
                          turn_started_at_ms = COALESCE(turn_started_at_ms, ?2)
                      WHERE id = ?1
                      RETURNING turn_started_at_ms",
-                    params![row_id, crate::actor::now_epoch_ms() as i64],
+                    params![row_id, crate::time::now_epoch_ms() as i64],
                     |r| r.get(0),
                 )
                 .map_err(map_sql_err)?;
@@ -3131,9 +3008,7 @@ impl BorrilStore for SqliteStore {
     async fn metrics_summary(&self, query: &MetricsQuery) -> Result<MetricsSummary, StoreError> {
         let q = query.clone();
         self.run_blocking(move |conn| {
-            let mut where_clause = String::from(
-                "WHERE event_type IN ('model_call', 'subagent_model_call', 'proactive_check', 'web_search_call')",
-            );
+            let mut where_clause = format!("WHERE event_type IN {MODEL_CALL_EVENTS}");
             let mut vals: Vec<SqlVal> = Vec::new();
             if let Some(ref inst) = q.instance_id {
                 vals.push(SqlVal::Text(inst.clone()));
@@ -5448,7 +5323,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.schema_version().await.unwrap(), SCHEMA_VERSION);
 
-        let before = crate::actor::now_epoch_ms();
+        let before = crate::time::now_epoch_ms();
         let first = store.claim_and_hydrate(&id, "boot1", 1, 10).await.unwrap();
         let claimed = store
             .pop_mailbox_fenced(&id, first.fence)
@@ -5907,7 +5782,7 @@ mod tests {
                     turn_id: "t1".into(),
                     root_turn_id: "t1".into(),
                     step_index: 0,
-                    event_type: "model_call".into(),
+                    event_type: TRACE_MODEL_CALL.into(),
                     provider: None,
                     model: None,
                     tokens_in: 1,
@@ -6082,7 +5957,7 @@ mod tests {
             turn_id: turn.into(),
             root_turn_id: turn.into(),
             step_index: 0,
-            event_type: "model_call".into(),
+            event_type: TRACE_MODEL_CALL.into(),
             provider: None,
             model: None,
             tokens_in: 0,

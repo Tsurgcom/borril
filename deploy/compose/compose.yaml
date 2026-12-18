@@ -4,7 +4,7 @@
 #   chmod 0444 secrets/postgres_password   # bind-mounted: borrild (65532) and postgres read it
 #   docker compose -p borril-deploy up -d --build
 # Offline smoke test with a mock model server instead of a real provider:
-#   docker compose -p borril-deploy --profile test up -d --build
+#   BORRIL_MODEL=mock/canned docker compose -p borril-deploy --profile test up -d --build
 # Image build context is the repository root.
 #
 # borrild and app both run as UID/GID 65532. borrild only accepts socket peers with
@@ -42,9 +42,8 @@ services:
       args:
         CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-8}
     environment:
-      BORRIL_PROFILE: production
       BORRIL_CONFIG: /etc/borril/borril.toml
-      BORRIL_MODELS: ${BORRIL_MODELS:-}
+      BORRIL_MODELS: ${BORRIL_MODELS:-/etc/borril/models.mock.json}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     volumes:
@@ -79,7 +78,7 @@ services:
     user: "65532:65532"
     environment:
       BORRIL_SOCKET: /run/borril/borril.sock
-      BORRIL_MODEL: ${BORRIL_MODEL:-mock/canned}
+      BORRIL_MODEL: ${BORRIL_MODEL:-anthropic/claude-sonnet-5-5}
     volumes:
       - borril-run:/run/borril
     read_only: true

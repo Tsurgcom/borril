@@ -8,7 +8,7 @@ from pathlib import Path
 from borril import Agent
 
 SOCKET = Path(os.environ.get("BORRIL_SOCKET", "/run/borril/borril.sock"))
-MODEL = os.environ.get("BORRIL_MODEL", "mock/canned")
+MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
 PROMPT = os.environ.get("APP_PROMPT", "Say hello.")
 
 

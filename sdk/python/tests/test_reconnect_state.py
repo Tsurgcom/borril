@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+import asyncio
+import unittest
+from typing import Any
+from unittest import mock
+
+import borril.client as client_module
+from borril import BorrilClient
+from borril.client import _SubscriberSlot, _WatchSlot
+from borril.types import BorrilEvent
+
+
+class TestReconnectState(unittest.IsolatedAsyncioTestCase):
+    async def test_watch_only_client_attempts_reconnect(self) -> None:
+        client = BorrilClient(auto_reconnect=True)
+        client._reader = object()  # type: ignore[assignment]
+        client._watches["a:u"] = [_WatchSlot(queue=asyncio.Queue())]
+        reconnects = 0
+
+        async def fake_read_frame(_reader: Any) -> None:
+            return None
+
+        async def fake_reconnect() -> bool:
+            nonlocal reconnects
+            reconnects += 1
+            return True
+
+        client._reconnect_and_resubscribe = fake_reconnect  # type: ignore[method-assign]
+        with mock.patch.object(client_module, "read_frame", fake_read_frame):
+            await client._reader_loop()
+        self.assertEqual(reconnects, 1)
+
+    async def test_resubscribe_uses_each_slot_cursor_and_options(self) -> None:
+        client = BorrilClient()
+        slot_a = _SubscriberSlot(
+            queue=asyncio.Queue(),
+            turn_id="t1",
+            subscribe_deltas=False,
+            until_terminal=True,
+            after_seq=5,
+        )
+        slot_b = _SubscriberSlot(queue=asyncio.Queue())
+        client._subscribe_slot("a:u", slot_a)
+        client._subscribe_slot("a:u", slot_b)
+        client._enqueue_subscriber_event(
+            slot_b,
+            BorrilEvent(
+                type="turn.completed",
+                instance_id="a:u",
+                turn_id="t2",
+                data={"event_seq": 7},
+            ),
+        )
+        self.assertEqual(slot_a.after_seq, 5)
+        self.assertEqual(slot_b.after_seq, 7)
+
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            calls.append((method, dict(params)))
+            return {"subscription_id": f"sub-{len(calls)}"}
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        await client._resubscribe()
+
+        self.assertEqual([name for name, _ in calls], ["instance.subscribe"] * 2)
+        self.assertEqual(
+            calls[0][1],
+            {
+                "instance_id": "a:u",
+                "after_seq": 5,
+                "turn_id": "t1",
+                "subscribe_deltas": False,
+                "until_terminal": True,
+                "stream_id": slot_a.stream_id,
+            },
+        )
+        self.assertEqual(calls[1][1]["after_seq"], 7)
+        self.assertEqual(slot_a.subscription_id, "sub-1")
+        self.assertEqual(slot_b.subscription_id, "sub-2")
+
+    async def test_new_event_log_resets_cursors(self) -> None:
+        client = BorrilClient()
+        slot = _SubscriberSlot(queue=asyncio.Queue(), after_seq=9)
+        client._subscribe_slot("a:u", slot)
+        client._event_log = "log-1"
+        client._proactive_cursors["tpl"] = 3
+        client._adopt_event_log("log-1")
+        self.assertEqual(slot.after_seq, 9)
+        client._adopt_event_log("log-2")
+        self.assertEqual(slot.after_seq, 0)
+        self.assertEqual(client._proactive_cursors, {})
+
+    async def test_subscribe_stream_unsubscribes_reconnected_subscription(
+        self,
+    ) -> None:
+        client = BorrilClient()
+        client._writer = object()  # type: ignore[assignment]
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            calls.append((method, dict(params)))
+            if method == "instance.subscribe":
+                return {"subscription_id": "sub-old"}
+            return {"ok": True}
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        stream = client.subscribe_stream("a:u", until_terminal=True)
+        pending = asyncio.create_task(stream.__anext__())
+        while not client._subscribers.get("a:u"):
+            await asyncio.sleep(0)
+        slot = client._subscribers["a:u"][0]
+        while slot.subscription_id != "sub-old":
+            await asyncio.sleep(0)
+        slot.subscription_id = "sub-new"
+        client._enqueue_subscriber_event(
+            slot,
+            BorrilEvent(
+                type="turn.completed",
+                instance_id="a:u",
+                turn_id="t1",
+                data={"event_seq": 1},
+            ),
+        )
+        event = await pending
+        self.assertEqual(event.type, "turn.completed")
+        await stream.aclose()
+        self.assertIn(
+            ("instance.unsubscribe", {"subscription_id": "sub-new"}),
+            calls,
+        )
+        self.assertNotIn(
+            ("instance.unsubscribe", {"subscription_id": "sub-old"}),
+            calls,
+        )
+
+    async def test_resubscribe_unsubscribes_watch_closed_in_flight(self) -> None:
+        client = BorrilClient()
+        client._writer = object()  # type: ignore[assignment]
+        watch = _WatchSlot(queue=asyncio.Queue())
+        client._watches["a:u"] = [watch]
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            calls.append((method, dict(params)))
+            if method == "instance.watch":
+                client._watches["a:u"].remove(watch)
+            return {"watch_id": "watch-new"}
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        await client._resubscribe()
+        self.assertEqual(
+            calls,
+            [
+                ("instance.watch", {"instance_id": "a:u"}),
+                ("instance.unsubscribe", {"subscription_id": "watch-new"}),
+            ],
+        )
+        self.assertIsNone(watch.watch_id)
+
+    async def test_dispatch_stream_unsubscribes_reconnected_subscription(
+        self,
+    ) -> None:
+        client = BorrilClient()
+        client._writer = object()  # type: ignore[assignment]
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            calls.append((method, dict(params)))
+            if method == "instance.dispatch":
+                return {"turn_id": "t1"}
+            return {"ok": True}
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        stream = client.dispatch_stream("a:u", "chat", {"message": "hi"})
+        pending = asyncio.create_task(stream.__anext__())
+        while not client._subscribers.get("a:u"):
+            await asyncio.sleep(0)
+        slot = client._subscribers["a:u"][0]
+        while slot.turn_id != "t1":
+            await asyncio.sleep(0)
+        slot.subscription_id = "sub-resubscribed"
+        client._enqueue_subscriber_event(
+            slot,
+            BorrilEvent(
+                type="turn.completed",
+                instance_id="a:u",
+                turn_id="t1",
+                data={"event_seq": 1},
+            ),
+        )
+        event = await pending
+        self.assertEqual(event.type, "turn.completed")
+        await stream.aclose()
+        self.assertIn(
+            ("instance.unsubscribe", {"subscription_id": "sub-resubscribed"}),
+            calls,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

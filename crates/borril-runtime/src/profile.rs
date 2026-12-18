@@ -166,7 +166,7 @@ impl LimitName {
 
     fn max_value(self) -> u64 {
         match self {
-            Self::SubagentDepth => 8,
+            Self::SubagentDepth => u64::from(MAX_SUBAGENT_DEPTH),
             Self::ConcurrentSubagents => u64::from(u32::MAX),
             Self::StepsPerTurn | Self::TurnModelCalls => u64::from(u32::MAX) - 1,
             Self::WrapUpSteps => 1_000,
@@ -228,6 +228,8 @@ impl LimitName {
         }
     }
 }
+
+pub(crate) const MAX_SUBAGENT_DEPTH: u8 = 8;
 
 const fn usd(dollars: u64) -> Limit<u64> {
     Limit::At(dollars * 1_000_000)
@@ -294,6 +296,13 @@ impl fmt::Display for LimitSource {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LimitOverrides {
     entries: Vec<(LimitName, Limit<u64>)>,
+}
+
+pub(crate) fn concurrent_subagents_limit(cap: usize) -> Limit<u64> {
+    let cap = u64::try_from(cap.max(1))
+        .unwrap_or(u64::MAX)
+        .min(u64::from(u32::MAX));
+    Limit::At(cap)
 }
 
 impl LimitOverrides {

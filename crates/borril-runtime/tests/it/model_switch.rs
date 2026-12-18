@@ -398,7 +398,8 @@ async fn subagents_keep_their_own_model_unless_the_host_switches_them() {
     assert_eq!(rt.model_status(&sub_id).await.unwrap().current.model, "h1");
     let switched = rt.switch_model(&sub_id, "h2", None).await.unwrap();
     assert!(switched.overridden);
-    assert!(switched.context.is_none());
+    assert!(switched.context.is_some());
+    assert!(switched.cold_prefix_tokens.is_some());
     assert_eq!(rt.model_status(&sub_id).await.unwrap().current.model, "h2");
     assert_eq!(rt.model_status(&id).await.unwrap().current.model, "small");
     session

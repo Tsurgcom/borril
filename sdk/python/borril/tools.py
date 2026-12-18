@@ -151,8 +151,12 @@ def python_type_to_json_schema(ann: Any) -> dict[str, Any]:
 
     if get_origin(ann) is Annotated:
         inner, description = _strip_annotated(ann)
-        schema = python_type_to_json_schema(inner)
-        return {**schema, "description": description} if description else schema
+        inner_schema = python_type_to_json_schema(inner)
+        return (
+            {**inner_schema, "description": description}
+            if description
+            else inner_schema
+        )
 
     inner, _is_opt = _unwrap_optional(ann)
     if inner is not ann:

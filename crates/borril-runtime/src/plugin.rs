@@ -109,11 +109,7 @@ enum PendingHandler {
 
 struct PendingTool {
     spec: ToolSpec,
-    permission: Permission,
-    speculative_safe: bool,
-    runs_in_plan_mode: bool,
-    sends_data: bool,
-    rule_subject: Option<borril_kernel::RuleSubject>,
+    attributes: crate::typed_tool::ToolAttributes,
     handler: PendingHandler,
 }
 
@@ -137,21 +133,18 @@ pub struct PluginRegistrar {
 }
 
 impl PluginRegistrar {
+    /// Reports a validation error that makes the runtime reject this plugin on registration.
+    pub fn error(&mut self, message: impl Into<String>) {
+        self.errors.push(message.into());
+    }
+
     /// Adds a typed tool, such as one built with [`tool_fn`](crate::tool_fn).
     pub fn tool<T: Tool>(&mut self, tool: T) -> &mut Self {
         let spec = tool_spec_of(&tool);
-        let permission = tool.permission();
-        let speculative_safe = tool.speculative_safe();
-        let runs_in_plan_mode = tool.runs_in_plan_mode();
-        let sends_data = tool.sends_data();
-        let rule_subject = tool.rule_subject();
+        let attributes = crate::typed_tool::ToolAttributes::of_tool(&tool);
         self.tools.push(PendingTool {
             spec,
-            permission,
-            speculative_safe,
-            runs_in_plan_mode,
-            sends_data,
-            rule_subject,
+            attributes,
             handler: PendingHandler::Typed(Box::new(move |rt: &BorrilRuntime| {
                 rt.typed_tool_handler(tool)
             })),
@@ -177,11 +170,10 @@ impl PluginRegistrar {
     ) -> &mut Self {
         self.tools.push(PendingTool {
             spec,
-            permission,
-            speculative_safe: false,
-            runs_in_plan_mode: false,
-            sends_data: false,
-            rule_subject: None,
+            attributes: crate::typed_tool::ToolAttributes {
+                permission,
+                ..Default::default()
+            },
             handler: PendingHandler::Ready(handler),
         });
         self
@@ -381,11 +373,7 @@ pub struct PluginInfo {
 
 pub(crate) struct LoadedTool {
     pub(crate) spec: ToolSpec,
-    pub(crate) permission: Permission,
-    pub(crate) speculative_safe: bool,
-    pub(crate) runs_in_plan_mode: bool,
-    pub(crate) sends_data: bool,
-    pub(crate) rule_subject: Option<borril_kernel::RuleSubject>,
+    pub(crate) attributes: crate::typed_tool::ToolAttributes,
     pub(crate) handler: Arc<dyn ToolHandler>,
 }
 
@@ -478,11 +466,7 @@ pub(crate) fn load_plugin(
                 PendingHandler::Typed(factory) => factory(rt),
             },
             spec: tool.spec,
-            permission: tool.permission,
-            speculative_safe: tool.speculative_safe,
-            runs_in_plan_mode: tool.runs_in_plan_mode,
-            sends_data: tool.sends_data,
-            rule_subject: tool.rule_subject,
+            attributes: tool.attributes,
         })
         .collect();
     let hooks: Option<Arc<dyn HookHandler>> = match registrar.hooks.len() {
@@ -535,14 +519,7 @@ pub(crate) fn load_plugin(
     })
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct PluginToolMeta {
-    pub(crate) permission: Permission,
-    pub(crate) speculative_safe: bool,
-    pub(crate) runs_in_plan_mode: bool,
-    pub(crate) sends_data: bool,
-    pub(crate) rule_subject: Option<borril_kernel::RuleSubject>,
-}
+pub(crate) type PluginToolMeta = crate::typed_tool::ToolAttributes;
 
 pub(crate) struct PluginExpansion {
     pub(crate) handlers: BTreeMap<String, Arc<dyn ToolHandler>>,
@@ -600,16 +577,9 @@ pub(crate) fn expand_plugins(
             expansion
                 .handlers
                 .insert(tname.clone(), tool.handler.clone());
-            expansion.meta.insert(
-                tname.clone(),
-                PluginToolMeta {
-                    permission: tool.permission,
-                    speculative_safe: tool.speculative_safe,
-                    runs_in_plan_mode: tool.runs_in_plan_mode,
-                    sends_data: tool.sends_data,
-                    rule_subject: tool.rule_subject.clone(),
-                },
-            );
+            expansion
+                .meta
+                .insert(tname.clone(), tool.attributes.clone());
         }
         for (skill, pinned) in plugin
             .skills

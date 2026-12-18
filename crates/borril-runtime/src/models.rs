@@ -49,8 +49,7 @@ pub struct ModelSwitch {
     pub current: ModelRef,
     /// Whether the session now runs on something other than its definition's model and effort.
     pub overridden: bool,
-    /// The context measured against the new model's window and compaction threshold. `None`
-    /// for a subagent, which is measured when it next runs.
+    /// The context measured against the new model's window and compaction threshold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
     /// Whether the history is above the new model's compaction threshold, so the next turn
@@ -315,6 +314,29 @@ impl RuntimeInner {
             }
         }
     }
+}
+
+pub(crate) fn checked_switch_context(
+    template: &TemplateSpec,
+    provider: &dyn ModelProvider,
+    model: &ModelRef,
+    tokens: u32,
+) -> Result<(borril_kernel::state::ContextUsage, bool), RuntimeError> {
+    let window = provider.capabilities(&model.model).max_context_tokens;
+    let budget = &template.budget_policy;
+    let context = borril_kernel::state::ContextUsage {
+        tokens,
+        compaction_threshold: budget.effective_compaction_threshold(Some(window)),
+        context_window: budget.effective_context_window(Some(window)),
+    };
+    if !budget.compaction_enabled && tokens > context.context_window {
+        return Err(RuntimeError::Validation(format!(
+            "the conversation holds about {tokens} tokens, more than the {} tokens {}/{} takes, and agent '{}' does not compact; pick a model with a larger context window",
+            context.context_window, model.provider, model.model, template.id
+        )));
+    }
+    let compacts = budget.compaction_enabled && tokens > context.compaction_threshold;
+    Ok((context, compacts))
 }
 
 impl BorrilRuntime {
@@ -735,27 +757,37 @@ impl BorrilRuntime {
         if let Some(record) = self.store().subagent(&instance_id.key).await?
             && record.template_id == instance_id.template_id
         {
+            let _lock = self.inner().acquire_instance_lock(instance_id).await;
+            self.inner().reject_if_deleting(instance_id)?;
             let previous = self.current_model(instance_id, spec).await?;
+            let tokens = self.subagent_context_tokens(instance_id).await?;
             if let Some(guard) = &guard
                 && !same_model(&previous, &choice)
             {
-                let tokens = self.subagent_context_tokens(instance_id).await?;
                 guard.check(&previous, &choice, tokens, &self.inner().pricing)?;
             }
+            let (context, compacts) =
+                checked_switch_context(spec, provider.as_ref(), &choice, tokens)?;
             self.store()
                 .set_instance_model(
                     instance_id,
                     None,
                     stored.as_ref(),
-                    crate::actor::now_epoch_ms(),
+                    crate::time::now_epoch_ms(),
                 )
                 .await?;
+            let model_changed = !same_model(&previous, &choice);
+            let cold_prefix_tokens = if model_changed { tokens } else { 0 };
             return Ok(ModelSwitch {
-                cold_prefix_tokens: None,
-                cold_prefix_cost_microdollars: None,
+                cold_prefix_tokens: Some(cold_prefix_tokens),
+                cold_prefix_cost_microdollars: cold_prefix_cost(
+                    &self.inner().pricing,
+                    &choice,
+                    cold_prefix_tokens,
+                ),
                 overridden: stored.is_some(),
-                context: None,
-                compacts_before_next_turn: false,
+                context: Some(context),
+                compacts_before_next_turn: compacts,
                 previous,
                 current: choice,
             });

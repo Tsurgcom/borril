@@ -1,3 +1,4 @@
+use crate::filetools::{lexical, real_path};
 use borril_runtime::ToolError;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -17,49 +18,12 @@ pub(crate) struct Resolved {
 }
 
 pub(crate) fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-}
-
-pub(crate) fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::from("/");
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(part) => out.push(part),
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-        }
-    }
-    out
+    borril_runtime::paths::home_dir(|name| std::env::var(name).ok())
 }
 
 pub(crate) fn canonical_root(root: &Path) -> PathBuf {
     let absolute = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
     std::fs::canonicalize(&absolute).unwrap_or_else(|_| lexical(&absolute))
-}
-
-fn real_path(path: &Path) -> PathBuf {
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    let mut current = path.to_path_buf();
-    loop {
-        if let Ok(found) = std::fs::canonicalize(&current) {
-            let mut out = found;
-            for part in rest.iter().rev() {
-                out.push(part);
-            }
-            return out;
-        }
-        match (current.file_name(), current.parent()) {
-            (Some(name), Some(parent)) => {
-                rest.push(name.to_os_string());
-                current = parent.to_path_buf();
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
 }
 
 impl Project {
