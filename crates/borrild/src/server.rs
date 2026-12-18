@@ -886,54 +886,48 @@ pub async fn serve_connection_as<R, W>(
         })
     };
 
-    loop {
-        let permit = tokio::select! {
-            biased;
-            () = conn_shutdown.cancelled() => break,
-            p = req_sem.clone().acquire_owned() => match p {
-                Ok(p) => p,
-                Err(_) => break,
-            }
-        };
-
-        let frame_res = tokio::select! {
-            biased;
-            () = conn_shutdown.cancelled() => break,
-            res = read_frame_with_timeout(&mut reader, body_timeout) => res,
-        };
-
-        match frame_res {
-            Ok(WireFrame::Response { id, result }) => {
-                drop(permit);
-                state.hub.complete_callback(conn_id, &id, result);
-            }
-            Ok(WireFrame::Notification { method, params }) => {
-                drop(permit);
-                handle_notification(&state, conn_id, &method, params);
-            }
-            Ok(WireFrame::Request { id, method, params }) => {
+    let (request_tx, mut request_rx) = mpsc::channel::<(Value, String, Value)>(max_inflight);
+    let dispatcher = {
+        let st = state.clone();
+        let reply_tx = reliable_tx.clone();
+        let shutdown = conn_shutdown.clone();
+        let fwd_peer_closed = peer_closed.clone();
+        let sess = session.clone();
+        let tasks = req_tasks.clone();
+        let sem = req_sem.clone();
+        tokio::spawn(async move {
+            while let Some((id, method, params)) = request_rx.recv().await {
                 if method == crate::methods::method_spec_by_id(Method::HostHello).name {
-                    let (res, _) = handle_request(&state, &session, &method, params).await;
+                    let (res, _) = handle_request(&st, &sess, &method, params).await;
                     let frame = match res {
                         Ok(val) => WireFrame::ok_response(id, val),
                         Err(err) => WireFrame::err_response(id, err),
                     };
-                    let _ = reliable_tx.send(SequencedFrame { seq: 0, frame }).await;
-                    drop(permit);
-                } else if session.ordered_requests.load(Ordering::Acquire)
+                    let _ = reply_tx.send(SequencedFrame { seq: 0, frame }).await;
+                    continue;
+                }
+                let permit = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    p = sem.clone().acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                };
+                if sess.ordered_requests.load(Ordering::Acquire)
                     && !crate::methods::is_unordered_wait(&method)
-                    && !dispatch_runs_command(&state, &method, &params).await
+                    && !dispatch_runs_command(&st, &method, &params).await
                 {
                     if ordered_tx.send((id, method, params, permit)).await.is_err() {
                         break;
                     }
                 } else {
-                    let st = state.clone();
-                    let reply_tx = reliable_tx.clone();
-                    let fwd_shutdown = conn_shutdown.clone();
-                    let fwd_peer_closed = peer_closed.clone();
-                    let sess = session.clone();
-                    req_tasks.spawn(async move {
+                    let st = st.clone();
+                    let reply_tx = reply_tx.clone();
+                    let fwd_shutdown = shutdown.clone();
+                    let fwd_peer_closed = fwd_peer_closed.clone();
+                    let sess = sess.clone();
+                    tasks.spawn(async move {
                         let _permit = permit;
                         let (res, post_fwd) = handle_request(&st, &sess, &method, params).await;
                         let frame = match res {
@@ -948,8 +942,43 @@ pub async fn serve_connection_as<R, W>(
                     });
                 }
             }
+        })
+    };
+
+    loop {
+        let frame_res = tokio::select! {
+            biased;
+            () = conn_shutdown.cancelled() => break,
+            res = read_frame_with_timeout(&mut reader, body_timeout) => res,
+        };
+
+        match frame_res {
+            Ok(WireFrame::Response { id, result }) => {
+                state.hub.complete_callback(conn_id, &id, result);
+            }
+            Ok(WireFrame::Notification { method, params }) => {
+                handle_notification(&state, conn_id, &method, params);
+            }
+            Ok(WireFrame::Request { id, method, params }) => {
+                match request_tx.try_send((id, method, params)) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full((id, _, _))) => {
+                        let _ = reliable_tx
+                            .send(SequencedFrame {
+                                seq: 0,
+                                frame: WireFrame::err_response(
+                                    id,
+                                    RpcError::internal(format!(
+                                        "too many requests waiting on this connection (limit {max_inflight} in flight plus {max_inflight} queued)"
+                                    )),
+                                ),
+                            })
+                            .await;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                }
+            }
             Err(WireError::Json(e)) => {
-                drop(permit);
                 let _ = reliable_tx
                     .send(SequencedFrame {
                         seq: 0,
@@ -961,7 +990,6 @@ pub async fn serve_connection_as<R, W>(
                     .await;
             }
             Err(WireError::InvalidEnvelope(msg)) => {
-                drop(permit);
                 let _ = reliable_tx
                     .send(SequencedFrame {
                         seq: 0,
@@ -969,17 +997,15 @@ pub async fn serve_connection_as<R, W>(
                     })
                     .await;
             }
-            Err(WireError::Eof) | Err(_) => {
-                drop(permit);
-                break;
-            }
+            Err(WireError::Eof) | Err(_) => break,
         }
     }
 
     peer_closed.cancel();
     state.remove_subscriptions_for_conn(conn_id).await;
 
-    drop(ordered_tx);
+    drop(request_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), dispatcher).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), ordered_worker).await;
 
     req_tasks.close();
