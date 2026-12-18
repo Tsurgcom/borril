@@ -13,11 +13,16 @@ export const Route = createFileRoute("/og/docs/$")({
         const page = source.getPage(slugs);
         if (!page) return new Response(undefined, { status: 404 });
 
-        return generateOGImage({
+        const image = generateOGImage({
           title: page.data.title,
           description: page.data.description,
           site: `${appName} ${appVersion}`,
         });
+        image.headers.set(
+          "Cache-Control",
+          "public, max-age=86400, s-maxage=31536000",
+        );
+        return image;
       },
     },
   },

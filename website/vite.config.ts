@@ -9,15 +9,7 @@ export default defineConfig({
   server: {
     port: 3000,
   },
-  plugins: [
-    fumadocsMdx(),
-    tailwindcss(),
-    tanstackStart(),
-    react(),
-    nitro({
-      preset: "vercel",
-    }),
-  ],
+  plugins: [fumadocsMdx(), tailwindcss(), tanstackStart(), react(), nitro()],
   resolve: {
     tsconfigPaths: true,
     alias: {

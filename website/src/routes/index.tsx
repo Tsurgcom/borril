@@ -15,23 +15,22 @@ import {
   appVersion,
   githubUrl,
   siteDescription,
+  siteTitle,
   siteUrl,
 } from "@/lib/shared";
-
-const homeTitle = `${appName}: durable agents for your product`;
 
 export const Route = createFileRoute("/")({
   head: () => ({
     meta: [
-      { title: homeTitle },
+      { title: siteTitle },
       { name: "description", content: siteDescription },
-      { property: "og:title", content: homeTitle },
+      { property: "og:title", content: siteTitle },
       { property: "og:description", content: siteDescription },
       { property: "og:url", content: siteUrl },
       { property: "og:site_name", content: appName },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
-      { name: "twitter:title", content: homeTitle },
+      { name: "twitter:title", content: siteTitle },
       { name: "twitter:description", content: siteDescription },
     ],
   }),
@@ -104,6 +103,7 @@ const footerLinks = [
 const heading = `font-display text-[clamp(2.625rem,4vw,3.75rem)] leading-[0.95] text-balance`;
 const row =
   "grid items-start gap-8 py-16 md:py-28 lg:grid-cols-[4fr_5fr] lg:gap-20";
+const footerLink = "hover:text-fd-primary hover:underline underline-offset-4";
 const action =
   "font-medium text-fd-primary underline underline-offset-4 decoration-fd-primary/40 hover:decoration-current";
 
@@ -127,7 +127,7 @@ function DocLink({
   );
 }
 
-export function HomePage() {
+function HomePage() {
   return (
     <HomeLayout {...baseOptions()}>
       <div className="text-lg tabular-nums">
@@ -324,12 +324,15 @@ borril agents list release.py`}
                 <ul className="space-y-2 text-base">
                   {links.map(([name, href]) => (
                     <li key={href}>
-                      <a
-                        href={href}
-                        className="hover:text-fd-primary hover:underline underline-offset-4"
-                      >
-                        {name}
-                      </a>
+                      {href.startsWith("/docs") ? (
+                        <DocLink to={href} className={footerLink}>
+                          {name}
+                        </DocLink>
+                      ) : (
+                        <a href={href} className={footerLink}>
+                          {name}
+                        </a>
+                      )}
                     </li>
                   ))}
                 </ul>
