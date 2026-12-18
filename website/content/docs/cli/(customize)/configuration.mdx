@@ -38,7 +38,7 @@ tools = { search_issues = "read", create_issue = "ask" }
 | Table | What it sets |
 | --- | --- |
 | `[agent]` | The coding agent's model, mode, sandbox, secret files and hooks. Every key is listed under [borril agent settings](/docs/cli/coding-agent#settings). |
-| `[development.permissions]`, `[production.permissions]` | Permission rules for each profile. The CLI runs in `development` unless `BORRIL_PROFILE` or `profile` says otherwise. |
+| `[permissions]`, `[development.permissions]`, `[production.permissions]` | Permission rules for every profile, then for each profile. The CLI runs in `development` unless `BORRIL_PROFILE` or `profile` says otherwise. |
 | `[development.limits]`, `[production.limits]` | Spend and step limits. |
 | `[mcp.NAME]` | MCP servers. `borril agent` enables every server listed here, and stops when one that is `required` (the default) can't start, for example because a `${VAR}` it uses is unset. |
 | `models_files`, `[catalog]` | Extra models and providers, such as a local server. |

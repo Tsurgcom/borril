@@ -526,7 +526,7 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
     runtime.set_exclusive_store(!matches!(db, StoreLocation::Postgres(_)));
     runtime.set_limits(prepared.limits.clone());
     if let Some(file) = &prepared.config_file {
-        runtime.set_developer_permission_rules(file.permission_rules(prepared.profile).to_vec());
+        runtime.set_developer_permission_rules(file.permission_rules(prepared.profile));
     }
     runtime.set_allow_all_confirmed(confirm_allow_all);
     let env_providers = register_providers(&runtime, &catalog, &builtin_provider_ids).await;

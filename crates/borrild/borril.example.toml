@@ -74,7 +74,13 @@ wrap_up_steps = 3
 wrap_up_notice_amounts = false
 switch_confirm_context_tokens = 100000
 
-# Permission rules for the profile, tried in order after a conversation's own rules.
+# Permission rules for every profile, tried before the active profile's own rules. A
+# project's .borril/borril.toml uses the same [permissions] spelling.
+# [permissions]
+# rules = ["read(~/.ssh/**)=deny"]
+
+# Permission rules for the profile, tried in order after a conversation's own rules and the
+# shared [permissions] rules.
 # A rule is TOOL or TOOL(PATTERN), optionally followed by =allow (the default), =ask or =deny.
 # A deny rule wins wherever it is; otherwise the first rule that matches a call decides it.
 # PATTERN matches the argument the tool declares: a path (`*` stays within a directory, `**`

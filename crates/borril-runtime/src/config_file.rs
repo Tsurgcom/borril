@@ -16,8 +16,9 @@ pub const CONFIG_ENV: &str = "BORRIL_CONFIG";
 /// The environment variable naming the profile.
 pub const PROFILE_ENV: &str = "BORRIL_PROFILE";
 
-const TOP_LEVEL_KEYS: [&str; 9] = [
+const TOP_LEVEL_KEYS: [&str; 10] = [
     "profile",
+    "permissions",
     "mcp",
     "models_file",
     "models_files",
@@ -72,6 +73,9 @@ pub struct ConfigFile {
     pub development: LimitOverrides,
     /// Limits for the `production` profile.
     pub production: LimitOverrides,
+    /// Permission rules from the top-level `[permissions]` table, for both profiles. They are
+    /// tried before the profile's own rules.
+    pub permissions: Vec<PermissionRule>,
     /// Permission rules for the `development` profile, in the order they are tried.
     pub development_permissions: Vec<PermissionRule>,
     /// Permission rules for the `production` profile, in the order they are tried.
@@ -289,6 +293,7 @@ impl ConfigFile {
                         out.production_mcp,
                     ) = parse_section(key, val).map_err(invalid)?;
                 }
+                "permissions" => out.permissions = parse_permissions(None, val).map_err(invalid)?,
                 "mcp" => out.mcp = parse_mcp("mcp", val).map_err(invalid)?,
                 "daemon" => {
                     out.daemon = val
@@ -321,12 +326,14 @@ impl ConfigFile {
         }
     }
 
-    /// Returns the permission rules the file sets for `profile`, in the order they are tried.
-    pub fn permission_rules(&self, profile: Profile) -> &[PermissionRule] {
-        match profile {
+    /// Returns the permission rules the file sets for `profile`, in the order they are tried:
+    /// the top-level `[permissions]` rules, then the profile's own.
+    pub fn permission_rules(&self, profile: Profile) -> Vec<PermissionRule> {
+        let own = match profile {
             Profile::Development => &self.development_permissions,
             Profile::Production => &self.production_permissions,
-        }
+        };
+        self.permissions.iter().chain(own).cloned().collect()
     }
 
     /// Returns the MCP servers for `profile`: the shared `[mcp]` servers, with those the
@@ -401,7 +408,7 @@ fn parse_section(section: &str, val: &Value) -> Result<Section, String> {
     let mut mcp = Vec::new();
     for (key, val) in table {
         if key == "permissions" {
-            rules = parse_permissions(section, val)?;
+            rules = parse_permissions(Some(section), val)?;
             continue;
         }
         if key == "mcp" {
@@ -556,30 +563,28 @@ const MCP_KEYS: [&str; 10] = [
     "timeout_secs",
 ];
 
-fn parse_permissions(section: &str, val: &Value) -> Result<Vec<PermissionRule>, String> {
+fn parse_permissions(section: Option<&str>, val: &Value) -> Result<Vec<PermissionRule>, String> {
+    let name = section.map_or_else(|| "permissions".to_string(), |s| format!("{s}.permissions"));
+    let spelling = "rules = [\"bash(git status*)\"] under [permissions], or under \
+                    [development.permissions] or [production.permissions] for one profile";
     let table = val
         .as_object()
-        .ok_or_else(|| format!("[{section}.permissions] must be a table"))?;
+        .ok_or_else(|| format!("[{name}] must be a table, such as {spelling}"))?;
     let mut rules = Vec::new();
     for (key, val) in table {
         if key != "rules" {
             return Err(format!(
-                "unknown key '{section}.permissions.{key}'; expected 'rules'"
+                "unknown key '{name}.{key}'; [{name}] takes only 'rules', such as {spelling}"
             ));
         }
         let items = val.as_array().ok_or_else(|| {
-            format!(
-                "{section}.permissions.rules must be a list of rules such as \"bash(git status*)\""
-            )
+            format!("{name}.rules must be a list of rules such as \"bash(git status*)\"")
         })?;
         for item in items {
             let text = item
                 .as_str()
-                .ok_or_else(|| format!("{section}.permissions.rules must be a list of strings"))?;
-            rules.push(
-                text.parse()
-                    .map_err(|e| format!("{section}.permissions.rules: {e}"))?,
-            );
+                .ok_or_else(|| format!("{name}.rules must be a list of strings"))?;
+            rules.push(text.parse().map_err(|e| format!("{name}.rules: {e}"))?);
         }
     }
     Ok(rules)
@@ -799,6 +804,45 @@ mode = "accept-edits"
         assert_eq!(cfg.daemon["log_format"], "json");
         assert_eq!(cfg.agent["mode"], "accept-edits");
         assert!(parse("agent = 1").is_err());
+    }
+
+    #[test]
+    fn top_level_permission_rules_apply_to_every_profile_before_the_profiles_own() {
+        let cfg = parse(
+            r#"
+[permissions]
+rules = ["bash(rm *)=deny", "bash(git status*)"]
+
+[production.permissions]
+rules = ["bash(cargo test*)"]
+"#,
+        )
+        .unwrap();
+        let texts = |profile| {
+            cfg.permission_rules(profile)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            texts(Profile::Development),
+            ["bash(rm *)=deny", "bash(git status*)=allow"]
+        );
+        assert_eq!(
+            texts(Profile::Production),
+            [
+                "bash(rm *)=deny",
+                "bash(git status*)=allow",
+                "bash(cargo test*)=allow"
+            ]
+        );
+        let err = parse("[permissions]\nallow = []").unwrap_err().to_string();
+        assert!(err.contains("'permissions.allow'"), "{err}");
+        assert!(err.contains("[development.permissions]"), "{err}");
+        let err = parse("[permissions]\nrules = \"bash\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("permissions.rules must be a list"), "{err}");
     }
 
     #[test]

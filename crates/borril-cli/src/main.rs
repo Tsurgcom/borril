@@ -560,7 +560,7 @@ async fn register_coding(
     rt.set_template_permission_mode(borril_agent::AGENT_ID, coding.config.mode.permission_mode())
         .map_err(|e| e.to_string())?;
     let user = file
-        .map(|f| f.permission_rules(profile).to_vec())
+        .map(|f| f.permission_rules(profile))
         .unwrap_or_default();
     rt.set_developer_permission_rules(rules_with_project(
         &coding.extensions.project,
