@@ -233,6 +233,12 @@ pub enum KernelEvent {
         response: ModelResponse,
         now_ms: u64,
     },
+    OnYieldContinue {
+        request_id: u64,
+        response: ModelResponse,
+        message: String,
+        now_ms: u64,
+    },
     ModelFailed {
         request_id: u64,
         error: ModelError,

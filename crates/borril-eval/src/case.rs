@@ -1,8 +1,31 @@
+use borril_kernel::TurnOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 
-pub const VALID_OUTCOME_KINDS: &[&str] = &["completed", "suspended", "gate_failed", "failed"];
+pub(crate) const OUTCOME_KIND_COMPLETED: &str = "completed";
+pub(crate) const OUTCOME_KIND_BUDGET_EXHAUSTED: &str = "budget_exhausted";
+pub(crate) const OUTCOME_KIND_SUSPENDED: &str = "suspended";
+pub(crate) const OUTCOME_KIND_GATE_FAILED: &str = "gate_failed";
+pub(crate) const OUTCOME_KIND_FAILED: &str = "failed";
+
+pub const VALID_OUTCOME_KINDS: &[&str] = &[
+    OUTCOME_KIND_COMPLETED,
+    OUTCOME_KIND_BUDGET_EXHAUSTED,
+    OUTCOME_KIND_SUSPENDED,
+    OUTCOME_KIND_GATE_FAILED,
+    OUTCOME_KIND_FAILED,
+];
+
+pub(crate) fn outcome_kind(outcome: &TurnOutcome) -> &'static str {
+    match outcome {
+        TurnOutcome::Completed { .. } => OUTCOME_KIND_COMPLETED,
+        TurnOutcome::BudgetExhausted { .. } => OUTCOME_KIND_BUDGET_EXHAUSTED,
+        TurnOutcome::Suspended { .. } => OUTCOME_KIND_SUSPENDED,
+        TurnOutcome::GateFailed { .. } => OUTCOME_KIND_GATE_FAILED,
+        TurnOutcome::Failed { .. } => OUTCOME_KIND_FAILED,
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

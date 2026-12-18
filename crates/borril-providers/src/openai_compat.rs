@@ -1,11 +1,12 @@
 use crate::catalog::{ModelCatalog, ModelInfo, ProviderInfo};
 use crate::http_common::{
-    HttpTransportConfig, MAX_IMAGE_BYTES, PreparedImage, SseDialectHandler, StreamControl,
-    build_auth_header_value, classify_http_error, classify_stream_error, drive_sse_stream,
-    format_value_text, insert_header_pairs, parse_tool_arguments, prepare_image_block,
-    prepare_strict_json_schema, read_error_body, redact_headers, redact_secret,
+    HttpTransportConfig, MAX_IMAGE_BYTES, OpenAiUsageFields, PreparedImage, RedactedBodyKeys,
+    RedactedHeaders, RedactedOptionalSecret, SseDialectHandler, StreamControl,
+    build_auth_header_value, build_http_client_or_default, build_sse_headers,
+    classify_stream_error, drive_sse_stream, endpoint_url, format_value_text, parse_tool_arguments,
+    prepare_image_block, prepare_strict_json_schema, prompt_cache_key_for_retention,
     render_compaction_summary, render_fragment_text, render_layer1_system, render_layer2_epoch,
-    send_post_json, try_build_http_client,
+    send_post_json_checked,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -17,12 +18,11 @@ use borril_kernel::{
     FragmentRole, ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole,
     ReasoningBlock, ReasoningEffort, StopReason, TokenUsage,
 };
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::AUTHORIZATION;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct OpenAiCompatConfig {
@@ -44,26 +44,18 @@ pub struct OpenAiCompatConfig {
 
 impl fmt::Debug for OpenAiCompatConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let key_dbg = self
-            .api_key
-            .as_deref()
-            .map(redact_secret)
-            .unwrap_or("<none>");
         f.debug_struct("OpenAiCompatConfig")
             .field("id", &self.id)
             .field("base_url", &self.base_url)
-            .field("api_key", &key_dbg)
+            .field("api_key", &RedactedOptionalSecret(self.api_key.as_deref()))
             .field("cache_mode", &self.cache_mode)
             .field("send_prompt_cache_key", &self.send_prompt_cache_key)
             .field("local_cache_prompt", &self.local_cache_prompt)
             .field("send_stream_options_usage", &self.send_stream_options_usage)
             .field("use_max_completion_tokens", &self.use_max_completion_tokens)
             .field("max_tokens", &self.max_tokens)
-            .field("extra_headers", &redact_headers(&self.extra_headers))
-            .field(
-                "extra_body_keys",
-                &self.extra_body.keys().collect::<Vec<_>>(),
-            )
+            .field("extra_headers", &RedactedHeaders(&self.extra_headers))
+            .field("extra_body_keys", &RedactedBodyKeys(&self.extra_body))
             .field("transport", &self.transport)
             .field("replay_reasoning_content", &self.replay_reasoning_content)
             .field("replay_reasoning_details", &self.replay_reasoning_details)
@@ -221,8 +213,7 @@ impl OpenAiCompatProvider {
     }
 
     pub fn with_catalog(config: OpenAiCompatConfig, catalog: ModelCatalog) -> Self {
-        let client =
-            try_build_http_client(&config.transport).unwrap_or_else(|_| reqwest::Client::new());
+        let client = build_http_client_or_default(&config.transport);
         Self {
             config,
             client,
@@ -341,28 +332,22 @@ impl ProviderSession for OpenAiCompatSession {
         let url = if base.ends_with("/chat/completions") {
             base.to_string()
         } else {
-            format!("{base}/chat/completions")
+            endpoint_url(base, "/chat/completions")
         };
 
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        let mut provider_headers = Vec::new();
         if let Some(ref key) = self.config.api_key
             && let Some(v) = build_auth_header_value(key, "Bearer ")?
         {
-            headers.insert(AUTHORIZATION, v);
+            provider_headers.push((AUTHORIZATION, v));
         }
-        insert_header_pairs(&mut headers, &self.config.extra_headers);
-        insert_header_pairs(&mut headers, &overrides.extra_headers);
+        let headers = build_sse_headers(
+            &provider_headers,
+            &self.config.extra_headers,
+            &overrides.extra_headers,
+        );
 
-        let resp = send_post_json(&self.client, &url, &headers, &body, &cancel).await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let resp_headers = resp.headers().clone();
-            let err_body = read_error_body(resp, &cancel).await?;
-            return Err(classify_http_error(status, &resp_headers, &err_body));
-        }
+        let resp = send_post_json_checked(&self.client, &url, &headers, &body, &cancel).await?;
 
         Ok(drive_sse_stream(
             resp,
@@ -499,27 +484,15 @@ pub fn build_openai_compat_request_body_with_model(
     if let Some(effort) = effective_effort
         && (!model_info.known || model_info.capabilities.reasoning)
     {
-        let effort_str = match effort {
-            ReasoningEffort::None => crate::http_common::lowest_reasoning_effort(
-                &model_info.capabilities.reasoning_efforts,
-            ),
-            ReasoningEffort::Low => "low",
-            ReasoningEffort::Medium | ReasoningEffort::Adaptive => "medium",
-            ReasoningEffort::High | ReasoningEffort::Max => "high",
-        };
+        let effort_str =
+            compat_reasoning_effort(effort, &model_info.capabilities.reasoning_efforts);
         body.insert("reasoning_effort".into(), json!(effort_str));
     }
 
-    if config.send_prompt_cache_key {
-        let cache_key = match session_cfg.cache_retention {
-            CacheRetention::None => Some(format!("ephemeral_{}", Uuid::new_v4().simple())),
-            CacheRetention::Standard | CacheRetention::Extended => {
-                session_cfg.prompt_cache_key.clone()
-            }
-        };
-        if let Some(key) = cache_key {
-            body.insert("prompt_cache_key".into(), json!(key));
-        }
+    if config.send_prompt_cache_key
+        && let Some(key) = prompt_cache_key_for_retention(session_cfg)
+    {
+        body.insert("prompt_cache_key".into(), json!(key));
     }
 
     if config.local_cache_prompt {
@@ -532,6 +505,15 @@ pub fn build_openai_compat_request_body_with_model(
     }
 
     Value::Object(body)
+}
+
+fn compat_reasoning_effort(effort: ReasoningEffort, supported: &[String]) -> &'static str {
+    match effort {
+        ReasoningEffort::None => crate::http_common::lowest_reasoning_effort(supported),
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium | ReasoningEffort::Adaptive => "medium",
+        ReasoningEffort::High | ReasoningEffort::Max => "high",
+    }
 }
 
 fn compat_fragment_role(role: FragmentRole) -> &'static str {
@@ -976,24 +958,18 @@ impl SseDialectHandler for OpenAiCompatStreamHandler {
         }
 
         if let Some(u) = json_val.get("usage").filter(|v| v.is_object()) {
-            if let Some(v) = u.get("prompt_tokens").and_then(Value::as_u64) {
-                self.usage.input_tokens = v as u32;
+            let fields = OpenAiUsageFields::from_chat_usage(u);
+            if let Some(v) = fields.input_tokens {
+                self.usage.input_tokens = v;
             }
-            if let Some(v) = u.get("completion_tokens").and_then(Value::as_u64) {
-                self.usage.output_tokens = v as u32;
+            if let Some(v) = fields.output_tokens {
+                self.usage.output_tokens = v;
             }
-            if let Some(v) = u
-                .pointer("/prompt_tokens_details/cached_tokens")
-                .or_else(|| u.get("prompt_cache_hit_tokens"))
-                .and_then(Value::as_u64)
-            {
-                self.usage.cached_read_tokens = v as u32;
+            if let Some(v) = fields.cached_read_tokens {
+                self.usage.cached_read_tokens = v;
             }
-            if let Some(v) = u
-                .pointer("/completion_tokens_details/reasoning_tokens")
-                .and_then(Value::as_u64)
-            {
-                self.usage.reasoning_tokens = v as u32;
+            if let Some(v) = fields.reasoning_tokens {
+                self.usage.reasoning_tokens = v;
             }
             out.push(ProviderEvent::Usage(self.usage));
         }

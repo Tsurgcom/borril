@@ -12,6 +12,7 @@ wasm = ["dep:wasmi", "dep:tokio-util"]
 [dependencies]
 async-trait.workspace = true
 borril-kernel = { path = "../borril-kernel", version = "0.2.0" }
+borril-plugin-guest = { path = "../borril-plugin-guest", version = "0.2.0" }
 borril-runtime = { path = "../borril-runtime", version = "0.2.0" }
 borril-providers = { path = "../borril-providers", version = "0.2.0" }
 cap-std = "4.0"
@@ -35,8 +36,7 @@ wasmi = { version = "2.0.6", optional = true, default-features = false, features
 
 [dev-dependencies]
 borril-eval = { path = "../borril-eval" }
-borril-plugin-guest = { path = "../borril-plugin-guest" }
 futures.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-uuid.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 wat = "1.264"

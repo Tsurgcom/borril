@@ -1,12 +1,12 @@
 //! The `web_search` tool: the provider's own search tool when the model has one, otherwise a
 //! search backend the host registers.
 
-use crate::actor::now_epoch_ms;
 use crate::context::ActorContext;
 use crate::models::same_model;
 use crate::runtime::RuntimeInner;
 use crate::spend_gate::{Gated, SpendGate};
-use crate::store::TraceRecord;
+use crate::store::{TRACE_WEB_SEARCH_CALL, TraceRecord};
+use crate::time::now_epoch_ms;
 use crate::tools::ToolHandler;
 use async_trait::async_trait;
 use borril_kernel::{
@@ -19,10 +19,8 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-/// The name of the built-in web search tool. List it among a template's tools to offer it.
-pub const WEB_SEARCH_TOOL: &str = "web_search";
+pub use crate::builtins::WEB_SEARCH_TOOL;
 
-pub(crate) const WEB_SEARCH_TRACE: &str = "web_search_call";
 const NATIVE_MAX_OUTPUT_TOKENS: u32 = 1_500;
 const NATIVE_INPUT_ESTIMATE: u32 = 24_000;
 const NATIVE_SEARCH_MICRODOLLARS: u64 = 10_000;
@@ -314,7 +312,7 @@ impl ToolHandler for WebSearchHandler {
                     turn_id: ctx.turn_id.clone(),
                     root_turn_id: ctx.root_turn_id.clone(),
                     step_index: 0,
-                    event_type: WEB_SEARCH_TRACE.into(),
+                    event_type: TRACE_WEB_SEARCH_CALL.into(),
                     provider: Some(model.provider.clone()),
                     model: Some(model.model.clone()),
                     tokens_in: found.usage.input_tokens,

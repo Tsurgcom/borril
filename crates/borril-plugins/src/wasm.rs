@@ -1,13 +1,13 @@
 use async_trait::async_trait;
 use borril_kernel::{ConcurrencyClass, Permission, ToolExecutionOutcome, ToolSpec, TrustLevel};
 use borril_runtime::{ActorContext, Plugin, PluginRegistrar, ToolHandler};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use wasmi::errors::LimiterError;
@@ -17,22 +17,25 @@ use wasmi::{
     TypedResumableCall, ValType, WasmParams, WasmResults,
 };
 
+pub use borril_plugin_guest::{
+    ABI_VERSION, EFFECT_MUTATING, EFFECT_READ_ONLY, EXPORT_ABI_VERSION, EXPORT_ALLOC, EXPORT_CALL,
+    EXPORT_FREE, EXPORT_MANIFEST, EXPORT_MEMORY, EXPORT_PANIC_MESSAGE, IMPORT_LOG, IMPORT_MODULE,
+    IMPORT_NOW_MS, MANIFEST_DESCRIPTION, MANIFEST_INSTRUCTIONS, MANIFEST_NAME, MANIFEST_TOOLS,
+    MANIFEST_VERSION, MAX_MODULE_BYTES, MAX_PANIC_BYTES, START_EXPORT, TOOL_DESCRIPTION,
+    TOOL_EFFECT, TOOL_NAME, TOOL_PARAMETERS,
+};
+
 /// The newest plugin ABI version this loader implements.
 ///
 /// A module reports its version from the `borril_abi_version` export. Versions 1 and 2 are
 /// accepted; version 2 adds the `borril_log` and `borril_now_ms` imports and the optional
 /// `borril_panic_message` export. Other versions are rejected when the module loads.
-pub const WASM_ABI_VERSION: i32 = 2;
+pub const WASM_ABI_VERSION: i32 = ABI_VERSION;
 
 const OLDEST_ABI_VERSION: i32 = 1;
-const MAX_MODULE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const FUEL_SLICE: u64 = 2_000_000;
 const MAX_TABLE_ELEMENTS: usize = 100_000;
-const IMPORT_MODULE: &str = "borril";
-const START_EXPORT: &str = "borril:start";
-const PANIC_EXPORT: &str = "borril_panic_message";
-const MAX_PANIC_BYTES: usize = 4096;
 const PANIC_FUEL: u64 = 1_000_000;
 const MAX_LOG_LINE_BYTES: usize = 1024;
 const MAX_LOG_LINES_PER_CALL: u32 = 100;
@@ -209,29 +212,18 @@ pub struct WasmManifest {
     pub tools: Vec<WasmToolInfo>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawManifest {
     name: String,
-    #[serde(default)]
     version: String,
-    #[serde(default)]
     description: String,
-    #[serde(default)]
     instructions: Option<String>,
-    #[serde(default)]
     tools: Vec<RawTool>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawTool {
     name: String,
-    #[serde(default)]
     description: String,
-    #[serde(default)]
     parameters: Option<Value>,
-    #[serde(default)]
     effect: Option<String>,
 }
 
@@ -701,7 +693,7 @@ fn host_linker(engine: &Engine) -> Result<Linker<CallState>, WasmPluginError> {
     linker
         .func_wrap(
             IMPORT_MODULE,
-            "borril_log",
+            IMPORT_LOG,
             |mut caller: Caller<'_, CallState>, level: i32, ptr: i32, len: i32| {
                 let (ptr, len) = (ptr as u32 as usize, len as u32 as usize);
                 let mut bytes = vec![0; len.min(MAX_LOG_LINE_BYTES)];
@@ -715,12 +707,8 @@ fn host_linker(engine: &Engine) -> Result<Linker<CallState>, WasmPluginError> {
         )
         .map_err(define)?;
     linker
-        .func_wrap(IMPORT_MODULE, "borril_now_ms", || -> i64 {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |elapsed| {
-                    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-                })
+        .func_wrap(IMPORT_MODULE, IMPORT_NOW_MS, || -> i64 {
+            i64::try_from(borril_runtime::time::now_epoch_ms()).unwrap_or(i64::MAX)
         })
         .map_err(define)?;
     Ok(linker)
@@ -887,7 +875,7 @@ impl Call {
         }
         let func = self
             .instance
-            .get_typed_func::<(), i64>(&self.store, PANIC_EXPORT)
+            .get_typed_func::<(), i64>(&self.store, EXPORT_PANIC_MESSAGE)
             .ok()?;
         self.store.set_fuel(PANIC_FUEL).ok()?;
         let packed = func.call(&mut self.store, ()).ok()?;
@@ -917,12 +905,12 @@ impl Call {
     }
 
     fn abi_version(&mut self) -> Result<i32, CallError> {
-        let func = self.func::<(), i32>("borril_abi_version")?;
+        let func = self.func::<(), i32>(EXPORT_ABI_VERSION)?;
         self.run(func, ())
     }
 
     fn manifest(&mut self, max_bytes: usize) -> Result<Vec<u8>, CallError> {
-        let func = self.func::<(), i64>("borril_manifest")?;
+        let func = self.func::<(), i64>(EXPORT_MANIFEST)?;
         let packed = self.run(func, ())?;
         self.read_result(packed, max_bytes)
     }
@@ -930,7 +918,7 @@ impl Call {
     fn call(&mut self, tool: &str, args: &[u8], max_bytes: usize) -> Result<Vec<u8>, CallError> {
         let (name_ptr, name_len) = self.write_input(tool.as_bytes())?;
         let (args_ptr, args_len) = self.write_input(args)?;
-        let func = self.func::<(i32, i32, i32, i32), i64>("borril_call")?;
+        let func = self.func::<(i32, i32, i32, i32), i64>(EXPORT_CALL)?;
         let packed = self.run(func, (name_ptr, name_len, args_ptr, args_len))?;
         self.read_result(packed, max_bytes)
     }
@@ -941,20 +929,20 @@ impl Call {
         }
         let len = i32::try_from(bytes.len())
             .map_err(|_| CallError::Abi("input is larger than 2 GiB".into()))?;
-        let alloc = self.func::<i32, i32>("borril_alloc")?;
+        let alloc = self.func::<i32, i32>(EXPORT_ALLOC)?;
         let ptr = self.run(alloc, len)?;
         if ptr == 0 {
             return Err(if self.store.data().memory_exceeded {
                 CallError::MemoryLimit
             } else {
-                CallError::Abi(format!("borril_alloc({len}) returned 0"))
+                CallError::Abi(format!("{EXPORT_ALLOC}({len}) returned 0"))
             });
         }
         self.memory
             .write(&mut self.store, ptr as u32 as usize, bytes)
             .map_err(|_| {
                 CallError::Abi(format!(
-                    "borril_alloc({len}) returned {ptr}, which is outside the module's memory"
+                    "{EXPORT_ALLOC}({len}) returned {ptr}, which is outside the module's memory"
                 ))
             })?;
         Ok((ptr, len))
@@ -981,17 +969,17 @@ fn check_imports(module: &Module) -> Result<bool, WasmPluginError> {
     for import in module.imports() {
         let allowed = import.module() == IMPORT_MODULE
             && match (import.name(), import.ty()) {
-                ("borril_log", ExternType::Func(ty)) => {
+                (IMPORT_LOG, ExternType::Func(ty)) => {
                     ty.params() == [ValType::I32; 3] && ty.results().is_empty()
                 }
-                ("borril_now_ms", ExternType::Func(ty)) => {
+                (IMPORT_NOW_MS, ExternType::Func(ty)) => {
                     ty.params().is_empty() && ty.results() == [ValType::I64]
                 }
                 _ => false,
             };
         if !allowed {
             return Err(WasmPluginError::Invalid(format!(
-                "the module imports '{}.{}', but WASM plugins may import only borril.borril_log(i32, i32, i32) and borril.borril_now_ms() -> i64, and no WASI; build it for wasm32-unknown-unknown",
+                "the module imports '{}.{}', but WASM plugins may import only {IMPORT_MODULE}.{IMPORT_LOG}(i32, i32, i32) and {IMPORT_MODULE}.{IMPORT_NOW_MS}() -> i64, and no WASI; build it for wasm32-unknown-unknown",
                 import.module(),
                 import.name()
             )));
@@ -1002,17 +990,20 @@ fn check_imports(module: &Module) -> Result<bool, WasmPluginError> {
 }
 
 fn check_exports(module: &Module) -> Result<bool, WasmPluginError> {
-    if !matches!(module.get_export("memory"), Some(ExternType::Memory(_))) {
-        return Err(WasmPluginError::Invalid(
-            "the module exports no memory named 'memory'".into(),
-        ));
+    if !matches!(
+        module.get_export(EXPORT_MEMORY),
+        Some(ExternType::Memory(_))
+    ) {
+        return Err(WasmPluginError::Invalid(format!(
+            "the module exports no memory named '{EXPORT_MEMORY}'"
+        )));
     }
     for name in [
-        "borril_abi_version",
-        "borril_alloc",
-        "borril_free",
-        "borril_manifest",
-        "borril_call",
+        EXPORT_ABI_VERSION,
+        EXPORT_ALLOC,
+        EXPORT_FREE,
+        EXPORT_MANIFEST,
+        EXPORT_CALL,
     ] {
         if !matches!(module.get_export(name), Some(ExternType::Func(_))) {
             return Err(WasmPluginError::Invalid(format!(
@@ -1020,13 +1011,13 @@ fn check_exports(module: &Module) -> Result<bool, WasmPluginError> {
             )));
         }
     }
-    match module.get_export(PANIC_EXPORT) {
+    match module.get_export(EXPORT_PANIC_MESSAGE) {
         None => Ok(false),
         Some(ExternType::Func(ty)) if ty.params().is_empty() && ty.results() == [ValType::I64] => {
             Ok(true)
         }
         Some(_) => Err(WasmPluginError::Invalid(format!(
-            "the export '{PANIC_EXPORT}' must be a function of type () -> i64"
+            "the export '{EXPORT_PANIC_MESSAGE}' must be a function of type () -> i64"
         ))),
     }
 }
@@ -1113,10 +1104,95 @@ fn valid_tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn field_string(map: &serde_json::Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("invalid type for field `{key}`, expected a string")),
+    }
+}
+
+fn required_field(map: &serde_json::Map<String, Value>, key: &str) -> Result<String, String> {
+    field_string(map, key)?.ok_or_else(|| format!("missing field `{key}`"))
+}
+
+fn reject_unknown_fields(
+    map: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), String> {
+    if let Some(key) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!(
+            "unknown field `{key}`, expected one of {}",
+            allowed
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn parse_raw_manifest(value: &Value) -> Result<RawManifest, String> {
+    let Value::Object(map) = value else {
+        return Err("expected a JSON object".into());
+    };
+    reject_unknown_fields(
+        map,
+        &[
+            MANIFEST_NAME,
+            MANIFEST_VERSION,
+            MANIFEST_DESCRIPTION,
+            MANIFEST_INSTRUCTIONS,
+            MANIFEST_TOOLS,
+        ],
+    )?;
+    let tools = match map.get(MANIFEST_TOOLS) {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(parse_raw_tool)
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => {
+            return Err(format!(
+                "invalid type for field `{MANIFEST_TOOLS}`, expected a list"
+            ));
+        }
+    };
+    Ok(RawManifest {
+        name: required_field(map, MANIFEST_NAME)?,
+        version: field_string(map, MANIFEST_VERSION)?.unwrap_or_default(),
+        description: field_string(map, MANIFEST_DESCRIPTION)?.unwrap_or_default(),
+        instructions: field_string(map, MANIFEST_INSTRUCTIONS)?,
+        tools,
+    })
+}
+
+fn parse_raw_tool(value: &Value) -> Result<RawTool, String> {
+    let Value::Object(map) = value else {
+        return Err("expected each tool to be a JSON object".into());
+    };
+    reject_unknown_fields(
+        map,
+        &[TOOL_NAME, TOOL_DESCRIPTION, TOOL_PARAMETERS, TOOL_EFFECT],
+    )?;
+    let parameters = match map.get(TOOL_PARAMETERS) {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.clone()),
+    };
+    Ok(RawTool {
+        name: required_field(map, TOOL_NAME)?,
+        description: field_string(map, TOOL_DESCRIPTION)?.unwrap_or_default(),
+        parameters,
+        effect: field_string(map, TOOL_EFFECT)?,
+    })
+}
+
 fn parse_manifest(bytes: &[u8]) -> Result<WasmManifest, WasmPluginError> {
     let bad = |message: String| WasmPluginError::Manifest(message);
-    let raw: RawManifest =
+    let value: Value =
         serde_json::from_slice(bytes).map_err(|e| bad(format!("not valid JSON: {e}")))?;
+    let raw = parse_raw_manifest(&value).map_err(|e| bad(format!("not valid JSON: {e}")))?;
     if !valid_plugin_name(&raw.name) {
         return Err(bad(format!(
             "plugin name '{}' must be 1-64 lowercase letters, digits, '-' or '_'",
@@ -1148,11 +1224,11 @@ fn parse_manifest(bytes: &[u8]) -> Result<WasmManifest, WasmPluginError> {
             }
         };
         let read_only = match tool.effect.as_deref() {
-            None | Some("read_only") => true,
-            Some("mutating") => false,
+            None | Some(EFFECT_READ_ONLY) => true,
+            Some(EFFECT_MUTATING) => false,
             Some(other) => {
                 return Err(bad(format!(
-                    "tool '{}' effect '{other}' must be \"read_only\" or \"mutating\"",
+                    "tool '{}' effect '{other}' must be \"{EFFECT_READ_ONLY}\" or \"{EFFECT_MUTATING}\"",
                     tool.name
                 )));
             }

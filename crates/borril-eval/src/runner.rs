@@ -5,15 +5,17 @@ use borril_kernel::{
     TrustLevel, TurnOutcome,
 };
 use borril_providers::{
-    CacheMode, ModelProvider, ProviderCapabilities, ProviderError, ProviderEvent,
-    ProviderEventStream, ProviderRequestOverrides, ProviderSession, RequestPurpose, SessionConfig,
+    CacheRetention, HEAD_MOVED_RESET, ModelProvider, ProviderCapabilities, ProviderError,
+    ProviderEvent, ProviderEventStream, ProviderRequestOverrides, ProviderSession, RequestPurpose,
+    ScriptedProvider, SessionConfig,
 };
+pub use borril_providers::{DynamicTurnFn, ScriptedTurn};
 use borril_runtime::{
     ActorContext, BorrilRuntime, EventSubscription, LiveStreamEvent, ToolHandler,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -62,9 +64,9 @@ impl RunRecord {
     }
 
     pub fn apply_turn_outcome(&mut self, streamed_text: &str, outcome: &TurnOutcome) {
+        self.outcome_kind = crate::case::outcome_kind(outcome).into();
         match outcome {
             TurnOutcome::Completed { output, .. } => {
-                self.outcome_kind = "completed".into();
                 self.failure_code = None;
                 self.suspended_interaction_kind = None;
                 self.response_text = if !streamed_text.is_empty() {
@@ -74,13 +76,11 @@ impl RunRecord {
                 };
             }
             TurnOutcome::BudgetExhausted { output, .. } => {
-                self.outcome_kind = "budget_exhausted".into();
                 self.failure_code = None;
                 self.suspended_interaction_kind = None;
                 self.response_text = value_to_text(output);
             }
             TurnOutcome::Suspended { interaction, .. } => {
-                self.outcome_kind = "suspended".into();
                 self.failure_code = None;
                 self.suspended_interaction_kind = Some(interaction.kind.clone());
                 self.response_text = streamed_text.to_string();
@@ -90,7 +90,6 @@ impl RunRecord {
                 diagnostics,
                 ..
             } => {
-                self.outcome_kind = "gate_failed".into();
                 self.failure_code = None;
                 self.suspended_interaction_kind = None;
                 self.response_text = if !streamed_text.is_empty() {
@@ -100,7 +99,6 @@ impl RunRecord {
                 };
             }
             TurnOutcome::Failed { code, detail, .. } => {
-                self.outcome_kind = "failed".into();
                 self.failure_code = Some(format!("{code:?}"));
                 self.suspended_interaction_kind = None;
                 self.response_text = if !streamed_text.is_empty() {
@@ -134,33 +132,10 @@ fn value_to_text(value: &Value) -> String {
     }
 }
 
-pub type DynamicTurnFn = Arc<dyn Fn(&ProjectedRequest) -> Vec<ProviderEvent> + Send + Sync>;
-
-#[derive(Clone)]
-pub enum ScriptedTurn {
-    Immediate(Vec<ProviderEvent>),
-    Dynamic(DynamicTurnFn),
-    HoldAfterDeltas { deltas: Vec<String> },
-}
-
-impl From<Vec<ProviderEvent>> for ScriptedTurn {
-    fn from(events: Vec<ProviderEvent>) -> Self {
-        Self::Immediate(events)
-    }
-}
-
 #[derive(Clone)]
 pub struct RecordingProvider {
-    id: String,
+    inner: ScriptedProvider,
     capabilities: ProviderCapabilities,
-    scripts: Arc<Mutex<VecDeque<ScriptedTurn>>>,
-    judge_scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
-    seen_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
-    seen_judge_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
-    seen_overrides: Arc<Mutex<Vec<ProviderRequestOverrides>>>,
-    seen_session_configs: Arc<Mutex<Vec<SessionConfig>>>,
-    reset_reasons: Arc<Mutex<Vec<String>>>,
-    open_session_count: Arc<AtomicUsize>,
     call_count: Arc<AtomicUsize>,
     is_fallback: bool,
     fallback_called_flag: Arc<AtomicBool>,
@@ -181,16 +156,8 @@ impl RecordingProvider {
 
     pub fn from_turns(id: impl Into<String>, turns: Vec<ScriptedTurn>) -> Self {
         Self {
-            id: id.into(),
-            capabilities: default_capabilities(),
-            scripts: Arc::new(Mutex::new(VecDeque::from(turns))),
-            judge_scripts: Arc::new(Mutex::new(VecDeque::new())),
-            seen_requests: Arc::new(Mutex::new(Vec::new())),
-            seen_judge_requests: Arc::new(Mutex::new(Vec::new())),
-            seen_overrides: Arc::new(Mutex::new(Vec::new())),
-            seen_session_configs: Arc::new(Mutex::new(Vec::new())),
-            reset_reasons: Arc::new(Mutex::new(Vec::new())),
-            open_session_count: Arc::new(AtomicUsize::new(0)),
+            inner: ScriptedProvider::from_turns(id, turns),
+            capabilities: ScriptedProvider::default_capabilities(),
             call_count: Arc::new(AtomicUsize::new(0)),
             is_fallback: false,
             fallback_called_flag: Arc::new(AtomicBool::new(false)),
@@ -217,61 +184,38 @@ impl RecordingProvider {
         self
     }
 
-    pub fn with_judge_scripts(self, scripts: Vec<Vec<ProviderEvent>>) -> Self {
-        self.judge_scripts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(scripts);
+    pub fn with_judge_scripts(mut self, scripts: Vec<Vec<ProviderEvent>>) -> Self {
+        let inner = std::mem::take(&mut self.inner);
+        self.inner = inner.with_judge_scripts(scripts);
         self
     }
 
     pub fn seen_judge_requests(&self) -> Vec<ProjectedRequest> {
-        self.seen_judge_requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.seen_judge_requests()
     }
 
     pub fn push_events(&self, events: Vec<ProviderEvent>) {
-        self.scripts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(ScriptedTurn::Immediate(events));
+        self.inner.push_script(events);
     }
 
     pub fn push_turn(&self, turn: ScriptedTurn) {
-        self.scripts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(turn);
+        self.inner.push_turn(turn);
     }
 
     pub fn seen_requests(&self) -> Vec<ProjectedRequest> {
-        self.seen_requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.seen_requests()
     }
 
     pub fn seen_overrides(&self) -> Vec<ProviderRequestOverrides> {
-        self.seen_overrides
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.seen_overrides()
     }
 
     pub fn seen_session_configs(&self) -> Vec<SessionConfig> {
-        self.seen_session_configs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.seen_session_configs()
     }
 
     pub fn reset_reasons(&self) -> Vec<String> {
-        self.reset_reasons
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.reset_reasons()
     }
 
     pub fn compaction_resets(&self) -> usize {
@@ -282,7 +226,7 @@ impl RecordingProvider {
     }
 
     pub fn open_session_count(&self) -> usize {
-        self.open_session_count.load(Ordering::SeqCst)
+        self.inner.open_session_count()
     }
 
     pub fn call_count(&self) -> usize {
@@ -381,27 +325,8 @@ impl RecordingProvider {
     }
 }
 
-fn default_capabilities() -> ProviderCapabilities {
-    ProviderCapabilities {
-        supports_ws_continuation: true,
-        cache_mode: CacheMode::ExplicitBreakpoints,
-        default_cache_ttl_secs: 300,
-        idle_compaction_ttl_secs: Some(300),
-        max_cache_breakpoints: 4,
-        supports_mid_convo_system_deltas: true,
-        supports_incremental_tools: true,
-        max_context_tokens: 128_000,
-        max_output_tokens: 8_192,
-    }
-}
-
 struct RecordingSession {
-    scripts: Arc<Mutex<VecDeque<ScriptedTurn>>>,
-    judge_scripts: Arc<Mutex<VecDeque<Vec<ProviderEvent>>>>,
-    seen_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
-    seen_judge_requests: Arc<Mutex<Vec<ProjectedRequest>>>,
-    seen_overrides: Arc<Mutex<Vec<ProviderRequestOverrides>>>,
-    reset_reasons: Arc<Mutex<Vec<String>>>,
+    inner: Box<dyn ProviderSession>,
     call_count: Arc<AtomicUsize>,
     is_fallback: bool,
     fallback_called_flag: Arc<AtomicBool>,
@@ -417,7 +342,7 @@ struct RecordingSession {
 #[async_trait]
 impl ModelProvider for RecordingProvider {
     fn id(&self) -> &str {
-        &self.id
+        self.inner.id()
     }
 
     fn capabilities(&self, _model: &str) -> ProviderCapabilities {
@@ -428,23 +353,14 @@ impl ModelProvider for RecordingProvider {
         &self,
         cfg: SessionConfig,
     ) -> Result<Box<dyn ProviderSession>, ProviderError> {
-        self.open_session_count.fetch_add(1, Ordering::SeqCst);
         let cache_lineage = cfg
             .prompt_cache_key
             .clone()
-            .filter(|_| cfg.cache_retention != borril_providers::CacheRetention::None)
+            .filter(|_| cfg.cache_retention != CacheRetention::None)
             .map(|key| (cfg.model.clone(), key));
-        self.seen_session_configs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(cfg);
+        let inner = self.inner.open_session(cfg).await?;
         Ok(Box::new(RecordingSession {
-            scripts: self.scripts.clone(),
-            judge_scripts: self.judge_scripts.clone(),
-            seen_requests: self.seen_requests.clone(),
-            seen_judge_requests: self.seen_judge_requests.clone(),
-            seen_overrides: self.seen_overrides.clone(),
-            reset_reasons: self.reset_reasons.clone(),
+            inner,
             call_count: self.call_count.clone(),
             is_fallback: self.is_fallback,
             fallback_called_flag: self.fallback_called_flag.clone(),
@@ -477,19 +393,10 @@ impl ProviderSession for RecordingSession {
         cancel: CancellationToken,
     ) -> Result<ProviderEventStream, ProviderError> {
         if overrides.purpose == RequestPurpose::Judge {
-            self.seen_judge_requests
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(request);
-            let events = self
-                .judge_scripts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pop_front()
-                .ok_or_else(|| ProviderError::InvalidRequest {
-                    detail: "no judge script".into(),
-                })?;
-            return Ok(Box::pin(futures::stream::iter(events)));
+            return self
+                .inner
+                .stream_with_overrides(request, overrides, cancel)
+                .await;
         }
         let req_index = self.call_count.fetch_add(1, Ordering::SeqCst);
         if self.is_fallback {
@@ -558,69 +465,16 @@ impl ProviderSession for RecordingSession {
         }
         self.last_session_request = Some(request.clone());
         self.session_requests.push(request.clone());
-        self.seen_overrides
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(overrides);
-        let turn = self
-            .scripts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
-            .unwrap_or_else(|| {
-                ScriptedTurn::Immediate(vec![ProviderEvent::Completed {
-                    stop_reason: StopReason::EndTurn,
-                    usage: TokenUsage::default(),
-                }])
-            });
-
-        let stream: ProviderEventStream = match turn {
-            ScriptedTurn::Immediate(events) => {
-                self.seen_requests
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(request);
-                Box::pin(futures::stream::iter(events))
-            }
-            ScriptedTurn::Dynamic(func) => {
-                let events = func(&request);
-                self.seen_requests
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(request);
-                Box::pin(futures::stream::iter(events))
-            }
-            ScriptedTurn::HoldAfterDeltas { deltas } => {
-                self.seen_requests
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(request);
-                let iter = deltas.into_iter();
-                Box::pin(futures::stream::unfold(
-                    (iter, cancel),
-                    |(mut iter, cancel)| async move {
-                        if let Some(delta) = iter.next() {
-                            Some((ProviderEvent::TextDelta(delta), (iter, cancel)))
-                        } else {
-                            cancel.cancelled().await;
-                            None
-                        }
-                    },
-                ))
-            }
-        };
-
-        Ok(stream)
+        self.inner
+            .stream_with_overrides(request, overrides, cancel)
+            .await
     }
 
     async fn reset_continuation(&mut self, reason: &str) {
-        if reason == borril_providers::HEAD_MOVED_RESET {
+        if reason == HEAD_MOVED_RESET {
             self.rewound = true;
         }
-        self.reset_reasons
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(reason.to_string());
+        self.inner.reset_continuation(reason).await;
     }
 }
 

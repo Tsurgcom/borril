@@ -2,7 +2,7 @@
 
 Run these commands from the repository root after building the daemon with `cargo build --bin borrild`. `uv run --project sdk/python` runs a script in the SDK's own environment, `sdk/python/.venv`, with the SDK installed in editable mode. uv creates that environment on first use.
 
-Every example reads `BORRIL_MODEL`, defaulting to `anthropic/claude-sonnet-5-5`. To use another provider, set it and that provider's key, such as `BORRIL_MODEL=openai/gpt-6-luna` with `OPENAI_API_KEY=...`.
+Examples `00` through `04` read `BORRIL_MODEL`, defaulting to `anthropic/claude-sonnet-5-5`. To use another provider, set it and that provider's key, such as `BORRIL_MODEL=openai/gpt-6-luna` with `OPENAI_API_KEY=...`. `05_shared_daemon.py` instead connects to a daemon you configure with `borril.models.example.json` and uses its `local_vllm/qwen3-coder-32b` model.
 
 ## Minimal agent
 
@@ -67,7 +67,7 @@ ANTHROPIC_API_KEY=... uv run --project sdk/python sdk/python/examples/03_coding_
 
 ## A custom plugin
 
-`04_custom_plugin.py` defines a `web` plugin, a page reader plus the instructions that go with it, that any agent can enable by listing it in `plugins`. Its tool is marked untrusted, so the page text it returns can't act through the agent's tools.
+`04_custom_plugin.py` defines a `reader` plugin, a page reader plus the instructions that go with it, that any agent can enable by listing it in `plugins`. Its tool is marked untrusted, so Borril wraps the page text it returns as data and hides it from the permission judge. Mutating calls are still reviewed according to the session's permission mode: the mark is defence in depth, not a guarantee the model can't be influenced by a page.
 
 ```sh
 ANTHROPIC_API_KEY=... uv run --project sdk/python sdk/python/examples/04_custom_plugin.py \
@@ -76,7 +76,7 @@ ANTHROPIC_API_KEY=... uv run --project sdk/python sdk/python/examples/04_custom_
 
 ## A shared daemon with your own models
 
-`05_shared_daemon.py` connects to a `borrild` you start yourself over a Unix socket. `borril.models.example.json` adds a vLLM server on localhost to the daemon's model catalog; set `VLLM_URL` in the daemon's environment to point elsewhere.
+`05_shared_daemon.py` connects to a `borrild` you start yourself over a Unix socket and opens a REPL on the `local_vllm/qwen3-coder-32b` model. `borril.models.example.json` adds a vLLM server on localhost to the daemon's model catalog; set `VLLM_URL` in the daemon's environment to point elsewhere.
 
 ```sh
 mkdir -p ~/.cache/borril

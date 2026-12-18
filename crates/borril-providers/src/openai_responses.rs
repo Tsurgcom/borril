@@ -1,11 +1,12 @@
-use crate::catalog::{ModelCatalog, ModelInfo};
+use crate::catalog::{DEFAULT_OPENAI_BASE_URL, ModelCatalog, ModelInfo};
 use crate::http_common::{
-    HttpTransportConfig, MAX_IMAGE_BYTES, PreparedImage, SseDialectHandler, StreamControl,
-    build_auth_header_value, classify_http_error, classify_stream_error, drive_sse_stream,
-    format_value_text, insert_header_pairs, parse_tool_arguments, prepare_image_block,
-    prepare_strict_json_schema, read_error_body, redact_headers, redact_secret,
+    HttpTransportConfig, MAX_IMAGE_BYTES, OpenAiUsageFields, PreparedImage, RedactedBodyKeys,
+    RedactedHeaders, RedactedSecret, SseDialectHandler, StreamControl, build_auth_header_value,
+    build_http_client_or_default, build_sse_headers, classify_http_error, classify_stream_error,
+    drive_sse_stream, endpoint_url, env_non_empty, format_value_text, parse_tool_arguments,
+    prepare_image_block, prepare_strict_json_schema, prompt_cache_key_for_retention,
     render_compaction_summary, render_fragment_text, render_layer1_system, render_layer2_epoch,
-    send_post_json, try_build_http_client,
+    required_env_non_empty, response_error_parts, send_post_json, send_post_json_checked,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -17,13 +18,12 @@ use borril_kernel::{
     FragmentRole, ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole,
     ReasoningBlock, ReasoningEffort, StopReason, TokenUsage,
 };
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct OpenAiResponsesConfig {
@@ -43,14 +43,11 @@ impl fmt::Debug for OpenAiResponsesConfig {
         f.debug_struct("OpenAiResponsesConfig")
             .field("id", &self.id)
             .field("base_url", &self.base_url)
-            .field("api_key", &redact_secret(&self.api_key))
+            .field("api_key", &RedactedSecret(&self.api_key))
             .field("stateful_continuation", &self.stateful_continuation)
             .field("max_output_tokens", &self.max_output_tokens)
-            .field("extra_headers", &redact_headers(&self.extra_headers))
-            .field(
-                "extra_body_keys",
-                &self.extra_body.keys().collect::<Vec<_>>(),
-            )
+            .field("extra_headers", &RedactedHeaders(&self.extra_headers))
+            .field("extra_body_keys", &RedactedBodyKeys(&self.extra_body))
             .field("transport", &self.transport)
             .field("strict_tools", &self.strict_tools)
             .finish()
@@ -63,7 +60,7 @@ impl OpenAiResponsesConfig {
             .provider("openai")
             .map(|p| p.base_url)
             .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| "https://api.openai.com/v1".into());
+            .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.into());
         Self {
             id: "openai".into(),
             base_url,
@@ -78,19 +75,10 @@ impl OpenAiResponsesConfig {
     }
 
     pub fn from_env() -> Result<Self, ProviderError> {
-        let key = std::env::var("OPENAI_API_KEY")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ProviderError::AuthFatal {
-                detail: "OPENAI_API_KEY environment variable is not set".into(),
-            })?;
+        let key = required_env_non_empty("OPENAI_API_KEY")?;
         let mut cfg = Self::new(key);
-        if let Ok(url) = std::env::var("OPENAI_BASE_URL") {
-            let trimmed = url.trim();
-            if !trimmed.is_empty() {
-                cfg.base_url = trimmed.to_string();
-            }
+        if let Some(url) = env_non_empty("OPENAI_BASE_URL") {
+            cfg.base_url = url;
         }
         Ok(cfg)
     }
@@ -108,8 +96,7 @@ impl OpenAiResponsesProvider {
     }
 
     pub fn with_catalog(config: OpenAiResponsesConfig, catalog: ModelCatalog) -> Self {
-        let client =
-            try_build_http_client(&config.transport).unwrap_or_else(|_| reqwest::Client::new());
+        let client = build_http_client_or_default(&config.transport);
         Self {
             config,
             client,
@@ -177,7 +164,7 @@ impl ModelProvider for OpenAiResponsesProvider {
         };
         let mut headers = session.build_headers(&ProviderRequestOverrides::default())?;
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        let url = format!("{}/responses", self.config.base_url.trim_end_matches('/'));
+        let url = endpoint_url(&self.config.base_url, "/responses");
         let body = crate::search::openai_body(&request);
         let reply = crate::search::post_json(&self.client, &url, &headers, &body, &cancel).await?;
         Ok(crate::search::parse_openai(&reply))
@@ -217,15 +204,15 @@ impl OpenAiResponsesSession {
         &self,
         overrides: &ProviderRequestOverrides,
     ) -> Result<HeaderMap, ProviderError> {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        let mut provider_headers = Vec::new();
         if let Some(v) = build_auth_header_value(&self.config.api_key, "Bearer ")? {
-            headers.insert(AUTHORIZATION, v);
+            provider_headers.push((AUTHORIZATION, v));
         }
-        insert_header_pairs(&mut headers, &self.config.extra_headers);
-        insert_header_pairs(&mut headers, &overrides.extra_headers);
-        Ok(headers)
+        Ok(build_sse_headers(
+            &provider_headers,
+            &self.config.extra_headers,
+            &overrides.extra_headers,
+        ))
     }
 
     fn build_body(
@@ -316,16 +303,14 @@ impl ProviderSession for OpenAiResponsesSession {
             .max()
             .unwrap_or(0);
 
-        let url = format!("{}/responses", self.config.base_url.trim_end_matches('/'));
+        let url = endpoint_url(&self.config.base_url, "/responses");
         let body = self.build_body(&request, &overrides, prev_id.as_deref(), last_seq, &fc_ids);
         let used_previous_id = body.get("previous_response_id").is_some();
 
         let mut resp = send_post_json(&self.client, &url, &headers, &body, &cancel).await?;
 
         if !resp.status().is_success() {
-            let status = resp.status();
-            let resp_headers = resp.headers().clone();
-            let err_body = read_error_body(resp, &cancel).await?;
+            let (status, resp_headers, err_body) = response_error_parts(resp, &cancel).await?;
 
             if let Ok(mut g) = self.continuation.lock() {
                 g.previous_response_id = None;
@@ -334,17 +319,8 @@ impl ProviderSession for OpenAiResponsesSession {
 
             if used_previous_id && is_stale_previous_response_error(status, &err_body) {
                 let full_body = self.build_body(&request, &overrides, None, 0, &fc_ids);
-                resp = send_post_json(&self.client, &url, &headers, &full_body, &cancel).await?;
-                if !resp.status().is_success() {
-                    let retry_status = resp.status();
-                    let retry_headers = resp.headers().clone();
-                    let retry_body = read_error_body(resp, &cancel).await?;
-                    return Err(classify_http_error(
-                        retry_status,
-                        &retry_headers,
-                        &retry_body,
-                    ));
-                }
+                resp = send_post_json_checked(&self.client, &url, &headers, &full_body, &cancel)
+                    .await?;
             } else {
                 return Err(classify_http_error(status, &resp_headers, &err_body));
             }
@@ -463,15 +439,7 @@ pub fn build_openai_responses_request_body_with_model(
     if let Some(effort) = effective_effort
         && caps.reasoning
     {
-        let effort_str = match effort {
-            ReasoningEffort::None => {
-                crate::http_common::lowest_reasoning_effort(&caps.reasoning_efforts)
-            }
-            ReasoningEffort::Low => "low",
-            ReasoningEffort::Medium | ReasoningEffort::Adaptive => "medium",
-            ReasoningEffort::High => "high",
-            ReasoningEffort::Max => "xhigh",
-        };
+        let effort_str = responses_reasoning_effort(effort, &caps.reasoning_efforts);
         if effort_str == "none" {
             body.insert("reasoning".into(), json!({ "effort": "none" }));
         } else {
@@ -529,11 +497,7 @@ pub fn build_openai_responses_request_body_with_model(
         );
     }
 
-    let cache_key = match session_cfg.cache_retention {
-        CacheRetention::None => Some(format!("ephemeral_{}", Uuid::new_v4().simple())),
-        CacheRetention::Standard | CacheRetention::Extended => session_cfg.prompt_cache_key.clone(),
-    };
-    if let Some(key) = cache_key {
+    if let Some(key) = prompt_cache_key_for_retention(session_cfg) {
         body.insert("prompt_cache_key".into(), json!(key));
     }
     if matches!(session_cfg.cache_retention, CacheRetention::Extended) {
@@ -545,6 +509,16 @@ pub fn build_openai_responses_request_body_with_model(
     }
 
     Value::Object(body)
+}
+
+fn responses_reasoning_effort(effort: ReasoningEffort, supported: &[String]) -> &'static str {
+    match effort {
+        ReasoningEffort::None => crate::http_common::lowest_reasoning_effort(supported),
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium | ReasoningEffort::Adaptive => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Max => "xhigh",
+    }
 }
 
 fn encode_reasoning_envelope(model: &str, raw_item: &Value) -> String {
@@ -1126,21 +1100,5 @@ impl SseDialectHandler for ResponsesStreamHandler {
 }
 
 fn parse_responses_usage(u: &Value) -> TokenUsage {
-    let input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let cached_read_tokens = u
-        .pointer("/input_tokens_details/cached_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
-    let reasoning_tokens = u
-        .pointer("/output_tokens_details/reasoning_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
-    TokenUsage {
-        input_tokens,
-        cached_read_tokens,
-        cache_write_tokens: 0,
-        output_tokens,
-        reasoning_tokens,
-    }
+    OpenAiUsageFields::from_responses_usage(u).total_input_usage()
 }

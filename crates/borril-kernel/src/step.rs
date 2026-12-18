@@ -1,4 +1,6 @@
 use crate::budget::{BudgetReservation, SpendLimit, TreeRole};
+use crate::dialog::JUDGE_INTERACTION_KIND;
+use crate::dialog::TOOL_APPROVAL_KIND;
 use crate::events::{
     Effect, ExecutableToolCall, GateVerdict, HookVerdict, HostEvent, KernelEvent, ModelError,
     ModelResponse, ToolCallReview, ToolExecutionOutcome,
@@ -86,6 +88,15 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
         } => {
             observe_clock(state, now_ms);
             handle_model_completed(state, request_id, response)
+        }
+        KernelEvent::OnYieldContinue {
+            request_id,
+            response,
+            message,
+            now_ms,
+        } => {
+            observe_clock(state, now_ms);
+            handle_on_yield_continue(state, request_id, response, message, now_ms)
         }
         KernelEvent::ModelFailed {
             request_id,
@@ -424,6 +435,10 @@ const CHILD_STOPPED_AT_CAP: &str = "stopped: the turn reached its spending limit
 
 const TIME_BUDGET_TOOL_STOPPED: &str = "Stopped: this turn used up its time budget while the tool was running. It may have partly run.";
 
+const GUARDRAIL_ABORTED_REASON: &str = "Halted by guardrail";
+
+const CANCELLED_BY_USER_REASON: &str = "Cancelled by user";
+
 fn model_request(
     state: &InstanceState,
     port_id: &str,
@@ -736,7 +751,14 @@ fn loaded_skill_in(entry: &FrameEntry) -> Option<(String, String)> {
 
 /// Renders a skill's instructions as the history notice that loads it.
 pub fn render_loaded_skill(skill_id: &str, body: &str) -> String {
-    format!("<skill id=\"{skill_id}\">\n{body}\n</skill>")
+    let skill_id = skill_id
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;");
+    format!(
+        "<skill id=\"{skill_id}\">\n{}\n</skill>",
+        crate::frame::neutralise_wrapper_tags(body)
+    )
 }
 
 fn carry_loaded_skills(state: &mut InstanceState, old_checkpoint_seq: u64) -> Vec<FrameEntry> {
@@ -753,10 +775,8 @@ fn carry_loaded_skills(state: &mut InstanceState, old_checkpoint_seq: u64) -> Ve
             carried.push((id, text));
         }
     }
-    let turn_id = match (state.active_turn.as_ref(), state.frame.entries().last()) {
-        (Some(turn), _) => turn.turn_id.clone(),
-        (None, Some(last)) => last.turn_id.clone(),
-        (None, None) => return Vec::new(),
+    let Some(turn_id) = epoch_turn_id(state) else {
+        return Vec::new();
     };
     let mut entries = Vec::new();
     for (id, text) in carried {
@@ -1654,11 +1674,7 @@ fn handle_model_completed(
     }
 
     if response.stop_reason == StopReason::Length && !response.tool_calls.is_empty() {
-        let (turn_id, retries) = {
-            let turn = state.active_turn.as_mut().unwrap();
-            turn.truncation_retries += 1;
-            (turn.turn_id.clone(), turn.truncation_retries)
-        };
+        let (turn_id, retries) = bump_truncation_retry(state);
         if retries <= 1 {
             let notice = state.frame.push(
                 turn_id,
@@ -1668,15 +1684,7 @@ fn handle_model_completed(
                 EntryMetadata::default(),
             );
             state.history_version += 1;
-            let mut effects = vec![Effect::PersistFrameAppend {
-                fence: state.fence,
-                entries: vec![notice],
-            }];
-            if let Some(turn) = state.active_turn.as_mut() {
-                turn.phase = TurnPhase::Preparing;
-            }
-            effects.extend(advance_from_preparing(state));
-            return effects;
+            return retry_after_length_notice(state, vec![notice]);
         }
         return fail_active_turn(
             state,
@@ -1686,11 +1694,7 @@ fn handle_model_completed(
     }
 
     if response.stop_reason == StopReason::Length && response.tool_calls.is_empty() {
-        let (turn_id, retries) = {
-            let turn = state.active_turn.as_mut().unwrap();
-            turn.truncation_retries += 1;
-            (turn.turn_id.clone(), turn.truncation_retries)
-        };
+        let (turn_id, retries) = bump_truncation_retry(state);
         if retries <= 1 {
             let mut entries = Vec::new();
             if let Some(text) = response.text
@@ -1717,15 +1721,7 @@ fn handle_model_completed(
                 EntryMetadata::default(),
             ));
             state.history_version += 1;
-            let mut effects = vec![Effect::PersistFrameAppend {
-                fence: state.fence,
-                entries,
-            }];
-            if let Some(turn) = state.active_turn.as_mut() {
-                turn.phase = TurnPhase::Preparing;
-            }
-            effects.extend(advance_from_preparing(state));
-            return effects;
+            return retry_after_length_notice(state, entries);
         }
         return fail_active_turn(
             state,
@@ -1807,6 +1803,83 @@ fn handle_model_completed(
         .structured_output
         .unwrap_or_else(|| json!(response.text.clone().unwrap_or_default()));
     finish_with_draft(state, draft, response.reasoning_blocks)
+}
+
+fn handle_on_yield_continue(
+    state: &mut InstanceState,
+    request_id: u64,
+    response: ModelResponse,
+    message: String,
+    now_ms: u64,
+) -> Vec<Effect> {
+    let (turn_id, stream_gen, port_id) = match state.active_turn.as_ref() {
+        Some(turn) => match &turn.phase {
+            TurnPhase::CallingModel {
+                request_id: active_id,
+                ..
+            } if *active_id == request_id => {
+                (turn.turn_id.clone(), turn.stream_gen, turn.port_id.clone())
+            }
+            _ => return Vec::new(),
+        },
+        None => return Vec::new(),
+    };
+    let static_overhead = estimate_static_overhead_tokens(
+        &state.template,
+        &port_id,
+        state.epoch_core_profile(),
+        &state.host_truth_baseline,
+    );
+    state.frame.record_provider_usage_with_overhead(
+        &response.usage,
+        state.checkpoint_seq,
+        state.compaction_summary.as_deref(),
+        static_overhead,
+    );
+    let assistant_text = response
+        .structured_output
+        .as_ref()
+        .map(|v| v.to_string())
+        .or_else(|| response.text.clone())
+        .unwrap_or_default();
+    let flush_text = !assistant_text.is_empty();
+    let assistant_entry = state.frame.push(
+        turn_id.clone(),
+        FrameEntryKind::AssistantText {
+            text: assistant_text,
+            reasoning_blocks: response.reasoning_blocks,
+        },
+        EntryMetadata::default(),
+    );
+    let steer_entry = state.frame.push(
+        turn_id.clone(),
+        FrameEntryKind::SystemNotice { text: message },
+        EntryMetadata {
+            is_steer: true,
+            timestamp_ms: Some(now_ms),
+            ..Default::default()
+        },
+    );
+    state.history_version += 2;
+    let mut effects = Vec::new();
+    if flush_text {
+        effects.push(Effect::EmitHostEvent(HostEvent::StreamFlushBarrier {
+            turn_id,
+            stream_gen,
+        }));
+    }
+    effects.push(Effect::PersistFrameAppend {
+        fence: state.fence,
+        entries: vec![assistant_entry, steer_entry],
+    });
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.usage.accumulate(&response.usage);
+        turn.model_retries = 0;
+        turn.activity_generation += 1;
+        turn.phase = TurnPhase::Preparing;
+    }
+    effects.extend(advance_from_preparing(state));
+    effects
 }
 
 fn continue_for_steers(state: &mut InstanceState, response: ModelResponse) -> Vec<Effect> {
@@ -1918,16 +1991,7 @@ fn refuse_final_completion_tool_calls(
         entries.push(push_tool_result(
             state,
             &turn_id,
-            ToolCallResult {
-                details: None,
-                call_id: call.call_id,
-                tool_name: call.tool_name,
-                content: json!(refusal),
-                is_error: true,
-                trust: TrustLevel::Trusted,
-                denial_source: Some(DenialSource::Policy),
-                raw_byte_len: refusal.len(),
-            },
+            ToolCallResult::error(&call, json!(refusal), Some(DenialSource::Policy)),
             false,
         ));
     }
@@ -1975,16 +2039,11 @@ fn refuse_tool_calls_out_of_time(
         entries.push(push_tool_result(
             state,
             &turn_id,
-            ToolCallResult {
-                details: None,
-                call_id: call.call_id,
-                tool_name: call.tool_name,
-                content: json!(TIME_BUDGET_TOOL_REFUSAL),
-                is_error: true,
-                trust: TrustLevel::Trusted,
-                denial_source: Some(DenialSource::Policy),
-                raw_byte_len: TIME_BUDGET_TOOL_REFUSAL.len(),
-            },
+            ToolCallResult::error(
+                &call,
+                json!(TIME_BUDGET_TOOL_REFUSAL),
+                Some(DenialSource::Policy),
+            ),
             false,
         ));
     }
@@ -2016,34 +2075,22 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
             let msg = format!(
                 "Invalid tool arguments: {reason}. Fix the arguments and call the tool again."
             );
-            let len = msg.len();
-            slots.push(ToolCallSlot::Settled(ToolCallResult {
-                details: None,
-                call_id: call.call_id,
-                tool_name: call.tool_name,
-                content: json!({ "error": msg }),
-                is_error: true,
-                trust: TrustLevel::Trusted,
-                denial_source: None,
-                raw_byte_len: len,
-            }));
+            slots.push(ToolCallSlot::Settled(ToolCallResult::error(
+                &call,
+                json!({ "error": msg }),
+                None,
+            )));
             continue;
         }
 
         let resolved = match resolve_call_policy(&state.template, &call) {
             Ok(resolved) => resolved,
             Err(msg) => {
-                let len = msg.len();
-                slots.push(ToolCallSlot::Settled(ToolCallResult {
-                    details: None,
-                    call_id: call.call_id,
-                    tool_name: call.tool_name,
-                    content: json!({ "error": msg }),
-                    is_error: true,
-                    trust: TrustLevel::Trusted,
-                    denial_source: None,
-                    raw_byte_len: len,
-                }));
+                slots.push(ToolCallSlot::Settled(ToolCallResult::error(
+                    &call,
+                    json!({ "error": msg }),
+                    None,
+                )));
                 continue;
             }
         };
@@ -2057,17 +2104,11 @@ fn handle_tool_calls_persisted(state: &mut InstanceState, batch_id: u64) -> Vec<
 
         match verdict {
             PreExecVerdict::RefuseAndSteer(reason) => {
-                let len = reason.len();
-                slots.push(ToolCallSlot::Settled(ToolCallResult {
-                    details: None,
-                    call_id: call.call_id,
-                    tool_name: call.tool_name,
-                    content: json!({ "guardrail_refused": reason }),
-                    is_error: true,
-                    trust: TrustLevel::Trusted,
-                    denial_source: Some(DenialSource::Policy),
-                    raw_byte_len: len,
-                }));
+                slots.push(ToolCallSlot::Settled(ToolCallResult::error(
+                    &call,
+                    json!({ "guardrail_refused": reason }),
+                    Some(DenialSource::Policy),
+                )));
             }
             PreExecVerdict::Allow => slots.push(ToolCallSlot::Running(call)),
         }
@@ -2143,17 +2184,11 @@ fn decide_tool_calls(
                 HookVerdict::Allow => {}
                 HookVerdict::EditArgs { args } => call.reviewed_args = Some(args),
                 HookVerdict::Deny { reason } => {
-                    let len = reason.len();
-                    slots.push(ToolCallSlot::Settled(ToolCallResult {
-                        details: None,
-                        call_id: call.call_id,
-                        tool_name: call.tool_name,
-                        content: json!({ "error": reason }),
-                        is_error: true,
-                        trust: TrustLevel::Trusted,
-                        denial_source: Some(DenialSource::Policy),
-                        raw_byte_len: len,
-                    }));
+                    slots.push(ToolCallSlot::Settled(ToolCallResult::error(
+                        &call,
+                        json!({ "error": reason }),
+                        Some(DenialSource::Policy),
+                    )));
                     continue;
                 }
                 HookVerdict::Suspend { interaction } => {
@@ -2181,31 +2216,19 @@ fn decide_tool_calls(
         ) {
             Decision::Deny(rule) => {
                 let message = Decision::denial_message(&rule);
-                let len = message.len();
-                slots.push(ToolCallSlot::Settled(ToolCallResult {
-                    details: None,
-                    call_id: call.call_id,
-                    tool_name: call.tool_name,
-                    content: json!({ "error": message }),
-                    is_error: true,
-                    trust: TrustLevel::Trusted,
-                    denial_source: Some(DenialSource::Policy),
-                    raw_byte_len: len,
-                }));
+                slots.push(ToolCallSlot::Settled(ToolCallResult::error(
+                    &call,
+                    json!({ "error": message }),
+                    Some(DenialSource::Policy),
+                )));
                 continue;
             }
             Decision::PlanRefused => {
-                let len = PLAN_MODE_REFUSAL.len();
-                slots.push(ToolCallSlot::Settled(ToolCallResult {
-                    details: None,
-                    call_id: call.call_id,
-                    tool_name: call.tool_name,
-                    content: json!({ "error": PLAN_MODE_REFUSAL }),
-                    is_error: true,
-                    trust: TrustLevel::Trusted,
-                    denial_source: Some(DenialSource::Policy),
-                    raw_byte_len: len,
-                }));
+                slots.push(ToolCallSlot::Settled(ToolCallResult::error(
+                    &call,
+                    json!({ "error": PLAN_MODE_REFUSAL }),
+                    Some(DenialSource::Policy),
+                )));
                 continue;
             }
             Decision::Run => {}
@@ -2390,16 +2413,18 @@ fn handle_tool_call_finished(
             }
 
             if let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase {
-                slots[slot_idx] = ToolCallSlot::Settled(ToolCallResult {
-                    call_id: call.call_id.clone(),
-                    tool_name: call.tool_name.clone(),
-                    content: final_content,
-                    is_error: false,
-                    trust,
-                    denial_source: None,
-                    raw_byte_len,
-                    details: details.clone(),
-                });
+                slots[slot_idx] = ToolCallSlot::Settled(
+                    ToolCallResult::new(
+                        call.call_id.clone(),
+                        call.tool_name.clone(),
+                        final_content,
+                        false,
+                        trust,
+                        None,
+                    )
+                    .with_raw_byte_len(raw_byte_len)
+                    .with_details(details.clone()),
+                );
             }
             effects.push(Effect::EmitHostEvent(HostEvent::ToolFinished {
                 turn_id: turn_id.clone(),
@@ -2410,8 +2435,9 @@ fn handle_tool_call_finished(
             }));
         }
         ToolExecutionOutcome::Error { message } => {
-            let err_val = json!({ "error": message });
-            let raw_len = message.len();
+            let result =
+                ToolCallResult::error_with_trust(&call, json!({ "error": message }), trust, None);
+            let raw_len = result.raw_byte_len;
             let turn = state.active_turn.as_mut().unwrap();
             let report = turn.guardrails.record_outcome(OutcomeObservation {
                 call_id: &call.call_id,
@@ -2419,23 +2445,14 @@ fn handle_tool_call_finished(
                 args: &effective_args,
                 is_mutating: concurrency.is_mutating(),
                 is_error: true,
-                result_value: &err_val,
+                result_value: &result.content,
                 raw_byte_len: raw_len,
             });
             guardrail_advisory = report.advisory;
             guardrail_halt = report.halt_reason;
 
             if let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase {
-                slots[slot_idx] = ToolCallSlot::Settled(ToolCallResult {
-                    details: None,
-                    call_id: call.call_id.clone(),
-                    tool_name: call.tool_name.clone(),
-                    content: err_val,
-                    is_error: true,
-                    trust,
-                    denial_source: None,
-                    raw_byte_len: raw_len,
-                });
+                slots[slot_idx] = ToolCallSlot::Settled(result);
             }
             effects.push(Effect::EmitHostEvent(HostEvent::ToolFinished {
                 turn_id: turn_id.clone(),
@@ -2509,16 +2526,7 @@ fn handle_time_budget_elapsed(
             }
             ToolCallSlot::AwaitingResume { call, .. } => (call, TIME_BUDGET_TOOL_REFUSAL),
         };
-        let stopped = ToolCallResult {
-            details: None,
-            call_id: call.call_id.clone(),
-            tool_name: call.tool_name.clone(),
-            content: json!(text),
-            is_error: true,
-            trust: TrustLevel::Trusted,
-            denial_source: Some(DenialSource::Policy),
-            raw_byte_len: text.len(),
-        };
+        let stopped = ToolCallResult::error(call, json!(text), Some(DenialSource::Policy));
         *slot = ToolCallSlot::Settled(stopped);
     }
     turn.activity_generation += 1;
@@ -2578,30 +2586,14 @@ fn try_settle_tool_batch(state: &mut InstanceState, batch_id: u64) -> Vec<Effect
             interaction_id: interaction.interaction_id.clone(),
             call_id,
         };
-        let snapshot = SuspendedSnapshot {
-            turn_id: turn.turn_id.clone(),
-            port_id: turn.port_id.clone(),
+        let snapshot = SuspendedSnapshot::capture(
+            turn,
             interaction,
             resume_point,
             batch_slots,
-            step_index: turn.step_index,
-            usage: turn.usage,
-            sender: turn.sender.clone(),
-            guardrails: turn.guardrails.clone(),
-            using_fallback: turn.using_fallback,
-            pending_profile_patches: turn.profile_patches.clone(),
-            pending_advisories: turn.pending_advisories.clone(),
-            gate_retries: turn.gate_retries,
-            truncation_retries: turn.truncation_retries,
-            compactions_this_turn: turn.compactions_this_turn,
-            overflow_compacted_this_turn: turn.overflow_compacted_this_turn,
-            compaction_stalled: turn.compaction_stalled,
-            stream_gen: turn.stream_gen,
             pending_steers,
-            time_used_ms: turn.time_used_ms(),
-            tree_spent_microdollars: state.tree_budget.spent_microdollars(),
-            judge: None,
-        };
+            state.tree_budget.spent_microdollars(),
+        );
         turn.activity_generation += 1;
         turn.phase = TurnPhase::PersistingSuspension {
             snapshot: Box::new(snapshot.clone()),
@@ -2711,16 +2703,11 @@ fn settle_remaining_for_halt(
                         to_persist.push(r.clone());
                     }
                     ToolCallSlot::Running(c) | ToolCallSlot::AwaitingResume { call: c, .. } => {
-                        let aborted = ToolCallResult {
-                            details: None,
-                            call_id: c.call_id.clone(),
-                            tool_name: c.tool_name.clone(),
-                            content: json!({ "aborted": "Halted by guardrail" }),
-                            is_error: true,
-                            trust: TrustLevel::Trusted,
-                            denial_source: Some(DenialSource::Policy),
-                            raw_byte_len: 19,
-                        };
+                        let aborted = ToolCallResult::aborted(
+                            c,
+                            GUARDRAIL_ABORTED_REASON,
+                            DenialSource::Policy,
+                        );
                         to_persist.push(aborted.clone());
                         *slot = ToolCallSlot::Settled(aborted);
                     }
@@ -2776,8 +2763,6 @@ fn handle_suspension_persisted(state: &mut InstanceState, interaction_id: String
     ]
 }
 
-pub const JUDGE_INTERACTION_KIND: &str = "judge_tool_call";
-
 const MEMORY_WRITE_REFUSED: &str = "Not saved: a memory write is kept in allow_all, when the call was approved by the judge or a person, or when a permission rule or session grant allowed the call; this call had none of those. A tool that writes memory must be declared mutating and keep a permission that reviews it.";
 
 const UNATTENDED_DENIAL: &str =
@@ -2827,7 +2812,7 @@ pub fn background_memory_judge_request(
 fn ask_interaction(call_id: &str, tool_name: &str, args: &Value) -> PendingInteraction {
     PendingInteraction {
         interaction_id: format!("approve_{call_id}"),
-        kind: crate::dialog::TOOL_APPROVAL_KIND.into(),
+        kind: TOOL_APPROVAL_KIND.into(),
         prompt: format!("Approve tool '{tool_name}'?"),
         payload: json!({ "tool_name": tool_name, "call_id": call_id, "args": args }),
         on_steer: OnSteerPolicy::Keep,
@@ -2842,7 +2827,7 @@ fn secret_interaction(
 ) -> PendingInteraction {
     PendingInteraction {
         interaction_id: format!("secret_{call_id}"),
-        kind: crate::dialog::TOOL_APPROVAL_KIND.into(),
+        kind: TOOL_APPROVAL_KIND.into(),
         prompt: format!(
             "Approve tool '{tool_name}'? It would send a secret value read from {source} out of this machine."
         ),
@@ -3204,37 +3189,29 @@ fn resume_suspended(
                         let content = crate::dialog::interaction_dialog(&snapshot.interaction)
                             .map(|d| d.answers_for_model(&answers))
                             .unwrap_or(Value::Null);
-                        let len = content.to_string().len();
+                        let result = ToolCallResult::new(
+                            call.call_id.clone(),
+                            call.tool_name.clone(),
+                            content,
+                            false,
+                            TrustLevel::Trusted,
+                            None,
+                        );
                         answered = Some(HostEvent::ToolSettled {
                             turn_id: snapshot.turn_id.clone(),
                             call_id: call.call_id.clone(),
                             tool_name: call.tool_name.clone(),
-                            result: content.clone(),
+                            result: result.content.clone(),
                             is_error: false,
                         });
-                        *slot = ToolCallSlot::Settled(ToolCallResult {
-                            details: None,
-                            call_id: call.call_id,
-                            tool_name: call.tool_name,
-                            content,
-                            is_error: false,
-                            trust: TrustLevel::Trusted,
-                            denial_source: None,
-                            raw_byte_len: len,
-                        });
+                        *slot = ToolCallSlot::Settled(result);
                     }
                     ResumeDecision::Reject { source, reason } => {
-                        let len = reason.len();
-                        *slot = ToolCallSlot::Settled(ToolCallResult {
-                            details: None,
-                            call_id: call.call_id,
-                            tool_name: call.tool_name,
-                            content: json!({ "denied": reason }),
-                            is_error: true,
-                            trust: TrustLevel::Trusted,
-                            denial_source: Some(source),
-                            raw_byte_len: len,
-                        });
+                        *slot = ToolCallSlot::Settled(ToolCallResult::error(
+                            &call,
+                            json!({ "denied": reason }),
+                            Some(source),
+                        ));
                     }
                 }
             }
@@ -3454,6 +3431,59 @@ fn commit_verified_output(
     ]
 }
 
+fn bump_truncation_retry(state: &mut InstanceState) -> (String, u8) {
+    let turn = state.active_turn.as_mut().unwrap();
+    turn.truncation_retries += 1;
+    (turn.turn_id.clone(), turn.truncation_retries)
+}
+
+fn retry_after_length_notice(state: &mut InstanceState, entries: Vec<FrameEntry>) -> Vec<Effect> {
+    let mut effects = vec![Effect::PersistFrameAppend {
+        fence: state.fence,
+        entries,
+    }];
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.phase = TurnPhase::Preparing;
+    }
+    effects.extend(advance_from_preparing(state));
+    effects
+}
+
+fn schedule_model_retry(
+    state: &mut InstanceState,
+    base_backoff_ms: u64,
+    retry_after_ms: Option<u64>,
+    now_ms: u64,
+) -> Option<Vec<Effect>> {
+    let max = state.template.budget_policy.max_model_retries;
+    let turn = state.active_turn.as_mut().unwrap();
+    if turn.model_retries >= max {
+        return None;
+    }
+    turn.model_retries += 1;
+    turn.step_index = turn.step_index.saturating_sub(1);
+    state.tree_budget.refund();
+    turn.activity_generation += 1;
+    let exp_backoff = base_backoff_ms
+        .saturating_mul(1u64 << turn.model_retries.min(20))
+        .min(MAX_BACKOFF_MS);
+    let backoff = retry_after_ms.unwrap_or(exp_backoff);
+    let retry_at_ms = now_ms.saturating_add(backoff);
+    turn.phase = TurnPhase::BackoffWait { retry_at_ms };
+    Some(vec![Effect::ScheduleBackoff {
+        turn_id: turn.turn_id.clone(),
+        generation: turn.activity_generation,
+        retry_at_ms,
+    }])
+}
+
+fn model_retry_exhausted(state: &mut InstanceState, detail: impl Into<String>) -> Vec<Effect> {
+    if let Some(effects) = try_failover_to_fallback(state) {
+        return effects;
+    }
+    fail_active_turn(state, FailureCode::ModelFatal, detail)
+}
+
 fn handle_model_failed(
     state: &mut InstanceState,
     request_id: u64,
@@ -3473,86 +3503,22 @@ fn handle_model_failed(
 
     match error {
         ModelError::TransientRateLimit { retry_after_ms } => {
-            let max = state.template.budget_policy.max_model_retries;
-            let turn = state.active_turn.as_mut().unwrap();
-            if turn.model_retries < max {
-                turn.model_retries += 1;
-                turn.step_index = turn.step_index.saturating_sub(1);
-                state.tree_budget.refund();
-                turn.activity_generation += 1;
-                let exp_backoff = 1_000u64
-                    .saturating_mul(1u64 << turn.model_retries.min(20))
-                    .min(MAX_BACKOFF_MS);
-                let backoff = retry_after_ms.unwrap_or(exp_backoff);
-                let retry_at_ms = now_ms.saturating_add(backoff);
-                turn.phase = TurnPhase::BackoffWait { retry_at_ms };
-                return vec![Effect::ScheduleBackoff {
-                    turn_id: turn.turn_id.clone(),
-                    generation: turn.activity_generation,
-                    retry_at_ms,
-                }];
-            }
-            if let Some(effects) = try_failover_to_fallback(state) {
+            if let Some(effects) = schedule_model_retry(state, 1_000, retry_after_ms, now_ms) {
                 return effects;
             }
-            fail_active_turn(
-                state,
-                FailureCode::ModelFatal,
-                "rate limit retries exhausted",
-            )
+            model_retry_exhausted(state, "rate limit retries exhausted")
         }
         ModelError::Overloaded { retry_after_ms } => {
-            let max = state.template.budget_policy.max_model_retries;
-            let turn = state.active_turn.as_mut().unwrap();
-            if turn.model_retries < max {
-                turn.model_retries += 1;
-                turn.step_index = turn.step_index.saturating_sub(1);
-                state.tree_budget.refund();
-                turn.activity_generation += 1;
-                let exp_backoff = 2_000u64
-                    .saturating_mul(1u64 << turn.model_retries.min(20))
-                    .min(MAX_BACKOFF_MS);
-                let backoff = retry_after_ms.unwrap_or(exp_backoff);
-                let retry_at_ms = now_ms.saturating_add(backoff);
-                turn.phase = TurnPhase::BackoffWait { retry_at_ms };
-                return vec![Effect::ScheduleBackoff {
-                    turn_id: turn.turn_id.clone(),
-                    generation: turn.activity_generation,
-                    retry_at_ms,
-                }];
-            }
-            if let Some(effects) = try_failover_to_fallback(state) {
+            if let Some(effects) = schedule_model_retry(state, 2_000, retry_after_ms, now_ms) {
                 return effects;
             }
-            fail_active_turn(
-                state,
-                FailureCode::ModelFatal,
-                "provider overloaded; retries exhausted",
-            )
+            model_retry_exhausted(state, "provider overloaded; retries exhausted")
         }
         ModelError::TransientNetwork { detail } => {
-            let max = state.template.budget_policy.max_model_retries;
-            let turn = state.active_turn.as_mut().unwrap();
-            if turn.model_retries < max {
-                turn.model_retries += 1;
-                turn.step_index = turn.step_index.saturating_sub(1);
-                state.tree_budget.refund();
-                turn.activity_generation += 1;
-                let backoff = 500u64
-                    .saturating_mul(1u64 << turn.model_retries.min(20))
-                    .min(MAX_BACKOFF_MS);
-                let retry_at_ms = now_ms.saturating_add(backoff);
-                turn.phase = TurnPhase::BackoffWait { retry_at_ms };
-                return vec![Effect::ScheduleBackoff {
-                    turn_id: turn.turn_id.clone(),
-                    generation: turn.activity_generation,
-                    retry_at_ms,
-                }];
-            }
-            if let Some(effects) = try_failover_to_fallback(state) {
+            if let Some(effects) = schedule_model_retry(state, 500, None, now_ms) {
                 return effects;
             }
-            fail_active_turn(state, FailureCode::ModelFatal, detail)
+            model_retry_exhausted(state, detail)
         }
         ModelError::RunawayRepetition { detail } => {
             let (turn_id, stream_gen) = {
@@ -3841,16 +3807,7 @@ fn persist_cancelled_slots(
         let result = match slot {
             ToolCallSlot::Settled(r) => r,
             ToolCallSlot::Running(c) | ToolCallSlot::AwaitingResume { call: c, .. } => {
-                ToolCallResult {
-                    details: None,
-                    call_id: c.call_id,
-                    tool_name: c.tool_name,
-                    content: json!({ "aborted": "Cancelled by user" }),
-                    is_error: true,
-                    trust: TrustLevel::Trusted,
-                    denial_source: Some(DenialSource::User),
-                    raw_byte_len: 17,
-                }
+                ToolCallResult::aborted(&c, CANCELLED_BY_USER_REASON, DenialSource::User)
             }
         };
         entries.push(push_tool_result(state, turn_id, result, true));
@@ -3923,16 +3880,8 @@ fn handle_cancel(state: &mut InstanceState, reason: CancelReason) -> Vec<Effect>
         TurnPhase::PersistingToolCalls { calls, .. } => {
             let mut entries = Vec::with_capacity(calls.len());
             for c in calls {
-                let aborted = ToolCallResult {
-                    details: None,
-                    call_id: c.call_id,
-                    tool_name: c.tool_name,
-                    content: json!({ "aborted": "Cancelled by user" }),
-                    is_error: true,
-                    trust: TrustLevel::Trusted,
-                    denial_source: Some(DenialSource::User),
-                    raw_byte_len: 17,
-                };
+                let aborted =
+                    ToolCallResult::aborted(&c, CANCELLED_BY_USER_REASON, DenialSource::User);
                 entries.push(push_tool_result(state, &turn_id, aborted, true));
             }
             if !entries.is_empty() {
@@ -4127,15 +4076,5 @@ fn resolve_call_policy(
 }
 
 fn bridge_error_slot(call: PendingToolCall, msg: String) -> ToolCallSlot {
-    let len = msg.len();
-    ToolCallSlot::Settled(ToolCallResult {
-        details: None,
-        call_id: call.call_id,
-        tool_name: call.tool_name,
-        content: json!({ "error": msg }),
-        is_error: true,
-        trust: TrustLevel::Trusted,
-        denial_source: None,
-        raw_byte_len: len,
-    })
+    ToolCallSlot::Settled(ToolCallResult::error(&call, json!({ "error": msg }), None))
 }

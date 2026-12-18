@@ -6,7 +6,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Union
+from typing import Any, Iterable, Mapping, Optional, Union
 
 SkillSource = Union["Skill", str, "os.PathLike[str]"]
 
@@ -82,6 +82,9 @@ class Skill:
     instructions: str
     version: str = "1.0.0"
     resources: Mapping[str, str] = field(default_factory=dict, hash=False)
+    _path: Optional[str] = field(
+        default=None, init=False, repr=False, compare=False, hash=False
+    )
 
     def __post_init__(self) -> None:
         """Validates the fields and sorts the resources by path."""

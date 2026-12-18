@@ -24,3 +24,36 @@ pub struct ActorContext {
     /// grant or a permission rule.
     pub approved_by_person: bool,
 }
+
+impl ActorContext {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        instance_id: InstanceId,
+        root_instance_id: InstanceId,
+        fence: u64,
+        turn_id: String,
+        root_turn_id: String,
+        depth: u8,
+        template_generation: u64,
+        tool_call_id: Option<String>,
+        tree_budget: Arc<ExecutionTreeBudget>,
+        cancel: CancellationToken,
+        plan_mode: bool,
+        approved_by_person: bool,
+    ) -> Self {
+        Self {
+            instance_id,
+            root_instance_id,
+            fence,
+            turn_id,
+            root_turn_id,
+            depth,
+            tool_call_id,
+            tree_budget,
+            cancel,
+            template_generation,
+            plan_mode,
+            approved_by_person,
+        }
+    }
+}

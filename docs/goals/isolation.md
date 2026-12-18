@@ -11,7 +11,7 @@ Tools act only within what the current workspace is allowed to touch.
 
 ## Why
 
-Today the daemon is one local trust domain: every connection shares access to its data. That is fine for one developer and unacceptable for a product serving many users, or for an agent editing a real repository.
+A daemon that serves one developer still runs agents against real repositories and shared machines, and a product serving many users cannot put every connection and workspace in one local trust domain where each can reach the others' data. Workspace-scoped grants and checked execution boundaries are needed before either can be trusted with more than a single local user.
 
 ## Done when
 

@@ -1,3 +1,10 @@
+//! Fence scrubbing and runaway-output watches for provider streams, plus the shared collector.
+
+use borril_kernel::{StopReason, TokenUsage};
+use borril_providers::{ProviderError, ProviderEvent};
+use futures::StreamExt;
+use tokio_util::sync::CancellationToken;
+
 #[derive(Clone, Debug)]
 pub struct FenceScrubber {
     tags: Vec<(String, String)>,
@@ -187,4 +194,57 @@ impl RunawayStreamWatch {
         }
         None
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CollectedProviderStream {
+    pub(crate) text: String,
+    pub(crate) usage: TokenUsage,
+    pub(crate) stop_reason: Option<StopReason>,
+    pub(crate) tool_call_started: bool,
+    pub(crate) tool_call_ready: bool,
+    pub(crate) cancelled: bool,
+    pub(crate) error: Option<ProviderError>,
+}
+
+pub(crate) async fn collect_provider_stream<S>(
+    stream: &mut S,
+    scrubber: &mut FenceScrubber,
+    cancel: &CancellationToken,
+) -> CollectedProviderStream
+where
+    S: futures::Stream<Item = ProviderEvent> + Unpin,
+{
+    let mut collected = CollectedProviderStream::default();
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                collected.cancelled = true;
+                break;
+            }
+            event = stream.next() => event,
+        };
+        match next {
+            None => break,
+            Some(ProviderEvent::TextDelta(chunk)) => {
+                collected.text.push_str(&scrubber.push(&chunk));
+            }
+            Some(ProviderEvent::Usage(usage)) => collected.usage = usage,
+            Some(ProviderEvent::Completed { usage, stop_reason }) => {
+                collected.usage = usage;
+                collected.stop_reason = Some(stop_reason);
+                break;
+            }
+            Some(ProviderEvent::Error(error)) => {
+                collected.error = Some(error);
+                break;
+            }
+            Some(ProviderEvent::ToolCallStarted { .. }) => collected.tool_call_started = true,
+            Some(ProviderEvent::ToolCallReady { .. }) => collected.tool_call_ready = true,
+            Some(_) => {}
+        }
+    }
+    collected.text.push_str(&scrubber.finish());
+    collected
 }

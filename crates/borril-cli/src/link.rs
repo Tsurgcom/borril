@@ -15,7 +15,8 @@ use borril_runtime::{
     DialogAnswer, InstanceInspection, RestorePlan, RestoreRequest, RuntimeError, Session,
     SessionInput, TurnInput,
 };
-use borrild::wire::{RpcError, WireFrame, read_frame, write_frame};
+use borrild::methods::{Method, Notification, method_spec_by_id};
+use borrild::wire::{CONFIRMATION_REQUIRED, RpcError, WireFrame, read_frame, write_frame};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
@@ -52,7 +53,9 @@ fn confirmation(e: &RpcError) -> Option<ConfirmationRequired> {
         .and_then(|d| serde_json::from_value(d).ok())
 }
 
-const CONFIRMATION_REQUIRED: i32 = -32008;
+fn method_name(method: Method) -> &'static str {
+    method_spec_by_id(method).name
+}
 
 /// What a dry run or a restore of files found; `None` when the turn had no checkpoint.
 pub type Restore = Result<Option<RestorePlan>, String>;
@@ -68,7 +71,10 @@ impl Backend {
             Self::Local(rt) => rt.commands(template_id).await.map_err(|e| e.to_string()),
             Self::Remote(remote) => {
                 let reply = remote
-                    .call("command.list", json!({ "template_id": template_id }))
+                    .call(
+                        method_name(Method::CommandList),
+                        json!({ "template_id": template_id }),
+                    )
                     .await?;
                 decode(reply.get("commands").cloned().unwrap_or(Value::Null))
             }
@@ -150,7 +156,7 @@ impl Link {
                     .ok_or("this connection follows one conversation already")?;
                 remote
                     .call(
-                        "instance.watch",
+                        method_name(Method::InstanceWatch),
                         json!({ "instance_id": self.id.canonical() }),
                     )
                     .await?;
@@ -170,7 +176,7 @@ impl Link {
             Inner::Remote(remote) => {
                 let reply = remote
                     .call(
-                        "instance.inspect",
+                        method_name(Method::InstanceInspect),
                         json!({ "instance_id": self.id.canonical() }),
                     )
                     .await?;
@@ -193,7 +199,7 @@ impl Link {
             Inner::Remote(remote) => {
                 let reply = remote
                     .call(
-                        "instance.history",
+                        method_name(Method::InstanceHistory),
                         json!({
                             "instance_id": self.id.canonical(),
                             "after_seq": after,
@@ -224,7 +230,7 @@ impl Link {
             Inner::Remote(remote) => {
                 let reply = match remote
                     .request(
-                        "instance.dispatch",
+                        method_name(Method::InstanceDispatch),
                         json!({
                             "instance_id": self.id.canonical(),
                             "payload": { "message": text },
@@ -265,7 +271,7 @@ impl Link {
             Inner::Remote(remote) => {
                 let reply = remote
                     .call(
-                        "instance.dispatch",
+                        method_name(Method::InstanceDispatch),
                         json!({
                             "instance_id": self.id.canonical(),
                             "payload": { "message": text },
@@ -305,7 +311,7 @@ impl Link {
             Inner::Remote(remote) => {
                 let reply = remote
                     .call(
-                        "instance.events_since",
+                        method_name(Method::InstanceEventsSince),
                         json!({ "instance_id": self.id.canonical(), "after_seq": after, "limit": 1 }),
                     )
                     .await?;
@@ -335,7 +341,7 @@ impl Link {
             Inner::Remote(remote) => {
                 let reply = remote
                     .call(
-                        "instance.steer",
+                        method_name(Method::InstanceSteer),
                         json!({ "instance_id": self.id.canonical(), "content": text }),
                     )
                     .await?;
@@ -351,7 +357,7 @@ impl Link {
             Inner::Remote(remote) => {
                 let _ = remote
                     .call(
-                        "instance.cancel",
+                        method_name(Method::InstanceCancel),
                         json!({ "instance_id": self.id.canonical(), "scope": "turn" }),
                     )
                     .await;
@@ -392,7 +398,7 @@ impl Link {
                 if let Some(rule) = rule {
                     remote
                         .call(
-                            "instance.add_permission_rule",
+                            method_name(Method::InstanceAddPermissionRule),
                             json!({
                                 "template_id": self.id.template_id,
                                 "key": self.id.key,
@@ -408,7 +414,7 @@ impl Link {
                 };
                 remote
                     .call(
-                        "instance.resume",
+                        method_name(Method::InstanceResume),
                         json!({
                             "instance_id": self.id.canonical(),
                             "interaction_id": id,
@@ -432,7 +438,7 @@ impl Link {
             Inner::Remote(remote) => {
                 let reply = remote
                     .call(
-                        "instance.suggest_rule",
+                        method_name(Method::InstanceSuggestRule),
                         json!({
                             "template_id": self.id.template_id,
                             "key": self.id.key,
@@ -463,7 +469,7 @@ impl Link {
             },
             Inner::Remote(remote) => match remote
                 .request(
-                    "command.invoke",
+                    method_name(Method::CommandInvoke),
                     json!({ "instance_id": self.id.canonical(), "name": name, "args": args }),
                 )
                 .await
@@ -494,7 +500,7 @@ impl Link {
                 .map_err(|e| e.to_string()),
             Inner::Remote(remote) => remote
                 .call(
-                    "instance.resume",
+                    method_name(Method::InstanceResume),
                     json!({
                         "instance_id": self.id.canonical(),
                         "interaction_id": id,
@@ -518,7 +524,10 @@ impl Link {
             Inner::Remote(remote) => {
                 let mut params = serde_json::to_value(&request).map_err(|e| e.to_string())?;
                 params["instance_id"] = json!(self.id.canonical());
-                match remote.request("instance.restore_files", params).await {
+                match remote
+                    .request(method_name(Method::InstanceRestoreFiles), params)
+                    .await
+                {
                     Ok(plan) => decode(plan).map(Some),
                     Err(e)
                         if e.data.as_ref().and_then(|d| d.get("checkpoint"))
@@ -543,7 +552,7 @@ impl Link {
             Inner::Remote(remote) => {
                 let reply = remote
                     .call(
-                        "instance.permission_mode",
+                        method_name(Method::InstancePermissionMode),
                         json!({ "template_id": self.id.template_id, "key": self.id.key }),
                     )
                     .await?;
@@ -565,7 +574,7 @@ impl Link {
                 .map_err(|e| e.to_string()),
             Inner::Remote(remote) => remote
                 .call(
-                    "instance.set_permission_mode",
+                    method_name(Method::InstanceSetPermissionMode),
                     json!({ "template_id": self.id.template_id, "key": self.id.key, "mode": mode }),
                 )
                 .await
@@ -636,8 +645,10 @@ impl Remote {
                                 let _ = waiter.send(result);
                             }
                         }
-                        WireFrame::Notification { method, params } if method == "agent.event" => {
-                            if let Ok(event) = serde_json::from_value(params["event"].clone()) {
+                        WireFrame::Notification { method, params } => {
+                            if method == Notification::AgentEvent.name()
+                                && let Ok(event) = serde_json::from_value(params["event"].clone())
+                            {
                                 let _ = events_tx.send(event);
                             }
                         }
@@ -658,7 +669,7 @@ impl Remote {
         });
         remote
             .call(
-                "host.hello",
+                method_name(Method::HostHello),
                 json!({
                     "protocol_version": borrild::wire::PROTOCOL_VERSION,
                     "host_id": format!("terminal-{}", uuid::Uuid::new_v4().simple()),
@@ -710,12 +721,22 @@ impl Remote {
 /// process holds: long enough for an exiting owner to let go.
 pub const HELD_PATIENCE: Duration = Duration::from_secs(20);
 
-/// What [`open_or_attach`] got: the database itself, or a connection to its holder.
+const HELD_RETRY: Duration = Duration::from_millis(200);
+
+/// What [`open_or_attach_opt`] got: the database itself, or a connection to its holder.
 pub enum Opened<T> {
     /// Nothing held the database, and this process opened it.
     Owner(T),
     /// Another process holds the database, and this one attached to it.
     Attached(Arc<Remote>),
+}
+
+/// Why [`open_or_attach_opt`] did not open or attach a database.
+pub enum OpenFailure {
+    /// Another process kept the database locked and never answered on its attach socket.
+    Held(String),
+    /// Opening failed for a reason other than the database being held.
+    Failed(String),
 }
 
 /// The attach socket of the SQLite database `db` names, when it names an existing file.
@@ -733,6 +754,47 @@ pub fn attach_socket(db: &str) -> Option<std::path::PathBuf> {
 ///
 /// Each attempt connects to the socket first, then tries `open`. A database held by a
 /// process that isn't answering yet, such as one starting or exiting, is tried again until
+/// [`HELD_PATIENCE`] runs out. `db` may be `None` when opening does not name a database
+/// that another process can hold.
+///
+/// # Errors
+///
+/// Returns [`OpenFailure::Failed`] with `open`'s error, or [`OpenFailure::Held`] when the
+/// holder never answers.
+pub async fn open_or_attach_opt<T, F, Fut>(
+    db: Option<&str>,
+    read_only: bool,
+    label: &str,
+    mut open: F,
+) -> Result<Opened<T>, OpenFailure>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, Box<dyn std::error::Error>>>,
+{
+    let deadline = tokio::time::Instant::now() + HELD_PATIENCE;
+    loop {
+        if let Some(socket) = db.and_then(attach_socket)
+            && let Ok(remote) = Remote::connect(&socket, read_only, label.to_string()).await
+        {
+            return Ok(Opened::Attached(remote));
+        }
+        let held = match open().await {
+            Ok(opened) => return Ok(Opened::Owner(opened)),
+            Err(e) if e.downcast_ref::<borrild::DatabaseHeld>().is_some() => e.to_string(),
+            Err(e) => return Err(OpenFailure::Failed(e.to_string())),
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(OpenFailure::Held(held));
+        }
+        tokio::time::sleep(HELD_RETRY).await;
+    }
+}
+
+/// Opens the database `db` with `open`, or, when another process holds it, attaches to that
+/// process through its socket.
+///
+/// Each attempt connects to the socket first, then tries `open`. A database held by a
+/// process that isn't answering yet, such as one starting or exiting, is tried again until
 /// [`HELD_PATIENCE`] runs out.
 ///
 /// # Errors
@@ -742,30 +804,18 @@ pub async fn open_or_attach<T, F, Fut>(
     db: &str,
     read_only: bool,
     label: &str,
-    mut open: F,
+    open: F,
 ) -> Result<Opened<T>, String>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, Box<dyn std::error::Error>>>,
 {
-    let deadline = tokio::time::Instant::now() + HELD_PATIENCE;
-    loop {
-        if let Some(socket) = attach_socket(db)
-            && let Ok(remote) = Remote::connect(&socket, read_only, label.to_string()).await
-        {
-            return Ok(Opened::Attached(remote));
-        }
-        let held = match open().await {
-            Ok(opened) => return Ok(Opened::Owner(opened)),
-            Err(e) if e.downcast_ref::<borrild::DatabaseHeld>().is_some() => e.to_string(),
-            Err(e) => return Err(e.to_string()),
-        };
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!(
-                "{held}, and that process does not answer on its attach socket"
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    match open_or_attach_opt(Some(db), read_only, label, open).await {
+        Ok(opened) => Ok(opened),
+        Err(OpenFailure::Held(held)) => Err(format!(
+            "{held}, and that process does not answer on its attach socket"
+        )),
+        Err(OpenFailure::Failed(e)) => Err(e),
     }
 }
 
@@ -776,14 +826,7 @@ where
 pub fn terminal_label(user: &str) -> String {
     let suffix = format!(" in terminal {}", std::process::id());
     let room = 64usize.saturating_sub(suffix.chars().count());
-    let user: String = user
-        .chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')
-        })
-        .take(room)
-        .collect();
+    let user: String = crate::sanitize::printable(user).take(room).collect();
     format!("{user}{suffix}")
 }
 

@@ -12,7 +12,6 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const GITLINK: &str = "160000";
 const SYMLINK: &str = "120000";
@@ -120,7 +119,7 @@ impl Point {
             turn_id: turn_id.to_owned(),
             kind,
             tree: Some(snap.tree),
-            at_ms: now_ms(),
+            at_ms: borril_runtime::time::now_epoch_ms(),
             excluded: snap.excluded,
             nested: snap.nested,
         }
@@ -168,13 +167,6 @@ pub(crate) struct Store {
 fn hash16(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn exclude_pattern(path: &str) -> Option<String> {
@@ -413,10 +405,8 @@ impl Store {
 
     fn save(&self, instance: &str, meta: &Meta) -> Result<(), String> {
         let path = self.meta_path(instance);
-        let tmp = path.with_extension("json.tmp");
         let body = serde_json::to_vec(meta).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, body)
-            .and_then(|()| std::fs::rename(&tmp, &path))
+        crate::fsutil::write_atomic(&path, &body, crate::fsutil::AtomicPermissions::Private)
             .map_err(|e| format!("can't write the checkpoint index: {e}"))?;
         self.sync_refs(instance, meta)
     }
@@ -654,7 +644,7 @@ impl Store {
                 turn_id: turn_id.to_owned(),
                 kind: Kind::Mark,
                 tree: None,
-                at_ms: now_ms(),
+                at_ms: borril_runtime::time::now_epoch_ms(),
                 excluded: Vec::new(),
                 nested: Vec::new(),
             });
@@ -1126,20 +1116,13 @@ pub(crate) struct StoreCheckpoints {
     pub(crate) store: Arc<Store>,
 }
 
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, CheckpointError> + Send + 'static,
-) -> Result<T, CheckpointError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|e| CheckpointError::Failed(e.to_string()))?
-}
-
 #[async_trait]
 impl FileCheckpoints for StoreCheckpoints {
     async fn list(&self, instance: &InstanceId) -> Result<Vec<CheckpointInfo>, CheckpointError> {
         let store = self.store.clone();
         let key = instance.canonical();
-        blocking(move || store.list_blocking(&key)).await
+        crate::blocking::spawn_blocking(move || store.list_blocking(&key), CheckpointError::Failed)
+            .await
     }
 
     async fn restore(
@@ -1149,7 +1132,11 @@ impl FileCheckpoints for StoreCheckpoints {
     ) -> Result<RestorePlan, CheckpointError> {
         let store = self.store.clone();
         let key = instance.canonical();
-        blocking(move || store.restore_blocking(&key, request)).await
+        crate::blocking::spawn_blocking(
+            move || store.restore_blocking(&key, request),
+            CheckpointError::Failed,
+        )
+        .await
     }
 }
 

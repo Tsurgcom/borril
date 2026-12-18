@@ -56,7 +56,7 @@ RUN --mount=type=cache,id=borril-cargo-registry,target=/usr/local/cargo/registry
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER CC_x86_64_unknown_linux_gnu AR_x86_64_unknown_linux_gnu; \
     fi \
  && cargo build --locked --release --target "$target" -p borrild --bin borrild --features postgres \
- && cargo build --locked --release --target "$target" -p borril-cli --bin borril \
+ && cargo build --locked --release --target "$target" -p borril-cli --bin borril --features postgres \
  && install -D -m 0755 "target/$target/release/borrild" /out/usr/local/bin/borrild \
  && install -D -m 0755 "target/$target/release/borril" /bin-out/borril \
  && install -m 0755 "target/$target/release/borrild" /bin-out/borrild \
@@ -76,8 +76,7 @@ LABEL org.opencontainers.image.title="borrild" \
 COPY --from=build --chown=65532:65532 /out/ /
 COPY --from=build /cfg/ /
 USER 65532:65532
-ENV BORRIL_PROFILE=production \
-    BORRIL_CONFIG=/etc/borril/borril.toml
+ENV BORRIL_CONFIG=/etc/borril/borril.toml
 VOLUME ["/var/lib/borril", "/run/borril"]
 ENTRYPOINT ["/usr/local/bin/borrild", "--profile", "production"]
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \

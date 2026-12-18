@@ -1,9 +1,10 @@
+use crate::policy::ToolPolicies;
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
 use borril_kernel::{
-    InstanceId, ModelRef, PendingInteraction, PermissionMode, PermissionRule, RuleScope,
-    RuleSubject, ScopedRule,
+    InstanceId, ModelRef, PendingInteraction, PermissionMode, PermissionRule, PermissionSettings,
+    RuleScope, RuleSubject, ScopedRule,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The permission settings a host gives a template: its sessions' default mode and the model
 /// that judges calls in [`PermissionMode::Auto`].
@@ -90,6 +91,8 @@ impl BorrilRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         f(map.entry(template_id.to_string()).or_default());
+        drop(map);
+        self.inner().bump_registry_generation();
     }
 
     /// Sets the permission mode one session runs in, or `None` to follow its template.
@@ -139,6 +142,45 @@ impl BorrilRuntime {
             .await?
             .and_then(|inspection| inspection.permission_mode);
         Ok(own.unwrap_or_else(|| self.template_permission_mode(&instance_id.template_id)))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ScopedPermissionInputs {
+    pub(crate) rules: Vec<ScopedRule>,
+    pub(crate) session_grants: BTreeSet<String>,
+    pub(crate) secrets: BTreeMap<String, String>,
+}
+
+pub(crate) fn permission_settings(
+    mode: PermissionMode,
+    policies: &ToolPolicies,
+    judge_available: bool,
+    review_calls: bool,
+    rules: Vec<ScopedRule>,
+    session_grants: BTreeSet<String>,
+    secrets: BTreeMap<String, String>,
+) -> PermissionSettings {
+    PermissionSettings {
+        mode,
+        tools: policies
+            .permissions
+            .iter()
+            .map(|(name, permission)| (name.clone(), *permission))
+            .collect(),
+        session_grants,
+        judge_available,
+        review_calls,
+        rules,
+        subjects: policies
+            .subjects
+            .iter()
+            .map(|(name, subject)| (name.clone(), subject.clone()))
+            .collect(),
+        home: home_dir(),
+        plan_safe: policies.plan_safe.iter().cloned().collect(),
+        egress: policies.egress.iter().cloned().collect(),
+        secrets,
     }
 }
 
@@ -224,6 +266,21 @@ impl RuntimeInner {
             .unwrap_or_default()
     }
 
+    pub(crate) fn permission_scope(
+        &self,
+        scope: &InstanceId,
+        policies: &ToolPolicies,
+    ) -> ScopedPermissionInputs {
+        ScopedPermissionInputs {
+            rules: self.rules_now(scope),
+            session_grants: policies
+                .granted(&self.session_grants_for(scope))
+                .into_iter()
+                .collect(),
+            secrets: self.secrets_of(scope),
+        }
+    }
+
     pub(crate) async fn effective_rules(&self, session: &InstanceId) -> Vec<ScopedRule> {
         self.rules_now(session)
     }
@@ -275,9 +332,8 @@ impl RuntimeInner {
 }
 
 pub(crate) fn home_dir() -> Option<String> {
-    std::env::var("HOME")
-        .ok()
-        .filter(|home| home.starts_with('/'))
+    crate::paths::home_dir(|name| std::env::var(name).ok())
+        .and_then(|path| path.into_os_string().into_string().ok())
 }
 
 impl BorrilRuntime {

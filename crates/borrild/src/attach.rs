@@ -5,7 +5,8 @@
 //! database tries that socket first and, when it answers, works as a client of the holder
 //! instead of failing on the lock.
 
-use crate::server::{DaemonState, PeerRole, serve_connection_as};
+use crate::methods::PeerRole;
+use crate::server::{DaemonState, serve_connection_as};
 use crate::sys;
 use sha2::{Digest, Sha256};
 use std::io;
@@ -183,19 +184,8 @@ pub fn project_db_path(
     project: &Path,
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<PathBuf, String> {
-    let set = |name: &str| var(name).filter(|v| !v.trim().is_empty());
-    let data = if let Some(home) = set("BORRIL_HOME") {
-        PathBuf::from(home)
-    } else if let Some(data) = set("XDG_DATA_HOME") {
-        PathBuf::from(data).join("borril")
-    } else if let Some(home) = set("HOME") {
-        PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("borril")
-    } else {
-        return Err("no place for the project database; set BORRIL_HOME".into());
-    };
+    let data = borril_runtime::paths::data_dir(&var)
+        .ok_or_else(|| "no place for the project database; set BORRIL_HOME".to_string())?;
     let canonical = std::fs::canonicalize(project)
         .map_err(|e| format!("cannot resolve {}: {e}", project.display()))?;
     let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());

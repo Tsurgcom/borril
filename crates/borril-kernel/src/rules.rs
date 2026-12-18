@@ -1,3 +1,4 @@
+use crate::shell::{INTERPRETERS, expand_home, normalize, shell_floor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -441,13 +442,7 @@ pub fn suggest_rule(
             if !vouched || parts.len() != 1 || runs_other_code(&parts[0]) {
                 return None;
             }
-            let fallback = crate::ShellPolicy {
-                root: "/".into(),
-                read_tool: None,
-                sandboxed: false,
-            };
-            let policy = shell.as_ref().unwrap_or(&fallback);
-            if crate::classify_shell(command, policy, home).floor.is_some() {
+            if shell_floor(command, shell.as_ref(), home).is_some() {
                 return None;
             }
             let words: Vec<&str> = parts[0].split(' ').take(2).collect();
@@ -463,39 +458,6 @@ pub fn suggest_rule(
         RuleAction::Allow,
     ))
 }
-
-pub(crate) const INTERPRETERS: &[&str] = &[
-    "python",
-    "python2",
-    "python3",
-    "pypy",
-    "pypy3",
-    "node",
-    "nodejs",
-    "deno",
-    "bun",
-    "ruby",
-    "irb",
-    "perl",
-    "php",
-    "lua",
-    "luajit",
-    "tclsh",
-    "Rscript",
-    "julia",
-    "osascript",
-    "pwsh",
-    "powershell",
-    "bash",
-    "sh",
-    "zsh",
-    "dash",
-    "ksh",
-    "fish",
-    "csh",
-    "tcsh",
-    "busybox",
-];
 
 const WRAPPERS: &[&str] = &[
     "env",
@@ -604,33 +566,6 @@ impl NormalPath {
             .as_deref()
             .is_some_and(|relative| path_glob(pattern, relative))
     }
-}
-
-pub(crate) fn expand_home(raw: &str, home: Option<&str>) -> String {
-    match home {
-        Some(home) if raw == "~" => home.to_string(),
-        Some(home) if raw.starts_with("~/") => {
-            format!("{}/{}", home.trim_end_matches('/'), &raw[2..])
-        }
-        _ => raw.to_string(),
-    }
-}
-
-pub(crate) fn normalize(path: &str) -> Option<String> {
-    if !path.starts_with('/') {
-        return None;
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    Some(format!("/{}", parts.join("/")))
 }
 
 fn path_glob(pattern: &str, path: &str) -> bool {

@@ -24,6 +24,7 @@ from .types import (
     BorrilRpcError,
     BorrilSuspendedError,
     BorrilTurnError,
+    ReasoningEffort,
     ResumeDecision,
 )
 
@@ -278,7 +279,18 @@ class Repl:
             if words[0] == "default":
                 switch = await self.session.reset_model()
             else:
-                effort = words[1] if len(words) == 2 else None
+                effort: Optional[ReasoningEffort] = None
+                if len(words) == 2:
+                    try:
+                        effort = ReasoningEffort(words[1])
+                    except ValueError:
+                        allowed = ", ".join(e.value for e in ReasoningEffort)
+                        self._say(
+                            f"unknown reasoning effort {words[1]!r}; expected one of "
+                            f"{allowed}",
+                            _YELLOW,
+                        )
+                        return
                 switch = await self.session.switch_model(words[0], effort)
         except BorrilRpcError as err:
             self._say(f"cannot switch to {arg}: {err.message}", _YELLOW)

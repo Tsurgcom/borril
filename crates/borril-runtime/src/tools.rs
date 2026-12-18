@@ -1,4 +1,7 @@
 use crate::actor::EventBus;
+use crate::builtins::{
+    LOAD_SKILL_TOOL, READ_ARTIFACT_TOOL, RECALL_VAULT_TOOL, SPAWN_SUBAGENT_TOOL,
+};
 use crate::context::ActorContext;
 use crate::events::AgentEvent;
 use crate::hooks::{AfterToolInput, BeforeToolDecision, BeforeToolInput, HookHandler};
@@ -93,25 +96,6 @@ pub struct ScopedToolRegistry {
 }
 
 impl ScopedToolRegistry {
-    pub fn assemble(
-        template: &TemplateSpec,
-        global_tools: &HashMap<String, Arc<dyn ToolHandler>>,
-    ) -> Result<Self, String> {
-        let mut scoped = HashMap::with_capacity(template.tools.len());
-        for spec in &template.tools {
-            let handler = global_tools.get(&spec.name).ok_or_else(|| {
-                format!(
-                    "template '{}' references unregistered tool '{}'",
-                    template.id, spec.name
-                )
-            })?;
-            scoped.insert(spec.name.clone(), handler.clone());
-        }
-        Ok(Self {
-            handlers: Arc::new(scoped),
-        })
-    }
-
     pub fn resolve_permitted(
         template: &TemplateSpec,
         global_tools: &HashMap<String, Arc<dyn ToolHandler>>,
@@ -475,7 +459,7 @@ impl BorrilSpawnSubagentHandler {
 
     pub fn tool_spec(allowed: &[String]) -> ToolSpec {
         ToolSpec {
-            name: "spawn_subagent".into(),
+            name: SPAWN_SUBAGENT_TOOL.into(),
             description: format!(
                 "Delegate a scoped task to a subagent and wait for its result (allowed templates: {}). \
                  The result includes a subagent_id. A subagent that was stopped keeps its work and can be resumed.",
@@ -577,7 +561,7 @@ impl BorrilReadArtifactHandler {
 
     pub fn tool_spec() -> ToolSpec {
         ToolSpec {
-            name: "read_artifact".into(),
+            name: READ_ARTIFACT_TOOL.into(),
             description:
                 "Read a chunk of a spilled artifact (`art_...` handle) from the Artifact store."
                     .into(),
@@ -695,7 +679,7 @@ impl BorrilLoadSkillHandler {
 
     pub fn tool_spec() -> ToolSpec {
         ToolSpec {
-            name: "load_skill".into(),
+            name: LOAD_SKILL_TOOL.into(),
             description:
                 "Load the full instructions for an on-demand skill listed in <available_skills>."
                     .into(),
@@ -761,7 +745,7 @@ impl BorrilVaultRecallHandler {
 
     pub fn tool_spec() -> ToolSpec {
         ToolSpec {
-            name: "recall_vault".into(),
+            name: RECALL_VAULT_TOOL.into(),
             description:
                 "Search this instance's isolated episodic Vault memory (0-LLM FTS5 recall).".into(),
             params_schema: json!({
@@ -1339,42 +1323,6 @@ pub(crate) async fn review_tool_calls(
 
 type ResourceKeyLockMap = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 
-pub async fn execute_tool_batch(
-    registry: &ScopedToolRegistry,
-    store: Arc<dyn BorrilStore>,
-    hygiene: Arc<OutputHygiene>,
-    ctx: ActorContext,
-    calls: Vec<ExecutableToolCall>,
-    now_ms: u64,
-) -> Vec<(String, ToolExecutionOutcome)> {
-    execute_tool_batch_with_hooks(registry, store, hygiene, None, None, ctx, calls, now_ms).await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_tool_batch_with_hooks(
-    registry: &ScopedToolRegistry,
-    store: Arc<dyn BorrilStore>,
-    hygiene: Arc<OutputHygiene>,
-    hooks: Option<Arc<dyn HookHandler>>,
-    telemetry: Option<TelemetryExporter>,
-    ctx: ActorContext,
-    calls: Vec<ExecutableToolCall>,
-    now_ms: u64,
-) -> Vec<(String, ToolExecutionOutcome)> {
-    execute_tool_batch_with_options(
-        registry,
-        store,
-        hygiene,
-        hooks,
-        telemetry,
-        ctx,
-        calls,
-        now_ms,
-        ToolBatchOptions::default(),
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_tool_batch_with_options(
     registry: &ScopedToolRegistry,
@@ -1542,19 +1490,14 @@ async fn run_single_tool_call(
         Ok(handler) => handler,
         Err(message) => {
             finish_tool_telemetry(
-                &store,
                 telemetry.as_ref(),
                 opts.event_bus.as_ref(),
-                &hygiene,
                 &call_ctx,
                 &call.tool_name,
                 &call.call_id,
                 &item_id,
-                &redacted_initial_args,
-                opts.step_index,
                 start_ns,
                 started,
-                now_ms,
                 &ToolExecutionOutcome::Error {
                     message: message.clone(),
                 },
@@ -1585,19 +1528,14 @@ async fn run_single_tool_call(
             message: hygiene.sanitize_error(&message, opts.max_error_bytes),
         };
         finish_tool_telemetry(
-            &store,
             telemetry.as_ref(),
             opts.event_bus.as_ref(),
-            &hygiene,
             &call_ctx,
             &call.tool_name,
             &call.call_id,
             &item_id,
-            &redacted_initial_args,
-            opts.step_index,
             start_ns,
             started,
-            now_ms,
             &outcome,
         )
         .await;
@@ -1722,21 +1660,15 @@ async fn run_single_tool_call(
         suspend @ ToolExecutionOutcome::Suspend { .. } => suspend,
     };
 
-    let redacted_effective_args = hygiene.redact_value(effective_args);
     finish_tool_telemetry(
-        &store,
         telemetry.as_ref(),
         opts.event_bus.as_ref(),
-        &hygiene,
         &call_ctx,
         &call.tool_name,
         &call.call_id,
         &item_id,
-        &redacted_effective_args,
-        opts.step_index,
         start_ns,
         started,
-        now_ms,
         &sanitized,
     )
     .await;
@@ -1746,19 +1678,14 @@ async fn run_single_tool_call(
 
 #[allow(clippy::too_many_arguments)]
 async fn finish_tool_telemetry(
-    store: &Arc<dyn BorrilStore>,
     telemetry: Option<&TelemetryExporter>,
     event_bus: Option<&EventBus>,
-    hygiene: &OutputHygiene,
     ctx: &ActorContext,
     tool_name: &str,
     call_id: &str,
     item_id: &str,
-    redacted_args: &Value,
-    step_index: u32,
     start_ns: u64,
     started: Instant,
-    now_ms: u64,
     outcome: &ToolExecutionOutcome,
 ) {
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -1807,8 +1734,6 @@ async fn finish_tool_telemetry(
         is_error,
         error_message,
     );
-
-    let _ = (store, hygiene, redacted_args, step_index, now_ms);
 }
 
 fn emit_tool_span(

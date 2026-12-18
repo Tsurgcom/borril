@@ -4,6 +4,10 @@ use crate::actor::{
     build_instance_state, fresh_turn_tree_budget, now_epoch_ms, run_instance_actor,
 };
 use crate::builder::RuntimeBuilder;
+use crate::builtins::{
+    ASK_USER_TOOL, LOAD_SKILL_TOOL, PROPOSE_PLAN_TOOL, READ_ARTIFACT_TOOL, RECALL_VAULT_TOOL,
+    SPAWN_SUBAGENT_TOOL, WEB_SEARCH_TOOL,
+};
 use crate::compaction::CompactionReport;
 use crate::context::ActorContext;
 use crate::events::{AgentEvent, ToolProgress};
@@ -93,13 +97,13 @@ impl Default for RuntimeConfig {
 }
 
 pub(crate) const RESERVED_TOOL_NAMES: &[&str] = &[
-    "load_skill",
+    LOAD_SKILL_TOOL,
     crate::skills::RESOURCE_TOOL_NAME,
     SEARCH_TOOLS_NAME,
     CALL_TOOL_NAME,
-    "spawn_subagent",
-    "read_artifact",
-    "recall_vault",
+    SPAWN_SUBAGENT_TOOL,
+    READ_ARTIFACT_TOOL,
+    RECALL_VAULT_TOOL,
     crate::schedules::SCHEDULE_WAKEUP_TOOL,
     crate::schedules::LIST_SCHEDULES_TOOL,
     crate::schedules::CANCEL_SCHEDULE_TOOL,
@@ -250,6 +254,15 @@ pub struct ResumeHandle {
     pub events: EventSubscription,
 }
 
+pub(crate) fn validate_plan_exit_mode(mode: Option<PermissionMode>) -> Result<(), RuntimeError> {
+    if mode == Some(PermissionMode::Plan) {
+        return Err(RuntimeError::Validation(
+            "approving a plan leaves plan mode; choose another mode".into(),
+        ));
+    }
+    Ok(())
+}
+
 enum Answered {
     Proxied { turn_id: String },
     Suspended { turn_id: String },
@@ -302,6 +315,40 @@ pub(crate) struct RuntimeInner {
 }
 
 impl RuntimeInner {
+    pub(crate) async fn forget_instance_state(&self, instance_id: &InstanceId) {
+        let key = instance_id.canonical();
+        self.parked_notices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.answers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.secret_flow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.session_approved_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.conversation_rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.subagent_semaphores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.proxied_interactions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(instance, _), _| instance != &key);
+        self.buses.prune(&key);
+        self.prune_instance_lock(instance_id).await;
+    }
+
     fn claim_answer(&self, instance: &InstanceId, interaction_id: &str) -> bool {
         let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
         let key = instance.canonical();
@@ -380,6 +427,61 @@ impl RuntimeInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub(crate) async fn claim_instance_hydrated(
+        &self,
+        instance_id: &InstanceId,
+        lease_ms: u64,
+    ) -> Result<crate::store::HydratedInstance, StoreError> {
+        crate::store::shared::retry_store_op(|| {
+            self.store
+                .claim_and_hydrate(instance_id, &self.boot_id, lease_ms, now_epoch_ms())
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_claimed_instance(
+        &self,
+        instance_id: &InstanceId,
+        secrets_from: &InstanceId,
+        hydrated: crate::store::HydratedInstance,
+        template: Arc<TemplateSpec>,
+        provider: Arc<dyn ModelProvider>,
+        tree_budget: Arc<borril_kernel::ExecutionTreeBudget>,
+        is_child_subagent: bool,
+    ) -> (
+        borril_kernel::InstanceState,
+        Arc<TemplateSpec>,
+        Arc<dyn ModelProvider>,
+    ) {
+        self.reseed_secrets(instance_id, secrets_from).await;
+        let (template, provider) = self
+            .instance_model(
+                &template,
+                hydrated.model_override.as_ref(),
+                provider,
+                instance_id,
+            )
+            .await;
+        let mut state =
+            build_instance_state(hydrated, template.clone(), tree_budget, is_child_subagent);
+        state.set_model_context_window(Some(
+            provider
+                .capabilities(&template.model_policy.primary.model)
+                .max_context_tokens,
+        ));
+        if let Some(fallback) = template.model_policy.fallback.as_ref()
+            && let Some(fallback_provider) = self.get_provider(&fallback.provider).await
+        {
+            state.set_fallback_model_context_window(Some(
+                fallback_provider
+                    .capabilities(&fallback.model)
+                    .max_context_tokens,
+            ));
+        }
+        (state, template, provider)
     }
 
     pub(crate) async fn default_port_for_template(&self, template_id: &str) -> Option<String> {
@@ -524,13 +626,19 @@ impl RuntimeInner {
         let Some(identity) = self.tool_identity(instance_id, &tool_name).await else {
             return;
         };
-        let mut map = self
-            .session_approved_tools
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.entry(instance_id.canonical())
-            .or_default()
-            .insert(tool_name, identity);
+        let changed = {
+            let mut map = self
+                .session_approved_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let grants = map.entry(instance_id.canonical()).or_default();
+            let changed = grants.get(&tool_name) != Some(&identity);
+            grants.insert(tool_name, identity);
+            changed
+        };
+        if changed {
+            self.bump_registry_generation();
+        }
     }
 
     pub(crate) fn fanout_semaphore_for(&self, root_instance_id: &InstanceId) -> Arc<Semaphore> {
@@ -796,6 +904,18 @@ impl RuntimeInner {
         self.send_command_inner(instance_id, true, make_cmd).await
     }
 
+    pub(crate) async fn send_command_with_agent_events<F>(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+        make_cmd: F,
+    ) -> Result<(EventSubscription, AgentEventSubscription), RuntimeError>
+    where
+        F: Fn(OwnedRwLockReadGuard<()>) -> ActorCommand,
+    {
+        self.send_command_inner_events(instance_id, false, make_cmd)
+            .await
+    }
+
     async fn send_command_inner<F>(
         self: &Arc<Self>,
         instance_id: &InstanceId,
@@ -805,12 +925,26 @@ impl RuntimeInner {
     where
         F: Fn(OwnedRwLockReadGuard<()>) -> ActorCommand,
     {
+        self.send_command_inner_events(instance_id, require_existing, make_cmd)
+            .await
+            .map(|(events, _)| events)
+    }
+
+    async fn send_command_inner_events<F>(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+        require_existing: bool,
+        make_cmd: F,
+    ) -> Result<(EventSubscription, AgentEventSubscription), RuntimeError>
+    where
+        F: Fn(OwnedRwLockReadGuard<()>) -> ActorCommand,
+    {
         for attempt in 0..2 {
-            let (tx, guard, sub, _) = self
+            let (tx, guard, sub, agent_sub) = self
                 .ensure_resident_inner(instance_id, require_existing)
                 .await?;
             if tx.send(make_cmd(guard)).await.is_ok() {
-                return Ok(sub);
+                return Ok((sub, agent_sub));
             }
             if attempt == 0 {
                 let key = instance_id.canonical();
@@ -826,21 +960,6 @@ impl RuntimeInner {
             "failed to deliver command to instance '{}'",
             instance_id.canonical()
         )))
-    }
-
-    pub(crate) async fn ensure_resident(
-        self: &Arc<Self>,
-        instance_id: &InstanceId,
-    ) -> Result<
-        (
-            mpsc::Sender<ActorCommand>,
-            OwnedRwLockReadGuard<()>,
-            EventSubscription,
-        ),
-        RuntimeError,
-    > {
-        let (tx, guard, sub, _) = self.ensure_resident_with_agent_events(instance_id).await?;
-        Ok((tx, guard, sub))
     }
 
     pub(crate) async fn ensure_resident_with_agent_events(
@@ -933,8 +1052,7 @@ impl RuntimeInner {
 
         let cfg = self.config_snapshot();
         let hydrated = match self
-            .store
-            .claim_and_hydrate(instance_id, &self.boot_id, cfg.lease_ms, now_epoch_ms())
+            .claim_instance_hydrated(instance_id, cfg.lease_ms)
             .await
         {
             Err(StoreError::AlreadyLeased { .. })
@@ -949,20 +1067,21 @@ impl RuntimeInner {
             claimed => claimed?,
         };
 
-        self.reseed_secrets(instance_id, instance_id).await;
         let last_active_at_ms = hydrated.last_active_at_ms;
         let timezone = Arc::new(StdMutex::new(hydrated.timezone.clone()));
         let permission_mode = Arc::new(StdMutex::new(hydrated.permission_mode));
-        let (template, provider) = self
-            .instance_model(
-                &template,
-                hydrated.model_override.as_ref(),
-                provider,
+        let tree_budget = fresh_turn_tree_budget(&template);
+        let (state, _, provider) = self
+            .prepare_claimed_instance(
                 instance_id,
+                instance_id,
+                hydrated,
+                template,
+                provider,
+                tree_budget,
+                false,
             )
             .await;
-        let tree_budget = fresh_turn_tree_budget(&template);
-        let state = build_instance_state(hydrated, template, tree_budget, false);
 
         let residency_gate = Arc::new(RwLock::new(()));
         let stopped = CancellationToken::new();
@@ -1144,11 +1263,11 @@ impl BorrilRuntime {
     ) -> Self {
         let mut builtin_tools: HashMap<String, Arc<dyn ToolHandler>> = HashMap::new();
         builtin_tools.insert(
-            "read_artifact".into(),
+            READ_ARTIFACT_TOOL.into(),
             Arc::new(BorrilReadArtifactHandler::new(store.clone())),
         );
         builtin_tools.insert(
-            "recall_vault".into(),
+            RECALL_VAULT_TOOL.into(),
             Arc::new(BorrilVaultRecallHandler::new(store.clone())),
         );
         let rt = Self {
@@ -1297,7 +1416,7 @@ impl BorrilRuntime {
     #[doc(hidden)]
     pub async fn sweep_idle_compactions_at(&self, now_ms: u64) -> usize {
         const PAGE_SIZE: usize = 64;
-        const MAX_CONCURRENT_WAKES: usize = 4;
+        const MAX_CONCURRENT_WAKES: usize = crate::schedules::MAX_CONCURRENT_WAKES;
         if self.inner.is_shutting_down() {
             return 0;
         }
@@ -1383,19 +1502,14 @@ impl BorrilRuntime {
     pub fn set_max_subagent_fanout(&self, cap: usize) {
         let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
         let mut overrides = crate::profile::LimitOverrides::default();
-        let cap = u64::try_from(cap.max(1))
-            .unwrap_or(u64::MAX)
-            .min(u64::from(u32::MAX));
-        if overrides
+        overrides
             .set(
                 crate::profile::LimitName::ConcurrentSubagents,
-                borril_kernel::Limit::At(cap),
+                crate::profile::concurrent_subagents_limit(cap),
             )
-            .is_ok()
-        {
-            cfg.limits
-                .apply(&overrides, crate::profile::LimitSource::Flag);
-        }
+            .expect("a clamped concurrent subagent limit is always valid");
+        cfg.limits
+            .apply(&overrides, crate::profile::LimitSource::Flag);
     }
 
     /// Replaces the active profile and limits for templates registered afterwards and for
@@ -1593,10 +1707,12 @@ impl BorrilRuntime {
 
     pub async fn register_hooks(&self, handler: Arc<dyn HookHandler>) {
         *self.inner.hooks.write().await = Some(handler);
+        self.inner.bump_registry_generation();
     }
 
     pub async fn clear_hooks(&self) {
         *self.inner.hooks.write().await = None;
+        self.inner.bump_registry_generation();
     }
 
     pub fn boot_id(&self) -> &str {
@@ -1691,11 +1807,9 @@ impl BorrilRuntime {
     }
 
     pub async fn register_provider(&self, provider: Arc<dyn ModelProvider>) {
-        self.inner
-            .providers
-            .write()
-            .await
-            .insert(provider.id().to_string(), provider);
+        let id = provider.id().to_string();
+        self.inner.providers.write().await.insert(id, provider);
+        self.inner.bump_registry_generation();
     }
 
     pub async fn list_providers(&self) -> Vec<ProviderSummary> {
@@ -1939,12 +2053,11 @@ impl BorrilRuntime {
             .config_snapshot()
             .limits
             .resolve_template(&mut template);
-        template.budget_policy.validate().map_err(|err| {
+        template.validate().map_err(|err| {
             RuntimeError::Validation(format!("template '{}': {err}", template.id))
         })?;
         let invalid_time =
             |err: String| RuntimeError::Validation(format!("template '{}': {err}", template.id));
-        template.time.validate().map_err(invalid_time)?;
         if let Some(zone) = template.time.timezone.as_deref() {
             let canonical = crate::time::canonical_timezone(zone).map_err(|err| match err {
                 RuntimeError::Validation(message) => invalid_time(message),
@@ -1978,23 +2091,23 @@ impl BorrilRuntime {
 
         let mut builtins: HashMap<String, Arc<dyn ToolHandler>> =
             expansion.handlers.into_iter().collect();
-
-        if template
+        let global_handlers: HashSet<String> = self
+            .inner
             .tools
-            .iter()
-            .any(|t| t.name == crate::search::WEB_SEARCH_TOOL)
-            && !builtins.contains_key(crate::search::WEB_SEARCH_TOOL)
-            && !self
-                .inner
-                .tools
-                .read()
-                .await
-                .handlers
-                .contains_key(crate::search::WEB_SEARCH_TOOL)
+            .read()
+            .await
+            .handlers
+            .keys()
+            .cloned()
+            .collect();
+
+        if template.tools.iter().any(|t| t.name == WEB_SEARCH_TOOL)
+            && !builtins.contains_key(WEB_SEARCH_TOOL)
+            && !global_handlers.contains(WEB_SEARCH_TOOL)
         {
             match self.web_search_handler(&template).await {
                 Some(handler) => {
-                    builtins.insert(crate::search::WEB_SEARCH_TOOL.into(), Arc::new(handler));
+                    builtins.insert(WEB_SEARCH_TOOL.into(), Arc::new(handler));
                 }
                 None => {
                     tracing::info!(
@@ -2002,49 +2115,26 @@ impl BorrilRuntime {
                         model = %template.model_policy.primary.model,
                         "the model has no web search and no search backend is registered; web_search is left out"
                     );
-                    template
-                        .tools
-                        .retain(|t| t.name != crate::search::WEB_SEARCH_TOOL);
+                    template.tools.retain(|t| t.name != WEB_SEARCH_TOOL);
                 }
             }
         }
 
-        if template
-            .tools
-            .iter()
-            .any(|t| t.name == crate::plan::PROPOSE_PLAN_TOOL)
-            && !builtins.contains_key(crate::plan::PROPOSE_PLAN_TOOL)
-            && !self
-                .inner
-                .tools
-                .read()
-                .await
-                .handlers
-                .contains_key(crate::plan::PROPOSE_PLAN_TOOL)
+        if template.tools.iter().any(|t| t.name == PROPOSE_PLAN_TOOL)
+            && !builtins.contains_key(PROPOSE_PLAN_TOOL)
+            && !global_handlers.contains(PROPOSE_PLAN_TOOL)
         {
             builtins.insert(
-                crate::plan::PROPOSE_PLAN_TOOL.into(),
+                PROPOSE_PLAN_TOOL.into(),
                 Arc::new(crate::plan::ProposePlanHandler),
             );
         }
 
-        if template
-            .tools
-            .iter()
-            .any(|t| t.name == crate::ask::ASK_USER_TOOL)
-            && !builtins.contains_key(crate::ask::ASK_USER_TOOL)
-            && !self
-                .inner
-                .tools
-                .read()
-                .await
-                .handlers
-                .contains_key(crate::ask::ASK_USER_TOOL)
+        if template.tools.iter().any(|t| t.name == ASK_USER_TOOL)
+            && !builtins.contains_key(ASK_USER_TOOL)
+            && !global_handlers.contains(ASK_USER_TOOL)
         {
-            builtins.insert(
-                crate::ask::ASK_USER_TOOL.into(),
-                Arc::new(crate::ask::AskUserHandler),
-            );
+            builtins.insert(ASK_USER_TOOL.into(), Arc::new(crate::ask::AskUserHandler));
         }
 
         let resource_paths: HashMap<String, Vec<String>> = skill_resources
@@ -2095,32 +2185,37 @@ impl BorrilRuntime {
             builtins.insert(CALL_TOOL_NAME.into(), Arc::new(BorrilCallToolHandler));
         }
 
-        if !template.available_skills.is_empty()
-            && !template.tools.iter().any(|t| t.name == "load_skill")
-        {
+        let has_load_skill = template.tools.iter().any(|t| t.name == LOAD_SKILL_TOOL);
+        if !template.available_skills.is_empty() || has_load_skill {
             let skill_map: HashMap<String, (String, Option<String>)> = template
                 .available_skills
                 .iter()
                 .map(|s| (s.id.clone(), (s.summary.clone(), s.body_md.clone())))
                 .collect();
-            template.tools.push(BorrilLoadSkillHandler::tool_spec());
-            builtins.insert(
-                "load_skill".into(),
-                Arc::new(
-                    BorrilLoadSkillHandler::new(skill_map).with_resource_paths(resource_paths),
-                ),
-            );
+            if !has_load_skill {
+                template.tools.push(
+                    crate::builtins::tool_spec(LOAD_SKILL_TOOL).expect("load_skill has a spec"),
+                );
+            }
+            if !builtins.contains_key(LOAD_SKILL_TOOL) {
+                builtins.insert(
+                    LOAD_SKILL_TOOL.into(),
+                    Arc::new(
+                        BorrilLoadSkillHandler::new(skill_map).with_resource_paths(resource_paths),
+                    ),
+                );
+            }
         }
 
         if !template.allowed_subagents.is_empty()
-            && !template.tools.iter().any(|t| t.name == "spawn_subagent")
+            && !template.tools.iter().any(|t| t.name == SPAWN_SUBAGENT_TOOL)
         {
             let allowed = template.allowed_subagents.clone();
             template
                 .tools
-                .push(BorrilSpawnSubagentHandler::tool_spec(&allowed));
+                .push(crate::builtins::spawn_subagent_tool_spec(&allowed));
             builtins.insert(
-                "spawn_subagent".into(),
+                SPAWN_SUBAGENT_TOOL.into(),
                 Arc::new(BorrilSpawnSubagentHandler::new(
                     Arc::downgrade(&self.inner),
                     allowed,
@@ -2497,11 +2592,38 @@ impl BorrilRuntime {
         preamble: Vec<borril_kernel::InputPreamble>,
         by: Option<String>,
     ) -> Result<DispatchHandle, RuntimeError> {
-        let (tx, guard, events) = self.inner.ensure_resident(instance_id).await?;
+        self.dispatch_inner(
+            instance_id,
+            port_id,
+            payload,
+            attachments,
+            host_truth,
+            idempotency_key,
+            preamble,
+            by,
+        )
+        .await
+        .map(|(handle, _)| handle)
+    }
 
-        let proposed_turn_id = format!("turn_{}", Uuid::new_v4().simple());
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_inner(
+        &self,
+        instance_id: &InstanceId,
+        port_id: String,
+        payload: Value,
+        attachments: Vec<ContentPart>,
+        host_truth: Option<Value>,
+        idempotency_key: Option<&str>,
+        preamble: Vec<borril_kernel::InputPreamble>,
+        by: Option<String>,
+    ) -> Result<(DispatchHandle, AgentEventSubscription), RuntimeError> {
+        let (tx, guard, events, agent_events) = self
+            .inner
+            .ensure_resident_with_agent_events(instance_id)
+            .await?;
         let env = Envelope {
-            turn_id: proposed_turn_id,
+            turn_id: format!("turn_{}", Uuid::new_v4().simple()),
             port_id,
             sender: SenderRef::Host,
             payload,
@@ -2518,34 +2640,30 @@ impl BorrilRuntime {
             .inner
             .enqueue_admitted(instance_id, &env, idempotency_key)
             .await?;
-
-        if tx
+        let (events, agent_events) = if tx
             .send(ActorCommand::MailboxWake {
                 _residency_guard: guard,
             })
             .await
-            .is_err()
+            .is_ok()
         {
-            let retry_sub = self
-                .inner
-                .send_command_with_retry(instance_id, |g| ActorCommand::MailboxWake {
-                    _residency_guard: g,
+            (events, agent_events)
+        } else {
+            self.inner
+                .send_command_with_agent_events(instance_id, |guard| ActorCommand::MailboxWake {
+                    _residency_guard: guard,
                 })
-                .await?;
-            return Ok(DispatchHandle {
+                .await?
+        };
+        Ok((
+            DispatchHandle {
                 turn_id: enq.turn_id,
                 queued_position: enq.queued_position,
                 deduplicated: enq.deduplicated,
-                events: retry_sub,
-            });
-        }
-
-        Ok(DispatchHandle {
-            turn_id: enq.turn_id,
-            queued_position: enq.queued_position,
-            deduplicated: enq.deduplicated,
-            events,
-        })
+                events,
+            },
+            agent_events,
+        ))
     }
 
     pub async fn dispatch(
@@ -2617,56 +2735,19 @@ impl BorrilRuntime {
         preamble: Vec<borril_kernel::InputPreamble>,
         by: Option<String>,
     ) -> Result<(String, AgentEventSubscription), RuntimeError> {
-        let (tx, guard, _live, agent_events) = self
-            .inner
-            .ensure_resident_with_agent_events(instance_id)
-            .await?;
-
-        let proposed_turn_id = format!("turn_{}", Uuid::new_v4().simple());
-        let env = Envelope {
-            turn_id: proposed_turn_id,
-            port_id: port_id.into(),
-            sender: SenderRef::Host,
-            payload,
-            attachments,
-            host_truth,
-            timestamp_ms: now_epoch_ms(),
-            preamble,
-            provenance: borril_kernel::Provenance {
+        let (handle, agent_events) = self
+            .dispatch_inner(
+                instance_id,
+                port_id.into(),
+                payload,
+                attachments,
+                host_truth,
+                idempotency_key,
+                preamble,
                 by,
-                ..Default::default()
-            },
-        };
-        let enq = self
-            .inner
-            .enqueue_admitted(instance_id, &env, idempotency_key)
+            )
             .await?;
-
-        if tx
-            .send(ActorCommand::MailboxWake {
-                _residency_guard: guard,
-            })
-            .await
-            .is_err()
-        {
-            let (tx2, guard2, _live2, retry_agent_events) = self
-                .inner
-                .ensure_resident_with_agent_events(instance_id)
-                .await?;
-            tx2.send(ActorCommand::MailboxWake {
-                _residency_guard: guard2,
-            })
-            .await
-            .map_err(|_| {
-                RuntimeError::Validation(format!(
-                    "failed to deliver wake to instance '{}'",
-                    instance_id.canonical()
-                ))
-            })?;
-            return Ok((enq.turn_id, retry_agent_events));
-        }
-
-        Ok((enq.turn_id, agent_events))
+        Ok((handle.turn_id, agent_events))
     }
 
     pub(crate) async fn resume_agent_events(
@@ -2677,59 +2758,51 @@ impl BorrilRuntime {
         plan_exit: Option<Option<PermissionMode>>,
         by: Option<String>,
     ) -> Result<(String, AgentEventSubscription), RuntimeError> {
-        let interaction_id = interaction_id.into();
+        let (turn_id, _, agent_events) = self
+            .resume_events_inner(instance_id, interaction_id.into(), decision, plan_exit, by)
+            .await?;
+        Ok((turn_id, agent_events))
+    }
+
+    async fn resume_events_inner(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: String,
+        decision: ResumeDecision,
+        plan_exit: Option<Option<PermissionMode>>,
+        by: Option<String>,
+    ) -> Result<(String, EventSubscription, AgentEventSubscription), RuntimeError> {
         let turn_id = match self
             .answer_interaction(instance_id, &interaction_id, &decision, plan_exit, by)
             .await?
         {
             Answered::Proxied { turn_id } => {
-                let events = {
-                    let map = self.inner.residents.read().await;
-                    map.get(&instance_id.canonical())
-                        .map(|e| e.events.subscribe_agent_events())
-                        .unwrap_or_else(|| EventBus::new().subscribe_agent_events())
+                let map = self.inner.residents.read().await;
+                let (events, agent_events) = match map.get(&instance_id.canonical()) {
+                    Some(entry) => (
+                        entry.events.subscribe(),
+                        entry.events.subscribe_agent_events(),
+                    ),
+                    None => {
+                        let bus = EventBus::new();
+                        (bus.subscribe(), bus.subscribe_agent_events())
+                    }
                 };
-                return Ok((turn_id, events));
+                return Ok((turn_id, events, agent_events));
             }
             Answered::Suspended { turn_id } => turn_id,
         };
-        let sent = async {
-            let (tx, guard, _live, agent_events) = self
-                .inner
-                .ensure_resident_with_agent_events(instance_id)
-                .await?;
-            if tx
-                .send(ActorCommand::Resume {
-                    interaction_id: interaction_id.clone(),
-                    decision: decision.clone(),
-                    _residency_guard: guard,
-                })
-                .await
-                .is_ok()
-            {
-                return Ok(agent_events);
-            }
-            let (tx2, guard2, _live2, retry_events) = self
-                .inner
-                .ensure_resident_with_agent_events(instance_id)
-                .await?;
-            tx2.send(ActorCommand::Resume {
-                interaction_id: interaction_id.clone(),
+        let iid_clone = interaction_id.clone();
+        match self
+            .inner
+            .send_command_with_agent_events(instance_id, move |guard| ActorCommand::Resume {
+                interaction_id: iid_clone.clone(),
                 decision: decision.clone(),
-                _residency_guard: guard2,
+                _residency_guard: guard,
             })
             .await
-            .map_err(|_| {
-                RuntimeError::Validation(format!(
-                    "failed to deliver resume to instance '{}'",
-                    instance_id.canonical()
-                ))
-            })?;
-            Ok(retry_events)
-        }
-        .await;
-        match sent {
-            Ok(events) => Ok((turn_id, events)),
+        {
+            Ok((events, agent_events)) => Ok((turn_id, events, agent_events)),
             Err(error) => {
                 self.inner.release_answer(instance_id, &interaction_id);
                 Err(error)
@@ -3255,11 +3328,7 @@ impl BorrilRuntime {
         interaction_id: impl Into<String>,
         answers: Vec<borril_kernel::DialogAnswer>,
     ) -> Result<ResumeHandle, RuntimeError> {
-        let interaction_id = interaction_id.into();
-        let decision = self
-            .dialog_decision(instance_id, &interaction_id, answers)
-            .await?;
-        self.resume_inner(instance_id, interaction_id, decision, None, None)
+        self.answer_inner(instance_id, interaction_id.into(), answers, None)
             .await
     }
 
@@ -3276,11 +3345,21 @@ impl BorrilRuntime {
         answers: Vec<borril_kernel::DialogAnswer>,
         by: impl Into<String>,
     ) -> Result<ResumeHandle, RuntimeError> {
-        let interaction_id = interaction_id.into();
+        self.answer_inner(instance_id, interaction_id.into(), answers, Some(by.into()))
+            .await
+    }
+
+    async fn answer_inner(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: String,
+        answers: Vec<borril_kernel::DialogAnswer>,
+        by: Option<String>,
+    ) -> Result<ResumeHandle, RuntimeError> {
         let decision = self
             .dialog_decision(instance_id, &interaction_id, answers)
             .await?;
-        self.resume_inner(instance_id, interaction_id, decision, None, Some(by.into()))
+        self.resume_inner(instance_id, interaction_id, decision, None, by)
             .await
     }
 
@@ -3353,11 +3432,7 @@ impl BorrilRuntime {
         mode: Option<PermissionMode>,
         by: impl Into<String>,
     ) -> Result<ResumeHandle, RuntimeError> {
-        if mode == Some(PermissionMode::Plan) {
-            return Err(RuntimeError::Validation(
-                "approving a plan leaves plan mode; choose another mode".into(),
-            ));
-        }
+        validate_plan_exit_mode(mode)?;
         self.resume_inner(
             instance_id,
             interaction_id.into(),
@@ -3388,11 +3463,7 @@ impl BorrilRuntime {
         interaction_id: impl Into<String>,
         mode: Option<PermissionMode>,
     ) -> Result<ResumeHandle, RuntimeError> {
-        if mode == Some(PermissionMode::Plan) {
-            return Err(RuntimeError::Validation(
-                "approving a plan leaves plan mode; choose another mode".into(),
-            ));
-        }
+        validate_plan_exit_mode(mode)?;
         self.resume_inner(
             instance_id,
             interaction_id.into(),
@@ -3458,37 +3529,10 @@ impl BorrilRuntime {
         plan_exit: Option<Option<PermissionMode>>,
         by: Option<String>,
     ) -> Result<ResumeHandle, RuntimeError> {
-        let turn_id = match self
-            .answer_interaction(instance_id, &interaction_id, &decision, plan_exit, by)
-            .await?
-        {
-            Answered::Proxied { turn_id } => {
-                let events = {
-                    let map = self.inner.residents.read().await;
-                    map.get(&instance_id.canonical())
-                        .map(|e| e.events.subscribe())
-                        .unwrap_or_else(|| EventBus::new().subscribe())
-                };
-                return Ok(ResumeHandle { turn_id, events });
-            }
-            Answered::Suspended { turn_id } => turn_id,
-        };
-        let iid_clone = interaction_id.clone();
-        match self
-            .inner
-            .send_command_with_retry(instance_id, move |guard| ActorCommand::Resume {
-                interaction_id: iid_clone.clone(),
-                decision: decision.clone(),
-                _residency_guard: guard,
-            })
-            .await
-        {
-            Ok(events) => Ok(ResumeHandle { turn_id, events }),
-            Err(error) => {
-                self.inner.release_answer(instance_id, &interaction_id);
-                Err(error)
-            }
-        }
+        let (turn_id, events, _) = self
+            .resume_events_inner(instance_id, interaction_id, decision, plan_exit, by)
+            .await?;
+        Ok(ResumeHandle { turn_id, events })
     }
 
     pub async fn resume(
@@ -3568,42 +3612,41 @@ impl BorrilRuntime {
         resident_only: bool,
     ) -> Result<Vec<InstanceInspection>, RuntimeError> {
         if resident_only {
-            let resident_entries: Vec<(String, Option<crate::store::LiveTurnStatus>)> = {
+            let resident_entries: Vec<(InstanceId, Option<crate::store::LiveTurnStatus>)> = {
                 let res_map = self.inner.residents.read().await;
                 res_map
                     .iter()
-                    .filter(|(canonical, _)| {
-                        query
+                    .filter_map(|(canonical, entry)| {
+                        let (tpl, key) = canonical.split_once(':')?;
+                        if query
                             .template_id
                             .as_ref()
-                            .is_none_or(|tpl| canonical.starts_with(&format!("{tpl}:")))
-                    })
-                    .map(|(canonical, entry)| {
+                            .is_some_and(|filter| filter != tpl)
+                        {
+                            return None;
+                        }
                         let live = entry
                             .live_turn
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
-                        (canonical.clone(), live)
+                        Some((InstanceId::new(tpl, key), live))
                     })
                     .collect()
             };
             let mut rows = Vec::with_capacity(resident_entries.len());
-            for (canonical, live_turn) in resident_entries {
-                if let Some((tpl, key)) = canonical.split_once(':') {
-                    let id = InstanceId::new(tpl, key);
-                    if let Some(mut info) = self.inner.store.inspect_instance(&id).await? {
-                        if query
-                            .lifecycle
-                            .as_ref()
-                            .is_some_and(|lc| info.lifecycle != *lc)
-                        {
-                            continue;
-                        }
-                        info.resident = true;
-                        info.active_turn = live_turn;
-                        rows.push(info);
+            for (id, live_turn) in resident_entries {
+                if let Some(mut info) = self.inner.store.inspect_instance(&id).await? {
+                    if query
+                        .lifecycle
+                        .as_ref()
+                        .is_some_and(|lc| info.lifecycle != *lc)
+                    {
+                        continue;
                     }
+                    info.resident = true;
+                    info.active_turn = live_turn;
+                    rows.push(info);
                 }
             }
             rows.sort_by(|a, b| {
@@ -3611,7 +3654,11 @@ impl BorrilRuntime {
                     .cmp(&a.last_active_at_ms)
                     .then_with(|| a.instance_id.cmp(&b.instance_id))
             });
-            let limit = query.limit.clamp(1, 500);
+            let limit = if query.limit == 0 {
+                100
+            } else {
+                query.limit.min(500)
+            };
             let mut out: Vec<InstanceInspection> =
                 rows.into_iter().skip(query.offset).take(limit).collect();
             self.decorate_rows(&mut out).await;
@@ -3831,12 +3878,8 @@ impl BorrilRuntime {
         let traces = RetentionPolicy {
             older_than_ms: Some(floor),
             instance_id: policy.instance_id.clone(),
-            prune_artifacts: false,
             prune_traces: true,
-            prune_durable_events: false,
-            prune_done_mailbox: false,
-            prune_compacted_frames: false,
-            prune_finished_schedules: false,
+            ..RetentionPolicy::default()
         };
         stats.traces_deleted = self.inner.store.gc(&traces).await?.traces_deleted;
         Ok(stats)
@@ -3960,20 +4003,20 @@ mod snapshot_tests {
         let policies = rt.inner.tool_policies_for(&loaded.spec, &pinned).await;
 
         assert_eq!(policies.permission("act"), Permission::Ask);
-        let ctx = ActorContext {
-            plan_mode: false,
-            approved_by_person: false,
-            template_generation: 0,
-            instance_id: InstanceId::new("t", "k"),
-            root_instance_id: InstanceId::new("t", "k"),
-            fence: 0,
-            turn_id: "turn".into(),
-            root_turn_id: "turn".into(),
-            depth: 0,
-            tool_call_id: None,
-            tree_budget: crate::actor::fresh_turn_tree_budget(&loaded.spec),
-            cancel: CancellationToken::new(),
-        };
+        let ctx = ActorContext::new(
+            InstanceId::new("t", "k"),
+            InstanceId::new("t", "k"),
+            0,
+            "turn".into(),
+            "turn".into(),
+            0,
+            0,
+            None,
+            crate::actor::fresh_turn_tree_budget(&loaded.spec),
+            CancellationToken::new(),
+            false,
+            false,
+        );
         let outcome = tools
             .get("act")
             .unwrap()

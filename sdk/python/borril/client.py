@@ -14,8 +14,17 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
+from typing import (
+    Any,
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Mapping,
+    Optional,
+    Sequence,
+)
 
 from .commands import HANDLER_TOOL_PREFIX, Command, CommandInfo, CommandResult
 from .dialogs import Confirmation
@@ -27,7 +36,7 @@ from .limits import (
     usd_to_wire,
     wrap_up_to_wire,
 )
-from .plugins import McpServer, Plugin, WasmPlugin
+from .plugins import McpServer, Plugin, WasmPlugin, reload_entry
 from .proactive import ProactiveEvent
 from .prompts import PromptChoice, prompt_to_wire
 from .replies import Reply
@@ -39,6 +48,8 @@ from .timekeeping import TimeSettings
 from .tools import Tool, ToolArgumentError, tool
 from .types import (
     BorrilEvent,
+    BorrilRpcError,
+    CompactionReport,
     ContentPart,
     DailySpend,
     GateContext,
@@ -57,7 +68,15 @@ from .types import (
     ToolResult,
     rpc_error,
 )
-from .wire import MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, read_frame, write_frame
+from .wire import (
+    MIN_PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
+    RPC_INTERNAL_ERROR,
+    RPC_METHOD_NOT_FOUND,
+    RPC_SERVER_ERROR,
+    read_frame,
+    write_frame,
+)
 
 VALID_HOOK_NAMES: frozenset[str] = frozenset(
     {
@@ -120,8 +139,18 @@ _EPHEMERAL_EVENT_TYPES: frozenset[str] = frozenset(
 class _SubscriberSlot:
     queue: asyncio.Queue[BorrilEvent | _StreamClosed]
     turn_id: Optional[str] = None
+    subscribe_deltas: bool = True
+    until_terminal: bool = False
+    after_seq: int = 0
+    subscription_id: Optional[str] = None
     dropped_ephemeral: int = 0
     stream_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+
+@dataclass
+class _WatchSlot:
+    queue: asyncio.Queue[Any]
+    watch_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -272,6 +301,10 @@ def _find_borrild_bin(explicit: Optional[str | Path] = None) -> Path:
     )
 
 
+def _normalize_tool(tool_or_fn: Tool | Callable[..., Any]) -> Tool:
+    return tool_or_fn if isinstance(tool_or_fn, Tool) else Tool(tool_or_fn)
+
+
 class ToolGroup:
     """Tools registered under a shared name prefix.
 
@@ -353,7 +386,7 @@ class BorrilClient:
     ) -> None:
         self._explicit_socket: Optional[str] = socket
         self.label = label
-        self._watches: dict[str, list[asyncio.Queue[Any]]] = {}
+        self._watches: dict[str, list[_WatchSlot]] = {}
         self.socket_path: Optional[str] = socket
         self.host_id = host_id
         self._explicit_role: Optional[str] = role
@@ -382,8 +415,8 @@ class BorrilClient:
         self._managed_otel_file: Optional[str] = None
         self._managed_args: list[str] = []
         self._managed_proc: Optional[asyncio.subprocess.Process] = None
-        self._ephemeral_socket: bool = False
         self._pipe_fds: Optional[tuple[int, int]] = None
+        self._reconnecting = False
 
         self._next_rpc_id = 1
         self._pending: dict[Any, asyncio.Future[Any]] = {}
@@ -401,7 +434,6 @@ class BorrilClient:
         self._reply_handlers: dict[str, list[ReplyCallback]] = {}
         self._unclaimed_replies: dict[str, deque[Reply]] = {}
 
-        self._last_event_seq: dict[str, int] = {}
         self._tool_args_cache: dict[str, dict[str, Any]] = {}
         self._tool_args_events: dict[str, asyncio.Event] = {}
         self._tool_results_cache: dict[str, Any] = {}
@@ -493,7 +525,6 @@ class BorrilClient:
         client._managed_bin = _find_borrild_bin(borrild_bin)
         client._managed_otel_file = str(otel_file) if otel_file is not None else None
         client._managed_args = managed_args
-        client._ephemeral_socket = False
         return client
 
     @classmethod
@@ -590,6 +621,9 @@ class BorrilClient:
             return "host"
         return "observer"
 
+    def _forget_callback(self, rid: Any, _task: asyncio.Future[Any]) -> None:
+        self._active_callbacks.pop(rid, None)
+
     def _validate_template_gates(self, template: Template) -> None:
 
         for port in template.ports:
@@ -641,15 +675,7 @@ class BorrilClient:
         Args:
             plugin: The plugin. Templates enable it by `plugin.name`.
         """
-        content = plugin._content()
-        if self._plugin_contents.get(plugin.name) != content:
-            self._plugin_contents[plugin.name] = content
-            self._plugins_sent.discard(plugin.name)
-        self._plugins[plugin.name] = plugin
-        for t in plugin.tools:
-            self._tools[t.name] = t
-        for sk in [*plugin.skills, *plugin.pinned_skills]:
-            self._skills[sk.name] = sk
+        self._cache_plugin(plugin)
 
     def add_template(self, template: Template) -> None:
         """Queues an agent template to register with the daemon on connect.
@@ -678,7 +704,7 @@ class BorrilClient:
         Raises:
             ValueError: A tool option is invalid.
         """
-        t = tool_or_fn if isinstance(tool_or_fn, Tool) else Tool(tool_or_fn)
+        t = _normalize_tool(tool_or_fn)
         self._tools[t.name] = t
         return t
 
@@ -847,14 +873,17 @@ class BorrilClient:
         client._pipe_fds = (read_fd, write_fd)
         return client
 
-    def _daemon_flags(self) -> Optional[list[str]]:
-        if self._managed_bin is None:
-            return None
+    def _daemon_common_flags(self) -> list[str]:
         flags = ["--db", self._managed_db or ":memory:"]
         if self._managed_otel_file is not None:
             flags.extend(["--otel-file", self._managed_otel_file])
         flags.extend(self._managed_args)
         return flags
+
+    def _daemon_flags(self) -> Optional[list[str]]:
+        if self._managed_bin is None:
+            return None
+        return self._daemon_common_flags()
 
     async def _wait_disconnected(self) -> None:
         task = self._reader_task
@@ -885,14 +914,10 @@ class BorrilClient:
                     "--stdio",
                     "--parent-pid",
                     str(os.getpid()),
-                    "--db",
-                    self._managed_db or ":memory:",
                     "--log-format",
                     "json",
+                    *self._daemon_common_flags(),
                 ]
-                if self._managed_otel_file is not None:
-                    spawn_args.extend(["--otel-file", self._managed_otel_file])
-                spawn_args.extend(self._managed_args)
                 proc = await asyncio.create_subprocess_exec(
                     *spawn_args,
                     stdin=asyncio.subprocess.PIPE,
@@ -914,14 +939,10 @@ class BorrilClient:
                 str(self._managed_bin),
                 "--socket",
                 self.socket_path,
-                "--db",
-                self._managed_db or ":memory:",
                 "--log-format",
                 "json",
+                *self._daemon_common_flags(),
             ]
-            if self._managed_otel_file is not None:
-                spawn_args.extend(["--otel-file", self._managed_otel_file])
-            spawn_args.extend(self._managed_args)
             proc = await asyncio.create_subprocess_exec(
                 *spawn_args,
                 stdout=asyncio.subprocess.DEVNULL,
@@ -961,7 +982,50 @@ class BorrilClient:
             self._writer.close()
             raise
 
-    async def _handshake_and_sync(self) -> dict[str, Any]:
+    async def _register_definitions(
+        self,
+        *,
+        providers: Sequence[ProviderSpec] = (),
+        pricing: Sequence[tuple[str, ModelPricing]] = (),
+        skills: Sequence[Skill] = (),
+        tools: Sequence[Tool] = (),
+        plugins: Sequence[Plugin] = (),
+        wasm_plugins: Sequence[WasmPlugin] = (),
+        mcp_servers: Sequence[McpServer] = (),
+        templates: Sequence[Template] = (),
+        simple_templates: Sequence[tuple[str, dict[str, Any]]] = (),
+        include_hooks: bool = False,
+    ) -> None:
+        for spec in providers:
+            await self.register_provider(spec)
+        for pattern, price in pricing:
+            await self.register_pricing(pattern, price)
+        for skill in skills:
+            await self.register_skill(skill)
+        for tool_obj in tools:
+            await self.register_tool(tool_obj)
+        for plugin in plugins:
+            await self.register_plugin(plugin)
+        for wasm in wasm_plugins:
+            await self.load_wasm_plugin(wasm)
+        for server in mcp_servers:
+            await self.register_mcp_server(server)
+        for template in templates:
+            await self.register_template(template)
+        for template_id, params in simple_templates:
+            await self._send_upsert_template(template_id, params)
+        if include_hooks and self._hooks:
+            await self.register_hooks()
+
+    def _apply_hello(self, hello: dict[str, Any]) -> None:
+        self._adopt_event_log(hello.get("event_log"))
+        self.daemon_boot_id = hello.get("daemon_boot_id")
+        self.conn_id = hello.get("conn_id")
+        self.reaped_orphans = list(hello.get("reaped_orphans", []))
+        self.server_capabilities = dict(hello.get("capabilities") or {})
+        self.negotiated_protocol_version = hello.get("protocol_version")
+
+    async def _handshake_and_sync(self, *, publish: bool = True) -> dict[str, Any]:
         self.role = self._effective_role()
 
         if self.role == "host":
@@ -986,40 +1050,24 @@ class BorrilClient:
             hello_params["proactive_cursors"] = dict(self._proactive_cursors)
             hello_params["event_log"] = self._event_log
         hello = await self._rpc("host.hello", hello_params)
-        self._adopt_event_log(hello.get("event_log"))
-        self.daemon_boot_id = hello.get("daemon_boot_id")
-        self.conn_id = hello.get("conn_id")
-        self.reaped_orphans = list(hello.get("reaped_orphans", []))
-        self.server_capabilities = dict(hello.get("capabilities") or {})
-        self.negotiated_protocol_version = hello.get("protocol_version")
 
         if self.role == "host":
-            for prov in self._providers.values():
-                await self._rpc("registry.register_provider", prov.to_wire())
-            for pattern, pricing in self._pricing.items():
-                await self._rpc(
-                    "registry.register_pricing",
-                    {"model_pattern": pattern, "pricing": pricing.to_wire()},
-                )
-            for sk in self._skills.values():
-                await self._rpc("registry.register_skill", sk.to_wire())
-            for tool_obj in self._tools.values():
-                await self._send_register_tool(tool_obj)
             self._plugins_sent.clear()
-            for plugin in self._plugins.values():
-                await self._rpc("registry.register_plugin", plugin.to_wire())
-                self._plugins_sent.add(plugin.name)
-            for wasm in self._wasm_plugins.values():
-                await self._send_load_wasm_plugin(wasm)
-            for server in self._mcp_servers.values():
-                await self._rpc("registry.register_mount", server.to_wire())
-            for tpl in self._templates.values():
-                resolved = self._resolve_template_tools(tpl)
-                await self._rpc("registry.register_template", tpl.to_wire(resolved))
-            for simple_params in self._simple_templates.values():
-                await self._rpc("template.upsert", simple_params)
-            if self._hooks:
-                await self.register_hooks()
+            await self._register_definitions(
+                providers=list(self._providers.values()),
+                pricing=list(self._pricing.items()),
+                skills=list(self._skills.values()),
+                tools=list(self._tools.values()),
+                plugins=list(self._plugins.values()),
+                wasm_plugins=list(self._wasm_plugins.values()),
+                mcp_servers=list(self._mcp_servers.values()),
+                templates=list(self._templates.values()),
+                simple_templates=list(self._simple_templates.items()),
+                include_hooks=True,
+            )
+
+        if publish:
+            self._apply_hello(hello)
         return hello
 
     async def connect(self) -> dict[str, Any]:
@@ -1073,79 +1121,123 @@ class BorrilClient:
 
         if self._closing or self._managed_stdio or not self.auto_reconnect:
             return False
+        self._reconnecting = True
+        try:
+            async with self._write_lock:
+                if self._writer is not None:
+                    try:
+                        self._writer.close()
+                        await self._writer.wait_closed()
+                    except Exception:
+                        pass
+                    self._writer = None
+            self._reader = None
+            self._fail_pending(ConnectionError("UDS connection lost; reconnecting"))
 
-        async with self._write_lock:
-            if self._writer is not None:
+            self._reload_from_disk()
+            backoff = 0.05
+            for attempt in range(1, self.max_reconnect_attempts + 1):
+                if self._closing:
+                    return False
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 1.0)
+                reader_task: Optional[asyncio.Task[None]] = None
                 try:
-                    self._writer.close()
-                    await self._writer.wait_closed()
-                except Exception:
-                    pass
-                self._writer = None
-        self._reader = None
-
-        conn_err = ConnectionError("UDS connection lost; reconnecting")
-        for fut in list(self._pending.values()):
-            if not fut.done():
-                fut.set_exception(conn_err)
-        self._pending.clear()
-
-        self._reload_from_disk()
-        backoff = 0.05
-        for _ in range(self.max_reconnect_attempts):
-            if self._closing:
-                return False
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2.0, 1.0)
-            try:
-                await self._open_transport()
-
-                self._reader_task = asyncio.create_task(self._reader_loop())
-                await self._handshake_and_sync()
-
-                for inst_id, slots in list(self._subscribers.items()):
-                    after_seq = self._last_event_seq.get(inst_id, 0)
-                    for slot in list(slots):
-                        await self.subscribe(
-                            inst_id,
-                            after_seq=after_seq,
-                            turn_id=slot.turn_id,
-                            until_terminal=slot.turn_id is not None,
-                            stream_id=slot.stream_id,
-                        )
-                return True
-            except Exception:
-                async with self._write_lock:
-                    if self._writer is not None:
+                    await self._open_transport()
+                    reader_task = asyncio.create_task(self._reader_loop())
+                    self._reader_task = reader_task
+                    hello = await self._handshake_and_sync(publish=False)
+                    self._adopt_event_log(hello.get("event_log"))
+                    await self._resubscribe()
+                    self._apply_hello(hello)
+                    return True
+                except Exception as exc:
+                    _logger.warning(
+                        "reconnect attempt %d/%d failed: %s",
+                        attempt,
+                        self.max_reconnect_attempts,
+                        exc,
+                    )
+                    if (
+                        reader_task is not None
+                        and reader_task is not asyncio.current_task()
+                    ):
+                        reader_task.cancel()
                         try:
-                            self._writer.close()
+                            await reader_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    if self._reader_task is reader_task:
+                        self._reader_task = None
+                    async with self._write_lock:
+                        if self._writer is not None:
+                            try:
+                                self._writer.close()
+                            except Exception:
+                                pass
+                            self._writer = None
+                    self._reader = None
+            return False
+        finally:
+            self._reconnecting = False
+
+    async def _resubscribe(self) -> None:
+        for inst_id, slots in list(self._subscribers.items()):
+            for slot in list(slots):
+                reply = await self.subscribe(
+                    inst_id,
+                    after_seq=slot.after_seq,
+                    turn_id=slot.turn_id,
+                    subscribe_deltas=slot.subscribe_deltas,
+                    until_terminal=slot.until_terminal,
+                    stream_id=slot.stream_id,
+                )
+                sub_id = reply.get("subscription_id")
+                if slot not in self._subscribers.get(inst_id, []):
+                    if (
+                        sub_id is not None
+                        and not self._closing
+                        and self._writer is not None
+                    ):
+                        try:
+                            await self.unsubscribe(str(sub_id))
                         except Exception:
                             pass
-                        self._writer = None
-                self._reader = None
-        return False
+                    continue
+                slot.subscription_id = str(sub_id) if sub_id is not None else None
+        for inst_id, watches in list(self._watches.items()):
+            for watch in list(watches):
+                reply = await self._rpc("instance.watch", {"instance_id": inst_id})
+                watch_id = reply.get("watch_id")
+                if watch not in self._watches.get(inst_id, []):
+                    if (
+                        watch_id is not None
+                        and not self._closing
+                        and self._writer is not None
+                    ):
+                        try:
+                            await self.unsubscribe(str(watch_id))
+                        except Exception:
+                            pass
+                    continue
+                watch.watch_id = str(watch_id) if watch_id is not None else None
 
     def _reload_from_disk(self) -> None:
         for name, skill in list(self._skills.items()):
-            path = getattr(skill, "_path", None)
-            if path is None:
-                continue
             try:
-                fresh = Skill.from_path(path)
-            except (OSError, ValueError) as exc:
+                fresh = reload_entry(skill)
+            except (ValueError, OSError) as exc:
                 _logger.warning("keeping skill %s as last read: %s", name, exc)
                 continue
-            if fresh.name == name:
+            if isinstance(fresh, Skill) and fresh.name == name:
                 self._skills[name] = fresh
         for name, plugin in list(self._plugins.items()):
-            if plugin._path is None:
-                continue
             try:
-                fresh_plugin = Plugin.from_path(plugin._path)
+                fresh_plugin = reload_entry(plugin)
             except Exception as exc:
                 _logger.warning("keeping plugin %s as last loaded: %s", name, exc)
                 continue
-            if fresh_plugin.name == name:
+            if isinstance(fresh_plugin, Plugin) and fresh_plugin.name == name:
                 self.add_plugin(fresh_plugin)
 
     async def close(self, *, drain_timeout: float = 2.0) -> None:
@@ -1238,11 +1330,6 @@ class BorrilClient:
                         except asyncio.TimeoutError:
                             proc.kill()
                             await proc.wait()
-                if self._ephemeral_socket and self.socket_path is not None:
-                    try:
-                        Path(self.socket_path).unlink(missing_ok=True)
-                    except OSError:
-                        pass
 
             if self._stderr_task is not None:
                 self._stderr_task.cancel()
@@ -1266,8 +1353,9 @@ class BorrilClient:
                 unknown kind, a missing API key, a disallowed environment
                 variable or invalid scripted replies.
         """
+        reply = await self._rpc("registry.register_provider", spec.to_wire())
         self._providers[spec.id] = spec
-        return await self._rpc("registry.register_provider", spec.to_wire())
+        return reply
 
     async def register_pricing(
         self, model_pattern: str, pricing: ModelPricing
@@ -1285,11 +1373,12 @@ class BorrilClient:
         Raises:
             BorrilRpcError: The daemon rejected the request.
         """
-        self._pricing[model_pattern] = pricing
-        return await self._rpc(
+        reply = await self._rpc(
             "registry.register_pricing",
             {"model_pattern": model_pattern, "pricing": pricing.to_wire()},
         )
+        self._pricing[model_pattern] = pricing
+        return reply
 
     async def register_skill(self, skill: Skill) -> dict[str, Any]:
         """Registers a skill with the connected daemon.
@@ -1312,16 +1401,17 @@ class BorrilClient:
             BorrilRpcError: The daemon rejected the skill, for example because
                 a resource path is invalid.
         """
+        reply = await self._rpc("registry.register_skill", skill.to_wire())
         self._skills[skill.name] = skill
-        return await self._rpc("registry.register_skill", skill.to_wire())
+        return reply
 
     async def register_tool(
         self, tool_or_fn: Tool | Callable[..., Any]
     ) -> dict[str, Any]:
         """Registers a host tool on the connected daemon.
 
-        Adds the tool to the client as `add_tool` does, then sends its
-        definition so the daemon can invoke it on this connection.
+        Sends the tool's definition so the daemon can invoke it on this
+        connection, then adds the tool to the client as `add_tool` does.
 
         Args:
             tool_or_fn: A `Tool` or a function to wrap.
@@ -1334,8 +1424,23 @@ class BorrilClient:
             BorrilRpcError: The daemon rejected the tool or this connection
                 cannot register tools.
         """
-        tool_obj = self.add_tool(tool_or_fn)
-        return await self._send_register_tool(tool_obj)
+        tool_obj = _normalize_tool(tool_or_fn)
+        reply = await self._send_register_tool(tool_obj)
+        self.add_tool(tool_obj)
+        return reply
+
+    def _cache_plugin(
+        self, plugin: Plugin, *, content: tuple[Any, ...] | None = None
+    ) -> None:
+        current = plugin._content() if content is None else content
+        if self._plugin_contents.get(plugin.name) != current:
+            self._plugin_contents[plugin.name] = current
+            self._plugins_sent.discard(plugin.name)
+        self._plugins[plugin.name] = plugin
+        for t in plugin.tools:
+            self.add_tool(t)
+        for sk in [*plugin.skills, *plugin.pinned_skills]:
+            self.add_skill(sk)
 
     async def register_plugin(self, plugin: Plugin) -> dict[str, Any]:
         """Registers a plugin, with its tools and skills, on the connected daemon.
@@ -1358,14 +1463,19 @@ class BorrilClient:
                 for example because a plugin built into the daemon or loaded
                 from WebAssembly has that name.
         """
-        self.add_plugin(plugin)
-        if plugin.name in self._plugins_sent:
+        content = plugin._content()
+        if (
+            plugin.name in self._plugins_sent
+            and self._plugin_contents.get(plugin.name) == content
+        ):
+            self._cache_plugin(plugin, content=content)
             return {"ok": True, "name": plugin.name, "changed": False}
         for t in plugin.tools:
-            await self._send_register_tool(t)
+            await self.register_tool(t)
         for sk in [*plugin.skills, *plugin.pinned_skills]:
-            await self._rpc("registry.register_skill", sk.to_wire())
+            await self.register_skill(sk)
         reply = await self._rpc("registry.register_plugin", plugin.to_wire())
+        self._cache_plugin(plugin, content=content)
         self._plugins_sent.add(plugin.name)
         return reply
 
@@ -1460,9 +1570,19 @@ class BorrilClient:
                 this connection cannot register templates.
         """
         self._validate_template_gates(template)
-        self._templates[template.id] = template
         resolved = self._resolve_template_tools(template)
-        return await self._rpc("registry.register_template", template.to_wire(resolved))
+        reply = await self._rpc(
+            "registry.register_template", template.to_wire(resolved)
+        )
+        self._templates[template.id] = template
+        return reply
+
+    async def _send_upsert_template(
+        self, template_id: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        reply = await self._rpc("template.upsert", params)
+        self._simple_templates[template_id] = params
+        return reply
 
     async def upsert_template(
         self,
@@ -1470,9 +1590,9 @@ class BorrilClient:
         id: str,
         model: str,
         instructions: str = "",
-        tools: Optional[list[str | Tool | Callable[..., Any]]] = None,
-        skills: Optional[list[str | Skill]] = None,
-        pinned_skills: Optional[list[str | Skill]] = None,
+        tools: Optional[Sequence[str | Tool | Callable[..., Any]]] = None,
+        skills: Optional[Sequence[str | Skill]] = None,
+        pinned_skills: Optional[Sequence[str | Skill]] = None,
         fallback_model: Optional[str] = None,
         switchable_models: Optional[list[str]] = None,
         reasoning_effort: Optional[ReasoningEffort] = None,
@@ -1491,7 +1611,7 @@ class BorrilClient:
         idle_evict_ms: Optional[int] = None,
         version: str = "0.1.0",
         time: Optional[TimeSettings] = None,
-        plugins: Optional[list[str | Plugin | WasmPlugin]] = None,
+        plugins: Optional[Sequence[str | Plugin | WasmPlugin]] = None,
         subagents: Optional[list[str]] = None,
         manage_subagents: bool = False,
         commands: Optional[list[Command]] = None,
@@ -1710,8 +1830,7 @@ class BorrilClient:
         if disabled_commands:
             params["disabled_commands"] = list(disabled_commands)
 
-        self._simple_templates[id] = params
-        return await self._rpc("template.upsert", params)
+        return await self._send_upsert_template(id, params)
 
     async def _skill_name(self, skill: str | Skill) -> str:
         if isinstance(skill, str):
@@ -2210,7 +2329,7 @@ class BorrilClient:
         if args is not None:
             params["args"] = args
         res = await self._rpc("command.invoke", params, wait=True)
-        return res  # type: ignore[return-value]
+        return res
 
     async def undo(self, instance_id: str, *, turns: int = 1) -> dict[str, Any]:
         """Takes back the last turns of an instance.
@@ -2396,25 +2515,26 @@ class BorrilClient:
         Raises:
             BorrilRpcError: If the daemon refuses, such as when it is older than 0.13.
         """
-        queue: asyncio.Queue[Any] = asyncio.Queue()
-        self._watches.setdefault(instance_id, []).append(queue)
-        watch_id: Optional[str] = None
+        watch = _WatchSlot(queue=asyncio.Queue())
+        self._watches.setdefault(instance_id, []).append(watch)
         try:
             reply = await self._rpc("instance.watch", {"instance_id": instance_id})
-            watch_id = reply.get("watch_id")
+            watch.watch_id = reply.get("watch_id")
             while True:
-                event = await queue.get()
+                event = await watch.queue.get()
                 if isinstance(event, _StreamClosed):
-                    watch_id = None
+                    watch.watch_id = None
                     return
                 yield event
         finally:
-            queues = self._watches.get(instance_id, [])
-            if queue in queues:
-                queues.remove(queue)
-            if watch_id is not None and not self._closing:
+            watches = self._watches.get(instance_id, [])
+            if watch in watches:
+                watches.remove(watch)
+                if not watches:
+                    self._watches.pop(instance_id, None)
+            if watch.watch_id is not None and not self._closing:
                 try:
-                    await self.unsubscribe(watch_id)
+                    await self.unsubscribe(watch.watch_id)
                 except Exception:
                     pass
 
@@ -2473,9 +2593,11 @@ class BorrilClient:
         slot = _SubscriberSlot(
             queue=asyncio.Queue(maxsize=self.stream_queue_size),
             turn_id=turn_id,
+            subscribe_deltas=subscribe_deltas,
+            until_terminal=until_terminal,
+            after_seq=after_seq,
         )
         self._subscribe_slot(instance_id, slot)
-        sub_id: Optional[str] = None
         waits_for_turns = turn_id is None and not until_terminal
         effective_timeout = (
             idle_timeout
@@ -2492,26 +2614,37 @@ class BorrilClient:
                 stream_id=slot.stream_id,
             )
             sub_id = res.get("subscription_id")
-            while True:
-                item = await self._next_stream_item(
-                    slot.queue, instance_id, effective_timeout
-                )
-                if isinstance(item, _StreamClosed):
-                    if item.error is not None:
-                        raise item.error
-                    raise ConnectionError("connection closed before stream completed")
-                if turn_id and item.turn_id and item.turn_id != turn_id:
-                    continue
+            if sub_id is not None and slot.subscription_id is None:
+                slot.subscription_id = str(sub_id)
+            async for item in self._consume_stream(
+                slot,
+                instance_id,
+                idle_timeout=effective_timeout,
+                close_message="connection closed before stream completed",
+            ):
                 yield item
-                if until_terminal and item.is_terminal:
-                    break
         finally:
-            self._unsubscribe_slot(instance_id, slot)
-            if sub_id is not None and not self._closing and self._writer is not None:
-                try:
-                    await self.unsubscribe(sub_id)
-                except Exception:
-                    pass
+            await self._teardown_slot(instance_id, slot)
+
+    async def _consume_stream(
+        self,
+        slot: _SubscriberSlot,
+        instance_id: str,
+        *,
+        idle_timeout: Optional[float],
+        close_message: str,
+    ) -> AsyncGenerator[BorrilEvent, None]:
+        while True:
+            item = await self._next_stream_item(slot.queue, instance_id, idle_timeout)
+            if isinstance(item, _StreamClosed):
+                if item.error is not None:
+                    raise item.error
+                raise ConnectionError(close_message)
+            if slot.turn_id and item.turn_id and item.turn_id != slot.turn_id:
+                continue
+            yield item
+            if slot.until_terminal and item.is_terminal:
+                break
 
     async def _queue_get(
         self,
@@ -2564,7 +2697,11 @@ class BorrilClient:
             ConnectionError: The connection closed before the turn completed.
         """
 
-        slot = _SubscriberSlot(queue=asyncio.Queue(maxsize=self.stream_queue_size))
+        slot = _SubscriberSlot(
+            queue=asyncio.Queue(maxsize=self.stream_queue_size),
+            subscribe_deltas=subscribe_deltas,
+            until_terminal=True,
+        )
         self._subscribe_slot(instance_id, slot)
         effective_timeout = (
             self.stream_idle_timeout if idle_timeout is None else idle_timeout
@@ -2581,21 +2718,15 @@ class BorrilClient:
                 stream_id=slot.stream_id,
             )
             slot.turn_id = turn_id
-            while True:
-                item = await self._next_stream_item(
-                    slot.queue, instance_id, effective_timeout
-                )
-                if isinstance(item, _StreamClosed):
-                    if item.error is not None:
-                        raise item.error
-                    raise ConnectionError("connection closed before turn completed")
-                if item.turn_id and item.turn_id != turn_id:
-                    continue
+            async for item in self._consume_stream(
+                slot,
+                instance_id,
+                idle_timeout=effective_timeout,
+                close_message="connection closed before turn completed",
+            ):
                 yield item
-                if item.is_terminal:
-                    break
         finally:
-            self._unsubscribe_slot(instance_id, slot)
+            await self._teardown_slot(instance_id, slot)
 
     async def wait_turn(
         self,
@@ -2764,7 +2895,11 @@ class BorrilClient:
             ConnectionError: The connection closed before the turn completed.
         """
 
-        slot = _SubscriberSlot(queue=asyncio.Queue(maxsize=self.stream_queue_size))
+        slot = _SubscriberSlot(
+            queue=asyncio.Queue(maxsize=self.stream_queue_size),
+            subscribe_deltas=subscribe_deltas,
+            until_terminal=True,
+        )
         self._subscribe_slot(instance_id, slot)
         effective_timeout = (
             self.stream_idle_timeout if idle_timeout is None else idle_timeout
@@ -2779,23 +2914,15 @@ class BorrilClient:
             )
             resumed_turn_id = str(res.get("turn_id") or "")
             slot.turn_id = resumed_turn_id or None
-            while True:
-                item = await self._next_stream_item(
-                    slot.queue, instance_id, effective_timeout
-                )
-                if isinstance(item, _StreamClosed):
-                    if item.error is not None:
-                        raise item.error
-                    raise ConnectionError(
-                        "connection closed before resumed turn completed"
-                    )
-                if resumed_turn_id and item.turn_id and item.turn_id != resumed_turn_id:
-                    continue
+            async for item in self._consume_stream(
+                slot,
+                instance_id,
+                idle_timeout=effective_timeout,
+                close_message="connection closed before resumed turn completed",
+            ):
                 yield item
-                if item.is_terminal:
-                    break
         finally:
-            self._unsubscribe_slot(instance_id, slot)
+            await self._teardown_slot(instance_id, slot)
 
     async def fork(
         self, source_instance_id: str, target_instance_id: str
@@ -2874,7 +3001,7 @@ class BorrilClient:
     async def _turn_in_progress(self, instance_id: str) -> bool:
         try:
             res = await self.inspect(instance_id)
-        except Exception:
+        except BorrilRpcError:
             return False
         inst = res.get("instance") or {}
         if inst.get("lifecycle") == "suspended" or inst.get("suspended_interaction"):
@@ -3573,7 +3700,7 @@ class BorrilClient:
 
     async def instance_compact(
         self, template_id: str, key: str, *, instructions: Optional[str] = None
-    ) -> dict[str, Any]:
+    ) -> CompactionReport:
         """Replaces a session's older history with a summary now.
 
         Waits for a running turn to end first. If a summary is already being
@@ -3716,6 +3843,9 @@ class BorrilClient:
     def _adopt_event_log(self, event_log: Any) -> None:
         if isinstance(event_log, str) and event_log != self._event_log:
             self._proactive_cursors.clear()
+            for slots in self._subscribers.values():
+                for slot in slots:
+                    slot.after_seq = 0
             self._event_log = event_log
 
     def _dispatch_reply(self, reply: Reply) -> None:
@@ -3907,8 +4037,20 @@ class BorrilClient:
             if not slots:
                 self._subscribers.pop(instance_id, None)
 
+    async def _teardown_slot(self, instance_id: str, slot: _SubscriberSlot) -> None:
+        self._unsubscribe_slot(instance_id, slot)
+        sub_id = slot.subscription_id
+        slot.subscription_id = None
+        if sub_id is not None and not self._closing and self._writer is not None:
+            try:
+                await self.unsubscribe(sub_id)
+            except Exception:
+                pass
+
     def _enqueue_subscriber_event(self, slot: _SubscriberSlot, ev: BorrilEvent) -> None:
         q = slot.queue
+        if ev.event_seq > slot.after_seq:
+            slot.after_seq = ev.event_seq
         is_ephemeral = ev.type in _EPHEMERAL_EVENT_TYPES
 
         if slot.dropped_ephemeral > 0 and not q.full():
@@ -3950,11 +4092,14 @@ class BorrilClient:
                 except asyncio.QueueFull:
                     pass
 
-    def _fail_pending_and_close_subscribers(self, exc: BaseException) -> None:
+    def _fail_pending(self, exc: BaseException) -> None:
         for fut in list(self._pending.values()):
             if not fut.done():
                 fut.set_exception(exc)
         self._pending.clear()
+
+    def _fail_pending_and_close_subscribers(self, exc: BaseException) -> None:
+        self._fail_pending(exc)
         sentinel = _StreamClosed(error=exc)
         for slots in list(self._subscribers.values()):
             for slot in slots:
@@ -3970,9 +4115,9 @@ class BorrilClient:
                     pass
         self._subscribers.clear()
         self._streams.clear()
-        for queues in self._watches.values():
-            for queue in queues:
-                queue.put_nowait(sentinel)
+        for watches in self._watches.values():
+            for watch in watches:
+                watch.queue.put_nowait(sentinel)
         self._watches.clear()
 
     async def _rpc(
@@ -4107,7 +4252,7 @@ class BorrilClient:
                             err = msg["error"]
                             fut.set_exception(
                                 rpc_error(
-                                    err.get("code", -32603),
+                                    err.get("code", RPC_INTERNAL_ERROR),
                                     err.get("message", "unknown error"),
                                     err.get("data"),
                                 )
@@ -4133,9 +4278,7 @@ class BorrilClient:
                         )
                         self._active_tools[call_id] = task
                         self._active_callbacks[rpc_id] = task
-                        task.add_done_callback(
-                            lambda _t, rid=rpc_id: self._active_callbacks.pop(rid, None)
-                        )
+                        task.add_done_callback(partial(self._forget_callback, rpc_id))
                     elif method == "host.invoke_gate":
                         gtask = asyncio.create_task(
                             self._handle_invoke_gate(rpc_id, params)
@@ -4143,9 +4286,7 @@ class BorrilClient:
                         self._active_gates.add(gtask)
                         self._active_callbacks[rpc_id] = gtask
                         gtask.add_done_callback(self._active_gates.discard)
-                        gtask.add_done_callback(
-                            lambda _t, rid=rpc_id: self._active_callbacks.pop(rid, None)
-                        )
+                        gtask.add_done_callback(partial(self._forget_callback, rpc_id))
                     elif method == "host.invoke_hook":
                         htask = asyncio.create_task(
                             self._handle_invoke_hook(rpc_id, params)
@@ -4153,13 +4294,13 @@ class BorrilClient:
                         self._active_hooks.add(htask)
                         self._active_callbacks[rpc_id] = htask
                         htask.add_done_callback(self._active_hooks.discard)
-                        htask.add_done_callback(
-                            lambda _t, rid=rpc_id: self._active_callbacks.pop(rid, None)
-                        )
+                        htask.add_done_callback(partial(self._forget_callback, rpc_id))
                     else:
                         asyncio.create_task(
                             self._reply_err(
-                                rpc_id, -32601, f"unknown host callback '{method}'"
+                                rpc_id,
+                                RPC_METHOD_NOT_FOUND,
+                                f"unknown host callback '{method}'",
                             )
                         )
                 elif has_method:
@@ -4167,9 +4308,10 @@ class BorrilClient:
                     params = msg.get("params") or {}
                     if method == "host.cancel_tool":
                         call_id = str(params.get("call_id", ""))
-                        task = self._active_tools.pop(call_id, None)
-                        if task is not None:
-                            task.cancel()
+                        tool_task = self._active_tools.get(call_id)
+                        if tool_task is not None:
+                            self._active_tools.pop(call_id, None)
+                            tool_task.cancel()
                         rid = params.get("rpc_id")
                         if rid is not None:
                             cb_task = self._active_callbacks.pop(rid, None)
@@ -4185,16 +4327,13 @@ class BorrilClient:
                         self._dispatch_proactive(method, params)
                     elif method == "agent.event":
                         inst = str(params.get("instance_id", ""))
-                        for queue in self._watches.get(inst, []):
-                            queue.put_nowait(params.get("event") or {})
+                        for watch in self._watches.get(inst, []):
+                            watch.queue.put_nowait(params.get("event") or {})
                     else:
                         if method == "turn.suspended":
                             self._cache_asked_args(params.get("interaction"))
                         inst = str(params.get("instance_id", ""))
                         turn_id = str(params.get("turn_id", ""))
-                        ev_seq = int(params.get("event_seq", 0) or 0)
-                        if inst and ev_seq > self._last_event_seq.get(inst, 0):
-                            self._last_event_seq[inst] = ev_seq
                         ev = BorrilEvent(
                             type=method, instance_id=inst, turn_id=turn_id, data=params
                         )
@@ -4211,19 +4350,23 @@ class BorrilClient:
         except Exception as exc:
             close_error = exc
         finally:
-            if (
-                not self._closing
-                and self.auto_reconnect
-                and not self._managed_stdio
-                and (
-                    self._subscribers
-                    or self._proactive_handlers
-                    or self._reply_handlers
-                )
-            ):
-                reconnected = await self._reconnect_and_resubscribe()
-            if not reconnected:
-                self._fail_pending_and_close_subscribers(close_error)
+            if self._reconnecting:
+                self._fail_pending(close_error)
+            else:
+                if (
+                    not self._closing
+                    and self.auto_reconnect
+                    and not self._managed_stdio
+                    and (
+                        self._subscribers
+                        or self._watches
+                        or self._proactive_handlers
+                        or self._reply_handlers
+                    )
+                ):
+                    reconnected = await self._reconnect_and_resubscribe()
+                if not reconnected:
+                    self._fail_pending_and_close_subscribers(close_error)
 
     async def _handle_invoke_tool(self, rpc_id: Any, params: dict[str, Any]) -> None:
         call_id = str(params.get("call_id", ""))
@@ -4346,7 +4489,9 @@ class BorrilClient:
         handler = self._hooks.get(hook_name)
         if handler is None:
             await self._reply_err(
-                rpc_id, -32000, f"hook '{hook_name}' is not registered on host"
+                rpc_id,
+                RPC_SERVER_ERROR,
+                f"hook '{hook_name}' is not registered on host",
             )
             return
 
@@ -4367,5 +4512,7 @@ class BorrilClient:
         except Exception as exc:
             if not self._closing:
                 await self._reply_err(
-                    rpc_id, -32000, f"hook '{hook_name}' failed: {exc}"
+                    rpc_id,
+                    RPC_SERVER_ERROR,
+                    f"hook '{hook_name}' failed: {exc}",
                 )

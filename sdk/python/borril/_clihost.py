@@ -209,7 +209,7 @@ def find_cli_bin() -> Optional[Path]:
     return None
 
 
-def handshake(agent: Any, session: Optional[str]) -> dict[str, Any]:
+def handshake(agent: Agent, session: Optional[str]) -> dict[str, Any]:
     """Builds the first line the host sends to the interface.
 
     Args:
@@ -233,7 +233,7 @@ def handshake(agent: Any, session: Optional[str]) -> dict[str, Any]:
     }
 
 
-async def serve(agent: Any, read_fd: int, write_fd: int) -> None:
+async def serve(agent: Agent, read_fd: int, write_fd: int) -> None:
     """Registers the agent over the pipes and serves its tools until disconnected.
 
     Args:
@@ -355,7 +355,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 def run_attached(
-    agent: Any,
+    agent: Agent,
     cli: Path,
     *,
     session: Optional[str],
@@ -399,7 +399,7 @@ def run_attached(
 
     async def host() -> None:
         loop = asyncio.get_running_loop()
-        exited = loop.run_in_executor(None, proc.wait)
+        exited: asyncio.Future[Any] = loop.run_in_executor(None, proc.wait)
         served = asyncio.ensure_future(serve(agent, host_read, host_write))
         await asyncio.wait({exited, served}, return_when=asyncio.FIRST_COMPLETED)
         if not served.done():
@@ -415,7 +415,7 @@ def run_attached(
     return proc.returncode or 0
 
 
-def can_attach(agent: Any) -> Optional[Path]:
+def can_attach(agent: Agent) -> Optional[Path]:
     """Returns the native interface binary when `agent.repl()` can hand over to it.
 
     It can when stdin and stdout are terminals, the agent has not started and starts its

@@ -19,7 +19,7 @@ const MAX_SCANNED_ENTRIES: usize = 8192;
 const MAX_RESOURCE_FILES: usize = 64;
 const MAX_RESOURCE_DEPTH: usize = 4;
 const RESOURCE_PAGE_BYTES: usize = 4 * 1024;
-pub(crate) const RESOURCE_TOOL_NAME: &str = "read_skill_resource";
+pub(crate) use crate::builtins::READ_SKILL_RESOURCE_TOOL as RESOURCE_TOOL_NAME;
 
 /// Text resources of one skill, keyed by skill-relative path.
 pub type Resources = BTreeMap<String, Arc<str>>;

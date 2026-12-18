@@ -1,16 +1,19 @@
 use super::paths::Project;
+pub(crate) use crate::filetools::looks_binary;
+use crate::filetools::{
+    self, ListCollector, MAX_LIST_ENTRIES, ReplaceError, SNIFF_BYTES, TextReadOptions,
+};
 use borril_runtime::{ToolDetail, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 pub(crate) const DEFAULT_READ_LINES: usize = 2000;
 pub(crate) const MAX_READ_BYTES: usize = 16 * 1024;
 const MAX_LINE_CHARS: usize = 2000;
-const SNIFF_BYTES: usize = 8192;
 const MAX_EDIT_BYTES: u64 = 16 * 1024 * 1024;
-pub(crate) const MAX_ENTRIES: usize = 1000;
+pub(crate) const MAX_ENTRIES: usize = MAX_LIST_ENTRIES;
 pub(crate) const MAX_DIFF_BYTES: usize = 48 * 1024;
 const DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -55,10 +58,6 @@ pub(crate) fn with_diff(content: Value, shown: &str, old: &str, new: &str) -> To
 
 fn io_error(project: &Project, path: &Path, err: std::io::Error) -> ToolError {
     ToolError::model(format!("{}: {err}", project.show(path)))
-}
-
-pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
-    bytes[..bytes.len().min(SNIFF_BYTES)].contains(&0)
 }
 
 pub(crate) type SecretCheck<'a> = &'a dyn Fn(&Path) -> bool;
@@ -316,28 +315,25 @@ pub(crate) fn read(
 
 fn read_text(project: &Project, path: &Path) -> Result<String, ToolError> {
     let meta = std::fs::metadata(path).map_err(|e| io_error(project, path, e))?;
-    if !meta.is_file() {
-        return Err(ToolError::model(format!(
-            "{} is not a regular file",
-            project.show(path)
-        )));
-    }
-    if meta.len() > MAX_EDIT_BYTES {
-        return Err(ToolError::model(format!(
-            "{} is larger than {} MiB; change it with bash instead",
-            project.show(path),
+    let too_large = |shown: &str| {
+        format!(
+            "{shown} is larger than {} MiB; change it with bash instead",
             MAX_EDIT_BYTES >> 20
-        )));
-    }
-    let bytes = std::fs::read(path).map_err(|e| io_error(project, path, e))?;
-    if looks_binary(&bytes) {
-        return Err(ToolError::model(format!(
-            "{} is a binary file; it can't be edited as text",
-            project.show(path)
-        )));
-    }
-    String::from_utf8(bytes)
-        .map_err(|_| ToolError::model(format!("{} is not UTF-8 text", project.show(path))))
+        )
+    };
+    let binary = |shown: &str| format!("{shown} is a binary file; it can't be edited as text");
+    filetools::read_text_with(
+        path,
+        meta.is_file(),
+        meta.len(),
+        |path| project.show(path),
+        || std::fs::read(path).map_err(|e| io_error(project, path, e)),
+        TextReadOptions {
+            max_bytes: MAX_EDIT_BYTES,
+            too_large: &too_large,
+            binary: Some(&binary),
+        },
+    )
 }
 
 fn write_atomically(project: &Project, path: &Path, content: &str) -> Result<bool, ToolError> {
@@ -345,25 +341,12 @@ fn write_atomically(project: &Project, path: &Path, content: &str) -> Result<boo
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io_error(project, parent, e))?;
     }
-    let parent = path.parent().unwrap_or(Path::new("/"));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temp = parent.join(format!(".{name}.borril-{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&temp, meta.permissions())?;
-        }
-        std::fs::rename(&temp, path)
-    })();
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&temp);
-        return Err(io_error(project, path, e));
-    }
+    crate::fsutil::write_atomic(
+        path,
+        content.as_bytes(),
+        crate::fsutil::AtomicPermissions::Preserve,
+    )
+    .map_err(|e| io_error(project, path, e))?;
     Ok(!existed)
 }
 
@@ -438,18 +421,18 @@ fn apply(
             "{label}old_string and new_string are the same, so nothing would change"
         )));
     }
-    let count = text.matches(&edit.old_string).count();
-    match count {
-        0 if edit.old_string.contains(borril_kernel::MASK) => Err(ToolError::model(format!(
-            "{label}old_string was not found in {shown}. {MASKED_WRITE}"
-        ))),
-        0 => Err(ToolError::model(format!(
+    match filetools::replace_text(text, &edit.old_string, &edit.new_string, edit.replace_all) {
+        Ok(result) => Ok(result),
+        Err(ReplaceError::NotFound) if edit.old_string.contains(borril_kernel::MASK) => {
+            Err(ToolError::model(format!(
+                "{label}old_string was not found in {shown}. {MASKED_WRITE}"
+            )))
+        }
+        Err(ReplaceError::NotFound) => Err(ToolError::model(format!(
             "{label}old_string was not found in {shown}. Read the file again and copy the \
              text exactly, including whitespace."
         ))),
-        1 => Ok((text.replacen(&edit.old_string, &edit.new_string, 1), 1)),
-        n if edit.replace_all => Ok((text.replace(&edit.old_string, &edit.new_string), n)),
-        n => Err(ToolError::model(format!(
+        Err(ReplaceError::Multiple(n)) => Err(ToolError::model(format!(
             "{label}old_string occurs {n} times in {shown}. Include more surrounding text so \
              it matches once, or set replace_all to replace every occurrence."
         ))),
@@ -531,9 +514,8 @@ pub(crate) fn list(
             project.show(base)
         )));
     }
-    let mut entries = Vec::new();
+    let mut collector = ListCollector::new(MAX_ENTRIES);
     let mut marked = Vec::new();
-    let mut truncated = false;
     let walker = super::search::walker(base)
         .max_depth(Some(depth.max(1)))
         .sort_by_file_path(|a, b| a.cmp(b))
@@ -543,8 +525,8 @@ pub(crate) fn list(
         if entry.depth() == 0 {
             continue;
         }
-        if entries.len() >= MAX_ENTRIES {
-            truncated = true;
+        if collector.is_full() {
+            collector.mark_truncated();
             break;
         }
         let rel = entry
@@ -557,12 +539,13 @@ pub(crate) fn list(
         if kind.is_some_and(|k| k.is_file()) && protected(entry.path()) {
             marked.push(rel.clone());
         }
-        entries.push(match kind {
-            Some(k) if k.is_symlink() => format!("{rel}@"),
-            Some(k) if k.is_dir() => format!("{rel}/"),
-            _ => rel,
-        });
+        collector.push(
+            &rel,
+            kind.is_some_and(|k| k.is_dir()),
+            kind.is_some_and(|k| k.is_symlink()),
+        );
     }
+    let (entries, truncated) = collector.finish();
     let mut result =
         json!({ "path": project.show(base), "entries": entries, "truncated": truncated });
     if !marked.is_empty() {

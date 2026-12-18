@@ -90,9 +90,7 @@ pub fn is_secret_path_against(path: &Path, home: Option<&Path>, patterns: &[Stri
 
 /// The user's home folder, from `HOME`.
 pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
+    borril_runtime::paths::home_dir(|name| std::env::var(name).ok())
 }
 
 /// The file tools that reveal what a file holds, which the secret rules cover.

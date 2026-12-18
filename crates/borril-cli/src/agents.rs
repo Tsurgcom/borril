@@ -55,10 +55,10 @@ pub async fn list(
 }
 
 /// The user of an inspected instance: its key.
-pub fn user_of(row: &InstanceInspection) -> &str {
-    row.instance_id
-        .split_once(':')
-        .map_or(row.instance_id.as_str(), |(_, k)| k)
+pub fn user_of(row: &InstanceInspection) -> String {
+    borrild::wire::parse_instance_id(&row.instance_id)
+        .map(|id| id.key)
+        .unwrap_or_else(|_| row.instance_id.clone())
 }
 
 /// A one-word state: `running`, `waiting`, or the stored lifecycle.
@@ -102,7 +102,7 @@ pub fn table(rows: &[InstanceInspection], now_ms: u64) -> Vec<String> {
     for row in rows {
         cells.push(vec![
             clean_line(&row.template_id),
-            clean_line(user_of(row)),
+            clean_line(&user_of(row)),
             state(row),
             ago(row.last_active_at_ms, now_ms),
             row.frame_entry_count.to_string(),
@@ -165,7 +165,7 @@ pub fn details(row: &InstanceInspection, now_ms: u64) -> Vec<String> {
     let usage = &row.usage_summary;
     let mut lines = vec![
         format!("agent     {}", clean_line(&row.template_id)),
-        format!("user      {}", clean_line(user_of(row))),
+        format!("user      {}", clean_line(&user_of(row))),
         format!("status    {} ({})", state(row), clean_line(&row.lifecycle)),
         format!("active    {}", ago(row.last_active_at_ms, now_ms)),
         format!(

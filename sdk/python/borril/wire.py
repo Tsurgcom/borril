@@ -8,6 +8,15 @@ from typing import Any, Optional
 PROTOCOL_VERSION = "0.15"
 MIN_PROTOCOL_VERSION = "0.1"
 MAX_FRAME_BYTES = 16 * 1024 * 1024
+DEFAULT_FRAME_BODY_TIMEOUT = 30.0
+RPC_PARSE_ERROR = -32700
+RPC_INVALID_REQUEST = -32600
+RPC_METHOD_NOT_FOUND = -32601
+RPC_INVALID_PARAMS = -32602
+RPC_INTERNAL_ERROR = -32603
+RPC_SERVER_ERROR = -32000
+DAILY_SPEND_LIMIT_CODE = -32007
+CONFIRMATION_REQUIRED_CODE = -32008
 _HEADER_STRUCT = struct.Struct(">I")
 
 
@@ -15,42 +24,87 @@ class WireError(RuntimeError):
     """Raised when a wire frame is malformed, too large, or truncated."""
 
 
-async def read_frame(reader: asyncio.StreamReader) -> Optional[dict[str, Any]]:
+async def read_frame(
+    reader: asyncio.StreamReader,
+    *,
+    body_timeout: Optional[float] = DEFAULT_FRAME_BODY_TIMEOUT,
+) -> Optional[dict[str, Any]]:
     """Reads one length-prefixed JSON frame from a stream.
 
     Args:
         reader: Stream to read the frame header and body from.
+        body_timeout: Seconds allowed for the rest of the header and the body
+            once the first byte arrives, or `None` to wait indefinitely.
 
     Returns:
         The decoded payload, or `None` on a clean end of stream before a header.
 
     Raises:
-        WireError: The stream ends mid-frame, the length is zero or too large,
-            or the body is not valid UTF-8 JSON.
+        WireError: The stream ends mid-frame, reading the rest times out, the
+            length is zero or too large, or the body is not a UTF-8 JSON object.
     """
 
     try:
-        header = await reader.readexactly(4)
+        first = await reader.readexactly(1)
     except asyncio.IncompleteReadError as exc:
         if not exc.partial:
             return None
         raise WireError("unexpected EOF reading frame length header") from exc
 
-    (length,) = _HEADER_STRUCT.unpack(header)
-    if length == 0:
-        raise WireError("received empty zero-length frame")
-    if length > MAX_FRAME_BYTES:
-        raise WireError(f"frame length {length} exceeds max {MAX_FRAME_BYTES} bytes")
+    async def read_rest() -> bytes:
+        try:
+            rest = await reader.readexactly(3)
+        except asyncio.IncompleteReadError as exc:
+            raise WireError("unexpected EOF reading frame length header") from exc
+        (length,) = _HEADER_STRUCT.unpack(first + rest)
+        if length == 0:
+            raise WireError("received empty zero-length frame")
+        if length > MAX_FRAME_BYTES:
+            raise WireError(
+                f"frame length {length} exceeds max {MAX_FRAME_BYTES} bytes"
+            )
+        try:
+            return await reader.readexactly(length)
+        except asyncio.IncompleteReadError as exc:
+            raise WireError("unexpected EOF reading frame body") from exc
+
+    if body_timeout is None:
+        body = await read_rest()
+    else:
+        task = asyncio.ensure_future(read_rest())
+        timed_out = False
+        loop = asyncio.get_running_loop()
+
+        def on_timeout() -> None:
+            nonlocal timed_out
+            timed_out = True
+            task.cancel()
+
+        handle = loop.call_later(body_timeout, on_timeout)
+        try:
+            body = await task
+        except asyncio.CancelledError:
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            if timed_out:
+                raise WireError("timed out reading frame body") from None
+            raise
+        finally:
+            handle.cancel()
 
     try:
-        body = await reader.readexactly(length)
-    except asyncio.IncompleteReadError as exc:
-        raise WireError("unexpected EOF reading frame body") from exc
-
-    try:
-        return json.loads(body.decode("utf-8"))
+        payload = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise WireError(f"invalid frame body: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise WireError(
+            f"invalid frame body: expected a JSON object, got {type(payload).__name__}"
+        )
+    return payload
 
 
 def encode_frame(payload: dict[str, Any]) -> bytes:

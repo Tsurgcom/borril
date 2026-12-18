@@ -70,7 +70,7 @@ impl InstanceBuses {
         }
     }
 
-    fn prune(&self, key: &str) {
+    pub(crate) fn prune(&self, key: &str) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if slots.get(key).is_some_and(BusSlot::unused) {
             slots.remove(key);

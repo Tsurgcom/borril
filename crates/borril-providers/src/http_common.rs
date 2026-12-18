@@ -1,13 +1,14 @@
 use crate::sse::{SseEvent, SseParser};
-use crate::{ProviderError, ProviderEvent, ProviderEventStream};
+use crate::{CacheRetention, ProviderError, ProviderEvent, ProviderEventStream, SessionConfig};
 use borril_kernel::{
     ContextFragment, FragmentKind, InstructionSource, ProjectedRequest, StopReason, TokenUsage,
 };
 use futures::StreamExt;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use serde_json::{Value, json};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -56,6 +57,23 @@ pub fn try_build_http_client(cfg: &HttpTransportConfig) -> Result<reqwest::Clien
 pub fn build_http_client() -> reqwest::Client {
     try_build_http_client(&HttpTransportConfig::default())
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+pub fn build_http_client_or_default(cfg: &HttpTransportConfig) -> reqwest::Client {
+    try_build_http_client(cfg).unwrap_or_else(|_| reqwest::Client::new())
+}
+
+pub fn env_non_empty(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+pub fn required_env_non_empty(var: &str) -> Result<String, ProviderError> {
+    env_non_empty(var).ok_or_else(|| ProviderError::AuthFatal {
+        detail: format!("{var} environment variable is not set"),
+    })
 }
 
 pub fn build_auth_header_value(
@@ -108,6 +126,42 @@ pub fn redact_secret(secret: &str) -> &'static str {
         "<empty>"
     } else {
         "<redacted>"
+    }
+}
+
+pub struct RedactedSecret<'a>(pub &'a str);
+
+impl fmt::Debug for RedactedSecret<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(redact_secret(self.0), f)
+    }
+}
+
+pub struct RedactedOptionalSecret<'a>(pub Option<&'a str>);
+
+impl fmt::Debug for RedactedOptionalSecret<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let value = match self.0 {
+            Some(secret) => redact_secret(secret),
+            None => "<none>",
+        };
+        fmt::Debug::fmt(value, f)
+    }
+}
+
+pub struct RedactedHeaders<'a>(pub &'a [(String, String)]);
+
+impl fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&redact_headers(self.0), f)
+    }
+}
+
+pub struct RedactedBodyKeys<'a>(pub &'a Map<String, Value>);
+
+impl fmt::Debug for RedactedBodyKeys<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.0.keys()).finish()
     }
 }
 
@@ -324,6 +378,167 @@ pub async fn read_error_body(
     }
 }
 
+pub async fn response_error_parts(
+    resp: reqwest::Response,
+    cancel: &CancellationToken,
+) -> Result<(reqwest::StatusCode, HeaderMap, String), ProviderError> {
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = read_error_body(resp, cancel).await?;
+    Ok((status, headers, body))
+}
+
+pub async fn send_post_json_checked(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &HeaderMap,
+    body: &Value,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, ProviderError> {
+    let resp = send_post_json(client, url, headers, body, cancel).await?;
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let (status, headers, body) = response_error_parts(resp, cancel).await?;
+    Err(classify_http_error(status, &headers, &body))
+}
+
+pub fn endpoint_url(base_url: &str, path: &str) -> String {
+    format!(
+        "{}/{}",
+        base_url.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
+}
+
+pub fn build_sse_headers(
+    provider_headers: &[(HeaderName, HeaderValue)],
+    extra_headers: &[(String, String)],
+    override_headers: &[(String, String)],
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+    for (name, value) in provider_headers {
+        headers.insert(name.clone(), value.clone());
+    }
+    insert_header_pairs(&mut headers, extra_headers);
+    insert_header_pairs(&mut headers, override_headers);
+    headers
+}
+
+pub fn prompt_cache_key_for_retention(session_cfg: &SessionConfig) -> Option<String> {
+    match session_cfg.cache_retention {
+        CacheRetention::None => Some(format!("ephemeral_{}", uuid::Uuid::new_v4().simple())),
+        CacheRetention::Standard | CacheRetention::Extended => session_cfg.prompt_cache_key.clone(),
+    }
+}
+
+pub fn json_u32(value: &Value, pointer: &str) -> u32 {
+    json_opt_u32(value, pointer).unwrap_or(0)
+}
+
+pub fn json_opt_u32(value: &Value, pointer: &str) -> Option<u32> {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_u64)
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnthropicUsageFields {
+    pub input_tokens: Option<u32>,
+    pub cached_read_tokens: Option<u32>,
+    pub cache_write_tokens: Option<u32>,
+    pub output_tokens: Option<u32>,
+    pub reasoning_tokens: Option<u32>,
+}
+
+impl AnthropicUsageFields {
+    pub fn from_json(u: &Value) -> Self {
+        Self {
+            input_tokens: json_opt_u32(u, "/input_tokens"),
+            cached_read_tokens: json_opt_u32(u, "/cache_read_input_tokens"),
+            cache_write_tokens: json_opt_u32(u, "/cache_creation_input_tokens"),
+            output_tokens: json_opt_u32(u, "/output_tokens"),
+            reasoning_tokens: json_opt_u32(u, "/output_tokens_details/thinking_tokens"),
+        }
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.input_tokens.is_some()
+            || self.cached_read_tokens.is_some()
+            || self.cache_write_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.reasoning_tokens.is_some()
+    }
+
+    pub fn streaming_total_input(uncached: u32, cached_read: u32, cache_write: u32) -> u32 {
+        uncached
+            .saturating_add(cached_read)
+            .saturating_add(cache_write)
+    }
+
+    pub fn total_input_usage(&self) -> TokenUsage {
+        let cached_read_tokens = self.cached_read_tokens.unwrap_or(0);
+        let cache_write_tokens = self.cache_write_tokens.unwrap_or(0);
+        let input_tokens = Self::streaming_total_input(
+            self.input_tokens.unwrap_or(0),
+            cached_read_tokens,
+            cache_write_tokens,
+        );
+        TokenUsage {
+            input_tokens,
+            cached_read_tokens,
+            cache_write_tokens,
+            output_tokens: self.output_tokens.unwrap_or(0),
+            reasoning_tokens: self.reasoning_tokens.unwrap_or(0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenAiUsageFields {
+    pub input_tokens: Option<u32>,
+    pub cached_read_tokens: Option<u32>,
+    pub output_tokens: Option<u32>,
+    pub reasoning_tokens: Option<u32>,
+}
+
+impl OpenAiUsageFields {
+    pub fn from_chat_usage(u: &Value) -> Self {
+        Self {
+            input_tokens: json_opt_u32(u, "/prompt_tokens"),
+            cached_read_tokens: u
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .or_else(|| u.get("prompt_cache_hit_tokens"))
+                .and_then(Value::as_u64)
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+            output_tokens: json_opt_u32(u, "/completion_tokens"),
+            reasoning_tokens: json_opt_u32(u, "/completion_tokens_details/reasoning_tokens"),
+        }
+    }
+
+    pub fn from_responses_usage(u: &Value) -> Self {
+        Self {
+            input_tokens: json_opt_u32(u, "/input_tokens"),
+            cached_read_tokens: json_opt_u32(u, "/input_tokens_details/cached_tokens"),
+            output_tokens: json_opt_u32(u, "/output_tokens"),
+            reasoning_tokens: json_opt_u32(u, "/output_tokens_details/reasoning_tokens"),
+        }
+    }
+
+    pub fn total_input_usage(&self) -> TokenUsage {
+        TokenUsage {
+            input_tokens: self.input_tokens.unwrap_or(0),
+            cached_read_tokens: self.cached_read_tokens.unwrap_or(0),
+            cache_write_tokens: 0,
+            output_tokens: self.output_tokens.unwrap_or(0),
+            reasoning_tokens: self.reasoning_tokens.unwrap_or(0),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreparedImage {
     Ready {
@@ -508,8 +723,6 @@ fn push_section(out: &mut String, section: &str) {
     out.push_str(section);
 }
 
-const INSTRUCTION_TAGS: [&str; 2] = ["project_instructions", "plugin"];
-
 pub fn render_layer1_system(req: &ProjectedRequest) -> String {
     let prompt = &req.layer1_prompt;
     let mut out = String::new();
@@ -528,12 +741,15 @@ pub fn render_layer1_system(req: &ProjectedRequest) -> String {
     if !req.layer1_pinned_skills.is_empty() {
         out.push_str("\n\n<pinned_skills>\n");
         for sk in &req.layer1_pinned_skills {
-            out.push_str(&format!("## Skill: {}\n", sk.id));
+            out.push_str(&format!(
+                "## Skill: {}\n",
+                borril_kernel::neutralise_wrapper_tags(&sk.id)
+            ));
             if let Some(body) = &sk.body_md {
-                out.push_str(body);
+                out.push_str(&borril_kernel::neutralise_wrapper_tags(body));
                 out.push('\n');
             } else {
-                out.push_str(&sk.summary);
+                out.push_str(&borril_kernel::neutralise_wrapper_tags(&sk.summary));
                 out.push('\n');
             }
         }
@@ -543,7 +759,11 @@ pub fn render_layer1_system(req: &ProjectedRequest) -> String {
     if !req.layer1_available_skills.is_empty() {
         out.push_str("\n\n<available_skills>\n");
         for sk in &req.layer1_available_skills {
-            out.push_str(&format!("- {}: {}\n", sk.id, sk.summary));
+            out.push_str(&format!(
+                "- {}: {}\n",
+                borril_kernel::neutralise_wrapper_tags(&sk.id),
+                borril_kernel::neutralise_wrapper_tags(&sk.summary)
+            ));
         }
         out.push_str("</available_skills>");
     }
@@ -551,7 +771,11 @@ pub fn render_layer1_system(req: &ProjectedRequest) -> String {
     if !req.layer1_deferred_tool_catalog.is_empty() {
         out.push_str("\n\n<deferred_tools>\nThese tools are not loaded yet. To use one, call `search_tools` to get its parameter schema, then run it with `call_tool`, passing its `name` and `arguments`:\n");
         for (name, desc) in &req.layer1_deferred_tool_catalog {
-            out.push_str(&format!("- {name}: {desc}\n"));
+            out.push_str(&format!(
+                "- {}: {}\n",
+                borril_kernel::neutralise_wrapper_tags(name),
+                borril_kernel::neutralise_wrapper_tags(desc)
+            ));
         }
         out.push_str("</deferred_tools>");
     }
@@ -560,7 +784,9 @@ pub fn render_layer1_system(req: &ProjectedRequest) -> String {
         out.push_str("\n\n<port_output_schema>\n");
         out.push_str(OUTPUT_SCHEMA_NOTE.trim_end());
         out.push('\n');
-        out.push_str(&serde_json::to_string(schema).unwrap_or_default());
+        out.push_str(&borril_kernel::neutralise_wrapper_tags(
+            &serde_json::to_string(schema).unwrap_or_default(),
+        ));
         out.push_str("\n</port_output_schema>");
     }
 
@@ -575,10 +801,7 @@ pub fn render_layer1_system(req: &ProjectedRequest) -> String {
             block.push_str(&format!(
                 "\n<{tag} {attr}=\"{}\">\n{}\n</{tag}>",
                 escape_attr(&item.source),
-                borril_kernel::neutralise_tags(
-                    &borril_kernel::neutralise_wrapper_tags(item.text.trim_end()),
-                    &INSTRUCTION_TAGS
-                )
+                borril_kernel::neutralise_wrapper_tags(item.text.trim_end())
             ));
         }
         block.push_str("\n</app_instructions>");
@@ -589,7 +812,10 @@ pub fn render_layer1_system(req: &ProjectedRequest) -> String {
     if !environment.is_empty() {
         push_section(
             &mut out,
-            &format!("<environment>\n{environment}\n</environment>"),
+            &format!(
+                "<environment>\n{}\n</environment>",
+                borril_kernel::neutralise_wrapper_tags(environment)
+            ),
         );
     }
 
@@ -677,7 +903,7 @@ pub fn render_layer2_epoch(req: &ProjectedRequest) -> Option<String> {
     let mut out = String::new();
     if let Some(session) = session {
         out.push_str("<session_context>\n");
-        out.push_str(session);
+        out.push_str(&borril_kernel::neutralise_wrapper_tags(session));
         out.push_str("\n</session_context>");
     }
     if has_profile {
@@ -685,7 +911,9 @@ pub fn render_layer2_epoch(req: &ProjectedRequest) -> Option<String> {
             out.push_str("\n\n");
         }
         out.push_str("<core_profile>\n");
-        out.push_str(&serde_json::to_string(&req.layer2_core_profile).unwrap_or_default());
+        out.push_str(&borril_kernel::neutralise_wrapper_tags(
+            &serde_json::to_string(&req.layer2_core_profile).unwrap_or_default(),
+        ));
         out.push_str("\n</core_profile>");
     }
     if has_truth {
@@ -693,7 +921,9 @@ pub fn render_layer2_epoch(req: &ProjectedRequest) -> Option<String> {
             out.push_str("\n\n");
         }
         out.push_str("<host_truth_baseline>\n");
-        out.push_str(&serde_json::to_string(&req.layer2_host_truth_baseline).unwrap_or_default());
+        out.push_str(&borril_kernel::neutralise_wrapper_tags(
+            &serde_json::to_string(&req.layer2_host_truth_baseline).unwrap_or_default(),
+        ));
         out.push_str("\n</host_truth_baseline>");
     }
     Some(out)

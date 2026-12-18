@@ -9,7 +9,7 @@ use crate::markdown::Markdown;
 use crate::mention;
 use crate::sanitize::{clean, clean_line, truncate};
 use crate::screen::{Line, Live, Output, Screen, Span, Tone};
-use crate::status::{Bar, Meter, Reach, Status, bar, status_line};
+use crate::status::{Bar, Meter, Reach, Status, bar, mode_name, status_line};
 use crate::theme::{Hue, Style, Theme};
 use crate::transcript::{Transcript, key_arg, user_lines};
 use borril_kernel::{
@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -43,20 +43,195 @@ const APPROVAL_ARG_LINES: usize = 12;
 const CONTINUE_MESSAGE: &str = "Your previous turn stopped during a tool call and did not \
 finish. The tool may or may not have run: check its effects before you run it again, then \
 continue the task.";
-/// The commands this interface adds to an agent's own, which custom commands may not take.
-pub const UI_COMMANDS: &[&str] = &["plan", "expand", "clear", "quit"];
-const HIDDEN_COMMANDS: &[&str] = &["new", "fork", "sessions", "resume", "delete"];
-const READ_ONLY_COMMANDS: &[&str] = &[
-    "help",
-    "exit",
-    "quit",
-    "status",
-    "reasoning",
-    "model",
-    "export",
-    "checkpoints",
-    "expand",
+#[derive(Clone, Copy)]
+struct MenuText {
+    description: &'static str,
+    hint: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+enum LocalAction {
+    Exit,
+    Help,
+    Status,
+    Expand,
+    Reasoning,
+    Plan,
+    Clear,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutcomeAction {
+    Export,
+    HeadMove,
+    Checkpoints,
+    Model,
+    Compact,
+    Clear,
+}
+
+#[derive(Clone, Copy)]
+struct CommandSpec {
+    name: &'static str,
+    menu: Option<MenuText>,
+    added: bool,
+    hidden: bool,
+    read_only: bool,
+    read_only_bare: bool,
+    offline: bool,
+    ui: bool,
+    action: Option<LocalAction>,
+    outcome: Option<OutcomeAction>,
+    repeat: bool,
+}
+
+impl CommandSpec {
+    const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            menu: None,
+            added: false,
+            hidden: false,
+            read_only: false,
+            read_only_bare: false,
+            offline: false,
+            ui: false,
+            action: None,
+            outcome: None,
+            repeat: false,
+        }
+    }
+
+    const fn menu(mut self, description: &'static str, hint: Option<&'static str>) -> Self {
+        self.menu = Some(MenuText { description, hint });
+        self
+    }
+
+    const fn added(mut self) -> Self {
+        self.added = true;
+        self
+    }
+
+    const fn hidden(mut self) -> Self {
+        self.hidden = true;
+        self
+    }
+
+    const fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    const fn bare(mut self) -> Self {
+        self.read_only_bare = true;
+        self
+    }
+
+    const fn offline(mut self) -> Self {
+        self.offline = true;
+        self
+    }
+
+    const fn ui(mut self) -> Self {
+        self.ui = true;
+        self
+    }
+
+    const fn action(mut self, action: LocalAction) -> Self {
+        self.action = Some(action);
+        self
+    }
+
+    const fn outcome(mut self, outcome: OutcomeAction) -> Self {
+        self.outcome = Some(outcome);
+        self
+    }
+
+    const fn repeat(mut self) -> Self {
+        self.repeat = true;
+        self
+    }
+}
+
+const COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("plan")
+        .menu(
+            "Toggle plan mode: the agent reads and plans without changing anything",
+            None,
+        )
+        .added()
+        .ui()
+        .action(LocalAction::Plan),
+    CommandSpec::new("expand")
+        .menu(
+            "Show a tool call's full output; 1 is the latest (also Ctrl+O)",
+            Some("[n]"),
+        )
+        .added()
+        .ui()
+        .read_only()
+        .action(LocalAction::Expand),
+    CommandSpec::new("clear")
+        .menu("Clear this agent's conversation and memory", None)
+        .ui()
+        .read_only()
+        .action(LocalAction::Clear),
+    CommandSpec::new("quit")
+        .ui()
+        .offline()
+        .read_only()
+        .action(LocalAction::Exit),
+    CommandSpec::new("new").hidden(),
+    CommandSpec::new("fork").hidden(),
+    CommandSpec::new("sessions").hidden(),
+    CommandSpec::new("resume").hidden(),
+    CommandSpec::new("delete")
+        .hidden()
+        .outcome(OutcomeAction::Clear),
+    CommandSpec::new("help")
+        .offline()
+        .read_only()
+        .action(LocalAction::Help),
+    CommandSpec::new("exit")
+        .offline()
+        .read_only()
+        .action(LocalAction::Exit),
+    CommandSpec::new("status")
+        .read_only()
+        .action(LocalAction::Status),
+    CommandSpec::new("reasoning")
+        .read_only()
+        .action(LocalAction::Reasoning),
+    CommandSpec::new("model")
+        .read_only()
+        .bare()
+        .outcome(OutcomeAction::Model)
+        .repeat(),
+    CommandSpec::new("effort").outcome(OutcomeAction::Model),
+    CommandSpec::new("export")
+        .read_only()
+        .outcome(OutcomeAction::Export),
+    CommandSpec::new("undo").outcome(OutcomeAction::HeadMove),
+    CommandSpec::new("redo").outcome(OutcomeAction::HeadMove),
+    CommandSpec::new("checkpoints")
+        .read_only()
+        .outcome(OutcomeAction::Checkpoints),
+    CommandSpec::new("compact").outcome(OutcomeAction::Compact),
 ];
+
+fn command_spec(name: &str) -> Option<&'static CommandSpec> {
+    COMMANDS.iter().find(|spec| spec.name == name)
+}
+
+/// The names of the commands this interface adds to an agent's own, which custom commands
+/// may not take.
+pub fn ui_command_names() -> Vec<String> {
+    COMMANDS
+        .iter()
+        .filter(|spec| spec.ui)
+        .map(|spec| spec.name.to_string())
+        .collect()
+}
 
 /// The agent the interface talks to, once its host has registered it.
 #[derive(Clone)]
@@ -141,15 +316,6 @@ impl std::fmt::Debug for TrustPrompt {
     }
 }
 
-fn mode_label(mode: PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::AllowAll => "allow-all",
-        PermissionMode::Auto => "auto",
-        PermissionMode::Ask => "ask",
-        PermissionMode::Plan => "plan",
-    }
-}
-
 /// An answer to a suspended turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -161,23 +327,6 @@ pub enum Decision {
     ApproveAlways,
     /// Refuse, telling the model why.
     Reject(String),
-}
-
-/// Asks the person what to do with a suspended turn.
-///
-/// The terminal implementation asks a yes or no question. Hosts that decide approvals
-/// elsewhere, such as with a policy or a judge model, can plug in their own.
-pub trait Approver: Send {
-    /// Lines that describe the pending interaction.
-    fn describe(&self, interaction: &PendingInteraction) -> Vec<Line>;
-    /// The prompt shown while waiting for an answer to `interaction`.
-    fn prompt(&self, interaction: &PendingInteraction) -> String;
-    /// Turns the typed answer into a decision, or explains what to type instead.
-    ///
-    /// # Errors
-    ///
-    /// Returns a hint when the answer is not understood.
-    fn decide(&self, interaction: &PendingInteraction, answer: &str) -> Result<Decision, String>;
 }
 
 /// Asks `[y]es / [n]o / [a]lways / [e]xplain` in the terminal, showing the call's key
@@ -292,7 +441,7 @@ pub fn approval_lines(interaction: &PendingInteraction) -> Vec<Line> {
     lines
 }
 
-impl Approver for TerminalApprover {
+impl TerminalApprover {
     fn describe(&self, interaction: &PendingInteraction) -> Vec<Line> {
         approval_lines(interaction)
     }
@@ -395,7 +544,9 @@ fn submitted(
 fn repeat_of(line: &str) -> Option<(String, Value)> {
     let command = line.trim().strip_prefix('/')?;
     let (name, rest) = command.split_once(' ').unwrap_or((command, ""));
-    (name == "model").then(|| (name.to_string(), json!({ "model": rest.trim() })))
+    let spec = command_spec(name)?;
+    spec.repeat
+        .then(|| (name.to_string(), json!({ "model": rest.trim() })))
 }
 
 async fn run_job(job: Job) -> Done {
@@ -463,7 +614,6 @@ struct Ui<W: Write> {
     screen: Screen<W>,
     editor: Editor,
     opts: UiOptions,
-    approver: Box<dyn Approver>,
     template_id: Option<String>,
     who: Option<Who>,
     session: Option<Link>,
@@ -486,13 +636,6 @@ struct Ui<W: Write> {
     listing_files: bool,
     last_interrupt: Option<Instant>,
     exit: bool,
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn model_value_name(model: &Value) -> String {
@@ -788,16 +931,17 @@ fn compact_json(value: &Value) -> String {
     }
 }
 
-fn ui_command(name: &str, description: &str, hint: Option<&str>) -> CommandInfo {
-    CommandInfo {
-        name: name.into(),
-        description: description.into(),
+fn ui_command(spec: &CommandSpec) -> Option<CommandInfo> {
+    let menu = spec.menu?;
+    Some(CommandInfo {
+        name: spec.name.into(),
+        description: menu.description.into(),
         kind: CommandKind::Ui,
         source: CommandSource::Builtin,
         plugin: None,
         args_schema: json!({ "type": "object", "properties": {} }),
-        arg_hint: hint.map(str::to_string),
-    }
+        arg_hint: menu.hint.map(str::to_string),
+    })
 }
 
 impl<W: Write> Ui<W> {
@@ -820,7 +964,7 @@ impl<W: Write> Ui<W> {
             Mode::Approve(interaction, Some(view)) if interaction.kind == ASK_USER_KIND => {
                 view.prompt().replace(" › ", " · Esc declines › ")
             }
-            Mode::Approve(interaction, _) => self.approver.prompt(interaction),
+            Mode::Approve(interaction, _) => TerminalApprover.prompt(interaction),
             Mode::Confirm { view, .. } | Mode::Trust(_, view) => view.prompt(),
             Mode::ConfirmDelete => format!(
                 "clear this agent's conversation and memory for {}? [y/N] › ",
@@ -937,32 +1081,26 @@ impl<W: Write> Ui<W> {
     }
 
     fn set_commands(&mut self, commands: Vec<CommandInfo>) {
-        let clear = commands
-            .iter()
-            .find(|c| c.name == "delete")
-            .map(|c| CommandInfo {
-                name: "clear".into(),
-                description: "Clear this agent's conversation and memory".into(),
+        let clear = commands.iter().find(|c| c.name == "delete").and_then(|c| {
+            let spec = command_spec("clear")?;
+            let menu = spec.menu?;
+            Some(CommandInfo {
+                name: spec.name.into(),
+                description: menu.description.into(),
                 kind: CommandKind::Ui,
                 args_schema: json!({ "type": "object", "properties": {} }),
                 arg_hint: None,
                 ..c.clone()
-            });
-        let local = [
-            ui_command(
-                "plan",
-                "Toggle plan mode: the agent reads and plans without changing anything",
-                None,
-            ),
-            ui_command(
-                "expand",
-                "Show a tool call's full output; 1 is the latest (also Ctrl+O)",
-                Some("[n]"),
-            ),
-        ];
+            })
+        });
+        let local: Vec<CommandInfo> = COMMANDS
+            .iter()
+            .filter(|spec| spec.added)
+            .filter_map(ui_command)
+            .collect();
         let commands: Vec<CommandInfo> = commands
             .into_iter()
-            .filter(|c| !HIDDEN_COMMANDS.contains(&c.name.as_str()))
+            .filter(|c| !command_spec(&c.name).is_some_and(|spec| spec.hidden))
             .chain(clear)
             .chain(local)
             .collect();
@@ -1092,7 +1230,7 @@ impl<W: Write> Ui<W> {
         let view = interaction_dialog(&interaction).map(DialogView::new);
         let lines = match &view {
             Some(view) if interaction.kind == ASK_USER_KIND => view.header(),
-            _ => self.approver.describe(&interaction),
+            _ => TerminalApprover.describe(&interaction),
         };
         self.print(lines);
         if let Some(view) = &view
@@ -1243,7 +1381,7 @@ impl<W: Write> Ui<W> {
                 .ok();
             let shown = match stored {
                 Some(mode) if mode == paired && !attached => name,
-                Some(mode) => mode_label(mode).to_string(),
+                Some(mode) => mode_name(mode).to_string(),
                 None => name,
             };
             self.say(format!("mode {shown}"), Tone::Dim);
@@ -1319,7 +1457,7 @@ impl<W: Write> Ui<W> {
                 self.take_status(&info);
                 let mut status = Status::from(&info);
                 status.plan = self.plan;
-                let line = status_line(&status, now_ms());
+                let line = status_line(&status, borril_runtime::time::now_epoch_ms());
                 self.say(line, Tone::Dim);
             }
             Ok(None) => self.say(
@@ -1372,12 +1510,15 @@ impl<W: Write> Ui<W> {
     }
 
     async fn local_command(&mut self, name: &str, rest: &str) -> bool {
-        match name {
-            "exit" | "quit" => self.exit = true,
-            "help" => self.help(),
-            "status" => self.show_status().await,
-            "expand" => self.expand(rest.trim().parse().unwrap_or(1)),
-            "reasoning" => {
+        let Some(action) = command_spec(name).and_then(|spec| spec.action) else {
+            return false;
+        };
+        match action {
+            LocalAction::Exit => self.exit = true,
+            LocalAction::Help => self.help(),
+            LocalAction::Status => self.show_status().await,
+            LocalAction::Expand => self.expand(rest.trim().parse().unwrap_or(1)),
+            LocalAction::Reasoning => {
                 self.opts.reasoning = !self.opts.reasoning;
                 let state = if self.opts.reasoning {
                     "shown"
@@ -1386,17 +1527,16 @@ impl<W: Write> Ui<W> {
                 };
                 self.say(format!("reasoning {state}"), Tone::Dim);
             }
-            "plan" if self.writable() => self.toggle_plan().await,
-            "plan" => {
+            LocalAction::Plan if self.writable() => self.toggle_plan().await,
+            LocalAction::Plan => {
                 let refusal = self.refusal();
                 self.say(refusal, Tone::Notice);
             }
-            "clear" if self.writable() => self.mode = Mode::ConfirmDelete,
-            "clear" => {
+            LocalAction::Clear if self.writable() => self.mode = Mode::ConfirmDelete,
+            LocalAction::Clear => {
                 let refusal = self.refusal();
                 self.say(refusal, Tone::Notice);
             }
-            _ => return false,
         }
         true
     }
@@ -1469,7 +1609,8 @@ impl<W: Write> Ui<W> {
         let trimmed = line.trim_start();
         if let Some(command) = trimmed.strip_prefix('/') {
             let (name, rest) = command.split_once(' ').unwrap_or((command, ""));
-            if HIDDEN_COMMANDS.contains(&name) {
+            let spec = command_spec(name);
+            if spec.is_some_and(|spec| spec.hidden) {
                 self.say(
                     format!(
                         "/{name} is not available here: each agent keeps one conversation \
@@ -1479,15 +1620,16 @@ impl<W: Write> Ui<W> {
                 );
                 return;
             }
-            let reads_only =
-                READ_ONLY_COMMANDS.contains(&name) && !(name == "model" && !rest.trim().is_empty());
-            if !self.writable() && !reads_only && name != "clear" {
+            let reads_only = spec.is_some_and(|spec| {
+                spec.read_only && !(spec.read_only_bare && !rest.trim().is_empty())
+            });
+            if !self.writable() && !reads_only {
                 let refusal = self.refusal();
                 self.say(refusal, Tone::Notice);
                 return;
             }
             let local = self.command_kind(name) == Some(CommandKind::Ui)
-                || (self.commands.is_empty() && matches!(name, "exit" | "quit" | "help"));
+                || (self.commands.is_empty() && spec.is_some_and(|spec| spec.offline));
             if local && self.local_command(name, rest).await {
                 return;
             }
@@ -1734,7 +1876,7 @@ impl<W: Write> Ui<W> {
                         None => return,
                     }
                 } else {
-                    self.approver.decide(&interaction, &line)
+                    TerminalApprover.decide(&interaction, &line)
                 };
                 match decision {
                     Ok(decision) => {
@@ -2162,8 +2304,9 @@ impl<W: Write> Ui<W> {
         } else {
             Tone::Dim
         };
-        match outcome.name.as_str() {
-            "export" if !outcome.is_error => {
+        let action = command_spec(&outcome.name).and_then(|spec| spec.outcome);
+        match action {
+            Some(OutcomeAction::Export) if !outcome.is_error => {
                 let key = self
                     .session
                     .as_ref()
@@ -2173,14 +2316,17 @@ impl<W: Write> Ui<W> {
                     .chars()
                     .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
                     .collect();
-                let path = format!("borril-export-{safe}-{}.json", now_ms());
+                let path = format!(
+                    "borril-export-{safe}-{}.json",
+                    borril_runtime::time::now_epoch_ms()
+                );
                 let body = serde_json::to_string_pretty(&outcome.result).unwrap_or_default();
                 match std::fs::write(&path, body) {
                     Ok(()) => self.say(format!("exported to {path}"), Tone::Dim),
                     Err(e) => self.say(format!("export: {e}"), Tone::Error),
                 }
             }
-            "undo" | "redo" if !outcome.is_error => {
+            Some(OutcomeAction::HeadMove) if !outcome.is_error => {
                 let verb = if outcome.name == "undo" {
                     "undid"
                 } else {
@@ -2196,12 +2342,12 @@ impl<W: Write> Ui<W> {
                     self.queue_job(Job::PlanRestore(session, target));
                 }
             }
-            "checkpoints" if !outcome.is_error => {
+            Some(OutcomeAction::Checkpoints) if !outcome.is_error => {
                 for line in checkpoint_lines(&outcome.result) {
                     self.say(line, Tone::Dim);
                 }
             }
-            "model" | "effort" if !outcome.is_error => {
+            Some(OutcomeAction::Model) if !outcome.is_error => {
                 for (text, notice) in model_lines(&outcome.result) {
                     self.say(text, if notice { Tone::Notice } else { Tone::Dim });
                 }
@@ -2213,7 +2359,7 @@ impl<W: Write> Ui<W> {
                     self.status.model = Some(model);
                 }
             }
-            "compact" => {
+            Some(OutcomeAction::Compact) => {
                 let status = outcome
                     .result
                     .get("status")
@@ -2222,14 +2368,16 @@ impl<W: Write> Ui<W> {
                 self.say(format!("⟲ compact: {}", clean_line(status)), tone);
                 self.show_status().await;
             }
-            "delete" if !outcome.is_error => self.say(
+            Some(OutcomeAction::Clear) if !outcome.is_error => self.say(
                 format!(
                     "cleared {}'s conversation and memory; the agent continues empty",
                     clean_line(&self.user())
                 ),
                 tone,
             ),
-            "delete" => self.say(format!("clear: {}", compact_json(&outcome.result)), tone),
+            Some(OutcomeAction::Clear) => {
+                self.say(format!("clear: {}", compact_json(&outcome.result)), tone)
+            }
             _ => {
                 if !outcome.result.is_null() {
                     let text = match &outcome.result {
@@ -2274,11 +2422,9 @@ async fn next_event(events: &mut Option<BoxStream<'static, AgentEvent>>) -> Opti
 
 async fn external_edit(text: &str) -> Result<String, String> {
     use std::os::unix::fs::OpenOptionsExt;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
+    let stamp = borril_runtime::time::now_epoch_ms();
     let path =
-        std::env::temp_dir().join(format!("borril-message-{}-{nanos}.md", std::process::id()));
+        std::env::temp_dir().join(format!("borril-message-{}-{stamp}.md", std::process::id()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -2327,7 +2473,6 @@ pub async fn run<W: Write>(
     out: W,
     (cols, rows): (usize, usize),
     opts: UiOptions,
-    approver: Box<dyn Approver>,
 ) -> std::io::Result<i32> {
     let (jobs_tx, mut jobs_rx) = mpsc::unbounded_channel::<Job>();
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
@@ -2349,7 +2494,6 @@ pub async fn run<W: Write>(
         streamed: HashSet::new(),
         waiting: HashMap::new(),
         opts,
-        approver,
         template_id: None,
         who: None,
         session: None,
@@ -2485,9 +2629,9 @@ pub async fn run<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Approver, Decision, FileChangeKind, RestorePlan, TerminalApprover, args_diff,
-        checkpoint_lines, head_move_lines, model_lines, restore_answer, restore_plan_lines,
-        restore_prompt, restore_target, restored_lines,
+        Decision, FileChangeKind, RestorePlan, TerminalApprover, args_diff, checkpoint_lines,
+        head_move_lines, model_lines, restore_answer, restore_plan_lines, restore_prompt,
+        restore_target, restored_lines,
     };
     use borril_kernel::{OnSteerPolicy, PendingInteraction};
     use serde_json::json;

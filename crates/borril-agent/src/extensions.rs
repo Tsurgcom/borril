@@ -18,26 +18,18 @@ use std::path::{Path, PathBuf};
 pub const PROJECT_DIR: &str = ".borril";
 
 /// The name of the config file in the user's folder and in a project's `.borril` folder.
-pub const CONFIG_FILE: &str = "borril.toml";
+pub const CONFIG_FILE: &str = borril_runtime::paths::CONFIG_FILE;
 
 /// Returns the user's borril config folder: `$XDG_CONFIG_HOME/borril`, else
 /// `$HOME/.config/borril`, or `None` when neither variable is set.
 pub fn user_config_dir(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let set = |name: &str| var(name).filter(|v| !v.trim().is_empty());
-    set("XDG_CONFIG_HOME")
-        .map(|dir| PathBuf::from(dir).join("borril"))
-        .or_else(|| set("HOME").map(|home| PathBuf::from(home).join(".config").join("borril")))
+    borril_runtime::paths::config_dir(var)
 }
 
 /// Returns the config file the agent reads: the one `BORRIL_CONFIG` names, else
 /// `borril.toml` in the user's config folder when it exists.
 pub fn user_config_file(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    if let Some(path) = var(borril_runtime::CONFIG_ENV).filter(|v| !v.trim().is_empty()) {
-        return Some(PathBuf::from(path.trim()));
-    }
-    user_config_dir(var)
-        .map(|dir| dir.join(CONFIG_FILE))
-        .filter(|file| file.is_file())
+    borril_runtime::paths::user_config_file(var)
 }
 
 /// What a project's `.borril/borril.toml` sets: hooks, and rules that deny or ask.

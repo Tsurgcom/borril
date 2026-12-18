@@ -1,18 +1,11 @@
 use crate::runtime::{GlobalTools, TemplateEntry};
-use crate::typed_tool::Permission;
+use crate::typed_tool::{Permission, ToolAttributes};
 use borril_kernel::{ConcurrencyClass, RuleSubject, TemplateSpec, ToolSpec, TrustLevel};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PinnedTool {
-    pub(crate) permission: Permission,
-    pub(crate) speculative_safe: bool,
-    pub(crate) runs_in_plan_mode: bool,
-    pub(crate) sends_data: bool,
-    pub(crate) rule_subject: Option<RuleSubject>,
-}
+pub(crate) type PinnedTool = ToolAttributes;
 
 pub(crate) type PinnedTools = Arc<HashMap<String, PinnedTool>>;
 
@@ -20,21 +13,9 @@ pub(crate) fn pin_tools(entry: &TemplateEntry, globals: &GlobalTools) -> PinnedT
     let mut pinned = HashMap::new();
     for spec in &entry.spec.tools {
         let meta = if let Some(m) = entry.plugin_tool_meta.get(&spec.name) {
-            PinnedTool {
-                permission: m.permission,
-                speculative_safe: m.speculative_safe,
-                runs_in_plan_mode: m.runs_in_plan_mode,
-                sends_data: m.sends_data,
-                rule_subject: m.rule_subject.clone(),
-            }
+            m.clone()
         } else if let Some(m) = globals.meta.get(&spec.name) {
-            PinnedTool {
-                permission: m.permission,
-                speculative_safe: m.speculative_safe,
-                runs_in_plan_mode: m.runs_in_plan_mode,
-                sends_data: m.sends_data,
-                rule_subject: m.rule_subject.clone(),
-            }
+            m.attributes()
         } else {
             continue;
         };
@@ -139,32 +120,31 @@ pub(crate) fn tool_policies(
     let mut subjects = HashMap::new();
     for spec in &base.tools {
         let mut effective = spec.clone();
-        let builtin = !pinned.contains_key(&spec.name) && !globals.meta.contains_key(&spec.name);
-        let (mut permission, mut safe, mut in_plan, mut sends, mut subject) = pinned
-            .get(&spec.name)
-            .map(|p| {
-                (
+        let builtin = crate::builtins::builtin_metadata(&spec.name).filter(|meta| meta.builtin);
+        let (mut permission, mut safe, mut in_plan, mut sends, mut subject) =
+            match pinned.get(&spec.name) {
+                Some(p) => (
                     p.permission,
                     p.speculative_safe,
                     p.runs_in_plan_mode,
                     p.sends_data,
                     p.rule_subject.clone(),
-                )
-            })
-            .unwrap_or((
-                Permission::default(),
-                false,
-                builtin && crate::subagent::PLAN_SAFE_TOOLS.contains(&spec.name.as_str()),
-                builtin && spec.name == crate::search::WEB_SEARCH_TOOL,
-                None,
-            ));
+                ),
+                None => {
+                    let (plan_safe, sends_data) = builtin
+                        .map(|meta| (meta.plan_safe, meta.sends_data))
+                        .unwrap_or((false, false));
+                    (Permission::default(), false, plan_safe, sends_data, None)
+                }
+            };
         if let Some(global) = globals.meta.get(&spec.name) {
-            permission = stricter_permission(permission, global.permission);
-            safe &= global.speculative_safe;
-            in_plan &= global.runs_in_plan_mode;
-            sends |= global.sends_data;
+            let global_attributes = global.attributes();
+            permission = stricter_permission(permission, global_attributes.permission);
+            safe &= global_attributes.speculative_safe;
+            in_plan &= global_attributes.runs_in_plan_mode;
+            sends |= global_attributes.sends_data;
             if subject.is_none() {
-                subject.clone_from(&global.rule_subject);
+                subject.clone_from(&global_attributes.rule_subject);
             }
             if let Some(registered) = &global.spec {
                 tighten(&mut effective, registered);
@@ -183,13 +163,13 @@ pub(crate) fn tool_policies(
             && let Some(newer) = entry.spec.tool(&spec.name)
         {
             tighten(&mut effective, newer);
-            if let Some(newer) = entry.plugin_tool_meta.get(&spec.name) {
-                permission = stricter_permission(permission, newer.permission);
-                safe &= newer.speculative_safe;
-                in_plan &= newer.runs_in_plan_mode;
-                sends |= newer.sends_data;
+            if let Some(newer_attributes) = entry.plugin_tool_meta.get(&spec.name) {
+                permission = stricter_permission(permission, newer_attributes.permission);
+                safe &= newer_attributes.speculative_safe;
+                in_plan &= newer_attributes.runs_in_plan_mode;
+                sends |= newer_attributes.sends_data;
                 if subject.is_none() {
-                    subject.clone_from(&newer.rule_subject);
+                    subject.clone_from(&newer_attributes.rule_subject);
                 }
             }
         }

@@ -1864,7 +1864,7 @@ async fn artifacts_and_traces_are_listed_per_instance<B: ConformanceBackend>(
     assert_eq!(by_turn.total_calls, 1);
 
     let proactive = TraceRecord {
-        event_type: "proactive_check".into(),
+        event_type: super::TRACE_PROACTIVE_CHECK.into(),
         ..turn_trace(&id, "")
     };
     assert!(store.append_instance_trace(&proactive).await.unwrap());
@@ -2715,7 +2715,7 @@ fn turn_trace(instance: &InstanceId, turn: &str) -> TraceRecord {
         turn_id: turn.into(),
         root_turn_id: turn.into(),
         step_index: 0,
-        event_type: "model_call".into(),
+        event_type: super::TRACE_MODEL_CALL.into(),
         provider: None,
         model: None,
         tokens_in: 0,

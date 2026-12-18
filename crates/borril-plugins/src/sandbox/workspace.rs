@@ -1,14 +1,14 @@
+use crate::fsutil::{LOCK_SUFFIX, create_private_dir, lock_path, open_lock};
 use borril_kernel::InstanceId;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const NAME_LEN: usize = 64;
-const LOCK_SUFFIX: &str = ".lock";
 
 /// Keeps a workspace in use, so the expiry sweep and
 /// [`SandboxPlugin::remove_workspace`](crate::SandboxPlugin::remove_workspace) leave it alone.
@@ -57,36 +57,12 @@ pub(crate) fn workspace_dir(root: &Path, instance: &InstanceId) -> PathBuf {
     root.join(workspace_name(instance))
 }
 
-fn lock_path(root: &Path, name: &str) -> PathBuf {
-    root.join(format!("{name}{LOCK_SUFFIX}"))
+fn workspace_lock(root: &Path, name: &str) -> PathBuf {
+    lock_path(&root.join(name))
 }
 
 fn is_workspace_name(name: &str) -> bool {
     name.len() == NAME_LEN && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-}
-
-fn open_lock(path: &Path) -> io::Result<(File, bool)> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).mode(0o600);
-    loop {
-        match options.clone().create_new(true).open(path) {
-            Ok(file) => return Ok((file, true)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        match options.open(path) {
-            Ok(file) => return Ok((file, false)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 fn is_current(file: &File, path: &Path) -> io::Result<bool> {
@@ -101,7 +77,7 @@ fn is_current(file: &File, path: &Path) -> io::Result<bool> {
 pub(crate) fn acquire(root: &Path, instance: &InstanceId) -> io::Result<WorkspaceLease> {
     create_private_dir(root)?;
     let name = workspace_name(instance);
-    let lock = lock_path(root, &name);
+    let lock = workspace_lock(root, &name);
     let dir = root.join(&name);
     loop {
         let (file, _) = open_lock(&lock)?;
@@ -117,7 +93,7 @@ pub(crate) fn acquire(root: &Path, instance: &InstanceId) -> io::Result<Workspac
 
 pub(crate) fn remove(root: &Path, instance: &InstanceId) -> io::Result<bool> {
     let name = workspace_name(instance);
-    let lock = lock_path(root, &name);
+    let lock = workspace_lock(root, &name);
     let dir = root.join(&name);
     if !dir.exists() && !lock.exists() {
         return Ok(false);
@@ -187,7 +163,7 @@ pub(crate) fn sweep(root: &Path, expiry: Duration, now: SystemTime) -> io::Resul
 }
 
 fn sweep_one(root: &Path, name: &str, expiry: Duration, now: SystemTime) -> io::Result<Swept> {
-    let lock = lock_path(root, name);
+    let lock = workspace_lock(root, name);
     let dir = root.join(name);
     let (file, created) = open_lock(&lock)?;
     match file.try_lock() {

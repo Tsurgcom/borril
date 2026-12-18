@@ -4,6 +4,10 @@ mod workspace;
 pub use limits::SandboxLimits;
 pub use workspace::{SweepReport, WorkspaceLease};
 
+use crate::bwrap::{self, ProbeError};
+use crate::filetools::{
+    self, ListCollector, MAX_LIST_ENTRIES, ReplaceError, TextReadOptions, workspace_path,
+};
 use borril_kernel::{InstanceId, Permission, TrustLevel};
 use borril_runtime::{Plugin, PluginRegistrar, ToolCx, ToolError, tool_fn};
 use cap_std::ambient_authority;
@@ -30,11 +34,9 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(25);
 const DEFAULT_MAX_OUTPUT: usize = 32 * 1024;
 const DEFAULT_QUOTA: u64 = 1 << 30;
 const DEFAULT_EXPIRY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024;
 const DEFAULT_READ_LINES: usize = 2000;
-const MAX_LIST_ENTRIES: usize = 1000;
 const MAX_LIST_DEPTH: usize = 8;
 const SYSTEM_DIRS: &[&str] = &["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"];
 const SYSTEM_FILES: &[&str] = &[
@@ -655,16 +657,7 @@ impl Sandbox {
 
     fn bwrap(&self) -> Result<PathBuf, ToolError> {
         let configured = &self.config.bwrap;
-        let found = if configured.components().count() > 1 || configured.is_absolute() {
-            configured.is_file().then(|| configured.clone())
-        } else {
-            std::env::var_os("PATH").and_then(|paths| {
-                std::env::split_paths(&paths)
-                    .map(|dir| dir.join(configured))
-                    .find(|candidate| candidate.is_file())
-            })
-        };
-        found.ok_or_else(|| {
+        bwrap::find(configured).ok_or_else(|| {
             ToolError::model(format!(
                 "sandbox unavailable: bubblewrap was not found at '{}'. Install it \
                  (`apt install bubblewrap`, `dnf install bubblewrap` or `pacman -S bubblewrap`) \
@@ -764,30 +757,31 @@ impl Sandbox {
                 if let Some(parent) = &self.config.cgroup {
                     check_cgroup_parent(parent, &self.config.limits)?;
                 }
-                let sized_tmpfs = bwrap_supports_size(bwrap).await;
-                let prepared = Prepared {
-                    base_args: self.base_args(sized_tmpfs),
-                    preamble: limits::preamble(&self.config.limits, &HostLimits::read()),
+                let sized_tmpfs = bwrap::supports_size(bwrap).await;
+                let base_args = self.base_args(sized_tmpfs);
+                let preamble = limits::preamble(&self.config.limits, &HostLimits::read());
+                let mut args = base_args.clone();
+                args.extend(
+                    ["--remount-ro", "/", "--", "/bin/bash", "-c"]
+                        .into_iter()
+                        .map(OsString::from),
+                );
+                args.push(OsString::from(&preamble));
+                args.extend(["borril-sandbox", "true"].into_iter().map(OsString::from));
+                let output = match bwrap::run_probe(bwrap, &args, true).await {
+                    Ok(output) => output,
+                    Err(ProbeError::Spawn(e)) => return Err(spawn_error(bwrap, e)),
+                    Err(ProbeError::TimedOut) => {
+                        return Err(ToolError::model(
+                            "sandbox unavailable: bubblewrap did not start in time",
+                        ));
+                    }
                 };
-                let mut cmd = tokio::process::Command::new(bwrap);
-                cmd.args(&prepared.base_args)
-                    .args(["--remount-ro", "/", "--", "/bin/bash", "-c"])
-                    .arg(&prepared.preamble)
-                    .args(["borril-sandbox", "true"])
-                    .env_clear()
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true);
-                let child = cmd.spawn().map_err(|e| spawn_error(bwrap, e))?;
-                let output = tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output())
-                    .await
-                    .map_err(|_| {
-                        ToolError::model("sandbox unavailable: bubblewrap did not start in time")
-                    })?
-                    .map_err(|e| spawn_error(bwrap, e))?;
                 if output.status.success() {
-                    return Ok(prepared);
+                    return Ok(Prepared {
+                        base_args,
+                        preamble,
+                    });
                 }
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 if stderr.contains(LIMITS_FAILED) {
@@ -962,20 +956,6 @@ impl Sandbox {
     }
 }
 
-async fn bwrap_supports_size(bwrap: &Path) -> bool {
-    let help = tokio::process::Command::new(bwrap)
-        .arg("--help")
-        .env_clear()
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(PROBE_TIMEOUT, help).await {
-        Ok(Ok(output)) => String::from_utf8_lossy(&output.stdout).contains("--size"),
-        _ => false,
-    }
-}
-
 fn spawn_error(bwrap: &Path, err: io::Error) -> ToolError {
     if err.kind() == io::ErrorKind::NotFound {
         ToolError::model(format!(
@@ -992,52 +972,27 @@ fn spawn_error(bwrap: &Path, err: io::Error) -> ToolError {
     }
 }
 
-fn workspace_path(raw: &str) -> Result<PathBuf, ToolError> {
-    let trimmed = raw.trim();
-    let relative = match trimmed.strip_prefix("/workspace") {
-        Some("") => "",
-        Some(rest) if rest.starts_with('/') => rest.trim_start_matches('/'),
-        _ => trimmed,
-    };
-    if relative.starts_with('/') {
-        return Err(ToolError::model(format!(
-            "'{raw}' is outside the workspace; use a relative path or one starting with /workspace/"
-        )));
-    }
-    let path = Path::new(relative);
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(ToolError::model(format!(
-            "'{raw}' uses '..'; paths must stay inside the workspace"
-        )));
-    }
-    Ok(if relative.is_empty() {
-        PathBuf::from(".")
-    } else {
-        path.to_path_buf()
-    })
-}
-
 fn io_error(path: &Path, err: io::Error) -> ToolError {
     ToolError::model(format!("{}: {err}", path.display()))
 }
 
 fn read_text(dir: &Dir, path: &Path) -> Result<String, ToolError> {
     let meta = dir.metadata(path).map_err(|e| io_error(path, e))?;
-    if !meta.is_file() {
-        return Err(ToolError::model(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
-    }
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(ToolError::model(format!(
-            "{} is larger than {MAX_FILE_BYTES} bytes; inspect it with bash instead",
-            path.display()
-        )));
-    }
-    let bytes = dir.read(path).map_err(|e| io_error(path, e))?;
-    String::from_utf8(bytes)
-        .map_err(|_| ToolError::model(format!("{} is not UTF-8 text", path.display())))
+    let too_large = |shown: &str| {
+        format!("{shown} is larger than {MAX_FILE_BYTES} bytes; inspect it with bash instead")
+    };
+    filetools::read_text_with(
+        path,
+        meta.is_file(),
+        meta.len(),
+        |path| path.display().to_string(),
+        || dir.read(path).map_err(|e| io_error(path, e)),
+        TextReadOptions {
+            max_bytes: MAX_FILE_BYTES,
+            too_large: &too_large,
+            binary: None,
+        },
+    )
 }
 
 fn read_file(dir: &Dir, path: &Path, offset: usize, limit: usize) -> Result<Value, ToolError> {
@@ -1078,13 +1033,23 @@ fn write_file(
     content: &str,
     quota: &Quota<'_>,
 ) -> Result<Value, ToolError> {
-    quota.check(dir, path, content.len() as u64)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        dir.create_dir_all(parent)
-            .map_err(|e| io_error(parent, e))?;
-    }
-    dir.write(path, content).map_err(|e| io_error(path, e))?;
-    Ok(json!({ "path": path, "bytes_written": content.len() }))
+    let written = filetools::write_text(
+        content,
+        |len| quota.check(dir, path, len),
+        || {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                dir.create_dir_all(parent)
+                    .map_err(|e| io_error(parent, e))?;
+            }
+            Ok(())
+        },
+        || {
+            dir.write(path, content)
+                .map(|_| ())
+                .map_err(|e| io_error(path, e))
+        },
+    )?;
+    Ok(json!({ "path": path, "bytes_written": written }))
 }
 
 fn edit_file(
@@ -1098,18 +1063,17 @@ fn edit_file(
         return Err(ToolError::model("old_string must not be empty"));
     }
     let text = read_text(dir, path)?;
-    match text.matches(old).count() {
-        0 => Err(ToolError::model(format!(
+    match filetools::replace_text(&text, old, new, false) {
+        Ok((updated, replaced)) => {
+            quota.check(dir, path, updated.len() as u64)?;
+            dir.write(path, &updated).map_err(|e| io_error(path, e))?;
+            Ok(json!({ "path": path, "replaced": replaced }))
+        }
+        Err(ReplaceError::NotFound) => Err(ToolError::model(format!(
             "old_string was not found in {}",
             path.display()
         ))),
-        1 => {
-            let updated = text.replacen(old, new, 1);
-            quota.check(dir, path, updated.len() as u64)?;
-            dir.write(path, &updated).map_err(|e| io_error(path, e))?;
-            Ok(json!({ "path": path, "replaced": 1 }))
-        }
-        n => Err(ToolError::model(format!(
+        Err(ReplaceError::Multiple(n)) => Err(ToolError::model(format!(
             "old_string occurs {n} times in {}; include more surrounding text so it matches once",
             path.display()
         ))),
@@ -1122,8 +1086,7 @@ fn list_files(dir: &Dir, path: &Path, recursive: bool) -> Result<Value, ToolErro
     } else {
         dir.open_dir(path).map_err(|e| io_error(path, e))?
     };
-    let mut entries = Vec::new();
-    let mut truncated = false;
+    let mut collector = ListCollector::new(MAX_LIST_ENTRIES);
     let mut pending: VecDeque<(Dir, PathBuf, usize)> = VecDeque::new();
     pending.push_back((start, PathBuf::new(), 0));
     while let Some((current, prefix, depth)) = pending.pop_front() {
@@ -1134,75 +1097,31 @@ fn list_files(dir: &Dir, path: &Path, recursive: bool) -> Result<Value, ToolErro
             .collect();
         children.sort_by_key(|e| e.file_name());
         for child in children {
-            if entries.len() >= MAX_LIST_ENTRIES {
-                truncated = true;
-                break;
-            }
             let name = prefix.join(child.file_name());
             let Ok(kind) = child.file_type() else {
                 continue;
             };
             let shown = name.to_string_lossy().into_owned();
-            if kind.is_symlink() {
-                entries.push(format!("{shown}@"));
-            } else if kind.is_dir() {
-                entries.push(format!("{shown}/"));
-                if recursive {
-                    if depth + 1 >= MAX_LIST_DEPTH {
-                        truncated = true;
-                    } else if let Ok(sub) = child.open_dir() {
-                        pending.push_back((sub, name, depth + 1));
-                    }
+            let is_dir = kind.is_dir();
+            let is_symlink = kind.is_symlink();
+            if !collector.push(&shown, is_dir, is_symlink) {
+                break;
+            }
+            if is_dir && !is_symlink && recursive {
+                if depth + 1 >= MAX_LIST_DEPTH {
+                    collector.mark_truncated();
+                } else if let Ok(sub) = child.open_dir() {
+                    pending.push_back((sub, name, depth + 1));
                 }
-            } else {
-                entries.push(shown);
             }
         }
-        if truncated && entries.len() >= MAX_LIST_ENTRIES {
-            break;
-        }
     }
+    let (entries, truncated) = collector.finish();
     Ok(json!({ "path": path, "entries": entries, "truncated": truncated }))
 }
 
-fn collect_output(mut reader: impl Read, max: usize) -> String {
-    let head_cap = max / 2;
-    let tail_cap = max - head_cap;
-    let mut head: Vec<u8> = Vec::new();
-    let mut tail: VecDeque<u8> = VecDeque::new();
-    let mut total = 0usize;
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        };
-        total += n;
-        let mut chunk = &buf[..n];
-        if head.len() < head_cap {
-            let take = (head_cap - head.len()).min(chunk.len());
-            head.extend_from_slice(&chunk[..take]);
-            chunk = &chunk[take..];
-        }
-        tail.extend(chunk);
-        if tail.len() > tail_cap {
-            let excess = tail.len() - tail_cap;
-            tail.drain(..excess);
-        }
-    }
-    let tail: Vec<u8> = tail.into();
-    if total <= max {
-        head.extend_from_slice(&tail);
-        return String::from_utf8_lossy(&head).into_owned();
-    }
-    format!(
-        "{}\n[output truncated: {} of {total} bytes omitted]\n{}",
-        String::from_utf8_lossy(&head),
-        total - head.len() - tail.len(),
-        String::from_utf8_lossy(&tail)
-    )
+fn collect_output(reader: impl Read, max: usize) -> String {
+    crate::output::collect_output(reader, max, false, |_| {}).0
 }
 
 #[cfg(test)]

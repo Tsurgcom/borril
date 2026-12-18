@@ -13,6 +13,51 @@ use thiserror::Error;
 
 const BUILTIN_CATALOG_JSON: &str = include_str!("../data/models.default.json");
 
+pub(crate) const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+pub(crate) const DEFAULT_ANTHROPIC_API_VERSION: &str = "2026-10-21";
+pub(crate) const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// Provider API-key environment variables allowed by default for host-registered providers.
+///
+/// Daemons should merge catalog provider `api_key_env` entries with this list rather than
+/// keeping their own copy.
+pub const DEFAULT_ALLOWED_API_KEY_ENVS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "XAI_API_KEY",
+    "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "COHERE_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "CEREBRAS_API_KEY",
+];
+
+/// Provider base-URL origins allowed by default alongside [`DEFAULT_ALLOWED_API_KEY_ENVS`].
+///
+/// Daemons should merge catalog provider `base_url` entries with this list rather than
+/// keeping their own copy.
+pub const DEFAULT_ALLOWED_API_KEY_BASE_URLS: &[&str] = &[
+    "https://api.anthropic.com",
+    "https://api.openai.com",
+    "https://generativelanguage.googleapis.com",
+    "https://api.deepseek.com",
+    "https://openrouter.ai",
+    "https://api.groq.com",
+    "https://api.mistral.ai",
+    "https://api.x.ai",
+    "https://api.together.xyz",
+    "https://api.fireworks.ai",
+    "https://api.cohere.com",
+    "https://api.perplexity.ai",
+    "https://api.cerebras.ai",
+];
+
 fn default_context_window() -> u32 {
     128_000
 }
@@ -909,69 +954,63 @@ impl ModelCatalog {
                 .find(|(k, _)| k.to_ascii_lowercase() == pid)
         };
 
-        if let Some(ref pid) = norm_hint
-            && let Some((pk, pp)) = find_provider(pid)
-            && let Some((mk, mp)) = pp
-                .models
-                .iter()
-                .find(|(m, _)| m.to_ascii_lowercase() == norm_model)
-        {
-            return mp.materialize(pk, mk, &global, pp.model_defaults.as_ref(), true);
-        }
-        for (pk, pp) in &guard.doc.providers {
-            if let Some((mk, mp)) = pp
-                .models
-                .iter()
-                .find(|(m, _)| m.to_ascii_lowercase() == norm_model)
-            {
+        let materialize = |pk: &String, pp: &ProviderPatch, mk: &String, mp: &ModelPatch| {
+            mp.materialize(pk, mk, &global, pp.model_defaults.as_ref(), true)
+        };
+
+        let resolve_provider = |pid: &str, query: &str, match_aliases: bool| -> Option<ModelInfo> {
+            let (pk, pp) = find_provider(pid)?;
+            let (mk, mp) = if match_aliases {
+                find_alias_in_provider(pp, query)?
+            } else {
+                find_exact_in_provider(pp, query)?
+            };
+            Some(materialize(pk, pp, mk, mp))
+        };
+
+        let resolve_any = |query: &str, match_aliases: bool| -> Option<ModelInfo> {
+            guard.doc.providers.iter().find_map(|(pk, pp)| {
                 if should_block_cross_provider_match(&guard, norm_hint.as_deref(), pk) {
-                    continue;
+                    return None;
                 }
-                return mp.materialize(pk, mk, &global, pp.model_defaults.as_ref(), true);
-            }
+                let (mk, mp) = if match_aliases {
+                    find_alias_in_provider(pp, query)?
+                } else {
+                    find_exact_in_provider(pp, query)?
+                };
+                Some(materialize(pk, pp, mk, mp))
+            })
+        };
+
+        if let Some(ref pid) = norm_hint
+            && let Some(info) = resolve_provider(pid, &norm_model, false)
+        {
+            return info;
+        }
+        if let Some(info) = resolve_any(&norm_model, false) {
+            return info;
         }
 
         if let Some(ref pid) = norm_hint
-            && let Some((pk, pp)) = find_provider(pid)
-            && let Some((mk, mp)) = find_alias_in_provider(pp, &norm_model)
+            && let Some(info) = resolve_provider(pid, &norm_model, true)
         {
-            return mp.materialize(pk, mk, &global, pp.model_defaults.as_ref(), true);
+            return info;
         }
-        for (pk, pp) in &guard.doc.providers {
-            if should_block_cross_provider_match(&guard, norm_hint.as_deref(), pk) {
-                continue;
-            }
-            if let Some((mk, mp)) = find_alias_in_provider(pp, &norm_model) {
-                return mp.materialize(pk, mk, &global, pp.model_defaults.as_ref(), true);
-            }
+        if let Some(info) = resolve_any(&norm_model, true) {
+            return info;
         }
 
         if let Some((ref q_prov, ref q_model)) = split_qualified {
-            if let Some((pk, pp)) = find_provider(q_prov) {
-                if let Some((mk, mp)) = pp
-                    .models
-                    .iter()
-                    .find(|(m, _)| m.to_ascii_lowercase() == *q_model)
-                {
-                    return mp.materialize(pk, mk, &global, pp.model_defaults.as_ref(), true);
-                }
-                if let Some((mk, mp)) = find_alias_in_provider(pp, q_model) {
-                    return mp.materialize(pk, mk, &global, pp.model_defaults.as_ref(), true);
-                }
+            if let Some(info) = resolve_provider(q_prov, q_model, false)
+                .or_else(|| resolve_provider(q_prov, q_model, true))
+            {
+                return info;
             }
             if let Some(ref pid) = norm_hint
-                && let Some((pk, pp)) = find_provider(pid)
+                && let Some(info) = resolve_provider(pid, q_model, false)
+                    .or_else(|| resolve_provider(pid, q_model, true))
             {
-                if let Some((mk, mp)) = pp
-                    .models
-                    .iter()
-                    .find(|(m, _)| m.to_ascii_lowercase() == *q_model)
-                {
-                    return mp.materialize(pk, mk, &global, pp.model_defaults.as_ref(), true);
-                }
-                if let Some((mk, mp)) = find_alias_in_provider(pp, q_model) {
-                    return mp.materialize(pk, mk, &global, pp.model_defaults.as_ref(), true);
-                }
+                return info;
             }
         }
 
@@ -984,7 +1023,7 @@ impl ModelCatalog {
             && let Some((pk, pp)) = find_provider(pid)
             && let Some((mk, mp)) = find_longest_prefix_in_provider(pp, &norm_model, search_tail)
         {
-            return mp.materialize(pk, mk, &global, pp.model_defaults.as_ref(), true);
+            return materialize(pk, pp, mk, mp);
         }
 
         let hint_blocks_global = norm_hint
@@ -1003,7 +1042,7 @@ impl ModelCatalog {
                 }
             }
             if let Some((_, pk, pp, mk, mp)) = best {
-                return mp.materialize(pk, mk, &global, pp.model_defaults.as_ref(), true);
+                return materialize(pk, pp, mk, mp);
             }
         }
 
@@ -1699,6 +1738,15 @@ fn should_block_cross_provider_match(
         .is_some_and(|(_, pp)| is_local_provider_patch(pp))
 }
 
+fn find_exact_in_provider<'a>(
+    pp: &'a ProviderPatch,
+    norm_query: &str,
+) -> Option<(&'a String, &'a ModelPatch)> {
+    pp.models
+        .iter()
+        .find(|(m, _)| m.to_ascii_lowercase() == norm_query)
+}
+
 fn find_alias_in_provider<'a>(
     pp: &'a ProviderPatch,
     norm_query: &str,
@@ -1809,6 +1857,19 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn embedded_fallback_endpoints_match_builtin_catalog() {
+        let cat = ModelCatalog::with_builtin_defaults();
+        let anthropic = cat.provider("anthropic").unwrap();
+        assert_eq!(anthropic.base_url, DEFAULT_ANTHROPIC_BASE_URL);
+        assert_eq!(
+            anthropic.option_str("api_version"),
+            Some(DEFAULT_ANTHROPIC_API_VERSION)
+        );
+        let openai = cat.provider("openai").unwrap();
+        assert_eq!(openai.base_url, DEFAULT_OPENAI_BASE_URL);
+    }
 
     #[test]
     fn builtin_catalog_loads_all_core_providers_and_resolves_models() {

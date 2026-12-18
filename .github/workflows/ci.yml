@@ -68,6 +68,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
 
       - name: Setup uv
         uses: astral-sh/setup-uv@v10.4.2
@@ -95,6 +96,15 @@ jobs:
           uv run --locked --project sdk/python ruff format --check sdk/python
           uv run --locked --project sdk/python ruff check sdk/python
 
+      - name: Check Python types
+        run: >-
+          uv run --locked --project sdk/python mypy
+          --config-file sdk/python/pyproject.toml
+          sdk/python/borril sdk/python/examples
+
+      - name: Build WebAssembly plugin crates
+        run: cargo build --locked --target wasm32-unknown-unknown -p borril-plugin-guest -p unit-convert -p borril-plugin-probe
+
       - name: Run cargo test
         run: cargo test --locked --workspace
 
@@ -116,6 +126,54 @@ jobs:
         run: |
           df -h .
           du -sh target 2>/dev/null || true
+
+  postgres:
+    name: Postgres store tests
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    timeout-minutes: 60
+    env:
+      POSTGRES_CONTAINER: borril-postgres-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          clean: false
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Start PostgreSQL
+        run: |
+          docker rm -f "$POSTGRES_CONTAINER" >/dev/null 2>&1 || true
+          docker run --rm -d --name "$POSTGRES_CONTAINER" \
+            -e POSTGRES_USER=borril \
+            -e POSTGRES_PASSWORD=borril \
+            -e POSTGRES_DB=borril_test \
+            -p 127.0.0.1::5432 \
+            postgres:17
+          port="$(docker port "$POSTGRES_CONTAINER" 5432/tcp | head -n 1 | awk -F: '{print $NF}')"
+          if [ -z "$port" ]; then
+            docker logs "$POSTGRES_CONTAINER"
+            exit 1
+          fi
+          for attempt in $(seq 1 60); do
+            if docker exec "$POSTGRES_CONTAINER" pg_isready -U borril -d borril_test >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$attempt" -eq 60 ]; then
+              docker logs "$POSTGRES_CONTAINER"
+              exit 1
+            fi
+            sleep 1
+          done
+          echo "BORRIL_TEST_POSTGRES_URL=postgres://borril:borril@127.0.0.1:$port/borril_test?sslmode=disable" >> "$GITHUB_ENV"
+
+      - name: Run Postgres store and daemon tests
+        run: cargo test --locked -p borril-runtime -p borrild --features borril-runtime/postgres,borrild/postgres
+
+      - name: Stop PostgreSQL
+        if: always()
+        run: docker rm -f "$POSTGRES_CONTAINER" >/dev/null 2>&1 || true
 
   image:
     name: Image build (${{ matrix.arch }})

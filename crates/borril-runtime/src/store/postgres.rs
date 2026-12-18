@@ -18,11 +18,12 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
 
 use self::conn::{Pool, map_pg_err};
-use super::sqlite::{
-    INSTANCE_DATA_TABLES, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, SubagentRow,
-    cap_from_sql, cap_to_sql, event_turn_id, interrupted_tool_outcome, model_override_text,
-    next_interval_fire, parse_model_override, parse_permission_mode, parse_schedule_row,
-    parse_subagent_row, permission_mode_text, resolve_mailbox_turn_id, split_canonical,
+pub(super) use super::shared::{
+    INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS,
+    SCHEMA_VERSION, SUBAGENT_COLUMNS, SubagentRow, cap_from_sql, cap_to_sql, event_turn_id,
+    interrupted_tool_outcome, model_override_text, next_interval_fire, parse_model_override,
+    parse_permission_mode, parse_schedule_row, parse_subagent_row, permission_mode_text,
+    resolve_mailbox_turn_id, split_canonical,
 };
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
@@ -32,8 +33,6 @@ use crate::store::{
     ScheduleCreator, ScheduleKind, SpendBucket, StoreError, SubagentRecord, SubagentSeed,
     SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
 };
-
-pub(super) const SCHEMA_VERSION: i32 = 19;
 
 const EVENT_LOG_LOCK: i32 = 0x426f_7201;
 const SCHEDULE_LIMIT_LOCK: i32 = 0x426f_7202;
@@ -859,7 +858,7 @@ async fn reconcile_queued_tool_intents(
             outcome: interrupted_tool_outcome(),
         })
         .collect();
-    let now_ms = crate::actor::now_epoch_ms();
+    let now_ms = crate::time::now_epoch_ms();
     insert_outbox_events(tx, id_str, &mut next_event_seq, &events, now_ms).await?;
     tx.execute(
         "UPDATE instances SET next_event_seq = $2 WHERE instance_id = $1",
@@ -1000,10 +999,12 @@ async fn query_last_model_call<C: GenericClient>(
 ) -> Result<Option<(String, u64)>, StoreError> {
     Ok(client
         .query_opt(
-            "SELECT root_turn_id, GREATEST(created_at_ms - latency_ms, 0)
-             FROM traces
-             WHERE instance_id = $1 AND event_type IN ('model_call', 'proactive_check')
-             ORDER BY id DESC LIMIT 1",
+            &format!(
+                "SELECT root_turn_id, GREATEST(created_at_ms - latency_ms, 0)
+                 FROM traces
+                 WHERE instance_id = $1 AND event_type IN {LAST_MODEL_CALL_EVENTS}
+                 ORDER BY id DESC LIMIT 1"
+            ),
             &[&id_str],
         )
         .await
@@ -1396,7 +1397,7 @@ impl BorrilStore for PostgresStore {
                              WHERE instance_id = $1 AND status = 'queued'
                              ORDER BY id ASC LIMIT 1)
                  RETURNING id, envelope_json, attempts, max_attempts, turn_started_at_ms",
-                &[&id_str, &(crate::actor::now_epoch_ms() as i64)],
+                &[&id_str, &(crate::time::now_epoch_ms() as i64)],
             )
             .await
             .map_err(map_pg_err)?;

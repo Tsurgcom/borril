@@ -91,6 +91,49 @@ pub struct TurnStream {
     stream: BoxStream<'static, AgentEvent>,
 }
 
+async fn recover_turn_terminal(
+    runtime: &BorrilRuntime,
+    instance_id: &InstanceId,
+    turn_id: &str,
+) -> Option<AgentEvent> {
+    const PAGE: usize = 256;
+    let info = runtime
+        .store()
+        .inspect_instance(instance_id)
+        .await
+        .ok()
+        .flatten()?;
+    let mut end_exclusive = info.latest_event_seq.saturating_add(1);
+    while end_exclusive > 1 {
+        let after_seq = end_exclusive.saturating_sub(PAGE as u64 + 1);
+        let records = runtime
+            .store()
+            .events_since(instance_id, after_seq, PAGE)
+            .await
+            .ok()?;
+        let oldest = records
+            .iter()
+            .filter(|rec| rec.event_seq < end_exclusive)
+            .map(|rec| rec.event_seq)
+            .min()?;
+        if let Some(found) = records.iter().rev().find(|rec| {
+            rec.event_seq < end_exclusive
+                && rec.turn_id == turn_id
+                && matches!(
+                    rec.event,
+                    HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
+                )
+        }) {
+            return AgentEvent::from_host_event(&found.event);
+        }
+        if oldest <= 1 {
+            return None;
+        }
+        end_exclusive = oldest;
+    }
+    None
+}
+
 impl TurnStream {
     pub(crate) fn new(
         runtime: BorrilRuntime,
@@ -130,26 +173,8 @@ impl TurnStream {
             loop {
                 match st.sub.recv().await {
                     Some(AgentEvent::Gap { missed, channel }) => {
-                        if let Ok(durable) = st
-                            .runtime
-                            .store()
-                            .events_since(&st.instance_id, 0, 256)
-                            .await
-                        {
-                            for rec in durable.into_iter().rev() {
-                                if rec.turn_id == st.turn_id
-                                    && matches!(
-                                        rec.event,
-                                        HostEvent::TurnFinished { .. }
-                                            | HostEvent::TurnSuspended { .. }
-                                    )
-                                    && let Some(recovered) = AgentEvent::from_host_event(&rec.event)
-                                {
-                                    st.pending_recovery = Some(recovered);
-                                    break;
-                                }
-                            }
-                        }
+                        st.pending_recovery =
+                            recover_turn_terminal(&st.runtime, &st.instance_id, &st.turn_id).await;
                         return Some((AgentEvent::Gap { missed, channel }, st));
                     }
                     Some(ev) => {
@@ -163,24 +188,10 @@ impl TurnStream {
                     }
                     None => {
                         st.finished = true;
-                        if let Ok(durable) = st
-                            .runtime
-                            .store()
-                            .events_since(&st.instance_id, 0, 256)
-                            .await
+                        if let Some(recovered) =
+                            recover_turn_terminal(&st.runtime, &st.instance_id, &st.turn_id).await
                         {
-                            for rec in durable.into_iter().rev() {
-                                if rec.turn_id == st.turn_id
-                                    && matches!(
-                                        rec.event,
-                                        HostEvent::TurnFinished { .. }
-                                            | HostEvent::TurnSuspended { .. }
-                                    )
-                                    && let Some(recovered) = AgentEvent::from_host_event(&rec.event)
-                                {
-                                    return Some((recovered, st));
-                                }
-                            }
+                            return Some((recovered, st));
                         }
                         return None;
                     }
@@ -807,11 +818,7 @@ impl Session {
         interaction_id: impl Into<String>,
         mode: Option<borril_kernel::PermissionMode>,
     ) -> Result<TurnStream, RuntimeError> {
-        if mode == Some(borril_kernel::PermissionMode::Plan) {
-            return Err(RuntimeError::Validation(
-                "approving a plan leaves plan mode; choose another mode".into(),
-            ));
-        }
+        crate::runtime::validate_plan_exit_mode(mode)?;
         let (turn_id, sub) = self
             .runtime
             .resume_agent_events(
@@ -951,7 +958,7 @@ impl Session {
         at: impl Into<ScheduleAt>,
         input: impl Into<TurnInput>,
     ) -> Result<Schedule, RuntimeError> {
-        let at = at.into().resolve(crate::actor::now_epoch_ms());
+        let at = at.into().resolve(crate::time::now_epoch_ms());
         self.create_schedule(at, None, input.into()).await
     }
 
@@ -970,7 +977,7 @@ impl Session {
         interval: Duration,
         input: impl Into<TurnInput>,
     ) -> Result<Schedule, RuntimeError> {
-        let first = ScheduleAt::After(interval).resolve(crate::actor::now_epoch_ms());
+        let first = ScheduleAt::After(interval).resolve(crate::time::now_epoch_ms());
         self.create_schedule(first, Some(interval), input.into())
             .await
     }
@@ -1134,11 +1141,9 @@ impl Session {
     /// # }
     /// ```
     pub async fn set_timezone(&self, timezone: &str) -> Result<String, RuntimeError> {
-        Ok(self
-            .runtime
-            .set_timezone(&self.instance_id, Some(timezone))
-            .await?
-            .unwrap_or_default())
+        self.runtime
+            .set_session_timezone(&self.instance_id, timezone)
+            .await
     }
 
     /// Returns the time zone this session's next message will be stamped in.

@@ -581,6 +581,39 @@ pub struct ToolRegistrationMeta {
     pub rule_subject: Option<RuleSubject>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ToolAttributes {
+    pub(crate) permission: Permission,
+    pub(crate) speculative_safe: bool,
+    pub(crate) runs_in_plan_mode: bool,
+    pub(crate) sends_data: bool,
+    pub(crate) rule_subject: Option<RuleSubject>,
+}
+
+impl ToolAttributes {
+    pub(crate) fn of_tool<T: Tool>(tool: &T) -> Self {
+        Self {
+            permission: tool.permission(),
+            speculative_safe: tool.speculative_safe(),
+            runs_in_plan_mode: tool.runs_in_plan_mode(),
+            sends_data: tool.sends_data(),
+            rule_subject: tool.rule_subject(),
+        }
+    }
+}
+
+impl ToolRegistrationMeta {
+    pub(crate) fn attributes(&self) -> ToolAttributes {
+        ToolAttributes {
+            permission: self.permission,
+            speculative_safe: self.speculative_safe,
+            runs_in_plan_mode: self.runs_in_plan_mode,
+            sends_data: self.sends_data,
+            rule_subject: self.rule_subject.clone(),
+        }
+    }
+}
+
 pub type ToolProgressCallback = Arc<dyn Fn(&str, &str, &str, ToolProgress) + Send + Sync>;
 
 pub type RulesSource = Arc<dyn Fn(&InstanceId) -> Vec<ScopedRule> + Send + Sync>;
@@ -746,13 +779,14 @@ impl<T: Tool> TypedToolAdapter<T> {
     }
 
     pub fn meta(&self) -> ToolRegistrationMeta {
+        let attributes = ToolAttributes::of_tool(self.tool.as_ref());
         ToolRegistrationMeta {
             spec: Some(self.spec()),
-            permission: self.tool.permission(),
-            speculative_safe: self.tool.speculative_safe(),
-            runs_in_plan_mode: self.tool.runs_in_plan_mode(),
-            sends_data: self.tool.sends_data(),
-            rule_subject: self.tool.rule_subject(),
+            permission: attributes.permission,
+            speculative_safe: attributes.speculative_safe,
+            runs_in_plan_mode: attributes.runs_in_plan_mode,
+            sends_data: attributes.sends_data,
+            rule_subject: attributes.rule_subject,
         }
     }
 }

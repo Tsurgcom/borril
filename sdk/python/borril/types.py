@@ -14,6 +14,7 @@ from .dialogs import (
     Dialog,
     DialogAnswer,
 )
+from .dialogs import PLAN_APPROVAL_KIND as PLAN_APPROVAL_KIND
 from .events import Suspended, ToolResult, TurnFailed
 from .limits import (
     UNLIMITED,
@@ -26,6 +27,7 @@ from .limits import (
 from .prompts import PromptChoice, prompt_to_wire
 from .skills import Skill
 from .timekeeping import TimeSettings
+from .wire import DAILY_SPEND_LIMIT_CODE
 
 
 class Concurrency(str, Enum):
@@ -97,10 +99,6 @@ class Permission(str, Enum):
 
 PROPOSE_PLAN_TOOL = "propose_plan"
 """Name of the built-in tool the model presents its plan with in plan mode."""
-
-PLAN_APPROVAL_KIND = "plan_approval"
-"""The `kind` of a suspension asking a person to approve a plan. Its payload
-holds the `plan` text."""
 
 
 class PermissionMode(str, Enum):
@@ -288,9 +286,6 @@ class BorrilRpcError(RuntimeError):
         self.code = code
         self.message = message
         self.data = data
-
-
-DAILY_SPEND_LIMIT_CODE = -32007
 
 
 class BorrilDailyLimitError(BorrilRpcError):
@@ -897,7 +892,7 @@ class BudgetPolicy:
             to its limit. `None` leaves it to the profile (0.8).
         wrap_up_allowance_usd: Dollars the root agent may spend to wrap up
             once the turn reaches its spend limit. 0 stops strictly at the
-            limit. `None` leaves it to the profile: $2 in development, $0.50
+            limit. `None` leaves it to the profile: $10 in development, $2.50
             in production.
         wrap_up_steps: Extra model calls the agent may use to wrap up once the
             turn reaches its step limit. `None` leaves it to the profile (3).

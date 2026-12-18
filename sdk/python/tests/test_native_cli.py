@@ -1316,7 +1316,7 @@ class TestAgentExtensions(unittest.IsolatedAsyncioTestCase):
 
         a = Pty(argv, self.env(), str(self.project))
         await a.expect("Run this project's 1 hook?")
-        self.assertIn("echo ran >> hook-ran", a.text())
+        await a.expect("echo ran >> hook-ran")
         a.send("1\r")
         await a.expect("hooks are skipped until they change")
         a.send("/help\r")

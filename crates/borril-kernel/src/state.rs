@@ -93,6 +93,77 @@ pub struct ToolCallResult {
     pub details: Option<Value>,
 }
 
+impl ToolCallResult {
+    /// Creates a result whose raw length is the JSON byte length of `content`.
+    pub fn new(
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        content: Value,
+        is_error: bool,
+        trust: TrustLevel,
+        denial_source: Option<DenialSource>,
+    ) -> Self {
+        let raw_byte_len = content.to_string().len();
+        Self {
+            call_id: call_id.into(),
+            tool_name: tool_name.into(),
+            content,
+            is_error,
+            trust,
+            denial_source,
+            raw_byte_len,
+            details: None,
+        }
+    }
+
+    /// Creates a trusted error result for a call.
+    pub fn error(
+        call: &PendingToolCall,
+        content: Value,
+        denial_source: Option<DenialSource>,
+    ) -> Self {
+        Self::error_with_trust(call, content, TrustLevel::Trusted, denial_source)
+    }
+
+    /// Creates an error result for a call with the resolved call's `trust`.
+    pub fn error_with_trust(
+        call: &PendingToolCall,
+        content: Value,
+        trust: TrustLevel,
+        denial_source: Option<DenialSource>,
+    ) -> Self {
+        Self::new(
+            call.call_id.clone(),
+            call.tool_name.clone(),
+            content,
+            true,
+            trust,
+            denial_source,
+        )
+    }
+
+    /// Creates an error result saying the call was aborted with `reason`.
+    pub fn aborted(call: &PendingToolCall, reason: &str, denial_source: DenialSource) -> Self {
+        Self::error(
+            call,
+            serde_json::json!({ "aborted": reason }),
+            Some(denial_source),
+        )
+    }
+
+    /// Replaces the recorded raw length, for a result measured by its tool.
+    pub fn with_raw_byte_len(mut self, raw_byte_len: usize) -> Self {
+        self.raw_byte_len = raw_byte_len;
+        self
+    }
+
+    /// Adds display details to the result.
+    pub fn with_details(mut self, details: Option<Value>) -> Self {
+        self.details = details;
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolCallSlot {
     Running(PendingToolCall),
@@ -180,6 +251,43 @@ pub struct SuspendedSnapshot {
     pub tree_spent_microdollars: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge: Option<JudgeDecision>,
+}
+
+impl SuspendedSnapshot {
+    /// Captures the turn state and the suspended tool batch into one snapshot.
+    pub fn capture(
+        turn: &TurnState,
+        interaction: PendingInteraction,
+        resume_point: ResumePoint,
+        batch_slots: Vec<ToolCallSlot>,
+        pending_steers: Vec<SteerMessage>,
+        tree_spent_microdollars: u64,
+    ) -> Self {
+        Self {
+            turn_id: turn.turn_id.clone(),
+            port_id: turn.port_id.clone(),
+            interaction,
+            resume_point,
+            batch_slots,
+            step_index: turn.step_index,
+            usage: turn.usage,
+            sender: turn.sender.clone(),
+            guardrails: turn.guardrails.clone(),
+            using_fallback: turn.using_fallback,
+            pending_profile_patches: turn.profile_patches.clone(),
+            pending_advisories: turn.pending_advisories.clone(),
+            gate_retries: turn.gate_retries,
+            truncation_retries: turn.truncation_retries,
+            compactions_this_turn: turn.compactions_this_turn,
+            overflow_compacted_this_turn: turn.overflow_compacted_this_turn,
+            compaction_stalled: turn.compaction_stalled,
+            stream_gen: turn.stream_gen,
+            pending_steers,
+            time_used_ms: turn.time_used_ms(),
+            tree_spent_microdollars,
+            judge: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

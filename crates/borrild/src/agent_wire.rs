@@ -4,8 +4,10 @@
 //! notifications showed the host, and text that came from another connection is cleaned
 //! before it reaches anyone's terminal.
 
+use crate::methods::Notification;
 use borril_kernel::{DialogAnswer, JUDGE_INTERACTION_KIND, PendingInteraction, TurnOutcome};
 use borril_runtime::{AgentEvent, AttachmentSummary, MessageSource};
+use serde_json::{Value, json};
 
 /// The most characters of a client's label that other clients are shown.
 pub(crate) const MAX_LABEL_CHARS: usize = 64;
@@ -101,6 +103,188 @@ pub fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
         | AgentEvent::TurnsRedone { .. }
         | AgentEvent::PermissionModeChanged { .. }) => Some(event),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentDelivery {
+    Delta,
+    Ephemeral,
+    Reliable,
+}
+
+fn compaction_reason_label(reason: borril_kernel::CompactionReason) -> &'static str {
+    match reason {
+        borril_kernel::CompactionReason::Threshold => "threshold",
+        borril_kernel::CompactionReason::Overflow => "overflow",
+        borril_kernel::CompactionReason::Background => "background",
+        borril_kernel::CompactionReason::Idle => "idle",
+        borril_kernel::CompactionReason::Manual => "manual",
+    }
+}
+
+/// Returns whether `event` has a structured notification for wire clients.
+pub(crate) fn has_agent_notification(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::ToolCallArgsDelta { .. }
+            | AgentEvent::ToolCallProgress { .. }
+            | AgentEvent::Usage { .. }
+            | AgentEvent::Retrying { .. }
+            | AgentEvent::CompactionStarted { .. }
+            | AgentEvent::Compaction { .. }
+            | AgentEvent::CompactionFailed { .. }
+    )
+}
+
+pub(crate) fn format_agent_event(
+    instance_id: &str,
+    event: AgentEvent,
+    event_seq: u64,
+    stream_seq: u64,
+    pricing: &borril_providers::PricingRegistry,
+) -> Option<(&'static str, Value, AgentDelivery)> {
+    let (method, mut payload, delivery) = match event {
+        AgentEvent::ToolCallArgsDelta {
+            turn_id,
+            call_id,
+            tool_name,
+            index,
+            stream_gen,
+            delta,
+        } => (
+            Notification::ToolArgsDelta.name(),
+            json!({
+                "turn_id": turn_id,
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "index": index,
+                "stream_gen": stream_gen,
+                "args_delta": delta,
+            }),
+            AgentDelivery::Delta,
+        ),
+        AgentEvent::ToolCallProgress {
+            turn_id,
+            call_id,
+            tool_name,
+            progress,
+            ..
+        } => (
+            Notification::ToolProgress.name(),
+            json!({
+                "turn_id": turn_id,
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "message": progress.message,
+                "data": progress.data,
+            }),
+            AgentDelivery::Ephemeral,
+        ),
+        AgentEvent::Usage {
+            turn_id,
+            step_index,
+            provider,
+            model,
+            usage,
+            turn_spend,
+            context,
+            ..
+        } => {
+            let cost = pricing.calculate(&provider, &model, &usage);
+            let mut payload = json!({
+                "turn_id": turn_id,
+                "step_index": step_index,
+                "provider": provider,
+                "model": model,
+                "usage": usage,
+                "cost": cost,
+                "turn_spend": turn_spend,
+            });
+            if let Some(context) = context {
+                payload["context"] = json!(context);
+            }
+            (
+                Notification::ModelUsage.name(),
+                payload,
+                AgentDelivery::Reliable,
+            )
+        }
+        AgentEvent::Retrying {
+            turn_id,
+            attempt,
+            delay_ms,
+            reason,
+        } => (
+            Notification::TurnRetrying.name(),
+            json!({
+                "turn_id": turn_id,
+                "attempt": attempt,
+                "delay_ms": delay_ms,
+                "reason": reason,
+            }),
+            AgentDelivery::Reliable,
+        ),
+        AgentEvent::CompactionStarted { turn_id, reason } => (
+            Notification::CompactionStarted.name(),
+            json!({
+                "turn_id": turn_id,
+                "reason": compaction_reason_label(reason),
+            }),
+            AgentDelivery::Reliable,
+        ),
+        AgentEvent::Compaction {
+            turn_id,
+            reason,
+            new_checkpoint_seq,
+            degraded,
+            summary_chars,
+        } => (
+            Notification::CompactionFinished.name(),
+            json!({
+                "turn_id": turn_id,
+                "reason": compaction_reason_label(reason),
+                "new_checkpoint_seq": new_checkpoint_seq,
+                "degraded": degraded,
+                "summary_chars": summary_chars,
+            }),
+            AgentDelivery::Reliable,
+        ),
+        AgentEvent::CompactionFailed {
+            turn_id,
+            reason,
+            detail,
+        } => (
+            Notification::CompactionFailed.name(),
+            json!({
+                "turn_id": turn_id,
+                "reason": compaction_reason_label(reason),
+                "detail": detail,
+            }),
+            AgentDelivery::Reliable,
+        ),
+        AgentEvent::TurnStarted { .. }
+        | AgentEvent::MessageStart { .. }
+        | AgentEvent::MessageDelta { .. }
+        | AgentEvent::MessageEnd { .. }
+        | AgentEvent::ReasoningDelta { .. }
+        | AgentEvent::ToolCallStarted { .. }
+        | AgentEvent::ToolCallFinished { .. }
+        | AgentEvent::SubagentProgress { .. }
+        | AgentEvent::StreamReset { .. }
+        | AgentEvent::Suspended { .. }
+        | AgentEvent::ToolJudged { .. }
+        | AgentEvent::TurnFinished { .. }
+        | AgentEvent::Gap { .. }
+        | AgentEvent::TurnsUndone { .. }
+        | AgentEvent::TurnsRedone { .. }
+        | AgentEvent::InteractionAnswered { .. }
+        | AgentEvent::PermissionModeChanged { .. }
+        | AgentEvent::UserMessage { .. } => return None,
+    };
+    payload["instance_id"] = json!(instance_id);
+    payload["event_seq"] = json!(event_seq);
+    payload["stream_seq"] = json!(stream_seq);
+    Some((method, payload, delivery))
 }
 
 fn is_judge_wait(interaction: &PendingInteraction) -> bool {
@@ -591,6 +775,16 @@ mod tests {
              BORRIL_BLESS=1 and update interaction_dialog in the Python SDK, whose test reads \
              this file"
         );
+    }
+
+    #[test]
+    fn the_broadcast_filter_matches_the_formatted_events() {
+        let pricing = borril_providers::PricingRegistry::default();
+        for (name, event) in every_variant() {
+            let formatted =
+                format_agent_event("coder:ada", event.clone(), 1, 1, &pricing).is_some();
+            assert_eq!(has_agent_notification(&event), formatted, "{name}");
+        }
     }
 
     #[test]

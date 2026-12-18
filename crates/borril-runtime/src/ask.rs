@@ -7,9 +7,7 @@ use borril_kernel::{
 };
 use serde_json::{Value, json};
 
-/// Name of the built-in tool with which the model asks the person a multiple-choice question
-/// and waits for the answer. A template lists it by name.
-pub const ASK_USER_TOOL: &str = "ask_user";
+pub use crate::builtins::ASK_USER_TOOL;
 
 /// The `ask_user` tool as the model sees it.
 pub fn tool_spec() -> ToolSpec {

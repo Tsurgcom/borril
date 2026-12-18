@@ -59,14 +59,6 @@ impl SseParser {
         self.max_event_bytes
     }
 
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
-        let mut out = Vec::new();
-        if self.push_into(chunk, &mut out).is_err() {
-            self.reset();
-        }
-        out
-    }
-
     pub fn push_checked(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, SseError> {
         let mut out = Vec::new();
         if let Err(err) = self.push_into(chunk, &mut out) {

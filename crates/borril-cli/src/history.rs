@@ -27,7 +27,7 @@ pub struct Message {
     pub text: String,
 }
 
-fn user_text(payload: &Value) -> Option<String> {
+pub(crate) fn user_text(payload: &Value) -> Option<String> {
     match payload {
         Value::String(s) => Some(s.clone()),
         Value::Object(map) => ["message", "text", "content"]

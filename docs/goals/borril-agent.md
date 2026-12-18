@@ -52,7 +52,6 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
 ## Agent
 
 What remains of the agent itself after its first slice, beyond the foundations above:
-- headless JSON output that streams events, not only the one-turn report;
 - subagents for exploration, once measured to help;
 - hooks when a prompt is submitted and when a session starts, which the runtime's hook events don't cover yet, and a model a custom command chooses;
 - background-process notices, themes, keybindings and a full-screen view in the agent's interface;
@@ -66,6 +65,6 @@ The agent runs on the user's real machine, not in a container. Approvals, permis
 
 ## Done when
 
-- Each foundation above is in Borril with tests, documented for embedders, and recorded in design.md where it changes a decision.
+- Each foundation above is in Borril with tests, documented for embedders, and recorded in docs/design where it changes a decision.
 - The agent is built on the public API only. Any private access it needs is first turned into a public API.
 - A live comparison run, which is never part of the gate, shows the agent finishing multi-step coding tasks and a general agent, like the fitness coach that gave up, staying on its purpose.

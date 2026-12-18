@@ -8,6 +8,7 @@
 
 use crate::diff;
 use crate::highlight::Highlighter;
+use crate::history::user_text;
 use crate::markdown::Markdown;
 use crate::sanitize::{clean, clean_line, truncate};
 use crate::screen::{Line, Span, Tone};
@@ -413,17 +414,6 @@ pub fn attachment_name(part: &ContentPart) -> String {
             media_type,
             ..
         } => filename.clone().unwrap_or_else(|| media_type.clone()),
-    }
-}
-
-fn user_text(payload: &Value) -> Option<String> {
-    match payload {
-        Value::String(s) => Some(s.clone()),
-        Value::Object(map) => ["message", "text", "content"]
-            .into_iter()
-            .find_map(|k| map.get(k).and_then(Value::as_str))
-            .map(str::to_string),
-        _ => None,
     }
 }
 

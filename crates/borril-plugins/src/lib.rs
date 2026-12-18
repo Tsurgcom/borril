@@ -1,6 +1,12 @@
 #![doc = include_str!("../README.md")]
 
+mod blocking;
+pub mod bwrap;
 pub mod coding;
+mod filetools;
+pub mod fsutil;
+mod output;
+pub mod process;
 pub mod python;
 pub mod sandbox;
 #[cfg(feature = "wasm")]
@@ -8,6 +14,7 @@ pub mod wasm;
 pub mod web;
 
 pub use coding::{Checkpoints, CodingPlugin, OsSandbox};
+pub use fsutil::{AtomicPermissions, create_private_dir, lock_path, open_lock, write_atomic};
 pub use python::{PythonLimits, PythonPlugin};
 pub use sandbox::{
     SandboxLimits, SandboxPlugin, SweepReport, WorkspaceLease, check_read_only_path,

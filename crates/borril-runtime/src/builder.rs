@@ -236,12 +236,12 @@ impl RuntimeBuilder {
     }
 
     pub fn max_subagent_fanout(mut self, cap: usize) -> Self {
-        let cap = u64::try_from(cap.max(1))
-            .unwrap_or(u64::MAX)
-            .min(u64::from(u32::MAX));
-        let _ = self
-            .limit_overrides
-            .set(LimitName::ConcurrentSubagents, Limit::At(cap));
+        self.limit_overrides
+            .set(
+                LimitName::ConcurrentSubagents,
+                crate::profile::concurrent_subagents_limit(cap),
+            )
+            .expect("a clamped concurrent subagent limit is always valid");
         self
     }
 
@@ -576,9 +576,5 @@ async fn register_plugins(
 }
 
 fn same_registration(a: &ToolRegistrationMeta, b: &ToolRegistrationMeta) -> bool {
-    a.spec == b.spec
-        && a.permission == b.permission
-        && a.speculative_safe == b.speculative_safe
-        && a.runs_in_plan_mode == b.runs_in_plan_mode
-        && a.sends_data == b.sends_data
+    a.spec == b.spec && a.attributes() == b.attributes()
 }

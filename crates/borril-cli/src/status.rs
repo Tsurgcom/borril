@@ -229,11 +229,14 @@ pub struct Bar {
     pub subagents: usize,
 }
 
-/// Names a permission mode as the wire spells it: `ask`, `plan`, `allow_all`.
-pub fn mode_name(mode: PermissionMode) -> String {
-    match serde_json::to_value(mode) {
-        Ok(serde_json::Value::String(name)) => name.replace('_', " "),
-        _ => String::new(),
+/// Names a permission mode as the command line writes it: `ask`, `auto`, `allow-all` or
+/// `plan`.
+pub fn mode_name(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Ask => "ask",
+        PermissionMode::Auto => "auto",
+        PermissionMode::AllowAll => "allow-all",
+        PermissionMode::Plan => "plan",
     }
 }
 

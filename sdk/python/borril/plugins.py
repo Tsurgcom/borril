@@ -6,12 +6,24 @@ import os
 import re
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence, Union
+from typing import (
+    Any,
+    Callable,
+    Iterable,
+    Mapping,
+    Optional,
+    Sequence,
+    TypeVar,
+    Union,
+    cast,
+)
 
 from .skills import Skill, SkillSource, resolve_skills
 from .tools import Tool
 
 PluginSource = Union["Plugin", "WasmPlugin", "McpServer", str, "os.PathLike[str]"]
+Reloadable = Union[Skill, "Plugin", "WasmPlugin", "McpServer", str, "os.PathLike[str]"]
+_Reload = TypeVar("_Reload", bound=Reloadable)
 
 _NAME_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 
@@ -429,6 +441,67 @@ class McpServer:
     def __repr__(self) -> str:
         target = self.command if self.command is not None else self.url
         return f"McpServer({self.name!r}, {target!r})"
+
+
+def plugin_name(entry: str | Plugin | WasmPlugin | McpServer) -> str:
+    """Returns the name a template enables one resolved plugin entry by.
+
+    Args:
+        entry: A plugin name, or a `Plugin`, loaded `WasmPlugin` or `McpServer`.
+
+    Returns:
+        The plugin name.
+
+    Raises:
+        ValueError: A WebAssembly plugin was not loaded yet, so its manifest
+            name is unknown.
+    """
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, McpServer):
+        return entry.plugin_name
+    if isinstance(entry, WasmPlugin):
+        if entry.name is None:
+            raise ValueError(f"WebAssembly plugin {entry.path} has not been loaded")
+        return entry.name
+    return entry.name
+
+
+def reload_entry(entry: _Reload) -> _Reload:
+    """Reads a path-backed skill or plugin from disk again, keeping others as is.
+
+    Args:
+        entry: A skill, plugin or other plugin entry.
+
+    Returns:
+        A fresh skill or plugin when `entry` remembers a path, otherwise
+            `entry` unchanged.
+
+    Raises:
+        ValueError: The path no longer holds a valid skill or plugin.
+        OSError: A skill or plugin file cannot be read.
+    """
+    if isinstance(entry, Skill) and entry._path is not None:
+        return cast(_Reload, Skill.from_path(entry._path))
+    if isinstance(entry, Plugin) and entry._path is not None:
+        return cast(_Reload, Plugin.from_path(entry._path))
+    return entry
+
+
+def reload_entries(entries: Iterable[_Reload]) -> list[_Reload]:
+    """Reads every path-backed skill and plugin from the given entries again.
+
+    Args:
+        entries: Skill, plugin and other plugin entries.
+
+    Returns:
+        The entries, with path-backed skills and plugins loaded anew.
+
+    Raises:
+        ValueError: A path no longer holds a valid skill or plugin.
+        OSError: A skill or plugin file cannot be read.
+    """
+    return [reload_entry(entry) for entry in entries]
 
 
 def resolve_plugins(

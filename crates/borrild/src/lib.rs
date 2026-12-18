@@ -3,6 +3,7 @@ pub mod attach;
 pub mod bridge;
 pub mod db;
 pub mod launch;
+pub mod methods;
 pub mod server;
 pub mod sys;
 mod wasm;

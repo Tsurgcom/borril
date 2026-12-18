@@ -1,9 +1,12 @@
 use async_trait::async_trait;
-use borril_kernel::{CompactionReason, PendingInteraction, ToolExecutionOutcome, TurnOutcome};
+use borril_kernel::{
+    CompactionReason, InstanceId, PendingInteraction, ToolExecutionOutcome, TurnOutcome,
+};
 use borril_providers::ProviderRequestOverrides;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +218,74 @@ impl HookSlot {
                 Some(Arc::new(ComposedHooks::new(vec![host, plugins.clone()])))
             }
         }
+    }
+}
+
+pub(crate) async fn run_after_turn_hook(
+    hooks: &HookSlot,
+    hook_timeout: Duration,
+    instance_id: &InstanceId,
+    turn_id: &str,
+    outcome: &TurnOutcome,
+) {
+    if matches!(outcome, TurnOutcome::Suspended { .. }) {
+        return;
+    }
+    let Some(hook) = hooks.snapshot().await else {
+        return;
+    };
+    let input = AfterTurnInput {
+        instance_id: instance_id.canonical(),
+        turn_id: turn_id.to_string(),
+        outcome: outcome.clone(),
+    };
+    if tokio::time::timeout(hook_timeout, hook.after_turn(input))
+        .await
+        .is_err()
+    {
+        tracing::warn!(instance_id = %instance_id.canonical(), "after_turn hook timed out");
+    }
+}
+
+pub(crate) async fn run_after_suspend_hook(
+    hooks: &HookSlot,
+    hook_timeout: Duration,
+    instance_id: &InstanceId,
+    turn_id: &str,
+) {
+    let Some(hook) = hooks.snapshot().await else {
+        return;
+    };
+    let input = SuspendInput {
+        instance_id: instance_id.canonical(),
+        turn_id: turn_id.to_string(),
+    };
+    if tokio::time::timeout(hook_timeout, hook.after_suspend(input))
+        .await
+        .is_err()
+    {
+        tracing::warn!(instance_id = %instance_id.canonical(), "after_suspend hook timed out");
+    }
+}
+
+pub(crate) async fn run_before_resume_hook(
+    hooks: &HookSlot,
+    hook_timeout: Duration,
+    instance_id: &InstanceId,
+    turn_id: &str,
+) {
+    let Some(hook) = hooks.snapshot().await else {
+        return;
+    };
+    let input = SuspendInput {
+        instance_id: instance_id.canonical(),
+        turn_id: turn_id.to_string(),
+    };
+    if tokio::time::timeout(hook_timeout, hook.before_resume(input))
+        .await
+        .is_err()
+    {
+        tracing::warn!(instance_id = %instance_id.canonical(), "before_resume hook timed out");
     }
 }
 

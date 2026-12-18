@@ -11,6 +11,9 @@ pub const MIN_PROTOCOL_VERSION: &str = "0.1";
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// JSON-RPC error code for a command that waits for a person to confirm it.
+pub const CONFIRMATION_REQUIRED: i32 = -32008;
+
 const INITIAL_BODY_CAPACITY: usize = 8 * 1024;
 
 pub const DEFAULT_FRAME_BODY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -144,7 +147,7 @@ impl RpcError {
     /// [`ConfirmationRequired`](borril_runtime::ConfirmationRequired) with its dialog.
     pub fn confirmation_required(msg: impl Into<String>, data: Value) -> Self {
         Self {
-            code: -32008,
+            code: CONFIRMATION_REQUIRED,
             message: msg.into(),
             data: Some(data),
         }

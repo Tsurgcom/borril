@@ -17,6 +17,78 @@ pub use serde_json;
 /// supports it.
 pub const ABI_VERSION: i32 = 2;
 
+/// The WebAssembly import module name that host functions are imported from.
+pub const IMPORT_MODULE: &str = "borril";
+
+/// The host import that emits a log line.
+pub const IMPORT_LOG: &str = "borril_log";
+
+/// The host import that returns the wall-clock time in milliseconds since the Unix epoch.
+pub const IMPORT_NOW_MS: &str = "borril_now_ms";
+
+/// The exported linear memory every plugin provides.
+pub const EXPORT_MEMORY: &str = "memory";
+
+/// The export that returns the plugin ABI version.
+pub const EXPORT_ABI_VERSION: &str = "borril_abi_version";
+
+/// The export that allocates a buffer for the host to write into.
+pub const EXPORT_ALLOC: &str = "borril_alloc";
+
+/// The export that releases a buffer allocated by the plugin.
+pub const EXPORT_FREE: &str = "borril_free";
+
+/// The export that returns the plugin manifest as JSON.
+pub const EXPORT_MANIFEST: &str = "borril_manifest";
+
+/// The export that runs a tool on JSON arguments.
+pub const EXPORT_CALL: &str = "borril_call";
+
+/// The optional export that returns the panic message after a trap.
+pub const EXPORT_PANIC_MESSAGE: &str = "borril_panic_message";
+
+/// The reserved export name the host moves a module's start function to.
+pub const START_EXPORT: &str = "borril:start";
+
+/// The largest WebAssembly module, in bytes, that a host may load.
+pub const MAX_MODULE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The most bytes of a panic message the guest keeps and the host reads.
+pub const MAX_PANIC_BYTES: usize = 4096;
+
+/// The manifest field naming the plugin.
+pub const MANIFEST_NAME: &str = "name";
+
+/// The manifest field naming the plugin version.
+pub const MANIFEST_VERSION: &str = "version";
+
+/// The manifest field holding the plugin description.
+pub const MANIFEST_DESCRIPTION: &str = "description";
+
+/// The manifest field holding instructions for enabling agents.
+pub const MANIFEST_INSTRUCTIONS: &str = "instructions";
+
+/// The manifest field listing the plugin's tools.
+pub const MANIFEST_TOOLS: &str = "tools";
+
+/// The manifest field naming a tool.
+pub const TOOL_NAME: &str = "name";
+
+/// The manifest field describing a tool.
+pub const TOOL_DESCRIPTION: &str = "description";
+
+/// The manifest field holding a tool's argument schema.
+pub const TOOL_PARAMETERS: &str = "parameters";
+
+/// The manifest field declaring a tool's effect.
+pub const TOOL_EFFECT: &str = "effect";
+
+/// The tool effect value for a read-only tool.
+pub const EFFECT_READ_ONLY: &str = "read_only";
+
+/// The tool effect value for a mutating tool.
+pub const EFFECT_MUTATING: &str = "mutating";
+
 /// How important a [`log`](fn@log) line is. The host maps it to the `tracing` level of the same name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -261,24 +333,45 @@ impl PluginDef {
             .tools
             .iter()
             .map(|t| {
-                json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
-                    "effect": if t.mutating { "mutating" } else { "read_only" },
-                })
+                let mut tool = Map::new();
+                tool.insert(TOOL_NAME.to_owned(), Value::String(t.name.clone()));
+                tool.insert(
+                    TOOL_DESCRIPTION.to_owned(),
+                    Value::String(t.description.clone()),
+                );
+                tool.insert(TOOL_PARAMETERS.to_owned(), t.parameters.clone());
+                tool.insert(
+                    TOOL_EFFECT.to_owned(),
+                    Value::String(
+                        if t.mutating {
+                            EFFECT_MUTATING
+                        } else {
+                            EFFECT_READ_ONLY
+                        }
+                        .to_owned(),
+                    ),
+                );
+                Value::Object(tool)
             })
             .collect();
-        let mut manifest = json!({
-            "name": self.name,
-            "version": self.version,
-            "description": self.description,
-            "tools": tools,
-        });
+        let mut manifest = Map::new();
+        manifest.insert(MANIFEST_NAME.to_owned(), Value::String(self.name.clone()));
+        manifest.insert(
+            MANIFEST_VERSION.to_owned(),
+            Value::String(self.version.clone()),
+        );
+        manifest.insert(
+            MANIFEST_DESCRIPTION.to_owned(),
+            Value::String(self.description.clone()),
+        );
+        manifest.insert(MANIFEST_TOOLS.to_owned(), Value::Array(tools));
         if !self.instructions.trim().is_empty() {
-            manifest["instructions"] = Value::String(self.instructions.clone());
+            manifest.insert(
+                MANIFEST_INSTRUCTIONS.to_owned(),
+                Value::String(self.instructions.clone()),
+            );
         }
-        manifest
+        Value::Object(manifest)
     }
 
     /// Runs the tool `name` on JSON-encoded `args` and returns `{"ok": ...}` or `{"error": ...}`.
@@ -364,8 +457,6 @@ pub mod abi {
         pack(plugin().manifest().to_string().into_bytes())
     }
 
-    const MAX_PANIC_BYTES: usize = 2048;
-
     thread_local! {
         static PANIC: RefCell<String> = const { RefCell::new(String::new()) };
     }
@@ -380,8 +471,8 @@ pub mod abi {
                     Some(at) => format!("{message} (at {}:{})", at.file(), at.line()),
                     None => message.to_owned(),
                 };
-                if text.len() > MAX_PANIC_BYTES {
-                    let mut end = MAX_PANIC_BYTES;
+                if text.len() > super::MAX_PANIC_BYTES {
+                    let mut end = super::MAX_PANIC_BYTES;
                     while !text.is_char_boundary(end) {
                         end -= 1;
                     }
@@ -401,7 +492,7 @@ pub mod abi {
 
     pub fn panic_message() -> i64 {
         PANIC.with(|slot| match slot.try_borrow() {
-            Ok(text) if !text.is_empty() && text.len() <= MAX_PANIC_BYTES => {
+            Ok(text) if !text.is_empty() && text.len() <= super::MAX_PANIC_BYTES => {
                 ((text.as_ptr() as usize as u64) << 32 | text.len() as u64) as i64
             }
             _ => 0,

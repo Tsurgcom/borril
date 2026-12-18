@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from .wire import CONFIRMATION_REQUIRED_CODE as CONFIRMATION_REQUIRED_CODE
+
 ASK_USER_TOOL = "ask_user"
 """Name of the built-in `ask_user` tool: the model writes one to four
 multiple-choice questions and the turn suspends until a person answers with
@@ -10,11 +12,13 @@ multiple-choice questions and the turn suspends until a person answers with
 ASK_USER_KIND = "ask_user"
 TOOL_APPROVAL_KIND = "tool_approval"
 _LEGACY_TOOL_APPROVAL_KIND = "tainted_tool_approval"
+PLAN_APPROVAL_KIND = "plan_approval"
+"""The `kind` of a suspension asking a person to approve a plan. Its payload
+holds the `plan` text."""
 APPROVAL_QUESTION = "decision"
 APPROVE_OPTION = "approve"
 ALWAYS_OPTION = "always"
 REJECT_OPTION = "reject"
-CONFIRMATION_REQUIRED_CODE = -32008
 _MAX_TITLE_CHARS = 120
 _MAX_BODY_CHARS = 8_000
 _MAX_QUESTION_CHARS = 500
@@ -287,7 +291,7 @@ def interaction_dialog(
                 ),
             ),
         )
-    if kind == "plan_approval":
+    if kind == PLAN_APPROVAL_KIND:
         plan = payload.get("plan")
         return Dialog(
             id=interaction_id,

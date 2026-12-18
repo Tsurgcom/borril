@@ -1,11 +1,15 @@
 //! Hooks: shell commands the agent runs before and after tool calls and when a turn ends.
 
 use async_trait::async_trait;
+use borril_kernel::glob_match;
+use borril_plugins::fsutil::{
+    AtomicPermissions, create_private_dir, lock_path, open_lock, write_atomic,
+};
+use borril_plugins::process::kill_group;
 use borril_runtime::{
     AfterToolInput, AfterTurnInput, BeforeToolDecision, BeforeToolInput, HookHandler,
     ToolExecutionOutcome,
 };
-use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -71,20 +75,7 @@ impl HookDef {
     fn matches(&self, tool: &str) -> bool {
         self.matcher
             .as_deref()
-            .is_none_or(|m| m.split('|').any(|alt| glob(alt.trim(), tool)))
-    }
-}
-
-fn glob(pattern: &str, text: &str) -> bool {
-    match pattern.split_once('*') {
-        None => pattern == text,
-        Some((head, tail)) => {
-            text.starts_with(head)
-                && (0..=text.len() - head.len()).any(|skip| {
-                    text.is_char_boundary(head.len() + skip)
-                        && glob(tail, &text[head.len() + skip..])
-                })
-        }
+            .is_none_or(|m| m.split('|').any(|alt| glob_match(alt.trim(), tool, false)))
     }
 }
 
@@ -228,6 +219,11 @@ fn named_files(command: &str, root: &Path) -> Vec<Value> {
     files
 }
 
+/// Returns the path of the user's hook trust file under the data directory.
+pub fn trust_path(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    borril_runtime::paths::trusted_hooks_path(var)
+}
+
 /// The user's answers about projects' hooks, kept in one file outside every project.
 ///
 /// Each project is keyed by its canonical root and remembers the digest of the hooks the
@@ -263,68 +259,16 @@ impl HookTrust {
     }
 
     fn ensure_parent(&self) -> std::io::Result<()> {
-        use std::os::unix::fs::DirBuilderExt;
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
+            create_private_dir(dir)?;
         }
         Ok(())
     }
 
-    fn lock_path(&self) -> PathBuf {
-        let mut name = self.path.as_os_str().to_os_string();
-        name.push(".lock");
-        PathBuf::from(name)
-    }
-
     fn write_atomic(&self, all: &BTreeMap<String, Value>) -> std::io::Result<()> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         let text = serde_json::to_vec_pretty(all)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let file_name = self
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "trusted-hooks.json".into());
-        let dir = self
-            .path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        for attempt in 0..1000 {
-            let temp = dir.join(format!(".{file_name}.tmp.{}.{attempt}", std::process::id()));
-            let mut file = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)
-            {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            };
-            let result = file
-                .write_all(&text)
-                .and_then(|()| file.sync_all())
-                .and_then(|()| {
-                    drop(file);
-                    std::fs::rename(&temp, &self.path)
-                });
-            if result.is_err() {
-                let _ = std::fs::remove_file(&temp);
-            }
-            return result;
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!(
-                "could not create a temporary file next to {}",
-                self.path.display()
-            ),
-        ))
+        write_atomic(&self.path, &text, AtomicPermissions::Private)
     }
 
     /// Returns what the user answered about exactly these hooks for the project at `root`:
@@ -354,15 +298,8 @@ impl HookTrust {
     /// Returns the error when the store exists but is unreadable or not valid JSON, so its
     /// existing answers are never discarded, or when the store can't be written.
     pub fn record(&self, root: &Path, digest: &str, trusted: bool) -> std::io::Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
         self.ensure_parent()?;
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(self.lock_path())?;
+        let (lock, _) = open_lock(&lock_path(&self.path))?;
         lock.lock()?;
         let mut all = self.read()?.unwrap_or_default();
         all.insert(
@@ -543,14 +480,6 @@ impl ShellHooks {
         } else {
             format!("⚠ hook {:?} exited with {code}: {detail}", hook.command)
         });
-    }
-}
-
-fn kill_group(pgid: i32) {
-    if pgid > 0
-        && let Some(pid) = Pid::from_raw(pgid)
-    {
-        let _ = kill_process_group(pid, Signal::KILL);
     }
 }
 
@@ -781,6 +710,7 @@ impl HookHandler for ShellHooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustix::process::Pid;
 
     #[test]
     fn hooks_parse_with_defaults_and_refuse_mistakes() {
@@ -976,7 +906,9 @@ mod tests {
     #[test]
     fn a_corrupt_trust_store_is_preserved_when_recording() {
         let root = temp_root("corrupt_trust");
-        let path = root.join("state/trusted-hooks.json");
+        let path = root
+            .join("state")
+            .join(borril_runtime::paths::TRUSTED_HOOKS_FILE);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let bad = "{ not json";
         std::fs::write(&path, bad).unwrap();
@@ -990,7 +922,7 @@ mod tests {
     #[test]
     fn concurrent_trust_records_keep_every_projects_answer() {
         let root = temp_root("concurrent_trust");
-        let path = root.join("trusted-hooks.json");
+        let path = root.join(borril_runtime::paths::TRUSTED_HOOKS_FILE);
         let store = HookTrust::new(&path);
         let threads = 4;
         let per = 20;

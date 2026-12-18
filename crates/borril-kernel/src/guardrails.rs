@@ -173,13 +173,6 @@ pub struct GuardrailState {
 }
 
 impl GuardrailState {
-    pub fn with_config(config: GuardrailConfig) -> Self {
-        Self {
-            config,
-            ..Default::default()
-        }
-    }
-
     pub fn check_pre_exec(&self, tool_name: &str, args: &Value) -> PreExecVerdict {
         let call_hash = hash_tool_call(tool_name, args);
         let streak = self

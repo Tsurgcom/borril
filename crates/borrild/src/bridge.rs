@@ -133,10 +133,15 @@ pub struct PeerRpcHub {
     template_owners: RwLock<HashMap<String, OwnerRef>>,
     template_tool_owners: RwLock<HashMap<String, TemplateToolOwners>>,
     gate_owners: RwLock<HashMap<String, OwnerRef>>,
-    conn_hooks: RwLock<HashMap<u64, OwnerHookRegistration>>,
-    host_id_hooks: RwLock<HashMap<String, OwnerHookRegistration>>,
+    hooks: RwLock<HashMap<HookOwnerKey, OwnerHookRegistration>>,
     #[doc(hidden)]
     pub hook_owner_pause: TestPause,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum HookOwnerKey {
+    Conn(u64),
+    Host(String),
 }
 
 type TemplateToolOwners = std::collections::BTreeMap<u64, HashMap<String, OwnerRef>>;
@@ -195,8 +200,7 @@ impl PeerRpcHub {
             template_owners: RwLock::new(HashMap::new()),
             template_tool_owners: RwLock::new(HashMap::new()),
             gate_owners: RwLock::new(HashMap::new()),
-            conn_hooks: RwLock::new(HashMap::new()),
-            host_id_hooks: RwLock::new(HashMap::new()),
+            hooks: RwLock::new(HashMap::new()),
             hook_owner_pause: TestPause::default(),
         }
     }
@@ -327,24 +331,55 @@ impl PeerRpcHub {
     }
 
     pub async fn set_owner_hooks(&self, owner: &OwnerRef, reg: Option<OwnerHookRegistration>) {
-        let mut by_conn = self.conn_hooks.write().await;
-        let mut by_host = self.host_id_hooks.write().await;
         match reg {
-            Some(r) => {
-                by_conn.insert(owner.conn_id, r.clone());
-                by_host.insert(owner.host_id.clone(), r);
+            Some(registration) => {
+                let mut hooks = self.hooks.write().await;
+                hooks.insert(HookOwnerKey::Conn(owner.conn_id), registration.clone());
+                hooks.insert(HookOwnerKey::Host(owner.host_id.clone()), registration);
             }
             None => {
-                by_conn.remove(&owner.conn_id);
-                by_host.remove(&owner.host_id);
+                let host_shared = self
+                    .host_peers
+                    .read()
+                    .await
+                    .iter()
+                    .any(|(conn_id, host_id)| {
+                        *conn_id != owner.conn_id && host_id == &owner.host_id
+                    });
+                self.remove_owner_hooks(owner, host_shared).await;
+            }
+        }
+    }
+
+    async fn remove_owner_hooks(&self, owner: &OwnerRef, host_shared: bool) {
+        let replacements: Vec<u64> = if host_shared {
+            self.host_peers
+                .read()
+                .await
+                .iter()
+                .filter(|(conn_id, host_id)| {
+                    **conn_id != owner.conn_id && *host_id == &owner.host_id
+                })
+                .map(|(conn_id, _)| *conn_id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut hooks = self.hooks.write().await;
+        hooks.remove(&HookOwnerKey::Conn(owner.conn_id));
+        hooks.remove(&HookOwnerKey::Host(owner.host_id.clone()));
+        for conn_id in replacements {
+            if let Some(reg) = hooks.get(&HookOwnerKey::Conn(conn_id)).cloned() {
+                hooks.insert(HookOwnerKey::Host(owner.host_id.clone()), reg);
+                break;
             }
         }
     }
 
     pub async fn active_hook_names(&self) -> Vec<String> {
-        let by_conn = self.conn_hooks.read().await;
+        let hooks = self.hooks.read().await;
         let mut set: HashSet<String> = HashSet::new();
-        for reg in by_conn.values() {
+        for reg in hooks.values() {
             for h in &reg.enabled_hooks {
                 set.insert(h.clone());
             }
@@ -374,13 +409,32 @@ impl PeerRpcHub {
             }
         }
 
-        self.conn_hooks.write().await.remove(&conn_id);
-
-        let mut hosts = self.host_peers.write().await;
-        hosts.remove(&conn_id);
-        let mut cb_id = self.callback_peer_id.write().await;
-        if *cb_id == Some(conn_id) {
-            *cb_id = hosts.keys().next().copied();
+        let detached_host = {
+            let mut hosts = self.host_peers.write().await;
+            let detached = hosts.remove(&conn_id);
+            let mut cb_id = self.callback_peer_id.write().await;
+            if *cb_id == Some(conn_id) {
+                *cb_id = hosts.keys().next().copied();
+            }
+            detached
+        };
+        match detached_host {
+            Some(host_id) => {
+                let host_shared = self
+                    .host_peers
+                    .read()
+                    .await
+                    .values()
+                    .any(|remaining| remaining == &host_id);
+                self.remove_owner_hooks(&OwnerRef { conn_id, host_id }, host_shared)
+                    .await;
+            }
+            None => {
+                self.hooks
+                    .write()
+                    .await
+                    .remove(&HookOwnerKey::Conn(conn_id));
+            }
         }
     }
 
@@ -616,10 +670,14 @@ impl PeerRpcHub {
         let owner = self.template_owners.read().await.get(template_id).cloned();
 
         if let Some(owner) = owner {
-            if let Some(reg) = self.conn_hooks.read().await.get(&owner.conn_id).cloned() {
+            let hooks = self.hooks.read().await;
+            if let Some(reg) = hooks.get(&HookOwnerKey::Conn(owner.conn_id)).cloned() {
                 return Some((owner, reg));
             }
-            if let Some(reg) = self.host_id_hooks.read().await.get(&owner.host_id).cloned() {
+            if let Some(reg) = hooks
+                .get(&HookOwnerKey::Host(owner.host_id.clone()))
+                .cloned()
+            {
                 return Some((owner, reg));
             }
             return None;
@@ -627,7 +685,12 @@ impl PeerRpcHub {
 
         let cb_id = (*self.callback_peer_id.read().await)?;
         self.hook_owner_pause.point().await;
-        let reg = self.conn_hooks.read().await.get(&cb_id).cloned()?;
+        let reg = self
+            .hooks
+            .read()
+            .await
+            .get(&HookOwnerKey::Conn(cb_id))
+            .cloned()?;
         let host_id = self
             .host_peers
             .read()
@@ -793,16 +856,22 @@ impl PendingCallbackGuard {
     fn send_cancel_notifications(&self) {
         self.hub.try_notify_peer_control(
             &self.peer,
-            "host.cancel",
+            crate::methods::Notification::HostCancel.name(),
             json!({ "rpc_id": self.rpc_id }),
         );
         if let Some(ref call_id) = self.cancel_tool_call_id {
             self.hub.try_notify_peer_control(
                 &self.peer,
-                "host.cancel_tool",
+                crate::methods::Notification::HostCancelTool.name(),
                 json!({ "call_id": call_id, "rpc_id": self.rpc_id }),
             );
         }
+    }
+
+    fn cancel_and_notify(&mut self) {
+        self.hub.cancel_pending(&self.rpc_id);
+        self.send_cancel_notifications();
+        self.mark_settled();
     }
 }
 
@@ -811,8 +880,7 @@ impl Drop for PendingCallbackGuard {
         if self.settled {
             return;
         }
-        self.hub.cancel_pending(&self.rpc_id);
-        self.send_cancel_notifications();
+        self.cancel_and_notify();
     }
 }
 
@@ -865,6 +933,18 @@ struct WirePendingInteraction {
     payload: Value,
     #[serde(default = "default_on_steer")]
     on_steer: OnSteerPolicy,
+}
+
+impl From<WirePendingInteraction> for PendingInteraction {
+    fn from(interaction: WirePendingInteraction) -> Self {
+        PendingInteraction {
+            interaction_id: interaction.interaction_id,
+            kind: interaction.kind,
+            prompt: interaction.prompt,
+            payload: interaction.payload,
+            on_steer: interaction.on_steer,
+        }
+    }
 }
 
 fn default_on_steer() -> OnSteerPolicy {
@@ -1006,9 +1086,7 @@ impl ToolHandler for RemoteHostTool {
                 }
 
                 () = &mut liveness_deadline => {
-                    self.hub.cancel_pending(&rpc_id);
-                    cb_guard.send_cancel_notifications();
-                    cb_guard.mark_settled();
+                    cb_guard.cancel_and_notify();
                     return ToolExecutionOutcome::Error {
                         message: format!(
                             "tool '{}' timed out after {}ms without progress heartbeat",
@@ -1018,9 +1096,7 @@ impl ToolHandler for RemoteHostTool {
                 }
 
                 () = &mut wall_deadline => {
-                    self.hub.cancel_pending(&rpc_id);
-                    cb_guard.send_cancel_notifications();
-                    cb_guard.mark_settled();
+                    cb_guard.cancel_and_notify();
                     return ToolExecutionOutcome::Error {
                         message: format!(
                             "tool '{}' exceeded hard wall-clock ceiling ({}ms)",
@@ -1068,13 +1144,7 @@ fn parse_tool_reply_opt(val: Value) -> Result<ToolExecutionOutcome, serde_json::
         }
         HostToolReply::Error { message, .. } => Ok(ToolExecutionOutcome::Error { message }),
         HostToolReply::Suspend { interaction } => Ok(ToolExecutionOutcome::Suspend {
-            interaction: PendingInteraction {
-                interaction_id: interaction.interaction_id,
-                kind: interaction.kind,
-                prompt: interaction.prompt,
-                payload: interaction.payload,
-                on_steer: interaction.on_steer,
-            },
+            interaction: interaction.into(),
         }),
     }
 }
@@ -1297,7 +1367,18 @@ impl RemoteHostHooks {
         if !reg.enabled_hooks.contains(hook_name) {
             return HookInvocationOutcome::NotRegistered;
         }
+        self.invoke_hook_for(instance_id, hook_name, input, owner, reg)
+            .await
+    }
 
+    async fn invoke_hook_for(
+        &self,
+        instance_id: &str,
+        hook_name: &str,
+        input: Value,
+        owner: OwnerRef,
+        reg: OwnerHookRegistration,
+    ) -> HookInvocationOutcome {
         let policy = reg.error_policy_for(hook_name);
         let timeout_ms = reg.timeout_ms_for(hook_name);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -1418,14 +1499,18 @@ impl HookHandler for RemoteHostHooks {
         let instance_id = input.instance_id.clone();
         let payload = serde_json::to_value(input).unwrap_or(Value::Null);
 
-        let policy = match self.hub.resolve_hook_owner(&instance_id).await {
-            Some((_, reg)) if reg.enabled_hooks.contains("before_tool") => {
-                reg.error_policy_for("before_tool")
-            }
-            _ => return BeforeToolDecision::Allow,
+        let Some((owner, reg)) = self.hub.resolve_hook_owner(&instance_id).await else {
+            return BeforeToolDecision::Allow;
         };
+        if !reg.enabled_hooks.contains("before_tool") {
+            return BeforeToolDecision::Allow;
+        }
+        let policy = reg.error_policy_for("before_tool");
 
-        match self.invoke_hook(&instance_id, "before_tool", payload).await {
+        match self
+            .invoke_hook_for(&instance_id, "before_tool", payload, owner, reg)
+            .await
+        {
             HookInvocationOutcome::NotRegistered => BeforeToolDecision::Allow,
             HookInvocationOutcome::Failed { reason, policy } => match policy {
                 HookErrorPolicy::Deny => BeforeToolDecision::Deny {
@@ -1444,13 +1529,7 @@ impl HookHandler for RemoteHostHooks {
                     }
                     Ok(WireBeforeToolDecision::Suspend { interaction }) => {
                         BeforeToolDecision::Suspend {
-                            interaction: PendingInteraction {
-                                interaction_id: interaction.interaction_id,
-                                kind: interaction.kind,
-                                prompt: interaction.prompt,
-                                payload: interaction.payload,
-                                on_steer: interaction.on_steer,
-                            },
+                            interaction: interaction.into(),
                         }
                     }
                     Err(e) => match policy {
@@ -1583,6 +1662,88 @@ mod tests {
             .await
             .expect("the hook call finishes")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn hook_cleanup_keeps_host_hooks_while_another_connection_shares_the_host_id() {
+        let hub = PeerRpcHub::new();
+        hub.register_connection(peer(1)).await;
+        hub.register_connection(peer(2)).await;
+        hub.promote_host_peer(1, "shared".into(), false)
+            .await
+            .unwrap();
+        hub.promote_host_peer(2, "shared".into(), true)
+            .await
+            .unwrap();
+        let reg = |hook: &str| {
+            OwnerHookRegistration::new([hook.to_string()], 1_000, HashMap::new(), HashMap::new())
+        };
+        hub.set_owner_hooks(&owner(1, "shared"), Some(reg("before_tool")))
+            .await;
+        hub.set_owner_hooks(&owner(2, "shared"), Some(reg("after_tool")))
+            .await;
+        hub.record_template_owner("t".into(), 1, &HashSet::from([1]), &[], owner(1, "shared"))
+            .await;
+
+        hub.set_owner_hooks(&owner(1, "shared"), None).await;
+        assert_eq!(hub.active_hook_names().await, vec!["after_tool"]);
+        let (_, hooks) = hub
+            .resolve_hook_owner("t:x")
+            .await
+            .expect("the shared host_id keeps the remaining hooks");
+        assert!(hooks.enabled_hooks.contains("after_tool"));
+
+        hub.detach_peer(1).await;
+        assert!(
+            hub.resolve_hook_owner("t:x").await.is_some(),
+            "detaching the old connection must keep the shared host_id hooks"
+        );
+
+        hub.detach_peer(2).await;
+        assert!(hub.active_hook_names().await.is_empty());
+        assert!(hub.resolve_hook_owner("t:x").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn hook_cleanup_keeps_older_host_hooks_when_the_newer_connection_clears_or_detaches() {
+        let hub = PeerRpcHub::new();
+        hub.register_connection(peer(1)).await;
+        hub.register_connection(peer(2)).await;
+        hub.promote_host_peer(1, "shared".into(), false)
+            .await
+            .unwrap();
+        hub.promote_host_peer(2, "shared".into(), true)
+            .await
+            .unwrap();
+        let reg = |hook: &str| {
+            OwnerHookRegistration::new([hook.to_string()], 1_000, HashMap::new(), HashMap::new())
+        };
+        hub.set_owner_hooks(&owner(1, "shared"), Some(reg("before_tool")))
+            .await;
+        hub.set_owner_hooks(&owner(2, "shared"), Some(reg("after_tool")))
+            .await;
+        hub.record_template_owner("t".into(), 1, &HashSet::from([1]), &[], owner(1, "shared"))
+            .await;
+
+        hub.set_owner_hooks(&owner(2, "shared"), None).await;
+        assert_eq!(hub.active_hook_names().await, vec!["before_tool"]);
+        let (_, hooks) = hub
+            .resolve_hook_owner("t:x")
+            .await
+            .expect("the remaining connection keeps its hooks");
+        assert!(hooks.enabled_hooks.contains("before_tool"));
+        assert!(!hooks.enabled_hooks.contains("after_tool"));
+
+        hub.set_owner_hooks(&owner(2, "shared"), Some(reg("after_tool")))
+            .await;
+        hub.detach_peer(2).await;
+        assert_eq!(hub.active_hook_names().await, vec!["before_tool"]);
+        let (_, hooks) = hub
+            .resolve_hook_owner("t:x")
+            .await
+            .expect("detaching the newer connection keeps the older hooks");
+        assert!(hooks.enabled_hooks.contains("before_tool"));
+        assert!(!hooks.enabled_hooks.contains("after_tool"));
     }
 
     #[tokio::test]

@@ -1,16 +1,15 @@
-use crate::actor::now_epoch_ms;
 use crate::spend_gate::{Gated, SpendGate};
-use crate::store::{BorrilStore, TraceRecord};
+use crate::store::{BorrilStore, TRACE_JUDGE_CALL, TraceRecord};
+use crate::stream::{FenceScrubber, collect_provider_stream};
+use crate::time::now_epoch_ms;
 use borril_kernel::{
     CoreProfile, JudgeDecision, JudgeRequest, JudgeVerdict, KernelEvent, ModelRef, ProjectedBlock,
     ProjectedMessage, ProjectedRequest, ProjectedRole, ReasoningEffort, StopReason, StreamMode,
     TokenUsage,
 };
 use borril_providers::{
-    CacheRetention, ModelProvider, ProviderEvent, ProviderRequestOverrides, RequestPurpose,
-    SessionConfig,
+    CacheRetention, ModelProvider, ProviderRequestOverrides, RequestPurpose, SessionConfig,
 };
-use futures::StreamExt;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Instant;
@@ -88,8 +87,14 @@ pub(crate) fn judge_projection(request: &JudgeRequest, guidance: &[String]) -> P
         "arguments: {}\n</tool_call>\n",
         escape(&request.args.to_string())
     ));
+    let persona = judge_persona(guidance);
+    let estimated_input_tokens = (persona.len() + text.len())
+        .div_ceil(4)
+        .try_into()
+        .unwrap_or(u32::MAX)
+        .saturating_add(64);
     ProjectedRequest {
-        layer1_persona: judge_persona(guidance),
+        layer1_persona: persona,
         layer1_prompt: Default::default(),
         layer1_pinned_skills: Vec::new(),
         layer1_available_skills: Vec::new(),
@@ -109,7 +114,7 @@ pub(crate) fn judge_projection(request: &JudgeRequest, guidance: &[String]) -> P
             blocks: vec![ProjectedBlock::Text { text }],
             repair_id: None,
         }],
-        estimated_input_tokens: 0,
+        estimated_input_tokens,
     }
 }
 
@@ -194,41 +199,25 @@ pub(crate) async fn run_judge(
             );
         }
     };
-    let mut text = String::new();
-    let mut usage = TokenUsage::default();
-    loop {
-        let next = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return escalate("the judge was cancelled".into(), usage),
-            ev = stream.next() => ev,
-        };
-        match next {
-            None => break,
-            Some(ProviderEvent::TextDelta(chunk)) => text.push_str(&chunk),
-            Some(ProviderEvent::Completed {
-                usage: u,
-                stop_reason,
-            }) => {
-                usage = u;
-                if stop_reason == StopReason::Length && text.trim().is_empty() {
-                    return escalate("the judge gave no verdict".into(), usage);
-                }
-                break;
-            }
-            Some(ProviderEvent::Error(error)) => {
-                return escalate(format!("the judge failed: {error}"), usage);
-            }
-            Some(_) => {}
-        }
+    let mut scrubber = FenceScrubber::with_reasoning_tags();
+    let collected = collect_provider_stream(&mut stream, &mut scrubber, &cancel).await;
+    if collected.cancelled {
+        return escalate("the judge was cancelled".into(), collected.usage);
     }
-    let (verdict, reason) = parse_verdict(&text);
+    if let Some(error) = collected.error {
+        return escalate(format!("the judge failed: {error}"), collected.usage);
+    }
+    if collected.stop_reason == Some(StopReason::Length) && collected.text.trim().is_empty() {
+        return escalate("the judge gave no verdict".into(), collected.usage);
+    }
+    let (verdict, reason) = parse_verdict(&collected.text);
     (
         JudgeDecision {
             verdict,
             reason,
             host_attached,
         },
-        usage,
+        collected.usage,
     )
 }
 
@@ -241,6 +230,7 @@ pub(crate) fn launch_judge(
     request: JudgeRequest,
     guidance: Vec<String>,
     gate: SpendGate,
+    cancel: CancellationToken,
     tx: mpsc::Sender<KernelEvent>,
 ) {
     tokio::spawn(async move {
@@ -252,7 +242,7 @@ pub(crate) fn launch_judge(
             &request,
             &guidance,
             gate,
-            &CancellationToken::new(),
+            &cancel,
         )
         .await;
         let _ = tx
@@ -325,7 +315,7 @@ pub(crate) async fn judge_within_budget(
         turn_id: request.turn_id.clone(),
         root_turn_id,
         step_index: 0,
-        event_type: "judge_call".into(),
+        event_type: TRACE_JUDGE_CALL.into(),
         provider: Some(model.provider.clone()),
         model: Some(model.model.clone()),
         tokens_in: usage.input_tokens,
