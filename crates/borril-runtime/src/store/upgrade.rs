@@ -18,6 +18,10 @@ pub const SCHEMA_STEPS: &[(i32, &str)] = &[
         19,
         "no instance taint: the taint columns are dropped, waiting approvals of tainted calls become ordinary tool approvals, and memory writes a tainted turn had not had approved are dropped from its suspension",
     ),
+    (
+        20,
+        "the first event seq of each instance, so a session recreated after erasure continues above every event seq its id had before",
+    ),
 ];
 
 /// The schema version this build reads and writes.

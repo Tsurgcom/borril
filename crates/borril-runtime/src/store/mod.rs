@@ -406,6 +406,13 @@ pub struct InstanceInspection {
     #[serde(default)]
     pub mailbox_dead_letter: u64,
     pub latest_event_seq: u64,
+    /// The first event seq of this incarnation of the instance id: a recreated instance
+    /// starts above every seq its id had before it was erased.
+    #[serde(default)]
+    pub first_event_seq: u64,
+    /// The oldest event seq still stored, or `latest_event_seq + 1` when none is.
+    #[serde(default)]
+    pub oldest_event_seq: u64,
     pub frame_entry_count: u64,
     pub suspended_interaction: Option<PendingInteraction>,
     pub active_turn: Option<LiveTurnStatus>,

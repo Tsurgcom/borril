@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS instances (
     compaction_summary      TEXT,
     next_frame_seq          INTEGER NOT NULL DEFAULT 1,
     next_event_seq          INTEGER NOT NULL DEFAULT 1,
+    first_event_seq         INTEGER NOT NULL DEFAULT 1,
     host_truth_baseline     TEXT NOT NULL DEFAULT '{}',
     core_profile_json       TEXT NOT NULL DEFAULT '{}',
     core_profile_baseline_json TEXT,
@@ -844,6 +845,15 @@ fn migrate(conn: &mut Connection, injected_step: Option<&str>) -> Result<(), Sto
         }
     }
 
+    if current_version < 20 {
+        add_column_if_missing(
+            &tx,
+            "instances",
+            "first_event_seq",
+            "INTEGER NOT NULL DEFAULT 1",
+        )?;
+    }
+
     if let Some(step) = injected_step {
         tx.execute_batch(step).map_err(map_sql_err)?;
     }
@@ -1527,6 +1537,31 @@ fn extend_lease_if_due(
     Ok(())
 }
 
+fn start_event_seqs(conn: &Connection, instance_id: &str) -> Result<(), StoreError> {
+    let issued: Option<i64> = conn
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'durable_events'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    let Some(issued) = issued.filter(|seq| *seq > 0) else {
+        return Ok(());
+    };
+    conn.execute(
+        "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'durable_events'",
+        params![issued + 1],
+    )
+    .map_err(map_sql_err)?;
+    conn.execute(
+        "UPDATE instances SET next_event_seq = ?2, first_event_seq = ?2 WHERE instance_id = ?1",
+        params![instance_id, issued + 2],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
 fn insert_outbox_events(
     tx: &rusqlite::Transaction<'_>,
     id_str: &str,
@@ -1705,13 +1740,34 @@ fn load_inspection_for_row(
         idle_compaction_cache_expires_at_ms,
         permission_mode,
         model_override,
-    ): (Option<i64>, Option<i64>, Option<String>, Option<String>) = conn
+        first_event_seq,
+        oldest_event_seq,
+    ): (
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        i64,
+        i64,
+    ) = conn
         .query_row(
             "SELECT idle_compaction_due_at_ms, idle_compaction_cache_expires_at_ms,
-                    permission_mode, model_override
+                    permission_mode, model_override, first_event_seq,
+                    COALESCE((SELECT MIN(event_seq) FROM durable_events
+                              WHERE durable_events.instance_id = instances.instance_id),
+                             next_event_seq)
              FROM instances WHERE instance_id = ?1",
             params![id_str],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .map_err(map_sql_err)?;
 
@@ -1730,6 +1786,8 @@ fn load_inspection_for_row(
         mailbox_claimed,
         mailbox_dead_letter,
         latest_event_seq: next_event_seq.saturating_sub(1),
+        first_event_seq: first_event_seq as u64,
+        oldest_event_seq: oldest_event_seq as u64,
         frame_entry_count,
         suspended_interaction,
         active_turn: None,
@@ -1766,13 +1824,16 @@ impl BorrilStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
 
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT OR IGNORE INTO instances
                  (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms)
                  VALUES (?1, ?2, 'hibernated', 0, ?3, ?3)",
                 params![id_str, id.template_id, now_ms as i64],
             )
             .map_err(map_sql_err)?;
+            if inserted > 0 {
+                start_event_seqs(&tx, &id_str)?;
+            }
 
             let prev_state: (String, Option<i64>, Option<String>, i64) = tx
                 .query_row(
@@ -3373,7 +3434,7 @@ impl BorrilStore for SqliteStore {
                 .map_err(map_sql_err)?;
             drop(stmt);
 
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT INTO instances
                  (instance_id, template_id, lifecycle, fence, history_version, checkpoint_seq,
                   compaction_summary, next_frame_seq, next_event_seq, host_truth_baseline,
@@ -3395,6 +3456,9 @@ impl BorrilStore for SqliteStore {
                 ],
             )
             .map_err(map_sql_err)?;
+            if inserted > 0 {
+                start_event_seqs(&tx, &dst_id)?;
+            }
             tx.execute(
                 "UPDATE instances
                  SET (timezone, last_message_at_ms) =
@@ -3636,13 +3700,16 @@ impl BorrilStore for SqliteStore {
                     .map_err(map_sql_err)?;
                 }
                 None => {
-                    tx.execute(
+                    let inserted = tx.execute(
                         "INSERT OR IGNORE INTO instances
                          (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms)
                          VALUES (?1, ?2, 'hibernated', 0, ?3, ?3)",
                         params![id_str, template_id, now_ms as i64],
                     )
                     .map_err(map_sql_err)?;
+                    if inserted > 0 {
+                        start_event_seqs(&tx, &id_str)?;
+                    }
                     tx.execute(
                         "UPDATE instances SET model_override = ?2, updated_at_ms = ?3
                          WHERE instance_id = ?1",
@@ -3670,13 +3737,17 @@ impl BorrilStore for SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO instances
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO instances
                  (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms)
                  VALUES (?1, ?2, 'hibernated', 0, ?3, ?3)",
-                params![id_str, template_id, now_ms as i64],
-            )
-            .map_err(map_sql_err)?;
+                    params![id_str, template_id, now_ms as i64],
+                )
+                .map_err(map_sql_err)?;
+            if inserted > 0 {
+                start_event_seqs(&tx, &id_str)?;
+            }
             tx.execute(
                 "UPDATE instances SET permission_mode = ?2, updated_at_ms = ?3
                  WHERE instance_id = ?1",
@@ -4107,13 +4178,17 @@ impl BorrilStore for SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO instances
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO instances
                  (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms)
                  VALUES (?1, ?2, 'hibernated', 0, ?3, ?3)",
-                params![id_str, template_id, now_ms as i64],
-            )
-            .map_err(map_sql_err)?;
+                    params![id_str, template_id, now_ms as i64],
+                )
+                .map_err(map_sql_err)?;
+            if inserted > 0 {
+                start_event_seqs(&tx, &id_str)?;
+            }
             tx.execute(
                 "UPDATE instances SET timezone = ?2, updated_at_ms = ?3 WHERE instance_id = ?1",
                 params![id_str, timezone, now_ms as i64],
@@ -4623,31 +4698,35 @@ impl BorrilStore for SqliteStore {
                 .unwrap_or(0)
                 .max(seed.checkpoint_seq)
                 + 1;
-            tx.execute(
-                "INSERT INTO instances
+            let inserted = tx
+                .execute(
+                    "INSERT INTO instances
                  (instance_id, template_id, lifecycle, fence, history_version, checkpoint_seq,
                   compaction_summary, next_frame_seq, next_event_seq, host_truth_baseline,
                   core_profile_json, core_profile_baseline_json, thinking_floor_seq,
                   last_active_at_ms, updated_at_ms)
                  VALUES (?1, ?2, 'hibernated', 0, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, ?11)",
-                params![
-                    id_str,
-                    record.template_id,
-                    seed.frame_entries.len() as i64,
-                    seed.checkpoint_seq as i64,
-                    seed.compaction_summary,
-                    next_frame_seq as i64,
-                    serde_json::to_string(&seed.host_truth_baseline)?,
-                    serde_json::to_string(&seed.core_profile)?,
-                    seed.core_profile_baseline
-                        .as_ref()
-                        .map(serde_json::to_string)
-                        .transpose()?,
-                    seed.thinking_floor_seq as i64,
-                    record.created_at_ms as i64
-                ],
-            )
-            .map_err(map_sql_err)?;
+                    params![
+                        id_str,
+                        record.template_id,
+                        seed.frame_entries.len() as i64,
+                        seed.checkpoint_seq as i64,
+                        seed.compaction_summary,
+                        next_frame_seq as i64,
+                        serde_json::to_string(&seed.host_truth_baseline)?,
+                        serde_json::to_string(&seed.core_profile)?,
+                        seed.core_profile_baseline
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?,
+                        seed.thinking_floor_seq as i64,
+                        record.created_at_ms as i64
+                    ],
+                )
+                .map_err(map_sql_err)?;
+            if inserted > 0 {
+                start_event_seqs(&tx, &id_str)?;
+            }
             for entry in &seed.frame_entries {
                 tx.execute(
                     "INSERT INTO frame_entries
