@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import unittest
+from typing import Any
 
 from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 from test_schedules import text_sse
@@ -21,6 +23,7 @@ from borril import (
     Trust,
     tool,
 )
+from borril.agent import TurnStream
 
 
 def tool_use_sse(call_id: str, name: str, args: dict) -> str:
@@ -48,6 +51,25 @@ def tool_use_sse(call_id: str, name: str, args: dict) -> str:
         "event: message_stop\n"
         'data: {"type":"message_stop"}\n\n'
     )
+
+
+class TestCancelScope(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_takes_the_subagents_by_default_like_rust(self) -> None:
+        agent = Agent(model="scripted/x", name="lead", socket="/run/borril.sock")
+        sent: list[dict[str, Any]] = []
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_: Any) -> Any:
+            sent.append(params)
+            return {"status": "cancelling"}
+
+        agent.client._rpc = fake_rpc  # type: ignore[method-assign]
+        await agent.session("alice").cancel()
+        await agent.client.cancel("lead:alice")
+        await agent.session("alice").cancel(scope="turn")
+        self.assertEqual([p["scope"] for p in sent], ["tree", "tree", "turn"])
+        self.assertEqual(
+            inspect.signature(TurnStream.cancel).parameters["scope"].default, "tree"
+        )
 
 
 class TestSubagents(unittest.IsolatedAsyncioTestCase):
@@ -248,7 +270,7 @@ class TestSubagents(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(asked.exception.payload["tool_name"], "deploy")
                     self.assertEqual(deployed, [])
 
-                    await session.cancel()
+                    await session.cancel(scope="turn")
                     child = (await session.subagents())[0]
                     self.assertEqual(child.status, "waiting")
                     self.assertEqual(

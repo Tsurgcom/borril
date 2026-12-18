@@ -112,6 +112,7 @@ One owner with many terminals, the JSON-RPC protocol and live versus durable eve
 
 - [One owner, many terminals](protocol.md#one-owner-many-terminals)
 - [One protocol, thin SDKs](protocol.md#one-protocol-thin-sdks)
+- [SDKs share defaults, except the default port name](protocol.md#sdks-share-defaults-except-the-default-port-name)
 - [Live events are ephemeral; outcomes replay](protocol.md#live-events-are-ephemeral-outcomes-replay)
 
 ## [CLI and terminal](cli.md)

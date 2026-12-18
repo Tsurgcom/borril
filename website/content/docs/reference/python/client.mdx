@@ -214,7 +214,7 @@ Sends a message from one agent instance to another's input port.
 async def BorrilClient.cancel(
     instance_id: str,
     *,
-    scope: str = 'turn',
+    scope: str = 'tree',
 ) -> dict[str, Any]
 ```
 
@@ -225,7 +225,7 @@ Also cancels pending host callbacks for the instance.
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `instance_id` | `str` | required | Instance as `template_id:key`. |
-| `scope` | `str` | `'turn'` | `"turn"` cancels the current turn; `"tree"` also cancels subagents it spawned. |
+| `scope` | `str` | `'tree'` | `"tree"` cancels the current turn and the subagents it spawned; `"turn"` cancels only the current turn. |
 
 **Returns:** The daemon's reply, with `status` set to `"cancelling"` when the session was resident or `"idle"` otherwise.
 

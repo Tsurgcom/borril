@@ -2842,15 +2842,15 @@ class BorrilClient:
             {"instance_id": instance_id, "content": content},
         )
 
-    async def cancel(self, instance_id: str, *, scope: str = "turn") -> dict[str, Any]:
+    async def cancel(self, instance_id: str, *, scope: str = "tree") -> dict[str, Any]:
         """Cancels a session's running turn.
 
         Also cancels pending host callbacks for the instance.
 
         Args:
             instance_id: Instance as `template_id:key`.
-            scope: `"turn"` cancels the current turn; `"tree"` also cancels
-                subagents it spawned.
+            scope: `"tree"` cancels the current turn and the subagents it
+                spawned; `"turn"` cancels only the current turn.
 
         Returns:
             The daemon's reply, with `status` set to `"cancelling"` when the

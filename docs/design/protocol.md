@@ -20,6 +20,16 @@ A coding agent keeps one conversation per user per project, in a database under 
 
 **Code.** [crates/borrild/src/wire.rs](../../crates/borrild/src/wire.rs), [crates/borrild/src/methods.rs](../../crates/borrild/src/methods.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [sdk/python/borril/wire.py](../../sdk/python/borril/wire.py)
 
+## SDKs share defaults, except the default port name
+
+**Decision.** An operation that both SDKs offer behaves the same by default: cancelling a session or a turn stream cancels the turn and the subagents it spawned in Rust and in Python. The one default that differs is the name of an agent's input port: an agent defined in Rust gets `DEFAULT_PORT_ID`, and one defined through the daemon's template upsert, which the Python SDK uses, gets `chat`. Each SDK keeps its own.
+
+**Why.** A team that prototypes in one SDK and ships in the other should not find that stop leaves subagents running in one of them. The port name is different because it is stored: queued inbox messages, turns, armed idle compactions and the CLI's history name their port, and host code routes messages and registers gates by it. Renaming either default would strand what existing databases hold under the old name and break hosts that name the port, for no gain in behaviour, since a port's name changes nothing about how it runs.
+
+**Consequences.** Code that moves an agent between SDKs either names its port explicitly or routes through the SDK's session API, which fills the agent's own port in.
+
+**Code.** [crates/borril-runtime/src/agent_def.rs](../../crates/borril-runtime/src/agent_def.rs), [crates/borril-runtime/src/session.rs](../../crates/borril-runtime/src/session.rs), [sdk/python/borril/agent.py](../../sdk/python/borril/agent.py), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs)
+
 ## Live events are ephemeral; outcomes replay
 
 **Decision.** Tool progress, argument pieces, per-call usage and context, compaction start, end and failure, and provider retries reach wire clients as notifications as well as in-process subscribers. Only turn endings, suspensions, undo and redo, and failed proactive checks are stored in the event log, so only they replay after a reconnect or through `events_since`. Argument pieces and progress may be dropped under back-pressure, with a gap notice for argument pieces; usage, retries and compaction are never dropped. The new notifications go only to clients that negotiate the protocol version that introduced them, so older clients see nothing new.

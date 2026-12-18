@@ -145,8 +145,8 @@ A steer is refused when no turn could read it: no turn is running, the turn is w
 <Tab value="Python">
 
 ```python
-await session.cancel()              # this turn
-await session.cancel(scope="tree")  # this turn and the subagents it started
+await session.cancel()              # this turn and the subagents it started
+await session.cancel(scope="turn")  # this turn only
 ```
 
 </Tab>

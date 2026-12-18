@@ -269,12 +269,12 @@ class TurnStream:
         """
         return await self._client.steer(self._instance_id, content)
 
-    async def cancel(self, *, scope: str = "turn") -> None:
+    async def cancel(self, *, scope: str = "tree") -> None:
         """Cancels this stream's turn.
 
         Args:
-            scope: `"turn"` cancels this turn; `"tree"` also cancels subagents
-                it spawned.
+            scope: `"tree"` cancels this turn and the subagents it spawned;
+                `"turn"` cancels only this turn.
         """
 
         if self._cancelled or self._terminal_seen:
@@ -1208,12 +1208,12 @@ class Session:
             self.template_id, self.key, instructions=instructions
         )
 
-    async def cancel(self, *, scope: str = "turn") -> dict[str, Any]:
+    async def cancel(self, *, scope: str = "tree") -> dict[str, Any]:
         """Cancels the session's running turn, if any.
 
         Args:
-            scope: `"turn"` cancels only the current turn; `"tree"` also
-                cancels subagents it spawned.
+            scope: `"tree"` cancels the current turn and the subagents it
+                spawned; `"turn"` cancels only the current turn.
 
         Returns:
             The daemon's cancel result.

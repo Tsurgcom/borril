@@ -764,14 +764,14 @@ Reject a plan with `resume(interaction_id, ResumeDecision.reject(...))`. The ses
 ### Session.cancel()
 
 ```python
-async def Session.cancel(*, scope: str = 'turn') -> dict[str, Any]
+async def Session.cancel(*, scope: str = 'tree') -> dict[str, Any]
 ```
 
 Cancels the session's running turn, if any.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `scope` | `str` | `'turn'` | `"turn"` cancels only the current turn; `"tree"` also cancels subagents it spawned. |
+| `scope` | `str` | `'tree'` | `"tree"` cancels the current turn and the subagents it spawned; `"turn"` cancels only the current turn. |
 
 **Returns:** The daemon's cancel result.
 
@@ -1606,14 +1606,14 @@ Closes the stream, cancelling the turn if it has not finished.
 ### TurnStream.cancel()
 
 ```python
-async def TurnStream.cancel(*, scope: str = 'turn') -> None
+async def TurnStream.cancel(*, scope: str = 'tree') -> None
 ```
 
 Cancels this stream's turn.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `scope` | `str` | `'turn'` | `"turn"` cancels this turn; `"tree"` also cancels subagents it spawned. |
+| `scope` | `str` | `'tree'` | `"tree"` cancels this turn and the subagents it spawned; `"turn"` cancels only this turn. |
 
 ### TurnStream.steer()
 

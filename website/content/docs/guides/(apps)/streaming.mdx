@@ -257,8 +257,8 @@ To stop a turn:
 <Tab value="Python">
 
 ```python
-await stream.cancel()                 # this turn
-await stream.cancel(scope="tree")     # this turn and the subagents it spawned
+await stream.cancel()                 # this turn and the subagents it spawned
+await stream.cancel(scope="turn")     # this turn only
 await session.cancel()                # the session's running turn, from anywhere
 ```
 
@@ -273,7 +273,7 @@ session.cancel_with_scope(CancelScope::Turn).await;    // the turn only
 </Tab>
 </Tabs>
 
-Python's default scope is `"turn"`; Rust's `Session::cancel` cancels the whole tree. A tool that is running when the turn is cancelled sees its cancellation token fire (Rust) or its task cancelled (Python). The turn's history up to the cancellation stays, so the next message continues from it.
+Both SDKs cancel the whole tree by default. A tool that is running when the turn is cancelled sees its cancellation token fire (Rust) or its task cancelled (Python). The turn's history up to the cancellation stays, so the next message continues from it.
 
 ## Watch a session you didn't start
 
