@@ -65,18 +65,22 @@ pub fn is_secret_path(path: &Path, home: Option<&Path>) -> bool {
     is_secret_path_against(path, home, &defaults)
 }
 
+fn expand_home(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
+    match raw.strip_prefix("~/") {
+        Some(rest) => home.map(|home| home.join(rest)),
+        None => Some(PathBuf::from(raw)),
+    }
+}
+
 /// Whether `path`, an absolute path with links resolved, matches any of `patterns`, with
 /// `~` standing for `home`, which is resolved through links first when it exists.
 pub fn is_secret_path_against(path: &Path, home: Option<&Path>, patterns: &[String]) -> bool {
     let home = home.map(|home| std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()));
     let text = path.to_string_lossy();
     patterns.iter().any(|pattern| {
-        let pattern = match pattern.strip_prefix("~/") {
-            Some(rest) => match home.as_deref() {
-                Some(home) => format!("{}/{rest}", home.display()),
-                None => return false,
-            },
-            None => pattern.clone(),
+        let pattern = match expand_home(pattern, home.as_deref()) {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => return false,
         };
         let folder = pattern.strip_suffix("/**").is_some_and(|folder| {
             borril_kernel::glob_match(folder, &text, true)
@@ -304,8 +308,14 @@ impl AgentConfig {
                     }
                 }
                 "writable_paths" => {
-                    config.writable_paths =
-                        list(key, value)?.into_iter().map(PathBuf::from).collect();
+                    let home = home_dir();
+                    config.writable_paths = list(key, value)?
+                        .into_iter()
+                        .map(|raw| {
+                            expand_home(&raw, home.as_deref())
+                                .unwrap_or_else(|| PathBuf::from(&raw))
+                        })
+                        .collect();
                 }
                 "hooks" => config.hooks = hooks::parse_hooks(value)?,
                 other => {
@@ -463,6 +473,28 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn writable_paths_expand_home_like_secret_paths() {
+        let home = home_dir();
+        let expanded = home.as_ref().map_or_else(
+            || PathBuf::from("~/.cache/pip"),
+            |home| home.join(".cache/pip"),
+        );
+        let config = AgentConfig::from_table(&table(json!({
+            "writable_paths": ["~/.cache/pip", "relative/cache"],
+        })))
+        .unwrap();
+        assert_eq!(
+            config.writable_paths,
+            [expanded, PathBuf::from("relative/cache")]
+        );
+        assert_eq!(expand_home("~/.cache/pip", None), None);
+        assert_eq!(
+            expand_home("~other/cache", Some(Path::new("/home/u"))),
+            Some(PathBuf::from("~other/cache"))
+        );
     }
 
     #[test]
