@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The keychain service Borril's entries are filed under.
@@ -65,7 +66,7 @@ impl StoreKind {
 /// A place secrets can be kept by provider id.
 pub trait KeyStore: Send + Sync {
     /// Whether the store answers at all.
-    fn reachable(&self) -> bool;
+    fn probe(&self) -> Probe;
     /// Returns the key of `provider`, `None` when it has none.
     ///
     /// # Errors
@@ -84,6 +85,29 @@ pub trait KeyStore: Send + Sync {
     ///
     /// Returns why the store could not be written.
     fn delete(&self, provider: &str) -> Result<(), String>;
+}
+
+/// What a keychain probe found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// The keychain answered.
+    Ready,
+    /// There is no keychain to talk to.
+    Absent,
+    /// The keychain did not answer in time, for example because it is locked.
+    TimedOut,
+}
+
+/// What [`Credentials::remove`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Removal {
+    /// Nothing was stored for the provider.
+    Nothing,
+    /// Everything stored for the provider is gone.
+    Removed,
+    /// The file entry is gone but the keychain entry could not be deleted, for the reason
+    /// given.
+    KeychainLeft(String),
 }
 
 /// The OS keychain, reached through the `keyring` crate.
@@ -106,7 +130,7 @@ impl Keychain {
         &self,
         account: &str,
         timeout: Duration,
-        op: impl FnOnce(&keyring::Entry) -> Result<T, keyring::Error> + Send + 'static,
+        op: impl FnOnce(&keyring::Entry, &AtomicBool) -> Result<T, keyring::Error> + Send + 'static,
     ) -> Result<T, KeychainFailure> {
         if !cfg!(any(
             target_os = "linux",
@@ -120,59 +144,87 @@ impl Keychain {
         let service = self.service.clone();
         let account = account.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let worker = Arc::clone(&abandoned);
         std::thread::spawn(move || {
-            let result = keyring::Entry::new(&service, &account).and_then(|entry| op(&entry));
+            let result =
+                keyring::Entry::new(&service, &account).and_then(|entry| op(&entry, &worker));
             let _ = tx.send(result);
         });
         match rx.recv_timeout(timeout) {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(keyring::Error::NoEntry)) => Err(KeychainFailure::Missing),
             Ok(Err(e)) => Err(KeychainFailure::Other(e.to_string())),
-            Err(_) => Err(KeychainFailure::Other(
-                "the keychain did not answer in time".into(),
-            )),
+            Err(_) => {
+                abandoned.store(true, Ordering::SeqCst);
+                Err(KeychainFailure::TimedOut)
+            }
         }
     }
 }
 
 enum KeychainFailure {
     Missing,
+    TimedOut,
     Other(String),
 }
 
+impl KeychainFailure {
+    fn message(self) -> String {
+        match self {
+            Self::Missing => "the OS keychain lost the entry".into(),
+            Self::TimedOut => format!("the OS keychain: {TIMED_OUT}"),
+            Self::Other(e) => format!("the OS keychain: {e}"),
+        }
+    }
+}
+
+const TIMED_OUT: &str =
+    "it did not answer in time; unlock the keychain and retry, or pass --store file";
+
 impl KeyStore for Keychain {
-    fn reachable(&self) -> bool {
-        matches!(
-            self.call(PROBE_ACCOUNT, PROBE_TIMEOUT, |entry| entry.get_password()),
-            Ok(_) | Err(KeychainFailure::Missing)
-        )
+    fn probe(&self) -> Probe {
+        match self.call(PROBE_ACCOUNT, PROBE_TIMEOUT, |entry, _| {
+            entry.get_password()
+        }) {
+            Ok(_) | Err(KeychainFailure::Missing) => Probe::Ready,
+            Err(KeychainFailure::TimedOut) => Probe::TimedOut,
+            Err(KeychainFailure::Other(_)) => Probe::Absent,
+        }
     }
 
     fn get(&self, provider: &str) -> Result<Option<String>, String> {
-        match self.call(provider, KEYCHAIN_TIMEOUT, |entry| entry.get_password()) {
+        match self.call(provider, KEYCHAIN_TIMEOUT, |entry, _| entry.get_password()) {
             Ok(key) => Ok(Some(key)),
             Err(KeychainFailure::Missing) => Ok(None),
-            Err(KeychainFailure::Other(e)) => Err(format!("the OS keychain: {e}")),
+            Err(e) => Err(e.message()),
         }
     }
 
     fn set(&self, provider: &str, key: &str) -> Result<(), String> {
         let key = key.to_string();
-        match self.call(provider, KEYCHAIN_TIMEOUT, move |entry| {
-            entry.set_password(&key)
-        }) {
-            Ok(()) => Ok(()),
-            Err(KeychainFailure::Missing) => Err("the OS keychain lost the entry".into()),
-            Err(KeychainFailure::Other(e)) => Err(format!("the OS keychain: {e}")),
-        }
+        self.call(provider, KEYCHAIN_TIMEOUT, move |entry, abandoned| {
+            if abandoned.load(Ordering::SeqCst) {
+                return Err(keyring::Error::NoEntry);
+            }
+            entry.set_password(&key)?;
+            if abandoned.load(Ordering::SeqCst) {
+                let _ = entry.delete_credential();
+            }
+            Ok(())
+        })
+        .map_err(KeychainFailure::message)
     }
 
     fn delete(&self, provider: &str) -> Result<(), String> {
-        match self.call(provider, KEYCHAIN_TIMEOUT, |entry| {
+        match self.call(provider, KEYCHAIN_TIMEOUT, |entry, abandoned| {
+            if abandoned.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             entry.delete_credential()
         }) {
             Ok(()) | Err(KeychainFailure::Missing) => Ok(()),
-            Err(KeychainFailure::Other(e)) => Err(format!("the OS keychain: {e}")),
+            Err(e) => Err(e.message()),
         }
     }
 }
@@ -326,16 +378,25 @@ impl Credentials {
     /// Returns why an explicitly chosen keychain cannot be used.
     pub fn choose(&self, flag: Option<StoreKind>) -> Result<(StoreKind, Option<String>), String> {
         if let Some(kind) = flag.or(self.forced).or(self.configured) {
-            if kind == StoreKind::Keychain && !self.keychain.reachable() {
-                return Err(
-                    "the OS keychain is not reachable (no Secret Service, or it is locked); \
-                     use --store file"
-                        .into(),
-                );
+            if kind == StoreKind::Keychain {
+                match self.keychain.probe() {
+                    Probe::Ready => {}
+                    Probe::TimedOut => return Err(format!("the OS keychain: {TIMED_OUT}")),
+                    Probe::Absent => {
+                        return Err(
+                            "the OS keychain is not reachable (no Secret Service); use --store file"
+                                .into(),
+                        );
+                    }
+                }
             }
             return Ok((kind, None));
         }
-        if self.keychain.reachable() {
+        let probe = self.keychain.probe();
+        if probe == Probe::TimedOut {
+            return Err(format!("the OS keychain: {TIMED_OUT}"));
+        }
+        if probe == Probe::Ready {
             Ok((
                 StoreKind::Keychain,
                 Some("stored in the OS keychain".into()),
@@ -357,6 +418,19 @@ impl Credentials {
 
     fn write(&self, doc: &Document) -> Result<(), String> {
         write_private(&self.path, doc)
+    }
+
+    fn lock(&self) -> Result<std::fs::File, String> {
+        use borril_plugins::fsutil::{create_private_dir, lock_path, open_lock};
+        let lock = lock_path(&self.path);
+        if let Some(dir) = self.path.parent() {
+            create_private_dir(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        let (file, _) =
+            open_lock(&lock).map_err(|e| format!("cannot open {}: {e}", lock.display()))?;
+        file.lock()
+            .map_err(|e| format!("cannot lock {}: {e}", lock.display()))?;
+        Ok(file)
     }
 
     /// Reads every stored credential: keys marked as in the keychain from the keychain,
@@ -412,6 +486,7 @@ impl Credentials {
         if key.is_empty() {
             return Err("the key is empty".into());
         }
+        let _lock = self.lock()?;
         let mut doc = self.read()?;
         let entry = doc.providers.entry(provider.to_string()).or_default();
         match kind {
@@ -441,6 +516,7 @@ impl Credentials {
         if url.is_empty() {
             return Err("the base URL is empty".into());
         }
+        let _lock = self.lock()?;
         let mut doc = self.read()?;
         doc.providers
             .entry(provider.to_string())
@@ -449,21 +525,25 @@ impl Credentials {
         self.write(&doc)
     }
 
-    /// Removes everything stored for `provider`. Returns whether anything was.
+    /// Removes everything stored for `provider`, from the keychain too when the file says
+    /// the key is there, even with the file store forced.
     ///
     /// # Errors
     ///
-    /// Returns why either store could not be written.
-    pub fn remove(&self, provider: &str) -> Result<bool, String> {
+    /// Returns why the file could not be written.
+    pub fn remove(&self, provider: &str) -> Result<Removal, String> {
+        let _lock = self.lock()?;
         let mut doc = self.read()?;
         let Some(entry) = doc.providers.remove(provider) else {
-            return Ok(false);
+            return Ok(Removal::Nothing);
         };
-        if entry.keychain && self.keychain_allowed() {
-            self.keychain.delete(provider)?;
-        }
         self.write(&doc)?;
-        Ok(true)
+        if entry.keychain
+            && let Err(e) = self.keychain.delete(provider)
+        {
+            return Ok(Removal::KeychainLeft(e));
+        }
+        Ok(Removal::Removed)
     }
 }
 
@@ -512,9 +592,19 @@ fn write_private(path: &Path, doc: &Document) -> Result<(), String> {
 pub struct MemoryKeychain {
     keys: std::sync::Mutex<BTreeMap<String, String>>,
     unreachable: bool,
+    timing_out: bool,
 }
 
 impl MemoryKeychain {
+    /// A keychain whose probe never answers in time, like a locked one.
+    pub fn timing_out() -> Self {
+        Self {
+            unreachable: true,
+            timing_out: true,
+            ..Self::default()
+        }
+    }
+
     /// A keychain that answers no call, like a machine without a Secret Service.
     pub fn unreachable() -> Self {
         Self {
@@ -525,8 +615,12 @@ impl MemoryKeychain {
 }
 
 impl KeyStore for MemoryKeychain {
-    fn reachable(&self) -> bool {
-        !self.unreachable
+    fn probe(&self) -> Probe {
+        match (self.unreachable, self.timing_out) {
+            (_, true) => Probe::TimedOut,
+            (true, _) => Probe::Absent,
+            _ => Probe::Ready,
+        }
     }
 
     fn get(&self, provider: &str) -> Result<Option<String>, String> {
@@ -553,6 +647,9 @@ impl KeyStore for MemoryKeychain {
     }
 
     fn delete(&self, provider: &str) -> Result<(), String> {
+        if self.unreachable {
+            return Err("unreachable".into());
+        }
         self.keys
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -588,6 +685,85 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_keychain_fails_a_write_instead_of_falling_back() {
+        let dir = Dir::new("timeout");
+        let creds = store(&dir, Arc::new(MemoryKeychain::timing_out()), None);
+        let err = creds.choose(None).unwrap_err();
+        assert!(err.contains("unlock the keychain and retry"), "{err}");
+        assert!(err.contains("--store file"), "{err}");
+        assert!(creds.choose(Some(StoreKind::Keychain)).is_err());
+        assert_eq!(
+            creds.choose(Some(StoreKind::File)).unwrap(),
+            (StoreKind::File, None)
+        );
+    }
+
+    #[test]
+    fn removing_under_a_forced_file_store_still_clears_the_keychain() {
+        let dir = Dir::new("forced-remove");
+        let keychain = Arc::new(MemoryKeychain::default());
+        let open = store(&dir, keychain.clone(), None);
+        open.save_key(
+            "anthropic",
+            "sk-ant-keychain-0123456789",
+            StoreKind::Keychain,
+        )
+        .unwrap();
+        let forced = store(&dir, keychain.clone(), Some(StoreKind::File));
+        assert_eq!(forced.remove("anthropic").unwrap(), Removal::Removed);
+        assert_eq!(keychain.get("anthropic").unwrap(), None);
+    }
+
+    #[test]
+    fn removing_reports_a_keychain_entry_it_could_not_delete() {
+        let dir = Dir::new("left-behind");
+        let open = store(&dir, Arc::new(MemoryKeychain::default()), None);
+        open.save_key(
+            "anthropic",
+            "sk-ant-keychain-0123456789",
+            StoreKind::Keychain,
+        )
+        .unwrap();
+        let locked = store(&dir, Arc::new(MemoryKeychain::unreachable()), None);
+        assert!(matches!(
+            locked.remove("anthropic").unwrap(),
+            Removal::KeychainLeft(_)
+        ));
+        assert!(locked.load().unwrap().stored.is_empty());
+    }
+
+    #[test]
+    fn concurrent_saves_keep_every_provider() {
+        let dir = Dir::new("concurrent");
+        let path = dir.0.join("borril").join(FILE_NAME);
+        let threads: Vec<_> = (0..16)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let creds = Credentials::with_keychain(
+                        path,
+                        Some(StoreKind::File),
+                        None,
+                        Arc::new(MemoryKeychain::unreachable()),
+                    );
+                    creds
+                        .save_key(
+                            &format!("p{i}"),
+                            "sk-concurrent-0123456789",
+                            StoreKind::File,
+                        )
+                        .unwrap();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let creds = store(&dir, Arc::new(MemoryKeychain::unreachable()), None);
+        assert_eq!(creds.load().unwrap().stored.len(), 16);
+    }
+
+    #[test]
     fn a_file_key_is_written_owner_only_and_read_back() {
         let dir = Dir::new("file");
         let creds = store(&dir, Arc::new(MemoryKeychain::unreachable()), None);
@@ -613,8 +789,8 @@ mod tests {
             Some("http://127.0.0.1:11434/v1")
         );
         assert_eq!(loaded.stored.len(), 2);
-        assert!(creds.remove("anthropic").unwrap());
-        assert!(!creds.remove("anthropic").unwrap());
+        assert_eq!(creds.remove("anthropic").unwrap(), Removal::Removed);
+        assert_eq!(creds.remove("anthropic").unwrap(), Removal::Nothing);
         assert_eq!(creds.load().unwrap().given.key("anthropic"), None);
     }
 

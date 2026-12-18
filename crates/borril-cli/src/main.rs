@@ -529,6 +529,19 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
     }
 }
 
+fn abstract_bus_warning(address: &str) -> Option<String> {
+    address
+        .split(';')
+        .any(|a| a.starts_with("unix:abstract="))
+        .then(|| {
+            "the D-Bus session bus listens on an abstract socket, which the sandbox cannot hide \
+         with a mount: a sandboxed command with network access can still reach the OS \
+         keychain through it. Run the session bus on a path socket, or turn the sandbox's \
+         network off"
+                .to_string()
+        })
+}
+
 fn missing_credentials(launched: &Launched, model: &str) -> Option<String> {
     let provider = model.split_once('/').map_or("", |(p, _)| p);
     (!launched.env_providers.iter().any(|p| p == provider)).then(|| {
@@ -1869,7 +1882,11 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
         config_path,
         ..DaemonOptions::default()
     };
-    match borril_cli::connect::launch_with_store(catalog_opts)
+    let loaded = store
+        .as_ref()
+        .map(|(_, loaded, _)| loaded.clone())
+        .unwrap_or_default();
+    match borril_cli::connect::launch_with_loaded(catalog_opts, &loaded)
         .await
         .map_err(|e| e.to_string())
     {
@@ -1921,6 +1938,12 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
                 ignored.join(", ")
             ),
         );
+    }
+    if let Some(warning) = env_var("DBUS_SESSION_BUS_ADDRESS")
+        .as_deref()
+        .and_then(abstract_bus_warning)
+    {
+        doctor.check("warn", "session bus", warning);
     }
     let (db, db_source) = match (&args.db, env_chat_db()) {
         (Some(db), _) => (Some(db.clone()), "--db"),
@@ -2333,34 +2356,44 @@ fn drop_provider_keys(command: &Command) {
         }
     }
     drop(present);
-    let exe = if cfg!(target_os = "linux") {
-        PathBuf::from("/proc/self/exe")
-    } else {
-        match std::env::current_exe() {
-            Ok(exe) => exe,
-            Err(e) => {
-                eprintln!("borril: cannot restart without the provider keys: {e}");
-                std::process::exit(i32::from(EXIT_USAGE));
-            }
-        }
-    };
-    let mut args = std::env::args_os();
-    let mut restart = std::process::Command::new(exe);
-    if let Some(arg0) = args.next() {
-        restart.arg0(arg0);
-    }
-    restart.args(args);
     let mut names: Vec<&str> = Vec::new();
     for (var, _) in &vars {
         if std::env::var_os(var).is_some() {
             names.push(var);
         }
-        restart.env_remove(var);
     }
-    restart.env(borril_cli::connect::IGNORED_ENV, names.join(","));
-    let error = restart.exec();
-    eprintln!("borril: cannot restart without the provider keys in the environment: {error}");
-    std::process::exit(i32::from(EXIT_USAGE));
+    let mut errors = Vec::new();
+    for exe in restart_candidates(std::env::current_exe()) {
+        let mut args = std::env::args_os();
+        let mut restart = std::process::Command::new(&exe);
+        if let Some(arg0) = args.next() {
+            restart.arg0(arg0);
+        }
+        restart.args(args);
+        for (var, _) in &vars {
+            restart.env_remove(var);
+        }
+        restart.env(borril_cli::connect::IGNORED_ENV, names.join(","));
+        let error = restart.exec();
+        errors.push(format!("{}: {error}", exe.display()));
+    }
+    eprintln!(
+        "borril: warning: could not restart without the provider keys ({}); {} stay in this \
+         process's environment, though borril still ignores them and keeps them from the \
+         programs it runs",
+        errors.join("; "),
+        names.join(", ")
+    );
+}
+
+fn restart_candidates(current: std::io::Result<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let proc_exe = Path::new("/proc/self/exe");
+    if cfg!(target_os = "linux") && proc_exe.exists() {
+        out.push(proc_exe.to_path_buf());
+    }
+    out.extend(current.ok());
+    out
 }
 
 fn main() -> ExitCode {
@@ -2413,9 +2446,27 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::chat_db;
+    use super::{abstract_bus_warning, chat_db, restart_candidates};
     use serde_json::json;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_restart_falls_back_to_the_current_exe_and_never_requires_one() {
+        let current = PathBuf::from("/usr/local/bin/borril");
+        let found = restart_candidates(Ok(current.clone()));
+        assert_eq!(found.last(), Some(&current));
+        let none = restart_candidates(Err(std::io::Error::other("gone")));
+        assert!(!none.contains(&current));
+    }
+
+    #[test]
+    fn an_abstract_session_bus_is_flagged() {
+        assert!(abstract_bus_warning("unix:abstract=/tmp/dbus-x,guid=1").is_some());
+        assert!(abstract_bus_warning("unix:path=/run/user/1000/bus").is_none());
+        assert!(
+            abstract_bus_warning("unix:path=/run/user/1000/bus;unix:abstract=/tmp/x").is_some()
+        );
+    }
 
     fn from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let pairs: Vec<(String, String)> = pairs

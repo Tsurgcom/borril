@@ -1,7 +1,7 @@
 //! Setting up model providers: `borril connect`, the first-run prompt, `/connect`, and the
 //! provider keys the CLI finds in its environment and refuses to use.
 
-use crate::credentials::{Credentials, Loaded, StoreKind};
+use crate::credentials::{Credentials, Loaded, Removal, StoreKind};
 use borril_providers::{ModelCatalog, ModelProvider, ProviderInfo, build_provider};
 use borril_runtime::BorrilRuntime;
 use borrild::{GivenCredentials, ProviderCredentials};
@@ -76,29 +76,40 @@ pub fn read_secret(prompt: &str) -> std::io::Result<String> {
 }
 
 fn read_masked() -> std::io::Result<String> {
-    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+    use crossterm::event::{Event, KeyEventKind, read};
     let mut text = String::new();
     loop {
         match read()? {
-            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
-                KeyCode::Enter => return Ok(text),
-                KeyCode::Esc => return Err(std::io::ErrorKind::Interrupted.into()),
-                KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    return Err(std::io::ErrorKind::Interrupted.into());
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if let Some(done) = masked_key(&mut text, key) {
+                    return done.map(|()| text);
                 }
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    text.clear();
-                }
-                KeyCode::Backspace => {
-                    text.pop();
-                }
-                KeyCode::Char(c) => text.push(c),
-                _ => {}
-            },
+            }
             Event::Paste(pasted) => text.push_str(pasted.trim_end_matches(['\r', '\n'])),
             _ => {}
         }
     }
+}
+
+fn masked_key(text: &mut String, key: crossterm::event::KeyEvent) -> Option<std::io::Result<()>> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let chord = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+    match key.code {
+        KeyCode::Enter => return Some(Ok(())),
+        KeyCode::Esc => return Some(Err(std::io::ErrorKind::Interrupted.into())),
+        KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            return Some(Err(std::io::ErrorKind::Interrupted.into()));
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        KeyCode::Char(c) if !chord => text.push(c),
+        _ => {}
+    }
+    None
 }
 
 fn read_plain_line() -> std::io::Result<String> {
@@ -345,8 +356,18 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<String, (String, u8)> {
     }
     if let Some(provider) = &args.remove {
         return match creds.remove(provider).map_err(failed)? {
-            true => Ok(format!("removed the credentials of {provider}")),
-            false => Ok(format!("nothing was stored for {provider}")),
+            Removal::Removed => Ok(format!("removed the credentials of {provider}")),
+            Removal::Nothing => Ok(format!("nothing was stored for {provider}")),
+            Removal::KeychainLeft(e) => Err((
+                format!(
+                    "removed {provider} from the credential file, but its key was left behind \
+                     in the OS keychain ({e}); delete the \"{}\" entry of service \"{}\" by hand \
+                     or retry once the keychain is unlocked",
+                    provider,
+                    crate::credentials::SERVICE
+                ),
+                1,
+            )),
         };
     }
     let provider = args.provider.as_deref().unwrap_or_default();
@@ -382,23 +403,22 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<String, (String, u8)> {
 
 /// Describes the store in use, for `--list` and `doctor`.
 pub fn store_in_use(creds: &Credentials, loaded: &Loaded) -> String {
-    if loaded
+    let in_keychain = loaded
         .stored
         .iter()
-        .any(|s| s.key_in == Some(StoreKind::Keychain))
-    {
-        return "keychain".into();
-    }
-    if loaded
+        .any(|s| s.key_in == Some(StoreKind::Keychain));
+    let in_file = loaded
         .stored
         .iter()
-        .any(|s| s.key_in == Some(StoreKind::File))
-    {
-        return "file".into();
-    }
-    match creds.choose(None) {
-        Ok((kind, _)) => kind.as_str().into(),
-        Err(e) => format!("unavailable: {e}"),
+        .any(|s| s.key_in == Some(StoreKind::File));
+    match (in_keychain, in_file) {
+        (true, true) => "mixed (keychain and file)".into(),
+        (true, false) => "keychain".into(),
+        (false, true) => "file".into(),
+        (false, false) => match creds.choose(None) {
+            Ok((kind, _)) => kind.as_str().into(),
+            Err(e) => format!("unavailable: {e}"),
+        },
     }
 }
 
@@ -427,9 +447,22 @@ fn list(catalog: &ModelCatalog, creds: &Credentials, loaded: &Loaded) -> String 
 ///
 /// Returns why the store could not be read or the runtime could not start.
 pub async fn launch_with_store(
-    mut opts: borrild::launch::DaemonOptions,
+    opts: borrild::launch::DaemonOptions,
 ) -> Result<borrild::launch::Launched, Box<dyn std::error::Error>> {
     let loaded = tokio::task::spawn_blocking(load_for_runtime).await??;
+    launch_with_loaded(opts, &loaded).await
+}
+
+/// Launches the daemon with credentials the caller already loaded, sealed and masked the
+/// same way as [`launch_with_store`], so the keychain is asked only once.
+///
+/// # Errors
+///
+/// Returns why the daemon could not start.
+pub async fn launch_with_loaded(
+    mut opts: borrild::launch::DaemonOptions,
+    loaded: &Loaded,
+) -> Result<borrild::launch::Launched, Box<dyn std::error::Error>> {
     opts.config.credentials = ProviderCredentials::Given(loaded.given.clone());
     if let Some(file) = crate::credentials::file_path(|n| std::env::var(n).ok()) {
         opts.builtin_plugins.coding_sealed_paths.push(file);
@@ -440,4 +473,52 @@ pub async fn launch_with_store(
     let launched = borrild::launch::launch(opts).await?;
     guard_keys(&launched.runtime, &loaded.given);
     Ok(launched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn the_masked_input_ignores_chords_other_than_its_own() {
+        let mut text = String::new();
+        let key = |code, mods| KeyEvent::new(code, mods);
+        assert!(masked_key(&mut text, key(KeyCode::Char('s'), KeyModifiers::NONE)).is_none());
+        assert!(masked_key(&mut text, key(KeyCode::Char('K'), KeyModifiers::SHIFT)).is_none());
+        for chord in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            assert!(masked_key(&mut text, key(KeyCode::Char('v'), chord)).is_none());
+        }
+        assert_eq!(text, "sK");
+        masked_key(&mut text, key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(text, "");
+        assert!(matches!(
+            masked_key(&mut text, key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            masked_key(&mut text, key(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn the_store_in_use_says_mixed_when_keys_live_in_both() {
+        let creds = Credentials::with_keychain(
+            std::env::temp_dir().join("borril-unused-credentials.toml"),
+            None,
+            None,
+            std::sync::Arc::new(crate::credentials::MemoryKeychain::default()),
+        );
+        let entry = |provider: &str, kind| crate::credentials::Stored {
+            provider: provider.into(),
+            key_in: Some(kind),
+            base_url: None,
+        };
+        let mut loaded = Loaded::default();
+        loaded.stored.push(entry("anthropic", StoreKind::Keychain));
+        assert_eq!(store_in_use(&creds, &loaded), "keychain");
+        loaded.stored.push(entry("openai", StoreKind::File));
+        assert!(store_in_use(&creds, &loaded).starts_with("mixed"));
+    }
 }
