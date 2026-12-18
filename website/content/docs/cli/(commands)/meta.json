@@ -1,5 +1,5 @@
 {
   "title": "Commands",
   "icon": "Terminal",
-  "pages": ["chat", "run-and-repl", "coding-agent", "agents", "doctor"]
+  "pages": ["chat", "run-and-repl", "coding-agent", "agents", "connect", "doctor"]
 }

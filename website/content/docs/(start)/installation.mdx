@@ -89,13 +89,20 @@ The image runs `borrild` in the production profile and serves a Unix socket at `
 
 ## Set an API key
 
-Borril reads provider credentials from the environment. Set the key for the provider your agent's model uses:
+The `borril` command reads provider keys only from its own credential store, never from environment variables. Store the key for the provider your model uses; `borril connect` reads it from standard input without echoing it:
+
+```sh
+borril connect anthropic
+```
+
+The key goes into your OS keychain, or into a private file in Borril's data folder when no keychain answers. See [borril connect](/docs/cli/connect).
+
+`borrild` and the Python SDK, when you run an agent through them directly, read provider credentials from the environment. Each provider has its own variable, such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY`:
 
 ```sh
 export ANTHROPIC_API_KEY=sk-ant-...
 ```
-
-Each provider has its own variable, such as `OPENAI_API_KEY`, `GEMINI_API_KEY` or `OPENROUTER_API_KEY`. `borril doctor` lists every provider and the variables it reads. [Models and providers](/docs/guides/models-and-providers) covers local servers and custom catalogs.
+ [Models and providers](/docs/guides/models-and-providers) covers local servers and custom catalogs.
 
 ## Check your setup
 
@@ -115,9 +122,11 @@ borril 0.3.0 (protocol 0.15)
   sandbox    bwrap at /usr/bin/bwrap
   ...
 
+keystore  keychain  ~/.local/share/borril/credentials.toml
+
 providers
-  anthropic   ready  ANTHROPIC_API_KEY=set ANTHROPIC_BASE_URL=unset
-  openai      off    OPENAI_API_KEY=unset OPENAI_BASE_URL=unset
+  anthropic   ready  key in keychain
+  openai      off
   ...
 ```
 

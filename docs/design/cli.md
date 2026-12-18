@@ -44,9 +44,19 @@ Markdown uses pulldown-cmark and highlighting uses syntect with its pure-Rust re
 
 **Code.** [crates/borril-cli/src/ui.rs](../../crates/borril-cli/src/ui.rs), [crates/borril-cli/src/screen.rs](../../crates/borril-cli/src/screen.rs), [crates/borril-cli/src/transcript.rs](../../crates/borril-cli/src/transcript.rs)
 
+## Providers are connected from the terminal, not exported
+
+**Decision.** The CLI sets up model providers itself. `borril connect PROVIDER` stores a key read from stdin, `--list` names what is stored without values and `--remove` forgets a provider; `/connect` in the chat opens the same provider picker and masked key prompt, registers the provider on the running runtime and switches to one of its models when the current model's provider has no credentials. When the model's provider has none at start in a terminal, the same flow runs before the agent opens; a run that is not interactive fails with status 2 and names `borril connect`. A key is never an argument of `/connect` and a line that tries one is neither run nor kept in the input history. An attached terminal refuses `/connect`, because the runtime and its providers live in the other process. Where keys are kept and why the environment is ignored is in [secrets-and-sandbox.md](secrets-and-sandbox.md).
+
+**Why.** Every comparable harness lets a person paste a key once and go, and exiting with an error that asks them to export a variable put the key exactly where a command could read it. Reusing one flow for the first run, `/connect` and the import of an exported key keeps the behaviour and the protections the same on every path. Sending a key over the attach socket would hand it to a process the person did not start this session from.
+
+**Consequences.** The catalog has no default model per provider, so switching takes the coding agent's default when it belongs to the provider and otherwise the provider's first catalog model; a provider whose catalog entry lists no models, such as a local server, asks for `/model`. A model chosen on the first run lasts for that run only.
+
+**Code.** [crates/borril-cli/src/connect.rs](../../crates/borril-cli/src/connect.rs), [crates/borril-cli/src/ui.rs](../../crates/borril-cli/src/ui.rs), [crates/borril-cli/src/main.rs](../../crates/borril-cli/src/main.rs)
+
 ## `borril chat` is the personal preset with no file
 
-**Decision.** `borril chat` runs `AgentDef::personal` in the native binary with no Python and no agent file. It keeps each user's conversation in a fixed per-user database under Borril's data directory, with the directory created private to the user. The model is `--model`, else `BORRIL_MODEL`, else the Anthropic default, and the command stops before the first turn when no credentials for that model's provider are in the environment. With `-m`, piped input, or `--approve`/`--reject` it runs one turn and exits like `borril run`.
+**Decision.** `borril chat` runs `AgentDef::personal` in the native binary with no Python and no agent file. It keeps each user's conversation in a fixed per-user database under Borril's data directory, with the directory created private to the user. The model is `--model`, else `BORRIL_MODEL`, else the Anthropic default, and in a terminal it asks for that provider's credentials when none are stored, while a one-turn run stops before its first turn. With `-m`, piped input, or `--approve`/`--reject` it runs one turn and exits like `borril run`.
 
 **Why.** A personal agent is useful only if it remembers, so the database lives in a fixed per-user place rather than the working directory, and opening the login name's agent by default means every `borril chat` continues the same conversation. Failing early on missing credentials gives an actionable message instead of a provider error mid-turn.
 

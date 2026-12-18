@@ -214,10 +214,23 @@ _RUNTIME_DIR = tempfile.TemporaryDirectory()
 os.chmod(_RUNTIME_DIR.name, 0o700)
 
 
+def seed_key(data_dir: Path, provider: str, key: str) -> Path:
+    """Writes Borril's credentials file in `data_dir` with one provider key."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(data_dir, 0o700)
+    path = data_dir / "credentials.toml"
+    path.write_text(f'[providers.{provider}]\nkey = "{key}"\n')
+    os.chmod(path, 0o600)
+    return path
+
+
 def _env() -> dict[str, str]:
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
     env["XDG_RUNTIME_DIR"] = _RUNTIME_DIR.name
     env["XDG_CONFIG_HOME"] = str(Path(_RUNTIME_DIR.name) / "config")
+    env["XDG_DATA_HOME"] = str(Path(_RUNTIME_DIR.name) / "data")
+    env["BORRIL_CREDENTIAL_STORE"] = "file"
+    env.pop("BORRIL_HOME", None)
     env.pop("BORRIL_CONFIG", None)
     env["BORRILD_BIN"] = str(BORRILD_BIN)
     env["BORRIL_PYTHON"] = sys.executable
@@ -1012,7 +1025,8 @@ class TestNativeRun(unittest.IsolatedAsyncioTestCase):
                 )
                 env = _env()
                 env["BORRIL_PYTHON"] = "/nonexistent/python"
-                env["ANTHROPIC_API_KEY"] = "sk-mock"
+                env["BORRIL_HOME"] = str(Path(tmp) / "home")
+                seed_key(Path(tmp) / "home", "anthropic", "sk-mock")
                 env["ANTHROPIC_BASE_URL"] = mock.base_url
                 proc = await asyncio.to_thread(
                     subprocess.run,
@@ -1036,9 +1050,12 @@ def _chat_env(home: str, base_url: str | None) -> dict[str, str]:
     env["BORRIL_HOME"] = home
     for name in ("BORRIL_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"):
         env.pop(name, None)
+    credentials = Path(home) / "credentials.toml"
     if base_url is not None:
-        env["ANTHROPIC_API_KEY"] = "sk-mock"
+        seed_key(Path(home), "anthropic", "sk-mock")
         env["ANTHROPIC_BASE_URL"] = base_url
+    elif credentials.exists():
+        credentials.unlink()
     return env
 
 
@@ -1087,7 +1104,7 @@ class TestChat(unittest.IsolatedAsyncioTestCase):
     async def test_chat_without_credentials_says_what_to_set(self) -> None:
         result = await self.chat("-m", "hi", base_url=None)
         self.assertEqual(result.returncode, 2)
-        self.assertIn("ANTHROPIC_API_KEY", result.stderr)
+        self.assertIn("borril connect anthropic", result.stderr)
         self.assertEqual(self.mock.seen_bodies, [])
 
     async def test_chat_opens_the_terminal_interface(self) -> None:
@@ -1410,3 +1427,139 @@ class TestHandover(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(CLI_BIN is None, "build the native CLI: cargo build --bin borril")
+class TestConnect(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.home = Path(self.dir.name) / "home"
+        self.project = Path(self.dir.name) / "project"
+        self.project.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        self.mock = MockSseServer(
+            [
+                tool_use(
+                    "b1",
+                    "bash",
+                    {
+                        "command": 'echo "k=${ANTHROPIC_API_KEY:-none}"; '
+                        "echo parent=$(tr '\\0' '\\n' < /proc/$PPID/environ "
+                        "| grep -c '^ANTHROPIC_API_KEY=')"
+                    },
+                ),
+                text_reply("Done."),
+                text_reply("Hi."),
+            ]
+        )
+        await self.mock.start()
+
+    async def asyncTearDown(self) -> None:
+        await self.mock.stop()
+        self.dir.cleanup()
+
+    def env(self, **extra: str) -> dict[str, str]:
+        env = _env()
+        env["BORRIL_HOME"] = str(self.home)
+        env["BORRIL_PYTHON"] = "/nonexistent/python"
+        env["ANTHROPIC_BASE_URL"] = self.mock.base_url
+        env["NO_COLOR"] = "1"
+        env.update(extra)
+        return env
+
+    def borril(
+        self, *argv: str, stdin: str | None = None, **extra: str
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(CLI_BIN), *argv],
+            env=self.env(**extra),
+            input=stdin,
+            stdin=None if stdin is not None else subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=str(self.project),
+        )
+
+    def test_connect_reads_the_key_from_stdin_and_never_prints_it(self) -> None:
+        key = "sk-ant-connect-test-0123456789"
+        stored = self.borril("connect", "anthropic", stdin=key + "\n")
+        self.assertEqual(stored.returncode, 0, stored.stderr)
+        self.assertNotIn(key, stored.stdout + stored.stderr)
+        credentials = self.home / "credentials.toml"
+        self.assertEqual(credentials.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.home.stat().st_mode & 0o777, 0o700)
+        self.assertIn(key, credentials.read_text())
+        listed = self.borril("connect", "--list")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("anthropic      key in file", listed.stdout)
+        self.assertIn("openai         no key", listed.stdout)
+        self.assertNotIn(key, listed.stdout)
+        empty = self.borril("connect", "openai", stdin="")
+        self.assertEqual(empty.returncode, 2)
+        removed = self.borril("connect", "--remove", "anthropic")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertNotIn(key, credentials.read_text())
+        credentials.write_text(f'[providers.anthropic]\nkey = "{key}"\n')
+        os.chmod(credentials, 0o644)
+        loose = self.borril("connect", "--list")
+        self.assertEqual(loose.returncode, 1)
+        self.assertIn("refusing to read", loose.stderr)
+
+    def test_without_stored_credentials_runs_fail_and_name_connect(self) -> None:
+        result = self.borril(
+            "agent", "-m", "hi", "--json", ANTHROPIC_API_KEY="sk-ant-env-0123456789"
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("ignoring ANTHROPIC_API_KEY", result.stderr)
+        self.assertIn("borril connect anthropic", result.stderr)
+        self.assertNotIn("sk-ant-env", result.stdout + result.stderr)
+        self.assertEqual(self.mock.seen_bodies, [])
+
+    async def test_bash_never_sees_a_provider_key_from_the_environment(self) -> None:
+        seed_key(self.home, "anthropic", "sk-mock")
+        result = await asyncio.to_thread(
+            self.borril,
+            "agent",
+            "-m",
+            "run it",
+            "--json",
+            "--mode",
+            "allow-all",
+            "--no-sandbox",
+            ANTHROPIC_API_KEY="sk-ant-env-0123456789",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("ignoring ANTHROPIC_API_KEY", result.stderr)
+        sent = json.dumps(self.mock.seen_bodies[1])
+        self.assertIn("k=none", sent)
+        self.assertIn("parent=0", sent)
+        self.assertNotIn("sk-ant-env", sent)
+
+    async def test_first_run_and_slash_connect_ask_for_a_masked_key(self) -> None:
+        self.mock._responses = [text_reply("Hi."), text_reply("Again.")]
+        term = Pty([str(CLI_BIN), "chat"], self.env(), str(self.project))
+        await term.expect("needs credentials for anthropic")
+        await term.expect("Provider [1, anthropic]:")
+        term.send("\r")
+        await term.expect("API key for anthropic")
+        term.send("sk-mock-first-run-0123456789\r")
+        await term.expect("(login name)")
+        term.send("hello\r")
+        await term.idle("Hi.")
+        term.send("/connect sk-typed-in-the-line-0123456789\r")
+        await term.expect("takes no arguments")
+        term.send("/connect\r")
+        await term.expect("Provider [1, anthropic]:", after="/connect\r")
+        term.send("openai\r")
+        await term.expect("API key for openai")
+        term.send("sk-proj-pty-0123456789abcdef\r")
+        await term.expect("connected openai")
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+        text = term.text()
+        self.assertNotIn("sk-mock-first-run", text)
+        self.assertNotIn("sk-proj-pty", text)
+        stored = (self.home / "credentials.toml").read_text()
+        self.assertIn("sk-proj-pty-0123456789abcdef", stored)
+        self.assertNotIn("sk-typed-in-the-line", stored)

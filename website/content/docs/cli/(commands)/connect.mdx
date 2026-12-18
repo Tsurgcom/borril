@@ -1,0 +1,68 @@
+---
+title: borril connect
+description: Store, list and remove model provider API keys for the borril command, in the OS keychain or a private file.
+---
+
+`borril connect` stores the API key of a model provider for the `borril` command. The CLI reads provider keys only from this credential store, never from environment variables such as `ANTHROPIC_API_KEY`.
+
+```sh
+borril connect anthropic
+```
+
+The key is read from standard input as one line. In a terminal it is not echoed. It is never taken as an argument, so it does not end up in your shell history or the process list. You can also pipe it:
+
+```sh
+pass show anthropic | borril connect anthropic
+```
+
+## Where keys are stored
+
+Borril stores keys in the OS keychain when one answers: the macOS Keychain, the Windows Credential Manager, or the Secret Service on Linux. Otherwise it writes `credentials.toml` in Borril's data folder (`$BORRIL_HOME`, else `$XDG_DATA_HOME/borril`, else `~/.local/share/borril`). The file is readable only by you (mode 0600) in a folder only you can open (mode 0700).
+
+To choose the store yourself:
+
+| Setting | Values |
+| --- | --- |
+| `--store` | `keychain` or `file`, for this command. |
+| `[credentials] store` in the [config file](/docs/cli/configuration) | `"keychain"` or `"file"`. |
+| `BORRIL_CREDENTIAL_STORE` | `keychain` or `file`. Forces the store and wins over the config file. |
+
+## Options
+
+| Option | Description |
+| --- | --- |
+| `PROVIDER` | The provider id from the [model catalog](/docs/reference/model-catalog), such as `anthropic`, `openai` or `openrouter`. |
+| `--list` | List the providers, whether each has a key and in which store. Values are never shown. |
+| `--remove PROVIDER` | Delete the stored key or base URL of a provider. |
+| `--base-url URL` | Store the base URL of a local provider in place of a key. `ollama`, `llama_cpp` and `vllm` take a base URL. |
+| `--store keychain\|file` | Where to store the key. |
+
+```sh
+borril connect ollama --base-url http://localhost:11434
+borril connect --list
+borril connect --remove openai
+```
+
+## In the terminal
+
+In `borril agent`, `borril chat` and `borril repl`, `/connect` opens a provider picker and asks for the key without showing it. Borril stores the key, registers the provider for the running session and, if the current model has no credentials, switches to one of the provider's models. `/connect` takes no key as an argument. In a terminal attached to another process it refuses; run it in the process that owns the conversation.
+
+On first run, when the model's provider has no stored credentials and borril runs in a terminal, it asks for the provider and key before it starts. Runs that are not interactive (`borril run`, `-m`, `--json`, `--jsonl`, or no terminal) stop with status 2 and name the command to run:
+
+```text
+borril: no credentials for the "anthropic" provider of anthropic/claude-sonnet-5-5: run `borril connect anthropic` to store its API key, or choose another model with --model or BORRIL_MODEL. borril reads provider keys only from its credential store, never from the environment; `borril connect --list` shows what is stored
+```
+
+## Keys in the environment
+
+If a provider key variable such as `ANTHROPIC_API_KEY` is set, borril ignores it. In an interactive terminal it offers once to import the key into the credential store. Otherwise it prints a warning:
+
+```text
+borril: ignoring ANTHROPIC_API_KEY: borril reads provider keys only from its credential store. Run `borril connect anthropic` to store it, then unset ANTHROPIC_API_KEY: ...
+```
+
+Unset the variable once the key is stored. Any program you start from that shell, including a command the agent runs, can read its environment. Base URL variables such as `ANTHROPIC_BASE_URL` are still read.
+
+The CLI keeps keys out of every environment: it removes provider key variables from its own environment at start, and the credentials file and keychain are closed to all tool calls, even approved ones. The bubblewrap sandbox also hides the D-Bus session bus that the keychain is reached through. [borril doctor](/docs/cli/doctor) shows the store in use, which providers have keys, and any key variable it ignored.
+
+This applies only to the `borril` command. `borrild`, the Python SDK and Rust embedders still read provider keys from the environment. See [Models and providers](/docs/guides/models-and-providers).

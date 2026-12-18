@@ -85,6 +85,7 @@ commands:
 | `/exit`, `/quit` | Leave. |
 | `/status` | Print the model, context use, prompt cache time left, tokens and the cost of the turn and the conversation. |
 | `/model [model [effort]]` | Without arguments, show the current model and those you can switch to. With a `provider/model`, switch this conversation to it. `/model default` goes back to the agent's own. |
+| `/connect` | Pick a provider and type its API key, which is not shown. Borril stores the key, registers the provider for this session and, if the current model has no credentials, switches to one of the provider's models. It never takes the key as an argument and refuses in a terminal attached to another process. See [borril connect](/docs/cli/connect). |
 | `/effort LEVEL` | Switch the reasoning effort of the current model. |
 | `/reasoning` | Show or hide the model's reasoning. |
 | `/compact [instructions]` | Summarize older history now, optionally guided by your instructions. |

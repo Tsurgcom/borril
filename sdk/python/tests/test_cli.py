@@ -15,7 +15,7 @@ from typing import Optional
 from unittest import mock
 
 from test_borril_uds_e2e import BORRILD_BIN
-from test_native_cli import CLI_BIN
+from test_native_cli import CLI_BIN, seed_key
 from test_terminal_and_repl import _anthropic_text, _anthropic_tool_use, _ThreadedMock
 
 from borril import Agent
@@ -49,6 +49,11 @@ AGENT_FILE = textwrap.dedent(
 )
 
 
+_NO_KEYS = tempfile.TemporaryDirectory()
+_KEYS = tempfile.TemporaryDirectory()
+seed_key(Path(_KEYS.name) / "borril", "anthropic", FAKE_KEY)
+
+
 def _env(**extra: str) -> dict[str, str]:
     env = {
         k: v
@@ -57,6 +62,9 @@ def _env(**extra: str) -> dict[str, str]:
         and k not in ("BORRIL_DB", "BORRILD_BIN", "BORRIL_MODEL", "BORRIL_CONFIG")
     }
     env["XDG_CONFIG_HOME"] = str(Path(tempfile.gettempdir()) / "borril-test-no-config")
+    env["XDG_DATA_HOME"] = _NO_KEYS.name
+    env["BORRIL_CREDENTIAL_STORE"] = "file"
+    env.pop("BORRIL_HOME", None)
     env["BORRILD_BIN"] = str(BORRILD_BIN)
     env["BORRIL_PYTHON"] = sys.executable
     env["NO_COLOR"] = "1"
@@ -147,18 +155,25 @@ class TestCommandLine(unittest.TestCase):
 @_NEEDS_CLI
 class TestDoctor(unittest.TestCase):
     def test_text_output_shows_configuration_without_secrets(self) -> None:
-        result = _borril("doctor", env=_env(ANTHROPIC_API_KEY=FAKE_KEY))
+        result = _borril(
+            "doctor", env=_env(XDG_DATA_HOME=_KEYS.name, ANTHROPIC_API_KEY=FAKE_KEY)
+        )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn(FAKE_KEY, result.stdout + result.stderr)
-        self.assertIn("ANTHROPIC_API_KEY=set", result.stdout)
-        self.assertIn("OPENAI_API_KEY=unset", result.stdout)
+        self.assertIn("key in file ANTHROPIC_API_KEY=ignored", result.stdout)
+        self.assertIn("keystore  file", result.stdout)
+        self.assertIn("warn  environment: ANTHROPIC_API_KEY", result.stdout)
         self.assertIn("borril SDK protocol 0.15", result.stdout)
 
     def test_json_shape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = str(Path(tmp) / "agent.db")
             result = _borril(
-                "doctor", "--json", "--db", db, env=_env(ANTHROPIC_API_KEY=FAKE_KEY)
+                "doctor",
+                "--json",
+                "--db",
+                db,
+                env=_env(XDG_DATA_HOME=_KEYS.name, ANTHROPIC_API_KEY=FAKE_KEY),
             )
             self.assertFalse(Path(db).exists())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -176,6 +191,7 @@ class TestDoctor(unittest.TestCase):
                 "agent_bash",
                 "agent",
                 "profile",
+                "keystore",
                 "checks",
                 "ok",
             },
@@ -198,6 +214,11 @@ class TestDoctor(unittest.TestCase):
         self.assertEqual(
             providers["anthropic"]["api_key_env"], {"ANTHROPIC_API_KEY": True}
         )
+        self.assertEqual(providers["anthropic"]["stored"], "file")
+        self.assertIsNone(providers["openai"]["stored"])
+        self.assertEqual(report["keystore"]["store"], "file")
+        self.assertEqual(report["keystore"]["providers"], ["anthropic"])
+        self.assertEqual(report["keystore"]["env_ignored"], ["ANTHROPIC_API_KEY"])
         self.assertFalse(providers["openai"]["registered"])
         self.assertEqual(providers["openai"]["api_key_env"], {"OPENAI_API_KEY": False})
         for check in report["checks"]:
@@ -210,6 +231,7 @@ class TestDoctor(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = str(Path(tmp) / f"{FAKE_KEY}.db")
             env = _env(
+                XDG_DATA_HOME=_KEYS.name,
                 ANTHROPIC_API_KEY=FAKE_KEY,
                 ANSIBLE_HOST_KEY_CHECKING="false",
                 GIT_AUTHOR_NAME="borrild",
@@ -232,7 +254,11 @@ class TestDoctor(unittest.TestCase):
                 'rules = ["bash(git *)"]\n'
             )
             db = str(Path(tmp) / "agent.db")
-            env = _env(ANTHROPIC_API_KEY=FAKE_KEY, XDG_CONFIG_HOME=tmp)
+            env = _env(
+                XDG_DATA_HOME=_KEYS.name,
+                ANTHROPIC_API_KEY=FAKE_KEY,
+                XDG_CONFIG_HOME=tmp,
+            )
             result = _borril("doctor", "--json", "--db", db, env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         profile = json.loads(result.stdout)["profile"]
