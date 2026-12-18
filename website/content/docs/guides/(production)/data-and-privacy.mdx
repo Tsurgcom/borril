@@ -119,12 +119,12 @@ Delete everything an agent has stored, for every user, with its name. This canno
 <Tabs items={['Python', 'Rust', 'CLI']}>
 <Tab value="Python">
 ```python
-deleted = await agent.delete()
+result = await agent.delete()
 ```
 </Tab>
 <Tab value="Rust">
 ```rust
-let deleted = runtime.delete_agent("support").await?;
+let result = runtime.delete_agent("support").await?;
 ```
 </Tab>
 <Tab value="CLI">
@@ -134,7 +134,11 @@ borril agents delete support.py --all-users
 </Tab>
 </Tabs>
 
-Each of the agent's sessions is deleted as above, with its subagents, even when no host registers the agent any more. It returns one report per session that had data, ordered by instance ID. Running turns end without a result, and new messages to the agent are refused until the deletion returns. Subagents that another agent's session spawned from this agent are deleted too; that session keeps its own history and stays usable. Other agents' sessions are kept. The agent's definition is your code and is not touched: it stays registered, and its next conversation starts empty.
+Each of the agent's sessions is deleted as above, with its subagents, even when no host registers the agent any more. It returns one report per session that had data, ordered by instance ID, in `deleted`. Running turns end without a result, and new messages to the agent are refused until the deletion returns. Subagents that another agent's session spawned from this agent are deleted too; that session keeps its own history and stays usable. Other agents' sessions are kept. The agent's definition is your code and is not touched: it stays registered, and its next conversation starts empty.
+
+<Callout type="warn">
+An agent's name can be the start of another's, such as `support` and `support:vip`. Data stored under `support:vip:ada` without a session row, such as only a queued message or a trace, may then belong to either agent. Borril leaves such data alone and lists it in `skipped_ambiguous` rather than risk deleting another agent's users. `delete_user` follows the same rule. Avoid colons in agent names to rule this out.
+</Callout>
 
 ## Prune old records
 

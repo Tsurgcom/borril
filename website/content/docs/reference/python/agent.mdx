@@ -367,14 +367,14 @@ Use it when a user asks for their data to be erased. It deletes the session with
 ### Agent.delete()
 
 ```python
-async def Agent.delete() -> list[dict[str, Any]]
+async def Agent.delete() -> dict[str, Any]
 ```
 
 Deletes everything stored for this agent, for every user.
 
 This is destructive and cannot be undone. It deletes every session of this agent, whatever its key, with their subagents, history, queued messages, approvals, schedules, vault memories, artifacts, traces and plugin data, as `Session.delete` does for one session. Other agents' sessions are kept. The agent's definition is your code and is not touched: the agent stays registered and usable, and a later message starts a new, empty conversation.
 
-**Returns:** One deletion report for each session that had data stored, ordered by instance id.
+**Returns:** `deleted`, one deletion report for each session that had data stored, ordered by instance id, and `skipped_ambiguous`, instance ids left alone because they may belong to another agent whose name extends this one with a colon.
 
 **Raises:**
 
