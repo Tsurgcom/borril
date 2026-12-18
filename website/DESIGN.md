@@ -6,7 +6,7 @@ Use [WRITING.md](WRITING.md) for copy and the [site guide](README.md) for routes
 
 ## Wordmark and type
 
-Use **Borril** in Jersey 10 with a capital B and lowercase remaining letters. Render the name as text in the [navigation](lib/layout.shared.tsx) and homepage. The [favicon](app/icon.svg) uses the capital B outline so it can render independently of the site fonts.
+Use **Borril** in Jersey 10 with a capital B and lowercase remaining letters. Render the name as text in the [navigation](src/lib/layout.shared.tsx) and homepage. The [favicon](public/icon.svg) uses the capital B outline so it can render independently of the site fonts.
 
 | Role                                        | Typeface             | Treatment                                          |
 | ------------------------------------------- | -------------------- | -------------------------------------------------- |
@@ -15,13 +15,13 @@ Use **Borril** in Jersey 10 with a capital B and lowercase remaining letters. Re
 | Code, keys, commands, protocol fields       | JetBrains Mono       | Preserve case, punctuation and spacing             |
 | Changing counts and aligned numeric columns | Surrounding typeface | Apply `tabular-nums` so adjacent labels stay still |
 
-Load fonts in [app/layout.tsx](app/layout.tsx). Use `font-display` for display type. The [global stylesheet](app/global.css) already styles documentation titles and top-level H2s. Keep smaller headings and diagram steps in Finlandica Text. At a glance, the reader should be able to find the next section without mistaking a step for a heading.
+Load fonts in [src/styles/app.css](src/styles/app.css) and link the stylesheet and metadata in [src/routes/__root.tsx](src/routes/__root.tsx). Use `font-display` for display type. The [global stylesheet](src/styles/app.css) already styles documentation titles and top-level H2s. Keep smaller headings and diagram steps in Finlandica Text. At a glance, the reader should be able to find the next section without mistaking a step for a heading.
 
 ## Colour and light
 
 Keep large surfaces close to paper or charcoal. The slight blue-green cast is easiest to see beside a neutral surface. Concentrate the stronger teal in links, focus indicators, active paths and the primary action.
 
-| Token in app/global.css       | Light                | Dark                 |
+| Token in src/styles/app.css   | Light                | Dark                 |
 | ----------------------------- | -------------------- | -------------------- |
 | `--color-fd-background`       | `#f6f8f7`            | `#121618`            |
 | `--color-fd-foreground`       | `#18252b`            | `#e3edef`            |
@@ -33,13 +33,13 @@ Use the semantic tokens in components. Pair filled actions with `fd-primary-fore
 
 ## Landscape and layout
 
-The [homepage](<app/(home)/page.tsx>) has three horizons. Each one has a job.
+The [homepage](src/routes/index.tsx) has three horizons. Each one has a job.
 
 - [Relay](public/relay.png) grounds the introduction. Mirror it so the tower sits to the right. Leave clear sky behind the copy and keep the ridge below the actions.
 - [Signal](public/signal.png) gives the eye a rest between explanations. Let it span the viewport.
 - [Tide](public/tide.png) closes the page. Reserve space below the footer links for the sun and the water.
 
-The [homepage CSS](<app/(home)/home.module.css>) uses luminance masks tinted with the theme’s primary colour. Start at 20% opacity for the ridge and signal, 24% for the sea. Preserve the dither pattern. If text crosses a busy patch on a phone, adjust the crop or reserve more space for the image.
+The [homepage CSS](src/components/home.module.css) uses luminance masks tinted with the theme’s primary colour. Start at 20% opacity for the ridge and signal, 24% for the sea. Preserve the dither pattern. If text crosses a busy patch on a phone, adjust the crop or reserve more space for the image.
 
 The [repository banner](../.github/assets/borril.png) uses a tighter crop of Relay on a dark background. Keep the wordmark alone in the sky. Badges and links belong below the image.
 
@@ -47,7 +47,7 @@ Use the homepage’s `max-w-6xl` content width and shared gutters. Pair one shor
 
 ## Diagrams
 
-Choose the component by the question the reader needs answered. See [flow.tsx](components/flow.tsx), [diagrams.tsx](components/diagrams.tsx) and [flow.module.css](components/flow.module.css).
+Choose the component by the question the reader needs answered. See [flow.tsx](src/components/flow.tsx), [diagrams.tsx](src/components/diagrams.tsx) and [flow.module.css](src/components/flow.module.css).
 
 | Reader’s question                          | Component                     | Content                                                 |
 | ------------------------------------------ | ----------------------------- | ------------------------------------------------------- |
@@ -63,7 +63,7 @@ Keep flow descriptions at 0.875rem and labels close to 0.94rem. Use the dotted c
 
 Use motion to reveal a relationship. In the 100-user comparison, both sides receive the same activity. The changing count of resident agents explains the difference. In a workflow, a branch can finish while its neighbours keep running. Show the join waiting for those neighbours.
 
-Follow the [homepage animations](<app/(home)/home-animations.tsx>) for playback and accessibility.
+Follow the [homepage animations](src/components/home-animations.tsx) for playback and accessibility.
 
 - Start from a deterministic frame on the server and client. Read viewport and motion preferences after mount.
 - Play while visible. Provide a keyboard-accessible pause button and a meaningful still frame for reduced motion.
