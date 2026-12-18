@@ -20,6 +20,7 @@ bun run lint
 | `app/llms.txt`, `app/llms-full.txt`, `app/llms.mdx` | Plain-text versions of the docs for language models. Any page is also available as Markdown by adding `.md` to its URL. |
 | `app/skills/`                                       | Serves the agent skills in the repository's `skills/` folder at `/skills/...`.                                          |
 | `app/og/`                                           | Open Graph images for each page.                                                                                        |
+| [`DESIGN.md`](DESIGN.md)                            | The visual guide for typography, colour, artwork, diagrams and motion.                                                  |
 | `WRITING.md`                                        | The style guide. Read it before writing or editing a page.                                                              |
 
 ## Sections
