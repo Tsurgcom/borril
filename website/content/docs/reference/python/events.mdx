@@ -34,7 +34,7 @@ A piece of the answer text as the model streams it.
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
 | `stream_gen` | `int` | `0` | Stream generation; a reset stream starts a new generation. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ## ReasoningDelta
 
@@ -56,7 +56,7 @@ A piece of the model's reasoning summary as it streams.
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
 | `stream_gen` | `int` | `0` | Stream generation; a reset stream starts a new generation. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ## ToolArgsDelta
 
@@ -86,7 +86,7 @@ For display only: the complete arguments arrive on the `ToolCall` with the same 
 | `stream_gen` | `int` | `0` | The stream generation the piece belongs to. |
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ## ToolCall
 
@@ -110,7 +110,7 @@ A complete tool call the model made during a turn.
 | `call_id` | `str` | `''` | ID of the call, matching its `ToolResult`. |
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ## ToolJudged
 
@@ -136,7 +136,7 @@ The judge model decided a call that needed approval in auto mode.
 | `reason` | `str` | `''` | The judge's reason, written by a model: show it, never act on it. |
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ## ToolProgress
 
@@ -162,7 +162,7 @@ A progress update from a running tool.
 | `data` | `Any` | `None` | JSON the tool sent, if any. |
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ## ToolResult
 
@@ -195,7 +195,7 @@ A tool may return a `ToolResult` to attach display details to its content.
 | `status` | `str` | `'ok'` | `"ok"` or `"error"`. |
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 | `details` | `Any` | `None` | Display data for user interfaces, never sent to the model: a detail such as `{"type": "diff", "path": ..., "diff": ...}`, a list of them, or any other JSON. See `TOOL_DETAIL_TYPES`. Details over 64 KiB are kept as an artifact and replaced by `{"type": "truncated", "original_bytes": n, "artifact_id": id}`. |
 
 ### ToolResult.output
@@ -238,7 +238,7 @@ The daemon is retrying a failed model call.
 | `diagnostics` | `str` | `''` | More detail about the failure, if any. |
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ## Compaction
 
@@ -266,7 +266,7 @@ The history is being compacted, or a compaction ended.
 | `summary_chars` | `int` | `0` | Length of the new summary, for `"finished"`. |
 | `turn_id` | `str` | `''` | The turn, or `""` outside a turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ## Gap
 
@@ -286,7 +286,7 @@ The client missed some events in the instance's stream.
 | --- | --- | --- | --- |
 | `kind` | `str` | — | Reason for the gap, as reported by the daemon. |
 | `skipped` | `int` | `0` | Number of events that were skipped. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 | `turn_id` | `str` | `''` | The turn, if the gap belongs to one. |
 | `instance_id` | `str` | `''` | The agent instance. |
 
@@ -322,7 +322,7 @@ For an `ask_user` question (when the agent has `ask_user=True`), read `dialog` a
 | `cost` | `Optional[Cost]` | `None` | Cost of the turn so far. |
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ### Suspended.dialog
 
@@ -359,7 +359,7 @@ A turn ended with an answer.
 | `cost` | `Cost` | `Cost()` | What the turn cost. |
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 | `budget_exhausted` | `bool` | `False` | Whether the turn ran out of its spending limit, so Borril ended it with a short closing message instead of the model's answer. The user can continue in the next message. |
 
 ## TurnFailed
@@ -394,7 +394,7 @@ A turn ended with an error.
 | `resume_from_seq` | `Optional[int]` | `None` | History sequence to resume from, when retry is possible. |
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ## RawEvent
 
@@ -416,7 +416,7 @@ An event the SDK does not recognize yet, kept as its wire fields.
 | `data` | `dict[str, Any]` | `{}` | Wire event payload. |
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ## TurnReply
 
@@ -443,7 +443,7 @@ The answer to one completed turn, as returned by `Agent.run` or `Session.run`.
 | `cost` | `Cost` | — | What the turn cost. |
 | `turn_id` | `str` | — | The turn. |
 | `instance_id` | `str` | — | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 | `budget_exhausted` | `bool` | `False` | Whether the turn ran out of its spending limit and ended with Borril's closing message. |
 
 ## CallUsage
@@ -476,7 +476,7 @@ Tokens and cost of one model call, as soon as it finishes.
 | `context` | `Optional[dict[str, Any]]` | `None` | How full the context is after the call, with `tokens`, `compaction_threshold` and `context_window`, or `None` when unknown. |
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event stream. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ## Usage
 
@@ -593,9 +593,9 @@ TOOL_DETAIL_TYPES = frozenset({'diff', 'command', 'file', 'truncated'})
 
 ## BorrilEvent
 
-A low-level daemon notification, as yielded by `BorrilClient.dispatch_stream`, `resume_stream` and `subscribe_stream`. (`events_since` returns plain dicts instead.)
+A low-level daemon notification, as yielded by `BorrilClient.dispatch_stream`, `resume_stream` and `subscribe_stream`. (`events_since` returns plain dicts, with the same `type` and `data` as the stored events here.)
 
-Higher-level users receive `AgentEvent` objects from `Session.stream`.
+Durable events share their `type` and fields with the records `BorrilClient.events_since` returns, so one parser reads both. Live events have `durable` false and no `event_seq`. Higher-level users receive `AgentEvent` objects from `Session.stream`.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -615,10 +615,18 @@ The event's cost dictionary, when it carries one.
 ### BorrilEvent.event_seq
 
 ```python
-BorrilEvent.event_seq: int  # property
+BorrilEvent.event_seq: Optional[int]  # property
 ```
 
-Position of the event in its instance's stream.
+Position of a stored event in its instance's event log, the cursor to resume from; `None` for a live event.
+
+### BorrilEvent.durable
+
+```python
+BorrilEvent.durable: bool  # property
+```
+
+Whether the event is stored and replays after its `event_seq`.
 
 ### BorrilEvent.is_terminal
 

@@ -410,6 +410,7 @@ async def BorrilClient.dispatch(
     idempotency_key: Optional[str] = None,
     subscribe_deltas: bool = True,
     stream_id: Optional[str] = None,
+    deliver: Optional[str] = None,
 ) -> str
 ```
 
@@ -426,7 +427,8 @@ The turn runs asynchronously. Follow its events with a subscription, `dispatch_s
 | `host_truth` | `Optional[dict[str, Any]]` | `None` | Host-provided facts the model should treat as true. |
 | `idempotency_key` | `Optional[str]` | `None` | Deduplicates retries of the same message. |
 | `subscribe_deltas` | `bool` | `True` | Also forward text and reasoning deltas. |
-| `stream_id` | `Optional[str]` | `None` | Send the turn's events to this stream id, or `None` to deliver them to all of this client's subscribers for the instance. |
+| `stream_id` | `Optional[str]` | `None` | Tag the turn's events with this stream id. |
+| `deliver` | `Optional[str]` | `None` | `"caller"` sends the turn's events to this connection, tagged with `stream_id` when one is given; `"none"` sends none. Defaults to `"caller"` with a `stream_id` and `"none"` without one, so a subscription sees each event once. |
 
 **Returns:** The new turn's id.
 
@@ -446,6 +448,7 @@ async def BorrilClient.dispatch_line(
     idempotency_key: Optional[str] = None,
     subscribe_deltas: bool = True,
     stream_id: Optional[str] = None,
+    deliver: Optional[str] = None,
 ) -> dict[str, Any]
 ```
 
@@ -460,7 +463,8 @@ Only lines sent this way are read as commands. Text that reaches the session any
 | `text` | `str` | required | The line as the user typed it. |
 | `idempotency_key` | `Optional[str]` | `None` | Deduplicates retries of the same line. |
 | `subscribe_deltas` | `bool` | `True` | Also stream text and reasoning deltas. |
-| `stream_id` | `Optional[str]` | `None` | Stream that receives the turn's events. |
+| `stream_id` | `Optional[str]` | `None` | Tag the turn's events with this stream id. |
+| `deliver` | `Optional[str]` | `None` | As for `dispatch`. |
 
 **Returns:** `{"turn_id": ...}` when the line started a turn, or `{"turn_id": None, "command": CommandResult}` when it ran a session, handler or UI command.
 
@@ -521,6 +525,7 @@ async def BorrilClient.edit(
     host_truth: Optional[dict[str, Any]] = None,
     subscribe_deltas: bool = True,
     stream_id: Optional[str] = None,
+    deliver: Optional[str] = None,
 ) -> dict[str, Any]
 ```
 
@@ -535,7 +540,8 @@ Replaces the user message of an earlier turn and starts the new turn.
 | `attachments` | `Optional[list[ContentPart]]` | `None` | Files or images sent with the message. |
 | `host_truth` | `Optional[dict[str, Any]]` | `None` | The host's current state for the model. |
 | `subscribe_deltas` | `bool` | `True` | Also forward text and reasoning deltas. |
-| `stream_id` | `Optional[str]` | `None` | Forward the new turn's events to this stream. |
+| `stream_id` | `Optional[str]` | `None` | Tag the new turn's events with this stream id. |
+| `deliver` | `Optional[str]` | `None` | As for `dispatch`. |
 
 **Returns:** `turn_id` of the new turn and `undone`, the report `undo` returns.
 
@@ -563,11 +569,11 @@ Durable events include turn endings, suspensions, undo/redo and failed proactive
 | `after_seq` | `int` | `0` | Return events with a sequence number greater than this. |
 | `limit` | `int` | `100` | Most events to return. |
 
-**Returns:** `{"events": [...], "latest_seq": int}`. Each record has `instance_id`, `event_seq`, `turn_id`, `event` and `created_at_ms`; failed proactive checks are marked `"proactive": True`.
+**Returns:** `{"events": [...], "latest_seq": int, "oldest_seq": int}`, where `latest_seq` is the newest stored seq and `oldest_seq` the oldest one still stored. Each record speaks the notification vocabulary: `type` (such as `"turn.completed"`), `event_seq`, `turn_id`, `durable` (always `True`), `created_at_ms` and `data`, the fields the matching notification carries. Page with the last record's `event_seq`, not `latest_seq`.
 
 **Raises:**
 
-- `BorrilRpcError`: The daemon rejected the request.
+- `BorrilRpcError`: `CURSOR_EXPIRED_CODE` when `after_seq` points into events that are no longer stored, `CURSOR_INVALID_CODE` when it is past `latest_seq`, or another refusal.
 
 ### BorrilClient.fork()
 
@@ -1426,6 +1432,7 @@ async def BorrilClient.resume(
     *,
     subscribe_deltas: bool = True,
     stream_id: Optional[str] = None,
+    deliver: Optional[str] = None,
 ) -> dict[str, Any]
 ```
 
@@ -1437,7 +1444,8 @@ Answers a suspended interaction and lets the turn continue.
 | `interaction_id` | `str` | required | The interaction the session is suspended on. |
 | `decision` | `ResumeDecision` | required | What to do, built with `ResumeDecision.approve()`, `.reject()`, `.edit()`, `.answer()` or `.approve_plan()`. |
 | `subscribe_deltas` | `bool` | `True` | Also forward text and reasoning deltas. |
-| `stream_id` | `Optional[str]` | `None` | Send the resumed turn's events to this stream id, or `None` to deliver them to all of this client's subscribers for the instance. |
+| `stream_id` | `Optional[str]` | `None` | Tag the resumed turn's events with this stream id. |
+| `deliver` | `Optional[str]` | `None` | As for `dispatch`. |
 
 **Returns:** The daemon's reply, with `ok` and the resumed turn's `turn_id`.
 
@@ -1832,11 +1840,11 @@ Creates a daemon subscription whose events are forwarded on this connection, opt
 | `until_terminal` | `bool` | `False` | Stop after the first turn ends or suspends. |
 | `stream_id` | `Optional[str]` | `None` | Stream that receives the events, or `None`. |
 
-**Returns:** The daemon's reply, with `subscription_id`, `instance_id`, `after_seq`, `latest_seq` and `active_turn_id`.
+**Returns:** The daemon's reply, with `subscription_id`, `instance_id`, `after_seq`, `latest_seq`, `oldest_seq`, `active_turn_id` and `active_turn`, the running turn as `{"turn_id", "state", "tool", "text"}` or `None` when idle.
 
 **Raises:**
 
-- `BorrilRpcError`: The daemon rejected the request or the instance id is invalid.
+- `BorrilRpcError`: `CURSOR_EXPIRED_CODE` or `CURSOR_INVALID_CODE` for a cursor that cannot be served, as for `events_since`; otherwise the daemon rejected the request or the instance id is invalid.
 
 ### BorrilClient.subscribe_stream()
 
@@ -1849,6 +1857,7 @@ async def BorrilClient.subscribe_stream(
     subscribe_deltas: bool = True,
     until_terminal: bool = False,
     idle_timeout: Optional[float] = None,
+    snapshot: bool = False,
 ) -> AsyncIterator[BorrilEvent]
 ```
 
@@ -1864,11 +1873,13 @@ Most hosts want `Agent.on_reply` instead, which delivers the replies of turns th
 | `subscribe_deltas` | `bool` | `True` | Also yield text and reasoning deltas. |
 | `until_terminal` | `bool` | `False` | Stop after the first turn ends or suspends. |
 | `idle_timeout` | `Optional[float]` | `None` | Seconds without an event, while no turn runs or waits in the queue, before giving up with `TimeoutError`. A subscription for one turn or `until_terminal` defaults to the client's `stream_idle_timeout`; one that waits for any number of future turns never times out unless this is set. |
+| `snapshot` | `bool` | `False` | First yield an `instance.subscribed` event whose `data` is the daemon's subscribe reply, with `latest_seq`, `oldest_seq` and `active_turn`, as soon as the subscription is in place. |
 
-**Yields:** Each event.
+**Yields:** Each event. A stored one has `durable` true and an `event_seq` to resume from; a live one has neither.
 
 **Raises:**
 
+- `BorrilRpcError`: The cursor cannot be served (`CURSOR_EXPIRED_CODE` or `CURSOR_INVALID_CODE`).
 - `TimeoutError`: The subscription was idle for `idle_timeout`.
 - `ConnectionError`: The connection closed and could not be restored.
 
@@ -2240,7 +2251,7 @@ async def BorrilClient.wait_turn(
 
 Waits for a turn to finish or suspend by polling its stored events.
 
-Polls `events_since` from `after_seq` until it finds a stored `TurnFinished` or `TurnSuspended` event for `turn_id`.
+Polls `events_since` from `after_seq` until it finds a stored `turn.completed`, `turn.failed`, `turn.gate_failed` or `turn.suspended` record for `turn_id`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
