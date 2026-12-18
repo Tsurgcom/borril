@@ -964,8 +964,9 @@ impl Session {
 
     /// Schedules `input` to arrive in this session every `interval`, first after one interval.
     ///
-    /// Firings missed while the process was down are not replayed: the next firing is the first
-    /// interval boundary after the runtime comes back.
+    /// If the process was down when a firing came due, that firing runs once soon after the
+    /// runtime comes back. Later firings stay on the original interval boundaries, so several
+    /// missed intervals produce one catch-up firing, not one for each missed interval.
     ///
     /// # Errors
     ///

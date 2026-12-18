@@ -50,7 +50,8 @@ pub enum Permission {
     #[default]
     #[serde(alias = "on_request")]
     AskIfMutating,
-    /// Every call asks a person, in every mode but `allow_all`.
+    /// An existing approval or matching session grant runs the call. Otherwise every call
+    /// asks a person, in every mode but `allow_all`.
     #[serde(alias = "always")]
     Ask,
 }
