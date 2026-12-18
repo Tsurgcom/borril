@@ -62,7 +62,7 @@ By default it reads and searches the project freely and asks before it edits a f
 Pipe in the message, or pass it with `-m`:
 
 ```sh
-git log --oneline v0.2..HEAD | borril run release-notes.json
+git log --oneline v1.0..HEAD | borril run release-notes.json
 ```
 
 The first run creates `release-notes.borril.db` beside the file to keep the conversation, and tells you so. Add a `*.borril.db*` line to `.gitignore`. To chat with the same agent instead of running one turn, use `borril repl release-notes.json`.
