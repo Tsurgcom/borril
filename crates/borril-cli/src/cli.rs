@@ -109,6 +109,9 @@ pub enum Command {
     #[command(
         long_about = "Check the setup: the Python SDK, the model providers that have \
             credentials, the database and the sandbox. Credentials are named, never shown. \
+            It reads the config file borril agent applies (--config, else BORRIL_CONFIG, \
+            else ~/.config/borril/borril.toml or its $XDG_CONFIG_HOME equivalent) and \
+            connects to the MCP servers it configures, so it makes network requests. \
             Exits with 1 when a check fails."
     )]
     Doctor(DoctorArgs),
@@ -419,7 +422,8 @@ pub struct DoctorArgs {
     /// config file, then development)
     #[arg(long, value_name = "PROFILE")]
     pub profile: Option<borril_runtime::Profile>,
-    /// Config file to check (default: BORRIL_CONFIG)
+    /// Config file to check (default: BORRIL_CONFIG, else $XDG_CONFIG_HOME/borril/borril.toml
+    /// or ~/.config/borril/borril.toml); doctor connects to the MCP servers it configures
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
     pub config: Option<PathBuf>,
 }

@@ -221,6 +221,27 @@ class TestDoctor(unittest.TestCase):
         self.assertIs(report["ok"], True)
         self.assertEqual(report["db"]["path"], str(Path(tmp) / "***.db"))
 
+    def test_reads_the_user_config_that_the_agent_applies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "borril" / "borril.toml"
+            config.parent.mkdir()
+            config.write_text(
+                "[development.limits]\n"
+                "max_turn_spend_usd = 3\n"
+                "[development.permissions]\n"
+                'rules = ["bash(git *)"]\n'
+            )
+            db = str(Path(tmp) / "agent.db")
+            env = _env(ANTHROPIC_API_KEY=FAKE_KEY, XDG_CONFIG_HOME=tmp)
+            result = _borril("doctor", "--json", "--db", db, env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        profile = json.loads(result.stdout)["profile"]
+        self.assertEqual(profile["config_file"], str(config))
+        limits = {limit["key"]: limit for limit in profile["limits"]}
+        self.assertEqual(limits["max_turn_spend_usd"]["value"], "$3")
+        self.assertEqual(limits["max_turn_spend_usd"]["source"], "config file")
+        self.assertEqual(profile["permissions"], ["bash(git *)=allow"])
+
     def test_unwritable_db_directory_fails(self) -> None:
         result = _borril("doctor", "--db", "/nonexistent/dir/agent.db", env=_env())
         self.assertEqual(result.returncode, 1)
