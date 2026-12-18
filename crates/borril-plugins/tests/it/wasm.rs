@@ -126,6 +126,35 @@ fn manifest_is_read_and_validated() {
 }
 
 #[test]
+fn oversized_manifest_names_the_manifest_limit() {
+    let manifest_len = 1024 * 1024 + 1;
+    let wasm = wat::parse_str(format!(
+        r#"(module
+  (memory (export "memory") 1)
+  (func (export "borril_abi_version") (result i32) (i32.const 1))
+  (func (export "borril_alloc") (param i32) (result i32) (i32.const 8192))
+  (func (export "borril_free") (param i32 i32))
+  (func (export "borril_manifest") (result i64)
+    (i64.or (i64.shl (i64.const 16) (i64.const 32)) (i64.const {manifest_len})))
+  (func (export "borril_call") (param i32 i32 i32 i32) (result i64) (i64.const 0)))"#
+    ))
+    .expect("test module assembles");
+    let err = WasmPlugin::from_bytes_with_limits(
+        &wasm,
+        WasmLimits {
+            max_output_bytes: 64 * 1024,
+            ..WasmLimits::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("returned 1048577 bytes, more than the 1048576 byte limit"),
+        "{err}"
+    );
+}
+
+#[test]
 fn modules_for_another_abi_or_with_imports_are_rejected() {
     let err = WasmPlugin::from_bytes(&plugin_wat(3, ECHO_MANIFEST, "1")).unwrap_err();
     assert!(

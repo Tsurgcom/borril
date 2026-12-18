@@ -573,7 +573,7 @@ enum CallError {
     Timeout,
     Cancelled,
     MemoryLimit,
-    OutputTooLarge(usize),
+    OutputTooLarge { len: usize, limit: usize },
     Abi(String),
     Panic(String),
     Trap(String),
@@ -591,10 +591,9 @@ impl CallError {
             Self::MemoryLimit => {
                 format!("exceeded its memory limit of {} bytes", limits.memory_bytes)
             }
-            Self::OutputTooLarge(len) => format!(
-                "returned {len} bytes, more than the {} byte limit",
-                limits.max_output_bytes
-            ),
+            Self::OutputTooLarge { len, limit } => {
+                format!("returned {len} bytes, more than the {limit} byte limit")
+            }
             Self::Abi(message) => format!("broke the plugin ABI: {message}"),
             Self::Panic(message) => format!("panicked: {message}"),
             Self::Trap(message) => format!("trapped: {message}"),
@@ -952,7 +951,10 @@ impl Call {
         let ptr = ((packed as u64) >> 32) as usize;
         let len = (packed as u64 & 0xffff_ffff) as usize;
         if len > max_bytes {
-            return Err(CallError::OutputTooLarge(len));
+            return Err(CallError::OutputTooLarge {
+                len,
+                limit: max_bytes,
+            });
         }
         let mut out = vec![0; len];
         self.memory.read(&self.store, ptr, &mut out).map_err(|_| {
