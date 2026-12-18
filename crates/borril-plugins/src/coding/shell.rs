@@ -122,6 +122,10 @@ fn scrubbed(name: &OsStr, value: &OsStr) -> bool {
         || borril_kernel::is_secret(Some(&name.to_string_lossy()), &value.to_string_lossy())
 }
 
+fn hides_bus(approved_by_person: bool) -> bool {
+    !approved_by_person || super::sealed::HIDE_SESSION_BUS_FROM_APPROVED
+}
+
 fn child_env(
     env: Vec<(OsString, OsString)>,
     approved_by_person: bool,
@@ -412,14 +416,19 @@ impl Shell {
             args.extend(["--ro-bind".into(), path.into(), path.into()]);
         }
         let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-        let hidden = self.sealed.masks().into_iter().chain(
+        let bus = if hides_bus(cx.approved_by_person) {
             super::sealed::session_bus_paths(&env)
-                .into_iter()
-                .map(|path| {
-                    let dir = path.is_dir();
-                    (path, dir)
-                }),
-        );
+        } else {
+            Vec::new()
+        };
+        let hidden = self
+            .sealed
+            .masks()
+            .into_iter()
+            .chain(bus.into_iter().map(|path| {
+                let dir = path.is_dir();
+                (path, dir)
+            }));
         for (path, dir) in hidden {
             if dir {
                 args.extend(["--tmpfs".into(), path.into()]);
@@ -469,10 +478,10 @@ impl Shell {
             },
             None => None,
         };
-        let home = super::paths::home();
+        let child_var = |name: &str| std::env::var(name).ok();
         if let Some(why) =
             self.sealed
-                .command_refusal(command, &self.reads(command), home.as_deref())
+                .command_refusal(command, &self.reads(command), &self.root, &child_var)
         {
             return Err(ToolError::model(why));
         }
@@ -521,7 +530,11 @@ impl Shell {
             .envs(
                 child_env(env, call.approved_by_person)
                     .into_iter()
-                    .filter(|(name, _)| !(sandboxed && name == "DBUS_SESSION_BUS_ADDRESS")),
+                    .filter(|(name, _)| {
+                        !(sandboxed
+                            && hides_bus(call.approved_by_person)
+                            && name == "DBUS_SESSION_BUS_ADDRESS")
+                    }),
             )
             .current_dir(&self.root)
             .stdin(Stdio::null())

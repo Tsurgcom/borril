@@ -1592,20 +1592,45 @@ async fn a_call_carrying_a_host_secret_asks_a_person_first() {
 }
 
 #[tokio::test]
-async fn the_os_sandbox_hides_the_session_bus_from_an_approved_command() {
-    if !bwrap_works() {
-        eprintln!("skipping: bubblewrap can't create a sandbox here");
+async fn the_os_sandbox_keeps_the_session_bus_for_an_approved_command() {
+    if !bwrap_works() || std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        eprintln!("skipping: bubblewrap or a session runtime dir is missing here");
         return;
     }
     let dir = TempDir::new();
     let (value, failed) = approved_bash(
         CodingPlugin::new(dir.proj()).os_sandbox(OsSandbox::new()),
-        "echo \"bus=${DBUS_SESSION_BUS_ADDRESS:-none}\"; \
-         if [ -S \"$XDG_RUNTIME_DIR/bus\" ]; then echo exposed; else echo hidden; fi",
+        BUS_PROBE,
     )
     .await;
     assert!(!failed, "{value}");
     let text = value.to_string();
+    let bus_exists = std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap())
+        .join("bus")
+        .exists();
+    if bus_exists {
+        assert!(text.contains("exposed"), "{text}");
+    }
+}
+
+const BUS_PROBE: &str = "echo \"bus=${DBUS_SESSION_BUS_ADDRESS:-none}\"; \
+     if [ -S \"$XDG_RUNTIME_DIR/bus\" ]; then echo exposed; else echo hidden; fi";
+
+#[tokio::test]
+async fn the_os_sandbox_hides_the_session_bus_from_an_unapproved_command() {
+    if !bwrap_works() {
+        eprintln!("skipping: bubblewrap can't create a sandbox here");
+        return;
+    }
+    let dir = TempDir::new();
+    let run = run(
+        CodingPlugin::new(dir.proj()).os_sandbox(OsSandbox::new()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![("c", "bash", json!({ "command": BUS_PROBE }))]],
+    )
+    .await;
+    let text = ok(&run.requests, "c").to_string();
     assert!(text.contains("bus=none"), "{text}");
     assert!(text.contains("hidden"), "{text}");
 }

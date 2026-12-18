@@ -311,9 +311,11 @@ impl CodingPlugin {
 
     /// Seals `path`, an absolute file or directory such as the host's own credential store,
     /// from every tool call, approved ones included: the file tools refuse it and skip it
-    /// when they walk a directory, a `bash` command that names it is refused, and with the
-    /// [`os_sandbox`](Self::os_sandbox) running, every command sees it empty. A command can
-    /// still open it without naming it when no sandbox runs.
+    /// when they walk a directory, a `bash` command that names it or the folder that holds
+    /// it, through a variable, `~`, `..`, quotes or a glob, is refused, and with the
+    /// [`os_sandbox`](Self::os_sandbox) running, every command sees it empty. The check reads
+    /// the command's text, so without a sandbox a command can still open the file without
+    /// naming it, such as through a script.
     pub fn seal_path(mut self, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let path = std::path::absolute(&path).unwrap_or(path);
