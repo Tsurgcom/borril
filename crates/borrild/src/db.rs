@@ -16,7 +16,38 @@ pub enum StoreLocation {
     /// A SQLite database file: a plain path or `sqlite://PATH`.
     Sqlite(PathBuf),
     /// A PostgreSQL database: `postgres://…` or `postgresql://…`.
-    Postgres(String),
+    Postgres {
+        /// The connection URL.
+        url: String,
+        /// The schema that holds the tables, created when missing, or `None` for the first
+        /// schema on the connection's `search_path`.
+        schema: Option<String>,
+    },
+}
+
+/// Checks a `--db-schema` name: 1 to 63 lowercase ASCII letters, digits and underscores,
+/// starting with a letter or underscore, and not starting with `pg_`.
+///
+/// # Errors
+///
+/// Returns a message naming what is wrong with `name`.
+pub fn check_schema_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("--db-schema needs a schema name".into());
+    }
+    let valid = name.len() <= 63
+        && name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !name.starts_with("pg_");
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid --db-schema '{name}': use up to 63 lowercase letters, digits and underscores, starting with a letter or underscore and not with pg_"
+        ))
+    }
 }
 
 /// Another process holds the lock of the SQLite database at `path`.
@@ -74,10 +105,43 @@ impl StoreLocation {
             "sqlite" if rest.is_empty() => Err("sqlite:// needs a file path".into()),
             "sqlite" if rest == ":memory:" => Ok(Self::Memory),
             "sqlite" => Ok(Self::Sqlite(PathBuf::from(rest))),
-            "postgres" | "postgresql" => Ok(Self::Postgres(value.to_string())),
+            "postgres" | "postgresql" => Ok(Self::Postgres {
+                url: value.to_string(),
+                schema: None,
+            }),
             other => Err(format!(
                 "unsupported --db scheme '{other}': use a file path, sqlite://PATH, :memory: or postgres://"
             )),
+        }
+    }
+
+    /// Puts a PostgreSQL store's tables in `schema`, created when missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when `schema` is not a valid name or the location is not a
+    /// PostgreSQL database.
+    pub fn with_schema(self, schema: Option<String>) -> Result<Self, String> {
+        let Some(name) = schema else {
+            return Ok(self);
+        };
+        check_schema_name(&name)?;
+        match self {
+            Self::Postgres { url, .. } => Ok(Self::Postgres {
+                url,
+                schema: Some(name),
+            }),
+            other => Err(format!(
+                "--db-schema needs a postgres:// database, but the database is {other}"
+            )),
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    fn postgres_options(schema: &Option<String>) -> borril_runtime::PostgresOptions {
+        borril_runtime::PostgresOptions {
+            schema: schema.clone(),
+            ..borril_runtime::PostgresOptions::default()
         }
     }
 
@@ -99,7 +163,7 @@ impl StoreLocation {
                 root.push(".sandbox");
                 Ok((PathBuf::from(root), false))
             }
-            Self::Postgres(_) => {
+            Self::Postgres { .. } => {
                 Err("--sandbox-root is required when --db is a PostgreSQL database".into())
             }
         }
@@ -120,7 +184,7 @@ impl StoreLocation {
                 dir.push(".checkpoints");
                 Some(PathBuf::from(dir))
             }
-            Self::Postgres(_) => None,
+            Self::Postgres { .. } => None,
         }
     }
 
@@ -134,14 +198,13 @@ impl StoreLocation {
             Self::Memory => Err("an in-memory database has nothing to upgrade".into()),
             Self::Sqlite(path) => SqliteStore::schema_status(path).map_err(|e| e.to_string()),
             #[cfg(feature = "postgres")]
-            Self::Postgres(url) => borril_runtime::PostgresStore::schema_status(
-                url,
-                &borril_runtime::PostgresOptions::default(),
-            )
-            .await
-            .map_err(|e| format!("{self}: {e}")),
+            Self::Postgres { url, schema } => {
+                borril_runtime::PostgresStore::schema_status(url, &Self::postgres_options(schema))
+                    .await
+                    .map_err(|e| format!("{self}: {e}"))
+            }
             #[cfg(not(feature = "postgres"))]
-            Self::Postgres(_) => Err(format!(
+            Self::Postgres { .. } => Err(format!(
                 "{self}: this borrild was built without PostgreSQL support"
             )),
         }
@@ -161,14 +224,13 @@ impl StoreLocation {
                 SqliteStore::upgrade_file(path).map_err(|e| e.to_string())
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(url) => borril_runtime::PostgresStore::upgrade(
-                url,
-                &borril_runtime::PostgresOptions::default(),
-            )
-            .await
-            .map_err(|e| format!("{self}: {e}")),
+            Self::Postgres { url, schema } => {
+                borril_runtime::PostgresStore::upgrade(url, &Self::postgres_options(schema))
+                    .await
+                    .map_err(|e| format!("{self}: {e}"))
+            }
             #[cfg(not(feature = "postgres"))]
-            Self::Postgres(_) => Err(format!(
+            Self::Postgres { .. } => Err(format!(
                 "{self}: this borrild was built without PostgreSQL support"
             )),
         }
@@ -214,12 +276,12 @@ impl StoreLocation {
                 })
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(url) => {
+            Self::Postgres { url, schema } => {
                 let store = borril_runtime::PostgresStore::connect_with_options(
                     url,
                     borril_runtime::PostgresOptions {
                         upgrade,
-                        ..borril_runtime::PostgresOptions::default()
+                        ..Self::postgres_options(schema)
                     },
                 )
                 .await
@@ -245,7 +307,7 @@ impl StoreLocation {
                 })
             }
             #[cfg(not(feature = "postgres"))]
-            Self::Postgres(_) => Err(format!(
+            Self::Postgres { .. } => Err(format!(
                 "{self}: this borrild was built without PostgreSQL support (cargo feature `postgres`)"
             )
             .into()),
@@ -266,7 +328,11 @@ impl fmt::Debug for StoreLocation {
         match self {
             Self::Memory => f.write_str("Memory"),
             Self::Sqlite(path) => f.debug_tuple("Sqlite").field(path).finish(),
-            Self::Postgres(url) => f.debug_tuple("Postgres").field(&redact_url(url)).finish(),
+            Self::Postgres { url, schema } => f
+                .debug_struct("Postgres")
+                .field("url", &redact_url(url))
+                .field("schema", schema)
+                .finish(),
         }
     }
 }
@@ -276,7 +342,11 @@ impl fmt::Display for StoreLocation {
         match self {
             Self::Memory => f.write_str(":memory:"),
             Self::Sqlite(path) => write!(f, "{}", path.display()),
-            Self::Postgres(url) => f.write_str(&redact_url(url)),
+            Self::Postgres {
+                url,
+                schema: Some(schema),
+            } => write!(f, "{} (schema {schema})", redact_url(url)),
+            Self::Postgres { url, schema: None } => f.write_str(&redact_url(url)),
         }
     }
 }
@@ -337,16 +407,74 @@ mod tests {
         );
         assert_eq!(
             StoreLocation::parse("postgresql://u:p@h/db"),
-            Ok(StoreLocation::Postgres("postgresql://u:p@h/db".into()))
+            Ok(postgres("postgresql://u:p@h/db"))
         );
         assert!(StoreLocation::parse("").is_err());
         assert!(StoreLocation::parse("sqlite://").is_err());
         assert!(StoreLocation::parse("mysql://h/db").is_err());
     }
 
+    fn postgres(url: &str) -> StoreLocation {
+        StoreLocation::Postgres {
+            url: url.into(),
+            schema: None,
+        }
+    }
+
+    #[test]
+    fn a_schema_is_kept_for_postgres_and_refused_elsewhere() {
+        let located = postgres("postgres://app:s3cr3t@db/borril")
+            .with_schema(Some("support_desk".into()))
+            .unwrap();
+        assert_eq!(
+            located,
+            StoreLocation::Postgres {
+                url: "postgres://app:s3cr3t@db/borril".into(),
+                schema: Some("support_desk".into()),
+            }
+        );
+        assert_eq!(
+            located.to_string(),
+            "postgres://app:***@db/borril (schema support_desk)"
+        );
+        assert_eq!(
+            postgres("postgres://db/borril").with_schema(None),
+            Ok(postgres("postgres://db/borril"))
+        );
+        let sqlite = StoreLocation::Sqlite("borril.db".into())
+            .with_schema(Some("support".into()))
+            .unwrap_err();
+        assert!(sqlite.contains("needs a postgres:// database"), "{sqlite}");
+        assert!(
+            StoreLocation::Memory
+                .with_schema(Some("support".into()))
+                .is_err()
+        );
+        for bad in [
+            "",
+            "Support",
+            "9lives",
+            "pg_temp",
+            "a-b",
+            "a\"b",
+            "a b",
+            &"x".repeat(64),
+        ] {
+            assert!(
+                postgres("postgres://db/borril")
+                    .with_schema(Some(bad.to_string()))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        for good in ["_private", "tenant_7", &"x".repeat(63)] {
+            assert!(check_schema_name(good).is_ok(), "{good}");
+        }
+    }
+
     #[test]
     fn postgres_urls_are_shown_without_passwords() {
-        let shown = |url: &str| StoreLocation::Postgres(url.into()).to_string();
+        let shown = |url: &str| postgres(url).to_string();
         assert_eq!(
             shown("postgres://app:s3cr3t@db.internal:5432/borril?sslmode=require&password=x"),
             "postgres://app:***@db.internal:5432/borril?sslmode=require&password=***"
@@ -362,7 +490,7 @@ mod tests {
     #[cfg(not(feature = "postgres"))]
     #[tokio::test]
     async fn a_postgres_location_is_refused_without_the_feature() {
-        let location = StoreLocation::Postgres("postgres://app:s3cr3t@db/borril".into());
+        let location = postgres("postgres://app:s3cr3t@db/borril");
         let error = location
             .open(UpgradePolicy::Automatic)
             .await
@@ -427,7 +555,7 @@ mod tests {
 
     #[test]
     fn a_postgres_location_hides_its_password_and_needs_a_sandbox_root() {
-        let location = StoreLocation::Postgres("postgres://app:s3cr3t@db/borril".into());
+        let location = postgres("postgres://app:s3cr3t@db/borril");
         assert!(!format!("{location:?}").contains("s3cr3t"));
         assert!(location.default_sandbox_root().is_err());
         assert_eq!(

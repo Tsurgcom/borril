@@ -54,6 +54,10 @@ pub struct DaemonOptions {
     pub confirm_allow_all: bool,
     /// File holding the Postgres password, so it stays out of `--db` and the process list.
     pub db_password_file: Option<PathBuf>,
+    /// The PostgreSQL schema that holds the store's tables, created when missing, so several
+    /// deployments can share one database. Unset, the config file's `daemon.db_schema`, then
+    /// the first schema on the connection's `search_path`.
+    pub db_schema: Option<String>,
     /// What [`DaemonOptions::prepare`] resolved; `None` until it runs.
     pub prepared: Option<Prepared>,
     /// Where the attach socket of a SQLite database goes: `None` for
@@ -93,6 +97,7 @@ struct DaemonSection {
     confirm_allow_all: Option<bool>,
     sandbox: Option<bool>,
     db_password_file: Option<PathBuf>,
+    db_schema: Option<String>,
     coding_root: Option<PathBuf>,
     coding_sandbox: Option<bool>,
     max_inflight_requests: Option<usize>,
@@ -124,6 +129,7 @@ impl Default for DaemonOptions {
             limits: LimitOverrides::default(),
             confirm_allow_all: false,
             db_password_file: None,
+            db_schema: None,
             prepared: None,
             attach_dir: None,
             no_attach: false,
@@ -133,7 +139,7 @@ impl Default for DaemonOptions {
 }
 
 /// The usage line `borrild --help` prints.
-pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--coding-root DIR [--coding-sandbox] [--no-coding-instructions] [--coding-checkpoints DIR | --no-coding-checkpoints] [--coding-checkpoint-turns N] [--coding-checkpoint-max-mib N] [--coding-checkpoint-file-mib N]] [--sandbox-root DIR | --no-sandbox] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json] [--profile development|production] [--config FILE.toml] [--allow-uid UID]... [--confirm-allow-all] [--db-password-file FILE] [--attach-dir DIR | --no-attach] [--max-inflight-requests N] [--max-steps-per-turn N|unlimited] [--max-turn-spend-usd USD|unlimited] [--daily-spend-per-user-usd USD|unlimited] [--max-subagent-depth N] [--max-concurrent-subagents N] [--max-turn-model-calls N|unlimited] [--wrap-up-warning-at FRACTION] [--wrap-up-allowance-usd USD] [--wrap-up-steps N] [--wrap-up-notice-amounts true|false] [--switch-confirm-context-tokens N|unlimited]\n       borrild --version\n       borrild health [--socket PATH]\n       borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--config FILE] [--profile development|production] [--check]";
+pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--coding-root DIR [--coding-sandbox] [--no-coding-instructions] [--coding-checkpoints DIR | --no-coding-checkpoints] [--coding-checkpoint-turns N] [--coding-checkpoint-max-mib N] [--coding-checkpoint-file-mib N]] [--sandbox-root DIR | --no-sandbox] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json] [--profile development|production] [--config FILE.toml] [--allow-uid UID]... [--confirm-allow-all] [--db-password-file FILE] [--db-schema NAME] [--attach-dir DIR | --no-attach] [--max-inflight-requests N] [--max-steps-per-turn N|unlimited] [--max-turn-spend-usd USD|unlimited] [--daily-spend-per-user-usd USD|unlimited] [--max-subagent-depth N] [--max-concurrent-subagents N] [--max-turn-model-calls N|unlimited] [--wrap-up-warning-at FRACTION] [--wrap-up-allowance-usd USD] [--wrap-up-steps N] [--wrap-up-notice-amounts true|false] [--switch-confirm-context-tokens N|unlimited]\n       borrild --version\n       borrild health [--socket PATH]\n       borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--db-schema NAME] [--config FILE] [--profile development|production] [--check]";
 
 impl DaemonOptions {
     /// Parses `borrild`'s flags, without the program name.
@@ -247,6 +253,13 @@ impl DaemonOptions {
                         "--db-password-file requires a path to a file holding the password",
                     )?;
                     opts.db_password_file = Some(PathBuf::from(val));
+                }
+                "--db-schema" => {
+                    let val = args
+                        .next()
+                        .ok_or("--db-schema requires a PostgreSQL schema name")?;
+                    crate::db::check_schema_name(&val)?;
+                    opts.db_schema = Some(val);
                 }
                 flag if flag.starts_with("--sandbox-")
                     || flag.starts_with("--python-")
@@ -393,6 +406,17 @@ impl DaemonOptions {
                 if self.db_password_file.is_none() {
                     self.db_password_file = section.db_password_file.map(|p| base.join(p));
                 }
+                if self.db_schema.is_none()
+                    && let Some(schema) = section.db_schema
+                {
+                    crate::db::check_schema_name(&schema).map_err(|e| {
+                        format!(
+                            "config file {}: [daemon] db_schema: {e}",
+                            file.path.display()
+                        )
+                    })?;
+                    self.db_schema = Some(schema);
+                }
                 if section.max_inflight_requests == Some(0) {
                     return Err(format!(
                         "config file {}: [daemon]: max_inflight_requests must be positive",
@@ -484,6 +508,7 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
         sandbox_root,
         mut builtin_plugins,
         db_password_file,
+        db_schema,
         confirm_allow_all,
         attach_dir,
         no_attach,
@@ -494,7 +519,7 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
     if let Some(limit) = max_inflight_requests {
         daemon_cfg.max_inflight_requests_per_conn = limit;
     }
-    let db = store_location(db, db_password_file.as_deref())?;
+    let db = store_location(db, db_password_file.as_deref(), db_schema)?;
     let production = prepared.profile == Profile::Production;
     if production && matches!(db, StoreLocation::Memory) {
         return Err("the production profile needs a durable database, not :memory:: pass --db PATH or --db postgres://URL".into());
@@ -556,7 +581,7 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
         TelemetryExporter::new(tel_cfg),
         catalog.clone(),
     );
-    runtime.set_exclusive_store(!matches!(db, StoreLocation::Postgres(_)));
+    runtime.set_exclusive_store(!matches!(db, StoreLocation::Postgres { .. }));
     runtime.set_limits(prepared.limits.clone());
     if let Some(file) = &prepared.config_file {
         runtime.set_developer_permission_rules(file.permission_rules(prepared.profile));
@@ -656,6 +681,7 @@ async fn register_providers(
 fn store_location(
     db: Option<String>,
     password_file: Option<&std::path::Path>,
+    schema: Option<String>,
 ) -> Result<StoreLocation, String> {
     let db = db.ok_or(
         "the production profile needs a durable database: pass --db PATH or --db postgres://URL",
@@ -664,11 +690,11 @@ fn store_location(
         Some(file) => with_password_file(&db, file)?,
         None => db,
     };
-    StoreLocation::parse(&db)
+    StoreLocation::parse(&db)?.with_schema(schema)
 }
 
 /// Usage of `borrild upgrade`.
-pub const UPGRADE_USAGE: &str = "borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--config FILE] [--profile development|production] [--check]";
+pub const UPGRADE_USAGE: &str = "borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--db-schema NAME] [--config FILE] [--profile development|production] [--check]";
 
 /// Runs `borrild upgrade`: reports where the store's schema stands and, without `--check`,
 /// upgrades it to this build's version. Nothing else starts: no runtime, providers or
@@ -680,7 +706,7 @@ pub async fn run_upgrade(args: Vec<String>) -> i32 {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--check" => check = true,
-            "--db" | "--db-password-file" | "--config" | "--profile" => {
+            "--db" | "--db-password-file" | "--db-schema" | "--config" | "--profile" => {
                 let Some(value) = iter.next() else {
                     eprintln!("{arg} needs a value\nUsage: {UPGRADE_USAGE}");
                     return 2;
@@ -710,7 +736,11 @@ pub async fn run_upgrade(args: Vec<String>) -> i32 {
         eprintln!("{message}");
         return 2;
     }
-    let db = match store_location(opts.db.take(), opts.db_password_file.as_deref()) {
+    let db = match store_location(
+        opts.db.take(),
+        opts.db_password_file.as_deref(),
+        opts.db_schema.take(),
+    ) {
         Ok(db) => db,
         Err(message) => {
             eprintln!("{message}");
@@ -753,7 +783,7 @@ pub async fn run_upgrade(args: Vec<String>) -> i32 {
         println!("nothing changed (--check)");
         return 0;
     }
-    if matches!(db, StoreLocation::Postgres(_)) {
+    if matches!(db, StoreLocation::Postgres { .. }) {
         println!(
             "PostgreSQL: the steps run in one transaction under the migration lock; take a backup with pg_dump first, because nothing here copies the data"
         );

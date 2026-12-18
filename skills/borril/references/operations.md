@@ -128,7 +128,7 @@ Check everything: `BORRIL_CONFIG=/etc/borril/borril.toml borril doctor --profile
 ## Postgres
 
 - Needs a `borrild` built with the `postgres` feature (the image has it; `cargo install borrild --features postgres`).
-- `--db postgres://borril@host:5432/borril?sslmode=require --db-password-file /etc/borril/db-password` (password never in the URL; TLS always verifies). Tables go in the first schema of the role's `search_path`; the first connection creates them.
+- `--db postgres://borril@host:5432/borril?sslmode=require --db-password-file /etc/borril/db-password` (password never in the URL; TLS always verifies). Tables go in the first schema of the role's `search_path`, or in `--db-schema NAME` (`[daemon] db_schema`), which the daemon creates when missing so deployments can share one database; the first connection creates the tables.
 - One daemon per schema (advisory lock): a second exits with `another borrild is using this database schema`. Losing the lock connection exits with status 1: run under a supervisor.
 - Differences from SQLite: crash recovery waits one lease (60 s) before resuming turns; no attach socket (`borril attach`/`repl` can't join); `--sandbox-root` or `--no-sandbox` required; no automatic backup before upgrades; `borril agents` and `borril doctor --db` don't read Postgres.
 

@@ -9,7 +9,7 @@ description: Every flag and subcommand of the Borril daemon, where it listens, h
 borrild [OPTIONS]
 borrild --version
 borrild health [--socket PATH]
-borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--config FILE] [--profile development|production] [--check]
+borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--db-schema NAME] [--config FILE] [--profile development|production] [--check]
 ```
 
 ```sh
@@ -45,6 +45,7 @@ When the database is a SQLite file, the daemon also serves an attach socket, so 
 - A Postgres schema is leased to one daemon. A second daemon on the same schema stops with "another borrild is using this database schema".
 - In development, an older schema is upgraded on start. In production, the daemon stops instead and you run `borrild upgrade`.
 - `--db-password-file FILE` reads the Postgres password from a file (without its trailing newline) and adds it to the URL, so it stays out of the process list. It needs a `postgres://` database.
+- `--db-schema NAME` keeps the tables in the Postgres schema `NAME` and creates it when missing, so several deployments can share one database. Unset, the daemon uses `[daemon] db_schema`, then the first schema on the connection's `search_path`. The name is lowercase ASCII letters, digits and underscores, starts with a letter or underscore and does not start with `pg_`. It needs a `postgres://` database. `borrild upgrade` takes it too.
 
 ## Options
 
@@ -66,6 +67,7 @@ When the database is a SQLite file, the daemon also serves an attach socket, so 
 | --- | --- | --- | --- |
 | `--db` | `PATH`, `sqlite://PATH`, `:memory:` or `postgres://URL` | see [Database](#database) | The database. |
 | `--db-password-file` | `FILE` | — | File holding the Postgres password. |
+| `--db-schema` | `NAME` | the first schema on the `search_path` | Postgres schema of the tables, created when missing. Also `[daemon] db_schema`. |
 | `--profile` | `development` or `production` | `BORRIL_PROFILE`, then the config file, then `development` | The profile. |
 | `--config` | `FILE.toml` | `BORRIL_CONFIG` | The config file. |
 | `--confirm-allow-all` | — | off | Under production, accept agents whose permission mode is `allow_all`. |

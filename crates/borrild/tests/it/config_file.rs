@@ -237,6 +237,112 @@ fn the_coding_root_comes_from_the_config_file_unless_a_flag_names_one() {
 }
 
 #[test]
+fn the_db_schema_comes_from_the_config_file_unless_a_flag_names_one() {
+    let dir = std::env::temp_dir().join(format!("borrild_db_schema_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("borril.toml");
+    std::fs::write(&path, "[daemon]\ndb_schema = \"support_desk\"\n").unwrap();
+    let from_file = prepare(&["--config", path.to_str().unwrap()]).unwrap();
+    assert_eq!(from_file.db_schema.as_deref(), Some("support_desk"));
+    let flagged = prepare(&["--config", path.to_str().unwrap(), "--db-schema", "billing"]).unwrap();
+    assert_eq!(flagged.db_schema.as_deref(), Some("billing"));
+    assert_eq!(prepare(&[]).unwrap().db_schema, None);
+    for bad in ["", "Billing", "bill-ing", "pg_x", "x\";drop"] {
+        assert!(prepare(&["--db-schema", bad]).is_err(), "{bad}");
+    }
+    assert!(prepare(&["--db-schema"]).is_err());
+    std::fs::write(&path, "[daemon]\ndb_schema = \"Bad Name\"\n").unwrap();
+    let error = prepare(&["--config", path.to_str().unwrap()]).unwrap_err();
+    assert!(error.contains("db_schema"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_db_schema_is_refused_for_sqlite_and_memory() {
+    let error = launch_error(&["--db", ":memory:", "--db-schema", "support"]).await;
+    assert!(
+        error.contains("--db-schema needs a postgres:// database"),
+        "{error}"
+    );
+    let dir = std::env::temp_dir().join(format!("borrild_db_schema_sqlite_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("app.db");
+    let (code, _, stderr) = borrild(&[
+        "upgrade",
+        "--db",
+        db.to_str().unwrap(),
+        "--db-schema",
+        "support",
+        "--check",
+    ]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains("--db-schema needs a postgres:// database"),
+        "{stderr}"
+    );
+    assert!(!db.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_db_schema_is_created_and_used_beside_another_in_one_database() {
+    let Ok(url) = std::env::var("BORRIL_TEST_POSTGRES_URL") else {
+        eprintln!("skipped: BORRIL_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let first = format!("borrild_s_{}", uuid::Uuid::new_v4().simple());
+    let second = format!("borrild_s_{}", uuid::Uuid::new_v4().simple());
+    let launch_in = |schema: String| {
+        let url = url.clone();
+        async move {
+            let opts = DaemonOptions::parse(
+                ["--db", &url, "--db-schema", &schema, "--no-sandbox"]
+                    .iter()
+                    .map(|s| s.to_string()),
+            )
+            .unwrap()
+            .expect("not --help");
+            borrild::launch::launch(opts).await.unwrap()
+        }
+    };
+    let status = |schema: String| {
+        let url = url.clone();
+        async move {
+            borril_runtime::PostgresStore::schema_status(
+                &url,
+                &borril_runtime::PostgresOptions {
+                    schema: Some(schema),
+                    ..borril_runtime::PostgresOptions::default()
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(status(first.clone()).await.current, 0);
+    let a = launch_in(first.clone()).await;
+    assert!(a.db.to_string().ends_with(&format!("(schema {first})")));
+    let b = launch_in(second.clone()).await;
+    for schema in [&first, &second] {
+        let found = status(schema.clone()).await;
+        assert_eq!(found.current, found.target, "{schema}");
+    }
+    let (code, stdout, stderr) =
+        borrild(&["upgrade", "--db", &url, "--db-schema", &first, "--check"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("up to date"), "{stdout}");
+    drop(a);
+    drop(b);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    for schema in [&first, &second] {
+        borril_runtime::store::postgres::drop_schema(&url, schema)
+            .await
+            .unwrap();
+    }
+}
+
+#[test]
 fn a_models_flag_file_is_layered_over_the_config_file_models() {
     let dir = std::env::temp_dir().join(format!("borrild_models_cfg_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
