@@ -209,24 +209,36 @@ class UsageSummary(TypedDict, total=False):
     total_cost_usd: float
 
 
-class InstanceInspection(TypedDict, total=False):
-    """A session's state as `Session.inspect` reports it.
+def _optional_int(value: Any) -> Optional[int]:
+    return None if value is None else int(value)
+
+
+@dataclass(frozen=True)
+class InstanceState:
+    """One stored session's state, as `inspect` and `list_instances` report it.
 
     Attributes:
+        instance_id: The session, as `template_id:key`.
+        template_id: The agent it runs.
         lifecycle: `"active"`, `"suspended"` and so on.
         resident: Whether the session is loaded.
+        checkpoint_seq: The history position its latest summary covers.
+        latest_event_seq: The newest durable event position, `0` when none.
         active_turn: The running turn, with its `phase`, or `None`. Its
             `spend` dict says where the turn stands against its spending
             limit, across its subagents: `spent_microdollars`,
             `reserved_microdollars` for calls still running,
             `cap_microdollars`, `allowance_microdollars`,
             `ceiling_microdollars` and `wrapping_up`.
+        suspended_interaction: The interaction the session waits on, with its
+            `interaction_id`, `kind`, `prompt` and `payload`, or `None`.
         usage_summary: Usage of every model call so far.
         last_turn_usage: Usage of the latest turn that called a model.
         context: Context size, or `None` while the session is not loaded.
         idle_compaction_due_at_ms: When an idle compaction is due, if armed.
         last_model_call_at_ms: When the last model request started.
         prompt_cache_expires_at_ms: When the prompt cache of that request expires.
+        raw: Every field the daemon sent, including ones not named here.
     """
 
     instance_id: str
@@ -234,14 +246,297 @@ class InstanceInspection(TypedDict, total=False):
     lifecycle: str
     resident: bool
     checkpoint_seq: int
+    latest_event_seq: int
     active_turn: Optional[dict[str, Any]]
     suspended_interaction: Optional[dict[str, Any]]
-    usage_summary: UsageSummary
+    usage_summary: Optional[UsageSummary]
     last_turn_usage: Optional[UsageSummary]
     context: Optional[ContextUsage]
     idle_compaction_due_at_ms: Optional[int]
     last_model_call_at_ms: Optional[int]
     prompt_cache_expires_at_ms: Optional[int]
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_wire(cls, raw: dict[str, Any]) -> "InstanceState":
+        """Builds the state from the daemon's instance object.
+
+        Args:
+            raw: One instance object from `instance.inspect` or `instance.list`.
+
+        Returns:
+            The parsed state.
+        """
+        return cls(
+            instance_id=str(raw.get("instance_id") or ""),
+            template_id=str(raw.get("template_id") or ""),
+            lifecycle=str(raw.get("lifecycle") or ""),
+            resident=bool(raw.get("resident")),
+            checkpoint_seq=int(raw.get("checkpoint_seq") or 0),
+            latest_event_seq=int(raw.get("latest_event_seq") or 0),
+            active_turn=raw.get("active_turn"),
+            suspended_interaction=raw.get("suspended_interaction"),
+            usage_summary=raw.get("usage_summary"),
+            last_turn_usage=raw.get("last_turn_usage"),
+            context=raw.get("context"),
+            idle_compaction_due_at_ms=_optional_int(
+                raw.get("idle_compaction_due_at_ms")
+            ),
+            last_model_call_at_ms=_optional_int(raw.get("last_model_call_at_ms")),
+            prompt_cache_expires_at_ms=_optional_int(
+                raw.get("prompt_cache_expires_at_ms")
+            ),
+            raw=dict(raw),
+        )
+
+
+@dataclass(frozen=True)
+class InstanceInspection:
+    """A session's state as `inspect` reports it, read without loading it.
+
+    Attributes:
+        found: Whether anything is stored for the session.
+        instance: The session's state, or `None` when nothing is stored.
+        active_subagents: Subagents of the session running now.
+        raw: The daemon's reply as it was sent.
+    """
+
+    found: bool
+    instance: Optional[InstanceState]
+    active_subagents: int
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_wire(cls, raw: dict[str, Any]) -> "InstanceInspection":
+        """Builds the inspection from the daemon's `instance.inspect` reply.
+
+        Args:
+            raw: The reply.
+
+        Returns:
+            The parsed inspection.
+        """
+        instance = raw.get("instance")
+        return cls(
+            found=bool(raw.get("found")),
+            instance=InstanceState.from_wire(instance) if instance else None,
+            active_subagents=int(raw.get("active_subagents") or 0),
+            raw=dict(raw),
+        )
+
+
+@dataclass(frozen=True)
+class EventRecord:
+    """One stored event of a session, as `events_since` and `wait_turn` return it.
+
+    It shares its `type` and fields with the matching event notification, so
+    one parser reads both.
+
+    Attributes:
+        type: The notification name, such as `"turn.completed"` or
+            `"interaction.answered"`.
+        event_seq: The event's durable position; page after it.
+        turn_id: The turn it belongs to.
+        durable: Always `True` for a stored event.
+        created_at_ms: When it was stored, if the daemon said.
+        data: The notification's fields, less `instance_id`, `event_seq` and
+            `stream_seq`.
+    """
+
+    type: str
+    event_seq: int
+    turn_id: str
+    durable: bool
+    created_at_ms: Optional[int]
+    data: dict[str, Any]
+
+    @classmethod
+    def from_wire(cls, raw: dict[str, Any]) -> "EventRecord":
+        """Builds the record from one entry of an `instance.events_since` reply.
+
+        Args:
+            raw: The record.
+
+        Returns:
+            The parsed record.
+        """
+        return cls(
+            type=str(raw.get("type") or ""),
+            event_seq=int(raw.get("event_seq") or 0),
+            turn_id=str(raw.get("turn_id") or ""),
+            durable=raw.get("durable", True) is True,
+            created_at_ms=_optional_int(raw.get("created_at_ms")),
+            data=dict(raw.get("data") or {}),
+        )
+
+    @property
+    def ends_turn(self) -> bool:
+        """Whether this event ends or suspends its turn."""
+        return self.type in (
+            "turn.completed",
+            "turn.failed",
+            "turn.gate_failed",
+            "turn.suspended",
+        )
+
+
+@dataclass(frozen=True)
+class EventPage:
+    """A page of a session's stored events, as `events_since` returns it.
+
+    Attributes:
+        events: The events after the cursor, oldest first.
+        latest_seq: The newest stored position, whatever cursor was asked for.
+        oldest_seq: The oldest position still stored, or `latest_seq + 1`
+            when none is.
+    """
+
+    events: list[EventRecord]
+    latest_seq: int
+    oldest_seq: int
+
+    @classmethod
+    def from_wire(cls, raw: dict[str, Any]) -> "EventPage":
+        """Builds the page from an `instance.events_since` reply.
+
+        Args:
+            raw: The reply.
+
+        Returns:
+            The parsed page.
+        """
+        latest = int(raw.get("latest_seq") or 0)
+        return cls(
+            events=[EventRecord.from_wire(r) for r in raw.get("events") or []],
+            latest_seq=latest,
+            oldest_seq=int(raw.get("oldest_seq") or latest + 1),
+        )
+
+    @property
+    def next_cursor(self) -> Optional[int]:
+        """The cursor to read the next page after, or `None` for an empty page."""
+        return self.events[-1].event_seq if self.events else None
+
+
+@dataclass(frozen=True)
+class HistoryPage:
+    """A page of a session's stored history, as `instance_history` returns it.
+
+    Attributes:
+        entries: History entries in order, each with its `seq`, `kind` and,
+            for a message or result a request named someone for, `principal`.
+        latest_seq: The position to read the next page after.
+    """
+
+    entries: list[dict[str, Any]]
+    latest_seq: int
+
+    @classmethod
+    def from_wire(cls, raw: dict[str, Any]) -> "HistoryPage":
+        """Builds the page from an `instance.history` reply.
+
+        Args:
+            raw: The reply.
+
+        Returns:
+            The parsed page.
+        """
+        return cls(
+            entries=list(raw.get("entries") or []),
+            latest_seq=int(raw.get("latest_seq") or 0),
+        )
+
+
+@dataclass(frozen=True)
+class ResumeResult:
+    """What answering a suspended interaction started.
+
+    Attributes:
+        turn_id: The resumed turn.
+        replayed: Whether this was a retry of the answer that already won,
+            matched by its idempotency key.
+    """
+
+    turn_id: str
+    replayed: bool
+
+    @classmethod
+    def from_wire(cls, raw: dict[str, Any]) -> "ResumeResult":
+        """Builds the result from an `instance.resume` reply.
+
+        Args:
+            raw: The reply.
+
+        Returns:
+            The parsed result.
+        """
+        return cls(
+            turn_id=str(raw.get("turn_id") or ""),
+            replayed=bool(raw.get("replayed")),
+        )
+
+
+@dataclass(frozen=True)
+class CancelResult:
+    """What a cancel stopped.
+
+    Attributes:
+        cancelled: Whether a turn was cancelled.
+        turn_id: The cancelled turn, or `None` when nothing was or the turn
+            was suspended without an id.
+    """
+
+    cancelled: bool
+    turn_id: Optional[str]
+
+    @classmethod
+    def from_wire(cls, raw: dict[str, Any]) -> "CancelResult":
+        """Builds the result from an `instance.cancel` reply.
+
+        Args:
+            raw: The reply.
+
+        Returns:
+            The parsed result.
+        """
+        turn_id = raw.get("turn_id")
+        return cls(
+            cancelled=bool(raw.get("cancelled")),
+            turn_id=None if turn_id is None else str(turn_id),
+        )
+
+
+@dataclass(frozen=True)
+class WatchEvent:
+    """One event `watch` yields: the runtime's rich event for terminals.
+
+    Attributes:
+        type: The event type, such as `"message_delta"`, `"user_message"` or
+            `"interaction_answered"`.
+        turn_id: The turn it belongs to, or `None` for an event of no turn.
+        data: Every field of the event, `type` included.
+    """
+
+    type: str
+    turn_id: Optional[str]
+    data: dict[str, Any]
+
+    @classmethod
+    def from_wire(cls, raw: dict[str, Any]) -> "WatchEvent":
+        """Builds the event from the `event` of an `agent.event` notification.
+
+        Args:
+            raw: The event object.
+
+        Returns:
+            The parsed event.
+        """
+        turn_id = raw.get("turn_id")
+        return cls(
+            type=str(raw.get("type") or ""),
+            turn_id=None if turn_id is None else str(turn_id),
+            data=dict(raw),
+        )
 
 
 class CompactionReport(TypedDict, total=False):
@@ -1476,12 +1771,18 @@ __all__ = [
     "BorrilSuspendedError",
     "BorrilTurnError",
     "BudgetPolicy",
+    "CancelResult",
     "Concurrency",
     "ContentPart",
     "CoreProfileSchema",
     "CoreProfileSlot",
+    "EventPage",
+    "EventRecord",
     "GateContext",
     "GateResult",
+    "HistoryPage",
+    "InstanceInspection",
+    "InstanceState",
     "ModelPolicy",
     "ModelPricing",
     "ModelRef",
@@ -1490,6 +1791,7 @@ __all__ = [
     "ProviderSpec",
     "ReasoningEffort",
     "ResumeDecision",
+    "ResumeResult",
     "Skill",
     "StreamMode",
     "SuspendResult",
@@ -1497,4 +1799,5 @@ __all__ = [
     "ToolContext",
     "ToolResult",
     "Trust",
+    "WatchEvent",
 ]

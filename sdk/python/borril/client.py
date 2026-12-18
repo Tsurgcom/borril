@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import (
     Any,
     AsyncGenerator,
-    AsyncIterator,
     Awaitable,
     Callable,
     Mapping,
@@ -53,16 +52,23 @@ from .types import (
     BorrilConnectionLost,
     BorrilEvent,
     BorrilRpcError,
+    CancelResult,
     CompactionReport,
     ContentPart,
     DailySpend,
+    EventPage,
+    EventRecord,
     GateContext,
     GateResult,
+    HistoryPage,
+    InstanceInspection,
+    InstanceState,
     ModelPricing,
     PermissionMode,
     ProviderSpec,
     ReasoningEffort,
     ResumeDecision,
+    ResumeResult,
     RuleScope,
     ScopedRule,
     StreamMode,
@@ -70,6 +76,7 @@ from .types import (
     Template,
     ToolContext,
     ToolResult,
+    WatchEvent,
     rpc_error,
 )
 from .wire import (
@@ -281,16 +288,6 @@ def _verify_peer_uid(
         )
 
 
-_TURN_ENDS = ("turn.completed", "turn.failed", "turn.gate_failed", "turn.suspended")
-
-
-def _ends_turn(record: dict[str, Any]) -> bool:
-    if record.get("type") in _TURN_ENDS:
-        return True
-    legacy = record.get("event") or {}
-    return "TurnFinished" in legacy or "TurnSuspended" in legacy
-
-
 def _route_turn_events(
     params: dict[str, Any], stream_id: Optional[str], deliver: Optional[str]
 ) -> None:
@@ -401,7 +398,7 @@ class _ActingAs:
             return call
         if inspect.isasyncgenfunction(target):
 
-            async def stream(*args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            async def stream(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
                 token = _PRINCIPAL.set(principal)
                 try:
                     async for item in target(*args, **kwargs):
@@ -2137,7 +2134,7 @@ class BorrilClient:
         limit: int = 100,
         offset: int = 0,
         key: Optional[str] = None,
-    ) -> list[dict[str, Any]]:
+    ) -> list[InstanceState]:
         """Lists stored sessions, most recently active first.
 
         A scoped connection lists only the sessions in its scope.
@@ -2153,8 +2150,7 @@ class BorrilClient:
                 pending approvals with `lifecycle="suspended"`.
 
         Returns:
-            Each session's inspection dictionary, as `inspect` reports under
-            `instance`.
+            Each session's state, as `inspect` reports it in `instance`.
 
         Raises:
             BorrilRpcError: The daemon rejected the request.
@@ -2171,7 +2167,7 @@ class BorrilClient:
         if key is not None:
             params["key"] = key
         res = await self._rpc("instance.list", params)
-        return list(res.get("instances", []))
+        return [InstanceState.from_wire(i) for i in res.get("instances", [])]
 
     async def instance_history(
         self,
@@ -2179,7 +2175,7 @@ class BorrilClient:
         *,
         after_seq: int = 0,
         limit: int = 100,
-    ) -> dict[str, Any]:
+    ) -> HistoryPage:
         """Returns a session's stored history entries after a position.
 
         Clients and observers receive user messages and steers with
@@ -2191,16 +2187,17 @@ class BorrilClient:
             limit: Most entries to return.
 
         Returns:
-            `{"entries": [...], "latest_seq": int}`.
+            The entries and the position to read the next page after.
 
         Raises:
             BorrilRpcError: The daemon rejected the request, for example an
                 invalid instance id.
         """
-        return await self._rpc(
+        res = await self._rpc(
             "instance.history",
             {"instance_id": instance_id, "after_seq": after_seq, "limit": limit},
         )
+        return HistoryPage.from_wire(res)
 
     async def query_traces(
         self,
@@ -2708,18 +2705,19 @@ class BorrilClient:
             params["stream_id"] = stream_id
         return await self._rpc("instance.subscribe", params)
 
-    async def watch(self, instance_id: str) -> AsyncIterator[dict[str, Any]]:
+    async def watch(self, instance_id: str) -> AsyncGenerator[WatchEvent, None]:
         """Follows every event of an instance, whatever started the work.
 
         Turns started by any client, scheduled and proactive turns, compaction, answers to
-        approvals and permission mode changes all arrive, as the runtime's event objects
+        approvals and permission mode changes all arrive, as the runtime's events
         with a ``type`` such as ``"message_delta"`` or ``"interaction_answered"``.
 
         Args:
             instance_id: The instance to follow, as ``"template:key"``.
 
         Returns:
-            An async iterator of event dictionaries that ends when the connection closes.
+            An async generator of events that ends when the connection closes;
+            ``aclose()`` stops watching.
 
         Raises:
             BorrilRpcError: If the daemon refuses, such as when the instance id is malformed.
@@ -2734,7 +2732,7 @@ class BorrilClient:
                 if isinstance(event, _StreamClosed):
                     watch.watch_id = None
                     return
-                yield event
+                yield WatchEvent.from_wire(event)
         finally:
             watches = self._watches.get(instance_id, [])
             if watch in watches:
@@ -2774,7 +2772,7 @@ class BorrilClient:
         until_terminal: bool = False,
         idle_timeout: Optional[float] = None,
         snapshot: bool = False,
-    ) -> AsyncIterator[BorrilEvent]:
+    ) -> AsyncGenerator[BorrilEvent, None]:
         """Yields an instance's stored and live events, oldest first.
 
         Most hosts want `Agent.on_reply` instead, which delivers the replies of
@@ -2889,7 +2887,7 @@ class BorrilClient:
         idempotency_key: Optional[str] = None,
         subscribe_deltas: bool = True,
         idle_timeout: Optional[float] = None,
-    ) -> AsyncIterator[BorrilEvent]:
+    ) -> AsyncGenerator[BorrilEvent, None]:
         """Dispatches a message and yields the events of its turn.
 
         Registers a temporary subscription, dispatches with
@@ -2959,7 +2957,7 @@ class BorrilClient:
         after_seq: int = 0,
         poll_interval: float = 0.2,
         timeout: float = 120.0,
-    ) -> dict[str, Any]:
+    ) -> EventRecord:
         """Waits for a turn to finish or suspend by polling its stored events.
 
         Polls `events_since` from `after_seq` until it finds a stored
@@ -2986,12 +2984,10 @@ class BorrilClient:
         deadline = loop.time() + timeout
         cursor = after_seq
         while True:
-            res = await self.events_since(instance_id, after_seq=cursor, limit=500)
-            for rec in res.get("events", []):
-                seq = int(rec.get("event_seq", cursor))
-                if seq > cursor:
-                    cursor = seq
-                if rec.get("turn_id") == turn_id and _ends_turn(rec):
+            page = await self.events_since(instance_id, after_seq=cursor, limit=500)
+            for rec in page.events:
+                cursor = max(cursor, rec.event_seq)
+                if rec.turn_id == turn_id and rec.ends_turn:
                     return rec
             if loop.time() >= deadline:
                 raise TimeoutError(
@@ -3026,7 +3022,7 @@ class BorrilClient:
         *,
         scope: str = "tree",
         turn_id: Optional[str] = None,
-    ) -> dict[str, Any]:
+    ) -> CancelResult:
         """Cancels a session's running or suspended turn, or a queued one.
 
         Also cancels pending host callbacks for the instance.
@@ -3040,8 +3036,7 @@ class BorrilClient:
                 alone, and so is the session's running turn.
 
         Returns:
-            The daemon's reply: `cancelled`, whether a turn was cancelled,
-            and its `turn_id`, or `None` when nothing was.
+            Whether a turn was cancelled, and which.
 
         Raises:
             BorrilRpcError: The daemon rejected the request.
@@ -3049,7 +3044,7 @@ class BorrilClient:
         params: dict[str, Any] = {"instance_id": instance_id, "scope": scope}
         if turn_id is not None:
             params["turn_id"] = turn_id
-        return await self._rpc("instance.cancel", params)
+        return CancelResult.from_wire(await self._rpc("instance.cancel", params))
 
     async def resume(
         self,
@@ -3061,7 +3056,7 @@ class BorrilClient:
         stream_id: Optional[str] = None,
         deliver: Optional[str] = None,
         idempotency_key: Optional[str] = None,
-    ) -> dict[str, Any]:
+    ) -> ResumeResult:
         """Answers a suspended interaction and lets the turn continue.
 
         The first answer wins and is stored with who gave it. A retry with
@@ -3082,8 +3077,8 @@ class BorrilClient:
             idempotency_key: A key that makes a retried answer apply once.
 
         Returns:
-            The daemon's reply: the resumed turn's `turn_id`, and
-            `replayed`, true when this was a retry of the winning answer.
+            The resumed turn, and whether this was a retry of the winning
+            answer.
 
         Raises:
             BorrilRpcError: The interaction was already answered
@@ -3100,7 +3095,7 @@ class BorrilClient:
         _route_turn_events(params, stream_id, deliver)
         if idempotency_key is not None:
             params["idempotency_key"] = idempotency_key
-        return await self._rpc("instance.resume", params)
+        return ResumeResult.from_wire(await self._rpc("instance.resume", params))
 
     async def resume_stream(
         self,
@@ -3110,7 +3105,7 @@ class BorrilClient:
         *,
         subscribe_deltas: bool = True,
         idle_timeout: Optional[float] = None,
-    ) -> AsyncIterator[BorrilEvent]:
+    ) -> AsyncGenerator[BorrilEvent, None]:
         """Resumes a suspended turn and yields the events of its resumed turn.
 
         Registers a temporary subscription, calls `resume` and yields the
@@ -3156,8 +3151,7 @@ class BorrilClient:
                 subscribe_deltas=subscribe_deltas,
                 stream_id=slot.stream_id,
             )
-            resumed_turn_id = str(res.get("turn_id") or "")
-            slot.turn_id = resumed_turn_id or None
+            slot.turn_id = res.turn_id or None
             async for item in self._consume_stream(
                 slot,
                 instance_id,
@@ -3199,11 +3193,11 @@ class BorrilClient:
         instance_id: str,
         after_seq: int = 0,
         limit: int = 100,
-    ) -> dict[str, Any]:
+    ) -> EventPage:
         """Returns a session's durable events after a sequence number.
 
-        Durable events include turn endings, suspensions, undo/redo and
-        failed proactive checks.
+        Durable events include turn endings, suspensions, answers to them,
+        undo/redo and failed proactive checks.
 
         Args:
             instance_id: Instance as `template_id:key`.
@@ -3211,12 +3205,9 @@ class BorrilClient:
             limit: Most events to return.
 
         Returns:
-            `{"events": [...], "latest_seq": int, "oldest_seq": int}`, where
-            `latest_seq` is the newest stored seq and `oldest_seq` the oldest
-            one still stored. Each record speaks the notification vocabulary:
-            `type` (such as `"turn.completed"`), `event_seq`, `turn_id`,
-            `durable` (always `True`), `created_at_ms` and `data`, the fields
-            the matching notification carries. Page with the last record's
+            The events, each in the notification vocabulary, with
+            `latest_seq`, the newest stored seq, and `oldest_seq`, the oldest
+            one still stored. Page with `next_cursor`, the last event's
             `event_seq`, not `latest_seq`.
 
         Raises:
@@ -3224,42 +3215,44 @@ class BorrilClient:
                 events that are no longer stored, `CURSOR_INVALID_CODE` when it
                 is past `latest_seq`, or another refusal.
         """
-        return await self._rpc(
+        res = await self._rpc(
             "instance.events_since",
             {"instance_id": instance_id, "after_seq": after_seq, "limit": limit},
         )
+        return EventPage.from_wire(res)
 
-    async def inspect(self, instance_id: str) -> dict[str, Any]:
+    async def inspect(self, instance_id: str) -> InstanceInspection:
         """Reads a session's state without loading it into memory.
 
         Args:
             instance_id: Instance as `template_id:key`.
 
         Returns:
-            `{"found": bool, "instance": {...}, "active_subagents": int}`.
-            `instance` is `None` when nothing is stored; otherwise it holds
-            the session's lifecycle, residency, active turn, suspended
-            interaction, usage, context, model and other state fields.
+            Whether anything is stored, the session's state when it is, and
+            how many of its subagents run now.
 
         Raises:
             BorrilRpcError: The daemon rejected the request, for example an
                 invalid instance id.
         """
-        return await self._rpc("instance.inspect", {"instance_id": instance_id})
+        res = await self._rpc("instance.inspect", {"instance_id": instance_id})
+        return InstanceInspection.from_wire(res)
 
     async def _turn_in_progress(self, instance_id: str) -> bool:
         try:
             res = await self.inspect(instance_id)
         except BorrilRpcError:
             return False
-        inst = res.get("instance") or {}
-        if inst.get("lifecycle") == "suspended" or inst.get("suspended_interaction"):
+        if res.instance is None:
             return False
-        if inst.get("active_turn"):
+        inst = res.instance
+        if inst.lifecycle == "suspended" or inst.suspended_interaction:
+            return False
+        if inst.active_turn:
             return True
         return (
-            int(inst.get("mailbox_queued") or 0) > 0
-            or int(inst.get("mailbox_claimed") or 0) > 0
+            int(inst.raw.get("mailbox_queued") or 0) > 0
+            or int(inst.raw.get("mailbox_claimed") or 0) > 0
         )
 
     async def _next_stream_item(

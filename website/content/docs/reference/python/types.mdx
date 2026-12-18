@@ -677,19 +677,100 @@ How a requested compaction ended.
 
 ## InstanceInspection
 
-A session's state as `Session.inspect` reports it.
+A session's state as `inspect` reports it, read without loading it. Each class below is frozen and built by its `from_wire(raw)` classmethod from the daemon's reply.
 
-| Parameter | Type | Default | Description |
+| Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `lifecycle` | `str` | required | `"active"`, `"suspended"` and so on. |
-| `resident` | `bool` | required | Whether the session is loaded. |
-| `active_turn` | `Optional[dict[str, Any]]` | required | The running turn, with its `phase`, or `None`. Its `spend` dict says where the turn stands against its spending limit, across its subagents: `spent_microdollars`, `reserved_microdollars` for calls still running, `cap_microdollars`, `allowance_microdollars`, `ceiling_microdollars` and `wrapping_up`. |
-| `usage_summary` | `UsageSummary` | required | Usage of every model call so far. |
-| `last_turn_usage` | `Optional[UsageSummary]` | required | Usage of the latest turn that called a model. |
-| `context` | `Optional[ContextUsage]` | required | Context size, or `None` while the session is not loaded. |
-| `idle_compaction_due_at_ms` | `Optional[int]` | required | When an idle compaction is due, if armed. |
-| `last_model_call_at_ms` | `Optional[int]` | required | When the last model request started. |
-| `prompt_cache_expires_at_ms` | `Optional[int]` | required | When the prompt cache of that request expires. |
+| `found` | `bool` | — | Whether anything is stored for the session. |
+| `instance` | `Optional[InstanceState]` | — | The session's state, or `None` when nothing is stored. |
+| `active_subagents` | `int` | — | Subagents of the session running now. |
+| `raw` | `dict[str, Any]` | `{}` | The daemon's reply as it was sent. |
+
+## InstanceState
+
+One stored session's state, as `inspect` and `list_instances` report it.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | — | The session, as `template_id:key`. |
+| `template_id` | `str` | — | The agent it runs. |
+| `lifecycle` | `str` | — | `"active"`, `"suspended"` and so on. |
+| `resident` | `bool` | — | Whether the session is loaded. |
+| `checkpoint_seq` | `int` | — | The history position its latest summary covers. |
+| `latest_event_seq` | `int` | — | The newest durable event position, `0` when none. |
+| `active_turn` | `Optional[dict[str, Any]]` | — | The running turn, with its `phase`, or `None`. Its `spend` dict says where the turn stands against its spending limit, across its subagents: `spent_microdollars`, `reserved_microdollars` for calls still running, `cap_microdollars`, `allowance_microdollars`, `ceiling_microdollars` and `wrapping_up`. |
+| `suspended_interaction` | `Optional[dict[str, Any]]` | — | The interaction the session waits on, with its `interaction_id`, `kind`, `prompt` and `payload`, or `None`. |
+| `usage_summary` | `Optional[UsageSummary]` | — | Usage of every model call so far. |
+| `last_turn_usage` | `Optional[UsageSummary]` | — | Usage of the latest turn that called a model. |
+| `context` | `Optional[ContextUsage]` | — | Context size, or `None` while the session is not loaded. |
+| `idle_compaction_due_at_ms` | `Optional[int]` | — | When an idle compaction is due, if armed. |
+| `last_model_call_at_ms` | `Optional[int]` | — | When the last model request started. |
+| `prompt_cache_expires_at_ms` | `Optional[int]` | — | When the prompt cache of that request expires. |
+| `raw` | `dict[str, Any]` | `{}` | Every field the daemon sent, including ones not named here, such as `model`. |
+
+## EventRecord
+
+One stored event of a session, as `events_since` and `wait_turn` return it. It shares its `type` and fields with the matching event notification, so one parser reads both.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `type` | `str` | — | The notification name, such as `"turn.completed"` or `"interaction.answered"`. |
+| `event_seq` | `int` | — | The event's durable position; page after it. |
+| `turn_id` | `str` | — | The turn it belongs to. |
+| `durable` | `bool` | — | Always `True` for a stored event. |
+| `created_at_ms` | `Optional[int]` | — | When it was stored, if the daemon said. |
+| `data` | `dict[str, Any]` | — | The notification's fields, less `instance_id`, `event_seq` and `stream_seq`. |
+
+`ends_turn` is true for `turn.completed`, `turn.failed`, `turn.gate_failed` and `turn.suspended`.
+
+## EventPage
+
+A page of a session's stored events, as `events_since` returns it.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `events` | `list[EventRecord]` | — | The events after the cursor, oldest first. |
+| `latest_seq` | `int` | — | The newest stored position, whatever cursor was asked for. |
+| `oldest_seq` | `int` | — | The oldest position still stored, or `latest_seq + 1` when none is. |
+
+`next_cursor` is the last event's `event_seq`, the cursor to read the next page after, or `None` for an empty page.
+
+## HistoryPage
+
+A page of a session's stored history, as `instance_history` and `Session.history` return it.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `entries` | `list[dict[str, Any]]` | — | History entries in order, each with its `seq`, `kind` and, for a message or result a request named someone for, `principal`. |
+| `latest_seq` | `int` | — | The position to read the next page after. |
+
+## ResumeResult
+
+What answering a suspended interaction started.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `turn_id` | `str` | — | The resumed turn. |
+| `replayed` | `bool` | — | Whether this was a retry of the answer that already won, matched by its idempotency key. |
+
+## CancelResult
+
+What a cancel stopped.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cancelled` | `bool` | — | Whether a turn was cancelled. |
+| `turn_id` | `Optional[str]` | — | The cancelled turn, or `None` when nothing was or the turn was suspended without an id. |
+
+## WatchEvent
+
+One event `watch` yields: the runtime's rich event for terminals.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `type` | `str` | — | The event type, such as `"message_delta"`, `"user_message"` or `"interaction_answered"`. |
+| `turn_id` | `Optional[str]` | — | The turn it belongs to, or `None` for an event of no turn. |
+| `data` | `dict[str, Any]` | — | Every field of the event, `type` included. |
 
 ## Template
 

@@ -19,6 +19,7 @@ from borril import (
     ProviderSpec,
     ResumeDecision,
     ToolContext,
+    WatchEvent,
     tool,
 )
 from borril.wire import (
@@ -333,7 +334,7 @@ class TestIsolation(GatewayCase):
             self.gateway.instance_for(Principal("bob")),
         )
         client = await self.raw_client()
-        self.assertFalse((await client.inspect(f"{AGENT}:bob"))["found"])
+        self.assertFalse((await client.inspect(f"{AGENT}:bob")).found)
 
         _, pend = await self.http.call("GET", "/v1/approvals", "alice")
         self.assertEqual(len(pend["approvals"]), 1)
@@ -360,12 +361,11 @@ class TestIsolation(GatewayCase):
         alice_inst = self.gateway.instance_for(Principal("alice"))
         client = await self.raw_client()
         listed = await client.list_instances(template_id=AGENT, lifecycle="suspended")
-        [entry] = [i for i in listed if i["instance_id"] == alice_inst]
-        self.assertEqual(
-            entry["suspended_interaction"]["payload"]["args"], {"amount": 5}
-        )
+        [entry] = [i for i in listed if i.instance_id == alice_inst]
+        assert entry.suspended_interaction is not None
+        self.assertEqual(entry.suspended_interaction["payload"]["args"], {"amount": 5})
         hist = await client.instance_history(alice_inst)
-        self.assertGreater(len(hist["entries"]), 0)
+        self.assertGreater(len(hist.entries), 0)
 
     async def test_g03_a_scoped_connection_is_refused_other_keys(self) -> None:
         """G-03: a connection scoped at hello reaches only its own keys."""
@@ -374,9 +374,9 @@ class TestIsolation(GatewayCase):
         alice_inst = self.gateway.instance_for(Principal("alice"))
         alice_key = alice_inst.split(":", 1)[1]
         mine = await self.raw_client(scope={"keys": [alice_key]})
-        self.assertTrue((await mine.inspect(alice_inst))["found"])
+        self.assertTrue((await mine.inspect(alice_inst)).found)
         listed = await mine.list_instances(template_id=AGENT)
-        self.assertEqual([i["instance_id"] for i in listed], [alice_inst])
+        self.assertEqual([i.instance_id for i in listed], [alice_inst])
         other = await self.raw_client(scope={"key_prefix": "u-none-"})
         for probe in (
             lambda: other.inspect(alice_inst),
@@ -402,7 +402,7 @@ class TestIsolation(GatewayCase):
             template_id=AGENT, lifecycle="suspended", key=alice_key
         )
         self.assertEqual(
-            [i["instance_id"] for i in listed],
+            [i.instance_id for i in listed],
             [self.gateway.instance_for(Principal("alice"))],
         )
 
@@ -458,9 +458,9 @@ class TestStreaming(GatewayCase):
         await self.wait_event("alice", "turn.completed")
         client = await self.raw_client()
         inst = self.gateway.instance_for(Principal("alice"))
-        [record] = (await client.events_since(inst))["events"]
-        self.assertEqual(record["type"], "turn.completed")
-        self.assertIs(record["durable"], True)
+        [record] = (await client.events_since(inst)).events
+        self.assertEqual(record.type, "turn.completed")
+        self.assertIs(record.durable, True)
 
     async def test_turn_finishes_after_its_stream_client_is_dropped(self) -> None:
         stop = asyncio.Event()
@@ -493,12 +493,12 @@ class TestStreaming(GatewayCase):
         client = await self.raw_client()
         inst = self.gateway.instance_for(Principal("alice"))
         res = await client.cancel(inst, turn_id="not-this-turn")
-        self.assertEqual(res["cancelled"], False)
+        self.assertEqual(res.cancelled, False)
         res = await client.cancel(inst, turn_id=turn)
-        self.assertEqual((res["cancelled"], res["turn_id"]), (True, turn))
+        self.assertEqual((res.cancelled, res.turn_id), (True, turn))
         await self.wait_event("alice", "turn.failed")
         res = await client.cancel(inst, turn_id=turn)
-        self.assertEqual(res["cancelled"], False)
+        self.assertEqual(res.cancelled, False)
 
 
 class TestCursor(GatewayCase):
@@ -543,7 +543,7 @@ class TestCursor(GatewayCase):
         self.assertEqual(cm.exception.code, CURSOR_INVALID_CODE)
         self.assertEqual((cm.exception.data or {}).get("latest_seq"), 1)
         res = await client.events_since(inst, after_seq=1)
-        self.assertEqual((res["events"], res["latest_seq"]), ([], 1))
+        self.assertEqual((res.events, res.latest_seq), ([], 1))
 
     async def test_g07_cursor_from_an_erased_session_is_detected(self) -> None:
         """G-07: sequence numbers restart after erasure, so an old cursor skips events."""
@@ -570,8 +570,8 @@ class TestCursor(GatewayCase):
         await self.wait_event("alice", "turn.completed")
         client = await self.raw_client()
         res = await client.events_since(inst, after_seq=0)
-        self.assertGreater(res["events"][0]["event_seq"], 1)
-        self.assertEqual(res["oldest_seq"], res["events"][0]["event_seq"])
+        self.assertGreater(res.events[0].event_seq, 1)
+        self.assertEqual(res.oldest_seq, res.events[0].event_seq)
         with self.assertRaises(BorrilRpcError) as cm:
             await client.events_since(inst, after_seq=1)
         self.assertEqual(cm.exception.code, CURSOR_EXPIRED_CODE)
@@ -616,9 +616,9 @@ class TestApprovals(GatewayCase):
         inst = self.gateway.instance_for(Principal("alice"))
         await alice.dispatch(inst, "chat", "pay")
         await self.wait_event("alice", "turn.suspended")
-        iid = (await client.inspect(inst))["instance"]["suspended_interaction"][
-            "interaction_id"
-        ]
+        state = (await client.inspect(inst)).instance
+        assert state is not None and state.suspended_interaction is not None
+        iid = str(state.suspended_interaction["interaction_id"])
         await alice.resume(inst, iid, ResumeDecision.approve())
         await self.wait_event("alice", "turn.completed")
         return client, inst, iid
@@ -628,7 +628,7 @@ class TestApprovals(GatewayCase):
         client connection's messages are sourced as a client, not the host."""
         watcher = await self.raw_client(role="observer")
         inst = self.gateway.instance_for(Principal("alice"))
-        seen: list[dict[str, Any]] = []
+        seen: list[WatchEvent] = []
 
         async def follow() -> None:
             async for ev in watcher.watch(inst):
@@ -638,34 +638,35 @@ class TestApprovals(GatewayCase):
         try:
             await self.principal_answers()
             for _ in range(100):
-                answered = [e for e in seen if e.get("type") == "interaction_answered"]
+                answered = [e for e in seen if e.type == "interaction_answered"]
                 if answered:
                     break
                 await asyncio.sleep(0.05)
         finally:
             task.cancel()
         self.assertEqual(
-            [(e["by"], e["principal"]) for e in answered], [("gateway", "alice")]
+            [(e.data["by"], e.data["principal"]) for e in answered],
+            [("gateway", "alice")],
         )
-        user = [e for e in seen if e.get("type") == "user_message"]
+        user = [e for e in seen if e.type == "user_message"]
         self.assertEqual(
-            user[0]["source"],
+            user[0].data["source"],
             {"by": "gateway", "kind": "client", "principal": "alice"},
         )
 
     async def test_g02_answer_is_durable_with_its_principal(self) -> None:
         """G-02: who answered is stored, in events_since and in history."""
         client, inst, iid = await self.principal_answers()
-        events = (await client.events_since(inst))["events"]
-        answered = [e for e in events if e["type"] == "interaction.answered"]
+        events = (await client.events_since(inst)).events
+        answered = [e for e in events if e.type == "interaction.answered"]
         self.assertEqual(len(answered), 1)
-        self.assertEqual(answered[0]["data"]["interaction_id"], iid)
-        self.assertEqual(answered[0]["data"]["principal"], "alice")
-        self.assertEqual(answered[0]["data"]["approved"], True)
+        self.assertEqual(answered[0].data["interaction_id"], iid)
+        self.assertEqual(answered[0].data["principal"], "alice")
+        self.assertEqual(answered[0].data["approved"], True)
         hist = await client.instance_history(inst)
-        results = [e for e in hist["entries"] if "ToolResult" in e["kind"]]
+        results = [e for e in hist.entries if "ToolResult" in e["kind"]]
         self.assertEqual(results[0]["principal"], "alice")
-        users = [e for e in hist["entries"] if "UserInput" in e["kind"]]
+        users = [e for e in hist.entries if "UserInput" in e["kind"]]
         self.assertEqual(users[0]["principal"], "alice")
 
     async def test_g05_answer_failures_have_distinct_codes(self) -> None:
@@ -685,7 +686,7 @@ class TestApprovals(GatewayCase):
         data = cm.exception.data or {}
         self.assertEqual(
             (data.get("principal"), data.get("approved"), data.get("turn_id")),
-            ("alice", True, first["turn_id"]),
+            ("alice", True, first.turn_id),
         )
 
     async def test_g18_retried_answer_with_the_same_key_is_applied_once(self) -> None:
@@ -699,12 +700,12 @@ class TestApprovals(GatewayCase):
         again = await client.resume(
             inst, iid, ResumeDecision.approve(), idempotency_key="answer-1"
         )
-        self.assertEqual(first["turn_id"], again["turn_id"])
-        self.assertIs(again["replayed"], True)
+        self.assertEqual(first.turn_id, again.turn_id)
+        self.assertIs(again.replayed, True)
         await self.wait_event("alice", "turn.completed")
-        events = (await client.events_since(inst))["events"]
+        events = (await client.events_since(inst)).events
         self.assertEqual(
-            len([e for e in events if e["type"] == "interaction.answered"]), 1
+            len([e for e in events if e.type == "interaction.answered"]), 1
         )
         with self.assertRaises(BorrilRpcError) as cm:
             await client.resume(
@@ -767,7 +768,7 @@ class TestRestart(GatewayCase):
         )
         results = [
             e["kind"]["ToolResult"]["content"]
-            for e in hist["entries"]
+            for e in hist.entries
             if "ToolResult" in e["kind"]
         ]
         self.assertEqual(results, [{"moved": 9}, {"moved": 9}])
@@ -959,11 +960,10 @@ class TestRoles(GatewayCase):
                 "daemon_stats": {"client": "ok", "observer": "ok"},
             },
         )
-        self.assertTrue((await client.inspect(inst))["found"])
+        self.assertTrue((await client.inspect(inst)).found)
 
 
 class TestSdkSurface(GatewayCase):
-    @unittest.expectedFailure
     async def test_g13_inspect_returns_a_typed_result(self) -> None:
         """G-13: inspect returns InstanceInspection, not a dict."""
         from borril import InstanceInspection

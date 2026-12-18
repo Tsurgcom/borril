@@ -254,7 +254,7 @@ from borril import attach
 
 async with attach("support.db", read_only=True) as observer:
     async for event in observer.watch("support:user-42"):
-        print(event["type"])
+        print(event.type)
 ```
 
 `watch` follows every event of a session, whatever started the turn: a web request, a schedule or another terminal. Without `read_only`, the attached client can also send messages, answer approvals and undo turns, but it never registers tools. From a shell, `borril repl` and `borril agent` attach the same way; see [Attach terminals](/docs/cli/attach).

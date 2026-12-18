@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncGenerator, Awaitable, Callable, Optional, TypeVar, cast
+from typing import Any, AsyncGenerator, Awaitable, Callable, Optional, TypeVar
 
 from borril import (
     BorrilClient,
     BorrilConnectionLost,
     BorrilEvent,
     BorrilRpcError,
+    CancelResult,
     ResumeDecision,
 )
 from borril.wire import (
@@ -159,19 +160,6 @@ class Answer:
     approved: bool
     turn_id: str
     replayed: bool
-
-
-@dataclass(frozen=True)
-class Cancelled:
-    """The outcome of a cancel.
-
-    Attributes:
-        cancelled: Whether a turn was cancelled.
-        turn_id: The cancelled turn, or `None` when nothing was.
-    """
-
-    cancelled: bool
-    turn_id: Optional[str]
 
 
 _CONFLICT_CODES = frozenset(
@@ -330,17 +318,14 @@ class Gateway:
             CursorExpired: The cursor points into events that are gone.
         """
         inst = self.instance_for(principal)
-        res = await self._call(principal, lambda c: c.events_since(inst, cursor, limit))
+        page = await self._call(
+            principal, lambda c: c.events_since(inst, cursor, limit)
+        )
         out = [
-            Event(
-                seq=int(rec["event_seq"]),
-                type=str(rec["type"]),
-                turn_id=str(rec.get("turn_id") or ""),
-                data=dict(rec.get("data") or {}),
-            )
-            for rec in res.get("events", [])
+            Event(seq=rec.event_seq, type=rec.type, turn_id=rec.turn_id, data=rec.data)
+            for rec in page.events
         ]
-        return out, out[-1].seq if out and out[-1].seq is not None else cursor
+        return out, page.next_cursor or cursor
 
     async def follow(
         self, principal: Principal, cursor: int = 0
@@ -363,12 +348,8 @@ class Gateway:
             CursorExpired: The cursor points into events that are gone.
         """
         inst = self.instance_for(principal)
-        client = self._client
-        stream = cast(
-            AsyncGenerator[BorrilEvent, None],
-            client.subscribe_stream(
-                inst, after_seq=cursor, idle_timeout=None, snapshot=True
-            ),
+        stream = self._client.subscribe_stream(
+            inst, after_seq=cursor, idle_timeout=None, snapshot=True
         )
         try:
             async for ev in stream:
@@ -398,7 +379,7 @@ class Gateway:
         )
         out: list[PendingApproval] = []
         for info in listed:
-            raw = info.get("suspended_interaction")
+            raw = info.suspended_interaction
             if not raw:
                 continue
             payload = raw.get("payload") or {}
@@ -455,13 +436,13 @@ class Gateway:
         return Answer(
             interaction_id=interaction_id,
             approved=approve,
-            turn_id=str(res.get("turn_id") or ""),
-            replayed=bool(res.get("replayed")),
+            turn_id=res.turn_id,
+            replayed=res.replayed,
         )
 
     async def cancel(
         self, principal: Principal, turn_id: Optional[str] = None
-    ) -> Cancelled:
+    ) -> CancelResult:
         """Cancels the principal's running turn, or one named turn.
 
         Args:
@@ -472,10 +453,7 @@ class Gateway:
             Whether a turn was cancelled, and which.
         """
         inst = self.instance_for(principal)
-        res = await self._call(principal, lambda c: c.cancel(inst, turn_id=turn_id))
-        return Cancelled(
-            cancelled=bool(res.get("cancelled")), turn_id=res.get("turn_id")
-        )
+        return await self._call(principal, lambda c: c.cancel(inst, turn_id=turn_id))
 
 
 def _event(ev: BorrilEvent) -> Event:

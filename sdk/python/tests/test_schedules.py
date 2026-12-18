@@ -10,6 +10,7 @@ from borril import (
     Agent,
     BorrilRpcError,
     BorrilSuspendedError,
+    EventRecord,
     ProviderSpec,
     Schedule,
     TimeSettings,
@@ -56,7 +57,8 @@ def deploy() -> str:
 
 
 async def inspect_instance(agent: Agent, instance_id: str) -> dict:
-    return (await agent.client.inspect(instance_id)).get("instance") or {}
+    state = (await agent.client.inspect(instance_id)).instance
+    return state.raw if state is not None else {}
 
 
 async def scheduled_turn_seen_by_subscriber(
@@ -111,11 +113,11 @@ def mock_agent(base_url: str, **kwargs) -> Agent:
     )
 
 
-async def wait_for_finished_turn(agent: Agent, instance_id: str) -> dict:
+async def wait_for_finished_turn(agent: Agent, instance_id: str) -> EventRecord:
     for _ in range(200):
-        res = await agent.client.events_since(instance_id, after_seq=0, limit=100)
-        for rec in res.get("events", []):
-            if rec["type"] in ("turn.completed", "turn.failed", "turn.gate_failed"):
+        page = await agent.client.events_since(instance_id, after_seq=0, limit=100)
+        for rec in page.events:
+            if rec.type in ("turn.completed", "turn.failed", "turn.gate_failed"):
                 return rec
         await asyncio.sleep(0.05)
     raise AssertionError(f"no scheduled turn finished on {instance_id}")
@@ -165,17 +167,17 @@ class TestSchedules(unittest.IsolatedAsyncioTestCase):
 
                 soon = await session.schedule("Follow up now.", delay=0.05)
                 rec = await wait_for_finished_turn(agent, session.instance_id)
-                self.assertEqual(rec["type"], "turn.completed")
+                self.assertEqual(rec.type, "turn.completed")
                 self.assertEqual(await session.schedules(), [])
 
                 history = await session.history()
                 inputs = [
                     e["kind"]["UserInput"]["payload"]
-                    for e in history["entries"]
+                    for e in history.entries
                     if "UserInput" in e["kind"]
                 ]
                 self.assertEqual(inputs, [{"message": "Follow up now."}])
-                self.assertTrue(rec["turn_id"].endswith(f"{soon.id}_1"))
+                self.assertTrue(rec.turn_id.endswith(f"{soon.id}_1"))
 
                 tools = [t["name"] for t in mock_llm.seen_bodies[0].get("tools", [])]
                 for name in ("schedule_wakeup", "list_schedules", "cancel_schedule"):

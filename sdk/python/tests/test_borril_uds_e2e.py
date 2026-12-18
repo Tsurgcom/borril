@@ -305,19 +305,20 @@ class TestBorrilPythonSdkE2E(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(traces["traces"]), 3)
 
                     hist = await obs.instance_history(instance_id)
-                    self.assertGreaterEqual(len(hist["entries"]), 3)
+                    self.assertGreaterEqual(len(hist.entries), 3)
 
                     listed = await obs.list_instances(template_id="subject_tutor")
                     self.assertEqual(len(listed), 1)
 
                 outbox = await borril.events_since(instance_id, after_seq=0)
-                self.assertEqual(outbox["latest_seq"], 1)
+                self.assertEqual(outbox.latest_seq, 1)
 
                 await borril.fork(instance_id, "subject_tutor:alice:calc_branch")
                 insp = await borril.inspect("subject_tutor:alice:calc_branch")
-                self.assertTrue(insp["found"])
-                self.assertFalse(insp["instance"]["resident"])
-                self.assertEqual(insp["instance"]["lifecycle"], "hibernated")
+                self.assertTrue(insp.found)
+                assert insp.instance is not None
+                self.assertFalse(insp.instance.resident)
+                self.assertEqual(insp.instance.lifecycle, "hibernated")
 
                 await borril.vault_insert(
                     entry_id="v_alg_1",
@@ -432,8 +433,9 @@ class TestBorrilPythonSdkE2E(unittest.IsolatedAsyncioTestCase):
 
                 await asyncio.sleep(0.06)
                 insp = await borril.inspect(instance_id)
-                self.assertEqual(insp["instance"]["lifecycle"], "suspended")
-                self.assertFalse(insp["instance"]["resident"])
+                assert insp.instance is not None
+                self.assertEqual(insp.instance.lifecycle, "suspended")
+                self.assertFalse(insp.instance.resident)
 
                 deltas: list[str] = []
                 resumed_events = []

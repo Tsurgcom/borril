@@ -782,7 +782,7 @@ Reject a plan with `resume(interaction_id, ResumeDecision.reject(...))`. The ses
 ### Session.cancel()
 
 ```python
-async def Session.cancel(*, scope: str = 'tree') -> dict[str, Any]
+async def Session.cancel(*, scope: str = 'tree') -> CancelResult
 ```
 
 Cancels the session's running turn, if any.
@@ -791,7 +791,7 @@ Cancels the session's running turn, if any.
 | --- | --- | --- | --- |
 | `scope` | `str` | `'tree'` | `"tree"` cancels the current turn and the subagents it spawned; `"turn"` cancels only the current turn. |
 
-**Returns:** The daemon's cancel result.
+**Returns:** Whether a turn was cancelled, and which, as a [`CancelResult`](/docs/reference/python/types#cancelresult).
 
 **Raises:**
 
@@ -1022,7 +1022,7 @@ Forks this session's history into a new session key.
 ### Session.history()
 
 ```python
-async def Session.history(*, after_seq: int = 0, limit: int = 100) -> dict[str, Any]
+async def Session.history(*, after_seq: int = 0, limit: int = 100) -> HistoryPage
 ```
 
 Returns the session's stored history entries after a position.
@@ -1034,17 +1034,17 @@ A tool result's entry keeps the details its tool attached for user interfaces in
 | `after_seq` | `int` | `0` | Return entries after this position. |
 | `limit` | `int` | `100` | The most entries to return. |
 
-**Returns:** `{"entries": [...], "latest_seq": int}`.
+**Returns:** A [`HistoryPage`](/docs/reference/python/types#historypage): the entries and the position to read the next page after.
 
 ### Session.inspect()
 
 ```python
-async def Session.inspect() -> dict[str, Any]
+async def Session.inspect() -> InstanceInspection
 ```
 
 Reads the session's state without loading it.
 
-**Returns:** `{"found": bool, "instance": {...}}`. The instance holds `lifecycle`, `active_turn`, `usage_summary` and `last_turn_usage` (tokens in and out, `tokens_cached` and `tokens_cache_write`, `total_cost_usd`), `context` (`tokens`, `compaction_threshold`, `context_window`; `None` while the session is not loaded), `idle_compaction_due_at_ms`, `last_model_call_at_ms` and `prompt_cache_expires_at_ms`.
+**Returns:** An [`InstanceInspection`](/docs/reference/python/types#instanceinspection): whether anything is stored and, in `instance`, the session's `lifecycle`, `active_turn`, `usage_summary` and `last_turn_usage` (tokens in and out, `tokens_cached` and `tokens_cache_write`, `total_cost_usd`), `context` (`tokens`, `compaction_threshold`, `context_window`; `None` while the session is not loaded), `idle_compaction_due_at_ms`, `last_model_call_at_ms` and `prompt_cache_expires_at_ms`.
 
 ### Session.model_status()
 

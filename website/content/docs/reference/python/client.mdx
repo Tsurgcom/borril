@@ -236,7 +236,7 @@ async def BorrilClient.cancel(
     *,
     scope: str = 'tree',
     turn_id: Optional[str] = None,
-) -> dict[str, Any]
+) -> CancelResult
 ```
 
 Cancels a session's running or suspended turn, or a queued one.
@@ -249,7 +249,7 @@ Also cancels pending host callbacks for the instance.
 | `scope` | `str` | `'tree'` | `"tree"` cancels the current turn and the subagents it spawned; `"turn"` cancels only the current turn. |
 | `turn_id` | `Optional[str]` | `None` | Cancel only this turn: running, suspended or queued. Any other turn, such as one that already finished, is left alone, and so is the session's running turn. |
 
-**Returns:** The daemon's reply: `cancelled`, whether a turn was cancelled, and its `turn_id`, or `None` when nothing was.
+**Returns:** Whether a turn was cancelled, and which, as a [`CancelResult`](/docs/reference/python/types#cancelresult).
 
 **Raises:**
 
@@ -507,7 +507,7 @@ async def BorrilClient.dispatch_stream(
     idempotency_key: Optional[str] = None,
     subscribe_deltas: bool = True,
     idle_timeout: Optional[float] = None,
-) -> AsyncIterator[BorrilEvent]
+) -> AsyncGenerator[BorrilEvent, None]
 ```
 
 Dispatches a message and yields the events of its turn.
@@ -578,12 +578,12 @@ async def BorrilClient.events_since(
     instance_id: str,
     after_seq: int = 0,
     limit: int = 100,
-) -> dict[str, Any]
+) -> EventPage
 ```
 
 Returns a session's durable events after a sequence number.
 
-Durable events include turn endings, suspensions, undo/redo and failed proactive checks.
+Durable events include turn endings, suspensions, answers to them, undo/redo and failed proactive checks.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -591,7 +591,7 @@ Durable events include turn endings, suspensions, undo/redo and failed proactive
 | `after_seq` | `int` | `0` | Return events with a sequence number greater than this. |
 | `limit` | `int` | `100` | Most events to return. |
 
-**Returns:** `{"events": [...], "latest_seq": int, "oldest_seq": int}`, where `latest_seq` is the newest stored seq and `oldest_seq` the oldest one still stored. Each record speaks the notification vocabulary: `type` (such as `"turn.completed"`), `event_seq`, `turn_id`, `durable` (always `True`), `created_at_ms` and `data`, the fields the matching notification carries. Page with the last record's `event_seq`, not `latest_seq`.
+**Returns:** An [`EventPage`](/docs/reference/python/types#eventpage): the events, each in the notification vocabulary, with `latest_seq`, the newest stored seq, and `oldest_seq`, the oldest one still stored. Page with `next_cursor`, the last event's `event_seq`, not `latest_seq`.
 
 **Raises:**
 
@@ -694,7 +694,7 @@ Use it as a decorator on a function taking one hook input dictionary. The handle
 ### BorrilClient.inspect()
 
 ```python
-async def BorrilClient.inspect(instance_id: str) -> dict[str, Any]
+async def BorrilClient.inspect(instance_id: str) -> InstanceInspection
 ```
 
 Reads a session's state without loading it into memory.
@@ -703,7 +703,7 @@ Reads a session's state without loading it into memory.
 | --- | --- | --- | --- |
 | `instance_id` | `str` | required | Instance as `template_id:key`. |
 
-**Returns:** `{"found": bool, "instance": {...}, "active_subagents": int}`. `instance` is `None` when nothing is stored; otherwise it holds the session's lifecycle, residency, active turn, suspended interaction, usage, context, model and other state fields.
+**Returns:** An [`InstanceInspection`](/docs/reference/python/types#instanceinspection): whether anything is stored, the session's state when it is, and how many of its subagents run now.
 
 **Raises:**
 
@@ -821,7 +821,7 @@ async def BorrilClient.instance_history(
     *,
     after_seq: int = 0,
     limit: int = 100,
-) -> dict[str, Any]
+) -> HistoryPage
 ```
 
 Returns a session's stored history entries after a position.
@@ -834,7 +834,7 @@ Clients and observers receive user messages and steers with credentials masked.
 | `after_seq` | `int` | `0` | Return entries after this history position. |
 | `limit` | `int` | `100` | Most entries to return. |
 
-**Returns:** `{"entries": [...], "latest_seq": int}`.
+**Returns:** A [`HistoryPage`](/docs/reference/python/types#historypage): the entries and the position to read the next page after.
 
 **Raises:**
 
@@ -876,7 +876,7 @@ async def BorrilClient.list_instances(
     limit: int = 100,
     offset: int = 0,
     key: Optional[str] = None,
-) -> list[dict[str, Any]]
+) -> list[InstanceState]
 ```
 
 Lists stored sessions, most recently active first.
@@ -892,7 +892,7 @@ A scoped connection lists only the sessions in its scope.
 | `offset` | `int` | `0` | Number of sessions to skip. |
 | `key` | `Optional[str]` | `None` | Only sessions with exactly this key, such as one user's pending approvals with `lifecycle="suspended"`. |
 
-**Returns:** Each session's inspection dictionary, as `inspect` reports under `instance`.
+**Returns:** Each session's [`InstanceState`](/docs/reference/python/types#instancestate), as `inspect` reports it in `instance`.
 
 **Raises:**
 
@@ -1460,7 +1460,7 @@ async def BorrilClient.resume(
     stream_id: Optional[str] = None,
     deliver: Optional[str] = None,
     idempotency_key: Optional[str] = None,
-) -> dict[str, Any]
+) -> ResumeResult
 ```
 
 Answers a suspended interaction and lets the turn continue.
@@ -1477,7 +1477,7 @@ The first answer wins and is stored with who gave it. A retry with the winning a
 | `deliver` | `Optional[str]` | `None` | As for `dispatch`. |
 | `idempotency_key` | `Optional[str]` | `None` | A key that makes a retried answer apply once. |
 
-**Returns:** The daemon's reply: the resumed turn's `turn_id`, and `replayed`, true when this was a retry of the winning answer.
+**Returns:** A [`ResumeResult`](/docs/reference/python/types#resumeresult): the resumed turn, and whether this was a retry of the winning answer.
 
 **Raises:**
 
@@ -1493,7 +1493,7 @@ async def BorrilClient.resume_stream(
     *,
     subscribe_deltas: bool = True,
     idle_timeout: Optional[float] = None,
-) -> AsyncIterator[BorrilEvent]
+) -> AsyncGenerator[BorrilEvent, None]
 ```
 
 Resumes a suspended turn and yields the events of its resumed turn.
@@ -1888,7 +1888,7 @@ async def BorrilClient.subscribe_stream(
     until_terminal: bool = False,
     idle_timeout: Optional[float] = None,
     snapshot: bool = False,
-) -> AsyncIterator[BorrilEvent]
+) -> AsyncGenerator[BorrilEvent, None]
 ```
 
 Yields an instance's stored and live events, oldest first.
@@ -2276,7 +2276,7 @@ async def BorrilClient.wait_turn(
     after_seq: int = 0,
     poll_interval: float = 0.2,
     timeout: float = 120.0,
-) -> dict[str, Any]
+) -> EventRecord
 ```
 
 Waits for a turn to finish or suspend by polling its stored events.
@@ -2301,18 +2301,18 @@ Polls `events_since` from `after_seq` until it finds a stored `turn.completed`, 
 ### BorrilClient.watch()
 
 ```python
-async def BorrilClient.watch(instance_id: str) -> AsyncIterator[dict[str, Any]]
+async def BorrilClient.watch(instance_id: str) -> AsyncGenerator[WatchEvent, None]
 ```
 
 Follows every event of an instance, whatever started the work.
 
-Turns started by any client, scheduled and proactive turns, compaction, answers to approvals and permission mode changes all arrive, as the runtime's event objects with a `type` such as `"message_delta"` or `"interaction_answered"`.
+Turns started by any client, scheduled and proactive turns, compaction, answers to approvals and permission mode changes all arrive, as the runtime's events with a `type` such as `"message_delta"` or `"interaction_answered"`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `instance_id` | `str` | required | The instance to follow, as `"template:key"`. |
 
-**Returns:** An async iterator of event dictionaries that ends when the connection closes.
+**Returns:** An async generator of [`WatchEvent`](/docs/reference/python/types#watchevent)s that ends when the connection closes; `aclose()` stops watching.
 
 **Raises:**
 
