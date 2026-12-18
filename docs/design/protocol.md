@@ -57,3 +57,11 @@ A coding agent keeps one conversation per user per project, in a database under 
 **Consequences.** A client that dispatched without a stream and relied on the broadcast copy subscribes, passes a `stream_id`, or passes `deliver: "caller"`. The Python SDK sends `stream_id` and `deliver: "caller"` for its own turn streams.
 
 **Code.** [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borrild/src/bridge.rs](../../crates/borrild/src/bridge.rs), [sdk/python/borril/client.py](../../sdk/python/borril/client.py)
+
+## A cursor that cannot be served is refused, never echoed
+
+**Decision.** `instance.events_since` and `instance.subscribe` keep `after_seq`. From protocol 0.16 their replies report `latest_seq`, the newest stored seq whatever cursor was asked for, and `oldest_seq`, the oldest seq still stored, or `latest_seq + 1` when none is. The daemon checks a cursor before it reads: a non-zero `after_seq` below `first_event_seq - 1`, from an erased earlier instance of the id, or below `oldest_seq - 1`, pruned, is refused as expired; only then is one past `latest_seq` refused as invalid. Both errors carry `after_seq`, `latest_seq` and `oldest_seq`. A 0.15 connection keeps the echoed cursor and no checks.
+
+**Why.** Echoing a cursor from the future back as `latest_seq` let a client that confused two sessions, or kept a cursor across an erasure, wait forever for events that would never come, or skip the ones that did. Seqs per instance id never go backwards ([stores](stores.md)), so a cursor from an erased session is always below the new session's first seq and is detected without a tombstone or an epoch field; checking expiry first means a recreated session with no events yet reports such a cursor as expired rather than invalid, whatever other sessions wrote meanwhile. An expired cursor means resync from history; an invalid one means the client restarts from `oldest_seq - 1`, or `0`.
+
+**Code.** [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borrild/src/wire.rs](../../crates/borrild/src/wire.rs)

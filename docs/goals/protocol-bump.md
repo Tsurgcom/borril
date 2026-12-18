@@ -11,8 +11,6 @@ One wire-protocol bump closes every gap the reference gateway in [`sdk/python/ex
 - **G-03** Any client connection reads and drives every user's session.
 - **G-04** No way to list one key's pending interactions.
 - **G-05** Stale, duplicate, wrong-session and role-refused answers are all `-32002` with no data.
-- **G-06** A cursor past the head is echoed back, not refused.
-- **G-07** Sequence numbers restart after erasure, so an old cursor silently skips events; pruned cursors are not detected.
 - **G-09** A reused idempotency key with a different payload is a generic store error.
 - **G-10** Overload is `-32603` like any internal fault; the per-connection limit is hard-coded.
 - **G-12** A stream opened mid-turn has no live state; durable events use a different vocabulary in `events_since` than in streams.
@@ -82,7 +80,6 @@ One wire-protocol bump closes every gap the reference gateway in [`sdk/python/ex
 Each one goes when its finding closes; none may be left.
 
 - `_translate` matching message text (`"too many requests waiting"`, `"is not suspended on interaction"`, `"idempotency key"`): G-05, G-09, G-10. It maps codes instead.
-- `check_cursor` and `latest_seq` (an extra `inspect` round trip before each read): G-06, G-07.
 - `events` parsing the Rust enum tag (`next(iter(raw))`): G-12.
 - `AnswerRecord`, `_answers`, `answers()` and `GET /v1/answers` kept in process memory: G-01, G-02. They read the stored `interaction.answered` events instead.
 - `ConnectionLost` on a lost `answer` reply: G-18.

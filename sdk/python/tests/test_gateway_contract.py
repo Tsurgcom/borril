@@ -544,7 +544,6 @@ class TestCursor(GatewayCase):
         status, _ = await self.http.call("GET", "/v1/events?cursor=x", "alice")
         self.assertEqual(status, 400)
 
-    @unittest.expectedFailure
     async def test_g06_daemon_refuses_a_cursor_past_the_head(self) -> None:
         """G-06: events_since should say the cursor is invalid or expired."""
         await self.send("alice", "m")
@@ -558,7 +557,6 @@ class TestCursor(GatewayCase):
         res = await client.events_since(inst, after_seq=1)
         self.assertEqual((res["events"], res["latest_seq"]), ([], 1))
 
-    @unittest.expectedFailure
     async def test_g07_cursor_from_an_erased_session_is_detected(self) -> None:
         """G-07: sequence numbers restart after erasure, so an old cursor skips events."""
         await self.send("alice", "before")
@@ -572,7 +570,6 @@ class TestCursor(GatewayCase):
         status, body = await self.http.call("GET", "/v1/events?cursor=1", "alice")
         self.assertEqual(status, 409, body)
 
-    @unittest.expectedFailure
     async def test_g07_daemon_keeps_seqs_monotonic_across_erasure(self) -> None:
         """G-07: a recreated session continues past its erased seqs, and the
         erased cursor is reported as expired."""

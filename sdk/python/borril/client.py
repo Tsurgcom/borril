@@ -2578,7 +2578,14 @@ class BorrilClient:
 
         Returns:
             The daemon's reply, with `subscription_id`, `instance_id`,
-            `after_seq`, `latest_seq` and `active_turn_id`.
+            `after_seq`, `latest_seq`, `oldest_seq`, `active_turn_id` and
+            `active_turn`, the running turn's state, tool and text, or `None`
+            when the session is idle.
+
+        Raises:
+            BorrilRpcError: `CURSOR_EXPIRED_CODE` when `after_seq` points into
+                events that are no longer stored, such as those of an erased
+                session; `CURSOR_INVALID_CODE` when it is past `latest_seq`.
 
         Raises:
             BorrilRpcError: The daemon rejected the request or the instance
@@ -2661,6 +2668,7 @@ class BorrilClient:
         subscribe_deltas: bool = True,
         until_terminal: bool = False,
         idle_timeout: Optional[float] = None,
+        snapshot: bool = False,
     ) -> AsyncIterator[BorrilEvent]:
         """Yields an instance's stored and live events, oldest first.
 
@@ -2679,11 +2687,16 @@ class BorrilClient:
                 subscription for one turn or `until_terminal` defaults to the
                 client's `stream_idle_timeout`; one that waits for any number of
                 future turns never times out unless this is set.
+            snapshot: First yield an `instance.subscribed` event whose `data` is
+                the daemon's subscribe reply, with `latest_seq`, `oldest_seq`
+                and `active_turn`, as soon as the subscription is in place.
 
         Yields:
             Each event.
 
         Raises:
+            BorrilRpcError: The daemon refused the cursor, as `subscribe`
+                describes.
             TimeoutError: The subscription was idle for `idle_timeout`.
             ConnectionError: The connection closed and could not be restored.
         """
@@ -2713,6 +2726,14 @@ class BorrilClient:
             sub_id = res.get("subscription_id")
             if sub_id is not None and slot.subscription_id is None:
                 slot.subscription_id = str(sub_id)
+            if snapshot:
+                active = res.get("active_turn") or {}
+                yield BorrilEvent(
+                    type="instance.subscribed",
+                    instance_id=instance_id,
+                    turn_id=str(active.get("turn_id") or ""),
+                    data=dict(res),
+                )
             async for item in self._consume_stream(
                 slot,
                 instance_id,

@@ -1156,10 +1156,10 @@ async fn handle_request(
         Method::InstanceCancel => (handle_cancel(state, params).await, None),
         Method::InstanceResume => handle_resume(state, session, params).await,
         Method::InstanceWatch => handle_watch(state, session, params).await,
-        Method::InstanceSubscribe => handle_subscribe(state, conn_id, params).await,
+        Method::InstanceSubscribe => handle_subscribe(state, session, params).await,
         Method::InstanceUnsubscribe => (handle_unsubscribe(state, conn_id, params).await, None),
         Method::InstanceFork => (handle_fork(state, params).await, None),
-        Method::InstanceEventsSince => (handle_events_since(state, params).await, None),
+        Method::InstanceEventsSince => (handle_events_since(state, session, params).await, None),
         Method::InstanceInspect => (handle_inspect(state, params).await, None),
         Method::InstanceList => (handle_instance_list(state, params).await, None),
         Method::InstanceHistory => (
@@ -4465,9 +4465,10 @@ struct SubscribeParams {
 
 async fn handle_subscribe(
     state: &Arc<DaemonState>,
-    conn_id: u64,
+    session: &ConnSession,
     params: Value,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
+    let conn_id = session.conn_id;
     let p: SubscribeParams = match serde_json::from_value(params) {
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e.to_string())), None),
@@ -4477,6 +4478,19 @@ async fn handle_subscribe(
         Err(e) => return (Err(RpcError::invalid_params(e)), None),
     };
 
+    let checked = session.speaks(CURSOR_VERSION);
+    let bounds = if checked {
+        let bounds = match CursorBounds::of(state, &id).await {
+            Ok(bounds) => bounds,
+            Err(e) => return (Err(e), None),
+        };
+        if let Err(e) = bounds.check(p.after_seq) {
+            return (Err(e), None);
+        }
+        Some(bounds)
+    } else {
+        None
+    };
     let (fanout_rx, info) = state.follow_and_inspect(&id).await;
     let latest_seq = info.latest_seq;
     let active_turn_id = info.active_turn_id;
@@ -4486,7 +4500,7 @@ async fn handle_subscribe(
         .register_subscription(conn_id, "sub", sub_cancel.clone())
         .await;
 
-    let reply = json!({
+    let mut reply = json!({
         "ok": true,
         "subscription_id": subscription_id,
         "instance_id": id.canonical(),
@@ -4494,6 +4508,10 @@ async fn handle_subscribe(
         "latest_seq": latest_seq,
         "active_turn_id": active_turn_id,
     });
+    if let Some(bounds) = bounds {
+        reply["latest_seq"] = json!(latest_seq.max(bounds.latest_seq));
+        reply["oldest_seq"] = json!(bounds.oldest_seq);
+    }
 
     let fwd = PostReplyForward::Subscribe {
         conn_id,
@@ -4611,17 +4629,88 @@ fn default_events_limit() -> usize {
     100
 }
 
-async fn handle_events_since(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+/// The protocol version from which cursors are checked and replies report `oldest_seq`.
+const CURSOR_VERSION: &str = "0.16";
+
+/// Where an instance's stored events start and end, to check a cursor against.
+struct CursorBounds {
+    latest_seq: u64,
+    oldest_seq: u64,
+    first_seq: Option<u64>,
+}
+
+impl CursorBounds {
+    async fn of(state: &DaemonState, id: &InstanceId) -> Result<Self, RpcError> {
+        let info = state
+            .runtime
+            .inspect(id)
+            .await
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        Ok(match info {
+            Some(info) => Self {
+                latest_seq: info.latest_event_seq,
+                oldest_seq: info.oldest_event_seq.max(1),
+                first_seq: Some(info.first_event_seq.max(1)),
+            },
+            None => Self {
+                latest_seq: 0,
+                oldest_seq: 1,
+                first_seq: None,
+            },
+        })
+    }
+
+    fn check(&self, after_seq: u64) -> Result<(), RpcError> {
+        let data = json!({
+            "after_seq": after_seq,
+            "latest_seq": self.latest_seq,
+            "oldest_seq": self.oldest_seq,
+        });
+        let before_first = self.first_seq.is_none_or(|first| after_seq + 1 < first);
+        if after_seq > 0 && (before_first || after_seq + 1 < self.oldest_seq) {
+            return Err(RpcError::cursor_expired(
+                format!(
+                    "cursor {after_seq} is from events that are no longer stored; resync from history"
+                ),
+                data,
+            ));
+        }
+        if after_seq > self.latest_seq {
+            return Err(RpcError::cursor_invalid(
+                format!(
+                    "cursor {after_seq} is past the newest stored event {}",
+                    self.latest_seq
+                ),
+                data,
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn handle_events_since(
+    state: &DaemonState,
+    session: &ConnSession,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: EventsSinceParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
     let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
+    let checked = session.speaks(CURSOR_VERSION);
+    let bounds = if checked {
+        let bounds = CursorBounds::of(state, &id).await?;
+        bounds.check(p.after_seq)?;
+        Some(bounds)
+    } else {
+        None
+    };
     let events = state
         .runtime
         .events_since(&id, p.after_seq, limit)
         .await
         .map_err(|e| RpcError::internal(e.to_string()))?;
-    let latest_seq = events.last().map(|e| e.event_seq).unwrap_or(p.after_seq);
+    let page_end = events.last().map(|e| e.event_seq).unwrap_or(p.after_seq);
     let events: Vec<Value> = events
         .into_iter()
         .map(|record| {
@@ -4633,10 +4722,17 @@ async fn handle_events_since(state: &DaemonState, params: Value) -> Result<Value
             out
         })
         .collect();
-    Ok(json!({
-        "events": events,
-        "latest_seq": latest_seq,
-    }))
+    Ok(match bounds {
+        Some(bounds) => json!({
+            "events": events,
+            "latest_seq": bounds.latest_seq.max(page_end),
+            "oldest_seq": bounds.oldest_seq,
+        }),
+        None => json!({
+            "events": events,
+            "latest_seq": page_end,
+        }),
+    })
 }
 
 #[derive(Deserialize)]

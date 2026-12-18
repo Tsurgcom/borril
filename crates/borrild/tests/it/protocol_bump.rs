@@ -449,7 +449,6 @@ async fn answer_and_role_failures_have_distinct_codes() {
 }
 
 #[tokio::test]
-#[ignore = "G-06: protocol bump"]
 async fn a_cursor_past_the_head_is_refused() {
     let (sock, shutdown, _host) = daemon(vec![answer("hi")]).await;
     let mut gw = Conn::open(&sock, json!({})).await;
@@ -479,7 +478,6 @@ async fn a_cursor_past_the_head_is_refused() {
 }
 
 #[tokio::test]
-#[ignore = "G-07: protocol bump"]
 async fn seqs_stay_monotonic_across_erasure_and_old_cursors_expire() {
     let (_sock, shutdown, mut host) = daemon(vec![answer("one"), answer("two")]).await;
     dispatch(&mut host, "a", "one").await;
