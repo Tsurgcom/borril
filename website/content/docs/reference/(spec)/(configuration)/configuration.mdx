@@ -174,12 +174,14 @@ A server has exactly one of `command` and `url`. `headers` applies only to a `ur
 | --- | --- | --- | --- |
 | `db` | string | `BORRIL_DB`, then `borril.db` in development | The database: a SQLite path, `sqlite://PATH`, `:memory:` or `postgres://URL`. Production refuses `:memory:` and needs one of them. Flag: `--db`. |
 | `db_password_file` | path | — | File holding the Postgres password, added to the URL so it stays out of the process list. Flag: `--db-password-file`. |
+| `db_schema` | string | the first schema on the connection's `search_path` | Postgres schema that holds the tables, created when missing, so several deployments can share one database. Lowercase ASCII letters, digits and underscores, starting with a letter or underscore and not with `pg_`. Refused with a SQLite database. Flag: `--db-schema`. |
 | `socket` | path | — | Unix socket to listen on. Flag: `--socket`. |
 | `allowed_uids` | list of whole numbers | `[]` | UIDs allowed to connect to the socket besides the daemon's own. Empty allows only the daemon's own UID. Flag: `--allow-uid`. |
 | `sandbox_root` | path | — | Directory of sandbox workspaces. Production needs it, or `sandbox = false`. Flag: `--sandbox-root`. |
 | `sandbox` | boolean | `true` | `false` turns the built-in bubblewrap sandbox off, as where `bwrap` can't create namespaces under Docker's default seccomp profile. Flag: `--no-sandbox`. |
 | `coding_root` | path | — | Project directory of the built-in `coding` plugin. Its tools read, write and run commands there on the host. Without it, no `coding` plugin is offered. Must be a directory. Flag: `--coding-root`. |
 | `coding_sandbox` | boolean | `false` | `true` runs the `coding` plugin's `bash` in bubblewrap with the project writable. Flag: `--coding-sandbox`. |
+| `coding_secret_paths` | list of strings | `[]` | Path patterns, such as `"secrets/**"` or `"~/.aws/**"`, of files the `coding` plugin treats as secret: their values are masked in reads and every later result, and `bash` refuses to print or copy them unless a person approves. `--coding-secret-path` flags are added after these. |
 | `models` | list of paths | — | More catalog files. They are added after the `--models` files. Flag: `--models`. |
 | `log_format` | `"text"` or `"json"` | `json` in production, `text` in development | Log line format. Flag: `--log-format`. |
 | `log_level` | string | `RUST_LOG`, then `warn,borrild=info,borril_plugins::wasm=info` | Log filter, such as `"warn,borrild=info"`. Flag: `--log-level`. |

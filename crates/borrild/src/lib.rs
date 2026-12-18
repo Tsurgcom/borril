@@ -67,6 +67,10 @@ pub struct BuiltinPlugins {
     pub coding_sealed_paths: Vec<PathBuf>,
     /// Keychain services whose entries `coding`'s `bash` may never read.
     pub coding_sealed_keychain_services: Vec<String>,
+    /// Path patterns, such as `secrets/**` or `~/.aws/**`, of files `coding` treats as
+    /// secret: their values are masked in reads and later results, and `bash` refuses to
+    /// print or copy them unless a person approves.
+    pub coding_secret_paths: Vec<String>,
     /// Whether `coding`'s `bash` runs in bubblewrap, using [`Self::sandbox_bwrap`], with the
     /// network as [`Self::sandbox_network`] says.
     pub coding_sandbox: bool,
@@ -112,6 +116,7 @@ impl BuiltinPlugins {
             python_limits: PythonLimits::default(),
             coding_root: None,
             coding_sealed_paths: Vec::new(),
+            coding_secret_paths: Vec::new(),
             coding_sealed_keychain_services: Vec::new(),
             coding_sandbox: false,
             coding_checkpoints: None,
@@ -174,6 +179,14 @@ impl BuiltinPlugins {
         if flag == "--coding-checkpoints" {
             let raw = value().ok_or_else(|| format!("{flag} requires an argument"))?;
             self.coding_checkpoints = Some(PathBuf::from(raw));
+            return Ok(true);
+        }
+        if flag == "--coding-secret-path" {
+            let raw = value().ok_or_else(|| format!("{flag} requires a path pattern"))?;
+            if raw.trim().is_empty() {
+                return Err(format!("{flag} requires a non-empty path pattern"));
+            }
+            self.coding_secret_paths.push(raw);
             return Ok(true);
         }
         if flag == "--coding-root" {
@@ -337,6 +350,9 @@ pub async fn register_builtin_plugins(
         }
         for service in &plugins.coding_sealed_keychain_services {
             coding = coding.seal_keychain_service(service);
+        }
+        for pattern in &plugins.coding_secret_paths {
+            coding = coding.secret_path(pattern);
         }
         if plugins.coding_sandbox {
             coding = coding.os_sandbox(

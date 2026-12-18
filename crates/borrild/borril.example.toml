@@ -108,6 +108,11 @@ rules = []
 # list (--db-password-file).
 # db_password_file = "/run/secrets/borril-db-password"
 
+# PostgreSQL schema that holds the tables, created when missing, so several deployments can
+# share one database (--db-schema). Lowercase letters, digits and underscores. Unset, the
+# first schema on the connection's search_path. Refused for SQLite.
+# db_schema = "support_desk"
+
 # Unix socket to listen on (--socket).
 # socket = "/run/borril/borril.sock"
 
@@ -129,6 +134,12 @@ rules = []
 
 # Run the coding plugin's bash in bubblewrap with the project writable (--coding-sandbox).
 # coding_sandbox = false
+
+# Path patterns of files the coding plugin treats as secret, as in a path rule
+# (--coding-secret-path, repeatable; flags are added after these). read and grep mask their
+# values, the values are masked in every later result, and bash refuses to print or copy
+# such a file unless a person approves.
+# coding_secret_paths = ["**/.env*", "secrets/**", "~/.aws/**"]
 
 # Requests one connection may run at once; as many again may queue, and beyond that a
 # request is refused as overloaded (--max-inflight-requests).

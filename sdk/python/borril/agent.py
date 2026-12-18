@@ -1634,6 +1634,7 @@ class Agent:
         time: Optional[TimeSettings] = None,
         sandbox: Optional[Sandbox] = None,
         daemon_args: Sequence[str] = (),
+        coding_secret_paths: Sequence[str] = (),
         subagents: Sequence["str | Agent"] = (),
         manage_subagents: bool = False,
         commands: Sequence[Command] = (),
@@ -1802,6 +1803,13 @@ class Agent:
                 needs `Sandbox(network=True)`). `None` keeps daemon defaults
                 (offline). Cannot be combined with `socket` or `client`.
             daemon_args: Extra command-line flags for the private daemon.
+            coding_secret_paths: Path patterns, such as `"secrets/**"` or
+                `"~/.aws/**"`, of files the private daemon's built-in `coding`
+                plugin treats as secret (`--coding-secret-path`). Their values
+                are masked in reads and every later result, and `bash` refuses
+                to print or copy them unless a person approves. Takes effect
+                only when `daemon_args` also passes `--coding-root`. Cannot be
+                combined with `socket` or `client`.
             profile: The private daemon's profile, `Profile.DEVELOPMENT` or
                 `Profile.PRODUCTION` (or `"development"` / `"production"`).
                 Production applies tighter defaults and startup checks,
@@ -1873,11 +1881,13 @@ class Agent:
                 `CustomPrompt`; a skill or plugin path holds no valid skill or
                 plugin; two different skills share a name; a plugin is listed
                 twice; `name` contains `:`; `name` is missing with a database file, `socket` or
-                `client`; `profile` names no profile; or `sandbox`,
-                `daemon_args` or `profile` is given with `socket` or `client`,
-                whose daemon was configured by whoever started it.
-            TypeError: `sandbox` is not a `Sandbox`, `daemon_args` is not a
-                sequence of strings, or another option has the wrong type.
+                `client`; `profile` names no profile; `coding_secret_paths`
+                holds an empty pattern; or `sandbox`, `daemon_args`,
+                `coding_secret_paths` or `profile` is given with `socket` or
+                `client`, whose daemon was configured by whoever started it.
+            TypeError: `sandbox` is not a `Sandbox`, `daemon_args` or
+                `coding_secret_paths` is not a sequence of strings, or another
+                option has the wrong type.
             OSError: A skill or plugin file cannot be read.
 
         Note:
@@ -1887,10 +1897,14 @@ class Agent:
             not in the constructor.
         """
         if (client is not None or socket is not None) and (
-            sandbox is not None or daemon_args or profile is not None
+            sandbox is not None
+            or daemon_args
+            or coding_secret_paths
+            or profile is not None
         ):
             raise ValueError(
-                "sandbox, daemon_args and profile configure the daemon the agent starts; "
+                "sandbox, daemon_args, coding_secret_paths and profile configure the "
+                "daemon the agent starts; "
                 "with socket or client, pass them to whoever starts that daemon"
             )
         self.model = model
@@ -1987,6 +2001,7 @@ class Agent:
                 sandbox=sandbox,
                 daemon_args=daemon_args,
                 profile=profile,
+                coding_secret_paths=coding_secret_paths,
             )
 
     async def start(self) -> "Agent":

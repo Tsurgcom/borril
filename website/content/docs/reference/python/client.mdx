@@ -937,6 +937,7 @@ BorrilClient.local(
     sandbox: Optional[Sandbox] = None,
     daemon_args: Sequence[str] = (),
     profile: Optional[Profile | str] = None,
+    coding_secret_paths: Sequence[str] = (),
 ) -> BorrilClient
 ```
 
@@ -955,13 +956,14 @@ Creates a client that starts its own `borrild` when it connects.
 | `sandbox` | `Optional[Sandbox]` | `None` | Limits, quota, expiry and network for the daemon's built-in sandbox. `None` keeps the daemon's defaults, with no network. |
 | `daemon_args` | `Sequence[str]` | `()` | Extra `borrild` command-line flags, added after the others. |
 | `profile` | `Optional[Profile \| str]` | `None` | The daemon's profile, `Profile.DEVELOPMENT` or `Profile.PRODUCTION`. `None` leaves it to `BORRIL_PROFILE`, then the config file `BORRIL_CONFIG` names, then development. |
+| `coding_secret_paths` | `Sequence[str]` | `()` | Path patterns, such as `"secrets/**"` or `"~/.aws/**"`, of files the built-in `coding` plugin treats as secret (`--coding-secret-path`). Their values are masked in reads and every later result, and `bash` refuses to print or copy them unless a person approves. Takes effect only when `daemon_args` also passes `--coding-root`. |
 
 **Returns:** A client that is not connected yet.
 
 **Raises:**
 
-- `TypeError`: `sandbox` is not a `Sandbox`, or `daemon_args` is not a sequence of strings.
-- `ValueError`: `profile` names no profile.
+- `TypeError`: `sandbox` is not a `Sandbox`, or `daemon_args` or `coding_secret_paths` is not a sequence of strings.
+- `ValueError`: `profile` names no profile, or `coding_secret_paths` holds an empty pattern.
 - `FileNotFoundError`: No `borrild` binary was found.
 
 ### BorrilClient.metrics_summary()

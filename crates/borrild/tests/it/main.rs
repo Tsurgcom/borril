@@ -1,5 +1,6 @@
 mod attach_e2e;
 mod client_events_e2e;
+mod coding_secrets;
 mod config_file;
 mod erasure_e2e;
 mod hardening_e2e;

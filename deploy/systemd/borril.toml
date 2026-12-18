@@ -7,6 +7,8 @@ db = "/var/lib/borril/borril.db"
 # For Postgres, keep the password out of the URL and in a file only borril can read:
 # db = "postgres://borril@127.0.0.1:5432/borril"
 # db_password_file = "/etc/borril/db-password"
+# To share that database with other deployments, give this one its own schema:
+# db_schema = "borril"
 socket = "/run/borril/borril.sock"
 sandbox_root = "/var/lib/borril/sandbox"
 log_format = "json"

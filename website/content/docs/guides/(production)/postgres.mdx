@@ -56,7 +56,16 @@ The first connection creates Borril's tables. The database role needs permission
 
 ### Give each deployment its own schema
 
-Borril keeps its tables in the first schema on the connection's `search_path`, usually `public`. To run several independent deployments on one database, give each its own role and set that role's `search_path`:
+Borril keeps its tables in the first schema on the connection's `search_path`, usually `public`. To run several independent deployments on one database, give each daemon its own schema with `--db-schema` (or `db_schema` in `[daemon]`). The daemon creates the schema when it is missing, so the role needs permission to create schemas in the database:
+
+```sh
+borrild --db postgres://borril@db.internal/borril --db-password-file /etc/borril/db-password \
+  --db-schema support_desk --sandbox-root /var/lib/borril/sandbox --profile production
+```
+
+Pass the same `--db-schema` to `borrild upgrade`. Schema names are lowercase ASCII letters, digits and underscores.
+
+Without the flag, you can instead give each deployment its own role and set that role's `search_path` to a schema you created:
 
 ```sql
 CREATE SCHEMA support_desk AUTHORIZATION borril_support;

@@ -25,6 +25,7 @@ agent = Agent(
     ),
     plugins=["coding", "web"],
     daemon_args=["--coding-root", project, "--coding-sandbox"],
+    coding_secret_paths=["**/.env*"],
     permission_mode=PermissionMode.ASK,
     max_steps_per_turn=60,
     db=Path("coder.db").resolve(),
@@ -137,7 +138,7 @@ In `auto` mode, known-safe commands such as `ls`, `cat`, `git status` and `git d
 
 ### Run commands in a sandbox
 
-`--coding-sandbox` on `borrild`, or `OsSandbox::new()` in Rust, runs `bash` in [bubblewrap](https://github.com/containers/bubblewrap): the project is writable, the rest of the file system is read-only, and there is no network. Files marked with `CodingPlugin::secret_path` are hidden from commands nobody approved; `borrild` marks none, so this is Rust only. `OsSandbox::network(true)`, or `--sandbox-network` on `borrild`, turns the network back on, and `writable_path` adds a directory such as a build cache.
+`--coding-sandbox` on `borrild`, or `OsSandbox::new()` in Rust, runs `bash` in [bubblewrap](https://github.com/containers/bubblewrap): the project is writable, the rest of the file system is read-only, and there is no network. Files marked secret, with `CodingPlugin::secret_path` in Rust or `coding_secret_paths` (`--coding-secret-path` on `borrild`) in Python, are hidden from commands nobody approved. `OsSandbox::network(true)`, or `--sandbox-network` on `borrild`, turns the network back on, and `writable_path` adds a directory such as a build cache.
 
 The sandbox is a second layer behind the permission rules, never a replacement. When bubblewrap is missing or can't create a sandbox, commands run without it and each result says why. `OsSandbox::check().await` tells you up front. In plan mode, `bash` runs only in the sandbox with the project read-only, and without one it asks before each command.
 
