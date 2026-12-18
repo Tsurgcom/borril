@@ -9,7 +9,8 @@ use crate::wire::{
     ALREADY_ANSWERED_CODE, DEFAULT_FRAME_BODY_TIMEOUT, IDEMPOTENCY_CONFLICT_CODE,
     INTERACTION_NOT_PENDING_CODE, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, OUT_OF_SCOPE_CODE,
     PROTOCOL_VERSION, ROLE_FORBIDDEN_CODE, RpcError, WireError, WireFrame,
-    negotiate_protocol_version, parse_instance_id, read_message_with_timeout, write_frame,
+    negotiate_protocol_version, parse_instance_id, read_message_with_timeout, version_at_least,
+    write_frame,
 };
 use borril_kernel::{
     ActiveHours, Answerer, BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart,
@@ -56,6 +57,9 @@ pub const MAX_ARTIFACT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 
 pub const DEFAULT_MAX_INFLIGHT_REQUESTS: usize = 64;
+
+const OVERLOAD_VERSION: &str = "0.16";
+const OVERLOAD_RETRY_AFTER_MS: u64 = 100;
 
 const OUTBOX_CATCH_UP_INTERVAL: Duration = Duration::from_millis(250);
 const OUTBOX_PAGE_SIZE: usize = 500;
@@ -488,6 +492,7 @@ impl DaemonState {
             active_turn_id: info
                 .as_ref()
                 .and_then(|i| i.active_turn.as_ref().map(|t| t.turn_id.clone())),
+            active_turn: info.as_ref().and_then(|i| i.active_turn.clone()),
             suspended_interaction: info.and_then(|i| i.suspended_interaction),
         };
         (fanout_rx, summary)
@@ -590,6 +595,7 @@ impl DaemonState {
 struct InstanceInspectSummary {
     latest_seq: u64,
     active_turn_id: Option<String>,
+    active_turn: Option<borril_runtime::LiveTurnStatus>,
     suspended_interaction: Option<borril_kernel::PendingInteraction>,
 }
 
@@ -600,7 +606,7 @@ struct ConnSession {
     ceiling: PeerRole,
     label: StdMutex<Option<String>>,
     ordered_requests: AtomicBool,
-    protocol_version: StdMutex<String>,
+    protocol_version: Arc<StdMutex<String>>,
     scope: StdMutex<Option<KeyScope>>,
 }
 
@@ -613,19 +619,9 @@ impl ConnSession {
             ceiling,
             label: StdMutex::new(None),
             ordered_requests: AtomicBool::new(false),
-            protocol_version: StdMutex::new(MIN_PROTOCOL_VERSION.to_string()),
+            protocol_version: Arc::new(StdMutex::new(MIN_PROTOCOL_VERSION.to_string())),
             scope: StdMutex::new(None),
         }
-    }
-
-    fn version_at_least(&self, minimum: &str) -> bool {
-        crate::wire::version_at_least(
-            &self
-                .protocol_version
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-            minimum,
-        )
     }
 
     fn scope(&self) -> Option<KeyScope> {
@@ -646,6 +642,16 @@ impl ConnSession {
             principal,
             idempotency_key,
         }
+    }
+
+    fn speaks(&self, floor: &str) -> bool {
+        version_at_least(
+            &self
+                .protocol_version
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            floor,
+        )
     }
 
     fn role(&self) -> PeerRole {
@@ -748,7 +754,13 @@ async fn write_frame_safe<W: AsyncWrite + Unpin>(
             }
             WireFrame::Notification { method, params } => {
                 let mut compact = serde_json::Map::new();
-                for key in ["instance_id", "turn_id", "event_seq", "stream_seq"] {
+                for key in [
+                    "instance_id",
+                    "turn_id",
+                    "event_seq",
+                    "stream_seq",
+                    "durable",
+                ] {
                     if let Some(v) = params.get(key) {
                         compact.insert(key.into(), v.clone());
                     }
@@ -802,6 +814,7 @@ pub async fn serve_connection_as<R, W>(
     let conn_id = state.hub.alloc_conn_id();
     let (reliable_tx, mut reliable_rx) = mpsc::channel::<SequencedFrame>(512);
     let (ephemeral_tx, mut ephemeral_rx) = mpsc::channel::<SequencedFrame>(256);
+    let session = Arc::new(ConnSession::new(conn_id, ceiling));
 
     state
         .hub
@@ -812,6 +825,7 @@ pub async fn serve_connection_as<R, W>(
             next_stream_seq: Arc::new(AtomicU64::new(1)),
             closed: Arc::new(AtomicBool::new(false)),
             opt_out_notifications: Arc::new(RwLock::new(HashSet::new())),
+            protocol_version: session.protocol_version.clone(),
         })
         .await;
 
@@ -889,7 +903,6 @@ pub async fn serve_connection_as<R, W>(
 
     let req_tasks = TaskTracker::new();
     let peer_closed = CancellationToken::new();
-    let session = Arc::new(ConnSession::new(conn_id, ceiling));
     let max_inflight = state.config.max_inflight_requests_per_conn.max(1);
     let req_sem = Arc::new(Semaphore::new(max_inflight));
     let body_timeout = Some(state.config.frame_body_timeout);
@@ -1017,15 +1030,25 @@ pub async fn serve_connection_as<R, W>(
                 match request_tx.try_send((id, method, params, principal)) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full((id, _, _, _))) => {
+                        let message = format!(
+                            "too many requests waiting on this connection (limit {max_inflight} in flight plus {max_inflight} queued)"
+                        );
+                        let err = if session.speaks(OVERLOAD_VERSION) {
+                            RpcError::overloaded(
+                                message,
+                                json!({
+                                    "retry_after_ms": OVERLOAD_RETRY_AFTER_MS,
+                                    "max_inflight": max_inflight,
+                                    "max_queued": max_inflight,
+                                }),
+                            )
+                        } else {
+                            RpcError::internal(message)
+                        };
                         let _ = reliable_tx
                             .send(SequencedFrame {
                                 seq: 0,
-                                frame: WireFrame::err_response(
-                                    id,
-                                    RpcError::internal(format!(
-                                        "too many requests waiting on this connection (limit {max_inflight} in flight plus {max_inflight} queued)"
-                                    )),
-                                ),
+                                frame: WireFrame::err_response(id, err),
                             })
                             .await;
                     }
@@ -1120,7 +1143,7 @@ fn role_allows(session: &ConnSession, method: &str, params: &Value) -> Result<()
             PeerRole::Host => "",
         }
     ));
-    if session.version_at_least("0.16") {
+    if session.speaks("0.16") {
         return Err(RpcError::with_code(
             ROLE_FORBIDDEN_CODE,
             refused.message,
@@ -1272,10 +1295,10 @@ async fn handle_request(
         Method::InstanceCancel => (handle_cancel(state, session, params).await, None),
         Method::InstanceResume => handle_resume(state, session, principal, params).await,
         Method::InstanceWatch => handle_watch(state, session, params).await,
-        Method::InstanceSubscribe => handle_subscribe(state, conn_id, params).await,
+        Method::InstanceSubscribe => handle_subscribe(state, session, params).await,
         Method::InstanceUnsubscribe => (handle_unsubscribe(state, conn_id, params).await, None),
         Method::InstanceFork => (handle_fork(state, params).await, None),
-        Method::InstanceEventsSince => (handle_events_since(state, params).await, None),
+        Method::InstanceEventsSince => (handle_events_since(state, session, params).await, None),
         Method::InstanceInspect => (handle_inspect(state, params).await, None),
         Method::InstanceList => (handle_instance_list(state, session, params).await, None),
         Method::InstanceHistory => (handle_instance_history(state, session, params).await, None),
@@ -1329,7 +1352,7 @@ async fn handle_request(
         Method::InstanceRedo => (handle_instance_redo(state, params).await, None),
         Method::InstanceCheckpoints => (handle_instance_checkpoints(state, params).await, None),
         Method::InstanceRestoreFiles => (handle_instance_restore_files(state, params).await, None),
-        Method::InstanceEdit => handle_instance_edit(state, conn_id, params).await,
+        Method::InstanceEdit => handle_instance_edit(state, session, params).await,
         Method::ProactiveCheck => (handle_proactive_check(state, params).await, None),
         Method::SandboxWorkspace => (handle_sandbox_workspace(state, params).await, None),
         Method::SubagentList => (handle_subagent_list(state, params).await, None),
@@ -1490,6 +1513,12 @@ async fn handle_hello(
     session
         .ordered_requests
         .store(p.capabilities.ordered_requests, Ordering::Release);
+    negotiated.clone_into(
+        &mut session
+            .protocol_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
     let opt_out: HashSet<String> = p.capabilities.opt_out_notifications.into_iter().collect();
     if !opt_out.is_empty() {
         state
@@ -1509,6 +1538,7 @@ async fn handle_hello(
         "daemon_boot_id": state.runtime.boot_id(),
         "event_log": state.runtime.event_log_id().await.ok(),
         "reaped_orphans": state.reaped_orphans,
+        "max_inflight_requests": state.config.max_inflight_requests_per_conn.max(1),
         "capabilities": {
             "subscribe": true,
             "event_seq": true,
@@ -1563,6 +1593,7 @@ async fn handle_daemon_stats(state: &DaemonState) -> Result<Value, RpcError> {
         "active_turns": state.runtime.active_turn_count().await,
         "active_subagents": state.runtime.active_subagent_count(),
         "pending_host_callbacks": state.hub.pending_callback_count(),
+        "max_inflight_requests": state.config.max_inflight_requests_per_conn.max(1),
         "reaped_orphans": state.reaped_orphans,
         "active_hooks": active_hooks,
         "registered_counts": {
@@ -3289,6 +3320,8 @@ struct DispatchParams {
     #[serde(default)]
     stream_id: Option<String>,
     #[serde(default)]
+    deliver: Option<Deliver>,
+    #[serde(default)]
     parse_commands: bool,
 }
 
@@ -3297,7 +3330,7 @@ fn default_true() -> bool {
 }
 
 fn session_rpc_error(session: &ConnSession, e: RuntimeError) -> RpcError {
-    if !session.version_at_least("0.16") {
+    if !session.speaks("0.16") {
         return match e {
             RuntimeError::AlreadyAnswered(_) | RuntimeError::InvalidResume { .. } => {
                 RpcError::validation(e.to_string())
@@ -3340,6 +3373,32 @@ fn session_rpc_error(session: &ConnSession, e: RuntimeError) -> RpcError {
             json!({ "idempotency_key": idempotency_key, "turn_id": turn_id }),
         ),
         _ => runtime_rpc_error(e),
+    }
+}
+
+/// The protocol version from which a turn's events go only where `deliver` sends them.
+const DELIVERY_VERSION: &str = "0.16";
+
+/// Where the events of a turn a request starts are sent.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Deliver {
+    None,
+    Caller,
+}
+
+fn delivers_to_caller(
+    session: &ConnSession,
+    deliver: Option<Deliver>,
+    stream_id: Option<&str>,
+) -> bool {
+    if !session.speaks(DELIVERY_VERSION) {
+        return true;
+    }
+    match deliver {
+        Some(Deliver::Caller) => true,
+        Some(Deliver::None) => false,
+        None => stream_id.is_some(),
     }
 }
 
@@ -3443,6 +3502,10 @@ struct CommandInvokeParams {
     name: String,
     #[serde(default)]
     args: Option<Value>,
+    #[serde(default, rename = "deliver")]
+    _deliver: Option<Deliver>,
+    #[serde(default, rename = "stream_id")]
+    _stream_id: Option<String>,
 }
 
 async fn handle_command_invoke(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
@@ -3510,7 +3573,12 @@ async fn handle_dispatch(
         }
     }
 
-    let (fanout_rx, initial_durable_seq) = state.follow_with_durable_seq(&id).await;
+    let to_caller = delivers_to_caller(session, p.deliver, p.stream_id.as_deref());
+    let followed = if to_caller {
+        Some(state.follow_with_durable_seq(&id).await)
+    } else {
+        None
+    };
     let port_id = match p.port_id {
         Some(port) => port,
         None => state
@@ -3544,6 +3612,9 @@ async fn handle_dispatch(
         "deduplicated": handle.deduplicated,
     });
 
+    let Some((fanout_rx, initial_durable_seq)) = followed else {
+        return (Ok(reply), None);
+    };
     if handle.deduplicated
         && let Some((ev_seq, terminal_ev)) = state
             .find_terminal_event_for_turn(&id, &handle.turn_id)
@@ -4232,6 +4303,10 @@ async fn handle_instance_export(state: &DaemonState, params: Value) -> Result<Va
 struct SteerParams {
     instance_id: String,
     content: String,
+    #[serde(default, rename = "deliver")]
+    _deliver: Option<Deliver>,
+    #[serde(default, rename = "stream_id")]
+    _stream_id: Option<String>,
 }
 
 async fn handle_steer(
@@ -4365,11 +4440,13 @@ struct EditParams {
     subscribe_deltas: bool,
     #[serde(default)]
     stream_id: Option<String>,
+    #[serde(default)]
+    deliver: Option<Deliver>,
 }
 
 async fn handle_instance_edit(
     state: &Arc<DaemonState>,
-    conn_id: u64,
+    session: &ConnSession,
     params: Value,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
     let p: EditParams = match serde_json::from_value(params) {
@@ -4380,7 +4457,11 @@ async fn handle_instance_edit(
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e)), None),
     };
-    let (fanout_rx, initial_durable_seq) = state.follow_with_durable_seq(&id).await;
+    let followed = if delivers_to_caller(session, p.deliver, p.stream_id.as_deref()) {
+        Some(state.follow_with_durable_seq(&id).await)
+    } else {
+        None
+    };
     let handle = match state
         .runtime
         .edit(
@@ -4400,8 +4481,11 @@ async fn handle_instance_edit(
         "turn_id": handle.dispatch.turn_id,
         "undone": handle.undone,
     });
+    let Some((fanout_rx, initial_durable_seq)) = followed else {
+        return (Ok(reply), None);
+    };
     let fwd = PostReplyForward::live(
-        conn_id,
+        session.conn_id,
         p.stream_id,
         &id,
         Some(handle.dispatch.turn_id),
@@ -4437,7 +4521,7 @@ async fn handle_cancel(
         "tree" | "Tree" => CancelScope::Tree,
         _ => CancelScope::Turn,
     };
-    if session.version_at_least("0.16") {
+    if session.speaks("0.16") {
         let cancelled = match &p.turn_id {
             Some(turn_id) => {
                 let cancelled = state
@@ -4487,6 +4571,8 @@ struct ResumeParams {
     stream_id: Option<String>,
     #[serde(default)]
     idempotency_key: Option<String>,
+    #[serde(default)]
+    deliver: Option<Deliver>,
 }
 
 #[derive(Deserialize)]
@@ -4561,7 +4647,11 @@ async fn handle_resume(
     };
     let decision = p.decision.into_kernel();
 
-    let (fanout_rx, initial_durable_seq) = state.follow_with_durable_seq(&id).await;
+    let followed = if delivers_to_caller(session, p.deliver, p.stream_id.as_deref()) {
+        Some(state.follow_with_durable_seq(&id).await)
+    } else {
+        None
+    };
 
     let resumed = match (answers, plan_mode) {
         (Some(answers), _) => {
@@ -4593,7 +4683,7 @@ async fn handle_resume(
     } else {
         Some(handle.turn_id.clone())
     };
-    let reply = if session.version_at_least("0.16") {
+    let reply = if session.speaks("0.16") {
         json!({ "turn_id": handle.turn_id, "replayed": handle.replayed })
     } else {
         json!({ "ok": true, "turn_id": handle.turn_id })
@@ -4601,6 +4691,9 @@ async fn handle_resume(
     if handle.replayed {
         return (Ok(reply), None);
     }
+    let Some((fanout_rx, initial_durable_seq)) = followed else {
+        return (Ok(reply), None);
+    };
     let fwd = PostReplyForward::live(
         conn_id,
         p.stream_id,
@@ -4630,9 +4723,10 @@ struct SubscribeParams {
 
 async fn handle_subscribe(
     state: &Arc<DaemonState>,
-    conn_id: u64,
+    session: &ConnSession,
     params: Value,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
+    let conn_id = session.conn_id;
     let p: SubscribeParams = match serde_json::from_value(params) {
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e.to_string())), None),
@@ -4642,6 +4736,19 @@ async fn handle_subscribe(
         Err(e) => return (Err(RpcError::invalid_params(e)), None),
     };
 
+    let checked = session.speaks(CURSOR_VERSION);
+    let bounds = if checked {
+        let bounds = match CursorBounds::of(state, &id).await {
+            Ok(bounds) => bounds,
+            Err(e) => return (Err(e), None),
+        };
+        if let Err(e) = bounds.check(p.after_seq) {
+            return (Err(e), None);
+        }
+        Some(bounds)
+    } else {
+        None
+    };
     let (fanout_rx, info) = state.follow_and_inspect(&id).await;
     let latest_seq = info.latest_seq;
     let active_turn_id = info.active_turn_id;
@@ -4651,7 +4758,7 @@ async fn handle_subscribe(
         .register_subscription(conn_id, "sub", sub_cancel.clone())
         .await;
 
-    let reply = json!({
+    let mut reply = json!({
         "ok": true,
         "subscription_id": subscription_id,
         "instance_id": id.canonical(),
@@ -4659,6 +4766,14 @@ async fn handle_subscribe(
         "latest_seq": latest_seq,
         "active_turn_id": active_turn_id,
     });
+    if let Some(bounds) = bounds {
+        reply["latest_seq"] = json!(latest_seq.max(bounds.latest_seq));
+        reply["oldest_seq"] = json!(bounds.oldest_seq);
+        reply["active_turn"] = info
+            .active_turn
+            .as_ref()
+            .map_or(Value::Null, active_turn_snapshot);
+    }
 
     let fwd = PostReplyForward::Subscribe {
         conn_id,
@@ -4776,32 +4891,118 @@ fn default_events_limit() -> usize {
     100
 }
 
-async fn handle_events_since(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+/// The protocol version from which cursors are checked and replies report `oldest_seq`.
+const CURSOR_VERSION: &str = "0.16";
+
+/// Where an instance's stored events start and end, to check a cursor against.
+struct CursorBounds {
+    latest_seq: u64,
+    oldest_seq: u64,
+    first_seq: Option<u64>,
+}
+
+impl CursorBounds {
+    async fn of(state: &DaemonState, id: &InstanceId) -> Result<Self, RpcError> {
+        let info = state
+            .runtime
+            .inspect(id)
+            .await
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        Ok(match info {
+            Some(info) => Self {
+                latest_seq: info.latest_event_seq,
+                oldest_seq: info.oldest_event_seq.max(1),
+                first_seq: Some(info.first_event_seq.max(1)),
+            },
+            None => Self {
+                latest_seq: 0,
+                oldest_seq: 1,
+                first_seq: None,
+            },
+        })
+    }
+
+    fn check(&self, after_seq: u64) -> Result<(), RpcError> {
+        let data = json!({
+            "after_seq": after_seq,
+            "latest_seq": self.latest_seq,
+            "oldest_seq": self.oldest_seq,
+        });
+        let before_first = self.first_seq.is_none_or(|first| after_seq + 1 < first);
+        if after_seq > 0 && (before_first || after_seq + 1 < self.oldest_seq) {
+            return Err(RpcError::cursor_expired(
+                format!(
+                    "cursor {after_seq} is from events that are no longer stored; resync from history"
+                ),
+                data,
+            ));
+        }
+        if after_seq > self.latest_seq {
+            return Err(RpcError::cursor_invalid(
+                format!(
+                    "cursor {after_seq} is past the newest stored event {}",
+                    self.latest_seq
+                ),
+                data,
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn handle_events_since(
+    state: &DaemonState,
+    session: &ConnSession,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: EventsSinceParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
     let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
+    let checked = session.speaks(CURSOR_VERSION);
+    let bounds = if checked {
+        let bounds = CursorBounds::of(state, &id).await?;
+        bounds.check(p.after_seq)?;
+        Some(bounds)
+    } else {
+        None
+    };
     let events = state
         .runtime
         .events_since(&id, p.after_seq, limit)
         .await
         .map_err(|e| RpcError::internal(e.to_string()))?;
-    let latest_seq = events.last().map(|e| e.event_seq).unwrap_or(p.after_seq);
-    let events: Vec<Value> = events
-        .into_iter()
-        .map(|record| {
-            let proactive = is_proactive_host_event(&record.event);
-            let mut out = json!(record);
-            if proactive {
-                out["proactive"] = json!(true);
-            }
-            out
-        })
-        .collect();
-    Ok(json!({
-        "events": events,
-        "latest_seq": latest_seq,
-    }))
+    let page_end = events.last().map(|e| e.event_seq).unwrap_or(p.after_seq);
+    let events: Vec<Value> = if bounds.is_some() {
+        let model_info = state.runtime.template_primary_model(&id.template_id).await;
+        events
+            .into_iter()
+            .map(|record| durable_record(record, model_info.as_ref(), state.runtime.pricing()))
+            .collect()
+    } else {
+        events
+            .into_iter()
+            .map(|record| {
+                let proactive = is_proactive_host_event(&record.event);
+                let mut out = json!(record);
+                if proactive {
+                    out["proactive"] = json!(true);
+                }
+                out
+            })
+            .collect()
+    };
+    Ok(match bounds {
+        Some(bounds) => json!({
+            "events": events,
+            "latest_seq": bounds.latest_seq.max(page_end),
+            "oldest_seq": bounds.oldest_seq,
+        }),
+        None => json!({
+            "events": events,
+            "latest_seq": page_end,
+        }),
+    })
 }
 
 #[derive(Deserialize)]
@@ -4897,7 +5098,7 @@ async fn handle_instance_history(
     let latest_seq = entries.last().map(|e| e.seq).unwrap_or(p.after_seq);
     let mut entries =
         serde_json::to_value(entries).map_err(|e| RpcError::internal(e.to_string()))?;
-    if session.version_at_least("0.16")
+    if session.speaks("0.16")
         && let Some(entries) = entries.as_array_mut()
     {
         for entry in entries {
@@ -5486,7 +5687,7 @@ fn spawn_event_forwarder(
                     model_info.as_ref(),
                     state.runtime.pricing(),
                 );
-                peer.reliable(&state, method, payload).await;
+                peer.reliable(&state, method, payload, true).await;
             }
             PostReplyForward::Live {
                 conn_id,
@@ -5584,6 +5785,7 @@ async fn send_stream_gap(
             "skipped": skipped,
             "event_seq": event_seq,
         }),
+        false,
     )
     .await;
 }
@@ -5608,6 +5810,7 @@ async fn send_stream_lost(
             "resume_from_seq": event_seq,
             "event_seq": event_seq,
         }),
+        false,
     )
     .await;
 }
@@ -5848,7 +6051,8 @@ async fn forward_fanout_to_peer(
                     model_info.as_ref(),
                     state.runtime.pricing(),
                 );
-                peer.reliable(&state, method, payload).await;
+                peer.reliable(&state, method, payload, is_durable && event_seq > 0)
+                    .await;
                 if is_terminal {
                     saw_terminal = true;
                     if stop_on_terminal {
@@ -5885,7 +6089,7 @@ async fn forward_fanout_to_peer(
                 };
                 last_durable_seq = next_durable_seq;
                 match delivery {
-                    AgentDelivery::Reliable => peer.reliable(&state, method, payload).await,
+                    AgentDelivery::Reliable => peer.reliable(&state, method, payload, false).await,
                     AgentDelivery::Delta if !subscribe_deltas => {}
                     AgentDelivery::Delta | AgentDelivery::Ephemeral => {
                         match peer.ephemeral(&state, method, payload).await {
@@ -6048,6 +6252,7 @@ async fn forward_rich_events(
             "instance_id": instance_id,
             "watch_id": watch_id,
             "event": event,
+            "durable": false,
         });
         if !state
             .hub
@@ -6089,19 +6294,20 @@ struct StreamPeer {
 }
 
 impl StreamPeer {
-    fn tag(&self, mut payload: Value) -> Value {
-        if let Some(stream_id) = &self.stream_id
-            && let Some(fields) = payload.as_object_mut()
-        {
-            fields.insert("stream_id".into(), json!(stream_id));
+    fn tag(&self, mut payload: Value, durable: bool) -> Value {
+        if let Some(fields) = payload.as_object_mut() {
+            if let Some(stream_id) = &self.stream_id {
+                fields.insert("stream_id".into(), json!(stream_id));
+            }
+            fields.insert("durable".into(), json!(durable));
         }
         payload
     }
 
-    async fn reliable(&self, state: &DaemonState, method: &str, payload: Value) {
+    async fn reliable(&self, state: &DaemonState, method: &str, payload: Value, durable: bool) {
         state
             .hub
-            .notify_peer_reliable(self.conn_id, method, self.tag(payload))
+            .notify_peer_reliable(self.conn_id, method, self.tag(payload, durable))
             .await;
     }
 
@@ -6113,7 +6319,7 @@ impl StreamPeer {
     ) -> EphemeralSendStatus {
         state
             .hub
-            .notify_peer_ephemeral(self.conn_id, method, self.tag(payload))
+            .notify_peer_ephemeral(self.conn_id, method, self.tag(payload, false))
             .await
     }
 }
@@ -6162,7 +6368,7 @@ impl OutboxReplay<'_> {
                 self.model_info,
                 self.state.runtime.pricing(),
             );
-            self.peer.reliable(self.state, method, payload).await;
+            self.peer.reliable(self.state, method, payload, true).await;
             if terminal && stop_on_terminal {
                 return OutboxPage::Terminal;
             }
@@ -6174,6 +6380,46 @@ impl OutboxReplay<'_> {
             OutboxPage::Drained
         }
     }
+}
+
+fn durable_record(
+    record: borril_runtime::DurableEventRecord,
+    model_info: Option<&(String, String)>,
+    pricing: &borril_providers::PricingRegistry,
+) -> Value {
+    let (kind, mut data) = format_host_event(
+        &record.instance_id,
+        record.event,
+        record.event_seq,
+        0,
+        model_info,
+        pricing,
+    );
+    if let Some(fields) = data.as_object_mut() {
+        for envelope in ["instance_id", "event_seq", "stream_seq"] {
+            fields.remove(envelope);
+        }
+        if kind != "interaction.answered" {
+            fields.remove("turn_id");
+        }
+    }
+    json!({
+        "type": kind,
+        "event_seq": record.event_seq,
+        "turn_id": record.turn_id,
+        "durable": true,
+        "created_at_ms": record.created_at_ms,
+        "data": data,
+    })
+}
+
+fn active_turn_snapshot(turn: &borril_runtime::LiveTurnStatus) -> Value {
+    json!({
+        "turn_id": turn.turn_id,
+        "state": turn.phase,
+        "tool": turn.tool.as_ref().map(|tool| json!({"call_id": tool.call_id, "name": tool.name})),
+        "text": turn.text,
+    })
 }
 
 fn is_terminal_host_event(ev: &HostEvent) -> bool {
@@ -6902,6 +7148,7 @@ async fn proactive_notification(
     payload["template_id"] = json!(template_id);
     payload["key"] = json!(key);
     payload["event_seq"] = json!(record.event_seq);
+    payload["durable"] = json!(true);
     payload["cursor"] = json!(entry.cursor);
     payload["proactive"] = json!(!scheduled);
     payload["source"] = json!(if scheduled { "schedule" } else { "proactive" });
@@ -6919,6 +7166,7 @@ async fn forward_live_proactive_event(
     payload["template_id"] = json!(instance_id.template_id);
     payload["key"] = json!(instance_id.key);
     payload["proactive"] = json!(true);
+    payload["durable"] = json!(false);
     let Ok(peer) = state
         .hub
         .resolve_template_peer(&instance_id.template_id)

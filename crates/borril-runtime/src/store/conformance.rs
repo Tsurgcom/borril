@@ -80,6 +80,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         an_exclusive_owner_takes_over_leases_of_dead_boots_at_once,
         a_fork_copies_history_and_leaves_the_source_alone,
         events_since_pages_in_order_per_instance,
+        a_recreated_instance_continues_above_its_erased_event_seqs,
         proactive_events_list_by_template_in_cursor_order_and_cursors_survive_gc,
         the_event_log_keeps_its_identity_until_replaced_or_renewed,
         advance_checkpoint_fenced_persists_summary_and_enforces_fence,
@@ -1311,6 +1312,62 @@ async fn a_fork_copies_history_and_leaves_the_source_alone<B: ConformanceBackend
         3
     );
     assert_eq!(store.events_since(&source, 0, 10).await.unwrap().len(), 2);
+}
+
+async fn a_recreated_instance_continues_above_its_erased_event_seqs<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "reborn");
+    let fresh = store
+        .claim_and_hydrate(&id, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    let first = store.inspect_instance(&id).await.unwrap().unwrap();
+    assert_eq!((first.first_event_seq, first.oldest_event_seq), (1, 1));
+    for n in 1..=2u64 {
+        run_turn(&store, &id, fresh.fence, n, &format!("t{n}"), 10 * n).await;
+    }
+    let before = store.inspect_instance(&id).await.unwrap().unwrap();
+    assert_eq!(before.oldest_event_seq, 1);
+    assert!(before.latest_event_seq >= 2);
+    store
+        .release_lease_fenced(&id, fresh.fence, "hibernated", 30)
+        .await
+        .unwrap();
+    store
+        .begin_deletion(&id, "boot", 60_000, 31, false)
+        .await
+        .unwrap();
+    store.delete_instance(&id, "boot", 32).await.unwrap();
+
+    let store = restart(backend, store, location).await;
+    let again = store
+        .claim_and_hydrate(&id, "boot", 60_000, 33)
+        .await
+        .unwrap();
+    let reborn = store.inspect_instance(&id).await.unwrap().unwrap();
+    assert!(reborn.first_event_seq > before.latest_event_seq + 1);
+    assert_eq!(reborn.latest_event_seq, reborn.first_event_seq - 1);
+    assert_eq!(reborn.oldest_event_seq, reborn.first_event_seq);
+    run_turn(&store, &id, again.fence, 1, "t3", 40).await;
+    let events = store.events_since(&id, 0, 10).await.unwrap();
+    assert_eq!(events[0].event_seq, reborn.first_event_seq);
+    let after = store.inspect_instance(&id).await.unwrap().unwrap();
+    assert_eq!(after.oldest_event_seq, reborn.first_event_seq);
+    assert_eq!(after.first_event_seq, reborn.first_event_seq);
+
+    let other = InstanceId::new("assistant", "timezone-first");
+    store
+        .set_instance_timezone(&other, Some("Europe/Berlin"), 41)
+        .await
+        .unwrap();
+    let created = store.inspect_instance(&other).await.unwrap().unwrap();
+    assert!(created.first_event_seq > events.last().unwrap().event_seq);
+    store.set_instance_timezone(&other, None, 42).await.unwrap();
+    let unchanged = store.inspect_instance(&other).await.unwrap().unwrap();
+    assert_eq!(unchanged.first_event_seq, created.first_event_seq);
 }
 
 async fn events_since_pages_in_order_per_instance<B: ConformanceBackend>(

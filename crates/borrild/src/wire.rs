@@ -185,6 +185,34 @@ impl RpcError {
         }
     }
 
+    /// The connection already has as many requests running and queued as it may.
+    pub fn overloaded(msg: impl Into<String>, data: Value) -> Self {
+        Self {
+            code: OVERLOADED_CODE,
+            message: msg.into(),
+            data: Some(data),
+        }
+    }
+
+    /// The cursor is past the newest event the instance has stored.
+    pub fn cursor_invalid(msg: impl Into<String>, data: Value) -> Self {
+        Self {
+            code: CURSOR_INVALID_CODE,
+            message: msg.into(),
+            data: Some(data),
+        }
+    }
+
+    /// The events after the cursor are gone: erased with an earlier instance of the id, or
+    /// pruned.
+    pub fn cursor_expired(msg: impl Into<String>, data: Value) -> Self {
+        Self {
+            code: CURSOR_EXPIRED_CODE,
+            message: msg.into(),
+            data: Some(data),
+        }
+    }
+
     pub fn timeout(msg: impl Into<String>) -> Self {
         Self {
             code: -32006,

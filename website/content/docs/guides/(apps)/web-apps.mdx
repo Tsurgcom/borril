@@ -148,6 +148,29 @@ async for event in agent.client.dispatch_stream(session.instance_id, "chat", mes
 
 `agent.client.dispatch` starts a turn without reading it at all and returns its turn ID; `agent.client.wait_turn` waits for that turn to finish or suspend.
 
+### Follow a session from any request
+
+To let a browser reconnect mid-turn, or show a turn some other request started, keep one subscription per open page instead of one stream per message:
+
+```python
+async for event in agent.client.subscribe_stream(
+    session.instance_id, after_seq=cursor, snapshot=True
+):
+    if event.type == "instance.subscribed":
+        running = event.data.get("active_turn")
+        ...
+    elif event.durable:
+        cursor = event.event_seq
+```
+
+- **Resume by cursor.** Send the page `event_seq` of each stored event (`event.durable` is true); live events such as text deltas have none. On reconnect, pass the last one back as `after_seq` to replay what was missed, each event once and in order.
+- **Start with the snapshot.** With `snapshot=True` the first event carries `active_turn`: the running turn, its tool call and the text written so far, or `None` when idle.
+- **Handle a stale cursor.** A cursor past the end raises `BorrilRpcError` with `CURSOR_INVALID_CODE`; one into events that are gone, such as after the user's data was deleted, raises it with `CURSOR_EXPIRED_CODE`. Either way, reload the page from history and start again from `0`.
+- **A plain `dispatch` sends nothing back.** The subscription already shows the turn, so the reply holds only the turn ID. Pass `stream_id`, or `deliver="caller"`, only when the same connection should also stream that turn by itself.
+- **Back off on overload.** One connection runs at most `max_inflight_requests` requests (`borrild --max-inflight-requests`), with as many again queued. Beyond that a request raises `BorrilRpcError` with `OVERLOADED_CODE`; retry after `data["retry_after_ms"]`.
+
+`sdk/python/examples/gateway` in the repository is a complete HTTP gateway built this way.
+
 ## Run one host process
 
 A daemon accepts one host: the process that registered the agent's tools and runs them. A second process that starts the same `Agent` against the same daemon fails with:

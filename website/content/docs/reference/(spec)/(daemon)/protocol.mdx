@@ -110,6 +110,7 @@ The first request on a connection must be `host.hello`. Before it, only `daemon.
   "daemon_boot_id": "d43423c4-3a4f-4bfc-89ad-aba80414aa6a",
   "event_log": "b7515b302317dc4718ad7cf2afba281a",
   "reaped_orphans": [],
+  "max_inflight_requests": 64,
   "capabilities": {
     "subscribe": true, "event_seq": true, "host_cancel": true, "ordered_requests": true,
     "opt_out_notifications": true, "template_upsert": true, "fail_closed_hooks": true,
@@ -129,6 +130,7 @@ The first request on a connection must be `host.hello`. Before it, only `daemon.
 | `daemon_boot_id` | Changes every time the daemon starts. |
 | `event_log` | Identifies the database's event log, or `null` if the store couldn't report it. Keep it to send back with `proactive_cursors`. |
 | `reaped_orphans` | Turns a previous daemon left unfinished and this one recovered. |
+| `max_inflight_requests` | Requests this connection may have running at once; as many again may queue. |
 | `capabilities` | Features of this daemon. |
 | `scope` | The `scope` you asked for, echoed. Refuse to go on when it is missing. |
 
@@ -171,12 +173,12 @@ The daemon handles a connection's requests concurrently, up to 64 at a time, so 
 - With `capabilities.ordered_requests`, requests run one at a time in the order sent. These still run alongside, because they can wait on a turn: `instance.compact`, `command.invoke`, `instance.switch_model`, `instance.set_reasoning_effort`, `instance.reset_model`, and an `instance.dispatch` with `parse_commands: true` whose text runs a command.
 - Responses to the daemon's [host callbacks](#host-callbacks), and notifications such as `host.tool_heartbeat`, are never held behind your queued requests.
 - `host.hello` is handled before the next frame is read.
-- When 64 requests are in flight, the daemon stops reading the connection, callback responses included, until one finishes. A host whose requests wait on its own callbacks should keep fewer than 64 outstanding.
+- At most `max_inflight_requests` requests (from the hello reply; set with [`borrild --max-inflight-requests`](/docs/reference/borrild)) run at once, and as many again wait in a queue. A request beyond both is refused: on 0.16 with `-32009` and `data` `{"retry_after_ms", "max_inflight", "max_queued"}`, so retry after `retry_after_ms`; on 0.15 with `-32603`. A host whose requests wait on its own callbacks should keep fewer than the limit outstanding.
 
 ## Identifiers
 
 - An **instance ID** names one session as `AGENT:KEY`, the agent's name and the session key, such as `support:user-42`. Methods take it as `instance_id`, or as separate `template_id` (the agent's name) and `key`.
-- `event_seq` numbers an instance's durable events. It only grows. Use it with `instance.events_since` and `instance.subscribe` to catch up.
+- `event_seq` numbers an instance's durable events. It only grows, even when the session is deleted and created again under the same id. Use it with `instance.events_since` and `instance.subscribe` to catch up.
 - `stream_seq` numbers the notifications sent on one connection.
 - `turn_id` names one turn.
 
@@ -276,12 +278,13 @@ No params. `daemon.stats` returns the same.
   "status": "ok", "profile": "development", "version": "0.3.0", "protocol_version": "0.16",
   "daemon_boot_id": "d43423c4-…", "pid": 412932, "uptime_ms": 1,
   "connected_peers": 1, "callback_peer_id": 1, "resident_instances": 0, "active_turns": 0,
-  "active_subagents": 0, "pending_host_callbacks": 0, "reaped_orphans": [], "active_hooks": [],
+  "active_subagents": 0, "pending_host_callbacks": 0, "max_inflight_requests": 64,
+  "reaped_orphans": [], "active_hooks": [],
   "registered_counts": { "providers": 0, "skills": 0, "tools": 0, "mounts": 0, "templates": 0, "pricing": 123, "hooks": 0 }
 }
 ```
 
-`status` is `"ok"`, or `"draining"` while the daemon shuts down.
+`status` is `"ok"`, or `"draining"` while the daemon shuts down. `max_inflight_requests` is the per-connection request limit.
 
 ### daemon.stats
 
@@ -458,13 +461,14 @@ Sends a message to a session and starts a turn, or queues it behind the running 
 | `idempotency_key` | string | — | A repeat with the same key returns the first turn with `deduplicated: true`. The same key with a different message fails with `-32010`. |
 | `subscribe_deltas` | boolean | `true` | Also stream text deltas. |
 | `stream_id` | string | — | Added to every notification of this turn, to tell streams apart. |
+| `deliver` | `"none"` or `"caller"` | see below | Whether this connection receives the turn's notifications. |
 | `parse_commands` | boolean | `false` | Treat a leading `/name` as a command. |
 
-Result: `{"turn_id", "queued_position", "deduplicated"}`. A command returns `{"turn_id": null, "command": {…}}` instead. After the response, the turn's [notifications](#turn-notifications) arrive on this connection. A user over their daily spend cap gets `-32007` with `data` `{"key", "spent_microdollars", "cap_microdollars", "resets_in_ms"}`.
+Result: `{"turn_id", "queued_position", "deduplicated"}`. A command returns `{"turn_id": null, "command": {…}}` instead. With `deliver: "caller"` the turn's [notifications](#turn-notifications) arrive on this connection after the response, tagged with `stream_id`. On 0.16 `deliver` defaults to `"caller"` when `stream_id` is given and `"none"` otherwise, so a caller that follows the session with `instance.subscribe` sees each event once. On 0.15 the notifications always arrive. A user over their daily spend cap gets `-32007` with `data` `{"key", "spent_microdollars", "cap_microdollars", "resets_in_ms"}`.
 
 ### instance.steer
 
-Params `instance_id` and `content` (string). Adds the text to the running turn. Result: `{"action": "queued" | "not_applied", "applied"}`.
+Params `instance_id` and `content` (string), and `stream_id` and `deliver` as for `instance.dispatch`. Adds the text to the running turn. Result: `{"action": "queued" | "not_applied", "applied"}`.
 
 ### instance.cancel
 
@@ -480,6 +484,7 @@ Params `instance_id`, `scope`: `"turn"` (default) cancels the turn, `"tree"` als
 | `subscribe_deltas` | boolean | `true` |  |
 | `stream_id` | string | — |  |
 | `idempotency_key` | string | — | From `0.16`: a retry with the key of the answer that won returns its turn again with `replayed: true`. |
+| `deliver` | `"none"` or `"caller"` | as for `instance.dispatch` | Whether this connection receives the resumed turn's notifications. |
 
 `decision` has a `kind`:
 
@@ -493,7 +498,7 @@ Result: `{"turn_id", "replayed"}` (below `0.16`, `{"ok": true, "turn_id"}`), the
 
 ### instance.edit
 
-Replaces the message of an earlier turn and runs from there. Params: `instance_id`, `turn_id`, `port_id`, `payload` (all required), `attachments`, `host_truth`, `subscribe_deltas` (default `true`), `stream_id`. Result: `{"turn_id", "undone"}`.
+Replaces the message of an earlier turn and runs from there. Params: `instance_id`, `turn_id`, `port_id`, `payload` (all required), `attachments`, `host_truth`, `subscribe_deltas` (default `true`), `stream_id`, `deliver` (as for `instance.dispatch`). Result: `{"turn_id", "undone"}`.
 
 ### instance.prewarm
 
@@ -516,7 +521,7 @@ Param `instance_id`. Streams every [`agent.event`](#agentevent) of the session t
 | `until_terminal` | boolean | `false` | End after the turn's outcome. |
 | `stream_id` | string | — | Added to each notification. |
 
-Result: `{"ok": true, "subscription_id", "instance_id", "after_seq", "latest_seq", "active_turn_id"}`.
+Result: `{"ok": true, "subscription_id", "instance_id", "after_seq", "latest_seq", "active_turn_id"}`. On 0.16 it also has `oldest_seq` and `active_turn`, the running turn as `{"turn_id", "state", "tool": {"call_id", "name"} | null, "text"}` (the text the model has written so far in its latest step), or `null` when idle. `after_seq` is checked as for [`instance.events_since`](#instanceevents_since).
 
 ### instance.unsubscribe
 
@@ -524,7 +529,20 @@ Param `subscription_id`. Result: `{"ok": true, "removed"}`.
 
 ### instance.events_since
 
-Params `instance_id`, `after_seq` (default `0`), `limit` (default `100`, at most 1000). Result: `{"events": […], "latest_seq"}`.
+Params `instance_id`, `after_seq` (default `0`), `limit` (default `100`, at most 1000). Result: `{"events": […], "latest_seq", "oldest_seq"}`. `latest_seq` is the newest stored `event_seq` and `oldest_seq` the oldest one still stored (`latest_seq + 1` when none is). To page, pass the last record's `event_seq` back as `after_seq`.
+
+On 0.16 each record uses the [turn notification](#turn-notifications) vocabulary, described by the JSON Schema `crates/borrild/schema/durable-event.schema.json` in the repository:
+
+```json
+{"type": "turn.completed", "event_seq": 7, "turn_id": "…", "durable": true, "created_at_ms": 1765000000000,
+ "data": {"output": "Done.", "usage": {…}, "cost": {…}}}
+```
+
+`type` is the notification's method and `data` its fields, less `instance_id`, `event_seq` and `stream_seq`, and less `turn_id` except in `interaction.answered`. Stored types are `turn.completed`, `turn.failed`, `turn.gate_failed`, `turn.suspended`, `turns.undone`, `turns.redone`, `proactive_check.failed` and `interaction.answered`.
+
+A cursor that cannot be served is refused on 0.16, never echoed back. A non-zero `after_seq` into events that are gone (pruned, or from a session deleted and created again) fails with `-32016`; one past `latest_seq` fails with `-32015`. Both carry `data` `{"after_seq", "latest_seq", "oldest_seq"}`. Expiry is checked first.
+
+On 0.15 a record is `{"instance_id", "event_seq", "turn_id", "event", "created_at_ms"}`, with `event` the stored event under its type name, such as `{"TurnFinished": {…}}`.
 
 ### instance.history
 
@@ -691,7 +709,7 @@ Params `template_id` or `instance_id`. Result: `{"commands": […]}`.
 
 ### command.invoke
 
-Params `instance_id`, `name` and `args`. Result: `{"name", "kind", "result", "switch_to", "is_error"}`.
+Params `instance_id`, `name` and `args`, and `stream_id` and `deliver` as for `instance.dispatch`. Result: `{"name", "kind", "result", "switch_to", "is_error"}`.
 
 ## Users and data
 
@@ -743,7 +761,7 @@ Params `template_id` and `key`. Creates the session's sandbox workspace if neede
 
 ## Notifications
 
-The daemon sends notifications (no `id`). Every one carries `instance_id` and, for live turn streams, `event_seq` and `stream_seq`. Notifications of a stream opened with `stream_id` carry it too. Opt out of any with `capabilities.opt_out_notifications`.
+The daemon sends notifications (no `id`). Every one carries `instance_id` and, for live turn streams, `stream_seq`. On 0.16 each also carries `durable`: `true` for an event the store keeps, which then has its `event_seq` and reads the same as its [`instance.events_since`](#instanceevents_since) record, and `false` for a live-only one, which has no `event_seq`. On 0.15 there is no `durable` and live turn events carry `event_seq` too. Notifications of a stream opened with `stream_id` carry it too. Opt out of any with `capabilities.opt_out_notifications`.
 
 Text deltas, reasoning deltas, `tool.args_delta` and `tool.progress` may be dropped when a connection falls behind. Everything else is delivered in order. A drop is reported with `stream.gap`.
 
@@ -899,11 +917,14 @@ If the host connection closes while callbacks are pending, they fail with `-3200
 | `-32006` | Timeout | A callback to the host timed out. |
 | `-32007` | Daily spend limit | The user reached their daily spend cap. `data` holds the spend. |
 | `-32008` | Confirmation required | A model switch needs a person's confirmation. `data` holds the dialog. |
+| `-32009` | Overloaded | From `0.16`: the connection's request queue is full. `data`: `{"retry_after_ms", "max_inflight", "max_queued"}`; retry after `retry_after_ms`. |
 | `-32010` | Idempotency conflict | From `0.16`: an `idempotency_key` reused for a different message. `data`: `{"idempotency_key", "turn_id"}`, the original turn. |
 | `-32011` | Already answered | From `0.16`: the interaction was answered first by someone else. `data` holds the winning answer. |
 | `-32012` | Interaction not pending | From `0.16`: the session is not waiting on that interaction. `data`: `{"interaction_id", "pending_interaction_id"}`. |
 | `-32013` | Role forbidden | From `0.16`: the connection's role may not call the method. `data`: `{"method", "role"}`. |
 | `-32014` | Out of scope | From `0.16`: the request names a session outside the connection's [scope](#scope). `data`: `{"method", "instance_id"}` or `{"method", "key"}`. |
+| `-32015` | Cursor invalid | From `0.16`: `after_seq` is past `latest_seq`. `data`: `{"after_seq", "latest_seq", "oldest_seq"}`. |
+| `-32016` | Cursor expired | From `0.16`: `after_seq` points into events that are gone. `data` as for `-32015`; resync from history. |
 
 Some `-32002` errors carry `data`: `{"refusal"}` from `instance.undo` and `instance.redo`, and `{"checkpoint"}` from checkpoint methods.
 

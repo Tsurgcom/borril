@@ -281,6 +281,27 @@ def _verify_peer_uid(
         )
 
 
+_TURN_ENDS = ("turn.completed", "turn.failed", "turn.gate_failed", "turn.suspended")
+
+
+def _ends_turn(record: dict[str, Any]) -> bool:
+    if record.get("type") in _TURN_ENDS:
+        return True
+    legacy = record.get("event") or {}
+    return "TurnFinished" in legacy or "TurnSuspended" in legacy
+
+
+def _route_turn_events(
+    params: dict[str, Any], stream_id: Optional[str], deliver: Optional[str]
+) -> None:
+    if stream_id is not None:
+        params["stream_id"] = stream_id
+    if deliver is not None:
+        params["deliver"] = deliver
+    elif stream_id is not None:
+        params["deliver"] = "caller"
+
+
 def _daemon_args(sandbox: Optional[Sandbox], extra: Sequence[str]) -> list[str]:
     if sandbox is not None and not isinstance(sandbox, Sandbox):
         raise TypeError("sandbox must be a borril.Sandbox")
@@ -2076,8 +2097,9 @@ class BorrilClient:
             `profile`, `version`, `protocol_version`, `daemon_boot_id`, `pid`,
             `uptime_ms`, `connected_peers`, `callback_peer_id`,
             `resident_instances`, `active_turns`, `active_subagents`,
-            `pending_host_callbacks`, `reaped_orphans`, `active_hooks` and
-            `registered_counts`.
+            `pending_host_callbacks`, `max_inflight_requests` (the
+            per-connection request limit), `reaped_orphans`, `active_hooks`
+            and `registered_counts`.
 
         Raises:
             BorrilRpcError: The daemon rejected the request.
@@ -2358,6 +2380,7 @@ class BorrilClient:
         idempotency_key: Optional[str] = None,
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
+        deliver: Optional[str] = None,
     ) -> str:
         """Queues a message for a session's input port and returns its turn id.
 
@@ -2372,9 +2395,11 @@ class BorrilClient:
             host_truth: Host-provided facts the model should treat as true.
             idempotency_key: Deduplicates retries of the same message.
             subscribe_deltas: Also forward text and reasoning deltas.
-            stream_id: Send the turn's events to this stream id, or `None` to
-                deliver them to all of this client's subscribers for the
-                instance.
+            stream_id: Tag the turn's events with this stream id.
+            deliver: `"caller"` sends the turn's events to this connection,
+                tagged with `stream_id` when one is given; `"none"` sends
+                none. Defaults to `"caller"` with a `stream_id` and `"none"`
+                without one, so a subscription sees each event once.
 
         Returns:
             The new turn's id.
@@ -2391,8 +2416,7 @@ class BorrilClient:
             "payload": payload,
             "subscribe_deltas": subscribe_deltas,
         }
-        if stream_id is not None:
-            params["stream_id"] = stream_id
+        _route_turn_events(params, stream_id, deliver)
         if attachments:
             params["attachments"] = [a.to_wire() for a in attachments]
         if host_truth is not None:
@@ -2411,6 +2435,7 @@ class BorrilClient:
         idempotency_key: Optional[str] = None,
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
+        deliver: Optional[str] = None,
     ) -> dict[str, Any]:
         """Sends a line a user typed, running it as a command if it is one.
 
@@ -2424,7 +2449,11 @@ class BorrilClient:
             text: The line as the user typed it.
             idempotency_key: Deduplicates retries of the same line.
             subscribe_deltas: Also stream text and reasoning deltas.
-            stream_id: Stream that receives the turn's events.
+            stream_id: Tag the turn's events with this stream id.
+            deliver: `"caller"` sends the turn's events to this connection,
+                tagged with `stream_id` when one is given; `"none"` sends
+                none. Defaults to `"caller"` with a `stream_id` and `"none"`
+                without one, so a subscription sees each event once.
 
         Returns:
             `{"turn_id": ...}` when the line started a turn, or
@@ -2442,8 +2471,7 @@ class BorrilClient:
             "subscribe_deltas": subscribe_deltas,
             "parse_commands": True,
         }
-        if stream_id is not None:
-            params["stream_id"] = stream_id
+        _route_turn_events(params, stream_id, deliver)
         if idempotency_key is not None:
             params["idempotency_key"] = idempotency_key
         return await self._rpc("instance.dispatch", params, wait=True)
@@ -2590,6 +2618,7 @@ class BorrilClient:
         host_truth: Optional[dict[str, Any]] = None,
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
+        deliver: Optional[str] = None,
     ) -> dict[str, Any]:
         """Replaces the user message of an earlier turn and starts the new turn.
 
@@ -2601,7 +2630,11 @@ class BorrilClient:
             attachments: Files or images sent with the message.
             host_truth: The host's current state for the model.
             subscribe_deltas: Also forward text and reasoning deltas.
-            stream_id: Forward the new turn's events to this stream.
+            stream_id: Tag the new turn's events with this stream id.
+            deliver: `"caller"` sends the turn's events to this connection,
+                tagged with `stream_id` when one is given; `"none"` sends
+                none. Defaults to `"caller"` with a `stream_id` and `"none"`
+                without one, so a subscription sees each event once.
 
         Returns:
             `turn_id` of the new turn and `undone`, the report `undo` returns.
@@ -2616,8 +2649,7 @@ class BorrilClient:
             "payload": payload,
             "subscribe_deltas": subscribe_deltas,
         }
-        if stream_id is not None:
-            params["stream_id"] = stream_id
+        _route_turn_events(params, stream_id, deliver)
         if attachments:
             params["attachments"] = [a.to_wire() for a in attachments]
         if host_truth is not None:
@@ -2651,7 +2683,14 @@ class BorrilClient:
 
         Returns:
             The daemon's reply, with `subscription_id`, `instance_id`,
-            `after_seq`, `latest_seq` and `active_turn_id`.
+            `after_seq`, `latest_seq`, `oldest_seq`, `active_turn_id` and
+            `active_turn`, the running turn's state, tool and text, or `None`
+            when the session is idle.
+
+        Raises:
+            BorrilRpcError: `CURSOR_EXPIRED_CODE` when `after_seq` points into
+                events that are no longer stored, such as those of an erased
+                session; `CURSOR_INVALID_CODE` when it is past `latest_seq`.
 
         Raises:
             BorrilRpcError: The daemon rejected the request or the instance
@@ -2734,6 +2773,7 @@ class BorrilClient:
         subscribe_deltas: bool = True,
         until_terminal: bool = False,
         idle_timeout: Optional[float] = None,
+        snapshot: bool = False,
     ) -> AsyncIterator[BorrilEvent]:
         """Yields an instance's stored and live events, oldest first.
 
@@ -2752,11 +2792,16 @@ class BorrilClient:
                 subscription for one turn or `until_terminal` defaults to the
                 client's `stream_idle_timeout`; one that waits for any number of
                 future turns never times out unless this is set.
+            snapshot: First yield an `instance.subscribed` event whose `data` is
+                the daemon's subscribe reply, with `latest_seq`, `oldest_seq`
+                and `active_turn`, as soon as the subscription is in place.
 
         Yields:
             Each event.
 
         Raises:
+            BorrilRpcError: The daemon refused the cursor, as `subscribe`
+                describes.
             TimeoutError: The subscription was idle for `idle_timeout`.
             ConnectionError: The connection closed and could not be restored.
         """
@@ -2786,6 +2831,14 @@ class BorrilClient:
             sub_id = res.get("subscription_id")
             if sub_id is not None and slot.subscription_id is None:
                 slot.subscription_id = str(sub_id)
+            if snapshot:
+                active = res.get("active_turn") or {}
+                yield BorrilEvent(
+                    type="instance.subscribed",
+                    instance_id=instance_id,
+                    turn_id=str(active.get("turn_id") or ""),
+                    data=dict(res),
+                )
             async for item in self._consume_stream(
                 slot,
                 instance_id,
@@ -2910,7 +2963,8 @@ class BorrilClient:
         """Waits for a turn to finish or suspend by polling its stored events.
 
         Polls `events_since` from `after_seq` until it finds a stored
-        `TurnFinished` or `TurnSuspended` event for `turn_id`.
+        `turn.completed`, `turn.failed`, `turn.gate_failed` or
+        `turn.suspended` record for `turn_id`.
 
         Args:
             instance_id: Instance as `template_id:key`.
@@ -2937,10 +2991,8 @@ class BorrilClient:
                 seq = int(rec.get("event_seq", cursor))
                 if seq > cursor:
                     cursor = seq
-                if rec.get("turn_id") == turn_id:
-                    ev = rec.get("event") or {}
-                    if "TurnFinished" in ev or "TurnSuspended" in ev:
-                        return rec
+                if rec.get("turn_id") == turn_id and _ends_turn(rec):
+                    return rec
             if loop.time() >= deadline:
                 raise TimeoutError(
                     f"timed out waiting for terminal event on turn '{turn_id}'"
@@ -3007,6 +3059,7 @@ class BorrilClient:
         *,
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
+        deliver: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """Answers a suspended interaction and lets the turn continue.
@@ -3021,9 +3074,11 @@ class BorrilClient:
             decision: What to do, built with `ResumeDecision.approve()`,
                 `.reject()`, `.edit()`, `.answer()` or `.approve_plan()`.
             subscribe_deltas: Also forward text and reasoning deltas.
-            stream_id: Send the resumed turn's events to this stream id, or
-                `None` to deliver them to all of this client's subscribers
-                for the instance.
+            stream_id: Tag the resumed turn's events with this stream id.
+            deliver: `"caller"` sends the turn's events to this connection,
+                tagged with `stream_id` when one is given; `"none"` sends
+                none. Defaults to `"caller"` with a `stream_id` and `"none"`
+                without one, so a subscription sees each event once.
             idempotency_key: A key that makes a retried answer apply once.
 
         Returns:
@@ -3042,8 +3097,7 @@ class BorrilClient:
             "decision": decision.to_wire(),
             "subscribe_deltas": subscribe_deltas,
         }
-        if stream_id is not None:
-            params["stream_id"] = stream_id
+        _route_turn_events(params, stream_id, deliver)
         if idempotency_key is not None:
             params["idempotency_key"] = idempotency_key
         return await self._rpc("instance.resume", params)
@@ -3157,13 +3211,18 @@ class BorrilClient:
             limit: Most events to return.
 
         Returns:
-            `{"events": [...], "latest_seq": int}`. Each record has
-            `instance_id`, `event_seq`, `turn_id`, `event` and
-            `created_at_ms`; failed proactive checks are marked
-            `"proactive": True`.
+            `{"events": [...], "latest_seq": int, "oldest_seq": int}`, where
+            `latest_seq` is the newest stored seq and `oldest_seq` the oldest
+            one still stored. Each record speaks the notification vocabulary:
+            `type` (such as `"turn.completed"`), `event_seq`, `turn_id`,
+            `durable` (always `True`), `created_at_ms` and `data`, the fields
+            the matching notification carries. Page with the last record's
+            `event_seq`, not `latest_seq`.
 
         Raises:
-            BorrilRpcError: The daemon rejected the request.
+            BorrilRpcError: `CURSOR_EXPIRED_CODE` when `after_seq` points into
+                events that are no longer stored, `CURSOR_INVALID_CODE` when it
+                is past `latest_seq`, or another refusal.
         """
         return await self._rpc(
             "instance.events_since",
@@ -4264,8 +4323,9 @@ class BorrilClient:
 
     def _enqueue_subscriber_event(self, slot: _SubscriberSlot, ev: BorrilEvent) -> None:
         q = slot.queue
-        if ev.event_seq > slot.after_seq:
-            slot.after_seq = ev.event_seq
+        seq = ev.event_seq
+        if seq is not None and seq > slot.after_seq:
+            slot.after_seq = seq
         is_ephemeral = ev.type in _EPHEMERAL_EVENT_TYPES
 
         if slot.dropped_ephemeral > 0 and not q.full():
@@ -4278,7 +4338,7 @@ class BorrilClient:
                     "turn_id": ev.turn_id,
                     "kind": "client_queue_full",
                     "skipped": slot.dropped_ephemeral,
-                    "event_seq": ev.event_seq,
+                    "durable": False,
                 },
             )
             try:

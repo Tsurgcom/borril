@@ -222,7 +222,7 @@ fn pump(mut host: Conn) {
 }
 
 fn is_finished(event: &Value) -> bool {
-    event["type"] == "turn.completed" || event["event"].get("TurnFinished").is_some()
+    event["type"] == "turn.completed"
 }
 
 fn inst(key: &str) -> String {
@@ -596,7 +596,6 @@ async fn answer_and_role_failures_have_distinct_codes() {
 }
 
 #[tokio::test]
-#[ignore = "G-06: protocol bump"]
 async fn a_cursor_past_the_head_is_refused() {
     let (sock, shutdown, _host) = daemon(vec![answer("hi")]).await;
     let mut gw = Conn::open(&sock, json!({})).await;
@@ -626,7 +625,6 @@ async fn a_cursor_past_the_head_is_refused() {
 }
 
 #[tokio::test]
-#[ignore = "G-07: protocol bump"]
 async fn seqs_stay_monotonic_across_erasure_and_old_cursors_expire() {
     let (_sock, shutdown, mut host) = daemon(vec![answer("one"), answer("two")]).await;
     dispatch(&mut host, "a", "one").await;
@@ -662,11 +660,7 @@ async fn a_reused_idempotency_key_is_its_own_error() {
     shutdown.cancel();
 }
 
-#[tokio::test]
-#[ignore = "G-10: protocol bump"]
-async fn overload_has_its_own_retryable_code() {
-    let (sock, shutdown, _host) = daemon(vec![answer("x"); 400]).await;
-    let gw = Conn::open(&sock, json!({})).await;
+async fn flood(gw: Conn) -> Vec<RpcError> {
     let Conn {
         mut reader,
         mut writer,
@@ -691,29 +685,73 @@ async fn overload_has_its_own_retryable_code() {
         writer.flush().await.unwrap();
         tokio::time::sleep(Duration::from_secs(60)).await;
     });
-    let mut overloaded = 0;
+    let mut errors = Vec::new();
     let mut replies = 0;
     while replies < total {
-        match read_frame(&mut reader).await.unwrap() {
-            WireFrame::Response { result, .. } => {
-                replies += 1;
-                if let Err(err) = result {
-                    assert_eq!(err.code, OVERLOADED_CODE, "{err:?}");
-                    let data = err.data.unwrap();
-                    assert!(data["retry_after_ms"].as_u64().unwrap() > 0);
-                    assert!(data["max_inflight"].as_u64().is_some());
-                    overloaded += 1;
-                }
+        if let WireFrame::Response { result, .. } = read_frame(&mut reader).await.unwrap() {
+            replies += 1;
+            if let Err(err) = result {
+                errors.push(err);
             }
-            _ => continue,
         }
     }
-    assert!(overloaded > 0);
+    errors
+}
+
+#[tokio::test]
+async fn overload_has_its_own_retryable_code() {
+    let (sock, shutdown, _host) = daemon(vec![answer("x"); 400]).await;
+    let errors = flood(Conn::open(&sock, json!({})).await).await;
+    assert!(!errors.is_empty());
+    for err in errors {
+        assert_eq!(err.code, OVERLOADED_CODE, "{err:?}");
+        let data = err.data.unwrap();
+        assert!(data["retry_after_ms"].as_u64().unwrap() > 0);
+        assert!(data["max_inflight"].as_u64().is_some());
+        assert!(data["max_queued"].as_u64().is_some());
+    }
     shutdown.cancel();
 }
 
 #[tokio::test]
-#[ignore = "G-12: protocol bump"]
+async fn a_0_15_client_keeps_the_previous_shapes_and_codes() {
+    let (sock, shutdown, _host) = daemon(
+        std::iter::once(answer("hi"))
+            .chain(std::iter::repeat_n(answer("x"), 400))
+            .collect(),
+    )
+    .await;
+    let mut old = Conn::open(&sock, json!({"protocol_version": "0.15"})).await;
+    let turn = dispatch(&mut old, "old", "hello").await;
+    let done = old.until("turn.completed", &turn).await;
+    assert!(done.get("durable").is_none(), "{done}");
+    assert!(done["event_seq"].as_u64().unwrap() > 0);
+    let started = old.until("turn.started", &turn).await;
+    assert!(started.get("durable").is_none(), "{started}");
+    assert!(started.get("event_seq").is_some(), "{started}");
+    let page = old
+        .rpc("instance.events_since", json!({"instance_id": inst("old")}))
+        .await
+        .unwrap();
+    let record = &page["events"][0];
+    assert!(record["event"].get("TurnFinished").is_some(), "{record}");
+    assert!(record.get("type").is_none());
+    let past = old
+        .rpc(
+            "instance.events_since",
+            json!({"instance_id": inst("old"), "after_seq": 1_000_000}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(past["latest_seq"], 1_000_000);
+    assert!(past.get("oldest_seq").is_none());
+    let errors = flood(Conn::open(&sock, json!({"protocol_version": "0.15"})).await).await;
+    assert!(!errors.is_empty());
+    assert!(errors.iter().all(|e| e.code == -32603), "{errors:?}");
+    shutdown.cancel();
+}
+
+#[tokio::test]
 async fn durable_events_use_the_notification_vocabulary() {
     let (sock, shutdown, _host) = daemon(vec![answer("hi")]).await;
     let mut gw = Conn::open(&sock, json!({})).await;
@@ -723,6 +761,56 @@ async fn durable_events_use_the_notification_vocabulary() {
     assert_eq!(record["type"], "turn.completed");
     assert_eq!(record["durable"], true);
     assert!(record["event_seq"].as_u64().is_some());
+    shutdown.cancel();
+}
+
+fn schema_branch<'a>(schema: &'a Value, kind: &str) -> &'a Value {
+    schema["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|branch| {
+            let t = &branch["properties"]["type"];
+            t["const"] == kind
+                || t["enum"]
+                    .as_array()
+                    .is_some_and(|e| e.contains(&json!(kind)))
+        })
+        .unwrap_or_else(|| panic!("no schema branch for {kind}"))
+}
+
+fn assert_required(object: &Value, schema: &Value) {
+    for key in schema["required"].as_array().into_iter().flatten() {
+        let key = key.as_str().unwrap();
+        assert!(object.get(key).is_some(), "{key} missing from {object}");
+    }
+}
+
+#[tokio::test]
+async fn durable_records_match_their_schema() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../schema/durable-event.schema.json")).unwrap();
+    let (sock, shutdown, host) = daemon(vec![answer("hi"), pay(), answer("paid")]).await;
+    pump(host);
+    let mut gw = Conn::open(&sock, json!({})).await;
+    dispatch(&mut gw, "a", "hi").await;
+    finished(&mut gw, "a", 1).await;
+    dispatch(&mut gw, "a", "pay").await;
+    suspended(&mut gw, "a").await;
+    let events = gw
+        .rpc("instance.events_since", json!({"instance_id": inst("a")}))
+        .await
+        .unwrap();
+    let records = events["events"].as_array().unwrap();
+    assert!(records.iter().any(|r| r["type"] == "turn.suspended"));
+    let kinds = schema["properties"]["type"]["enum"].as_array().unwrap();
+    for record in records {
+        assert_required(record, &schema);
+        assert!(kinds.contains(&record["type"]), "{record}");
+        assert_eq!(record["durable"], true);
+        let branch = schema_branch(&schema, record["type"].as_str().unwrap());
+        assert_required(&record["data"], &branch["properties"]["data"]);
+    }
     shutdown.cancel();
 }
 
@@ -745,7 +833,6 @@ async fn cancel_by_turn_id_reports_whether_it_cancelled() {
 }
 
 #[tokio::test]
-#[ignore = "G-16: protocol bump"]
 async fn a_dispatch_without_a_stream_sends_no_turn_events_back() {
     let (sock, shutdown, _host) = daemon(vec![answer("hi")]).await;
     let mut gw = Conn::open(&sock, json!({})).await;
@@ -761,7 +848,6 @@ async fn a_dispatch_without_a_stream_sends_no_turn_events_back() {
 }
 
 #[tokio::test]
-#[ignore = "G-17: protocol bump"]
 async fn live_events_carry_no_event_seq() {
     let (sock, shutdown, _host) = daemon(vec![answer("hi")]).await;
     let mut gw = Conn::open(&sock, json!({})).await;

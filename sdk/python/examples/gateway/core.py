@@ -16,14 +16,15 @@ from borril import (
 )
 from borril.wire import (
     ALREADY_ANSWERED_CODE,
+    CURSOR_EXPIRED_CODE,
+    CURSOR_INVALID_CODE,
     IDEMPOTENCY_CONFLICT_CODE,
     INTERACTION_NOT_PENDING_CODE,
     OUT_OF_SCOPE_CODE,
+    OVERLOADED_CODE,
 )
 
 T = TypeVar("T")
-
-_NO_STREAM = "gateway-unrouted"
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,14 @@ class CursorInvalid(GatewayError):
 
     status = 409
     reason = "cursor_invalid"
+
+
+class CursorExpired(GatewayError):
+    """A follow cursor points into events that are gone, such as those of an
+    erased session; resync from history."""
+
+    status = 409
+    reason = "cursor_expired"
 
 
 class ConnectionLost(GatewayError):
@@ -177,7 +186,11 @@ _CONFLICT_CODES = frozenset(
 
 def _translate(exc: BorrilRpcError) -> GatewayError:
     text = exc.message
-    if "too many requests waiting" in text:
+    if exc.code == CURSOR_INVALID_CODE:
+        return CursorInvalid(text)
+    if exc.code == CURSOR_EXPIRED_CODE:
+        return CursorExpired(text)
+    if exc.code == OVERLOADED_CODE:
         return Overloaded(text)
     if exc.code in _CONFLICT_CODES:
         return Conflict(text)
@@ -295,40 +308,9 @@ class Gateway:
                 self.port,
                 text,
                 idempotency_key=idempotency_key,
-                stream_id=_NO_STREAM,
             ),
         )
         return SendResult(turn_id=turn_id)
-
-    async def latest_seq(self, principal: Principal) -> int:
-        """Returns the newest durable event position of the principal's session.
-
-        Args:
-            principal: The authenticated user.
-
-        Returns:
-            The position, `0` when nothing is stored.
-        """
-        inst = self.instance_for(principal)
-        res = await self._call(principal, lambda c: c.inspect(inst))
-        info = res.get("instance") or {}
-        return int(info.get("latest_event_seq") or 0)
-
-    async def check_cursor(self, principal: Principal, cursor: int) -> None:
-        """Refuses a cursor the principal's session could not have produced.
-
-        Args:
-            principal: The authenticated user.
-            cursor: The last durable position the caller has seen.
-
-        Raises:
-            CursorInvalid: The cursor is negative or past the latest event.
-        """
-        if cursor < 0:
-            raise CursorInvalid(f"cursor {cursor} is negative")
-        latest = await self.latest_seq(principal)
-        if cursor > latest:
-            raise CursorInvalid(f"cursor {cursor} is past the latest event {latest}")
 
     async def events(
         self, principal: Principal, cursor: int = 0, limit: int = 100
@@ -345,23 +327,20 @@ class Gateway:
 
         Raises:
             CursorInvalid: The cursor is past anything stored.
+            CursorExpired: The cursor points into events that are gone.
         """
-        await self.check_cursor(principal, cursor)
         inst = self.instance_for(principal)
         res = await self._call(principal, lambda c: c.events_since(inst, cursor, limit))
-        out: list[Event] = []
-        for rec in res.get("events", []):
-            raw = rec.get("event") or {}
-            name = next(iter(raw), "unknown")
-            out.append(
-                Event(
-                    seq=int(rec["event_seq"]),
-                    type=name,
-                    turn_id=str(rec.get("turn_id") or ""),
-                    data=dict(raw.get(name) or {}),
-                )
+        out = [
+            Event(
+                seq=int(rec["event_seq"]),
+                type=str(rec["type"]),
+                turn_id=str(rec.get("turn_id") or ""),
+                data=dict(rec.get("data") or {}),
             )
-        return out, int(res.get("latest_seq") or cursor)
+            for rec in res.get("events", [])
+        ]
+        return out, out[-1].seq if out and out[-1].seq is not None else cursor
 
     async def follow(
         self, principal: Principal, cursor: int = 0
@@ -373,33 +352,31 @@ class Gateway:
             cursor: The last durable position the caller has seen.
 
         Yields:
-            Each event; durable ones carry `seq` and come in `seq` order, once
-            each, even when a live event overtakes the stored replay.
+            First a `subscribed` event once the daemon has accepted the
+            cursor, whose data holds `active_turn`, the turn running now, when
+            one is, then
+            each event; durable ones carry `seq` and come in `seq` order, once
+            each.
 
         Raises:
             CursorInvalid: The cursor is past anything stored.
+            CursorExpired: The cursor points into events that are gone.
         """
-        await self.check_cursor(principal, cursor)
         inst = self.instance_for(principal)
         client = self._client
         stream = cast(
             AsyncGenerator[BorrilEvent, None],
-            client.subscribe_stream(inst, after_seq=cursor, idle_timeout=None),
+            client.subscribe_stream(
+                inst, after_seq=cursor, idle_timeout=None, snapshot=True
+            ),
         )
-        expected = cursor
-        held: dict[int, Event] = {}
         try:
             async for ev in stream:
-                out = _event(ev)
-                if out.seq is None:
-                    yield out
-                    continue
-                if out.seq <= expected:
-                    continue
-                held[out.seq] = out
-                while expected + 1 in held:
-                    expected += 1
-                    yield held.pop(expected)
+                yield _event(ev)
+        except BorrilConnectionLost as exc:
+            raise ConnectionLost(f"daemon connection lost: {exc}") from exc
+        except BorrilRpcError as exc:
+            raise _translate(exc) from exc
         finally:
             await stream.aclose()
 
@@ -472,11 +449,7 @@ class Gateway:
         res = await self._call(
             principal,
             lambda c: c.resume(
-                inst,
-                interaction_id,
-                decision,
-                stream_id=_NO_STREAM,
-                idempotency_key=idempotency_key,
+                inst, interaction_id, decision, idempotency_key=idempotency_key
             ),
         )
         return Answer(
@@ -506,8 +479,16 @@ class Gateway:
 
 
 def _event(ev: BorrilEvent) -> Event:
+    if ev.type == "instance.subscribed":
+        active = ev.data.get("active_turn")
+        return Event(
+            seq=None,
+            type="subscribed",
+            turn_id=ev.turn_id,
+            data={"active_turn": active} if active else {},
+        )
     return Event(
-        seq=ev.event_seq if ev.is_terminal else None,
+        seq=ev.event_seq,
         type=ev.type,
         turn_id=ev.turn_id,
         data=dict(ev.data),

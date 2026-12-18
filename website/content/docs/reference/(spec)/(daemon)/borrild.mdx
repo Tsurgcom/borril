@@ -27,7 +27,7 @@ The daemon listens on `--socket PATH`, else `[daemon] socket`, else `BORRIL_SOCK
 - The socket's directory is created with mode `0700`. The daemon refuses a directory owned by another user, unless it is a sticky directory owned by root.
 - The socket file has mode `0600`, and a `PATH.lock` file keeps a second daemon off the same path. A stale socket file left by a crashed daemon is removed.
 - Each connection's peer UID is checked. Only the daemon's own UID may connect, unless `--allow-uid` or `[daemon] allowed_uids` lists others (the list then replaces the default).
-- At most 128 connections are served at once. Each connection may have 64 requests in flight.
+- At most 128 connections are served at once. Each connection may have `--max-inflight-requests` (default 64) requests in flight.
 
 ### Standard streams
 
@@ -58,6 +58,7 @@ When the database is a SQLite file, the daemon also serves an attach socket, so 
 | `--allow-uid` | `UID` | the daemon's own UID | A UID allowed to connect. Repeatable. |
 | `--attach-dir` | `DIR` | see [Attach socket](#attach-socket) | Directory of the attach socket. |
 | `--no-attach` | — | off | Serve no attach socket. |
+| `--max-inflight-requests` | `N` | `64` | Requests one connection may run at once; as many again may queue. Beyond that a request is refused with an overload error. Also `[daemon] max_inflight_requests`. |
 
 ### Store and profile
 

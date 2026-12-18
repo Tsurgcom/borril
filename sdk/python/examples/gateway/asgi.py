@@ -140,7 +140,12 @@ class GatewayApp:
     async def _sse(
         self, receive: Receive, send: Send, who: Principal, cursor: int
     ) -> None:
-        await self.gateway.check_cursor(who, cursor)
+        stream = self.gateway.follow(who, cursor)
+        try:
+            opened = await stream.__anext__()
+        except BaseException:
+            await stream.aclose()
+            raise
         await send(
             {
                 "type": "http.response.start",
@@ -151,7 +156,14 @@ class GatewayApp:
                 ],
             }
         )
-        stream = self.gateway.follow(who, cursor)
+        if opened.data:
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": _sse_frame(opened),
+                    "more_body": True,
+                }
+            )
         disconnect = asyncio.ensure_future(_wait_disconnect(receive))
         try:
             while True:

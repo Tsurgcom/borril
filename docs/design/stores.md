@@ -55,3 +55,11 @@
 **Why.** A host holds the database's exclusive lock and runs recovery, schedules and compaction against it, so a management command that opened it like a host would either fail or race the host's leases. A read-only connection can see a WAL database a writer holds without being able to change it, and refusing a different schema version avoids reading tables this build does not understand or upgrading them under a running host.
 
 **Code.** [crates/borril-cli/src/agents.rs](../../crates/borril-cli/src/agents.rs)
+
+## Event seqs per instance id never go backwards, even across erasure
+
+**Decision.** Each instance row records `first_event_seq`, the first event seq of this incarnation of its id. A new instance in a store that has issued durable-event cursors starts both `next_event_seq` and `first_event_seq` two above the highest cursor ever issued, and takes the cursor in between itself, so its first seq minus one is a seq no earlier incarnation of its id can have used. A store that has never issued a cursor starts instances at 1. The highest cursor comes from the store's own counter, SQLite's `sqlite_sequence` row for `durable_events` and Postgres's `durable_events_cursor_seq`, which erasure does not reset. Inspection reports `first_event_seq` and `oldest_event_seq`, the oldest seq still stored, or the next seq when none is.
+
+**Why.** A client that follows a session by cursor and misses its erasure would otherwise resume a recreated session at a seq that now names different events, and skip some silently. Every per-instance seq is at most the store's cursor at the time it is written, so starting above the cursor keeps seqs per id monotonic without a tombstone that remembers the erased id. Reserving one cursor lets the daemon tell an old cursor (below `first_event_seq - 1`) from the legitimate restart point `first_event_seq - 1`, so it can refuse the first as expired and accept the second.
+
+**Code.** [crates/borril-runtime/src/store/sqlite.rs](../../crates/borril-runtime/src/store/sqlite.rs), [crates/borril-runtime/src/store/postgres.rs](../../crates/borril-runtime/src/store/postgres.rs), [crates/borril-runtime/src/store/conformance.rs](../../crates/borril-runtime/src/store/conformance.rs)

@@ -67,3 +67,37 @@ A coding agent keeps one conversation per user per project, in a database under 
 **Consequences.** A scope bounds the backend, not each end user: the backend still derives each user's key. Methods that act on no session, such as health and stats, are neutral.
 
 **Code.** [crates/borrild/src/methods.rs](../../crates/borrild/src/methods.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borril-runtime/src/store/mod.rs](../../crates/borril-runtime/src/store/mod.rs), [sdk/python/borril/client.py](../../sdk/python/borril/client.py)
+
+## A turn's events go where the request says, and say whether they are stored
+
+**Decision.** `instance.dispatch`, `instance.resume`, `instance.edit`, `instance.steer` and `command.invoke` take `deliver`, `"caller"` or `"none"`. From protocol 0.16 the default is `"caller"` when the request names a `stream_id` and `"none"` otherwise, so a dispatch that names no stream sends its turn's events nowhere; whoever wants them subscribes. `"caller"` sends them to the requesting connection, tagged with the `stream_id` when there is one. Steers and commands start no turn of their own, so for them `deliver` only names where events would go. Every event notification sent to a 0.16 connection carries `durable`, and only durable ones carry `event_seq`: a live event, such as a delta, a tool start or a gap notice, has `stream_seq` and no `event_seq`. A 0.15 connection keeps the broadcast copy and the old `event_seq` on every event.
+
+**Why.** A dispatch without a stream used to send an untagged copy of its turn to the connection, which a client multiplexing many subscriptions over one connection then fanned out to every one of them, so a subscriber saw each event twice and out of order, and a web gateway had to hold events back and deduplicate them by seq. A live event carried the seq of the last durable one, which looks like a resumable cursor but names an event that is not the live one; a client that resumed from it could not tell. Making both explicit lets a subscriber trust that it sees each stored event once, in seq order, and that any `event_seq` it holds is a cursor.
+
+**Consequences.** A client that dispatched without a stream and relied on the broadcast copy subscribes, passes a `stream_id`, or passes `deliver: "caller"`. The Python SDK sends `stream_id` and `deliver: "caller"` for its own turn streams.
+
+**Code.** [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borrild/src/bridge.rs](../../crates/borrild/src/bridge.rs), [sdk/python/borril/client.py](../../sdk/python/borril/client.py)
+
+## Overload is its own retryable error, and the limit is the operator's
+
+**Decision.** When a connection already has its limit of requests running and as many again queued, a 0.16 connection gets `OVERLOADED_CODE` with `retry_after_ms`, `max_inflight` and `max_queued`; a 0.15 one keeps the internal error. `borrild --max-inflight-requests N`, or `max_inflight_requests` in the config file's `[daemon]` table, sets the limit, and the hello reply and `daemon.stats` report it.
+
+**Why.** A burst from a busy gateway is normal load, not a fault, and a client can only back off correctly if it can tell the two apart without matching message text. The right limit depends on how many users share one connection, which only the operator knows.
+
+**Code.** [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borrild/src/launch.rs](../../crates/borrild/src/launch.rs)
+
+## Two live layers for two audiences, and stored events speak the notification vocabulary
+
+**Decision.** The daemon keeps two live event layers on purpose. The `turn.*`, `tool.*` and `stream.*` notifications are the coarse lifecycle a host or a web backend follows by subscription and resumes by cursor. `agent.event`, what `watch` yields, is the rich `AgentEvent` stream for terminals, live only. From protocol 0.16, records from `instance.events_since` use the first vocabulary: `{type, event_seq, turn_id, durable: true, created_at_ms, data}`, where `type` is the notification's name and `data` its fields less the envelope. One JSON Schema, [durable-event.schema.json](../../crates/borrild/schema/durable-event.schema.json), describes the stored set. The `instance.subscribe` reply carries `active_turn`, `{turn_id, state, tool, text}` or `null`, so a subscriber that arrives mid-turn learns what is running without waiting for the next event. A 0.15 connection keeps the stored `HostEvent` records.
+
+**Why.** The old record was the Rust type's own serde form, so a client parsed one shape from the store and another from the stream for the same event, and enum tags leaked into web APIs. A terminal needs message starts, reasoning and per-call usage that a backend does not want to store or replay, and a backend needs a cursor-resumable stream that a terminal does not, so merging the layers would burden both. The snapshot closes the gap between subscribing and the first live event, which for a long tool call can be minutes.
+
+**Code.** [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borril-runtime/src/actor.rs](../../crates/borril-runtime/src/actor.rs), [crates/borril-cli/src/link.rs](../../crates/borril-cli/src/link.rs), [sdk/python/borril/client.py](../../sdk/python/borril/client.py)
+
+## A cursor that cannot be served is refused, never echoed
+
+**Decision.** `instance.events_since` and `instance.subscribe` keep `after_seq`. From protocol 0.16 their replies report `latest_seq`, the newest stored seq whatever cursor was asked for, and `oldest_seq`, the oldest seq still stored, or `latest_seq + 1` when none is. The daemon checks a cursor before it reads: a non-zero `after_seq` below `first_event_seq - 1`, from an erased earlier instance of the id, or below `oldest_seq - 1`, pruned, is refused as expired; only then is one past `latest_seq` refused as invalid. Both errors carry `after_seq`, `latest_seq` and `oldest_seq`. A 0.15 connection keeps the echoed cursor and no checks.
+
+**Why.** Echoing a cursor from the future back as `latest_seq` let a client that confused two sessions, or kept a cursor across an erasure, wait forever for events that would never come, or skip the ones that did. Seqs per instance id never go backwards ([stores](stores.md)), so a cursor from an erased session is always below the new session's first seq and is detected without a tombstone or an epoch field; checking expiry first means a recreated session with no events yet reports such a cursor as expired rather than invalid, whatever other sessions wrote meanwhile. An expired cursor means resync from history; an invalid one means the client restarts from `oldest_seq - 1`, or `0`.
+
+**Code.** [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borrild/src/wire.rs](../../crates/borrild/src/wire.rs)

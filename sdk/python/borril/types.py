@@ -1403,9 +1403,12 @@ class GateContext:
 
 @dataclass(frozen=True)
 class BorrilEvent:
-    """A low-level event from the daemon's `BorrilClient.events_since` stream.
+    """A low-level event notification from a subscription or turn stream.
 
-    Higher-level users receive `AgentEvent` objects from `Session.stream`.
+    Durable events share their `type` and fields with the records
+    `BorrilClient.events_since` returns, so one parser reads both. Live events
+    have `durable` false and no `event_seq`. Higher-level users receive
+    `AgentEvent` objects from `Session.stream`.
     """
 
     type: str
@@ -1414,9 +1417,19 @@ class BorrilEvent:
     data: dict[str, Any]
 
     @property
-    def event_seq(self) -> int:
-        """Position of the event in its instance's stream."""
-        return int(self.data.get("event_seq", 0) or 0)
+    def event_seq(self) -> Optional[int]:
+        """Position of a stored event in its instance's stream.
+
+        `None` for a live event, which is not stored and cannot be resumed
+        from; `durable` in `data` says which it is.
+        """
+        seq = self.data.get("event_seq")
+        return None if seq is None else int(seq)
+
+    @property
+    def durable(self) -> bool:
+        """Whether the event is stored and replays after its `event_seq`."""
+        return self.data.get("durable") is True
 
     @property
     def text_delta(self) -> Optional[str]:

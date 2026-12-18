@@ -74,6 +74,22 @@ fn flags_beat_the_config_file_and_production_defaults_to_json_logs() {
     std::fs::write(&path, "[daemon]\nsandbox_rot = \"/x\"\n").unwrap();
     let err = prepare(&["--config", path.to_str().unwrap()]).unwrap_err();
     assert!(err.contains("sandbox_rot"), "{err}");
+
+    std::fs::write(&path, "[daemon]\nmax_inflight_requests = 8\n").unwrap();
+    let from_file = prepare(&["--config", path.to_str().unwrap()]).unwrap();
+    assert_eq!(from_file.max_inflight_requests, Some(8));
+    let from_flag = prepare(&[
+        "--config",
+        path.to_str().unwrap(),
+        "--max-inflight-requests",
+        "3",
+    ])
+    .unwrap();
+    assert_eq!(from_flag.max_inflight_requests, Some(3));
+    std::fs::write(&path, "[daemon]\nmax_inflight_requests = 0\n").unwrap();
+    let err = prepare(&["--config", path.to_str().unwrap()]).unwrap_err();
+    assert!(err.contains("max_inflight_requests"), "{err}");
+    assert!(prepare(&["--max-inflight-requests", "0"]).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -146,6 +162,7 @@ fn borrild_upgrade_checks_then_upgrades_after_a_backup_and_production_waits_for_
     assert!(stdout.contains("  v17: "), "{stdout}");
     assert!(stdout.contains("  v18: "), "{stdout}");
     assert!(stdout.contains("  v19: "), "{stdout}");
+    assert!(stdout.contains("  v20: "), "{stdout}");
     assert!(stdout.contains("nothing changed (--check)"), "{stdout}");
     assert!(!dir.join("app.db.v16.bak").exists());
 
@@ -168,7 +185,7 @@ fn borrild_upgrade_checks_then_upgrades_after_a_backup_and_production_waits_for_
     let (code, stdout, stderr) = borrild(&["upgrade", "--db", db_arg]);
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert!(stdout.contains("(verified)"), "{stdout}");
-    assert!(stdout.contains("upgraded from 16 to 19"), "{stdout}");
+    assert!(stdout.contains("upgraded from 16 to 20"), "{stdout}");
     assert!(dir.join("app.db.v16.bak").is_file());
 
     let (code, stdout, _) = borrild(&["upgrade", "--db", db_arg, "--check"]);
