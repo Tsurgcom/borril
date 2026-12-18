@@ -153,6 +153,10 @@ impl EventBus {
         self.seq.load(Ordering::Acquire).saturating_sub(1)
     }
 
+    fn delivered_seq(&self) -> u64 {
+        self.relay.as_deref().unwrap_or(self).last_seq()
+    }
+
     fn live_relay(&self) -> Option<&EventBus> {
         self.relay.as_deref().filter(|relay| relay.has_receivers())
     }
@@ -674,7 +678,7 @@ impl ResidentEntry {
         {
             let shown = text.lock().unwrap_or_else(|e| e.into_inner());
             turn.text = shown.clone();
-            turn.text_stream_seq = self.events.last_seq();
+            turn.text_stream_seq = self.events.delivered_seq();
         }
         info.context = *self.context_usage.lock().unwrap_or_else(|e| e.into_inner());
     }
