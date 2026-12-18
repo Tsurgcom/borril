@@ -466,7 +466,7 @@ pub fn parse_instance_id(canonical: &str) -> Result<InstanceId, String> {
             "invalid instance_id '{canonical}': template_id and key must be non-empty"
         ));
     }
-    Ok(InstanceId::new(template_id, key))
+    InstanceId::try_new(template_id, key)
 }
 
 #[cfg(test)]

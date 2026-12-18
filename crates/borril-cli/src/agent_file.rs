@@ -72,6 +72,7 @@ pub fn parse(text: &str, base: &Path) -> Result<AgentDef, String> {
         ));
     }
     let name = string_field(&value, "name")?.ok_or("missing 'name'")?;
+    borril_kernel::validate_agent_name(name)?;
     let model = string_field(&value, "model")?.ok_or("missing 'model' (as provider/model)")?;
     if !model.contains('/') {
         return Err(format!("'model' must be provider/model, got '{model}'"));
@@ -136,6 +137,11 @@ mod tests {
             "missing 'name'"
         );
         assert!(parse(r#"{"name": "x", "model": "plain"}"#, Path::new(".")).is_err());
+        assert!(
+            parse(r#"{"name": "x:y", "model": "a/b"}"#, Path::new("."))
+                .unwrap_err()
+                .contains("must not contain ':'")
+        );
         assert!(
             parse(
                 r#"{"name": "x", "model": "a/b", "plugins": "sandbox"}"#,

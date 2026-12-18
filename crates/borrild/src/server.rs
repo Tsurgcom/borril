@@ -2720,6 +2720,7 @@ async fn handle_upsert_template(
     reject_top_level_time_fields(&params)?;
     let p: UpsertTemplateParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    borril_kernel::validate_agent_name(&p.id).map_err(RpcError::invalid_params)?;
 
     let primary = parse_provider_model(&p.model, p.reasoning_effort)?;
     let skills = resolve_skills(
@@ -3445,12 +3446,7 @@ async fn handle_sandbox_workspace(state: &DaemonState, params: Value) -> Result<
 }
 
 fn schedule_instance(template_id: &str, key: &str) -> Result<InstanceId, RpcError> {
-    if template_id.contains(':') {
-        return Err(RpcError::invalid_params(format!(
-            "invalid template_id '{template_id}': must not contain ':'"
-        )));
-    }
-    parse_instance_id(&format!("{template_id}:{key}")).map_err(RpcError::invalid_params)
+    InstanceId::try_new(template_id, key).map_err(RpcError::invalid_params)
 }
 
 async fn handle_schedule_create(state: &DaemonState, params: Value) -> Result<Value, RpcError> {

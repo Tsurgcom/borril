@@ -36,6 +36,8 @@ pub enum StoreError {
     ScheduleLimit { instance_id: String, limit: usize },
     #[error("instance '{instance_id}' has {pending} messages waiting to run")]
     MailboxBusy { instance_id: String, pending: u64 },
+    #[error("{0}")]
+    InvalidId(String),
     #[error("transient database busy/locked: {0}")]
     Busy(String),
     #[error("database error: {0}")]

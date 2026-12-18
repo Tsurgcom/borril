@@ -83,5 +83,5 @@ pub use types::{
     InstructionBlock, InstructionSource, MAX_HOST_NOTICE_BYTES, ModelPolicy, ModelRef,
     OnSteerPolicy, PendingInteraction, PortSpec, ProfilePatch, PromptLayers, ReasoningBlock,
     ReasoningEffort, ResumeDecision, SenderRef, SkillSummary, SpawnMode, SteerMessage, StopReason,
-    StreamMode, TemplateSpec, TokenUsage, ToolSpec, TrustLevel, TurnOutcome,
+    StreamMode, TemplateSpec, TokenUsage, ToolSpec, TrustLevel, TurnOutcome, validate_agent_name,
 };

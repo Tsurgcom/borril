@@ -1691,7 +1691,8 @@ class Agent:
                 keep conversations across restarts. Required with a database
                 file, `socket` or `client`, where conversations outlive the
                 process or other agents share the daemon. Defaults to `"agent"`
-                for an agent that starts its own in-memory daemon.
+                for an agent that starts its own in-memory daemon. Must not
+                contain `:`, which separates an agent from a key.
             provider: Convenience for one extra `ProviderSpec` to register
                 when the agent starts, alongside `providers`. Its `id` must
                 match the prefix of any `provider/model` used here.
@@ -1863,7 +1864,7 @@ class Agent:
             ValueError: `base_prompt` or `environment` is not a known mode or a
                 `CustomPrompt`; a skill or plugin path holds no valid skill or
                 plugin; two different skills share a name; a plugin is listed
-                twice; `name` is missing with a database file, `socket` or
+                twice; `name` contains `:`; `name` is missing with a database file, `socket` or
                 `client`; `profile` names no profile; or `sandbox`,
                 `daemon_args` or `profile` is given with `socket` or `client`,
                 whose daemon was configured by whoever started it.
@@ -1909,6 +1910,11 @@ class Agent:
                 "pass name= to an Agent with a database file, socket or client: "
                 "its sessions are stored under the name, so a stable name keeps "
                 "them across restarts and apart from other agents"
+            )
+        if name is not None and ":" in name:
+            raise ValueError(
+                f"invalid agent name {name!r}: must not contain ':', which "
+                "separates an agent from a key"
             )
         self._named = name is not None
         self.template_id = _slugify(name) if name else "agent"

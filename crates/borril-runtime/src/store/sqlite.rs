@@ -346,6 +346,7 @@ impl SqliteStore {
         idempotency_key: Option<&str>,
         max_attempts: u32,
     ) -> Result<EnqueueResult, StoreError> {
+        instance_id.validate().map_err(StoreError::InvalidId)?;
         let id_str = instance_id.canonical();
         let turn_id = envelope.turn_id.clone();
         let env_json = serde_json::to_string(envelope)?;
@@ -1757,6 +1758,7 @@ impl BorrilStore for SqliteStore {
         lease_ms: u64,
         now_ms: u64,
     ) -> Result<HydratedInstance, StoreError> {
+        instance_id.validate().map_err(StoreError::InvalidId)?;
         let id = instance_id.clone();
         let id_str = instance_id.canonical();
         let boot_id = owner_boot_id.to_string();

@@ -848,51 +848,6 @@ async fn delete_agent_removes_its_subagents_under_other_agents_and_keeps_the_par
     let _ = std::fs::remove_file(&path);
 }
 
-#[tokio::test]
-async fn delete_key_leaves_data_that_may_belong_to_an_agent_whose_name_has_a_colon() {
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
-    store
-        .claim_and_hydrate(&InstanceId::new("notes:vip", "zed"), "old-boot", 1, 1)
-        .await
-        .unwrap();
-    let orphan = InstanceId::new("notes:vip", "bob");
-    store
-        .enqueue_mailbox(
-            &orphan,
-            &Envelope {
-                turn_id: "t1".into(),
-                port_id: "chat".into(),
-                sender: borril_kernel::SenderRef::Host,
-                payload: json!("hi"),
-                attachments: Vec::new(),
-                host_truth: None,
-                timestamp_ms: 1,
-                preamble: Vec::new(),
-                provenance: Default::default(),
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    let rt = BorrilRuntime::builder()
-        .store(store.clone())
-        .provider(Router::new(script))
-        .maintenance(false)
-        .agent(
-            AgentDef::new("notes")
-                .model("mock/m1")
-                .instructions("NOTES"),
-        )
-        .build()
-        .await
-        .unwrap();
-
-    let deleted = rt.delete_key("vip:bob").await.unwrap();
-    assert!(deleted.is_empty(), "{deleted:?}");
-    assert_eq!(store.pending_mailbox_count(&orphan).await.unwrap(), 1);
-    rt.shutdown().await;
-}
-
 struct Stall {
     entered: StdMutex<std::sync::mpsc::Sender<()>>,
     release: StdMutex<std::sync::mpsc::Receiver<()>>,

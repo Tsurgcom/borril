@@ -2080,12 +2080,7 @@ impl BorrilRuntime {
         mut skill_resources: crate::skills::SkillResources,
         commands: crate::CommandSet,
     ) -> Result<(), RuntimeError> {
-        if template.id.is_empty() || template.id.contains(':') {
-            return Err(RuntimeError::Validation(format!(
-                "invalid template id '{}': must be non-empty and must not contain ':'",
-                template.id
-            )));
-        }
+        borril_kernel::validate_agent_name(&template.id).map_err(RuntimeError::Validation)?;
         let provider_id = &template.model_policy.primary.provider;
         if !self.inner.providers.read().await.contains_key(provider_id) {
             self.check_production_template(&template).await?;
