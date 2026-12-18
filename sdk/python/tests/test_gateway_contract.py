@@ -817,7 +817,6 @@ class TestOverload(GatewayCase):
             ]
         )
 
-    @unittest.expectedFailure
     async def test_g10_overload_has_its_own_retryable_error(self) -> None:
         """G-10: overload should carry a distinct code or retry data."""
         client = await self.raw_client()
@@ -835,7 +834,6 @@ class TestOverload(GatewayCase):
 
 @unittest.skipUnless(BORRILD_BIN.is_file(), "build borrild: cargo build --bin borrild")
 class TestConfiguredOverload(unittest.IsolatedAsyncioTestCase):
-    @unittest.expectedFailure
     async def test_g10_the_in_flight_limit_is_configurable(self) -> None:
         """G-10: the daemon's per-connection limit comes from its flag."""
         daemon = Daemon("--max-inflight-requests", "2")

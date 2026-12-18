@@ -515,7 +515,6 @@ async fn a_reused_idempotency_key_is_its_own_error() {
 }
 
 #[tokio::test]
-#[ignore = "G-10: protocol bump"]
 async fn overload_has_its_own_retryable_code() {
     let (sock, shutdown, _host) = daemon(vec![answer("x"); 400]).await;
     let gw = Conn::open(&sock, json!({})).await;

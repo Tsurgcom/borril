@@ -15,7 +15,7 @@ from borril import (
     BorrilRpcError,
     ResumeDecision,
 )
-from borril.wire import CURSOR_EXPIRED_CODE, CURSOR_INVALID_CODE
+from borril.wire import CURSOR_EXPIRED_CODE, CURSOR_INVALID_CODE, OVERLOADED_CODE
 
 T = TypeVar("T")
 
@@ -162,7 +162,7 @@ def _translate(exc: BorrilRpcError) -> GatewayError:
         return CursorInvalid(text)
     if exc.code == CURSOR_EXPIRED_CODE:
         return CursorExpired(text)
-    if "too many requests waiting" in text:
+    if exc.code == OVERLOADED_CODE:
         return Overloaded(text)
     if "is not suspended on interaction" in text or "idempotency key" in text:
         return Conflict(text)

@@ -58,6 +58,14 @@ A coding agent keeps one conversation per user per project, in a database under 
 
 **Code.** [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borrild/src/bridge.rs](../../crates/borrild/src/bridge.rs), [sdk/python/borril/client.py](../../sdk/python/borril/client.py)
 
+## Overload is its own retryable error, and the limit is the operator's
+
+**Decision.** When a connection already has its limit of requests running and as many again queued, a 0.16 connection gets `OVERLOADED_CODE` with `retry_after_ms`, `max_inflight` and `max_queued`; a 0.15 one keeps the internal error. `borrild --max-inflight-requests N`, or `max_inflight_requests` in the config file's `[daemon]` table, sets the limit, and the hello reply and `daemon.stats` report it.
+
+**Why.** A burst from a busy gateway is normal load, not a fault, and a client can only back off correctly if it can tell the two apart without matching message text. The right limit depends on how many users share one connection, which only the operator knows.
+
+**Code.** [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borrild/src/launch.rs](../../crates/borrild/src/launch.rs)
+
 ## Two live layers for two audiences, and stored events speak the notification vocabulary
 
 **Decision.** The daemon keeps two live event layers on purpose. The `turn.*`, `tool.*` and `stream.*` notifications are the coarse lifecycle a host or a web backend follows by subscription and resumes by cursor. `agent.event`, what `watch` yields, is the rich `AgentEvent` stream for terminals, live only. From protocol 0.16, records from `instance.events_since` use the first vocabulary: `{type, event_seq, turn_id, durable: true, created_at_ms, data}`, where `type` is the notification's name and `data` its fields less the envelope. One JSON Schema, [durable-event.schema.json](../../crates/borrild/schema/durable-event.schema.json), describes the stored set. The `instance.subscribe` reply carries `active_turn`, `{turn_id, state, tool, text}` or `null`, so a subscriber that arrives mid-turn learns what is running without waiting for the next event. A 0.15 connection keeps the stored `HostEvent` records.

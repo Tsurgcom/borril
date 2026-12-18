@@ -55,6 +55,9 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 
 pub const DEFAULT_MAX_INFLIGHT_REQUESTS: usize = 64;
 
+const OVERLOAD_VERSION: &str = "0.16";
+const OVERLOAD_RETRY_AFTER_MS: u64 = 100;
+
 const OUTBOX_CATCH_UP_INTERVAL: Duration = Duration::from_millis(250);
 const OUTBOX_PAGE_SIZE: usize = 500;
 
@@ -984,15 +987,25 @@ pub async fn serve_connection_as<R, W>(
                 match request_tx.try_send((id, method, params)) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full((id, _, _))) => {
+                        let message = format!(
+                            "too many requests waiting on this connection (limit {max_inflight} in flight plus {max_inflight} queued)"
+                        );
+                        let err = if session.speaks(OVERLOAD_VERSION) {
+                            RpcError::overloaded(
+                                message,
+                                json!({
+                                    "retry_after_ms": OVERLOAD_RETRY_AFTER_MS,
+                                    "max_inflight": max_inflight,
+                                    "max_queued": max_inflight,
+                                }),
+                            )
+                        } else {
+                            RpcError::internal(message)
+                        };
                         let _ = reliable_tx
                             .send(SequencedFrame {
                                 seq: 0,
-                                frame: WireFrame::err_response(
-                                    id,
-                                    RpcError::internal(format!(
-                                        "too many requests waiting on this connection (limit {max_inflight} in flight plus {max_inflight} queued)"
-                                    )),
-                                ),
+                                frame: WireFrame::err_response(id, err),
                             })
                             .await;
                     }
@@ -1363,6 +1376,7 @@ async fn handle_hello(
         "daemon_boot_id": state.runtime.boot_id(),
         "event_log": state.runtime.event_log_id().await.ok(),
         "reaped_orphans": state.reaped_orphans,
+        "max_inflight_requests": state.config.max_inflight_requests_per_conn.max(1),
         "capabilities": {
             "subscribe": true,
             "event_seq": true,
@@ -1411,6 +1425,7 @@ async fn handle_daemon_stats(state: &DaemonState) -> Result<Value, RpcError> {
         "active_turns": state.runtime.active_turn_count().await,
         "active_subagents": state.runtime.active_subagent_count(),
         "pending_host_callbacks": state.hub.pending_callback_count(),
+        "max_inflight_requests": state.config.max_inflight_requests_per_conn.max(1),
         "reaped_orphans": state.reaped_orphans,
         "active_hooks": active_hooks,
         "registered_counts": {
