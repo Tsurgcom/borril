@@ -25,6 +25,7 @@ BorrilClient(
     auto_reconnect: bool = False,
     max_reconnect_attempts: int = 5,
     label: Optional[str] = None,
+    trusted_daemon_uid: Optional[int] = None,
 )
 ```
 
@@ -46,6 +47,7 @@ Most applications use `Agent`, which starts or shares a client and registers its
 | `auto_reconnect` | `bool` | `False` | Reconnect after a lost socket while the client is a host or has subscribers or callbacks registered; a host registers its definitions again on the new connection. |
 | `max_reconnect_attempts` | `int` | `5` | Reconnect attempts before giving up. Values below 1 are raised to 1. |
 | `label` | `Optional[str]` | `None` | The name other terminals see when this client answers an approval. |
+| `trusted_daemon_uid` | `Optional[int]` | `None` | The uid the socket and the daemon process must belong to, for a daemon that runs as another user and lets this one connect with `--allow-uid`. `None` trusts only the current effective uid. |
 
 ```python
 async with BorrilClient.local() as client:
@@ -346,6 +348,7 @@ BorrilClient.connect_uds(
     rpc_timeout: float = 30.0,
     stream_idle_timeout: Optional[float] = 120.0,
     ordered_requests: bool = False,
+    trusted_daemon_uid: Optional[int] = None,
 ) -> BorrilClient
 ```
 
@@ -363,11 +366,13 @@ The client is not connected until `await connect()` or `async with`. With `socke
 | `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply. |
 | `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may stay silent before checking whether its turn is still running or queued. |
 | `ordered_requests` | `bool` | `False` | Handle daemon requests one at a time, in order. |
+| `trusted_daemon_uid` | `Optional[int]` | `None` | The uid the socket and the daemon process must belong to, for a daemon that runs as another user and lets this one connect with `--allow-uid`. `None` trusts only the current effective uid. |
 
 **Returns:** A client that is not connected yet.
 
 **Raises:**
 
+- `PermissionError`: At connect time, when the socket or the daemon process belongs to a uid other than the trusted one.
 - `RuntimeError`: At connect time, when no socket path was given and no default socket path can be found.
 
 ### BorrilClient.daemon_stats()

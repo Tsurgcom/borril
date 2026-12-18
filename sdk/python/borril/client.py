@@ -247,28 +247,29 @@ def attach(
     )
 
 
-def _verify_socket_owner(socket_path: str) -> None:
-
+def _verify_socket_owner(socket_path: str, trusted_uid: Optional[int] = None) -> None:
     if not hasattr(os, "geteuid"):
         return
     try:
         st = os.stat(socket_path)
     except OSError:
         return
-    euid = os.geteuid()
+    euid = os.geteuid() if trusted_uid is None else trusted_uid
     if st.st_uid != euid:
         raise PermissionError(
             f"Refusing to connect to UDS socket '{socket_path}' owned by uid {st.st_uid} (expected {euid})"
         )
 
 
-def _verify_peer_uid(sock: Any, socket_path: str) -> None:
+def _verify_peer_uid(
+    sock: Any, socket_path: str, trusted_uid: Optional[int] = None
+) -> None:
     peercred = getattr(socket, "SO_PEERCRED", None)
     if sock is None or peercred is None or not hasattr(os, "geteuid"):
         return
     creds = sock.getsockopt(socket.SOL_SOCKET, peercred, struct.calcsize("3i"))
     _pid, uid, _gid = struct.unpack("3i", creds)
-    euid = os.geteuid()
+    euid = os.geteuid() if trusted_uid is None else trusted_uid
     if uid != euid:
         raise PermissionError(
             f"Refusing the process on UDS socket '{socket_path}': it runs as uid {uid} (expected {euid})"
@@ -384,7 +385,9 @@ class BorrilClient:
         auto_reconnect: bool = False,
         max_reconnect_attempts: int = 5,
         label: Optional[str] = None,
+        trusted_daemon_uid: Optional[int] = None,
     ) -> None:
+        self.trusted_daemon_uid = trusted_daemon_uid
         self._explicit_socket: Optional[str] = socket
         self.label = label
         self._watches: dict[str, list[_WatchSlot]] = {}
@@ -540,6 +543,7 @@ class BorrilClient:
         rpc_timeout: float = 30.0,
         stream_idle_timeout: Optional[float] = 120.0,
         ordered_requests: bool = False,
+        trusted_daemon_uid: Optional[int] = None,
     ) -> "BorrilClient":
         """Creates a client that connects to a running `borrild` Unix socket.
 
@@ -563,11 +567,17 @@ class BorrilClient:
             stream_idle_timeout: Seconds a turn stream may stay silent before
                 checking whether its turn is still running or queued.
             ordered_requests: Handle daemon requests one at a time, in order.
+            trusted_daemon_uid: The uid the socket and the daemon process must
+                belong to, for a daemon that runs as another user and lets
+                this one connect with `--allow-uid`. `None` trusts only the
+                current effective uid.
 
         Returns:
             A client that is not connected yet.
 
         Raises:
+            PermissionError: At connect time, when the socket or the daemon
+                process belongs to a uid other than the trusted one.
             RuntimeError: At connect time, when no socket path was given and
                 no default socket path can be found.
         """
@@ -580,6 +590,7 @@ class BorrilClient:
             rpc_timeout=rpc_timeout,
             stream_idle_timeout=stream_idle_timeout,
             ordered_requests=ordered_requests,
+            trusted_daemon_uid=trusted_daemon_uid,
         )
 
     def tool_group(self, prefix: str) -> ToolGroup:
@@ -974,12 +985,16 @@ class BorrilClient:
 
         if self.socket_path is None:
             self.socket_path = _default_socket_path()
-        _verify_socket_owner(self.socket_path)
+        _verify_socket_owner(self.socket_path, self.trusted_daemon_uid)
         self._reader, self._writer = await asyncio.open_unix_connection(
             self.socket_path
         )
         try:
-            _verify_peer_uid(self._writer.get_extra_info("socket"), self.socket_path)
+            _verify_peer_uid(
+                self._writer.get_extra_info("socket"),
+                self.socket_path,
+                self.trusted_daemon_uid,
+            )
         except PermissionError:
             self._writer.close()
             raise

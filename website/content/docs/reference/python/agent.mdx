@@ -87,6 +87,7 @@ Agent(
     idle_evict_ms: int = 30000,
     db: str | Path = ':memory:',
     socket: Optional[str | Path] = None,
+    trusted_daemon_uid: Optional[int] = None,
     borrild_bin: Optional[str | Path] = None,
     otel_file: Optional[str | Path] = None,
     client: Optional[BorrilClient] = None,
@@ -191,6 +192,7 @@ Where conversations are stored and which daemon runs them. `sandbox`, `daemon_ar
 | `name` | `Optional[str]` | `None` | Template id. Sessions are stored under it, so keep it stable to keep conversations across restarts. Required with a database file, `socket` or `client`, where conversations outlive the process or other agents share the daemon. Defaults to `"agent"` for an agent that starts its own in-memory daemon. |
 | `db` | `str \| Path` | `':memory:'` | SQLite path for the private daemon, or `":memory:"` to keep conversations only for the life of the process. |
 | `socket` | `Optional[str \| Path]` | `None` | Connect to a running daemon's Unix socket instead of starting a private daemon. |
+| `trusted_daemon_uid` | `Optional[int]` | `None` | With `socket`, the uid the socket and the daemon process must belong to, for a daemon that runs as another user and lets this one connect with `--allow-uid`. `None` trusts only the current effective uid. |
 | `client` | `Optional[BorrilClient]` | `None` | An existing `BorrilClient` to use instead of starting a daemon, for sharing one connection between agents. |
 | `borrild_bin` | `Optional[str \| Path]` | `None` | Path to the `borrild` binary; `None` finds the binary on `PATH` or uses `BORRILD_BIN`. |
 | `profile` | `Optional[Profile \| str]` | `None` | The private daemon's profile, `Profile.DEVELOPMENT` or `Profile.PRODUCTION` (or `"development"` / `"production"`). Production applies tighter defaults and startup checks, requiring a durable database and refusing misconfigured or unpriced models. `None` leaves it to `BORRIL_PROFILE`, then the config file `BORRIL_CONFIG` names, then development. Only for a private daemon; cannot be combined with `socket` or `client`. |

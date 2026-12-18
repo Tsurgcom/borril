@@ -1620,6 +1620,7 @@ class Agent:
         idle_evict_ms: int = 30_000,
         db: str | Path = ":memory:",
         socket: Optional[str | Path] = None,
+        trusted_daemon_uid: Optional[int] = None,
         borrild_bin: Optional[str | Path] = None,
         otel_file: Optional[str | Path] = None,
         client: Optional[BorrilClient] = None,
@@ -1761,6 +1762,10 @@ class Agent:
                 conversations only for the life of the process.
             socket: Connect to a running daemon's Unix socket instead of
                 starting a private daemon.
+            trusted_daemon_uid: With `socket`, the uid the socket and the
+                daemon process must belong to, for a daemon that runs as
+                another user and lets this one connect with `--allow-uid`.
+                `None` trusts only the current effective uid.
             borrild_bin: Path to the `borrild` binary; `None` finds the binary
                 on `PATH` or uses `BORRILD_BIN`.
             otel_file: File the private daemon writes OpenTelemetry spans to.
@@ -1954,6 +1959,7 @@ class Agent:
                 role="host",
                 rpc_timeout=rpc_timeout,
                 stream_idle_timeout=stream_idle_timeout,
+                trusted_daemon_uid=trusted_daemon_uid,
             )
         else:
             self.client = BorrilClient.local(

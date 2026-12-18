@@ -16,7 +16,7 @@ A coding agent keeps one conversation per user per project, in a database under 
 
 **Decision.** Non-Rust hosts talk to `borrild` over length-prefixed JSON-RPC on stdio or a private Unix socket. SDKs are thin clients with no runtime dependencies.
 
-**Why.** The runtime is written once in Rust. Re-implementing it per language would multiply bugs, while a single protocol keeps the behaviour identical everywhere. Stdio and owner-only sockets need no ports and no authentication: the host is the only peer that defines agents, and the clients that attach share its user, checked by the socket's permissions and the peer's uid.
+**Why.** The runtime is written once in Rust. Re-implementing it per language would multiply bugs, while a single protocol keeps the behaviour identical everywhere. Stdio and owner-only sockets need no ports and no authentication: the host is the only peer that defines agents, and the clients that attach share its user, checked by the socket's permissions and the peer's uid. A daemon that runs as a system user may let another uid onto its main socket with `--allow-uid`; an SDK then names that daemon's uid explicitly as the one it trusts, so trusting another user is a choice on both sides and never a default. Attach sockets accept only their own user.
 
 **Code.** [crates/borrild/src/wire.rs](../../crates/borrild/src/wire.rs), [crates/borrild/src/methods.rs](../../crates/borrild/src/methods.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [sdk/python/borril/wire.py](../../sdk/python/borril/wire.py)
 
