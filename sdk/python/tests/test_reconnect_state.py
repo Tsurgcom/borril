@@ -31,6 +31,26 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
             await client._reader_loop()
         self.assertEqual(reconnects, 1)
 
+    async def test_idle_host_attempts_reconnect(self) -> None:
+        client = BorrilClient(auto_reconnect=True)
+        client.tool(_lookup)
+        client.role = "host"
+        client._reader = object()  # type: ignore[assignment]
+        reconnects = 0
+
+        async def fake_read_frame(_reader: Any) -> None:
+            return None
+
+        async def fake_reconnect() -> bool:
+            nonlocal reconnects
+            reconnects += 1
+            return True
+
+        client._reconnect_and_resubscribe = fake_reconnect  # type: ignore[method-assign]
+        with mock.patch.object(client_module, "read_frame", fake_read_frame):
+            await client._reader_loop()
+        self.assertEqual(reconnects, 1)
+
     async def test_resubscribe_uses_each_slot_cursor_and_options(self) -> None:
         client = BorrilClient()
         slot_a = _SubscriberSlot(

@@ -43,7 +43,7 @@ Most applications use `Agent`, which starts or shares a client and registers its
 | `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply. |
 | `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may stay silent before the client checks whether its turn is still running or queued. |
 | `stream_queue_size` | `int` | `512` | Size of each subscriber's event queue. Values below 16 are raised to 16. |
-| `auto_reconnect` | `bool` | `False` | Reconnect and resubscribe after a lost socket while subscribers or callbacks are registered. |
+| `auto_reconnect` | `bool` | `False` | Reconnect after a lost socket while the client is a host or has subscribers or callbacks registered; a host registers its definitions again on the new connection. |
 | `max_reconnect_attempts` | `int` | `5` | Reconnect attempts before giving up. Values below 1 are raised to 1. |
 | `label` | `Optional[str]` | `None` | The name other terminals see when this client answers an approval. |
 
@@ -359,7 +359,7 @@ The client is not connected until `await connect()` or `async with`. With `socke
 | `host_id` | `str` | `'borril-py'` | Name the client gives the daemon. |
 | `role` | `Optional[str]` | `None` | `"host"`, `"client"` or `"observer"`; `None` picks `"host"` when tools, templates, hooks or other definitions were added to the client, else `"observer"`. |
 | `takeover` | `bool` | `False` | Replace another active host connection instead of failing the handshake. |
-| `auto_reconnect` | `bool` | `True` | Reconnect and resubscribe after a lost socket while subscribers or callbacks are registered. |
+| `auto_reconnect` | `bool` | `True` | Reconnect after a lost socket while the client is a host or has subscribers or callbacks registered; a host registers its definitions again on the new connection. |
 | `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply. |
 | `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may stay silent before checking whether its turn is still running or queued. |
 | `ordered_requests` | `bool` | `False` | Handle daemon requests one at a time, in order. |

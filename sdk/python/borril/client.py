@@ -556,8 +556,9 @@ class BorrilClient:
                 to the client, else `"observer"`.
             takeover: Replace another active host connection instead of
                 failing the handshake.
-            auto_reconnect: Reconnect and resubscribe after a lost socket
-                while subscribers or callbacks are registered.
+            auto_reconnect: Reconnect after a lost socket while the client is a
+                host or has subscribers or callbacks registered; a host
+                registers its definitions again on the new connection.
             rpc_timeout: Seconds to wait for each daemon reply.
             stream_idle_timeout: Seconds a turn stream may stay silent before
                 checking whether its turn is still running or queued.
@@ -4387,6 +4388,7 @@ class BorrilClient:
                         or self._watches
                         or self._proactive_handlers
                         or self._reply_handlers
+                        or self.role == "host"
                     )
                 ):
                     reconnected = await self._reconnect_and_resubscribe()
