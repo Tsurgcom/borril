@@ -4,8 +4,8 @@ use super::{
 };
 use crate::store::{
     ArtifactRecord, DurableEventRecord, ExportedInstanceState, ExportedMessage, ExportedSubagent,
-    InstanceDeletion, InstanceExport, Schedule, StoreError, SubagentRecord, TraceRecord,
-    VaultEntry,
+    InstanceDeletion, InstanceExport, Schedule, StoreError, StoredInstanceId, SubagentRecord,
+    TraceRecord, VaultEntry,
 };
 use borril_kernel::{CoreProfile, FrameEntry, HostEvent, InstanceId};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -34,7 +34,8 @@ const TEMPLATES_WITH_COLON_FOR_KEY: &str = "SELECT template_id FROM instances
      WHERE instr(template_id, ':') > 0 AND instance_id = template_id || ':' || ?1
      ORDER BY template_id";
 
-const INSTANCE_KEYS_OF_TEMPLATE: &str = "SELECT DISTINCT substr(id, length(?1) + 2) FROM (
+const INSTANCES_OF_TEMPLATE: &str =
+    "SELECT DISTINCT u.id AS id, i.template_id AS template_id FROM (
          SELECT instance_id AS id FROM instances
          UNION SELECT instance_id FROM mailbox
          UNION SELECT instance_id FROM schedules
@@ -46,15 +47,17 @@ const INSTANCE_KEYS_OF_TEMPLATE: &str = "SELECT DISTINCT substr(id, length(?1) +
          UNION SELECT parent_id FROM subagents
          UNION SELECT root_id FROM subagents
          UNION SELECT substr(namespace, 7) FROM vault_entries WHERE namespace LIKE 'vault:%'
-     )
-     WHERE length(id) > length(?1) + 1
-       AND substr(id, 1, length(?1) + 1) = ?1 || ':'
-       AND id NOT IN (SELECT s.instance_id FROM subagents s
-                      JOIN instances r ON r.instance_id = s.root_id
-                      WHERE r.template_id = ?1)
-       AND NOT EXISTS (SELECT 1 FROM instances i
-                       WHERE i.instance_id = id AND i.template_id <> ?1)
-     ORDER BY 1";
+     ) u
+     LEFT JOIN instances i ON i.instance_id = u.id
+     WHERE length(u.id) > length(?1) + 1
+       AND substr(u.id, 1, length(?1) + 1) = ?1 || ':'
+       AND u.id NOT IN (SELECT s.instance_id FROM subagents s
+                        JOIN instances r ON r.instance_id = s.root_id
+                        WHERE r.template_id = ?1)
+     ORDER BY u.id";
+
+const KNOWN_TEMPLATES: &str = "SELECT template_id FROM instances
+     UNION SELECT template_id FROM subagents";
 
 fn vault_namespace(instance_id: &str) -> String {
     format!("vault:{instance_id}")
@@ -241,11 +244,27 @@ pub(super) fn instances_with_key(
 pub(super) fn instances_with_template(
     conn: &Connection,
     template_id: &str,
-) -> Result<Vec<InstanceId>, StoreError> {
-    Ok(strings(conn, INSTANCE_KEYS_OF_TEMPLATE, template_id)?
-        .into_iter()
-        .map(|key| InstanceId::new(template_id, key))
-        .collect())
+) -> Result<Vec<StoredInstanceId>, StoreError> {
+    let mut stmt = conn
+        .prepare_cached(INSTANCES_OF_TEMPLATE)
+        .map_err(map_sql_err)?;
+    stmt.query_map(params![template_id], |r| {
+        Ok(StoredInstanceId {
+            instance_id: r.get(0)?,
+            template_id: r.get(1)?,
+        })
+    })
+    .map_err(map_sql_err)?
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(map_sql_err)
+}
+
+pub(super) fn known_templates(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare_cached(KNOWN_TEMPLATES).map_err(map_sql_err)?;
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .map_err(map_sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sql_err)
 }
 
 pub(super) fn instance_exists(conn: &Connection, instance_id: &str) -> Result<bool, StoreError> {

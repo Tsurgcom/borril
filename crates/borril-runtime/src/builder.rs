@@ -50,6 +50,7 @@ pub struct RuntimeBuilder {
     config_file: Option<ConfigFile>,
     limit_overrides: LimitOverrides,
     pricing: Vec<(String, ModelPricing)>,
+    maintenance: bool,
 }
 
 impl Default for RuntimeBuilder {
@@ -81,6 +82,7 @@ impl RuntimeBuilder {
             config_file: None,
             limit_overrides: LimitOverrides::default(),
             pricing: Vec::new(),
+            maintenance: true,
         }
     }
 
@@ -199,6 +201,17 @@ impl RuntimeBuilder {
     /// See [`BorrilRuntime::set_allow_all_confirmed`].
     pub fn confirm_allow_all(mut self, confirmed: bool) -> Self {
         self.config.allow_all_confirmed = confirmed;
+        self
+    }
+
+    /// Turns off the runtime's own background work, which is on by default.
+    ///
+    /// With `false`, [`build`](Self::build) recovers nothing and starts no recovery,
+    /// idle-compaction or schedule sweeps, so no turn runs unless the caller starts one. Use
+    /// it for a short-lived runtime that only reads or deletes data, such as a command-line
+    /// deletion, where waking other agents' work would be a side effect.
+    pub fn maintenance(mut self, enabled: bool) -> Self {
+        self.maintenance = enabled;
         self
     }
 
@@ -322,6 +335,7 @@ impl RuntimeBuilder {
     }
 
     pub async fn build(self) -> Result<BorrilRuntime, RuntimeError> {
+        let maintenance = self.maintenance;
         let profile = self
             .profile
             .or_else(|| self.config_file.as_ref().and_then(|f| f.profile))
@@ -458,8 +472,10 @@ impl RuntimeBuilder {
             rt.register_template(tpl).await?;
         }
 
-        let _ = rt.reap_and_wake().await?;
-        rt.start_recovery_maintenance();
+        if maintenance {
+            let _ = rt.reap_and_wake().await?;
+            rt.start_recovery_maintenance();
+        }
 
         Ok(rt)
     }

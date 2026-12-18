@@ -168,6 +168,13 @@ pub enum RuntimeError {
     Deleting(String),
     #[error("instance '{0}' has nothing stored")]
     NotFound(String),
+    #[error("deleting agent '{agent}' stopped after {} instances: {source}", deleted.len())]
+    AgentDeletionIncomplete {
+        agent: String,
+        deleted: Vec<crate::store::InstanceDeletion>,
+        #[source]
+        source: Box<RuntimeError>,
+    },
     #[error("plugin '{plugin}' could not remove the data of instance '{instance_id}': {message}")]
     PluginCleanup {
         plugin: String,

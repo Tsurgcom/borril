@@ -748,8 +748,12 @@ impl BorrilStore for FaultyStore {
     async fn instances_with_template(
         &self,
         template_id: &str,
-    ) -> Result<Vec<InstanceId>, StoreError> {
+    ) -> Result<Vec<borril_runtime::StoredInstanceId>, StoreError> {
         self.inner.instances_with_template(template_id).await
+    }
+
+    async fn known_templates(&self) -> Result<Vec<String>, StoreError> {
+        self.inner.known_templates().await
     }
 
     async fn instances_with_key(
@@ -2643,4 +2647,43 @@ fn failed_turn(result: Result<TurnResult, RuntimeError>) -> TurnResult {
         Err(RuntimeError::TurnFailed(result)) => *result,
         other => panic!("expected a failed turn, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_runtime_without_maintenance_never_fires_a_due_schedule() {
+    let store = Arc::new(borril_runtime::SqliteStore::open_in_memory().unwrap());
+    let seeding = BorrilRuntime::builder()
+        .store(store.clone())
+        .provider(Arc::new(ScriptedProvider::new("mock", Vec::new())))
+        .agent(AgentDef::new("notes").model("mock/m1"))
+        .maintenance(false)
+        .build()
+        .await
+        .unwrap();
+    let session = seeding.session("notes", "ada");
+    session
+        .schedule_once(std::time::Duration::from_millis(1), "stretch")
+        .await
+        .unwrap();
+    seeding.shutdown().await;
+
+    let rt = BorrilRuntime::builder()
+        .store(store.clone())
+        .schedule_sweep_interval(std::time::Duration::from_millis(10))
+        .maintenance(false)
+        .build()
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let schedules = rt.session("notes", "ada").schedules().await.unwrap();
+    assert_eq!(schedules.len(), 1);
+    assert_eq!(schedules[0].fire_count, 0);
+    assert_eq!(
+        store
+            .pending_mailbox_count(&InstanceId::new("notes", "ada"))
+            .await
+            .unwrap(),
+        0
+    );
+    rt.shutdown().await;
 }

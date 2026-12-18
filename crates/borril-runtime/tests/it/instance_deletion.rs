@@ -710,7 +710,7 @@ async fn delete_agent_removes_every_user_and_running_subagents_and_keeps_other_a
         .await
         .unwrap();
 
-    let deleted = rt.delete_agent("lead").await.unwrap();
+    let deleted = rt.delete_agent("lead").await.unwrap().deleted;
     let ids: Vec<_> = deleted.iter().map(|d| d.instance_id.as_str()).collect();
     assert_eq!(ids, ["lead:hana", "lead:ivan"]);
     assert_eq!(deleted[0].subagents, vec![child.canonical()]);
@@ -748,7 +748,7 @@ async fn delete_agent_removes_every_user_and_running_subagents_and_keeps_other_a
             .unwrap();
         assert_eq!(left, 0, "{table} still names the deleted agent");
     }
-    assert!(rt.delete_agent("lead").await.unwrap().is_empty());
+    assert!(rt.delete_agent("lead").await.unwrap().deleted.is_empty());
     assert!(
         rt.export_instance(&InstanceId::new("lead", "hana"))
             .await
@@ -792,7 +792,7 @@ async fn delete_agent_removes_an_agent_that_is_no_longer_registered() {
         .await
         .unwrap();
 
-    let deleted = rt.delete_agent("ghost").await.unwrap();
+    let deleted = rt.delete_agent("ghost").await.unwrap().deleted;
     let ids: Vec<_> = deleted.iter().map(|d| d.instance_id.as_str()).collect();
     assert_eq!(ids, ["ghost:queued", "ghost:zed"]);
     assert!(rt.export_instance(&ghost).await.unwrap().is_none());
@@ -817,7 +817,7 @@ async fn delete_agent_removes_its_subagents_under_other_agents_and_keeps_the_par
     let alice = rt.session("boss", "alice");
     let subagent_id = leave_a_waiting_subagent(&alice).await;
 
-    let deleted = rt.delete_agent("helper").await.unwrap();
+    let deleted = rt.delete_agent("helper").await.unwrap().deleted;
     let ids: Vec<_> = deleted.iter().map(|d| d.instance_id.clone()).collect();
     assert_eq!(ids, [format!("helper:{subagent_id}")]);
     let conn = rusqlite::Connection::open(&path).unwrap();
@@ -846,6 +846,51 @@ async fn delete_agent_removes_its_subagents_under_other_agents_and_keeps_the_par
     alice.run("again").await.unwrap();
     rt.shutdown().await;
     let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn delete_key_leaves_data_that_may_belong_to_an_agent_whose_name_has_a_colon() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    store
+        .claim_and_hydrate(&InstanceId::new("notes:vip", "zed"), "old-boot", 1, 1)
+        .await
+        .unwrap();
+    let orphan = InstanceId::new("notes:vip", "bob");
+    store
+        .enqueue_mailbox(
+            &orphan,
+            &Envelope {
+                turn_id: "t1".into(),
+                port_id: "chat".into(),
+                sender: borril_kernel::SenderRef::Host,
+                payload: json!("hi"),
+                attachments: Vec::new(),
+                host_truth: None,
+                timestamp_ms: 1,
+                preamble: Vec::new(),
+                provenance: Default::default(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let rt = BorrilRuntime::builder()
+        .store(store.clone())
+        .provider(Router::new(script))
+        .maintenance(false)
+        .agent(
+            AgentDef::new("notes")
+                .model("mock/m1")
+                .instructions("NOTES"),
+        )
+        .build()
+        .await
+        .unwrap();
+
+    let deleted = rt.delete_key("vip:bob").await.unwrap();
+    assert!(deleted.is_empty(), "{deleted:?}");
+    assert_eq!(store.pending_mailbox_count(&orphan).await.unwrap(), 1);
+    rt.shutdown().await;
 }
 
 struct Stall {
@@ -905,8 +950,8 @@ async fn a_new_session_of_an_agent_being_deleted_is_refused_until_the_deletion_e
     );
     release_tx.send(()).unwrap();
     let deleted = deleting.await.unwrap().unwrap();
-    assert_eq!(deleted.len(), 1);
-    assert_eq!(deleted[0].instance_id, "notes:old");
+    assert_eq!(deleted.deleted.len(), 1);
+    assert_eq!(deleted.deleted[0].instance_id, "notes:old");
 
     let after = rt.session("notes", "newcomer").run("hello").await.unwrap();
     assert!(matches!(after.outcome, TurnOutcome::Completed { .. }));
@@ -1550,8 +1595,12 @@ impl BorrilStore for LaggingStore {
     async fn instances_with_template(
         &self,
         template_id: &str,
-    ) -> Result<Vec<InstanceId>, StoreError> {
+    ) -> Result<Vec<borril_runtime::StoredInstanceId>, StoreError> {
         self.inner.instances_with_template(template_id).await
+    }
+
+    async fn known_templates(&self) -> Result<Vec<String>, StoreError> {
+        self.inner.known_templates().await
     }
 
     async fn instances_with_key(&self, key: &str) -> Result<Vec<InstanceId>, StoreError> {

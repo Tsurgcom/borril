@@ -12,7 +12,7 @@ use super::{
 };
 use crate::store::{
     DurableEventRecord, ExportedInstanceState, ExportedMessage, ExportedSubagent, InstanceDeletion,
-    InstanceExport, StoreError, SubagentRecord,
+    InstanceExport, StoreError, StoredInstanceId, SubagentRecord,
 };
 
 const INSTANCE_IDS_WITH_KEY: &str = "SELECT id FROM (
@@ -33,8 +33,8 @@ const TEMPLATES_WITH_COLON_FOR_KEY: &str = "SELECT template_id FROM instances
      WHERE strpos(template_id, ':') > 0 AND instance_id = template_id || ':' || $1
      ORDER BY template_id";
 
-const INSTANCE_KEYS_OF_TEMPLATE: &str =
-    "SELECT key FROM (SELECT DISTINCT substr(id, length($1::text) + 2) AS key FROM (
+const INSTANCES_OF_TEMPLATE: &str =
+    "SELECT id, template_id FROM (SELECT DISTINCT u.id AS id, i.template_id AS template_id FROM (
          SELECT instance_id AS id FROM instances
          UNION SELECT instance_id FROM mailbox
          UNION SELECT instance_id FROM schedules
@@ -46,16 +46,18 @@ const INSTANCE_KEYS_OF_TEMPLATE: &str =
          UNION SELECT parent_id FROM subagents
          UNION SELECT root_id FROM subagents
          UNION SELECT substr(namespace, 7) FROM vault_entries WHERE namespace LIKE 'vault:%'
-     ) ids
-     WHERE length(id) > length($1::text) + 1
-       AND substr(id, 1, length($1::text) + 1) = $1::text || ':'
-       AND id NOT IN (SELECT s.instance_id FROM subagents s
-                      JOIN instances r ON r.instance_id = s.root_id
-                      WHERE r.template_id = $1::text)
-       AND NOT EXISTS (SELECT 1 FROM instances i
-                       WHERE i.instance_id = ids.id AND i.template_id <> $1::text)
-     ) keys
-     ORDER BY key COLLATE \"C\"";
+     ) u
+     LEFT JOIN instances i ON i.instance_id = u.id
+     WHERE length(u.id) > length($1::text) + 1
+       AND substr(u.id, 1, length($1::text) + 1) = $1::text || ':'
+       AND u.id NOT IN (SELECT s.instance_id FROM subagents s
+                        JOIN instances r ON r.instance_id = s.root_id
+                        WHERE r.template_id = $1::text)
+     ) c
+     ORDER BY id COLLATE \"C\"";
+
+const KNOWN_TEMPLATES: &str = "SELECT template_id FROM instances
+     UNION SELECT template_id FROM subagents";
 
 fn vault_namespace(instance_id: &str) -> String {
     format!("vault:{instance_id}")
@@ -256,11 +258,28 @@ pub(super) async fn instances_with_key<C: GenericClient>(
 pub(super) async fn instances_with_template<C: GenericClient>(
     client: &C,
     template_id: &str,
-) -> Result<Vec<InstanceId>, StoreError> {
-    Ok(strings(client, INSTANCE_KEYS_OF_TEMPLATE, template_id)
-        .await?
-        .into_iter()
-        .map(|key| InstanceId::new(template_id, key))
+) -> Result<Vec<StoredInstanceId>, StoreError> {
+    Ok(client
+        .query(INSTANCES_OF_TEMPLATE, &[&template_id])
+        .await
+        .map_err(map_pg_err)?
+        .iter()
+        .map(|row| StoredInstanceId {
+            instance_id: row.get(0),
+            template_id: row.get(1),
+        })
+        .collect())
+}
+
+pub(super) async fn known_templates<C: GenericClient>(
+    client: &C,
+) -> Result<Vec<String>, StoreError> {
+    Ok(client
+        .query(KNOWN_TEMPLATES, &[])
+        .await
+        .map_err(map_pg_err)?
+        .iter()
+        .map(|row| row.get(0))
         .collect())
 }
 

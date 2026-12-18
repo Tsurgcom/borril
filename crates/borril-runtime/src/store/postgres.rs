@@ -30,8 +30,8 @@ use crate::store::{
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
     InstanceExport, InstanceInspection, InstanceListQuery, MetricsGroup, MetricsQuery,
     MetricsSummary, ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule,
-    ScheduleCreator, ScheduleKind, SpendBucket, StoreError, SubagentRecord, SubagentSeed,
-    SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
+    ScheduleCreator, ScheduleKind, SpendBucket, StoreError, StoredInstanceId, SubagentRecord,
+    SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
 };
 
 const EVENT_LOG_LOCK: i32 = 0x426f_7201;
@@ -3215,9 +3215,14 @@ impl BorrilStore for PostgresStore {
     async fn instances_with_template(
         &self,
         template_id: &str,
-    ) -> Result<Vec<InstanceId>, StoreError> {
+    ) -> Result<Vec<StoredInstanceId>, StoreError> {
         let client = self.pool.get().await?;
         erasure::instances_with_template(&*client, template_id).await
+    }
+
+    async fn known_templates(&self) -> Result<Vec<String>, StoreError> {
+        let client = self.pool.get().await?;
+        erasure::known_templates(&*client).await
     }
 
     async fn subagent_tree(&self, instance_id: &InstanceId) -> Result<Vec<InstanceId>, StoreError> {

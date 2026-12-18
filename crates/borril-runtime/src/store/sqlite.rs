@@ -6,8 +6,8 @@ use crate::store::{
     InstanceExport, InstanceInspection, InstanceListQuery, MetricsGroup, MetricsQuery,
     MetricsSummary, ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule,
     ScheduleCreator, ScheduleKind, SpendBucket, SqliteOptions, SqliteSynchronous, StoreError,
-    SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, UpgradePolicy,
-    VaultEntry,
+    StoredInstanceId, SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord,
+    UpgradePolicy, VaultEntry,
 };
 use async_trait::async_trait;
 use borril_kernel::{
@@ -4415,9 +4415,14 @@ impl BorrilStore for SqliteStore {
     async fn instances_with_template(
         &self,
         template_id: &str,
-    ) -> Result<Vec<InstanceId>, StoreError> {
+    ) -> Result<Vec<StoredInstanceId>, StoreError> {
         let template_id = template_id.to_string();
         self.run_blocking(move |conn| erasure::instances_with_template(conn, &template_id))
+            .await
+    }
+
+    async fn known_templates(&self) -> Result<Vec<String>, StoreError> {
+        self.run_blocking(|conn| erasure::known_templates(conn))
             .await
     }
 
