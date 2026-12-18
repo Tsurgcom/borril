@@ -16,9 +16,19 @@ A coding agent keeps one conversation per user per project, in a database under 
 
 **Decision.** Non-Rust hosts talk to `borrild` over length-prefixed JSON-RPC on stdio or a private Unix socket. SDKs are thin clients with no runtime dependencies.
 
-**Why.** The runtime is written once in Rust. Re-implementing it per language would multiply bugs, while a single protocol keeps the behaviour identical everywhere. Stdio and owner-only sockets need no ports and no authentication: the host is the only peer that defines agents, and the clients that attach share its user, checked by the socket's permissions and the peer's uid.
+**Why.** The runtime is written once in Rust. Re-implementing it per language would multiply bugs, while a single protocol keeps the behaviour identical everywhere. Stdio and owner-only sockets need no ports and no authentication: the host is the only peer that defines agents, and the clients that attach share its user, checked by the socket's permissions and the peer's uid. A daemon that runs as a system user may let another uid onto its main socket with `--allow-uid`; an SDK then names that daemon's uid explicitly as the one it trusts, so trusting another user is a choice on both sides and never a default. Attach sockets accept only their own user.
 
 **Code.** [crates/borrild/src/wire.rs](../../crates/borrild/src/wire.rs), [crates/borrild/src/methods.rs](../../crates/borrild/src/methods.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [sdk/python/borril/wire.py](../../sdk/python/borril/wire.py)
+
+## SDKs share defaults, except the default port name
+
+**Decision.** An operation that both SDKs offer behaves the same by default: cancelling a session or a turn stream cancels the turn and the subagents it spawned in Rust and in Python. The one default that differs is the name of an agent's input port: an agent defined in Rust gets `DEFAULT_PORT_ID`, and one defined through the daemon's template upsert, which the Python SDK uses, gets `chat`. Each SDK keeps its own.
+
+**Why.** A team that prototypes in one SDK and ships in the other should not find that stop leaves subagents running in one of them. The port name is different because it is stored: queued inbox messages, turns, armed idle compactions and the CLI's history name their port, and host code routes messages and registers gates by it. Renaming either default would strand what existing databases hold under the old name and break hosts that name the port, for no gain in behaviour, since a port's name changes nothing about how it runs.
+
+**Consequences.** Code that moves an agent between SDKs either names its port explicitly or routes through the SDK's session API, which fills the agent's own port in.
+
+**Code.** [crates/borril-runtime/src/agent_def.rs](../../crates/borril-runtime/src/agent_def.rs), [crates/borril-runtime/src/session.rs](../../crates/borril-runtime/src/session.rs), [sdk/python/borril/agent.py](../../sdk/python/borril/agent.py), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs)
 
 ## Live events are ephemeral; outcomes replay
 

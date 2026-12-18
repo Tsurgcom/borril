@@ -269,12 +269,12 @@ class TurnStream:
         """
         return await self._client.steer(self._instance_id, content)
 
-    async def cancel(self, *, scope: str = "turn") -> None:
+    async def cancel(self, *, scope: str = "tree") -> None:
         """Cancels this stream's turn.
 
         Args:
-            scope: `"turn"` cancels this turn; `"tree"` also cancels subagents
-                it spawned.
+            scope: `"tree"` cancels this turn and the subagents it spawned;
+                `"turn"` cancels only this turn.
         """
 
         if self._cancelled or self._terminal_seen:
@@ -1208,12 +1208,12 @@ class Session:
             self.template_id, self.key, instructions=instructions
         )
 
-    async def cancel(self, *, scope: str = "turn") -> dict[str, Any]:
+    async def cancel(self, *, scope: str = "tree") -> dict[str, Any]:
         """Cancels the session's running turn, if any.
 
         Args:
-            scope: `"turn"` cancels only the current turn; `"tree"` also
-                cancels subagents it spawned.
+            scope: `"tree"` cancels the current turn and the subagents it
+                spawned; `"turn"` cancels only the current turn.
 
         Returns:
             The daemon's cancel result.
@@ -1620,6 +1620,7 @@ class Agent:
         idle_evict_ms: int = 30_000,
         db: str | Path = ":memory:",
         socket: Optional[str | Path] = None,
+        trusted_daemon_uid: Optional[int] = None,
         borrild_bin: Optional[str | Path] = None,
         otel_file: Optional[str | Path] = None,
         client: Optional[BorrilClient] = None,
@@ -1725,9 +1726,10 @@ class Agent:
                 streams as the model writes it, `BUFFERED_GATED` holds the reply
                 until a verifier gate passes, and `LIVE_WITH_ROLLBACK` streams
                 live and asks clients to roll back when a gate retry starts.
-            output_schema: JSON Schema the final reply must match. The daemon
-                validates the model's output against it and tells the model to
-                retry when it does not match.
+            output_schema: JSON Schema the model is asked to answer with. It
+                is added to the prompt and requested as strict structured
+                output where the provider supports it. Borril does not
+                validate the reply, so check `TurnReply.output` yourself.
             max_steps_per_turn: Most model calls in one turn; the last one is
                 told to answer. `None` leaves it to the daemon's profile: no limit
                 in development, 50 in production. `UNLIMITED` lifts it.
@@ -1761,6 +1763,10 @@ class Agent:
                 conversations only for the life of the process.
             socket: Connect to a running daemon's Unix socket instead of
                 starting a private daemon.
+            trusted_daemon_uid: With `socket`, the uid the socket and the
+                daemon process must belong to, for a daemon that runs as
+                another user and lets this one connect with `--allow-uid`.
+                `None` trusts only the current effective uid.
             borrild_bin: Path to the `borrild` binary; `None` finds the binary
                 on `PATH` or uses `BORRILD_BIN`.
             otel_file: File the private daemon writes OpenTelemetry spans to.
@@ -1954,6 +1960,7 @@ class Agent:
                 role="host",
                 rpc_timeout=rpc_timeout,
                 stream_idle_timeout=stream_idle_timeout,
+                trusted_daemon_uid=trusted_daemon_uid,
             )
         else:
             self.client = BorrilClient.local(

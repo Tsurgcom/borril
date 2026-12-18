@@ -105,3 +105,41 @@ class TestPeerCheck(unittest.TestCase):
 
         with self.assertRaises(PermissionError):
             _verify_peer_uid(Stranger(), "/run/borril/attach.sock")
+
+    def test_a_trusted_daemon_uid_accepts_that_user_only(self) -> None:
+        import struct
+
+        from borril.client import _verify_peer_uid, _verify_socket_owner
+
+        other = os.geteuid() + 1
+
+        class Stranger:
+            def getsockopt(self, *_args: object) -> bytes:
+                return struct.pack("3i", 1, other, 0)
+
+        _verify_peer_uid(Stranger(), "/run/borril.sock", other)
+        with self.assertRaises(PermissionError):
+            _verify_peer_uid(Stranger(), "/run/borril.sock", other + 1)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "borril.sock")
+            Path(path).touch()
+            _verify_socket_owner(path)
+            with self.assertRaises(PermissionError):
+                _verify_socket_owner(path, other)
+
+    def test_clients_pass_the_trusted_daemon_uid_on(self) -> None:
+        from borril import BorrilClient
+
+        client = BorrilClient.connect_uds("/run/borril.sock", trusted_daemon_uid=42)
+        self.assertEqual(client.trusted_daemon_uid, 42)
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "x.db"
+            db.touch()
+            self.assertIsNone(attach(db).trusted_daemon_uid)
+        agent = Agent(
+            model="scripted/x",
+            name="a",
+            socket="/run/borril.sock",
+            trusted_daemon_uid=42,
+        )
+        self.assertEqual(agent.client.trusted_daemon_uid, 42)

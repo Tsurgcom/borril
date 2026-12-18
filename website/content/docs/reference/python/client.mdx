@@ -25,6 +25,7 @@ BorrilClient(
     auto_reconnect: bool = False,
     max_reconnect_attempts: int = 5,
     label: Optional[str] = None,
+    trusted_daemon_uid: Optional[int] = None,
 )
 ```
 
@@ -43,9 +44,10 @@ Most applications use `Agent`, which starts or shares a client and registers its
 | `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply. |
 | `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may stay silent before the client checks whether its turn is still running or queued. |
 | `stream_queue_size` | `int` | `512` | Size of each subscriber's event queue. Values below 16 are raised to 16. |
-| `auto_reconnect` | `bool` | `False` | Reconnect and resubscribe after a lost socket while subscribers or callbacks are registered. |
+| `auto_reconnect` | `bool` | `False` | Reconnect after a lost socket while the client is a host or has subscribers or callbacks registered; a host registers its definitions again on the new connection. |
 | `max_reconnect_attempts` | `int` | `5` | Reconnect attempts before giving up. Values below 1 are raised to 1. |
 | `label` | `Optional[str]` | `None` | The name other terminals see when this client answers an approval. |
+| `trusted_daemon_uid` | `Optional[int]` | `None` | The uid the socket and the daemon process must belong to, for a daemon that runs as another user and lets this one connect with `--allow-uid`. `None` trusts only the current effective uid. |
 
 ```python
 async with BorrilClient.local() as client:
@@ -212,7 +214,7 @@ Sends a message from one agent instance to another's input port.
 async def BorrilClient.cancel(
     instance_id: str,
     *,
-    scope: str = 'turn',
+    scope: str = 'tree',
 ) -> dict[str, Any]
 ```
 
@@ -223,7 +225,7 @@ Also cancels pending host callbacks for the instance.
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `instance_id` | `str` | required | Instance as `template_id:key`. |
-| `scope` | `str` | `'turn'` | `"turn"` cancels the current turn; `"tree"` also cancels subagents it spawned. |
+| `scope` | `str` | `'tree'` | `"tree"` cancels the current turn and the subagents it spawned; `"turn"` cancels only the current turn. |
 
 **Returns:** The daemon's reply, with `status` set to `"cancelling"` when the session was resident or `"idle"` otherwise.
 
@@ -346,6 +348,7 @@ BorrilClient.connect_uds(
     rpc_timeout: float = 30.0,
     stream_idle_timeout: Optional[float] = 120.0,
     ordered_requests: bool = False,
+    trusted_daemon_uid: Optional[int] = None,
 ) -> BorrilClient
 ```
 
@@ -359,15 +362,17 @@ The client is not connected until `await connect()` or `async with`. With `socke
 | `host_id` | `str` | `'borril-py'` | Name the client gives the daemon. |
 | `role` | `Optional[str]` | `None` | `"host"`, `"client"` or `"observer"`; `None` picks `"host"` when tools, templates, hooks or other definitions were added to the client, else `"observer"`. |
 | `takeover` | `bool` | `False` | Replace another active host connection instead of failing the handshake. |
-| `auto_reconnect` | `bool` | `True` | Reconnect and resubscribe after a lost socket while subscribers or callbacks are registered. |
+| `auto_reconnect` | `bool` | `True` | Reconnect after a lost socket while the client is a host or has subscribers or callbacks registered; a host registers its definitions again on the new connection. |
 | `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply. |
 | `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may stay silent before checking whether its turn is still running or queued. |
 | `ordered_requests` | `bool` | `False` | Handle daemon requests one at a time, in order. |
+| `trusted_daemon_uid` | `Optional[int]` | `None` | The uid the socket and the daemon process must belong to, for a daemon that runs as another user and lets this one connect with `--allow-uid`. `None` trusts only the current effective uid. |
 
 **Returns:** A client that is not connected yet.
 
 **Raises:**
 
+- `PermissionError`: At connect time, when the socket or the daemon process belongs to a uid other than the trusted one.
 - `RuntimeError`: At connect time, when no socket path was given and no default socket path can be found.
 
 ### BorrilClient.daemon_stats()
@@ -2038,7 +2043,7 @@ Tools and skills given as objects are registered first if needed.
 | `reasoning_effort` | `Optional[ReasoningEffort]` | `None` | Reasoning effort for models that support it. |
 | `port_id` | `str` | `'chat'` | Name of the template's input port. |
 | `stream_mode` | `StreamMode` | `StreamMode.LIVE_TEXT` | How the reply is streamed. |
-| `output_schema` | `Optional[dict[str, Any]]` | `None` | JSON Schema the final reply must match. |
+| `output_schema` | `Optional[dict[str, Any]]` | `None` | JSON Schema the model is asked to answer with. It is added to the prompt and requested as strict structured output where the provider supports it. Borril does not validate the reply, so check `TurnReply.output` yourself. |
 | `max_steps_per_turn` | `Limit` | `None` | Most model calls in one turn. `None` leaves it to the daemon's profile: no limit in development, 50 in production. `UNLIMITED` lifts it. |
 | `max_turn_spend_usd` | `MoneyLimit` | `None` | Dollars one turn may spend across its subagents, the permission judge and compaction. `None` leaves it to the profile: $15 in development, $3 in production. |
 | `max_turn_model_calls` | `Limit` | `None` | Model calls one turn's whole subagent tree may make. `None` leaves it to the profile. |

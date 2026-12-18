@@ -546,6 +546,30 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         b.send("/exit\r")
         self.assertEqual(b.wait(), 0)
         self.assertEqual(len(self.mock.seen_bodies), 6)
+        self.assertNotIn("ConnectionError", b.text())
+
+    async def test_a_python_run_on_a_held_database_prints_no_connection_error(
+        self,
+    ) -> None:
+        self.mock._responses[:] = [text_reply("Owner here.")]
+        path = self.write_agent()
+        db = str(Path(self.dir.name) / "shared.db")
+        owner = Pty(
+            [str(CLI_BIN), "repl", str(path), "--db", db], _env(), self.dir.name
+        )
+        await owner.expect("(login name)")
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            [str(CLI_BIN), "run", str(path), "--db", db, "-m", "hi", "--json"],
+            env=_env(),
+            cwd=self.dir.name,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        owner.send("/exit\r")
+        self.assertEqual(owner.wait(), 0)
+        self.assertNotIn("ConnectionError", proc.stderr)
 
     async def test_an_attached_repl_reruns_a_turn_its_owner_was_killed_in(
         self,
