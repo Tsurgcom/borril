@@ -1163,7 +1163,14 @@ async fn handle_request(
             (handle_set_permission_mode(state, params).await, None)
         }
         Method::InstancePermissionMode => (handle_permission_mode(state, params).await, None),
-        Method::InstanceClearTaint => (handle_legacy_clear_taint_noop(params), None),
+        Method::InstanceClearTaint => (
+            handle_legacy_clear_taint_noop(
+                session.legacy_tool_permissions.load(Ordering::Acquire),
+                method,
+                params,
+            ),
+            None,
+        ),
         Method::InstanceAddPermissionRule => {
             (handle_add_permission_rule(state, params).await, None)
         }
@@ -3676,11 +3683,18 @@ async fn handle_permission_mode(state: &DaemonState, params: Value) -> Result<Va
     Ok(json!({ "mode": mode }))
 }
 
-/// Accepts the retired `instance.clear_taint` call without changing anything.
+/// Accepts the retired `instance.clear_taint` call from a pre-0.15 host without changing anything.
 ///
 /// Approvals are per call since protocol 0.15 and no longer taint a session, but hosts built
-/// against older protocols still clear it after an approval.
-fn handle_legacy_clear_taint_noop(params: Value) -> Result<Value, RpcError> {
+/// against older protocols still clear it after an approval. Current hosts get method-not-found.
+fn handle_legacy_clear_taint_noop(
+    legacy: bool,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    if !legacy {
+        return Err(RpcError::method_not_found(method));
+    }
     InstanceKeyParams::parse(params)?;
     Ok(json!({ "ok": true }))
 }

@@ -671,6 +671,22 @@ async fn legacy_clear_taint_is_a_harmless_noop() {
 }
 
 #[tokio::test]
+async fn current_protocol_clear_taint_is_an_unknown_method() {
+    let provider = Arc::new(ScriptedProvider::new("scripted", vec![]));
+    let (mut conn, shutdown, sock) = start_at(provider, "0.15").await;
+    let err = conn
+        .rpc(
+            "instance.clear_taint",
+            json!({"template_id": "guard", "key": "alice"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, -32601);
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
 async fn current_protocol_explicit_allow_runs_mutating_calls_unreviewed() {
     let provider = Arc::new(ScriptedProvider::new(
         "scripted",
