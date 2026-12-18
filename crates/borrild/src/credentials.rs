@@ -98,17 +98,40 @@ impl ProviderCredentials {
         }
     }
 
-    /// Returns the key of the provider whose `api_key_env` lists `var`, for a host that
-    /// registers a provider by naming the variable.
-    pub fn key_for_env(&self, providers: &[ProviderInfo], var: &str) -> Option<String> {
-        match self {
-            Self::Environment => std::env::var(var).ok(),
-            Self::Given(given) => providers
-                .iter()
-                .find(|info| info.api_key_env.iter().any(|v| v == var))
-                .and_then(|info| given.key(&info.id))
-                .map(str::to_string),
+    /// Answers `var` for a host that registers a provider of API `kind` (`anthropic`,
+    /// `openai`, `openai_responses` or `openai_compat`) at `base_url` by naming the
+    /// variable. A variable no catalog provider names as its key is read from the process
+    /// environment. A catalog key variable is answered from this source only for a
+    /// registration that sends the key where its own provider lives: the same API and,
+    /// when a base URL is given, the same origin as that provider's.
+    pub fn key_for_env(
+        &self,
+        providers: &[ProviderInfo],
+        var: &str,
+        kind: &str,
+        base_url: Option<&str>,
+    ) -> Option<String> {
+        let Self::Given(given) = self else {
+            return std::env::var(var).ok();
+        };
+        let Some(owner) = providers
+            .iter()
+            .find(|info| info.api_key_env.iter().any(|v| v == var))
+        else {
+            return std::env::var(var).ok();
+        };
+        let same_api = matches!(
+            (kind, &owner.api),
+            ("anthropic", ProviderApi::AnthropicMessages)
+                | ("openai" | "openai_responses", ProviderApi::OpenAiResponses)
+                | ("openai_compat", ProviderApi::OpenAiChat)
+        );
+        let home = given.base_url(&owner.id).unwrap_or(owner.base_url.as_str());
+        let same_place = base_url.is_none_or(|url| origin(url) == origin(home));
+        if !(same_api && same_place) {
+            return None;
         }
+        given.key(&owner.id).map(str::to_string)
     }
 
     fn present(&self, info: &ProviderInfo, vars: &[String]) -> bool {
@@ -141,6 +164,17 @@ impl ProviderCredentials {
     }
 }
 
+fn origin(url: &str) -> String {
+    let url = url.trim().to_lowercase();
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url.as_str()));
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match (scheme, host.rsplit_once(':')) {
+        ("https", Some((h, "443"))) | ("http", Some((h, "80"))) => h,
+        _ => host,
+    };
+    format!("{scheme}://{host}")
+}
+
 /// Whether `info` cannot run without an API key: a provider that is not a local server.
 pub fn requires_api_key(info: &ProviderInfo) -> bool {
     matches!(
@@ -169,9 +203,53 @@ mod tests {
         );
         assert!(source.has_key(&anthropic));
         assert!(!source.has_key(&openai));
+        let providers = catalog.providers();
         assert_eq!(
-            source.key_for_env(&catalog.providers(), &var).as_deref(),
+            source
+                .key_for_env(&providers, &var, "anthropic", None)
+                .as_deref(),
             Some("sk-ant-secret-value-123456")
+        );
+        assert_eq!(
+            source
+                .key_for_env(
+                    &providers,
+                    &var,
+                    "anthropic",
+                    Some("https://api.anthropic.com/v1")
+                )
+                .as_deref(),
+            Some("sk-ant-secret-value-123456")
+        );
+        assert_eq!(
+            source.key_for_env(&providers, &var, "anthropic", Some("https://evil.example")),
+            None
+        );
+        assert_eq!(
+            source.key_for_env(
+                &providers,
+                &var,
+                "openai_compat",
+                Some("https://api.anthropic.com")
+            ),
+            None
+        );
+        assert_eq!(
+            source.key_for_env(&providers, "OPENAI_API_KEY", "openai", None),
+            None
+        );
+        assert_eq!(
+            source.key_for_env(
+                &providers,
+                "BORRIL_TEST_GATEWAY_KEY_UNSET",
+                "openai_compat",
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            source.key_for_env(&providers, "PATH", "openai_compat", None),
+            std::env::var("PATH").ok()
         );
         assert!(!format!("{source:?}").contains("secret-value"));
     }

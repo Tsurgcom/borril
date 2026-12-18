@@ -1521,10 +1521,12 @@ async fn handle_register_provider(state: &DaemonState, params: Value) -> Result<
                     "openai_compat provider requires an allowlisted `base_url` when using `api_key_env`",
                 ));
             }
-            state
-                .config
-                .credentials
-                .key_for_env(&state.runtime.catalog().providers(), &env_name)
+            state.config.credentials.key_for_env(
+                &state.runtime.catalog().providers(),
+                &env_name,
+                &p.kind,
+                p.base_url.as_deref(),
+            )
         }
         (None, None) => None,
     };
