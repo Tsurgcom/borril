@@ -6,7 +6,7 @@ description: Reference for providers, model and budget policies, limits, enums, 
 
 This page lists the value types, enums and exceptions that the other reference pages use. Most applications only touch `ProviderSpec`, the enums, `ResumeDecision`, `ContentPart` and the exceptions. `Template`, `Port`, `ModelPolicy` and the gate types are the low-level forms that `Agent` builds for you. For choosing models and providers, see [Choose and configure models](/docs/guides/models-and-providers).
 
-Every error the daemon returns is a `BorrilRpcError` or one of its subclasses, `BorrilDailyLimitError` and `BorrilConfirmationRequired`. A turn that fails raises `BorrilTurnError`, and one that waits for a person raises `BorrilSuspendedError`. They are listed at the end of the page.
+Every error the daemon returns is a `BorrilRpcError` or one of its subclasses, `BorrilDailyLimitError` and `BorrilConfirmationRequired`. A connection that drops and cannot be restored raises `BorrilConnectionLost`. A turn that fails raises `BorrilTurnError`, and one that waits for a person raises `BorrilSuspendedError`. They are listed at the end of the page.
 
 ## ProviderSpec
 
@@ -934,6 +934,16 @@ An error reply from the daemon.
 | `code` | `int` | required | JSON-RPC error code. |
 | `message` | `str` | required | Human-readable error message. |
 | `data` | `Any` | `None` | Structured error data, or `None`. |
+
+## BorrilConnectionLost
+
+```python
+BorrilConnectionLost(*args)
+```
+
+The daemon connection dropped and could not be restored. A subclass of `ConnectionError`.
+
+Raised by a request when `auto_reconnect` is off, or when it is on and every reconnect attempt failed within `reconnect_timeout`. A request that was already sent when the connection dropped also raises it; whether the daemon applied that request is unknown.
 
 ## BorrilTurnError
 

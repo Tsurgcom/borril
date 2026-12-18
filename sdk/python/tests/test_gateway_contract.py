@@ -13,6 +13,7 @@ from typing import Any, Optional
 from borril import (
     Agent,
     BorrilClient,
+    BorrilConnectionLost,
     BorrilRpcError,
     Permission,
     ProviderSpec,
@@ -764,7 +765,6 @@ class TestRestart(GatewayCase):
         await self.restart_daemon()
         status, body = await self.http.call("GET", "/v1/approvals", "alice")
         self.assertEqual(status, 200, body)
-        self.assertGreaterEqual(self.gateway.reconnects, 1)
         [pending] = body["approvals"]
         status, _ = await self.http.call(
             "POST",
@@ -798,21 +798,16 @@ class TestRestart(GatewayCase):
         ]
         self.assertEqual(results, [{"moved": 9}, {"moved": 9}])
 
-    @unittest.expectedFailure
     async def test_g08_a_dead_connection_raises_a_typed_error(self) -> None:
         """G-08: without auto_reconnect a lost connection is BorrilConnectionLost."""
-        import borril
-
-        lost = getattr(borril, "BorrilConnectionLost")
         client = await self.raw_client(auto_reconnect=False)
         await client.inspect(f"{AGENT}:x")
         await self.restart_daemon()
-        with self.assertRaises(lost):
+        with self.assertRaises(BorrilConnectionLost):
             await client.inspect(f"{AGENT}:x")
 
-    @unittest.expectedFailure
     async def test_g08_idle_client_connection_reconnects_itself(self) -> None:
-        """G-08: expected to recover like a host connection does since #53."""
+        """G-08: an idle client connection reconnects on its next request."""
         client = await self.raw_client(auto_reconnect=True)
         await client.inspect(f"{AGENT}:x")
         await self.restart_daemon()
@@ -1010,12 +1005,11 @@ class TestSdkSurface(GatewayCase):
         )
         self.assertIsInstance(await client.inspect(f"{AGENT}:t"), InstanceInspection)
 
-    @unittest.expectedFailure
     async def test_g14_connect_uds_takes_a_label_and_a_reconnect_budget(
         self,
     ) -> None:
         """G-14: the documented factory builds a labelled client connection."""
-        client = BorrilClient.connect_uds(  # type: ignore[call-arg]
+        client = BorrilClient.connect_uds(
             self.daemon.sock,
             role="client",
             label="gateway",

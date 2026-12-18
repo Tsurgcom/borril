@@ -23,7 +23,8 @@ BorrilClient(
     stream_idle_timeout: Optional[float] = 120.0,
     stream_queue_size: int = 512,
     auto_reconnect: bool = False,
-    max_reconnect_attempts: int = 5,
+    max_reconnect_attempts: Optional[int] = None,
+    reconnect_timeout: float = 30.0,
     label: Optional[str] = None,
     trusted_daemon_uid: Optional[int] = None,
 )
@@ -44,8 +45,9 @@ Most applications use `Agent`, which starts or shares a client and registers its
 | `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply. |
 | `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may stay silent before the client checks whether its turn is still running or queued. |
 | `stream_queue_size` | `int` | `512` | Size of each subscriber's event queue. Values below 16 are raised to 16. |
-| `auto_reconnect` | `bool` | `False` | Reconnect after a lost socket while the client is a host or has subscribers or callbacks registered; a host registers its definitions again on the new connection. |
-| `max_reconnect_attempts` | `int` | `5` | Reconnect attempts before giving up. Values below 1 are raised to 1. |
+| `auto_reconnect` | `bool` | `False` | Reconnect after a lost socket. A host, or a client with subscribers or callbacks, reconnects at once; any other client reconnects on its next request. A host registers its definitions again on the new connection. When the connection cannot be restored, requests raise `BorrilConnectionLost`. |
+| `max_reconnect_attempts` | `Optional[int]` | `None` | Most connection attempts per reconnect, or `None` to keep trying until `reconnect_timeout`. Values below 1 are raised to 1. |
+| `reconnect_timeout` | `float` | `30.0` | Seconds one reconnect keeps trying, long enough by default for a service manager to restart the daemon. |
 | `label` | `Optional[str]` | `None` | The name other terminals see when this client answers an approval. |
 | `trusted_daemon_uid` | `Optional[int]` | `None` | The uid the socket and the daemon process must belong to, for a daemon that runs as another user and lets this one connect with `--allow-uid`. `None` trusts only the current effective uid. |
 
@@ -344,7 +346,10 @@ BorrilClient.connect_uds(
     host_id: str = 'borril-py',
     role: Optional[str] = None,
     takeover: bool = False,
+    label: Optional[str] = None,
     auto_reconnect: bool = True,
+    max_reconnect_attempts: Optional[int] = None,
+    reconnect_timeout: float = 30.0,
     rpc_timeout: float = 30.0,
     stream_idle_timeout: Optional[float] = 120.0,
     ordered_requests: bool = False,
@@ -362,7 +367,10 @@ The client is not connected until `await connect()` or `async with`. With `socke
 | `host_id` | `str` | `'borril-py'` | Name the client gives the daemon. |
 | `role` | `Optional[str]` | `None` | `"host"`, `"client"` or `"observer"`; `None` picks `"host"` when tools, templates, hooks or other definitions were added to the client, else `"observer"`. |
 | `takeover` | `bool` | `False` | Replace another active host connection instead of failing the handshake. |
-| `auto_reconnect` | `bool` | `True` | Reconnect after a lost socket while the client is a host or has subscribers or callbacks registered; a host registers its definitions again on the new connection. |
+| `label` | `Optional[str]` | `None` | The name the daemon shows other terminals for this connection, such as the `by` of an answer it sends. |
+| `auto_reconnect` | `bool` | `True` | Reconnect after a lost socket. A host, or a client with subscribers or callbacks, reconnects at once; any other client reconnects on its next request. A host registers its definitions again on the new connection. When the connection cannot be restored, requests raise `BorrilConnectionLost`. |
+| `max_reconnect_attempts` | `Optional[int]` | `None` | Most connection attempts per reconnect, or `None` to keep trying until `reconnect_timeout`. |
+| `reconnect_timeout` | `float` | `30.0` | Seconds one reconnect keeps trying, long enough by default for a service manager to restart the daemon. After it, the request raises `BorrilConnectionLost`. |
 | `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply. |
 | `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may stay silent before checking whether its turn is still running or queued. |
 | `ordered_requests` | `bool` | `False` | Handle daemon requests one at a time, in order. |

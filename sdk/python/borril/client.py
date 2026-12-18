@@ -48,6 +48,7 @@ from .subagents import Subagent, SubagentResult
 from .timekeeping import TimeSettings
 from .tools import Tool, ToolArgumentError, tool
 from .types import (
+    BorrilConnectionLost,
     BorrilEvent,
     BorrilRpcError,
     CompactionReport,
@@ -352,6 +353,12 @@ class ToolGroup:
         return decorator(fn) if fn is not None else decorator
 
 
+class _Unsent(Exception):
+    def __init__(self, lost: BorrilConnectionLost) -> None:
+        super().__init__(str(lost))
+        self.lost = lost
+
+
 class BorrilClient:
     """A connection to a `borrild` daemon.
 
@@ -383,7 +390,8 @@ class BorrilClient:
         stream_idle_timeout: Optional[float] = 120.0,
         stream_queue_size: int = 512,
         auto_reconnect: bool = False,
-        max_reconnect_attempts: int = 5,
+        max_reconnect_attempts: Optional[int] = None,
+        reconnect_timeout: float = 30.0,
         label: Optional[str] = None,
         trusted_daemon_uid: Optional[int] = None,
     ) -> None:
@@ -402,7 +410,10 @@ class BorrilClient:
         self.stream_idle_timeout = stream_idle_timeout
         self.stream_queue_size = max(16, stream_queue_size)
         self.auto_reconnect = auto_reconnect
-        self.max_reconnect_attempts = max(1, max_reconnect_attempts)
+        self.max_reconnect_attempts: Optional[int] = (
+            None if max_reconnect_attempts is None else max(1, max_reconnect_attempts)
+        )
+        self.reconnect_timeout = reconnect_timeout
 
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
@@ -421,6 +432,8 @@ class BorrilClient:
         self._managed_proc: Optional[asyncio.subprocess.Process] = None
         self._pipe_fds: Optional[tuple[int, int]] = None
         self._reconnecting = False
+        self._lost = False
+        self._restore_lock = asyncio.Lock()
 
         self._next_rpc_id = 1
         self._pending: dict[Any, asyncio.Future[Any]] = {}
@@ -538,7 +551,10 @@ class BorrilClient:
         host_id: str = "borril-py",
         role: Optional[str] = None,
         takeover: bool = False,
+        label: Optional[str] = None,
         auto_reconnect: bool = True,
+        max_reconnect_attempts: Optional[int] = None,
+        reconnect_timeout: float = 30.0,
         rpc_timeout: float = 30.0,
         stream_idle_timeout: Optional[float] = 120.0,
         ordered_requests: bool = False,
@@ -559,9 +575,17 @@ class BorrilClient:
                 to the client, else `"observer"`.
             takeover: Replace another active host connection instead of
                 failing the handshake.
-            auto_reconnect: Reconnect after a lost socket while the client is a
-                host or has subscribers or callbacks registered; a host
-                registers its definitions again on the new connection.
+            label: The name the daemon shows other terminals for this
+                connection, such as the `by` of an answer it sends.
+            auto_reconnect: Reconnect after a lost socket. A host, or a client
+                with subscribers or callbacks, reconnects at once; any other
+                client reconnects on its next request. A host registers its
+                definitions again on the new connection.
+            max_reconnect_attempts: Most connection attempts per reconnect,
+                or `None` to keep trying until `reconnect_timeout`.
+            reconnect_timeout: Seconds one reconnect keeps trying, long
+                enough by default for a service manager to restart the
+                daemon. After it, the request raises `BorrilConnectionLost`.
             rpc_timeout: Seconds to wait for each daemon reply.
             stream_idle_timeout: Seconds a turn stream may stay silent before
                 checking whether its turn is still running or queued.
@@ -585,7 +609,10 @@ class BorrilClient:
             host_id=host_id,
             role=role,
             takeover=takeover,
+            label=label,
             auto_reconnect=auto_reconnect,
+            max_reconnect_attempts=max_reconnect_attempts,
+            reconnect_timeout=reconnect_timeout,
             rpc_timeout=rpc_timeout,
             stream_idle_timeout=stream_idle_timeout,
             ordered_requests=ordered_requests,
@@ -1124,6 +1151,7 @@ class BorrilClient:
                 self._validate_template_gates(tpl)
 
         self._closing = False
+        self._lost = False
         await self._open_transport()
         self._reader_task = asyncio.create_task(self._reader_loop())
 
@@ -1148,12 +1176,22 @@ class BorrilClient:
                         pass
                     self._writer = None
             self._reader = None
-            self._fail_pending(ConnectionError("UDS connection lost; reconnecting"))
+            self._fail_pending(BorrilConnectionLost("borrild connection lost"))
 
             self._reload_from_disk()
             backoff = 0.05
-            for attempt in range(1, self.max_reconnect_attempts + 1):
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self.reconnect_timeout
+            attempt = 0
+            while True:
+                attempt += 1
                 if self._closing:
+                    return False
+                if (
+                    self.max_reconnect_attempts is not None
+                    and attempt > self.max_reconnect_attempts
+                ) or (attempt > 1 and loop.time() >= deadline):
+                    self._lost = True
                     return False
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 1.0)
@@ -1166,14 +1204,10 @@ class BorrilClient:
                     self._adopt_event_log(hello.get("event_log"))
                     await self._resubscribe()
                     self._apply_hello(hello)
+                    self._lost = False
                     return True
                 except Exception as exc:
-                    _logger.warning(
-                        "reconnect attempt %d/%d failed: %s",
-                        attempt,
-                        self.max_reconnect_attempts,
-                        exc,
-                    )
+                    _logger.warning("reconnect attempt %d failed: %s", attempt, exc)
                     if (
                         reader_task is not None
                         and reader_task is not asyncio.current_task()
@@ -1193,7 +1227,6 @@ class BorrilClient:
                                 pass
                             self._writer = None
                     self._reader = None
-            return False
         finally:
             self._reconnecting = False
 
@@ -1271,6 +1304,7 @@ class BorrilClient:
         """
         async with self._close_lock:
             self._closing = True
+            self._lost = False
 
             inflight: list[asyncio.Task[None]] = list(
                 set(self._active_tools.values())
@@ -4197,7 +4231,36 @@ class BorrilClient:
         timeout: Optional[float] = None,
         wait: bool = False,
     ) -> Any:
+        if self._lost and not self._reconnecting:
+            await self._restore_connection()
+        try:
+            return await self._send_request(method, params, timeout, wait)
+        except _Unsent as unsent:
+            if self._reconnecting:
+                raise unsent.lost from unsent.__cause__
+        await self._restore_connection()
+        try:
+            return await self._send_request(method, params, timeout, wait)
+        except _Unsent as unsent:
+            raise unsent.lost from unsent.__cause__
+
+    async def _restore_connection(self) -> None:
+        if self.auto_reconnect and not self._managed_stdio and not self._closing:
+            async with self._restore_lock:
+                if not self._lost or await self._reconnect_and_resubscribe():
+                    return
+        raise BorrilConnectionLost("borrild connection lost")
+
+    async def _send_request(
+        self,
+        method: str,
+        params: dict[str, Any],
+        timeout: Optional[float],
+        wait: bool,
+    ) -> Any:
         if self._writer is None:
+            if self._lost:
+                raise BorrilConnectionLost("borrild connection lost")
             raise ConnectionError(
                 "BorrilClient is not connected; call `await client.connect()`"
             )
@@ -4211,11 +4274,22 @@ class BorrilClient:
         )
 
         try:
-            await write_frame(
-                self._writer,
-                self._write_lock,
-                {"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params},
-            )
+            try:
+                await write_frame(
+                    self._writer,
+                    self._write_lock,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "method": method,
+                        "params": params,
+                    },
+                )
+            except OSError as exc:
+                self._lost = True
+                raise _Unsent(
+                    BorrilConnectionLost(f"borrild connection lost: {exc}")
+                ) from exc
             if effective_timeout is None:
                 return await fut
             return await asyncio.wait_for(fut, timeout=effective_timeout)
@@ -4294,7 +4368,7 @@ class BorrilClient:
 
     async def _reader_loop(self) -> None:
         assert self._reader is not None
-        close_error: BaseException = ConnectionError("borrild closed connection")
+        close_error: BaseException = BorrilConnectionLost("borrild closed connection")
         reconnected = False
         try:
             while True:
@@ -4409,6 +4483,9 @@ class BorrilClient:
             raise
         except Exception as exc:
             close_error = exc
+            if isinstance(exc, OSError):
+                close_error = BorrilConnectionLost(f"borrild connection lost: {exc}")
+                close_error.__cause__ = exc
         finally:
             if self._reconnecting:
                 self._fail_pending(close_error)
@@ -4427,6 +4504,8 @@ class BorrilClient:
                 ):
                     reconnected = await self._reconnect_and_resubscribe()
                 if not reconnected:
+                    if not self._closing:
+                        self._lost = True
                     self._fail_pending_and_close_subscribers(close_error)
 
     async def _handle_invoke_tool(self, rpc_id: Any, params: dict[str, Any]) -> None:
