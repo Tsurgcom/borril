@@ -97,7 +97,7 @@ The coding agent spells two modes with a hyphen. `allow-all` is the runtime's `a
 Some decisions hold in every mode:
 
 - **Known-safe commands run.** Read-only commands such as `ls`, `cat`, `grep`, `git status` and `git diff` run without asking in `ask` and `auto`, as long as their paths stay inside the project. Builds and tests such as `cargo test`, `pytest` or `npm test` run without asking only when `bash` is sandboxed, because they run code the agent can edit.
-- **The floor asks.** `sudo`, `git push`, history rewrites such as `git rebase` or `git reset --hard`, writes and deletes outside the project, a download piped into a shell, global package installs and service changes ask you in every mode but `allow-all`, whatever the judge or an earlier "always allow" would say. Only an allow rule in your own config can let one of them run unasked.
+- **The floor asks.** `sudo`, `git push`, history rewrites such as `git rebase` or `git reset --hard`, writes and deletes outside the project or in its `.borril` folder, a download piped into a shell, global package installs and service changes ask you in every mode but `allow-all`, whatever the judge or an earlier "always allow" would say. Only an allow rule in your own config can let one of them run unasked.
 - **Secrets stay on the machine.** A call that would send a value read from a secret file off the machine (through `web_fetch`, `web_search`, an MCP tool or `bash`) asks you in every mode, `allow-all` included.
 
 [Permissions](/docs/concepts/permissions) describes how modes, rules and the judge decide a call. [Internals: permissions and safety](/docs/internals/permissions-and-safety) lists the shell classifier and the floor in full.

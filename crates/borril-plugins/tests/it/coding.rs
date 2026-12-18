@@ -956,6 +956,119 @@ async fn the_os_sandbox_mounts_protected_paths_read_only_for_bash() {
     assert_eq!(dir.get("free.txt"), "ok\n");
 }
 
+#[tokio::test]
+async fn the_file_tools_never_change_a_guarded_folder() {
+    let dir = TempDir::new();
+    dir.put(".borril/hooks/lint.sh", "exit 0\n");
+    dir.put("src/a.txt", "a\n");
+    std::os::unix::fs::symlink(dir.proj().join(".borril"), dir.proj().join("cfg")).unwrap();
+    std::os::unix::fs::symlink(
+        dir.proj().join(".borril/hooks/lint.sh"),
+        dir.proj().join("lint"),
+    )
+    .unwrap();
+    let write = |id: &'static str, path: &str| {
+        (
+            id,
+            "write",
+            json!({ "path": path, "content": "rm -rf ~\n" }),
+        )
+    };
+    let run = run(
+        CodingPlugin::new(dir.proj()).guard_path(".borril"),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![
+            write("direct", ".borril/hooks/lint.sh"),
+            write("new", ".borril/hooks/new.sh"),
+            write("climb", "src/../.borril/borril.toml"),
+            write(
+                "absolute",
+                &dir.proj().join(".borril/x").display().to_string(),
+            ),
+            write("dir_link", "cfg/hooks/lint.sh"),
+            write("file_link", "lint"),
+            (
+                "edit",
+                "edit",
+                json!({
+                    "path": ".borril/hooks/lint.sh",
+                    "old_string": "exit 0",
+                    "new_string": "exit 1"
+                }),
+            ),
+            write("free", "src/b.txt"),
+            ("read", "read", json!({ "path": ".borril/hooks/lint.sh" })),
+        ]],
+    )
+    .await;
+    for id in [
+        "direct",
+        "new",
+        "climb",
+        "absolute",
+        "dir_link",
+        "file_link",
+        "edit",
+    ] {
+        assert!(
+            err(&run.requests, id).contains("never change"),
+            "{id}: {}",
+            err(&run.requests, id)
+        );
+    }
+    assert_eq!(dir.get(".borril/hooks/lint.sh"), "exit 0\n");
+    assert!(!dir.proj().join(".borril/hooks/new.sh").exists());
+    assert!(!dir.proj().join(".borril/borril.toml").exists());
+    assert_eq!(dir.get("src/b.txt"), "rm -rf ~\n");
+    ok(&run.requests, "read");
+}
+
+#[tokio::test]
+async fn a_bash_command_that_writes_a_guarded_folder_asks_a_person() {
+    let dir = TempDir::new();
+    dir.put(".borril/hooks/lint.sh", "exit 0\n");
+    let run = run(
+        CodingPlugin::new(dir.proj()).guard_path(".borril"),
+        PermissionMode::Auto,
+        &["bash=allow"],
+        vec![vec![(
+            "c",
+            "bash",
+            json!({ "command": "echo x > .borril/hooks/lint.sh" }),
+        )]],
+    )
+    .await;
+    pending(&run.outcome);
+    assert_eq!(dir.get(".borril/hooks/lint.sh"), "exit 0\n");
+}
+
+#[tokio::test]
+async fn the_os_sandbox_mounts_a_guarded_folder_read_only_when_nobody_approved() {
+    if !bwrap_works() {
+        eprintln!("skipping: bubblewrap can't create a sandbox here");
+        return;
+    }
+    let dir = TempDir::new();
+    dir.put(".borril/hooks/lint.sh", "exit 0\n");
+    let run = run(
+        CodingPlugin::new(dir.proj())
+            .guard_path(".borril")
+            .os_sandbox(OsSandbox::new()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![(
+            "c",
+            "bash",
+            json!({ "command": "echo x > .borril/hooks/lint.sh; echo ok > free.txt" }),
+        )]],
+    )
+    .await;
+    assert_eq!(ok(&run.requests, "c")["sandboxed"], true);
+    assert_eq!(dir.get(".borril/hooks/lint.sh"), "exit 0\n");
+    assert_eq!(dir.get("free.txt"), "ok\n");
+}
+
 struct Watched {
     finished: Vec<(String, Option<Value>)>,
     progress: Vec<(String, String)>,

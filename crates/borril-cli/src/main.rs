@@ -1,5 +1,7 @@
 use borril_agent::extensions::{Extensions, rules_with_project, user_config_dir, user_config_file};
-use borril_agent::hooks::{HookNotices, HookTrust, ShellHooks, hooks_digest, trust_path};
+use borril_agent::hooks::{
+    HookNotices, HookTrust, ShellHooks, hooks_digest, trust_dialog_body, trust_path,
+};
 use borril_cli::agent_file;
 use borril_cli::agents;
 use borril_cli::cli::{
@@ -863,25 +865,7 @@ fn trust_prompt(coding: &Coding) -> Option<ui::TrustPrompt> {
     }
     let store = coding.hooks.store.clone()?;
     let hooks = &coding.extensions.project.hooks;
-    let mut body = String::from(
-        "This project's `.borril/borril.toml` runs these commands as you, outside the \
-         sandbox, in the project root. A hook can refuse a call or add to its result, but \
-         never approve one.\n\nTrust covers the literal project files named in these \
-         commands; files those commands read indirectly (Makefiles, package manifests, \
-         build scripts, sourced files) are not covered.\n\n",
-    );
-    for hook in hooks {
-        let matcher = hook
-            .matcher
-            .as_deref()
-            .map(|m| format!(" on {m:?}"))
-            .unwrap_or_default();
-        body.push_str(&format!(
-            "- {}{matcher}: {:?}\n",
-            hook.event.name(),
-            hook.command
-        ));
-    }
+    let body = trust_dialog_body(hooks, &coding.root);
     let root = coding.root.clone();
     let digest = coding.hooks.digest.clone();
     let trusted = coding.hooks.trusted.clone();

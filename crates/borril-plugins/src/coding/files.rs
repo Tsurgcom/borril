@@ -624,6 +624,7 @@ mod tests {
         let project = Project {
             root: canonical,
             protected: Vec::new(),
+            guarded: Vec::new(),
             guard: None,
         };
         (root, project)

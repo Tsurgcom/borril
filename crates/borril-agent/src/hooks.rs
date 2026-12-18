@@ -219,6 +219,152 @@ fn named_files(command: &str, root: &Path) -> Vec<Value> {
     files
 }
 
+const INTERPRETERS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "node", "ruby", "perl", "php",
+    "lua", "bun", "deno", "tsx",
+];
+
+const INERT: &[&str] = &["true", "false", "exit", "echo", "printf", ":"];
+
+/// Returns whether every file `command` runs or names lies in the project's
+/// [`.borril`](crate::extensions::PROJECT_DIR) folder under `root`, which the agent's tools
+/// never change, so trusting the hook cannot later run a file the agent wrote.
+///
+/// `sh .borril/hooks/lint.sh` and `python3 .borril/check.py` are contained; `make lint`,
+/// `cargo clippy`, `npm test` and `sh scripts/a.sh` are not, since they run files such as
+/// a `Makefile`, build scripts or `package.json` scripts that the agent can edit. A command
+/// that the check cannot follow, such as one using `$VAR`, globs or `-c`, is not contained.
+pub fn hook_is_contained(command: &str, root: &Path) -> bool {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| lexical(root));
+    let folder = root.join(crate::extensions::PROJECT_DIR);
+    let inside = |token: &str| {
+        let token = token.strip_prefix("./").unwrap_or(token);
+        if token.is_empty() || token.contains(['$', '*', '?', '[', '~', '`', '{']) {
+            return false;
+        }
+        let path = lexical(&root.join(token));
+        let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        path.starts_with(&folder) && real.starts_with(&folder)
+    };
+    let names_outside = |token: &str| {
+        let token = token.strip_prefix("./").unwrap_or(token);
+        if token.contains(['$', '*', '?', '[', '~', '`', '{']) {
+            return true;
+        }
+        let path = lexical(&root.join(token));
+        path.starts_with(&root) && path.exists() && path != root && !inside(token)
+    };
+    let mut any = false;
+    let command = command.replace(">&", ">");
+    for part in command.split(|c: char| ";&|()\n".contains(c)) {
+        let mut words: Vec<&str> = Vec::new();
+        let mut skip_next = false;
+        for word in part.split_whitespace() {
+            if std::mem::take(&mut skip_next) {
+                continue;
+            }
+            match word.split_once('>') {
+                Some((read, target)) => {
+                    if !read.is_empty() && !read.chars().all(|c| c.is_ascii_digit()) {
+                        words.push(read);
+                    }
+                    if target.trim_start_matches(['>', '&']).is_empty() {
+                        skip_next = true;
+                    }
+                }
+                None => words.push(word.trim_start_matches('<')),
+            }
+        }
+        let words: Vec<&str> = words
+            .into_iter()
+            .map(|w| w.trim_matches(['\'', '"']))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let Some(&program) = words.first() else {
+            continue;
+        };
+        any = true;
+        let args = &words[1..];
+        let contained = if program.contains('/') {
+            inside(program)
+        } else if INERT.contains(&program) {
+            true
+        } else if INTERPRETERS.contains(&program) {
+            match args.iter().find(|a| !a.starts_with('-')) {
+                Some(script) => {
+                    args.iter()
+                        .take_while(|a| a.starts_with('-'))
+                        .all(|a| !a.contains(['c', 'e', 'm', 'r', 'p']))
+                        && inside(script)
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        if !contained || args.iter().any(|a| names_outside(a)) {
+            return false;
+        }
+    }
+    any
+}
+
+/// Returns the trust dialog's text for a project's `hooks`: what they run, how trust works,
+/// and for each hook not [contained](hook_is_contained) in `.borril`, a warning that it can
+/// run files the agent can edit.
+pub fn trust_dialog_body(hooks: &[HookDef], root: &Path) -> String {
+    let mut body = String::from(
+        "This project's `.borril/borril.toml` runs these commands as you, outside the \
+         sandbox, in the project root. A hook can refuse a call or add to its result, but \
+         never approve one.\n\nTrust covers the commands and the project files they name. \
+         The agent can't change `.borril/`, so a hook that only runs files there stays as you \
+         saw it.\n\n",
+    );
+    let mut uncontained = false;
+    for hook in hooks {
+        let matcher = hook
+            .matcher
+            .as_deref()
+            .map(|m| format!(" on {m:?}"))
+            .unwrap_or_default();
+        let warning = if hook_is_contained(&hook.command, root) {
+            ""
+        } else {
+            uncontained = true;
+            " ⚠ runs files outside .borril/"
+        };
+        body.push_str(&format!(
+            "- {}{matcher}: {:?}{warning}\n",
+            hook.event.name(),
+            hook.command
+        ));
+    }
+    if uncontained {
+        body.push_str(
+            "\n⚠ Hooks marked above run files outside `.borril/` that the agent can edit, \
+             such as a Makefile, build scripts or package.json scripts. Trust does not cover \
+             those files: after an edit the hook runs the agent's code as you without asking \
+             again. Prefer moving the script under `.borril/`, such as \
+             `sh .borril/hooks/lint.sh`.\n",
+        );
+    }
+    body
+}
+
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Returns the path of the user's hook trust file under the data directory.
 pub fn trust_path(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     borril_runtime::paths::trusted_hooks_path(var)
@@ -733,6 +879,81 @@ mod tests {
         ] {
             assert!(parse_hooks(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn hooks_that_run_only_files_in_the_borril_folder_are_contained() {
+        let root = temp_root("contained");
+        std::fs::create_dir_all(root.join(".borril/hooks")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join(".borril/hooks/lint.sh"), "exit 0").unwrap();
+        std::fs::write(root.join(".borril/check.py"), "print(1)").unwrap();
+        std::fs::write(root.join("scripts/a.sh"), "exit 0").unwrap();
+        std::fs::write(root.join("Makefile"), "lint:\n").unwrap();
+        std::os::unix::fs::symlink(root.join("scripts/a.sh"), root.join(".borril/link.sh"))
+            .unwrap();
+        for command in [
+            "sh .borril/hooks/lint.sh",
+            "bash ./.borril/hooks/lint.sh > /dev/null 2>&1",
+            "python3 .borril/check.py",
+            ".borril/hooks/lint.sh",
+            "sh .borril/hooks/lint.sh && python3 .borril/check.py",
+            "sh .borril/hooks/missing.sh",
+        ] {
+            assert!(hook_is_contained(command, &root), "{command}");
+        }
+        for command in [
+            "make lint",
+            "cargo clippy",
+            "npm test",
+            "pytest",
+            "sh scripts/a.sh",
+            "./scripts/a.sh",
+            "sh .borril/../scripts/a.sh",
+            "sh .borril/link.sh",
+            "bash -c 'sh .borril/hooks/lint.sh'",
+            "python3 -m pytest",
+            "sh .borril/hooks/lint.sh Makefile",
+            "sh .borril/hooks/lint.sh; make lint",
+            "sh $HOOKS/lint.sh",
+            "sh .borril/hooks/*.sh",
+            "",
+        ] {
+            assert!(!hook_is_contained(command, &root), "{command}");
+        }
+    }
+
+    #[test]
+    fn the_trust_dialog_warns_about_hooks_that_run_files_the_agent_can_edit() {
+        let root = temp_root("dialog");
+        std::fs::create_dir_all(root.join(".borril/hooks")).unwrap();
+        std::fs::write(root.join(".borril/hooks/lint.sh"), "exit 0").unwrap();
+        let contained = parse_hooks(&json!([
+            { "event": "after_tool", "command": "sh .borril/hooks/lint.sh" }
+        ]))
+        .unwrap();
+        let body = trust_dialog_body(&contained, &root);
+        assert!(body.contains("sh .borril/hooks/lint.sh"), "{body}");
+        assert!(!body.contains('⚠'), "{body}");
+        let mixed = parse_hooks(&json!([
+            { "event": "after_tool", "command": "sh .borril/hooks/lint.sh" },
+            { "event": "after_turn", "command": "make lint" }
+        ]))
+        .unwrap();
+        let body = trust_dialog_body(&mixed, &root);
+        assert!(
+            body.contains("- after_turn: \"make lint\" ⚠ runs files outside .borril/"),
+            "{body}"
+        );
+        assert!(
+            body.contains("- after_tool: \"sh .borril/hooks/lint.sh\"\n"),
+            "{body}"
+        );
+        assert!(body.contains("Makefile"), "{body}");
+        assert!(
+            body.contains("moving the script under `.borril/`"),
+            "{body}"
+        );
     }
 
     #[test]

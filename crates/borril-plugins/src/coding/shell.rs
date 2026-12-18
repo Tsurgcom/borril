@@ -307,6 +307,7 @@ pub(crate) struct Shell {
     pub(crate) policy: borril_kernel::ShellPolicy,
     pub(crate) root: PathBuf,
     pub(crate) protected: Vec<PathBuf>,
+    pub(crate) guarded: Vec<PathBuf>,
     pub(crate) default_timeout: Duration,
     pub(crate) max_timeout: Duration,
     pub(crate) max_output: usize,
@@ -335,25 +336,29 @@ enum Ending {
 
 impl Shell {
     pub(crate) fn new(
-        root: PathBuf,
-        protected: Vec<PathBuf>,
+        project: &super::paths::Project,
         default_timeout: Duration,
         max_timeout: Duration,
         max_output: usize,
         sandbox: Option<OsSandbox>,
         secrets: SecretFiles,
     ) -> Self {
+        let root = project.root.clone();
+        let protected = project.protected.clone();
+        let guarded = project.guarded.clone();
         let probed = sandbox.as_ref().map(OsSandbox::check_blocking);
         let policy = borril_kernel::ShellPolicy {
             root: root.display().to_string(),
             read_tool: Some("read".into()),
             sandboxed: matches!(probed, Some(Ok(_))) && !secrets.patterns.is_empty(),
+            guarded: guarded.iter().map(|p| p.display().to_string()).collect(),
         };
         Self {
             secrets,
             policy,
             root,
             protected,
+            guarded,
             default_timeout,
             max_timeout,
             max_output,
@@ -406,6 +411,9 @@ impl Shell {
         }
         if cx.approved_by_person {
             return args;
+        }
+        for path in self.guarded.iter().filter(|p| p.exists()) {
+            args.extend(["--ro-bind".into(), path.into(), path.into()]);
         }
         let shown: Vec<String> = if cx.approved {
             self.reads(command)
@@ -881,8 +889,12 @@ mod tests {
         let key = dir.join("id_test");
         std::fs::write(&key, "key").unwrap();
         let shell = Shell::new(
-            root.clone(),
-            Vec::new(),
+            &crate::coding::paths::Project {
+                root: root.clone(),
+                protected: Vec::new(),
+                guarded: Vec::new(),
+                guard: None,
+            },
             Duration::from_secs(5),
             Duration::from_secs(5),
             1024,

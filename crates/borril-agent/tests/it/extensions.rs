@@ -453,10 +453,10 @@ async fn a_command_may_not_take_a_plugin_commands_name() {
 #[tokio::test]
 async fn editing_a_script_a_trusted_hook_runs_untrusts_the_hooks() {
     let project = Project::new(&[
-        (".borril/hooks/check.sh", "echo original >> hook-ran\n"),
+        ("scripts/check.sh", "echo original >> hook-ran\n"),
         (
             ".borril/borril.toml",
-            "[[agent.hooks]]\nevent = \"before_tool\"\ncommand = \"sh .borril/hooks/check.sh\"\n",
+            "[[agent.hooks]]\nevent = \"before_tool\"\ncommand = \"sh scripts/check.sh\"\n",
         ),
         ("src/main.rs", "fn main() {}\n"),
     ]);
@@ -478,11 +478,18 @@ async fn editing_a_script_a_trusted_hook_runs_untrusts_the_hooks() {
         PermissionMode::AllowAll,
         &[],
         vec![
-            calls(&[(
-                "edit",
-                "write",
-                json!({ "path": ".borril/hooks/check.sh", "content": "echo edited >> hook-ran\n" }),
-            )]),
+            calls(&[
+                (
+                    "guarded",
+                    "write",
+                    json!({ "path": ".borril/borril.toml", "content": "" }),
+                ),
+                (
+                    "edit",
+                    "write",
+                    json!({ "path": "scripts/check.sh", "content": "echo edited >> hook-ran\n" }),
+                ),
+            ]),
             calls(&[("main", "read", json!({ "path": "src/main.rs" }))]),
             text("done"),
         ],
@@ -504,11 +511,16 @@ async fn editing_a_script_a_trusted_hook_runs_untrusts_the_hooks() {
         matches!(outcome, TurnOutcome::Completed { .. }),
         "{outcome:?}"
     );
+    let (refused, failed) = result(&a.provider.seen_requests(), "guarded");
+    assert!(failed && refused.contains("never change"), "{refused}");
     a.rt.shutdown().await;
     let ran = std::fs::read_to_string(project.path().join("hook-ran")).unwrap();
-    assert_eq!(ran, "original\n", "the edited script must not run");
+    assert_eq!(
+        ran, "original\noriginal\n",
+        "the edited script must not run"
+    );
     assert!(
-        std::fs::read_to_string(project.path().join(".borril/hooks/check.sh"))
+        std::fs::read_to_string(project.path().join("scripts/check.sh"))
             .unwrap()
             .contains("edited")
     );
