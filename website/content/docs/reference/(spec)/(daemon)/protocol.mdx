@@ -682,7 +682,7 @@ Param `key`. Deletes the key's sessions of every agent. Result: `{"key", "delete
 
 ### agent.delete
 
-Param `agent`, the agent's template id. Deletes every session the store holds for that agent, for every key, with their subagents, whether or not the agent is registered. The registration is kept. Result: `{"agent", "deleted", "skipped_ambiguous"}`, where `deleted` holds one `instance.delete` result per session that had data, ordered by instance ID, and `skipped_ambiguous` the instance IDs left alone because they may belong to another agent whose name extends this one with a colon. An error that stops the deletion partway carries the deletions already done in `data.deleted`. Older daemons answer `method_not_found`.
+Param `agent`, the agent's template id. Deletes every session the store holds for that agent, for every key, with their subagents, whether or not the agent is registered. The registration is kept. Result: `{"agent", "deleted"}`, where `deleted` holds one `instance.delete` result per session that had data, ordered by instance ID. An error that stops the deletion partway carries the deletions already done in `data.deleted`. Older daemons answer `method_not_found`.
 
 ### user.daily_spend
 

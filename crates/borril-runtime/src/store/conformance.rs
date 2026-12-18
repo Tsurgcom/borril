@@ -1051,24 +1051,13 @@ async fn instances_are_listed_per_template_with_subagents_of_other_templates<
                 .is_err()
         );
     }
-    let stored = |id: &InstanceId, template: Option<&str>| StoredInstanceId {
-        instance_id: id.canonical(),
-        template_id: template.map(str::to_string),
-    };
     assert_eq!(
         store.instances_with_template("assistant").await.unwrap(),
-        vec![
-            stored(&ada, Some("assistant")),
-            stored(&bob, Some("assistant")),
-            stored(&queued, None),
-        ]
+        vec![ada.clone(), bob.clone(), queued.clone()]
     );
     assert_eq!(
         store.instances_with_template("helper").await.unwrap(),
-        vec![stored(
-            &InstanceId::new("helper", "sub_helper"),
-            Some("helper")
-        )]
+        vec![InstanceId::new("helper", "sub_helper")]
     );
     assert!(
         store
@@ -1077,9 +1066,6 @@ async fn instances_are_listed_per_template_with_subagents_of_other_templates<
             .unwrap()
             .is_empty()
     );
-    let mut known = store.known_templates().await.unwrap();
-    known.sort();
-    assert_eq!(known, ["assistant", "assistant_x", "helper"]);
 
     let store: std::sync::Arc<dyn BorrilStore> = std::sync::Arc::new(store);
     let rt = crate::BorrilRuntime::builder()
@@ -1090,11 +1076,7 @@ async fn instances_are_listed_per_template_with_subagents_of_other_templates<
         .await
         .unwrap();
     let deleted = rt.delete_agent("assistant").await.unwrap();
-    let ids: Vec<&str> = deleted
-        .deleted
-        .iter()
-        .map(|d| d.instance_id.as_str())
-        .collect();
+    let ids: Vec<&str> = deleted.iter().map(|d| d.instance_id.as_str()).collect();
     assert_eq!(
         ids,
         ["assistant:ada", "assistant:bob:work", "assistant:queued"]

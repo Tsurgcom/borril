@@ -3925,16 +3925,12 @@ async fn handle_agent_delete(state: &DaemonState, params: Value) -> Result<Value
     if p.agent.is_empty() {
         return Err(RpcError::invalid_params("'agent' must be non-empty"));
     }
-    let result = state
+    let deleted = state
         .runtime
         .delete_agent(&p.agent)
         .await
         .map_err(runtime_rpc_error)?;
-    Ok(json!({
-        "agent": p.agent,
-        "deleted": result.deleted,
-        "skipped_ambiguous": result.skipped_ambiguous,
-    }))
+    Ok(json!({ "agent": p.agent, "deleted": deleted }))
 }
 
 #[derive(Deserialize)]

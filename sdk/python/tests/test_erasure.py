@@ -132,7 +132,6 @@ class TestErasure(unittest.IsolatedAsyncioTestCase):
                         [r["instance_id"] for r in result["deleted"]],
                         ["support:alice", "support:bob"],
                     )
-                    self.assertEqual(result["skipped_ambiguous"], [])
                     self.assertIsNone(await alice.export())
                     self.assertIsNone(await bob.export())
                     self.assertIsNotNone(await notes.session("alice").export())

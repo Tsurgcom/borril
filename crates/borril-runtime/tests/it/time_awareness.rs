@@ -1024,12 +1024,8 @@ impl BorrilStore for CountingStore {
     async fn instances_with_template(
         &self,
         template_id: &str,
-    ) -> Result<Vec<borril_runtime::StoredInstanceId>, StoreError> {
+    ) -> Result<Vec<InstanceId>, StoreError> {
         self.inner.instances_with_template(template_id).await
-    }
-
-    async fn known_templates(&self) -> Result<Vec<String>, StoreError> {
-        self.inner.known_templates().await
     }
 
     async fn instances_with_key(

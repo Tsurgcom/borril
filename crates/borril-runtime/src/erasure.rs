@@ -1,8 +1,6 @@
 use crate::actor::ActorControlCommand;
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
-use crate::store::{
-    AgentDeletion, EnqueueResult, InstanceDeletion, InstanceExport, StoreError, StoredInstanceId,
-};
+use crate::store::{EnqueueResult, InstanceDeletion, InstanceExport, StoreError};
 use crate::time::now_epoch_ms;
 use borril_kernel::{CancelReason, Envelope, InstanceId};
 use std::collections::{BTreeSet, HashSet};
@@ -14,21 +12,6 @@ const STOP_ATTEMPTS: usize = 3;
 const LEASE_GRACE: Duration = Duration::from_secs(1);
 const LEASE_POLL: Duration = Duration::from_millis(100);
 const AGENT_ROUNDS: usize = 8;
-
-fn owner_of(instance_id: &str, known: &BTreeSet<String>) -> Option<String> {
-    let mut owners = known.iter().filter(|template| {
-        instance_id.len() > template.len() + 1
-            && instance_id.starts_with(template.as_str())
-            && instance_id.as_bytes()[template.len()] == b':'
-    });
-    match (owners.next(), owners.next()) {
-        (Some(owner), None) => Some(owner.clone()),
-        (None, None) if instance_id.matches(':').count() == 1 => instance_id
-            .split_once(':')
-            .map(|(template, _)| template.to_string()),
-        _ => None,
-    }
-}
 
 pub(crate) struct DeletingGuard<'a> {
     inner: &'a RuntimeInner,
@@ -340,56 +323,6 @@ impl RuntimeInner {
         Ok(deletion)
     }
 
-    async fn all_known_templates(&self) -> Result<BTreeSet<String>, RuntimeError> {
-        let mut known: BTreeSet<String> = self.store.known_templates().await?.into_iter().collect();
-        known.extend(self.templates.read().await.keys().cloned());
-        Ok(known)
-    }
-
-    async fn owned_by(
-        &self,
-        instance_id: &InstanceId,
-        known: &BTreeSet<String>,
-    ) -> Result<bool, RuntimeError> {
-        let canonical = instance_id.canonical();
-        if canonical.matches(':').count() == 1 {
-            return Ok(true);
-        }
-        let row = self
-            .store
-            .instances_with_template(&instance_id.template_id)
-            .await?
-            .into_iter()
-            .find(|stored| stored.instance_id == canonical)
-            .and_then(|stored| stored.template_id);
-        if let Some(template) = row {
-            return Ok(template == instance_id.template_id);
-        }
-        Ok(owner_of(&canonical, known).as_deref() == Some(instance_id.template_id.as_str()))
-    }
-
-    fn resolve_template_instances(
-        agent: &str,
-        stored: Vec<StoredInstanceId>,
-        known: &BTreeSet<String>,
-    ) -> (Vec<InstanceId>, Vec<String>) {
-        let mut owned = Vec::new();
-        let mut ambiguous = Vec::new();
-        for candidate in stored {
-            let key = &candidate.instance_id[agent.len() + 1..];
-            let owner = match candidate.template_id {
-                Some(template) => Some(template),
-                None => owner_of(&candidate.instance_id, known),
-            };
-            match owner {
-                Some(owner) if owner == agent => owned.push(InstanceId::new(agent, key)),
-                Some(_) => {}
-                None => ambiguous.push(candidate.instance_id),
-            }
-        }
-        (owned, ambiguous)
-    }
-
     async fn templates_registered(&self, instances: &[InstanceId]) -> bool {
         let templates = self.templates.read().await;
         instances
@@ -519,17 +452,9 @@ impl BorrilRuntime {
         for id in self.inner().store.instances_with_key(key).await? {
             instances.insert((id.template_id, id.key));
         }
-        let known = self.inner().all_known_templates().await?;
         let mut deleted = Vec::new();
         for (template_id, key) in instances {
             let instance_id = InstanceId::new(template_id, key);
-            if !self.inner().owned_by(&instance_id, &known).await? {
-                tracing::warn!(
-                    instance_id = %instance_id.canonical(),
-                    "left data alone that may belong to another agent whose name extends this one"
-                );
-                continue;
-            }
             let deletion = self.delete_instance(&instance_id).await?;
             if deletion.existed {
                 deleted.push(deletion);
@@ -560,14 +485,6 @@ impl BorrilRuntime {
     /// with [`RuntimeError::Deleting`]. Instances that appear while it runs, such as from a
     /// dispatch admitted just before it started, are listed again and deleted too. Another
     /// process sharing the store is not held back, so stop other hosts of the agent first.
-    ///
-    /// An agent's name may be the start of another's, such as `support` and `support:vip`, so
-    /// `support:vip:ada` may be user `vip:ada` of one or user `ada` of the other. An instance
-    /// with an `instances` row is resolved by its row. One without a row, such as a queued
-    /// message or a trace alone, belongs to the only agent the store or this runtime knows
-    /// whose name and a colon begin it; when there is no such agent and the key has no colon,
-    /// to this agent. Otherwise it is left alone and listed in
-    /// [`AgentDeletion::skipped_ambiguous`], rather than risk deleting another agent's data.
     ///
     /// Returns the deletions of the instances that had data stored, ordered by instance ID.
     /// The runtime lists the agent again after each round and stops once a round finds
@@ -608,21 +525,20 @@ impl BorrilRuntime {
     /// rt.session("assistant", "bob").run("My name is Bob.").await?;
     ///
     /// let deleted = rt.delete_agent("assistant").await?;
-    /// assert_eq!(deleted.deleted.len(), 2);
-    /// assert!(deleted.skipped_ambiguous.is_empty());
+    /// assert_eq!(deleted.len(), 2);
     /// let query = borril_runtime::InstanceListQuery { limit: 10, ..Default::default() };
     /// let left = rt.list_instances(&query, false).await?;
     /// assert!(left.is_empty());
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn delete_agent(&self, agent: &str) -> Result<AgentDeletion, RuntimeError> {
+    pub async fn delete_agent(&self, agent: &str) -> Result<Vec<InstanceDeletion>, RuntimeError> {
         let inner = self.inner();
         if inner.is_shutting_down() {
             return Err(RuntimeError::Draining);
         }
         let _deleting = inner.begin_deleting_agent(agent);
-        let mut result = AgentDeletion::default();
+        let mut result = Vec::new();
         let incomplete = |deleted: Vec<InstanceDeletion>, source: RuntimeError| {
             RuntimeError::AgentDeletionIncomplete {
                 agent: agent.to_string(),
@@ -633,29 +549,19 @@ impl BorrilRuntime {
         let mut rounds = 0;
         loop {
             rounds += 1;
-            let listed = async {
-                let mut known = inner.all_known_templates().await?;
-                known.insert(agent.to_string());
-                let stored = inner.store.instances_with_template(agent).await?;
-                Ok::<_, RuntimeError>(RuntimeInner::resolve_template_instances(
-                    agent, stored, &known,
-                ))
-            }
-            .await;
-            let (pending, ambiguous) = match listed {
+            let pending = match inner.store.instances_with_template(agent).await {
                 Ok(listed) => listed,
-                Err(error) => return Err(incomplete(result.deleted, error)),
+                Err(error) => return Err(incomplete(result, error.into())),
             };
-            result.skipped_ambiguous = ambiguous;
             let mut existed = false;
             for instance_id in pending {
                 match inner.delete_instance(&instance_id, true).await {
                     Ok(deletion) if deletion.existed => {
                         existed = true;
-                        result.deleted.push(deletion);
+                        result.push(deletion);
                     }
                     Ok(_) => {}
-                    Err(error) => return Err(incomplete(result.deleted, error)),
+                    Err(error) => return Err(incomplete(result, error)),
                 }
             }
             if !existed {
@@ -663,16 +569,14 @@ impl BorrilRuntime {
             }
             if rounds >= AGENT_ROUNDS {
                 return Err(incomplete(
-                    result.deleted,
+                    result,
                     RuntimeError::Validation(format!(
                         "agent '{agent}' kept gaining data after {AGENT_ROUNDS} rounds of deletion"
                     )),
                 ));
             }
         }
-        result
-            .deleted
-            .sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
+        result.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
         Ok(result)
     }
 

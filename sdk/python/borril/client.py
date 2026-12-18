@@ -3732,8 +3732,7 @@ class BorrilClient:
         Returns:
             `agent`; `deleted`, one deletion report, as returned by
             `instance_delete`, for each session that had data stored, ordered
-            by instance id; and `skipped_ambiguous`, the instance ids left
-            alone because they may belong to another agent.
+            by instance id.
 
         Raises:
             BorrilRpcError: A deletion failed. Its `data["deleted"]` lists the

@@ -2263,10 +2263,8 @@ class Agent:
         starts a new, empty conversation.
 
         Returns:
-            `deleted`, one deletion report for each session that had data
-            stored, ordered by instance id, and `skipped_ambiguous`, instance
-            ids left alone because they may belong to another agent whose name
-            extends this one with a colon.
+            `agent` and `deleted`, one deletion report for each session that
+            had data stored, ordered by instance id.
 
         Raises:
             BorrilRpcError: A deletion failed. Retrying is safe.

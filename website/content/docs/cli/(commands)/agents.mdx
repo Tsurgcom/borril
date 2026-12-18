@@ -215,12 +215,11 @@ borril agents delete support.py --user ada --yes --json
   "deleted": [
     { "instance_id": "support:ada", "existed": true, "history_entries": 14, "messages": 7, "events": 7, "vault_entries": 0, "artifacts": 0, "traces": 7, "schedules": 0, "subagents": [] }
   ],
-  "skipped_ambiguous": [],
   "sandbox_root": "/srv/support-desk/support.borril.db.sandbox",
   "left_behind": []
 }
 ```
 
-`user` is `null` with `--all-users`. `skipped_ambiguous` lists data that may belong to another agent whose name starts with this one and a colon, such as `support:vip`; it is left alone. When a deletion stops partway, the report still lists what was deleted, adds `error`, and `borril` exits 1; run the command again to finish. `sandbox_root` is where the deleted sessions' sandbox workspaces were removed; workspaces under a root the host chose elsewhere stay. `left_behind` names data outside the database that was kept, such as the coding agent's file checkpoints, which `/clear` in `borril agent` removes.
+`user` is `null` with `--all-users`. When a deletion stops partway, the report still lists what was deleted, adds `error`, and `borril` exits 1; run the command again to finish. `sandbox_root` is where the deleted sessions' sandbox workspaces were removed; workspaces under a root the host chose elsewhere stay. `left_behind` names data outside the database that was kept, such as the coding agent's file checkpoints, which `/clear` in `borril agent` removes.
 
 `delete` writes, so it takes the database's lock. When another process holds the database and answers on its attach socket, deleting one user's agent goes through that process, as `/clear` does in an attached terminal. Deleting an agent for every user under a live host is refused, as is any deletion when the holder does not answer; `borril` exits 2 and names the database. Stop the host first, or delete from it with `Agent.delete()`.

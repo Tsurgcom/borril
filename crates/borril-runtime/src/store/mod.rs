@@ -682,27 +682,6 @@ pub struct InstanceDeletion {
     pub subagents: Vec<String>,
 }
 
-/// An instance ID the store holds data under, as [`BorrilStore::instances_with_template`]
-/// lists it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredInstanceId {
-    /// Canonical ID, `template_id:key`.
-    pub instance_id: String,
-    /// The template of the instance's `instances` row, or `None` when only other rows, such
-    /// as a queued message or a trace, name the ID.
-    pub template_id: Option<String>,
-}
-
-/// What [`BorrilRuntime::delete_agent`](crate::BorrilRuntime::delete_agent) removed.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentDeletion {
-    /// One deletion per instance that had data stored, ordered by instance ID.
-    pub deleted: Vec<InstanceDeletion>,
-    /// Canonical IDs the store holds data under that may belong to this agent or to another
-    /// agent whose name extends it with a colon, such as `support:vip`. They were left alone.
-    pub skipped_ambiguous: Vec<String>,
-}
-
 /// The stored state of an instance, as part of an [`InstanceExport`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExportedInstanceState {
@@ -1276,12 +1255,9 @@ pub trait BorrilStore: Send + Sync {
     /// Returns [`StoreError`] when the store cannot be read.
     async fn instances_with_key(&self, key: &str) -> Result<Vec<InstanceId>, StoreError>;
 
-    /// Lists the instance IDs that begin with `template_id:` and that the store holds data
-    /// for, ordered by ID, with the template of each one's `instances` row.
+    /// Lists the instances of `template_id` that the store holds data for, ordered by ID.
     ///
-    /// The prefix alone does not prove the template: `support:vip:ada` may be user `vip:ada`
-    /// of `support` or user `ada` of `support:vip`, so a caller resolves IDs without a row
-    /// against [`known_templates`](Self::known_templates). Subagent instances are left out
+    /// Subagent instances are left out
     /// when their root session has an `instances` row of this template, since
     /// [`subagent_tree`](Self::subagent_tree) lists them under that root; any other
     /// subagent instance with the prefix is listed.
@@ -1292,14 +1268,7 @@ pub trait BorrilStore: Send + Sync {
     async fn instances_with_template(
         &self,
         template_id: &str,
-    ) -> Result<Vec<StoredInstanceId>, StoreError>;
-
-    /// Lists every template the store names in an `instances` row or a subagent record.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError`] when the store cannot be read.
-    async fn known_templates(&self) -> Result<Vec<String>, StoreError>;
+    ) -> Result<Vec<InstanceId>, StoreError>;
 
     /// Lists the subagent instances below an instance at any depth, parents before children.
     ///
