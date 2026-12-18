@@ -2240,6 +2240,26 @@ class Agent:
         """
         return await self.client.instance_delete_key(key)
 
+    async def delete(self) -> list[dict[str, Any]]:
+        """Deletes everything stored for this agent, for every user.
+
+        This is destructive and cannot be undone. It deletes every session of
+        this agent, whatever its key, with their subagents, history, queued
+        messages, approvals, schedules, vault memories, artifacts, traces and
+        plugin data, as `Session.delete` does for one session. Other agents'
+        sessions are kept. The agent's definition is your code and is not
+        touched: the agent stays registered and usable, and a later message
+        starts a new, empty conversation.
+
+        Returns:
+            One deletion report for each session that had data stored,
+            ordered by instance id.
+
+        Raises:
+            BorrilRpcError: A deletion failed. Retrying is safe.
+        """
+        return await self.client.delete_agent(self.template_id)
+
     async def daily_spend(self, key: str) -> DailySpend:
         """Returns what a user spent in the last 24 hours and their daily cap.
 

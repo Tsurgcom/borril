@@ -1192,6 +1192,7 @@ async fn handle_request(
         Method::TemplatePermissionMode => (handle_template_permission_mode(state, params), None),
         Method::InstanceDelete => (handle_instance_delete(state, params).await, None),
         Method::InstanceDeleteKey => (handle_instance_delete_key(state, params).await, None),
+        Method::AgentDelete => (handle_agent_delete(state, params).await, None),
         Method::UserDailySpend => (handle_user_daily_spend(state, params).await, None),
         Method::UserSetDailySpendCap => {
             (handle_user_set_daily_spend_cap(state, params).await, None)
@@ -3950,6 +3951,25 @@ async fn handle_instance_delete_key(state: &DaemonState, params: Value) -> Resul
         .await
         .map_err(runtime_rpc_error)?;
     Ok(json!({ "key": p.key, "deleted": deleted }))
+}
+
+#[derive(Deserialize)]
+struct DeleteAgentParams {
+    agent: String,
+}
+
+async fn handle_agent_delete(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: DeleteAgentParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    if p.agent.is_empty() {
+        return Err(RpcError::invalid_params("'agent' must be non-empty"));
+    }
+    let deleted = state
+        .runtime
+        .delete_agent(&p.agent)
+        .await
+        .map_err(runtime_rpc_error)?;
+    Ok(json!({ "agent": p.agent, "deleted": deleted }))
 }
 
 #[derive(Deserialize)]

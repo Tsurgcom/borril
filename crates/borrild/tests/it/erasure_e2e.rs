@@ -209,6 +209,7 @@ async fn instances_are_deleted_and_exported_over_the_wire_and_observers_cannot_d
         ("instance.delete", alice.clone()),
         ("instance.export", alice.clone()),
         ("instance.delete_key", json!({ "key": "alice" })),
+        ("agent.delete", json!({ "agent": "notes" })),
     ] {
         let err = observer.call(method, params).await.unwrap_err();
         assert!(
@@ -245,6 +246,37 @@ async fn instances_are_deleted_and_exported_over_the_wire_and_observers_cannot_d
     assert_eq!(deleted.len(), 1);
     assert_eq!(deleted[0]["instance_id"], "notes:bob");
     assert_eq!(host.recall("notes:bob", "marmalade").await, 0);
+
+    for (instance, fact) in [
+        ("notes:carol", "carol likes marmalade"),
+        ("notes:dave", "dave likes marmalade"),
+        ("boss:erin", "erin likes marmalade"),
+    ] {
+        host.call("vault.insert", vault_entry(instance, fact))
+            .await
+            .unwrap();
+    }
+    assert!(
+        host.call("agent.delete", json!({ "agent": "" }))
+            .await
+            .is_err()
+    );
+    let by_agent = host
+        .call("agent.delete", json!({ "agent": "notes" }))
+        .await
+        .unwrap();
+    assert_eq!(by_agent["agent"], "notes");
+    let ids: Vec<_> = by_agent["deleted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["instance_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["notes:carol", "notes:dave"]);
+    assert_eq!(host.recall("notes:carol", "marmalade").await, 0);
+    assert_eq!(host.recall("boss:erin", "marmalade").await, 1);
+    let stats = host.call("daemon.stats", json!({})).await.unwrap();
+    assert_eq!(stats["registered_counts"]["templates"], 3);
 
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;

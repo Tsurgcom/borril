@@ -91,6 +91,57 @@ class TestErasure(unittest.IsolatedAsyncioTestCase):
         finally:
             await mock_llm.stop()
 
+    async def test_deleting_an_agent_removes_every_users_sessions_and_keeps_others(
+        self,
+    ) -> None:
+        mock_llm = MockSseServer(
+            [
+                text_sse("Hi Alice."),
+                text_sse("Hi Bob."),
+                text_sse("Hi from notes."),
+                text_sse("Hello again."),
+            ]
+        )
+        await mock_llm.start()
+        provider = ProviderSpec(
+            id="anthropic_mock",
+            kind="anthropic",
+            base_url=mock_llm.base_url,
+            api_key="sk-mock",
+        )
+        try:
+            async with Agent(
+                model="anthropic_mock/claude-sonnet-5-5",
+                name="support",
+                provider=provider,
+                borrild_bin=BORRILD_BIN,
+            ) as support:
+                async with Agent(
+                    model="anthropic_mock/claude-sonnet-5-5",
+                    name="notes",
+                    client=support.client,
+                ) as notes:
+                    alice = support.session("alice")
+                    bob = support.session("bob")
+                    await alice.run("Hello")
+                    await bob.run("Hello")
+                    await notes.session("alice").run("Hello")
+
+                    reports = await support.delete()
+                    self.assertEqual(
+                        [r["instance_id"] for r in reports],
+                        ["support:alice", "support:bob"],
+                    )
+                    self.assertIsNone(await alice.export())
+                    self.assertIsNone(await bob.export())
+                    self.assertIsNotNone(await notes.session("alice").export())
+                    self.assertEqual(await support.delete(), [])
+
+                    reply = await alice.run("Hello?")
+                    self.assertEqual(reply.text, "Hello again.")
+        finally:
+            await mock_llm.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
