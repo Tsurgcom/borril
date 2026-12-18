@@ -403,7 +403,10 @@ beginning of every call. Cancelling the turn stops a running call. A trap, a pan
 exhausted limit or a guest error becomes a tool error the model sees, never a failed turn.
 
 Tools are trusted, since their output depends only on the arguments and the clock. A
-tool's `effect` decides whether its calls may run in parallel.
+tool's `effect` decides only whether its calls may run in parallel and whether plan mode
+refuses them. It does not ask for approval: a `mutating` WebAssembly tool runs without
+review in every permission mode, because a guest cannot reach host files or the network.
+Deny and ask rules still apply to it.
 
 ### Logs
 
@@ -474,7 +477,8 @@ The manifest:
 }
 ```
 
-`name` follows the plugin name rules. `effect` is `read_only` (the default) or `mutating`.
+`name` follows the plugin name rules. `effect` is `read_only` (the default) or `mutating`;
+it controls parallel calls and plan-mode refusal, not approval review.
 `parameters` is a JSON schema of type object and defaults to one with no properties.
 Unknown fields are rejected, so later ABI versions can add fields safely.
 
