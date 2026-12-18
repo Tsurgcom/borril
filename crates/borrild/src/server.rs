@@ -5541,13 +5541,11 @@ fn spawn_instance_pump(
                 }
                 RawStreamItem::Host(h) => {
                     let ev_turn_id = host_event_turn_id(&h.event).to_string();
-                    let is_terminal = is_terminal_host_event(&h.event);
-                    let head_move = is_head_move_event(&h.event);
-                    if (is_terminal || head_move)
+                    if let Some(kind) = durable_kind(&h.event)
                         && let Some(ref id) = parsed_id
                         && let Ok(recs) = state.runtime.events_since(id, durable_seq, 32).await
                         && let Some(rec) = recs.into_iter().rev().find(|r| {
-                            r.turn_id == ev_turn_id && is_head_move_event(&r.event) == head_move
+                            r.turn_id == ev_turn_id && durable_kind(&r.event) == Some(kind)
                         })
                     {
                         durable_seq = rec.event_seq;
@@ -6001,7 +5999,7 @@ async fn forward_fanout_to_peer(
                     continue;
                 }
                 let is_terminal = is_terminal_host_event(&event);
-                let is_durable = is_terminal || is_head_move_event(&event);
+                let is_durable = durable_kind(&event).is_some();
                 if is_durable && event_seq > 0 {
                     if explicit_subscription {
                         if event_seq > outbox_cursor.saturating_add(1) {
@@ -6431,6 +6429,25 @@ fn is_terminal_host_event(ev: &HostEvent) -> bool {
 
 fn is_head_move_event(ev: &HostEvent) -> bool {
     matches!(ev, HostEvent::TurnsUndone(_) | HostEvent::TurnsRedone(_))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DurableKind {
+    Terminal,
+    HeadMove,
+    Answer,
+}
+
+fn durable_kind(ev: &HostEvent) -> Option<DurableKind> {
+    if is_terminal_host_event(ev) {
+        Some(DurableKind::Terminal)
+    } else if is_head_move_event(ev) {
+        Some(DurableKind::HeadMove)
+    } else if matches!(ev, HostEvent::InteractionAnswered { .. }) {
+        Some(DurableKind::Answer)
+    } else {
+        None
+    }
 }
 
 fn is_proactive_host_event(ev: &HostEvent) -> bool {

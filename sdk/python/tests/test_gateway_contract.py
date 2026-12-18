@@ -280,7 +280,7 @@ class GatewayCase(unittest.IsolatedAsyncioTestCase):
         return client
 
     def as_principal(self, client: BorrilClient, principal: str) -> BorrilClient:
-        return client.acting_as(principal)  # type: ignore[attr-defined]
+        return client.acting_as(principal)
 
 
 class TestAuthentication(unittest.IsolatedAsyncioTestCase):
@@ -398,7 +398,7 @@ class TestIsolation(GatewayCase):
         await self.wait_event("bob", "turn.suspended")
         alice_key = self.gateway.instance_for(Principal("alice")).split(":", 1)[1]
         client = await self.raw_client()
-        listed = await client.list_instances(  # type: ignore[call-arg]
+        listed = await client.list_instances(
             template_id=AGENT, lifecycle="suspended", key=alice_key
         )
         self.assertEqual(
@@ -492,12 +492,12 @@ class TestStreaming(GatewayCase):
         await asyncio.wait_for(self.entered.wait(), 10)
         client = await self.raw_client()
         inst = self.gateway.instance_for(Principal("alice"))
-        res = await client.cancel(inst, turn_id="not-this-turn")  # type: ignore[call-arg]
+        res = await client.cancel(inst, turn_id="not-this-turn")
         self.assertEqual(res["cancelled"], False)
-        res = await client.cancel(inst, turn_id=turn)  # type: ignore[call-arg]
+        res = await client.cancel(inst, turn_id=turn)
         self.assertEqual((res["cancelled"], res["turn_id"]), (True, turn))
-        await self.wait_event("alice", "turn.completed")
-        res = await client.cancel(inst, turn_id=turn)  # type: ignore[call-arg]
+        await self.wait_event("alice", "turn.failed")
+        res = await client.cancel(inst, turn_id=turn)
         self.assertEqual(res["cancelled"], False)
 
 
@@ -653,7 +653,6 @@ class TestApprovals(GatewayCase):
             {"by": "gateway", "kind": "client", "principal": "alice"},
         )
 
-    @unittest.skip("needs stream B events_since shape")
     async def test_g02_answer_is_durable_with_its_principal(self) -> None:
         """G-02: who answered is stored, in events_since and in history."""
         client, inst, iid = await self.principal_answers()
@@ -666,7 +665,7 @@ class TestApprovals(GatewayCase):
         hist = await client.instance_history(inst)
         results = [e for e in hist["entries"] if "ToolResult" in e["kind"]]
         self.assertEqual(results[0]["principal"], "alice")
-        users = [e for e in hist["entries"] if "UserMessage" in e["kind"]]
+        users = [e for e in hist["entries"] if "UserInput" in e["kind"]]
         self.assertEqual(users[0]["principal"], "alice")
 
     async def test_g05_answer_failures_have_distinct_codes(self) -> None:
@@ -689,16 +688,15 @@ class TestApprovals(GatewayCase):
             ("alice", True, first["turn_id"]),
         )
 
-    @unittest.skip("needs stream B events_since shape")
     async def test_g18_retried_answer_with_the_same_key_is_applied_once(self) -> None:
         """G-18: a resume retried with its idempotency key replays the result."""
         iid = await self.suspend_alice()
         client = await self.raw_client()
         inst = self.gateway.instance_for(Principal("alice"))
-        first = await client.resume(  # type: ignore[call-arg]
+        first = await client.resume(
             inst, iid, ResumeDecision.approve(), idempotency_key="answer-1"
         )
-        again = await client.resume(  # type: ignore[call-arg]
+        again = await client.resume(
             inst, iid, ResumeDecision.approve(), idempotency_key="answer-1"
         )
         self.assertEqual(first["turn_id"], again["turn_id"])
@@ -709,7 +707,7 @@ class TestApprovals(GatewayCase):
             len([e for e in events if e["type"] == "interaction.answered"]), 1
         )
         with self.assertRaises(BorrilRpcError) as cm:
-            await client.resume(  # type: ignore[call-arg]
+            await client.resume(
                 inst, iid, ResumeDecision.approve(), idempotency_key="answer-2"
             )
         self.assertEqual(cm.exception.code, ALREADY_ANSWERED_CODE)

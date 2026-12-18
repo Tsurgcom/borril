@@ -294,7 +294,6 @@ async fn a_hello_below_0_15_is_refused() {
 }
 
 #[tokio::test]
-#[ignore = "G-01: needs stream B events_since shape"]
 async fn the_principal_of_a_request_is_stored_with_its_answer_and_message() {
     let (sock, shutdown, host) = daemon(vec![pay(), answer("paid")]).await;
     pump(host);
@@ -330,8 +329,13 @@ async fn the_principal_of_a_request_is_stored_with_its_answer_and_message() {
         .rpc("instance.history", json!({"instance_id": inst("a")}))
         .await
         .unwrap();
-    let text = history.to_string();
-    assert!(text.contains("\"principal\":\"alice\""), "{text}");
+    let principals: Vec<&Value> = history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get("principal"))
+        .collect();
+    assert_eq!(principals, [&json!("alice"), &json!("alice")]);
     shutdown.cancel();
 }
 
@@ -493,43 +497,6 @@ async fn a_scope_is_refused_below_0_16_and_echoed_from_it() {
     assert_eq!(old.unwrap_err().code, -32602);
     let (_, new) = Conn::hello(&sock, json!({"scope": {"key_prefix": "u-"}})).await;
     assert_eq!(new.unwrap()["scope"], json!({"key_prefix": "u-"}));
-    shutdown.cancel();
-}
-
-#[tokio::test]
-async fn the_answer_and_message_store_their_principal() {
-    let (sock, shutdown, host) = daemon(vec![pay(), answer("paid")]).await;
-    pump(host);
-    let mut gw = Conn::open(&sock, json!({"label": "gateway"})).await;
-    gw.rpc_as(
-        "alice",
-        "instance.dispatch",
-        json!({"instance_id": inst("a"), "port_id": "chat", "payload": {"text": "pay"}}),
-    )
-    .await
-    .unwrap();
-    let iid = suspended(&mut gw, "a").await;
-    gw.rpc_as(
-        "alice",
-        "instance.resume",
-        json!({"instance_id": inst("a"), "interaction_id": iid, "decision": {"kind": "approve"}}),
-    )
-    .await
-    .unwrap();
-    let events = finished(&mut gw, "a", 1).await.to_string();
-    assert!(events.contains("InteractionAnswered"), "{events}");
-    assert!(events.contains("\"principal\":\"alice\""), "{events}");
-    let history = gw
-        .rpc("instance.history", json!({"instance_id": inst("a")}))
-        .await
-        .unwrap();
-    let principals: Vec<&Value> = history["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|e| e.get("principal"))
-        .collect();
-    assert_eq!(principals, [&json!("alice"), &json!("alice")]);
     shutdown.cancel();
 }
 
@@ -796,13 +763,25 @@ async fn durable_records_match_their_schema() {
     dispatch(&mut gw, "a", "hi").await;
     finished(&mut gw, "a", 1).await;
     dispatch(&mut gw, "a", "pay").await;
-    suspended(&mut gw, "a").await;
-    let events = gw
-        .rpc("instance.events_since", json!({"instance_id": inst("a")}))
-        .await
-        .unwrap();
+    let iid = suspended(&mut gw, "a").await;
+    gw.rpc_as(
+        "alice",
+        "instance.resume",
+        json!({"instance_id": inst("a"), "interaction_id": iid, "decision": {"kind": "approve"}, "idempotency_key": "r1"}),
+    )
+    .await
+    .unwrap();
+    let events = finished(&mut gw, "a", 2).await;
     let records = events["events"].as_array().unwrap();
     assert!(records.iter().any(|r| r["type"] == "turn.suspended"));
+    let answered = records
+        .iter()
+        .find(|r| r["type"] == "interaction.answered")
+        .expect("the answer is stored");
+    assert_eq!(answered["data"]["principal"], "alice");
+    assert_eq!(answered["data"]["idempotency_key"], "r1");
+    assert_eq!(answered["data"]["interaction_id"], json!(iid));
+    assert_eq!(answered["data"]["turn_id"], answered["turn_id"]);
     let kinds = schema["properties"]["type"]["enum"].as_array().unwrap();
     for record in records {
         assert_required(record, &schema);
@@ -865,6 +844,45 @@ async fn live_events_carry_no_event_seq() {
     let completed = gw.until("turn.completed", &turn).await;
     assert_eq!(completed["durable"], true);
     assert!(completed["event_seq"].as_u64().is_some());
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_subscriber_sees_the_answer_as_a_durable_event_before_the_turn_ends() {
+    let (sock, shutdown, host) = daemon(vec![pay(), answer("paid")]).await;
+    pump(host);
+    let mut gw = Conn::open(&sock, json!({"label": "gateway"})).await;
+    gw.rpc(
+        "instance.subscribe",
+        json!({"instance_id": inst("a"), "after_seq": 0}),
+    )
+    .await
+    .unwrap();
+    let turn = dispatch(&mut gw, "a", "pay").await;
+    let iid = suspended(&mut gw, "a").await;
+    gw.rpc_as(
+        "alice",
+        "instance.resume",
+        json!({"instance_id": inst("a"), "interaction_id": iid, "decision": {"kind": "approve"}}),
+    )
+    .await
+    .unwrap();
+    gw.until("turn.completed", &turn).await;
+    let methods: Vec<&str> = gw
+        .notes
+        .iter()
+        .filter(|(m, p)| {
+            p["turn_id"] == json!(turn)
+                && ["interaction.answered", "turn.completed"].contains(&m.as_str())
+        })
+        .map(|(m, _)| m.as_str())
+        .collect();
+    assert_eq!(methods, ["interaction.answered", "turn.completed"]);
+    let answered = gw.until("interaction.answered", &turn).await;
+    assert_eq!(answered["durable"], true);
+    assert_eq!(answered["principal"], "alice");
+    let completed = gw.until("turn.completed", &turn).await;
+    assert!(answered["event_seq"].as_u64().unwrap() < completed["event_seq"].as_u64().unwrap());
     shutdown.cancel();
 }
 

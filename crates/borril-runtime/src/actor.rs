@@ -2655,29 +2655,32 @@ impl<'a> ActorDriver<'a> {
                     )
                 })
                 .await;
-                if let Err(err) = res {
-                    match err {
-                        StoreError::FenceLost {
-                            expected, observed, ..
-                        } => {
-                            effects.truncate(idx);
-                            effects.extend(borril_kernel::step(
+                match res {
+                    Ok(()) => {
+                        for event in answered {
+                            self.handles.events.emit_host(event);
+                        }
+                    }
+                    Err(StoreError::FenceLost {
+                        expected, observed, ..
+                    }) => {
+                        effects.truncate(idx);
+                        effects.extend(borril_kernel::step(
+                            state,
+                            KernelEvent::FenceLost { expected, observed },
+                        ));
+                    }
+                    Err(other) => {
+                        return EffectStep::Return(
+                            fail_turn_on_store_error(
                                 state,
-                                KernelEvent::FenceLost { expected, observed },
-                            ));
-                        }
-                        other => {
-                            return EffectStep::Return(
-                                fail_turn_on_store_error(
-                                    state,
-                                    self.handles,
-                                    self.exec,
-                                    self.cleanup,
-                                    &other,
-                                )
-                                .await,
-                            );
-                        }
+                                self.handles,
+                                self.exec,
+                                self.cleanup,
+                                &other,
+                            )
+                            .await,
+                        );
                     }
                 }
             }
