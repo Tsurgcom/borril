@@ -1487,15 +1487,21 @@ class BorrilClient:
         ):
             self._cache_plugin(plugin, content=content)
             return {"ok": True, "name": plugin.name, "changed": False}
+        reply = await self._cache_unless_rejected(
+            self._send_plugin(plugin),
+            lambda: self._cache_plugin(plugin, content=content),
+        )
+        self._plugins_sent.add(plugin.name)
+        return reply
+
+    async def _send_plugin(self, plugin: Plugin) -> dict[str, Any]:
         for t in plugin.tools:
             await self.register_tool(t)
         for sk in [*plugin.skills, *plugin.pinned_skills]:
             await self.register_skill(sk)
-        reply = await self._cache_unless_rejected(
-            self._rpc("registry.register_plugin", plugin.to_wire()),
-            lambda: self._cache_plugin(plugin, content=content),
+        reply: dict[str, Any] = await self._rpc(
+            "registry.register_plugin", plugin.to_wire()
         )
-        self._plugins_sent.add(plugin.name)
         return reply
 
     async def load_wasm_plugin(
