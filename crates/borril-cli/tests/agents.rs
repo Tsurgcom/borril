@@ -329,7 +329,12 @@ async fn seeded(db: &Path) -> borrild::launch::Launched {
     runtime
         .register_provider(Arc::new(ScriptedProvider::new(
             "mock",
-            vec![reply("Hi Ada."), reply("Hi Bob."), reply("Noted.")],
+            vec![
+                reply("Hi Ada."),
+                reply("Hi Bob."),
+                reply("Noted."),
+                reply("Noted, Bob."),
+            ],
         )))
         .await;
     for agent in ["coach", "notes"] {
@@ -338,7 +343,12 @@ async fn seeded(db: &Path) -> borrild::launch::Launched {
             .await
             .unwrap();
     }
-    for (agent, user) in [("coach", "ada"), ("coach", "bob"), ("notes", "ada")] {
+    for (agent, user) in [
+        ("coach", "ada"),
+        ("coach", "bob"),
+        ("notes", "ada"),
+        ("notes", "bob"),
+    ] {
         runtime.session(agent, user).run("Hello").await.unwrap();
     }
     launched
@@ -438,7 +448,10 @@ async fn agents_delete_removes_one_users_agent_or_every_users() {
     );
     assert_eq!(foreign.status.code(), Some(2), "{foreign:?}");
     assert!(String::from_utf8_lossy(&foreign.stderr).contains("--write"));
-    assert_eq!(stored(&db), ["coach:ada", "coach:bob", "notes:ada"]);
+    assert_eq!(
+        stored(&db),
+        ["coach:ada", "coach:bob", "notes:ada", "notes:bob"]
+    );
 
     let missing = borril(&db, &["agents", "delete", "gone.json", "--yes"]);
     assert_eq!(missing.status.code(), Some(1), "{missing:?}");
@@ -449,7 +462,7 @@ async fn agents_delete_removes_one_users_agent_or_every_users() {
     assert_eq!(report["user"], "ada");
     assert_eq!(report["deleted"][0]["instance_id"], "coach:ada");
     assert_eq!(report["deleted"].as_array().unwrap().len(), 1);
-    assert_eq!(stored(&db), ["coach:bob", "notes:ada"]);
+    assert_eq!(stored(&db), ["coach:bob", "notes:ada", "notes:bob"]);
 
     let again = borril(&db, &["agents", "delete", "coach", "--yes"]);
     assert!(again.status.success(), "{again:?}");
@@ -462,7 +475,8 @@ async fn agents_delete_removes_one_users_agent_or_every_users() {
         ],
     );
     assert!(others.status.success(), "{others:?}");
-    assert!(String::from_utf8_lossy(&others.stdout).contains("nothing stored"));
+    assert!(String::from_utf8_lossy(&others.stdout).contains("deleted notes:bob"));
+    assert_eq!(stored(&db), ["coach:bob", "notes:ada"]);
 
     let every = borril(
         &db,
@@ -505,20 +519,26 @@ async fn agents_delete_goes_through_a_live_holder_or_refuses() {
     let held = borril(&db, &["agents", "delete", "coach", "--yes"]);
     assert_eq!(held.status.code(), Some(2), "{held:?}");
     assert!(String::from_utf8_lossy(&held.stderr).contains("another process holds"));
-    assert_eq!(stored(&db), ["coach:ada", "coach:bob", "notes:ada"]);
+    assert_eq!(
+        stored(&db),
+        ["coach:ada", "coach:bob", "notes:ada", "notes:bob"]
+    );
 
     let attach =
         borrild::serve_attach_in_process(launched.runtime.clone(), launched.config.clone());
     assert!(attach.is_some());
     let every = borril(&db, &["agents", "delete", "coach", "--all-users", "--yes"]);
     assert_eq!(every.status.code(), Some(2), "{every:?}");
-    assert_eq!(stored(&db), ["coach:ada", "coach:bob", "notes:ada"]);
+    assert_eq!(
+        stored(&db),
+        ["coach:ada", "coach:bob", "notes:ada", "notes:bob"]
+    );
 
     let own = borril(&db, &["agents", "delete", "coach", "--yes", "--json"]);
     assert!(own.status.success(), "{own:?}");
     let report: serde_json::Value = serde_json::from_slice(&own.stdout).unwrap();
     assert_eq!(report["deleted"][0]["instance_id"], "coach:ada");
-    assert_eq!(stored(&db), ["coach:bob", "notes:ada"]);
+    assert_eq!(stored(&db), ["coach:bob", "notes:ada", "notes:bob"]);
 
     borrild::stop_attach_socket(attach).await;
     launched

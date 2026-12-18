@@ -83,30 +83,6 @@ The session stays usable: its next message starts a new, empty conversation. No 
 Forks (`Session.fork`) and sessions copied to another key are independent and are not deleted with their source. Logs, OpenTelemetry files and your own backups are outside the store too; remove or expire them yourself.
 </Callout>
 
-## Delete an agent
-
-Delete everything an agent has stored, for every user, with its name. This cannot be undone:
-
-<Tabs items={['Python', 'Rust', 'CLI']}>
-<Tab value="Python">
-```python
-deleted = await agent.delete()
-```
-</Tab>
-<Tab value="Rust">
-```rust
-let deleted = runtime.delete_agent("support").await?;
-```
-</Tab>
-<Tab value="CLI">
-```sh
-borril agents delete support.py --all-users
-```
-</Tab>
-</Tabs>
-
-Each of the agent's sessions is deleted as above, with its subagents, even when no host registers the agent any more. It returns one report per session that had data, ordered by instance ID. Running turns end without a result, and new messages to the agent are refused until the deletion returns. Other agents' sessions are kept, and so are subagents that another agent's session spawned from this agent. The agent's definition is your code and is not touched: it stays registered, and its next conversation starts empty.
-
 ### Export before you erase
 
 For a data access request, export a session first. The export holds its state, full history, messages, events, memories, schedules, artifacts with their content and traces, and the same for each subagent, as JSON-serialisable data. Files a plugin keeps outside the store, such as a sandbox workspace, aren't included.
@@ -135,6 +111,30 @@ if let Some(export) = runtime.export_instance(&id).await? {
 </Tabs>
 
 Export is per session. Repeat it for each agent that holds data for the user.
+
+## Delete an agent
+
+Delete everything an agent has stored, for every user, with its name. This cannot be undone:
+
+<Tabs items={['Python', 'Rust', 'CLI']}>
+<Tab value="Python">
+```python
+deleted = await agent.delete()
+```
+</Tab>
+<Tab value="Rust">
+```rust
+let deleted = runtime.delete_agent("support").await?;
+```
+</Tab>
+<Tab value="CLI">
+```sh
+borril agents delete support.py --all-users
+```
+</Tab>
+</Tabs>
+
+Each of the agent's sessions is deleted as above, with its subagents, even when no host registers the agent any more. It returns one report per session that had data, ordered by instance ID. Running turns end without a result, and new messages to the agent are refused until the deletion returns. Subagents that another agent's session spawned from this agent are deleted too; that session keeps its own history and stays usable. Other agents' sessions are kept. The agent's definition is your code and is not touched: it stays registered, and its next conversation starts empty.
 
 ## Prune old records
 

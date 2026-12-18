@@ -1620,22 +1620,17 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
     };
     let mut kept = Vec::new();
     let mut cleaned = None;
-    if rows.is_empty() && user.is_some() {
-        if agent.source.json {
-            println!(
-                "{}",
-                json!({ "agent": template, "user": user, "deleted": [] })
-            );
-        } else {
-            println!("nothing stored for {whom} in {}", db.display());
-        }
-        return ExitCode::SUCCESS;
-    }
     if !args.yes {
         if !std::io::stdin().is_terminal() {
             return refuse(
                 EXIT_USAGE,
                 "stdin is not a terminal, so borril cannot ask; pass --yes to delete",
+            );
+        }
+        if rows.is_empty() {
+            eprintln!(
+                "no conversation of the {whom} is listed in {}",
+                db.display()
             );
         }
         for line in agents::table(&rows, borril_runtime::time::now_epoch_ms()) {
@@ -1688,6 +1683,12 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
             Err(e) => Err(e),
         }
     } else {
+        let default_root = {
+            let mut root = db.clone().into_os_string();
+            root.push(".sandbox");
+            PathBuf::from(root)
+        };
+        let had_default_root = default_root.is_dir();
         let launched = match open_local(Some(db_arg.clone()), LocalMode::Plain).await {
             Ok(launched) => launched,
             Err(e) if e.downcast_ref::<borrild::DatabaseHeld>().is_some() => {
@@ -1703,8 +1704,16 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
             Err(e) => return refuse(EXIT_FAILED, &e.to_string()),
         };
         kept = left_behind(&db, &template);
-        if launched.config.sandbox_root.is_some() && !launched.temporary_sandbox {
-            cleaned = Some(launched.sandbox_root.clone());
+        let sandbox = launched
+            .config
+            .sandbox_root
+            .clone()
+            .filter(|_| !launched.temporary_sandbox);
+        let stray = sandbox
+            .clone()
+            .filter(|root| *root == default_root && !had_default_root);
+        if stray.is_none() && sandbox.as_ref().is_some_and(|root| root.is_dir()) {
+            cleaned = sandbox.clone();
         }
         let runtime = launched.runtime.clone();
         let result = match &user {
@@ -1722,6 +1731,9 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
             .await;
         if launched.temporary_sandbox {
             let _ = std::fs::remove_dir_all(&launched.sandbox_root);
+        }
+        if let Some(root) = &stray {
+            let _ = std::fs::remove_dir(root);
         }
         result
             .map(|deletions| {
