@@ -755,7 +755,11 @@ async fn a_relative_checkpoint_directory_is_resolved_against_the_working_directo
     let store = TempDir(std::env::current_dir().unwrap().join(&relative));
     let agent = Agent::new(
         CodingPlugin::new(dir.proj()).checkpoints(Checkpoints::new(&relative)),
-        vec![vec![("w", "write", json!({ "path": "a.txt", "content": "one\n" }))]],
+        vec![vec![(
+            "w",
+            "write",
+            json!({ "path": "a.txt", "content": "one\n" }),
+        )]],
     )
     .await;
     agent.turn().await;
