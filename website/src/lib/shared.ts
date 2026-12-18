@@ -3,6 +3,7 @@ import { createGetUrl } from "fumadocs-core/source";
 export const appName = "Borril";
 export const appVersion = "v0.3";
 export const siteUrl = "https://borril.com";
+export const siteTitle = `${appName}: durable agents for your product`;
 export const siteDescription =
   "Durable agents you embed in your product. Borril runs each turn so it survives restarts, hibernates idle agents and works with any model provider, from Python or Rust.";
 export const docsRoute = "/docs";

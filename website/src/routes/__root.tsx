@@ -5,17 +5,15 @@ import {
   Scripts,
 } from "@tanstack/react-router";
 import { RootProvider } from "fumadocs-ui/provider/tanstack";
-import { appName, siteDescription } from "@/lib/shared";
+import { siteDescription, siteTitle } from "@/lib/shared";
 import appCss from "@/styles/app.css?url";
-
-const defaultTitle = `${appName}: durable agents for your product`;
 
 export const Route = createRootRoute({
   head: () => ({
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: defaultTitle },
+      { title: siteTitle },
       { name: "description", content: siteDescription },
       { name: "twitter:card", content: "summary_large_image" },
     ],

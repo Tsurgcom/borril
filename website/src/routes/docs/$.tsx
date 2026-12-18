@@ -9,7 +9,6 @@ import {
 } from "fumadocs-ui/layouts/docs/page";
 import { Suspense, use } from "react";
 import { getMDXComponents } from "@/components/mdx";
-import { PagePathProvider, RelativeLink } from "@/lib/relative-link";
 import { appName, getPageImageUrl, gitConfig, siteUrl } from "@/lib/shared";
 import { docsClient, source } from "@/lib/source";
 
@@ -72,7 +71,6 @@ function Content({
 }: {
   path: string;
   title: string;
-  description?: string;
   full?: boolean;
   intro: boolean;
   markdownUrl: string;
@@ -98,9 +96,7 @@ function Content({
         </div>
       </header>
       <DocsBody>
-        <PagePathProvider path={path}>
-          <MDX components={getMDXComponents({ a: RelativeLink })} />
-        </PagePathProvider>
+        <MDX components={getMDXComponents()} />
       </DocsBody>
     </DocsPage>
   );
