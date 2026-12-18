@@ -20,6 +20,16 @@ from borril import (
     ToolContext,
     tool,
 )
+from borril.wire import (
+    ALREADY_ANSWERED_CODE,
+    CURSOR_EXPIRED_CODE,
+    CURSOR_INVALID_CODE,
+    IDEMPOTENCY_CONFLICT_CODE,
+    INTERACTION_NOT_PENDING_CODE,
+    OUT_OF_SCOPE_CODE,
+    OVERLOADED_CODE,
+    ROLE_FORBIDDEN_CODE,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BORRILD_BIN = REPO_ROOT / "target" / "debug" / "borrild"
@@ -42,7 +52,8 @@ async def fake_auth(headers: dict[str, str]) -> Optional[Principal]:
 
 
 class Daemon:
-    def __init__(self) -> None:
+    def __init__(self, *args: str) -> None:
+        self.args = list(args)
         self.dir = Path(tempfile.mkdtemp(prefix="bgw", dir="/tmp"))
         self.sock = self.dir / "d.sock"
         self.db = self.dir / "d.db"
@@ -55,6 +66,7 @@ class Daemon:
             str(self.sock),
             "--db",
             str(self.db),
+            *self.args,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -266,6 +278,9 @@ class GatewayCase(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(client.close)
         return client
 
+    def as_principal(self, client: BorrilClient, principal: str) -> BorrilClient:
+        return client.acting_as(principal)  # type: ignore[attr-defined]
+
 
 class TestAuthentication(unittest.IsolatedAsyncioTestCase):
     async def test_every_route_refuses_an_unauthenticated_request(self) -> None:
@@ -334,8 +349,10 @@ class TestIsolation(GatewayCase):
         _, pend = await self.http.call("GET", "/v1/approvals", "alice")
         self.assertEqual(len(pend["approvals"]), 1)
 
-    async def test_a_client_connection_reads_every_users_session(self) -> None:
-        """G-03: the gateway alone stands between users; the client role sees all."""
+    async def test_an_unscoped_client_connection_reads_every_users_session(
+        self,
+    ) -> None:
+        """G-03: an unscoped client connection keeps access to every key."""
         await self.send("alice", "pay")
         await self.wait_event("alice", "TurnSuspended")
         alice_inst = self.gateway.instance_for(Principal("alice"))
@@ -349,11 +366,44 @@ class TestIsolation(GatewayCase):
         self.assertGreater(len(hist["entries"]), 0)
 
     @unittest.expectedFailure
+    async def test_g03_a_scoped_connection_is_refused_other_keys(self) -> None:
+        """G-03: a connection scoped at hello reaches only its own keys."""
+        await self.send("alice", "pay")
+        await self.wait_event("alice", "TurnSuspended")
+        alice_inst = self.gateway.instance_for(Principal("alice"))
+        alice_key = alice_inst.split(":", 1)[1]
+        mine = await self.raw_client(scope={"keys": [alice_key]})
+        self.assertTrue((await mine.inspect(alice_inst))["found"])
+        listed = await mine.list_instances(template_id=AGENT)
+        self.assertEqual([i["instance_id"] for i in listed], [alice_inst])
+        other = await self.raw_client(scope={"key_prefix": "u-none-"})
+        for probe in (
+            lambda: other.inspect(alice_inst),
+            lambda: other.events_since(alice_inst),
+            lambda: other.instance_history(alice_inst),
+            lambda: other.dispatch(alice_inst, "chat", "x"),
+            lambda: other.cancel(alice_inst),
+        ):
+            with self.assertRaises(BorrilRpcError) as cm:
+                await probe()
+            self.assertEqual(cm.exception.code, OUT_OF_SCOPE_CODE)
+        self.assertEqual(await other.list_instances(template_id=AGENT), [])
+
+    @unittest.expectedFailure
     async def test_g04_pending_approvals_can_be_listed_for_one_user(self) -> None:
-        """G-04: no daemon query lists one key's pending interactions."""
+        """G-04: instance.list filters by key, so one user's approvals list alone."""
+        await self.send("alice", "pay")
+        await self.send("bob", "pay")
+        await self.wait_event("alice", "TurnSuspended")
+        await self.wait_event("bob", "TurnSuspended")
+        alice_key = self.gateway.instance_for(Principal("alice")).split(":", 1)[1]
         client = await self.raw_client()
-        await client.list_instances(  # type: ignore[call-arg]
-            template_id=AGENT, lifecycle="suspended", key="alice"
+        listed = await client.list_instances(  # type: ignore[call-arg]
+            template_id=AGENT, lifecycle="suspended", key=alice_key
+        )
+        self.assertEqual(
+            [i["instance_id"] for i in listed],
+            [self.gateway.instance_for(Principal("alice"))],
         )
 
 
@@ -374,34 +424,46 @@ class TestIdempotency(GatewayCase):
         events = await self.wait_event("alice", "TurnFinished")
         self.assertEqual(len([e for e in events if e["type"] == "TurnFinished"]), 1)
 
-    async def test_g09_idempotency_conflict_is_a_generic_store_error(self) -> None:
-        """G-09: a reused key is reported only as -32002 'store error' text."""
+    @unittest.expectedFailure
+    async def test_g09_idempotency_conflict_has_its_own_code(self) -> None:
+        """G-09: a reused key names the conflict and the original turn."""
         client = await self.raw_client()
-        await client.dispatch(f"{AGENT}:k", "chat", "a", idempotency_key="z")
+        first = await client.dispatch(f"{AGENT}:k", "chat", "a", idempotency_key="z")
         with self.assertRaises(BorrilRpcError) as cm:
             await client.dispatch(f"{AGENT}:k", "chat", "b", idempotency_key="z")
-        self.assertEqual(cm.exception.code, -32002)
-        self.assertIn("store error", cm.exception.message)
-        self.assertIsNone(cm.exception.data)
+        self.assertEqual(cm.exception.code, IDEMPOTENCY_CONFLICT_CODE)
+        self.assertEqual((cm.exception.data or {}).get("turn_id"), first)
 
 
 class TestStreaming(GatewayCase):
-    script = [[("slow", {})], "slow done"] + ["ok"] * 20
+    script: list[Any] = [[("slow", {})], "slow done"] + ["ok"] * 20
 
-    async def test_g12_live_state_of_a_running_turn_is_not_replayed(self) -> None:
-        """G-12: a stream opened mid-turn never sees what happened before it."""
+    @unittest.expectedFailure
+    async def test_g12_subscribing_mid_turn_returns_a_snapshot(self) -> None:
+        """G-12: a subscription opened mid-turn learns the running turn and tool."""
         await self.send("alice", "go")
         await asyncio.wait_for(self.entered.wait(), 10)
-        late = asyncio.ensure_future(self.http.sse("alice", until=has_terminal(1)))
-        await asyncio.sleep(0.2)
+        client = await self.raw_client()
+        inst = self.gateway.instance_for(Principal("alice"))
+        reply = await client._rpc(
+            "instance.subscribe", {"instance_id": inst, "after_seq": 0}
+        )
+        snapshot = reply["active_turn"]
+        self.assertEqual(snapshot["tool"]["name"], "slow")
+        self.assertIn("turn_id", snapshot)
+
+    @unittest.expectedFailure
+    async def test_g12_stored_and_streamed_events_share_one_vocabulary(self) -> None:
+        """G-12: events_since names a durable event as its notification does."""
+        await self.send("alice", "go")
+        await asyncio.wait_for(self.entered.wait(), 10)
         self.gate.set()
-        status, frames = await late
-        kinds = [f.get("event") for f in frames]
-        self.assertEqual(status, 200)
-        self.assertNotIn("tool.started", kinds)
-        self.assertNotIn("turn.started", kinds)
-        self.assertEqual(kinds[-1], "turn.completed")
-        self.assertEqual(frames[-1]["id"], "1")
+        await self.wait_event("alice", "TurnFinished")
+        client = await self.raw_client()
+        inst = self.gateway.instance_for(Principal("alice"))
+        [record] = (await client.events_since(inst))["events"]
+        self.assertEqual(record["type"], "turn.completed")
+        self.assertIs(record["durable"], True)
 
     async def test_turn_finishes_after_its_stream_client_is_dropped(self) -> None:
         stop = asyncio.Event()
@@ -429,6 +491,21 @@ class TestStreaming(GatewayCase):
         status, body = await self.http.call("POST", "/v1/cancel", "bob")
         self.assertEqual(status, 200)
 
+    @unittest.expectedFailure
+    async def test_g15_cancel_by_turn_id_says_whether_it_cancelled(self) -> None:
+        """G-15: cancel names the turn and reports whether it stopped anything."""
+        turn = await self.send("alice", "go")
+        await asyncio.wait_for(self.entered.wait(), 10)
+        client = await self.raw_client()
+        inst = self.gateway.instance_for(Principal("alice"))
+        res = await client.cancel(inst, turn_id="not-this-turn")  # type: ignore[call-arg]
+        self.assertEqual(res["cancelled"], False)
+        res = await client.cancel(inst, turn_id=turn)  # type: ignore[call-arg]
+        self.assertEqual((res["cancelled"], res["turn_id"]), (True, turn))
+        await self.wait_event("alice", "TurnFinished")
+        res = await client.cancel(inst, turn_id=turn)  # type: ignore[call-arg]
+        self.assertEqual(res["cancelled"], False)
+
 
 class TestCursor(GatewayCase):
     async def test_reconnect_from_last_event_id_misses_no_durable_event(self) -> None:
@@ -451,13 +528,9 @@ class TestCursor(GatewayCase):
         self.assertEqual(ids, [2, 3, 4])
 
     async def test_cursor_past_the_head(self) -> None:
-        """G-06: the daemon echoes an impossible cursor; only the gateway refuses it."""
+        """G-06: the gateway refuses impossible and malformed cursors."""
         await self.send("alice", "m")
         await self.wait_event("alice", "TurnFinished")
-        client = await self.raw_client()
-        inst = self.gateway.instance_for(Principal("alice"))
-        res = await client.events_since(inst, after_seq=999)
-        self.assertEqual(res, {"events": [], "latest_seq": 999})
         status, body = await self.http.call("GET", "/v1/events?cursor=999", "alice")
         self.assertEqual((status, body["error"]), (409, "cursor_invalid"))
         status, _ = await self.http.sse("alice", last_event_id="999")
@@ -472,8 +545,12 @@ class TestCursor(GatewayCase):
         await self.wait_event("alice", "TurnFinished")
         client = await self.raw_client()
         inst = self.gateway.instance_for(Principal("alice"))
-        with self.assertRaises(BorrilRpcError):
+        with self.assertRaises(BorrilRpcError) as cm:
             await client.events_since(inst, after_seq=999)
+        self.assertEqual(cm.exception.code, CURSOR_INVALID_CODE)
+        self.assertEqual((cm.exception.data or {}).get("latest_seq"), 1)
+        res = await client.events_since(inst, after_seq=1)
+        self.assertEqual((res["events"], res["latest_seq"]), ([], 1))
 
     @unittest.expectedFailure
     async def test_g07_cursor_from_an_erased_session_is_detected(self) -> None:
@@ -488,6 +565,25 @@ class TestCursor(GatewayCase):
         await self.wait_event("alice", "TurnFinished", 3)
         status, body = await self.http.call("GET", "/v1/events?cursor=1", "alice")
         self.assertEqual(status, 409, body)
+
+    @unittest.expectedFailure
+    async def test_g07_daemon_keeps_seqs_monotonic_across_erasure(self) -> None:
+        """G-07: a recreated session continues past its erased seqs, and the
+        erased cursor is reported as expired."""
+        await self.send("alice", "before")
+        await self.wait_event("alice", "TurnFinished")
+        inst = self.gateway.instance_for(Principal("alice"))
+        template, key = inst.split(":", 1)
+        await self.host.client.instance_delete(template, key)
+        await self.send("alice", "after")
+        await self.wait_event("alice", "TurnFinished")
+        client = await self.raw_client()
+        res = await client.events_since(inst, after_seq=0)
+        self.assertGreater(res["events"][0]["event_seq"], 1)
+        self.assertEqual(res["oldest_seq"], res["events"][0]["event_seq"])
+        with self.assertRaises(BorrilRpcError) as cm:
+            await client.events_since(inst, after_seq=1)
+        self.assertEqual(cm.exception.code, CURSOR_EXPIRED_CODE)
 
 
 class TestApprovals(GatewayCase):
@@ -528,8 +624,23 @@ class TestApprovals(GatewayCase):
             [(iid, "alice")],
         )
 
-    async def test_g01_daemon_records_the_connection_label_as_answerer(self) -> None:
-        """G-01: the daemon names the gateway connection, not the end user."""
+    async def principal_answers(self) -> tuple[BorrilClient, str, str]:
+        client = await self.raw_client(label="gateway")
+        alice = self.as_principal(client, "alice")
+        inst = self.gateway.instance_for(Principal("alice"))
+        await alice.dispatch(inst, "chat", "pay")
+        await self.wait_event("alice", "TurnSuspended")
+        iid = (await client.inspect(inst))["instance"]["suspended_interaction"][
+            "interaction_id"
+        ]
+        await alice.resume(inst, iid, ResumeDecision.approve())
+        await self.wait_event("alice", "TurnFinished")
+        return client, inst, iid
+
+    @unittest.expectedFailure
+    async def test_g01_events_name_the_principal_and_a_client_source(self) -> None:
+        """G-01: live events carry the principal the request asserted, and a
+        client connection's messages are sourced as a client, not the host."""
         watcher = await self.raw_client(role="observer")
         inst = self.gateway.instance_for(Principal("alice"))
         seen: list[dict[str, Any]] = []
@@ -540,11 +651,7 @@ class TestApprovals(GatewayCase):
 
         task = asyncio.ensure_future(follow())
         try:
-            iid = await self.suspend_alice()
-            await self.http.call(
-                "POST", f"/v1/approvals/{iid}", "alice", {"approve": True}
-            )
-            await self.wait_event("alice", "TurnFinished")
+            await self.principal_answers()
             for _ in range(100):
                 answered = [e for e in seen if e.get("type") == "interaction_answered"]
                 if answered:
@@ -552,39 +659,76 @@ class TestApprovals(GatewayCase):
                 await asyncio.sleep(0.05)
         finally:
             task.cancel()
-        self.assertEqual([e["by"] for e in answered], ["gateway"])
+        self.assertEqual(
+            [(e["by"], e["principal"]) for e in answered], [("gateway", "alice")]
+        )
         user = [e for e in seen if e.get("type") == "user_message"]
-        self.assertEqual(user[0]["source"], {"by": "gateway", "kind": "host"})
+        self.assertEqual(
+            user[0]["source"],
+            {"by": "gateway", "kind": "client", "principal": "alice"},
+        )
 
     @unittest.expectedFailure
-    async def test_g01_answerer_is_durable_and_names_the_end_user(self) -> None:
-        """G-01/G-02: no stored record of who answered survives a reconnect."""
-        iid = await self.suspend_alice()
-        await self.http.call("POST", f"/v1/approvals/{iid}", "alice", {"approve": True})
-        await self.wait_event("alice", "TurnFinished")
-        client = await self.raw_client()
-        inst = self.gateway.instance_for(Principal("alice"))
-        stored = json.dumps(await client.events_since(inst)) + json.dumps(
-            await client.instance_history(inst)
-        )
-        self.assertIn('"alice"', stored)
+    async def test_g02_answer_is_durable_with_its_principal(self) -> None:
+        """G-02: who answered is stored, in events_since and in history."""
+        client, inst, iid = await self.principal_answers()
+        events = (await client.events_since(inst))["events"]
+        answered = [e for e in events if e["type"] == "interaction.answered"]
+        self.assertEqual(len(answered), 1)
+        self.assertEqual(answered[0]["data"]["interaction_id"], iid)
+        self.assertEqual(answered[0]["data"]["principal"], "alice")
+        self.assertEqual(answered[0]["data"]["approved"], True)
+        hist = await client.instance_history(inst)
+        results = [e for e in hist["entries"] if "ToolResult" in e["kind"]]
+        self.assertEqual(results[0]["principal"], "alice")
+        users = [e for e in hist["entries"] if "UserMessage" in e["kind"]]
+        self.assertEqual(users[0]["principal"], "alice")
 
-    async def test_g05_stale_and_duplicate_answers_share_one_error_code(self) -> None:
-        """G-05: stale, duplicate and wrong-session answers are all -32002 text."""
+    @unittest.expectedFailure
+    async def test_g05_answer_failures_have_distinct_codes(self) -> None:
+        """G-05: unknown or wrong-session answers differ from already-answered."""
         iid = await self.suspend_alice()
         client = await self.raw_client()
+        alice = self.as_principal(client, "alice")
         inst = self.gateway.instance_for(Principal("alice"))
-        codes = []
         for target, interaction in ((inst, "approve_bogus"), (f"{AGENT}:other", iid)):
             with self.assertRaises(BorrilRpcError) as cm:
                 await client.resume(target, interaction, ResumeDecision.approve())
-            codes.append((cm.exception.code, cm.exception.data))
-        await client.resume(inst, iid, ResumeDecision.approve())
+            self.assertEqual(cm.exception.code, INTERACTION_NOT_PENDING_CODE)
+        first = await alice.resume(inst, iid, ResumeDecision.approve())
         with self.assertRaises(BorrilRpcError) as cm:
             await client.resume(inst, iid, ResumeDecision.approve())
-        codes.append((cm.exception.code, cm.exception.data))
-        self.assertEqual(codes, [(-32002, None)] * 3)
-        self.assertIn("is not suspended on interaction", cm.exception.message)
+        self.assertEqual(cm.exception.code, ALREADY_ANSWERED_CODE)
+        data = cm.exception.data or {}
+        self.assertEqual(
+            (data.get("principal"), data.get("approved"), data.get("turn_id")),
+            ("alice", True, first["turn_id"]),
+        )
+
+    @unittest.expectedFailure
+    async def test_g18_retried_answer_with_the_same_key_is_applied_once(self) -> None:
+        """G-18: a resume retried with its idempotency key replays the result."""
+        iid = await self.suspend_alice()
+        client = await self.raw_client()
+        inst = self.gateway.instance_for(Principal("alice"))
+        first = await client.resume(  # type: ignore[call-arg]
+            inst, iid, ResumeDecision.approve(), idempotency_key="answer-1"
+        )
+        again = await client.resume(  # type: ignore[call-arg]
+            inst, iid, ResumeDecision.approve(), idempotency_key="answer-1"
+        )
+        self.assertEqual(first["turn_id"], again["turn_id"])
+        self.assertIs(again["replayed"], True)
+        await self.wait_event("alice", "TurnFinished")
+        events = (await client.events_since(inst))["events"]
+        self.assertEqual(
+            len([e for e in events if e["type"] == "interaction.answered"]), 1
+        )
+        with self.assertRaises(BorrilRpcError) as cm:
+            await client.resume(  # type: ignore[call-arg]
+                inst, iid, ResumeDecision.approve(), idempotency_key="answer-2"
+            )
+        self.assertEqual(cm.exception.code, ALREADY_ANSWERED_CODE)
 
 
 class TestRestart(GatewayCase):
@@ -649,15 +793,17 @@ class TestRestart(GatewayCase):
         ]
         self.assertEqual(results, [{"moved": 9}, {"moved": 9}])
 
-    async def test_g08_idle_client_connection_is_dead_after_a_restart(self) -> None:
-        """G-08: an idle client-role connection does not reconnect by itself."""
-        client = await self.raw_client(auto_reconnect=True)
+    @unittest.expectedFailure
+    async def test_g08_a_dead_connection_raises_a_typed_error(self) -> None:
+        """G-08: without auto_reconnect a lost connection is BorrilConnectionLost."""
+        import borril
+
+        lost = getattr(borril, "BorrilConnectionLost")
+        client = await self.raw_client(auto_reconnect=False)
         await client.inspect(f"{AGENT}:x")
         await self.restart_daemon()
-        with self.assertRaises((ConnectionError, OSError)):
+        with self.assertRaises(lost):
             await client.inspect(f"{AGENT}:x")
-        await client.connect()
-        self.assertFalse((await client.inspect(f"{AGENT}:x"))["found"])
 
     @unittest.expectedFailure
     async def test_g08_idle_client_connection_reconnects_itself(self) -> None:
@@ -671,21 +817,7 @@ class TestRestart(GatewayCase):
 class TestOverload(GatewayCase):
     script = ["ok"] * 1200
 
-    async def test_g10_overload_is_a_generic_internal_error(self) -> None:
-        """G-10: a full request queue answers -32603 like any internal failure."""
-        client = await self.raw_client()
-        results = await asyncio.gather(
-            *[client.dispatch(f"{AGENT}:o{i}", "chat", "hi") for i in range(400)],
-            return_exceptions=True,
-        )
-        errors = [r for r in results if isinstance(r, BaseException)]
-        self.assertGreater(len(errors), 0)
-        for err in errors:
-            self.assertIsInstance(err, BorrilRpcError)
-            assert isinstance(err, BorrilRpcError)
-            self.assertEqual((err.code, err.data), (-32603, None))
-            self.assertIn("too many requests waiting", err.message)
-
+    async def test_gateway_reports_overload(self) -> None:
         sends = await asyncio.gather(
             *[self.gateway.send(Principal(f"p{i}"), "hi", f"k{i}") for i in range(400)],
             return_exceptions=True,
@@ -707,9 +839,28 @@ class TestOverload(GatewayCase):
             *[client.dispatch(f"{AGENT}:o{i}", "chat", "hi") for i in range(400)],
             return_exceptions=True,
         )
-        errors = [r for r in results if isinstance(r, BorrilRpcError)]
+        errors = [r for r in results if isinstance(r, BaseException)]
         self.assertTrue(errors)
-        self.assertNotEqual(errors[0].code, -32603)
+        for err in errors:
+            assert isinstance(err, BorrilRpcError)
+            self.assertEqual(err.code, OVERLOADED_CODE)
+            self.assertGreater((err.data or {}).get("retry_after_ms", 0), 0)
+
+
+@unittest.skipUnless(BORRILD_BIN.is_file(), "build borrild: cargo build --bin borrild")
+class TestConfiguredOverload(unittest.IsolatedAsyncioTestCase):
+    @unittest.expectedFailure
+    async def test_g10_the_in_flight_limit_is_configurable(self) -> None:
+        """G-10: the daemon's per-connection limit comes from its flag."""
+        daemon = Daemon("--max-inflight-requests", "2")
+        self.addCleanup(daemon.cleanup)
+        self.addAsyncCleanup(daemon.stop)
+        await daemon.start()
+        client = BorrilClient(socket=str(daemon.sock), role="client")
+        await client.connect()
+        self.addAsyncCleanup(client.close)
+        stats = await client.daemon_stats()
+        self.assertEqual(stats["max_inflight_requests"], 2)
 
 
 class TestFanout(GatewayCase):
@@ -743,39 +894,55 @@ class TestFanout(GatewayCase):
             await asyncio.gather(task, return_exceptions=True)
         return seen
 
-    async def test_g16_dispatch_streams_its_turn_to_every_subscriber_again(
+    @unittest.expectedFailure
+    async def test_g16_a_default_dispatch_reaches_each_subscriber_once(
         self,
     ) -> None:
-        """G-16: a default dispatch fans its turn out untargeted, so a subscriber
-        on the same connection gets each live event twice."""
+        """G-16/G-11: a dispatch without a stream does not fan its turn out
+        again, so a subscriber sees each event once, in seq order."""
         client = await self.raw_client()
         inst = f"{AGENT}:fan"
         await client.wait_turn(inst, await client.dispatch(inst, "chat", "a"))
         seen = await self.collect(
             client, inst, 0, lambda: client.dispatch(inst, "chat", "b")
         )
-        completed = [s for s in seen if s[0] == "turn.completed"]
-        self.assertEqual(sorted(s[2] for s in completed), [False, True])
-        started = [s for s in seen if s[0] == "turn.started"]
-        self.assertEqual(len(started), 2)
+        self.assertEqual([s[0] for s in seen].count("turn.started"), 1)
+        self.assertEqual([s[0] for s in seen].count("turn.completed"), 2)
+        self.assertTrue(all(s[2] for s in seen))
 
-    async def test_g17_live_events_carry_a_durable_looking_seq(self) -> None:
-        """G-17: a live event's event_seq repeats a stored event's seq."""
+    @unittest.expectedFailure
+    async def test_g17_live_events_are_marked_not_durable(self) -> None:
+        """G-17: only stored events carry an event_seq, and every event says
+        whether it is durable."""
         client = await self.raw_client()
         inst = f"{AGENT}:seq"
         for text in ("a", "b"):
             await client.wait_turn(inst, await client.dispatch(inst, "chat", text))
-        seen = await self.collect(
-            client,
-            inst,
-            1,
-            lambda: client.dispatch(inst, "chat", "c", stream_id="unrouted"),
-        )
-        started = [s for s in seen if s[0] == "turn.started"]
-        self.assertEqual(started, [("turn.started", 2, True)])
+        events: list[Any] = []
+        stream = client.subscribe_stream(inst, after_seq=1, idle_timeout=None)
+
+        async def follow() -> None:
+            async for ev in stream:
+                events.append(ev)
+                if ev.type == "turn.completed" and len(events) > 1:
+                    return
+
+        task = asyncio.ensure_future(follow())
+        await asyncio.sleep(0.3)
+        await client.dispatch(inst, "chat", "c")
+        await asyncio.wait_for(task, 5)
+        for ev in events:
+            durable = ev.data.get("durable")
+            self.assertIn(durable, (True, False))
+            if durable:
+                self.assertIsNotNone(ev.event_seq)
+            else:
+                self.assertIsNone(ev.event_seq)
+        self.assertIn(False, [ev.data.get("durable") for ev in events])
 
 
 class TestRoles(GatewayCase):
+    @unittest.expectedFailure
     async def test_what_a_client_and_an_observer_may_call(self) -> None:
         inst = f"{AGENT}:roles"
         client = await self.raw_client("client")
@@ -811,14 +978,56 @@ class TestRoles(GatewayCase):
                 "list": {"client": "ok", "observer": "ok"},
                 "history": {"client": "ok", "observer": "ok"},
                 "events_since": {"client": "ok", "observer": "ok"},
-                "steer": {"client": "ok", "observer": -32002},
-                "cancel": {"client": "ok", "observer": -32002},
-                "dispatch": {"client": "ok", "observer": -32002},
-                "instance_delete": {"client": -32002, "observer": -32002},
+                "steer": {"client": "ok", "observer": ROLE_FORBIDDEN_CODE},
+                "cancel": {"client": "ok", "observer": ROLE_FORBIDDEN_CODE},
+                "dispatch": {"client": "ok", "observer": ROLE_FORBIDDEN_CODE},
+                "instance_delete": {
+                    "client": ROLE_FORBIDDEN_CODE,
+                    "observer": ROLE_FORBIDDEN_CODE,
+                },
                 "daemon_stats": {"client": "ok", "observer": "ok"},
             },
         )
         self.assertTrue((await client.inspect(inst))["found"])
+
+
+class TestSdkSurface(GatewayCase):
+    @unittest.expectedFailure
+    async def test_g13_inspect_returns_a_typed_result(self) -> None:
+        """G-13: inspect returns InstanceInspection, not a dict."""
+        from borril import InstanceInspection
+
+        client = await self.raw_client()
+        await client.wait_turn(
+            f"{AGENT}:t", await client.dispatch(f"{AGENT}:t", "chat", "hi")
+        )
+        self.assertIsInstance(await client.inspect(f"{AGENT}:t"), InstanceInspection)
+
+    @unittest.expectedFailure
+    async def test_g14_connect_uds_takes_a_label_and_a_reconnect_budget(
+        self,
+    ) -> None:
+        """G-14: the documented factory builds a labelled client connection."""
+        client = BorrilClient.connect_uds(  # type: ignore[call-arg]
+            self.daemon.sock,
+            role="client",
+            label="gateway",
+            max_reconnect_attempts=50,
+            reconnect_timeout=30.0,
+        )
+        await client.connect()
+        self.addAsyncCleanup(client.close)
+
+    @unittest.expectedFailure
+    async def test_colon_agent_names_are_refused(self) -> None:
+        """Colon ban: an agent name with a colon is refused before it reaches the wire."""
+        with self.assertRaises(ValueError):
+            Agent(
+                name="shop:pro",
+                model="scripted/m",
+                provider=ProviderSpec.scripted("scripted", ["ok"]),
+                socket=self.daemon.sock,
+            )
 
 
 if __name__ == "__main__":

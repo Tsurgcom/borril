@@ -5,7 +5,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: &str = "0.15";
+pub const PROTOCOL_VERSION: &str = "0.16";
 
 pub const MIN_PROTOCOL_VERSION: &str = "0.1";
 
@@ -13,6 +13,30 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// JSON-RPC error code for a command that waits for a person to confirm it.
 pub const CONFIRMATION_REQUIRED: i32 = -32008;
+
+/// JSON-RPC error code for the connection's request queue is full; retry after `data.retry_after_ms`.
+pub const OVERLOADED_CODE: i32 = -32009;
+
+/// JSON-RPC error code for an idempotency key already belongs to a different request; `data.turn_id` names the original turn.
+pub const IDEMPOTENCY_CONFLICT_CODE: i32 = -32010;
+
+/// JSON-RPC error code for an interaction was already answered; `data` names who answered, the decision and the resumed turn.
+pub const ALREADY_ANSWERED_CODE: i32 = -32011;
+
+/// JSON-RPC error code for an interaction is unknown, stale or not pending on this instance.
+pub const INTERACTION_NOT_PENDING_CODE: i32 = -32012;
+
+/// JSON-RPC error code for a method the connection's role may not call.
+pub const ROLE_FORBIDDEN_CODE: i32 = -32013;
+
+/// JSON-RPC error code for a request outside the keys a scoped connection declared at hello.
+pub const OUT_OF_SCOPE_CODE: i32 = -32014;
+
+/// JSON-RPC error code for a cursor past the instance's latest durable event.
+pub const CURSOR_INVALID_CODE: i32 = -32015;
+
+/// JSON-RPC error code for a cursor below the oldest durable event the instance still holds.
+pub const CURSOR_EXPIRED_CODE: i32 = -32016;
 
 const INITIAL_BODY_CAPACITY: usize = 8 * 1024;
 

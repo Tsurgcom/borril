@@ -290,6 +290,14 @@ check_error_code invalid_params RPC_INVALID_PARAMS
 check_error_code internal RPC_INTERNAL_ERROR
 check_error_code daily_spend_limit DAILY_SPEND_LIMIT_CODE
 check_error_code confirmation_required CONFIRMATION_REQUIRED_CODE
+check_error_code - OVERLOADED_CODE
+check_error_code - IDEMPOTENCY_CONFLICT_CODE
+check_error_code - ALREADY_ANSWERED_CODE
+check_error_code - INTERACTION_NOT_PENDING_CODE
+check_error_code - ROLE_FORBIDDEN_CODE
+check_error_code - OUT_OF_SCOPE_CODE
+check_error_code - CURSOR_INVALID_CODE
+check_error_code - CURSOR_EXPIRED_CODE
 
 [ "$failed" = 0 ] || exit 1
 echo "$cargo_version"
