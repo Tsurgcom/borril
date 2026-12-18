@@ -104,7 +104,7 @@ class TextDelta:
         turn_id: The turn.
         instance_id: The agent instance.
         stream_gen: Stream generation; a reset stream starts a new generation.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     text: str
@@ -123,7 +123,7 @@ class ReasoningDelta:
         turn_id: The turn.
         instance_id: The agent instance.
         stream_gen: Stream generation; a reset stream starts a new generation.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     text: str
@@ -143,7 +143,7 @@ class ToolCall:
         call_id: ID of the call, matching its `ToolResult`.
         turn_id: The turn.
         instance_id: The agent instance.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     name: str
@@ -178,7 +178,7 @@ class ToolResult:
         status: `"ok"` or `"error"`.
         turn_id: The turn.
         instance_id: The agent instance.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
         details: Display data for user interfaces, never sent to the model:
             a detail such as `{"type": "diff", "path": ..., "diff": ...}`, a
             list of them, or any other JSON. See `TOOL_DETAIL_TYPES`. Details
@@ -244,7 +244,7 @@ class ToolArgsDelta:
         stream_gen: The stream generation the piece belongs to.
         turn_id: The turn.
         instance_id: The agent instance.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     name: str
@@ -268,7 +268,7 @@ class ToolProgress:
         data: JSON the tool sent, if any.
         turn_id: The turn.
         instance_id: The agent instance.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     name: str
@@ -297,7 +297,7 @@ class CallUsage:
             `compaction_threshold` and `context_window`, or `None` when unknown.
         turn_id: The turn.
         instance_id: The agent instance.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     provider: str
@@ -326,7 +326,7 @@ class Compaction:
         summary_chars: Length of the new summary, for `"finished"`.
         turn_id: The turn, or `""` outside a turn.
         instance_id: The agent instance.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     phase: str
@@ -371,7 +371,7 @@ class Retrying:
         diagnostics: More detail about the failure, if any.
         turn_id: The turn.
         instance_id: The agent instance.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     attempt: int
@@ -404,7 +404,7 @@ class Suspended:
         cost: Cost of the turn so far.
         turn_id: The turn.
         instance_id: The agent instance.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     interaction_id: str
@@ -441,7 +441,7 @@ class TurnCompleted:
         cost: What the turn cost.
         turn_id: The turn.
         instance_id: The agent instance.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
         budget_exhausted: Whether the turn ran out of its spending limit, so
             Borril ended it with a short closing message instead of the
             model's answer. The user can continue in the next message.
@@ -473,7 +473,7 @@ class TurnFailed:
         resume_from_seq: History sequence to resume from, when retry is possible.
         turn_id: The turn.
         instance_id: The agent instance.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     code: str
@@ -496,7 +496,7 @@ class Gap:
     Attributes:
         kind: Reason for the gap, as reported by the daemon.
         skipped: Number of events that were skipped.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
         turn_id: The turn, if the gap belongs to one.
         instance_id: The agent instance.
     """
@@ -517,7 +517,7 @@ class RawEvent:
         data: Wire event payload.
         turn_id: The turn.
         instance_id: The agent instance.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     type: str
@@ -557,7 +557,7 @@ class TurnReply:
         cost: What the turn cost.
         turn_id: The turn.
         instance_id: The agent instance.
-        event_seq: Position in the instance's event stream.
+        event_seq: Position in the instance's event log; 0 for a live event.
         budget_exhausted: Whether the turn ran out of its spending limit and
             ended with Borril's closing message.
     """

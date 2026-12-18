@@ -130,6 +130,10 @@ rules = []
 # Run the coding plugin's bash in bubblewrap with the project writable (--coding-sandbox).
 # coding_sandbox = false
 
+# Requests one connection may run at once; as many again may queue, and beyond that a
+# request is refused as overloaded (--max-inflight-requests).
+# max_inflight_requests = 64
+
 # Extra catalog files, relative to this file. --models files are layered over these, so a
 # flag's model definition wins over one from these files.
 # models = []

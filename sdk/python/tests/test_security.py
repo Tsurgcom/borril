@@ -33,21 +33,6 @@ class TestTerminalSpoofing(unittest.TestCase):
         )
         self.assertIn("sk-live-7f3a9c1e5b2d", describe_suspension(event))
 
-    def test_a_legacy_tainted_approval_shows_the_whole_call(self) -> None:
-        event = Suspended(
-            interaction_id="approve_g1",
-            kind="tainted_tool_approval",
-            prompt="Approve tool 'http_get'?",
-            payload={
-                "call_id": "g1",
-                "tool_name": "http_get",
-                "args": {"url": HIDDEN_URL},
-            },
-        )
-        described = describe_suspension(event)
-        self.assertTrue(described.startswith("Allow http_get("))
-        self.assertIn("sk-live-7f3a9c1e5b2d", described)
-
 
 if __name__ == "__main__":
     unittest.main()

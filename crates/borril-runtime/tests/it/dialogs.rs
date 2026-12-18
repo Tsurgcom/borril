@@ -225,7 +225,7 @@ async fn a_pending_question_survives_a_restart_and_the_first_answer_wins() {
             "right terminal",
         )
         .await;
-    assert!(matches!(second, Err(RuntimeError::InvalidResume { .. })));
+    assert!(matches!(second, Err(RuntimeError::AlreadyAnswered(_))));
     drop(first);
     loop {
         if let AgentEvent::InteractionAnswered {

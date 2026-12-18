@@ -152,6 +152,14 @@ impl EventBus {
         self
     }
 
+    fn last_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire).saturating_sub(1)
+    }
+
+    fn delivered_seq(&self) -> u64 {
+        self.relay.as_deref().unwrap_or(self).last_seq()
+    }
+
     fn live_relay(&self) -> Option<&EventBus> {
         self.relay.as_deref().filter(|relay| relay.has_receivers())
     }
@@ -547,7 +555,7 @@ pub enum ActorCommand {
     },
     Steer {
         steer: SteerMessage,
-        by: Option<String>,
+        origin: crate::events::Origin,
         reply: SteerReply,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
@@ -569,6 +577,7 @@ pub enum ActorCommand {
     Resume {
         interaction_id: String,
         decision: ResumeDecision,
+        answerer: borril_kernel::Answerer,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
     Cancel {
@@ -640,6 +649,7 @@ pub struct ResidentEntry {
     pub residency_gate: Arc<RwLock<()>>,
     pub events: EventBus,
     pub live_turn: Arc<StdMutex<Option<LiveTurnStatus>>>,
+    pub(crate) live_text: LiveTextSlot,
     pub(crate) context_usage: ContextUsageSlot,
     pub(crate) template: Arc<TemplateSpec>,
     pub(crate) timezone: Arc<StdMutex<Option<String>>>,
@@ -651,6 +661,8 @@ pub struct ResidentEntry {
 
 pub(crate) type ContextUsageSlot = Arc<StdMutex<Option<borril_kernel::state::ContextUsage>>>;
 
+pub(crate) type LiveTextSlot = Arc<StdMutex<Option<(String, Arc<StdMutex<String>>)>>>;
+
 impl ResidentEntry {
     pub(crate) fn fill_inspection(&self, info: &mut crate::store::InstanceInspection) {
         info.resident = true;
@@ -659,6 +671,18 @@ impl ResidentEntry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        if let Some(turn) = info.active_turn.as_mut()
+            && let Some((turn_id, text)) = self
+                .live_text
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            && *turn_id == turn.turn_id
+        {
+            let shown = text.lock().unwrap_or_else(|e| e.into_inner());
+            turn.text = shown.clone();
+            turn.text_stream_seq = self.events.delivered_seq();
+        }
         info.context = *self.context_usage.lock().unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -678,6 +702,7 @@ pub struct ActorHandles {
     pub residents: Arc<RwLock<HashMap<String, ResidentEntry>>>,
     pub events: EventBus,
     pub live_turn: Arc<StdMutex<Option<LiveTurnStatus>>>,
+    pub(crate) live_text: LiveTextSlot,
     pub(crate) context_usage: ContextUsageSlot,
     pub lease_ms: u64,
     pub boot_id: String,
@@ -1435,7 +1460,10 @@ impl<'a> ActorDriver<'a> {
                 false
             }
             ActorCommand::Steer {
-                steer, by, reply, ..
+                steer,
+                origin,
+                reply,
+                ..
             } => {
                 if let Some(stream_task) = self.exec.active_stream.as_ref()
                     && stream_task.output_emitted.load(Ordering::Acquire)
@@ -1487,7 +1515,7 @@ impl<'a> ActorDriver<'a> {
                         turn_id,
                         text: self.handles.hygiene.mask_str(&steer.content),
                         attachments: Vec::new(),
-                        source: MessageSource::Host { by },
+                        source: MessageSource::of(&origin),
                         steer: true,
                     });
                 let effects = if applied || !state.accepts_steer() {
@@ -1698,6 +1726,7 @@ impl<'a> ActorDriver<'a> {
             ActorCommand::Resume {
                 interaction_id,
                 decision,
+                answerer,
                 ..
             } => {
                 self.exec.cancel_background_review();
@@ -1721,6 +1750,7 @@ impl<'a> ActorDriver<'a> {
                         interaction_id,
                         decision,
                         now_ms: now_epoch_ms(),
+                        answerer,
                     },
                 );
                 sync_live_turn(state, &self.handles.live_turn, self.exec.turn_started_ms);
@@ -2220,6 +2250,7 @@ impl<'a> ActorDriver<'a> {
                 let (dynamic_tools, policies) = step_tools(state, self.handles, self.exec).await;
                 let cfg = self.handles.config_snapshot();
 
+                let live_turn_id = turn_id.clone();
                 let handle = spawn_model_stream_task(ModelStreamParams {
                     request_id,
                     turn_id: turn_id.clone(),
@@ -2264,6 +2295,12 @@ impl<'a> ActorDriver<'a> {
                     prefix_gate: None,
                     cancel: stream_cancel.clone(),
                 });
+                *self
+                    .handles
+                    .live_text
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some((live_turn_id, visible_text.clone()));
                 self.exec.active_stream = Some(ActiveStreamTask {
                     request_id,
                     cancel: stream_cancel,
@@ -2620,36 +2657,43 @@ impl<'a> ActorDriver<'a> {
                     }
                 }
             }
-            Effect::ClearSuspension { fence } => {
+            Effect::ClearSuspension { fence, answered } => {
+                let answered: Vec<HostEvent> = answered.into_iter().collect();
                 let res = retry_store_op(|| {
-                    self.handles
-                        .store
-                        .clear_suspension_fenced(&state.id, fence, now_epoch_ms())
+                    self.handles.store.clear_suspension_fenced(
+                        &state.id,
+                        fence,
+                        &answered,
+                        now_epoch_ms(),
+                    )
                 })
                 .await;
-                if let Err(err) = res {
-                    match err {
-                        StoreError::FenceLost {
-                            expected, observed, ..
-                        } => {
-                            effects.truncate(idx);
-                            effects.extend(borril_kernel::step(
+                match res {
+                    Ok(()) => {
+                        for event in answered {
+                            self.handles.events.emit_host(event);
+                        }
+                    }
+                    Err(StoreError::FenceLost {
+                        expected, observed, ..
+                    }) => {
+                        effects.truncate(idx);
+                        effects.extend(borril_kernel::step(
+                            state,
+                            KernelEvent::FenceLost { expected, observed },
+                        ));
+                    }
+                    Err(other) => {
+                        return EffectStep::Return(
+                            fail_turn_on_store_error(
                                 state,
-                                KernelEvent::FenceLost { expected, observed },
-                            ));
-                        }
-                        other => {
-                            return EffectStep::Return(
-                                fail_turn_on_store_error(
-                                    state,
-                                    self.handles,
-                                    self.exec,
-                                    self.cleanup,
-                                    &other,
-                                )
-                                .await,
-                            );
-                        }
+                                self.handles,
+                                self.exec,
+                                self.cleanup,
+                                &other,
+                            )
+                            .await,
+                        );
                     }
                 }
             }
@@ -4371,6 +4415,18 @@ fn sync_live_turn(
         usage: t.usage,
         started_at_ms: started_at_ms.unwrap_or_else(now_epoch_ms),
         spend: crate::store::TurnSpend::of(&state.tree_budget),
+        tool: match &t.phase {
+            TurnPhase::ExecutingTools { slots, .. } => slots
+                .iter()
+                .find(|slot| slot.is_running())
+                .map(|slot| crate::store::LiveToolCall {
+                    call_id: slot.call_id().to_string(),
+                    name: slot.tool_name().to_string(),
+                }),
+            _ => None,
+        },
+        text: String::new(),
+        text_stream_seq: 0,
     });
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = next;
 }
@@ -4992,10 +5048,8 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                                 .await;
                         }
                         full_visible_text.push_str(&clean);
-                        visible_text
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push_str(&clean);
+                        let mut shown = visible_text.lock().unwrap_or_else(|e| e.into_inner());
+                        shown.push_str(&clean);
                         if matches!(
                             stream_mode,
                             StreamMode::LiveText | StreamMode::LiveWithRollback
@@ -5339,10 +5393,8 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     .await;
             }
             full_visible_text.push_str(&tail);
-            visible_text
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_str(&tail);
+            let mut shown = visible_text.lock().unwrap_or_else(|e| e.into_inner());
+            shown.push_str(&tail);
             if matches!(
                 stream_mode,
                 StreamMode::LiveText | StreamMode::LiveWithRollback
@@ -5762,9 +5814,11 @@ fn user_message_event(envelope: &borril_kernel::Envelope, hygiene: &OutputHygien
             MessageSource::Proactive
         }
         borril_kernel::SenderRef::Host if envelope.provenance.wake => MessageSource::Schedule,
-        borril_kernel::SenderRef::Host => MessageSource::Host {
+        borril_kernel::SenderRef::Host => MessageSource::of(&crate::events::Origin {
             by: envelope.provenance.by.clone(),
-        },
+            principal: envelope.provenance.principal.clone(),
+            client: envelope.provenance.client,
+        }),
     };
     AgentEvent::UserMessage {
         turn_id: envelope.turn_id.clone(),
@@ -6137,7 +6191,21 @@ fn map_provider_error(err: ProviderError) -> ModelError {
 
 #[cfg(test)]
 mod tests {
-    use super::prompt_cache_cold;
+    use super::{EventBus, prompt_cache_cold};
+
+    #[test]
+    fn last_seq_covers_every_delta_already_sent() {
+        let bus = EventBus::new();
+        let mut rx = bus.delta_tx.subscribe();
+        assert_eq!(bus.last_seq(), 0);
+        bus.emit_delta("t".into(), 0, "a".into());
+        let covered = bus.last_seq();
+        bus.emit_delta("t".into(), 0, "b".into());
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        assert!(first.seq <= covered);
+        assert!(second.seq > covered);
+    }
 
     #[test]
     fn prompt_cache_counts_as_cold_shortly_before_its_ttl() {

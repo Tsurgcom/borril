@@ -1,4 +1,4 @@
-use borril_kernel::{Permission, StopReason, TokenUsage};
+use borril_kernel::{Permission, StopReason, TokenUsage, TurnOutcome};
 use borril_providers::{ModelPricing, ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
 use borril_runtime::{BorrilStore, PostgresOptions, PostgresStore};
@@ -183,7 +183,17 @@ fn main() {
         alice.run(big_b.as_str()).await.unwrap();
         let report = alice.compact(None).await.unwrap();
         println!("compaction: {:?}", report.status);
-        let delegated = alice.run("ask the helper").await.unwrap();
+        let asked = alice.run("ask the helper").await.unwrap();
+        let delegated = match &asked.outcome {
+            TurnOutcome::Suspended { interaction, .. } => alice
+                .approve(interaction.interaction_id.clone())
+                .await
+                .unwrap()
+                .collect_result()
+                .await
+                .unwrap(),
+            _ => asked,
+        };
         println!("delegated: {}", delegated.text);
         let schedule = alice
             .schedule_every(Duration::from_secs(3600), "check in")

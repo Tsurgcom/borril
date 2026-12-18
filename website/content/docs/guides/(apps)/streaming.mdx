@@ -277,7 +277,7 @@ Both SDKs cancel the whole tree by default. A tool that is running when the turn
 
 ## Watch a session you didn't start
 
-A turn started by a schedule, a proactive wake or another process doesn't come with a stream in your hands. Subscribe to the session instead: `BorrilClient.subscribe_stream(instance_id, ...)` in Python and `Session::events()` in Rust deliver the same events for every turn of the session. [Events](/docs/concepts/events) and [Attach to a running app](/docs/cli/attach) cover following a session from elsewhere.
+A turn started by a schedule, a proactive wake or another process doesn't come with a stream in your hands. Subscribe to the session instead: `BorrilClient.subscribe_stream(instance_id, ...)` in Python and `Session::events()` in Rust deliver the same events for every turn of the session. Pass `snapshot=True` to `subscribe_stream` when you join mid-turn: the first event, `instance.subscribed`, says which turn is running, which tool it is calling and the text the model has written so far, so the page can draw it before the next event arrives. Each event's `durable` says whether the store keeps it; only stored events carry `event_seq`, the cursor to resume from. [Events](/docs/concepts/events) and [Attach to a running app](/docs/cli/attach) cover following a session from elsewhere.
 
 ## Next steps
 

@@ -40,7 +40,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conn<R, W> {
     async fn hello(&mut self) {
         self.rpc(
             "host.hello",
-            json!({"protocol_version": "0.3", "host_id": "net-gate", "role": "host"}),
+            json!({"protocol_version": "0.15", "host_id": "net-gate", "role": "host"}),
         )
         .await
         .unwrap();

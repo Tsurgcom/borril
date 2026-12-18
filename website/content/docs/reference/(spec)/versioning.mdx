@@ -42,7 +42,7 @@ When a client connects, it sends its range in the `host.hello` handshake. The da
 unsupported protocol_version '1.0'; daemon supports '0.1'..='0.15'
 ```
 
-In practice, keep the SDK and `borrild` on the same release, and upgrade the daemon first when you upgrade a shared one. [Protocol](/docs/reference/protocol) describes the handshake in full.
+The Python SDK accepts only protocol `0.16` and later, so it needs a `borrild` that speaks `0.16`. In practice, keep the SDK and `borrild` on the same release, and upgrade the daemon first when you upgrade a shared one. [Protocol](/docs/reference/protocol) describes the handshake in full.
 
 ## Database upgrades
 

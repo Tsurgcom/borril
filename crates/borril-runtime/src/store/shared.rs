@@ -9,7 +9,7 @@ use crate::store::{Schedule, StoreError, SubagentRecord, SubagentStatus};
 
 pub(crate) use crate::events::host_event_turn_id as event_turn_id;
 
-pub(crate) const SCHEMA_VERSION: i32 = 19;
+pub(crate) const SCHEMA_VERSION: i32 = 20;
 
 pub(crate) const TRACE_MODEL_CALL: &str = "model_call";
 pub(crate) const TRACE_SUBAGENT_MODEL_CALL: &str = "subagent_model_call";

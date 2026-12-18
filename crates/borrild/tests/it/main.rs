@@ -7,6 +7,7 @@ mod logging_e2e;
 mod models_e2e;
 mod plugins_e2e;
 mod proactive_e2e;
+mod protocol_bump;
 mod python_flags;
 mod registry_e2e;
 mod sandbox_flags;

@@ -92,6 +92,7 @@ Agent(
     otel_file: Optional[str | Path] = None,
     client: Optional[BorrilClient] = None,
     rpc_timeout: float = 30.0,
+    reconnect_timeout: float = 30.0,
     stream_idle_timeout: Optional[float] = 120.0,
     host_id: str = 'borril-agent',
     time: Optional[TimeSettings] = None,
@@ -201,6 +202,7 @@ Where conversations are stored and which daemon runs them. `sandbox`, `daemon_ar
 | `otel_file` | `Optional[str \| Path]` | `None` | File the private daemon writes OpenTelemetry spans to. |
 | `host_id` | `str` | `'borril-agent'` | Host name reported to the daemon. |
 | `rpc_timeout` | `float` | `30.0` | Seconds to wait for an ordinary daemon reply. |
+| `reconnect_timeout` | `float` | `30.0` | Seconds to keep reconnecting to `socket` after the daemon goes away, such as during a service restart, before requests raise `BorrilConnectionLost`. |
 | `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may stay silent before the daemon is asked whether the turn is still running or queued. The stream gives up only if it is not. |
 
 ### Time
@@ -374,7 +376,7 @@ Deletes everything stored for this agent, for every user.
 
 This is destructive and cannot be undone. It deletes every session of this agent, whatever its key, with their subagents, history, queued messages, approvals, schedules, vault memories, artifacts, traces and plugin data, as `Session.delete` does for one session. Other agents' sessions are kept. The agent's definition is your code and is not touched: the agent stays registered and usable, and a later message starts a new, empty conversation.
 
-**Returns:** `deleted`, one deletion report for each session that had data stored, ordered by instance id, and `skipped_ambiguous`, instance ids left alone because they may belong to another agent whose name extends this one with a colon.
+**Returns:** `agent` and `deleted`, one deletion report for each session that had data stored, ordered by instance id.
 
 **Raises:**
 
@@ -780,7 +782,7 @@ Reject a plan with `resume(interaction_id, ResumeDecision.reject(...))`. The ses
 ### Session.cancel()
 
 ```python
-async def Session.cancel(*, scope: str = 'tree') -> dict[str, Any]
+async def Session.cancel(*, scope: str = 'tree') -> CancelResult
 ```
 
 Cancels the session's running turn, if any.
@@ -789,7 +791,7 @@ Cancels the session's running turn, if any.
 | --- | --- | --- | --- |
 | `scope` | `str` | `'tree'` | `"tree"` cancels the current turn and the subagents it spawned; `"turn"` cancels only the current turn. |
 
-**Returns:** The daemon's cancel result.
+**Returns:** Whether a turn was cancelled, and which, as a [`CancelResult`](/docs/reference/python/types#cancelresult).
 
 **Raises:**
 
@@ -1020,7 +1022,7 @@ Forks this session's history into a new session key.
 ### Session.history()
 
 ```python
-async def Session.history(*, after_seq: int = 0, limit: int = 100) -> dict[str, Any]
+async def Session.history(*, after_seq: int = 0, limit: int = 100) -> HistoryPage
 ```
 
 Returns the session's stored history entries after a position.
@@ -1032,17 +1034,17 @@ A tool result's entry keeps the details its tool attached for user interfaces in
 | `after_seq` | `int` | `0` | Return entries after this position. |
 | `limit` | `int` | `100` | The most entries to return. |
 
-**Returns:** `{"entries": [...], "latest_seq": int}`.
+**Returns:** A [`HistoryPage`](/docs/reference/python/types#historypage): the entries and the position to read the next page after.
 
 ### Session.inspect()
 
 ```python
-async def Session.inspect() -> dict[str, Any]
+async def Session.inspect() -> InstanceInspection
 ```
 
 Reads the session's state without loading it.
 
-**Returns:** `{"found": bool, "instance": {...}}`. The instance holds `lifecycle`, `active_turn`, `usage_summary` and `last_turn_usage` (tokens in and out, `tokens_cached` and `tokens_cache_write`, `total_cost_usd`), `context` (`tokens`, `compaction_threshold`, `context_window`; `None` while the session is not loaded), `idle_compaction_due_at_ms`, `last_model_call_at_ms` and `prompt_cache_expires_at_ms`.
+**Returns:** An [`InstanceInspection`](/docs/reference/python/types#instanceinspection): whether anything is stored and, in `instance`, the session's `lifecycle`, `active_turn`, `usage_summary` and `last_turn_usage` (tokens in and out, `tokens_cached` and `tokens_cache_write`, `total_cost_usd`), `context` (`tokens`, `compaction_threshold`, `context_window`; `None` while the session is not loaded), `idle_compaction_due_at_ms`, `last_model_call_at_ms` and `prompt_cache_expires_at_ms`.
 
 ### Session.model_status()
 

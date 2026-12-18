@@ -44,7 +44,7 @@ A connection takes one of three roles (`PeerRole` in `borrild/src/server.rs`):
 
 Every request is checked against the connection's role before it is dispatched. A client asking to add a developer rule, or an observer asking to send a message, gets a validation error that names the role.
 
-Each listener also has a ceiling. The daemon's main socket and stdio accept a host. An attach socket accepts at most `client`. A role above the ceiling is refused in the handshake, so a second process can never become a second host for agents whose tools live elsewhere. The `client` role needs protocol 0.13 or later.
+Each listener also has a ceiling. The daemon's main socket and stdio accept a host. An attach socket accepts at most `client`. A role above the ceiling is refused in the handshake, so a second process can never become a second host for agents whose tools live elsewhere.
 
 ## The host bridge
 

@@ -5,14 +5,38 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: &str = "0.15";
+pub const PROTOCOL_VERSION: &str = "0.16";
 
-pub const MIN_PROTOCOL_VERSION: &str = "0.1";
+pub const MIN_PROTOCOL_VERSION: &str = "0.15";
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// JSON-RPC error code for a command that waits for a person to confirm it.
 pub const CONFIRMATION_REQUIRED: i32 = -32008;
+
+/// JSON-RPC error code for the connection's request queue is full; retry after `data.retry_after_ms`.
+pub const OVERLOADED_CODE: i32 = -32009;
+
+/// JSON-RPC error code for an idempotency key already belongs to a different request; `data.turn_id` names the original turn.
+pub const IDEMPOTENCY_CONFLICT_CODE: i32 = -32010;
+
+/// JSON-RPC error code for an interaction was already answered; `data` names who answered, the decision and the resumed turn.
+pub const ALREADY_ANSWERED_CODE: i32 = -32011;
+
+/// JSON-RPC error code for an interaction is unknown, stale or not pending on this instance.
+pub const INTERACTION_NOT_PENDING_CODE: i32 = -32012;
+
+/// JSON-RPC error code for a method the connection's role may not call.
+pub const ROLE_FORBIDDEN_CODE: i32 = -32013;
+
+/// JSON-RPC error code for a request outside the keys a scoped connection declared at hello.
+pub const OUT_OF_SCOPE_CODE: i32 = -32014;
+
+/// JSON-RPC error code for a cursor past the instance's latest durable event.
+pub const CURSOR_INVALID_CODE: i32 = -32015;
+
+/// JSON-RPC error code for a cursor below the oldest durable event the instance still holds.
+pub const CURSOR_EXPIRED_CODE: i32 = -32016;
 
 const INITIAL_BODY_CAPACITY: usize = 8 * 1024;
 
@@ -153,6 +177,42 @@ impl RpcError {
         }
     }
 
+    pub fn with_code(code: i32, msg: impl Into<String>, data: Value) -> Self {
+        Self {
+            code,
+            message: msg.into(),
+            data: Some(data),
+        }
+    }
+
+    /// The connection already has as many requests running and queued as it may.
+    pub fn overloaded(msg: impl Into<String>, data: Value) -> Self {
+        Self {
+            code: OVERLOADED_CODE,
+            message: msg.into(),
+            data: Some(data),
+        }
+    }
+
+    /// The cursor is past the newest event the instance has stored.
+    pub fn cursor_invalid(msg: impl Into<String>, data: Value) -> Self {
+        Self {
+            code: CURSOR_INVALID_CODE,
+            message: msg.into(),
+            data: Some(data),
+        }
+    }
+
+    /// The events after the cursor are gone: erased with an earlier instance of the id, or
+    /// pruned.
+    pub fn cursor_expired(msg: impl Into<String>, data: Value) -> Self {
+        Self {
+            code: CURSOR_EXPIRED_CODE,
+            message: msg.into(),
+            data: Some(data),
+        }
+    }
+
     pub fn timeout(msg: impl Into<String>) -> Self {
         Self {
             code: -32006,
@@ -181,13 +241,36 @@ pub fn parse_protocol_version(v: &str) -> Result<(u32, u32), RpcError> {
     Ok((major, minor))
 }
 
-pub fn version_at_least(version: &str, floor: &str) -> bool {
+/// Returns whether a negotiated `version` is `minimum` or later. A version that does not parse
+/// is treated as older than every minimum.
+pub fn version_at_least(version: &str, minimum: &str) -> bool {
     match (
         parse_protocol_version(version),
-        parse_protocol_version(floor),
+        parse_protocol_version(minimum),
     ) {
-        (Ok(v), Ok(f)) => v >= f,
+        (Ok(have), Ok(need)) => have >= need,
         _ => false,
+    }
+}
+
+pub const MAX_PRINCIPAL_CHARS: usize = 256;
+
+/// Checks a request's `principal` member: absent, or a non-empty string of at most 256
+/// characters with no control characters.
+pub fn parse_principal(principal: Option<Value>) -> Result<Option<String>, RpcError> {
+    match principal {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(p))
+            if !p.is_empty()
+                && p.chars().count() <= MAX_PRINCIPAL_CHARS
+                && !p.chars().any(char::is_control) =>
+        {
+            Ok(Some(p))
+        }
+        Some(_) => Err(RpcError::invalid_params(format!(
+            "'principal' must be a non-empty string of at most {MAX_PRINCIPAL_CHARS} characters \
+             with no control characters"
+        ))),
     }
 }
 
@@ -253,6 +336,8 @@ pub struct RpcMessage {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Value>,
 }
 
 fn default_jsonrpc() -> String {
@@ -315,6 +400,7 @@ impl WireFrame {
                 params: Some(params),
                 result: None,
                 error: None,
+                principal: None,
             },
             Self::Response { id, result } => match result {
                 Ok(val) => RpcMessage {
@@ -324,6 +410,7 @@ impl WireFrame {
                     params: None,
                     result: Some(val),
                     error: None,
+                    principal: None,
                 },
                 Err(err) => RpcMessage {
                     jsonrpc: "2.0".into(),
@@ -332,6 +419,7 @@ impl WireFrame {
                     params: None,
                     result: None,
                     error: Some(err),
+                    principal: None,
                 },
             },
             Self::Notification { method, params } => RpcMessage {
@@ -341,6 +429,7 @@ impl WireFrame {
                 params: Some(params),
                 result: None,
                 error: None,
+                principal: None,
             },
         }
     }
@@ -393,6 +482,13 @@ pub async fn read_frame_with_timeout<R: AsyncRead + Unpin>(
     reader: &mut R,
     body_timeout: Option<Duration>,
 ) -> Result<WireFrame, WireError> {
+    WireFrame::from_rpc_message(read_message_with_timeout(reader, body_timeout).await?)
+}
+
+pub async fn read_message_with_timeout<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    body_timeout: Option<Duration>,
+) -> Result<RpcMessage, WireError> {
     let mut len_buf = [0u8; 4];
 
     let first = reader.read(&mut len_buf[..1]).await?;
@@ -436,8 +532,7 @@ pub async fn read_frame_with_timeout<R: AsyncRead + Unpin>(
         None => read_rest.await?,
     };
 
-    let msg: RpcMessage = serde_json::from_slice(&body)?;
-    WireFrame::from_rpc_message(msg)
+    Ok(serde_json::from_slice(&body)?)
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(
@@ -603,19 +698,20 @@ mod tests {
     #[test]
     fn protocol_version_negotiation_handles_compatible_minors() {
         assert_eq!(
-            negotiate_protocol_version("0.1", None, None).unwrap(),
-            "0.1"
+            negotiate_protocol_version("0.15", None, None).unwrap(),
+            "0.15"
         );
         assert_eq!(
-            negotiate_protocol_version("0.2", None, None).unwrap(),
-            "0.2"
+            negotiate_protocol_version("0.16", None, None).unwrap(),
+            "0.16"
         );
         assert_eq!(
-            negotiate_protocol_version("0.2", Some("0.1"), Some("0.5")).unwrap(),
-            "0.5"
+            negotiate_protocol_version("0.15", Some("0.1"), Some("0.20")).unwrap(),
+            "0.16"
         );
+        assert!(negotiate_protocol_version("0.14", None, None).is_err());
         assert!(negotiate_protocol_version("1.0", None, None).is_err());
-        assert!(negotiate_protocol_version("0.16", None, None).is_err());
+        assert!(negotiate_protocol_version("0.17", None, None).is_err());
         assert!(negotiate_protocol_version("bad", None, None).is_err());
     }
 

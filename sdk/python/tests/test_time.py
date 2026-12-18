@@ -135,7 +135,7 @@ class TestTimeThroughDaemon(unittest.IsolatedAsyncioTestCase):
                 history = await session.history()
                 inputs = [
                     e["kind"]["UserInput"]["payload"]
-                    for e in history["entries"]
+                    for e in history.entries
                     if "UserInput" in e["kind"]
                 ]
                 self.assertEqual(inputs, [{"message": "Hi"}, {"message": "Again"}])

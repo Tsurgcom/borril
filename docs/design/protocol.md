@@ -14,11 +14,21 @@ A coding agent keeps one conversation per user per project, in a database under 
 
 ## One protocol, thin SDKs
 
-**Decision.** Non-Rust hosts talk to `borrild` over length-prefixed JSON-RPC on stdio or a private Unix socket. SDKs are thin clients with no runtime dependencies.
+**Decision.** Non-Rust hosts talk to `borrild` over length-prefixed JSON-RPC on stdio or a private Unix socket. SDKs are thin clients with no runtime dependencies. They still return typed results, not the reply's raw dictionary, for the replies a backend reads field by field: inspection, stored events, history, resume, cancel and watched events. Where a reply has more fields than the type names, the type keeps the reply in `raw`.
 
-**Why.** The runtime is written once in Rust. Re-implementing it per language would multiply bugs, while a single protocol keeps the behaviour identical everywhere. Stdio and owner-only sockets need no ports and no authentication: the host is the only peer that defines agents, and the clients that attach share its user, checked by the socket's permissions and the peer's uid. A daemon that runs as a system user may let another uid onto its main socket with `--allow-uid`; an SDK then names that daemon's uid explicitly as the one it trusts, so trusting another user is a choice on both sides and never a default. Attach sockets accept only their own user.
+**Why.** The runtime is written once in Rust. Re-implementing it per language would multiply bugs, while a single protocol keeps the behaviour identical everywhere. Stdio and owner-only sockets need no ports and no authentication: the host is the only peer that defines agents, and the clients that attach share its user, checked by the socket's permissions and the peer's uid. A daemon that runs as a system user may let another uid onto its main socket with `--allow-uid`; an SDK then names that daemon's uid explicitly as the one it trusts, so trusting another user is a choice on both sides and never a default. Attach sockets accept only their own user. Typed results let a type checker catch a misspelt field that a dictionary would turn into a `KeyError` in production, and they let streams be closed without a cast; keeping `raw` means a field the daemon adds is readable before the SDK names it.
 
-**Code.** [crates/borrild/src/wire.rs](../../crates/borrild/src/wire.rs), [crates/borrild/src/methods.rs](../../crates/borrild/src/methods.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [sdk/python/borril/wire.py](../../sdk/python/borril/wire.py)
+**Code.** [crates/borrild/src/wire.rs](../../crates/borrild/src/wire.rs), [crates/borrild/src/methods.rs](../../crates/borrild/src/methods.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [sdk/python/borril/wire.py](../../sdk/python/borril/wire.py), [sdk/python/borril/types.py](../../sdk/python/borril/types.py)
+
+## Old protocol versions are dropped, not emulated
+
+**Decision.** The daemon keeps a minimum protocol version and refuses a hello below it with the ordinary version error. When the minimum rises, the code that served the older versions is deleted: their methods, their notification floors and their reinterpretation of request fields.
+
+**Why.** Borril is not yet in production use, and every compatibility branch is a second behaviour the tests have to cover and a reader has to keep in mind. A client that is refused learns exactly why from the error, which names the supported range; a client that is silently served a legacy shape learns nothing.
+
+**Consequences.** Raising the minimum breaks hosts built against older SDKs; they upgrade. Features of the versions between the minimum and the current one stay negotiated per connection.
+
+**Code.** [crates/borrild/src/wire.rs](../../crates/borrild/src/wire.rs), [sdk/python/borril/wire.py](../../sdk/python/borril/wire.py)
 
 ## SDKs share defaults, except the default port name
 
@@ -32,8 +42,64 @@ A coding agent keeps one conversation per user per project, in a database under 
 
 ## Live events are ephemeral; outcomes replay
 
-**Decision.** Tool progress, argument pieces, per-call usage and context, compaction start, end and failure, and provider retries reach wire clients as notifications as well as in-process subscribers. Only turn endings, suspensions, undo and redo, and failed proactive checks are stored in the event log, so only they replay after a reconnect or through `events_since`. Argument pieces and progress may be dropped under back-pressure, with a gap notice for argument pieces; usage, retries and compaction are never dropped. The new notifications go only to clients that negotiate the protocol version that introduced them, so older clients see nothing new.
+**Decision.** Tool progress, argument pieces, per-call usage and context, compaction start, end and failure, and provider retries reach wire clients as notifications as well as in-process subscribers. Only turn endings, suspensions, answers to suspensions, undo and redo, and failed proactive checks are stored in the event log, so only they replay after a reconnect or through `events_since`. Argument pieces and progress may be dropped under back-pressure, with a gap notice for argument pieces; usage, retries and compaction are never dropped. The new notifications go only to clients that negotiate the protocol version that introduced them, so older clients see nothing new.
 
 **Why.** Storing every progress tick and usage figure would multiply writes per step for data that is stale a moment later; a reconnecting client gets the current state instead from inspection, which reports context use, and from the turn ending, which reports the turn's usage and cost. Usage is computed with the model that served the call, so a fallback call is priced correctly. Gating on the protocol version keeps an older SDK from surfacing unknown events to its users. A wire host tool's heartbeat text becomes tool progress like an in-process tool's, so a client sees the same live line wherever the tool runs. Progress goes through the same secret redaction as results, since it is often raw command output.
 
 **Code.** [crates/borrild/src/agent_wire.rs](../../crates/borrild/src/agent_wire.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borril-runtime/src/events.rs](../../crates/borril-runtime/src/events.rs)
+
+## Each request names the person it acts for
+
+**Decision.** A request may carry a top-level `principal` beside `method` and `params`: the end user a backend acts for. The daemon trusts it on host and client connections and records it with each message the request sends and each answer it gives, in the stored `interaction.answered` event and in history, beside the connection's `label`. A message from a client connection is sourced as a client, not the host. The first answer to an interaction wins; a later one is refused with the winning answer, and a retry that carries the winner's idempotency key and the same decision gets the winner's turn back instead, however long ago it won. The same key with a different decision is refused with `IDEMPOTENCY_CONFLICT_CODE`, `idempotency_key` and `turn_id`, as a dispatch is. The winning answer is stored before the resumed turn runs and reaches subscribers at once as a durable `interaction.answered` event, so they learn who answered without waiting for the turn to end.
+
+**Why.** One backend connection serves many users, so the connection label names the backend, never who approved a payment. A per-request member is read once by the dispatcher, so no method can forget it, and it needs no change to any method's params. Trusting it is no weaker than trusting the connection: the socket is already limited to trusted uids, and a backend that could lie about the principal could act as any user anyway. Storing the answer as a durable event lets an auditor read who answered after the backend restarts, which a record in the backend's memory could not.
+
+**Consequences.** The daemon cannot verify a principal; it is only as honest as the backend that sends it. A `0.15` connection keeps the old error codes and reply shapes: its events carry no principal, a client's message is sourced as the host, and it sees no `interaction.answered` event, live or stored, since an older client could not parse one. The hidden events still take seqs, so the `event_seq` values a `0.15` connection sees may skip numbers.
+
+**Code.** [crates/borrild/src/wire.rs](../../crates/borrild/src/wire.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borrild/src/agent_wire.rs](../../crates/borrild/src/agent_wire.rs), [crates/borril-runtime/src/actor.rs](../../crates/borril-runtime/src/actor.rs), [crates/borril-kernel/src/step.rs](../../crates/borril-kernel/src/step.rs), [crates/borril-runtime/src/runtime.rs](../../crates/borril-runtime/src/runtime.rs), [sdk/python/borril/client.py](../../sdk/python/borril/client.py)
+
+## A connection may be scoped to keys
+
+**Decision.** A connection may ask at hello to reach only some session keys, by a list or a prefix. The dispatcher checks every request once against the session it names, before running it, using a scope column in the method table; a subagent counts as its root session, an artifact as the session that owns it, and `instance.list` is filtered instead of refused. An unscoped connection keeps access to every key, and the docs say so plainly. A daemon below `0.16` refuses a scope, and the SDK refuses to connect when its scope is not echoed.
+
+Each method's table entry names the exact params its handler builds its session from, and the check builds the id with the handler's own parser; any other session-naming param a request carries is checked too, and on every connection an `instance_id` that disagrees with a `template_id` or `key` beside it is refused. A connection takes one hello, so its scope can't be dropped later. Only clients and observers are scoped: a host serves every session's tool calls and its registry writes are global, so a scoped host would protect nothing.
+
+**Why.** A gateway that hashes user ids into keys keeps users apart only as long as every code path derives the key correctly; one bug reads another user's session. A scope makes the daemon refuse what the backend should never ask for, so a bug fails loudly. Checking once in the dispatcher, from a table every method must fill, means a new method cannot skip the check. Silently ignoring a scope would be worse than refusing it, since the client would believe it was protected. A check that reads different params from the handler, or a second hello, would let a request name one session and act on another, so both are closed by construction.
+
+**Consequences.** A scope bounds the backend, not each end user: the backend still derives each user's key. A key prefix is a raw string prefix, so a gateway ends it with a separator such as `u-`. Methods that act on no session, such as health and stats, are neutral; methods that act on a whole template or the registry are refused on a scoped connection.
+
+**Code.** [crates/borrild/src/methods.rs](../../crates/borrild/src/methods.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borril-runtime/src/store/mod.rs](../../crates/borril-runtime/src/store/mod.rs), [sdk/python/borril/client.py](../../sdk/python/borril/client.py)
+
+## A turn's events go where the request says, and say whether they are stored
+
+**Decision.** `instance.dispatch`, `instance.resume`, `instance.edit`, `instance.steer` and `command.invoke` take `deliver`, `"caller"` or `"none"`. From protocol 0.16 the default is `"caller"` when the request names a `stream_id` and `"none"` otherwise, so a dispatch that names no stream sends its turn's events nowhere; whoever wants them subscribes. `"caller"` sends them to the requesting connection, tagged with the `stream_id` when there is one. Steers and commands start no turn of their own, so for them `deliver` only names where events would go. Every event notification sent to a 0.16 connection carries `durable`, and only durable ones carry `event_seq`: a live event, such as a delta, a tool start or a gap notice, has `stream_seq` and no `event_seq`. A 0.15 connection keeps the broadcast copy and the old `event_seq` on every event.
+
+**Why.** A dispatch without a stream used to send an untagged copy of its turn to the connection, which a client multiplexing many subscriptions over one connection then fanned out to every one of them, so a subscriber saw each event twice and out of order, and a web gateway had to hold events back and deduplicate them by seq. A live event carried the seq of the last durable one, which looks like a resumable cursor but names an event that is not the live one; a client that resumed from it could not tell. Making both explicit lets a subscriber trust that it sees each stored event once, in seq order, and that any `event_seq` it holds is a cursor.
+
+**Consequences.** A client that dispatched without a stream and relied on the broadcast copy subscribes, passes a `stream_id`, or passes `deliver: "caller"`. The Python SDK sends `stream_id` and `deliver: "caller"` for its own turn streams.
+
+**Code.** [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borrild/src/bridge.rs](../../crates/borrild/src/bridge.rs), [sdk/python/borril/client.py](../../sdk/python/borril/client.py)
+
+## Overload is its own retryable error, and the limit is the operator's
+
+**Decision.** When a connection already has its limit of requests running and as many again queued, a 0.16 connection gets `OVERLOADED_CODE` with `retry_after_ms`, `max_inflight` and `max_queued`; a 0.15 one keeps the internal error. `borrild --max-inflight-requests N`, or `max_inflight_requests` in the config file's `[daemon]` table, sets the limit, and the hello reply and `daemon.stats` report it.
+
+**Why.** A burst from a busy gateway is normal load, not a fault, and a client can only back off correctly if it can tell the two apart without matching message text. The right limit depends on how many users share one connection, which only the operator knows.
+
+**Code.** [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borrild/src/launch.rs](../../crates/borrild/src/launch.rs)
+
+## Two live layers for two audiences, and stored events speak the notification vocabulary
+
+**Decision.** The daemon keeps two live event layers on purpose. The `turn.*`, `tool.*` and `stream.*` notifications are the coarse lifecycle a host or a web backend follows by subscription and resumes by cursor. `agent.event`, what `watch` yields, is the rich `AgentEvent` stream for terminals, live only. From protocol 0.16, records from `instance.events_since` use the first vocabulary: `{type, event_seq, turn_id, durable: true, created_at_ms, data}`, where `type` is the notification's name and `data` its fields less the envelope. One JSON Schema, [durable-event.schema.json](../../crates/borrild/schema/durable-event.schema.json), describes the stored set. The `instance.subscribe` reply carries `active_turn`, `{turn_id, state, tool, text}` or `null`, so a subscriber that arrives mid-turn learns what is running without waiting for the next event. A 0.15 connection keeps the stored `HostEvent` records.
+
+**Why.** The old record was the Rust type's own serde form, so a client parsed one shape from the store and another from the stream for the same event, and enum tags leaked into web APIs. A terminal needs message starts, reasoning and per-call usage that a backend does not want to store or replay, and a backend needs a cursor-resumable stream that a terminal does not, so merging the layers would burden both. The snapshot closes the gap between subscribing and the first live event, which for a long tool call can be minutes.
+
+**Code.** [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borril-runtime/src/actor.rs](../../crates/borril-runtime/src/actor.rs), [crates/borril-cli/src/link.rs](../../crates/borril-cli/src/link.rs), [sdk/python/borril/client.py](../../sdk/python/borril/client.py)
+
+## A cursor that cannot be served is refused, never echoed
+
+**Decision.** `instance.events_since` and `instance.subscribe` keep `after_seq`. From protocol 0.16 their replies report `latest_seq`, the newest stored seq whatever cursor was asked for, and `oldest_seq`, the oldest seq still stored, or `latest_seq + 1` when none is. The daemon checks a cursor before it reads: a non-zero `after_seq` below `first_event_seq - 1`, from an erased earlier instance of the id, or below `oldest_seq - 1`, pruned, is refused as expired; only then is one past `latest_seq` refused as invalid. Both errors carry `after_seq`, `latest_seq` and `oldest_seq`. A 0.15 connection keeps the echoed cursor and no checks.
+
+**Why.** Echoing a cursor from the future back as `latest_seq` let a client that confused two sessions, or kept a cursor across an erasure, wait forever for events that would never come, or skip the ones that did. Seqs per instance id never go backwards ([stores](stores.md)), so a cursor from an erased session is always below the new session's first seq and is detected without a tombstone or an epoch field; checking expiry first means a recreated session with no events yet reports such a cursor as expired rather than invalid, whatever other sessions wrote meanwhile. An expired cursor means resync from history; an invalid one means the client restarts from `oldest_seq - 1`, or `0`.
+
+**Code.** [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borrild/src/wire.rs](../../crates/borrild/src/wire.rs)

@@ -523,6 +523,7 @@ fn a_host_resume_cannot_answer_for_the_judge() {
             interaction_id: judged.interaction_id.clone(),
             decision: ResumeDecision::Approve,
             now_ms: 2_000,
+            answerer: Default::default(),
         },
     );
     assert!(effects.is_empty());
@@ -676,6 +677,7 @@ fn an_attended_escalation_asks_the_host_and_its_approval_runs_the_call() {
             interaction_id: "approve_w1".into(),
             decision: ResumeDecision::Approve,
             now_ms: 3_000,
+            answerer: Default::default(),
         },
     );
     let calls = executed(&effects);
@@ -1138,6 +1140,7 @@ fn in_ask_mode_a_memory_write_is_kept_once_a_person_approves_its_call() {
             interaction_id: "approve_w1".into(),
             decision: ResumeDecision::Approve,
             now_ms: 3_000,
+            answerer: Default::default(),
         },
     );
     assert_eq!(executed(&effects).len(), 1);
@@ -1156,6 +1159,7 @@ fn in_ask_mode_a_memory_write_is_kept_once_a_person_approves_its_call() {
                 reason: "no".into(),
             },
             now_ms: 3_000,
+            answerer: Default::default(),
         },
     );
     assert!(executed(&effects).is_empty());
@@ -1791,6 +1795,7 @@ fn only_a_person_approving_the_call_itself_marks_it_approved_by_a_person() {
             interaction_id: "approve_p1".into(),
             decision: ResumeDecision::Approve,
             now_ms: 3_000,
+            answerer: Default::default(),
         },
     );
     let calls = executed(&effects);

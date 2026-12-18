@@ -105,7 +105,7 @@ class TestClientEventsOverTheWire(unittest.IsolatedAsyncioTestCase):
 
         stored = [
             e
-            for e in history["entries"]
+            for e in history.entries
             if e["kind"].get("ToolResult", {}).get("call_id") == "c1"
         ]
         self.assertEqual(stored[0]["metadata"]["tool_details"], DIFF)

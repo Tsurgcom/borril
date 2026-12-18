@@ -166,9 +166,9 @@ A suspended turn is stored, so it survives the process. Nothing holds memory whi
 ```python
 async with agent:
     session = agent.session("user-42")
-    state = (await session.inspect())["instance"]
-    if state["lifecycle"] == "suspended":
-        waiting = state["suspended_interaction"]
+    state = (await session.inspect()).instance
+    if state is not None and state.lifecycle == "suspended":
+        waiting = state.suspended_interaction
         print(waiting["kind"], waiting["prompt"], waiting["payload"])
         reply = await session.resume(waiting["interaction_id"], ResumeDecision.approve())
 ```

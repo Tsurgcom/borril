@@ -575,10 +575,11 @@ impl BorrilStore for CountingStore {
         &self,
         instance_id: &InstanceId,
         expected_fence: u64,
+        events: &[HostEvent],
         now_ms: u64,
     ) -> Result<(), StoreError> {
         self.inner
-            .clear_suspension_fenced(instance_id, expected_fence, now_ms)
+            .clear_suspension_fenced(instance_id, expected_fence, events, now_ms)
             .await
     }
     async fn commit_turn_fenced(
@@ -647,6 +648,15 @@ impl BorrilStore for CountingStore {
         limit: usize,
     ) -> Result<Vec<DurableEventRecord>, StoreError> {
         self.inner.events_since(instance_id, after_seq, limit).await
+    }
+    async fn interaction_answer(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: &str,
+    ) -> Result<Option<DurableEventRecord>, StoreError> {
+        self.inner
+            .interaction_answer(instance_id, interaction_id)
+            .await
     }
     async fn reap_orphaned_leases(
         &self,
@@ -722,6 +732,14 @@ impl BorrilStore for CountingStore {
     }
     async fn pending_mailbox_count(&self, instance_id: &InstanceId) -> Result<u64, StoreError> {
         self.inner.pending_mailbox_count(instance_id).await
+    }
+
+    async fn remove_queued_turn(
+        &self,
+        instance_id: &InstanceId,
+        turn_id: &str,
+    ) -> Result<bool, StoreError> {
+        self.inner.remove_queued_turn(instance_id, turn_id).await
     }
     #[allow(clippy::too_many_arguments)]
     async fn apply_head_move_fenced(
@@ -1024,12 +1042,8 @@ impl BorrilStore for CountingStore {
     async fn instances_with_template(
         &self,
         template_id: &str,
-    ) -> Result<Vec<borril_runtime::StoredInstanceId>, StoreError> {
+    ) -> Result<Vec<InstanceId>, StoreError> {
         self.inner.instances_with_template(template_id).await
-    }
-
-    async fn known_templates(&self) -> Result<Vec<String>, StoreError> {
-        self.inner.known_templates().await
     }
 
     async fn instances_with_key(

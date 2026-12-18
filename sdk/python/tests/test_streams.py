@@ -182,19 +182,24 @@ class TestCompactAndInspect(unittest.IsolatedAsyncioTestCase):
                 steer = await session.steer("late")
                 self.assertFalse(steer["applied"])
                 await session.run("second " * 15_000)
-                info = (await session.inspect())["instance"]
-                self.assertGreater(info["context"]["tokens"], 0)
-                self.assertGreater(info["context"]["compaction_threshold"], 0)
+                info = (await session.inspect()).instance
+                assert info is not None and info.context is not None
+                assert info.last_turn_usage is not None
+                self.assertGreater(info.context["tokens"], 0)
+                self.assertGreater(info.context["compaction_threshold"], 0)
+                assert info.prompt_cache_expires_at_ms is not None
+                assert info.last_model_call_at_ms is not None
                 self.assertGreater(
-                    info["prompt_cache_expires_at_ms"], info["last_model_call_at_ms"]
+                    info.prompt_cache_expires_at_ms, info.last_model_call_at_ms
                 )
-                self.assertEqual(info["last_turn_usage"]["tokens_out"], 5)
+                self.assertEqual(info.last_turn_usage["tokens_out"], 5)
                 report = await session.compact("keep the numbers")
                 self.assertEqual(report["status"], "compacted")
                 self.assertFalse(report["joined"])
-                after = (await session.inspect())["instance"]
-                self.assertEqual(after["checkpoint_seq"], report["checkpoint_seq"])
-                self.assertGreater(after["checkpoint_seq"], info["checkpoint_seq"])
+                after = (await session.inspect()).instance
+                assert after is not None
+                self.assertEqual(after.checkpoint_seq, report["checkpoint_seq"])
+                self.assertGreater(after.checkpoint_seq, info.checkpoint_seq)
         finally:
             await mock.stop()
         self.assertIn("keep the numbers", json.dumps(mock.seen_bodies[-1]))
@@ -289,12 +294,14 @@ class TestUndoRedoEdit(unittest.IsolatedAsyncioTestCase):
 
                 undone = await session.undo()
                 self.assertEqual(undone["turn_ids"], [second.turn_id])
-                history = json.dumps(await session.history())
+                history = json.dumps((await session.history()).entries)
                 self.assertIn("first question", history)
                 self.assertNotIn("second question", history)
                 redone = await session.redo()
                 self.assertEqual(redone["turn_ids"], [second.turn_id])
-                self.assertIn("second question", json.dumps(await session.history()))
+                self.assertIn(
+                    "second question", json.dumps((await session.history()).entries)
+                )
 
                 with self.assertRaises(BorrilRpcError) as refused:
                     await session.undo(5)
@@ -309,7 +316,7 @@ class TestUndoRedoEdit(unittest.IsolatedAsyncioTestCase):
                     stream.undone["turn_ids"], [first.turn_id, second.turn_id]
                 )
                 edited_turn_id = stream.turn_id
-                history = json.dumps(await session.history())
+                history = json.dumps((await session.history()).entries)
                 self.assertIn("edited question", history)
                 self.assertNotIn("first question", history)
                 self.assertNotIn("second question", history)

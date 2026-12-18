@@ -28,10 +28,10 @@ pub(super) use super::shared::{
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
-    InstanceExport, InstanceInspection, InstanceListQuery, MetricsGroup, MetricsQuery,
+    InstanceExport, InstanceInspection, InstanceListQuery, KeyScope, MetricsGroup, MetricsQuery,
     MetricsSummary, ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule,
-    ScheduleCreator, ScheduleKind, SpendBucket, StoreError, StoredInstanceId, SubagentRecord,
-    SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
+    ScheduleCreator, ScheduleKind, SpendBucket, StoreError, SubagentRecord, SubagentSeed,
+    SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
 };
 
 const EVENT_LOG_LOCK: i32 = 0x426f_7201;
@@ -369,8 +369,15 @@ impl PostgresStore {
                     || prior.attachments != envelope.attachments
                     || prior.host_truth != envelope.host_truth
                 {
+                    let existing_turn: String = row.get(1);
                     return Err(StoreError::IdempotencyConflict {
                         instance_id: id_str,
+                        idempotency_key: key.to_string(),
+                        turn_id: if existing_turn.is_empty() {
+                            prior.turn_id
+                        } else {
+                            existing_turn
+                        },
                     });
                 }
                 let existing_turn: String = row.get(1);
@@ -1083,7 +1090,36 @@ async fn query_instance_metrics<C: GenericClient>(
 const INSPECTION_COLUMNS: &str = "instance_id, template_id, lifecycle, fence, history_version,
      checkpoint_seq, compaction_summary, core_profile_json, suspended_state_json,
      last_active_at_ms, next_event_seq, idle_compaction_due_at_ms,
-     idle_compaction_cache_expires_at_ms, permission_mode, model_override";
+     idle_compaction_cache_expires_at_ms, permission_mode, model_override, first_event_seq,
+     COALESCE((SELECT MIN(event_seq) FROM durable_events
+               WHERE durable_events.instance_id = instances.instance_id), next_event_seq)";
+
+async fn start_event_seqs<C: GenericClient>(
+    client: &C,
+    instance_id: &str,
+) -> Result<(), StoreError> {
+    let issued: bool = client
+        .query_one("SELECT is_called FROM durable_events_cursor_seq", &[])
+        .await
+        .map_err(map_pg_err)?
+        .get(0);
+    if !issued {
+        return Ok(());
+    }
+    let skipped: i64 = client
+        .query_one("SELECT nextval('durable_events_cursor_seq')", &[])
+        .await
+        .map_err(map_pg_err)?
+        .get(0);
+    client
+        .execute(
+            "UPDATE instances SET next_event_seq = $2, first_event_seq = $2 WHERE instance_id = $1",
+            &[&instance_id, &(skipped + 1)],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    Ok(())
+}
 
 async fn load_inspection_for_row<C: GenericClient>(
     client: &C,
@@ -1130,6 +1166,8 @@ async fn load_inspection_for_row<C: GenericClient>(
         mailbox_claimed: u64_of(counts.get(1)),
         mailbox_dead_letter: u64_of(counts.get(2)),
         latest_event_seq: u64_of(row.get(10)).saturating_sub(1),
+        first_event_seq: u64_of(row.get(15)),
+        oldest_event_seq: u64_of(row.get(16)),
         frame_entry_count: u64_of(counts.get(3)),
         suspended_interaction,
         active_turn: None,
@@ -1226,15 +1264,19 @@ impl BorrilStore for PostgresStore {
         let now = now_ms as i64;
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
-        tx.execute(
-            "INSERT INTO instances
-             (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms)
-             VALUES ($1, $2, 'hibernated', 0, $3, $3)
-             ON CONFLICT (instance_id) DO NOTHING",
-            &[&id_str, &instance_id.template_id, &now],
-        )
-        .await
-        .map_err(map_pg_err)?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO instances
+                 (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms)
+                 VALUES ($1, $2, 'hibernated', 0, $3, $3)
+                 ON CONFLICT (instance_id) DO NOTHING",
+                &[&id_str, &instance_id.template_id, &now],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if inserted > 0 {
+            start_event_seqs(&tx, &id_str).await?;
+        }
         let prev = tx
             .query_one(
                 "SELECT lifecycle, lease_expires_at_ms, suspended_state_json IS NOT NULL, next_event_seq
@@ -1502,6 +1544,23 @@ impl BorrilStore for PostgresStore {
         pending_mailbox_rows(&*client, &instance_id.canonical()).await
     }
 
+    async fn remove_queued_turn(
+        &self,
+        instance_id: &InstanceId,
+        turn_id: &str,
+    ) -> Result<bool, StoreError> {
+        let client = self.pool.get().await?;
+        let removed = client
+            .execute(
+                "DELETE FROM mailbox
+                 WHERE instance_id = $1 AND turn_id = $2 AND status = 'queued'",
+                &[&instance_id.canonical(), &turn_id],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(removed > 0)
+    }
+
     async fn apply_head_move_fenced(
         &self,
         instance_id: &InstanceId,
@@ -1622,12 +1681,22 @@ impl BorrilStore for PostgresStore {
         &self,
         instance_id: &InstanceId,
         expected_fence: u64,
+        events: &[HostEvent],
         now_ms: u64,
     ) -> Result<(), StoreError> {
         let id_str = instance_id.canonical();
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
-        verify_active_fence(&tx, &id_str, expected_fence).await?;
+        let (mut next_event_seq, _) = verify_active_fence(&tx, &id_str, expected_fence).await?;
+        if !events.is_empty() {
+            insert_outbox_events(&tx, &id_str, &mut next_event_seq, events, now_ms).await?;
+            tx.execute(
+                "UPDATE instances SET next_event_seq = $2 WHERE instance_id = $1",
+                &[&id_str, &(next_event_seq as i64)],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        }
         tx.execute(
             "UPDATE instances SET suspended_state_json = NULL, updated_at_ms = $2
              WHERE instance_id = $1 AND fence = $3 AND lifecycle = 'active'",
@@ -1845,6 +1914,36 @@ impl BorrilStore for PostgresStore {
                 })
             })
             .collect()
+    }
+
+    async fn interaction_answer(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: &str,
+    ) -> Result<Option<DurableEventRecord>, StoreError> {
+        let id_str = instance_id.canonical();
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT event_seq, turn_id, event_json, created_at_ms FROM durable_events
+                 WHERE instance_id = $1
+                   AND substr(event_json, 1, 23) = '{\"InteractionAnswered\":'
+                   AND ((event_json::jsonb) #>> '{InteractionAnswered,interaction_id}') = $2
+                 ORDER BY event_seq DESC LIMIT 1",
+                &[&id_str, &interaction_id],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        row.map(|row| {
+            Ok(DurableEventRecord {
+                instance_id: id_str.clone(),
+                event_seq: u64_of(row.get(0)),
+                turn_id: row.get(1),
+                event: serde_json::from_str(row.get(2))?,
+                created_at_ms: u64_of(row.get(3)),
+            })
+        })
+        .transpose()
     }
 
     async fn reap_orphaned_leases(
@@ -2226,6 +2325,12 @@ impl BorrilStore for PostgresStore {
                     "SELECT {INSPECTION_COLUMNS} FROM instances
                      WHERE ($1::text IS NULL OR template_id = $1::text)
                        AND ($2::text IS NULL OR lifecycle = $2::text)
+                       AND ($5::text IS NULL
+                            OR substr(instance_id, length(template_id) + 2) = $5::text)
+                       AND ($6::text[] IS NULL
+                            OR substr(instance_id, length(template_id) + 2) = ANY($6::text[]))
+                       AND ($7::text IS NULL
+                            OR starts_with(substr(instance_id, length(template_id) + 2), $7::text))
                      ORDER BY last_active_at_ms DESC LIMIT $3 OFFSET $4"
                 ),
                 &[
@@ -2233,6 +2338,15 @@ impl BorrilStore for PostgresStore {
                     &query.lifecycle,
                     &lim,
                     &(query.offset as i64),
+                    &query.key,
+                    &match &query.scope {
+                        Some(KeyScope::Keys(keys)) => Some(keys.clone()),
+                        _ => None,
+                    },
+                    &match &query.scope {
+                        Some(KeyScope::KeyPrefix(prefix)) => Some(prefix.clone()),
+                        _ => None,
+                    },
                 ],
             )
             .await
@@ -2328,6 +2442,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
+        start_event_seqs(&tx, &dst_id).await?;
         tx.execute(
             "INSERT INTO frame_entries
              (instance_id, seq, turn_id, kind_json, metadata_json, created_at_ms)
@@ -2854,24 +2969,25 @@ impl BorrilStore for PostgresStore {
         timezone: Option<&str>,
         now_ms: u64,
     ) -> Result<(), StoreError> {
-        let client = self.pool.get().await?;
-        client
-            .execute(
+        let id_str = instance_id.canonical();
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        let row = tx
+            .query_one(
                 "INSERT INTO instances
                  (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms, timezone)
                  VALUES ($1, $2, 'hibernated', 0, $3, $3, $4)
                  ON CONFLICT (instance_id) DO UPDATE
-                 SET timezone = EXCLUDED.timezone, updated_at_ms = EXCLUDED.updated_at_ms",
-                &[
-                    &instance_id.canonical(),
-                    &instance_id.template_id,
-                    &(now_ms as i64),
-                    &timezone,
-                ],
+                 SET timezone = EXCLUDED.timezone, updated_at_ms = EXCLUDED.updated_at_ms
+                 RETURNING xmax = 0",
+                &[&id_str, &instance_id.template_id, &(now_ms as i64), &timezone],
             )
             .await
             .map_err(map_pg_err)?;
-        Ok(())
+        if row.get::<_, bool>(0) {
+            start_event_seqs(&tx, &id_str).await?;
+        }
+        tx.commit().await.map_err(map_pg_err)
     }
 
     async fn set_instance_model(
@@ -2897,16 +3013,21 @@ impl BorrilStore for PostgresStore {
                 .map_err(map_pg_err)?;
             }
             None => {
-                tx.execute(
-                    "INSERT INTO instances
-                     (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms, model_override)
-                     VALUES ($1, $2, 'hibernated', 0, $3, $3, $4)
-                     ON CONFLICT (instance_id) DO UPDATE
-                     SET model_override = EXCLUDED.model_override, updated_at_ms = EXCLUDED.updated_at_ms",
-                    &[&id_str, &instance_id.template_id, &(now_ms as i64), &model],
-                )
-                .await
-                .map_err(map_pg_err)?;
+                let row = tx
+                    .query_one(
+                        "INSERT INTO instances
+                         (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms, model_override)
+                         VALUES ($1, $2, 'hibernated', 0, $3, $3, $4)
+                         ON CONFLICT (instance_id) DO UPDATE
+                         SET model_override = EXCLUDED.model_override, updated_at_ms = EXCLUDED.updated_at_ms
+                         RETURNING xmax = 0",
+                        &[&id_str, &instance_id.template_id, &(now_ms as i64), &model],
+                    )
+                    .await
+                    .map_err(map_pg_err)?;
+                if row.get::<_, bool>(0) {
+                    start_event_seqs(&tx, &id_str).await?;
+                }
             }
         }
         tx.commit().await.map_err(map_pg_err)
@@ -2919,24 +3040,25 @@ impl BorrilStore for PostgresStore {
         now_ms: u64,
     ) -> Result<(), StoreError> {
         let mode = mode.map(permission_mode_text);
-        let client = self.pool.get().await?;
-        client
-            .execute(
+        let id_str = instance_id.canonical();
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        let row = tx
+            .query_one(
                 "INSERT INTO instances
                  (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms, permission_mode)
                  VALUES ($1, $2, 'hibernated', 0, $3, $3, $4)
                  ON CONFLICT (instance_id) DO UPDATE
-                 SET permission_mode = EXCLUDED.permission_mode, updated_at_ms = EXCLUDED.updated_at_ms",
-                &[
-                    &instance_id.canonical(),
-                    &instance_id.template_id,
-                    &(now_ms as i64),
-                    &mode,
-                ],
+                 SET permission_mode = EXCLUDED.permission_mode, updated_at_ms = EXCLUDED.updated_at_ms
+                 RETURNING xmax = 0",
+                &[&id_str, &instance_id.template_id, &(now_ms as i64), &mode],
             )
             .await
             .map_err(map_pg_err)?;
-        Ok(())
+        if row.get::<_, bool>(0) {
+            start_event_seqs(&tx, &id_str).await?;
+        }
+        tx.commit().await.map_err(map_pg_err)
     }
 
     async fn durable_event_cursor(&self) -> Result<u64, StoreError> {
@@ -3217,14 +3339,9 @@ impl BorrilStore for PostgresStore {
     async fn instances_with_template(
         &self,
         template_id: &str,
-    ) -> Result<Vec<StoredInstanceId>, StoreError> {
+    ) -> Result<Vec<InstanceId>, StoreError> {
         let client = self.pool.get().await?;
         erasure::instances_with_template(&*client, template_id).await
-    }
-
-    async fn known_templates(&self) -> Result<Vec<String>, StoreError> {
-        let client = self.pool.get().await?;
-        erasure::known_templates(&*client).await
     }
 
     async fn subagent_tree(&self, instance_id: &InstanceId) -> Result<Vec<InstanceId>, StoreError> {
@@ -3431,6 +3548,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
+        start_event_seqs(&tx, &id_str).await?;
         let mut seqs = Vec::with_capacity(seed.frame_entries.len());
         let mut turn_ids = Vec::with_capacity(seed.frame_entries.len());
         let mut kinds = Vec::with_capacity(seed.frame_entries.len());

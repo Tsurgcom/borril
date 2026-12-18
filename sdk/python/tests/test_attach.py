@@ -55,9 +55,9 @@ class TestAttach(unittest.IsolatedAsyncioTestCase):
 
                 async def follow() -> None:
                     async for event in client.watch(instance):
-                        events.append(event)
+                        events.append(event.data)
                         if (
-                            event["type"] == "turn_finished"
+                            event.type == "turn_finished"
                             and len([e for e in events if e["type"] == "turn_finished"])
                             == 2
                         ):

@@ -31,7 +31,12 @@ pub enum StoreError {
     #[error("instance '{instance_id}' is currently leased by another active owner")]
     AlreadyLeased { instance_id: String },
     #[error("idempotency key for instance '{instance_id}' already belongs to a different request")]
-    IdempotencyConflict { instance_id: String },
+    IdempotencyConflict {
+        instance_id: String,
+        idempotency_key: String,
+        /// The turn the key already started.
+        turn_id: String,
+    },
     #[error("instance '{instance_id}' already has {limit} active schedules")]
     ScheduleLimit { instance_id: String, limit: usize },
     #[error("instance '{instance_id}' has {pending} messages waiting to run")]
@@ -355,6 +360,24 @@ pub struct LiveTurnStatus {
     pub started_at_ms: u64,
     #[serde(default)]
     pub spend: TurnSpend,
+    /// The tool call running now, if any.
+    #[serde(default)]
+    pub tool: Option<LiveToolCall>,
+    /// What the model has written so far in the turn's latest step.
+    #[serde(default)]
+    pub text: String,
+    /// The live event sequence `text` covers: deltas at or below it are already in `text`.
+    #[serde(default)]
+    pub text_stream_seq: u64,
+}
+
+/// A tool call a running turn is executing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveToolCall {
+    /// The call's id.
+    pub call_id: String,
+    /// The tool's name.
+    pub name: String,
 }
 
 /// Where a running turn stands against its spending limit, counted across its whole subagent tree.
@@ -408,6 +431,13 @@ pub struct InstanceInspection {
     #[serde(default)]
     pub mailbox_dead_letter: u64,
     pub latest_event_seq: u64,
+    /// The first event seq of this incarnation of the instance id: a recreated instance
+    /// starts above every seq its id had before it was erased.
+    #[serde(default)]
+    pub first_event_seq: u64,
+    /// The oldest event seq still stored, or `latest_event_seq + 1` when none is.
+    #[serde(default)]
+    pub oldest_event_seq: u64,
     pub frame_entry_count: u64,
     pub suspended_interaction: Option<PendingInteraction>,
     pub active_turn: Option<LiveTurnStatus>,
@@ -682,27 +712,6 @@ pub struct InstanceDeletion {
     pub subagents: Vec<String>,
 }
 
-/// An instance ID the store holds data under, as [`BorrilStore::instances_with_template`]
-/// lists it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredInstanceId {
-    /// Canonical ID, `template_id:key`.
-    pub instance_id: String,
-    /// The template of the instance's `instances` row, or `None` when only other rows, such
-    /// as a queued message or a trace, name the ID.
-    pub template_id: Option<String>,
-}
-
-/// What [`BorrilRuntime::delete_agent`](crate::BorrilRuntime::delete_agent) removed.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentDeletion {
-    /// One deletion per instance that had data stored, ordered by instance ID.
-    pub deleted: Vec<InstanceDeletion>,
-    /// Canonical IDs the store holds data under that may belong to this agent or to another
-    /// agent whose name extends it with a colon, such as `support:vip`. They were left alone.
-    pub skipped_ambiguous: Vec<String>,
-}
-
 /// The stored state of an instance, as part of an [`InstanceExport`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExportedInstanceState {
@@ -766,6 +775,40 @@ pub struct InstanceListQuery {
     pub lifecycle: Option<String>,
     pub limit: usize,
     pub offset: usize,
+    /// Only the instance with this exact key, under any template the other filters allow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Only instances whose key the scope admits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<KeyScope>,
+}
+
+impl InstanceListQuery {
+    /// Returns whether the `key` and `scope` filters admit an instance with this key.
+    pub fn admits_key(&self, key: &str) -> bool {
+        self.key.as_deref().is_none_or(|k| k == key)
+            && self.scope.as_ref().is_none_or(|scope| scope.admits(key))
+    }
+}
+
+/// The keys a scoped connection may reach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyScope {
+    /// Exactly these keys.
+    Keys(Vec<String>),
+    /// Every key that starts with this prefix.
+    KeyPrefix(String),
+}
+
+impl KeyScope {
+    /// Returns whether the scope admits `key`.
+    pub fn admits(&self, key: &str) -> bool {
+        match self {
+            Self::Keys(keys) => keys.iter().any(|k| k == key),
+            Self::KeyPrefix(prefix) => key.starts_with(prefix.as_str()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -863,10 +906,13 @@ pub trait BorrilStore: Send + Sync {
         now_ms: u64,
     ) -> Result<(), StoreError>;
 
+    /// Clears the instance's suspension and stores `events`, such as the answer that cleared
+    /// it, as durable events in the same write.
     async fn clear_suspension_fenced(
         &self,
         instance_id: &InstanceId,
         expected_fence: u64,
+        events: &[HostEvent],
         now_ms: u64,
     ) -> Result<(), StoreError>;
 
@@ -910,6 +956,14 @@ pub trait BorrilStore: Send + Sync {
         after_seq: u64,
         limit: usize,
     ) -> Result<Vec<DurableEventRecord>, StoreError>;
+
+    /// Finds the stored `InteractionAnswered` event that resumed this interaction, however
+    /// old it is.
+    async fn interaction_answer(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: &str,
+    ) -> Result<Option<DurableEventRecord>, StoreError>;
 
     /// Releases the leases of active instances that another boot left: those that expired
     /// by `now_ms`, or, when `exclusive` says no other process can use the store, all of
@@ -974,6 +1028,18 @@ pub trait BorrilStore: Send + Sync {
     ///
     /// Returns [`StoreError`] when the store cannot be read.
     async fn pending_mailbox_count(&self, instance_id: &InstanceId) -> Result<u64, StoreError>;
+
+    /// Removes the queued message that would start `turn_id`, returning whether one was
+    /// queued. A message already claimed by a running turn is left alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be written.
+    async fn remove_queued_turn(
+        &self,
+        instance_id: &InstanceId,
+        turn_id: &str,
+    ) -> Result<bool, StoreError>;
 
     /// Records an undo, redo or edit in one transaction: the marker entries, the host event,
     /// the restored last-message time and, for an edit, the queued replacement message.
@@ -1276,12 +1342,9 @@ pub trait BorrilStore: Send + Sync {
     /// Returns [`StoreError`] when the store cannot be read.
     async fn instances_with_key(&self, key: &str) -> Result<Vec<InstanceId>, StoreError>;
 
-    /// Lists the instance IDs that begin with `template_id:` and that the store holds data
-    /// for, ordered by ID, with the template of each one's `instances` row.
+    /// Lists the instances of `template_id` that the store holds data for, ordered by ID.
     ///
-    /// The prefix alone does not prove the template: `support:vip:ada` may be user `vip:ada`
-    /// of `support` or user `ada` of `support:vip`, so a caller resolves IDs without a row
-    /// against [`known_templates`](Self::known_templates). Subagent instances are left out
+    /// Subagent instances are left out
     /// when their root session has an `instances` row of this template, since
     /// [`subagent_tree`](Self::subagent_tree) lists them under that root; any other
     /// subagent instance with the prefix is listed.
@@ -1292,14 +1355,7 @@ pub trait BorrilStore: Send + Sync {
     async fn instances_with_template(
         &self,
         template_id: &str,
-    ) -> Result<Vec<StoredInstanceId>, StoreError>;
-
-    /// Lists every template the store names in an `instances` row or a subagent record.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError`] when the store cannot be read.
-    async fn known_templates(&self) -> Result<Vec<String>, StoreError>;
+    ) -> Result<Vec<InstanceId>, StoreError>;
 
     /// Lists the subagent instances below an instance at any depth, parents before children.
     ///

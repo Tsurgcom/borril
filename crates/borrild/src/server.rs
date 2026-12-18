@@ -6,15 +6,18 @@ use crate::bridge::{
 pub use crate::methods::PeerRole;
 use crate::methods::{Method, Notification};
 use crate::wire::{
-    DEFAULT_FRAME_BODY_TIMEOUT, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, RpcError,
-    WireError, WireFrame, negotiate_protocol_version, parse_instance_id, read_frame_with_timeout,
+    ALREADY_ANSWERED_CODE, DEFAULT_FRAME_BODY_TIMEOUT, IDEMPOTENCY_CONFLICT_CODE,
+    INTERACTION_NOT_PENDING_CODE, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, OUT_OF_SCOPE_CODE,
+    PROTOCOL_VERSION, ROLE_FORBIDDEN_CODE, RpcError, WireError, WireFrame,
+    negotiate_protocol_version, parse_instance_id, read_message_with_timeout, version_at_least,
     write_frame,
 };
 use borril_kernel::{
-    ActiveHours, BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart, CoreProfileSchema,
-    DenialSource, DialogAnswer, HostEvent, InstanceId, Limit, ModelPolicy, ModelRef,
-    PermissionRule, PortSpec, ProactiveSettings, ReasoningEffort, ResumeDecision, RuleScope,
-    SkillSummary, StreamMode, TemplateSpec, TimeSettings, ToolSpec, TrustLevel, TurnOutcome,
+    ActiveHours, Answerer, BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart,
+    CoreProfileSchema, DenialSource, DialogAnswer, HostEvent, InstanceId, Limit, ModelPolicy,
+    ModelRef, PermissionRule, PortSpec, ProactiveSettings, ReasoningEffort, ResumeDecision,
+    RuleScope, SkillSummary, StreamMode, TemplateSpec, TimeSettings, ToolSpec, TrustLevel,
+    TurnOutcome,
 };
 use borril_providers::{
     AnthropicConfig, AnthropicMessagesProvider, ModelCatalog, ModelPricing, ModelProvider,
@@ -28,13 +31,13 @@ use borril_runtime::skills::{
 };
 use borril_runtime::{
     AgentEvent, BorrilRuntime, Command, CommandKind, CommandSet, Confirmation, EventSubscription,
-    InstanceListQuery, MetricsQuery, NewSchedule, ParsedInput, Permission, PermissionMode, Plugin,
-    PluginRegistrar, ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, PromptSettings,
-    RuntimeError, SequencedAgentEvent, SequencedHostEvent, StoreError, TextDeltaEvent, ToolHandler,
-    TraceQuery, VaultEntry, canonical_timezone, is_proactive_turn, is_scheduled_turn,
-    scheduling_tool_specs, subagent_tool_specs,
+    InstanceListQuery, KeyScope, MetricsQuery, NewSchedule, Origin, ParsedInput, Permission,
+    PermissionMode, Plugin, PluginRegistrar, ProactiveEvent, ProactiveEventRecord,
+    ProactiveOutcome, PromptSettings, RuntimeError, SequencedAgentEvent, SequencedHostEvent,
+    StoreError, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry, canonical_timezone,
+    is_proactive_turn, is_scheduled_turn, scheduling_tool_specs, subagent_tool_specs,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -54,6 +57,9 @@ pub const MAX_ARTIFACT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 
 pub const DEFAULT_MAX_INFLIGHT_REQUESTS: usize = 64;
+
+const OVERLOAD_VERSION: &str = "0.16";
+const OVERLOAD_RETRY_AFTER_MS: u64 = 100;
 
 const OUTBOX_CATCH_UP_INTERVAL: Duration = Duration::from_millis(250);
 const OUTBOX_PAGE_SIZE: usize = 500;
@@ -486,6 +492,7 @@ impl DaemonState {
             active_turn_id: info
                 .as_ref()
                 .and_then(|i| i.active_turn.as_ref().map(|t| t.turn_id.clone())),
+            active_turn: info.as_ref().and_then(|i| i.active_turn.clone()),
             suspended_interaction: info.and_then(|i| i.suspended_interaction),
         };
         (fanout_rx, summary)
@@ -588,6 +595,7 @@ impl DaemonState {
 struct InstanceInspectSummary {
     latest_seq: u64,
     active_turn_id: Option<String>,
+    active_turn: Option<borril_runtime::LiveTurnStatus>,
     suspended_interaction: Option<borril_kernel::PendingInteraction>,
 }
 
@@ -597,9 +605,9 @@ struct ConnSession {
     role: std::sync::atomic::AtomicU8,
     ceiling: PeerRole,
     label: StdMutex<Option<String>>,
-    rich_events: AtomicBool,
     ordered_requests: AtomicBool,
-    legacy_tool_permissions: AtomicBool,
+    protocol_version: Arc<StdMutex<String>>,
+    scope: StdMutex<Option<KeyScope>>,
 }
 
 impl ConnSession {
@@ -610,10 +618,40 @@ impl ConnSession {
             role: std::sync::atomic::AtomicU8::new(PeerRole::Observer as u8),
             ceiling,
             label: StdMutex::new(None),
-            rich_events: AtomicBool::new(false),
             ordered_requests: AtomicBool::new(false),
-            legacy_tool_permissions: AtomicBool::new(false),
+            protocol_version: Arc::new(StdMutex::new(MIN_PROTOCOL_VERSION.to_string())),
+            scope: StdMutex::new(None),
         }
+    }
+
+    fn scope(&self) -> Option<KeyScope> {
+        self.scope.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn origin(&self, principal: Option<String>) -> Origin {
+        Origin {
+            by: self.answered_by(),
+            principal,
+            client: self.role() == PeerRole::Client,
+        }
+    }
+
+    fn answerer(&self, principal: Option<String>, idempotency_key: Option<String>) -> Answerer {
+        Answerer {
+            by: self.answered_by(),
+            principal,
+            idempotency_key,
+        }
+    }
+
+    fn speaks(&self, floor: &str) -> bool {
+        version_at_least(
+            &self
+                .protocol_version
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            floor,
+        )
     }
 
     fn role(&self) -> PeerRole {
@@ -641,6 +679,7 @@ enum PostReplyForward {
         instance_id: String,
         fanout_rx: broadcast::Receiver<FanoutEvent>,
         cancel: CancellationToken,
+        previous_shapes: bool,
     },
     Live {
         conn_id: u64,
@@ -672,6 +711,7 @@ enum PostReplyForward {
         until_terminal: bool,
         fanout_rx: broadcast::Receiver<FanoutEvent>,
         sub_cancel: CancellationToken,
+        check_cursor: bool,
     },
 }
 
@@ -716,7 +756,13 @@ async fn write_frame_safe<W: AsyncWrite + Unpin>(
             }
             WireFrame::Notification { method, params } => {
                 let mut compact = serde_json::Map::new();
-                for key in ["instance_id", "turn_id", "event_seq", "stream_seq"] {
+                for key in [
+                    "instance_id",
+                    "turn_id",
+                    "event_seq",
+                    "stream_seq",
+                    "durable",
+                ] {
                     if let Some(v) = params.get(key) {
                         compact.insert(key.into(), v.clone());
                     }
@@ -770,6 +816,7 @@ pub async fn serve_connection_as<R, W>(
     let conn_id = state.hub.alloc_conn_id();
     let (reliable_tx, mut reliable_rx) = mpsc::channel::<SequencedFrame>(512);
     let (ephemeral_tx, mut ephemeral_rx) = mpsc::channel::<SequencedFrame>(256);
+    let session = Arc::new(ConnSession::new(conn_id, ceiling));
 
     state
         .hub
@@ -780,6 +827,7 @@ pub async fn serve_connection_as<R, W>(
             next_stream_seq: Arc::new(AtomicU64::new(1)),
             closed: Arc::new(AtomicBool::new(false)),
             opt_out_notifications: Arc::new(RwLock::new(HashSet::new())),
+            protocol_version: session.protocol_version.clone(),
         })
         .await;
 
@@ -857,13 +905,17 @@ pub async fn serve_connection_as<R, W>(
 
     let req_tasks = TaskTracker::new();
     let peer_closed = CancellationToken::new();
-    let session = Arc::new(ConnSession::new(conn_id, ceiling));
     let max_inflight = state.config.max_inflight_requests_per_conn.max(1);
     let req_sem = Arc::new(Semaphore::new(max_inflight));
     let body_timeout = Some(state.config.frame_body_timeout);
 
-    let (ordered_tx, mut ordered_rx) =
-        mpsc::channel::<(Value, String, Value, tokio::sync::OwnedSemaphorePermit)>(max_inflight);
+    let (ordered_tx, mut ordered_rx) = mpsc::channel::<(
+        Value,
+        String,
+        Value,
+        Option<Value>,
+        tokio::sync::OwnedSemaphorePermit,
+    )>(max_inflight);
     let ordered_worker = {
         let st = state.clone();
         let reply_tx = reliable_tx.clone();
@@ -871,8 +923,8 @@ pub async fn serve_connection_as<R, W>(
         let fwd_peer_closed = peer_closed.clone();
         let sess = session.clone();
         tokio::spawn(async move {
-            while let Some((id, method, params, _permit)) = ordered_rx.recv().await {
-                let (res, post_fwd) = handle_request(&st, &sess, &method, params).await;
+            while let Some((id, method, params, principal, _permit)) = ordered_rx.recv().await {
+                let (res, post_fwd) = handle_request(&st, &sess, &method, params, principal).await;
                 let frame = match res {
                     Ok(val) => WireFrame::ok_response(id, val),
                     Err(err) => WireFrame::err_response(id, err),
@@ -890,7 +942,8 @@ pub async fn serve_connection_as<R, W>(
         })
     };
 
-    let (request_tx, mut request_rx) = mpsc::channel::<(Value, String, Value)>(max_inflight);
+    let (request_tx, mut request_rx) =
+        mpsc::channel::<(Value, String, Value, Option<Value>)>(max_inflight);
     let dispatcher = {
         let st = state.clone();
         let reply_tx = reliable_tx.clone();
@@ -900,9 +953,9 @@ pub async fn serve_connection_as<R, W>(
         let tasks = req_tasks.clone();
         let sem = req_sem.clone();
         tokio::spawn(async move {
-            while let Some((id, method, params)) = request_rx.recv().await {
+            while let Some((id, method, params, principal)) = request_rx.recv().await {
                 if method == crate::methods::method_spec_by_id(Method::HostHello).name {
-                    let (res, _) = handle_request(&st, &sess, &method, params).await;
+                    let (res, _) = handle_request(&st, &sess, &method, params, principal).await;
                     let frame = match res {
                         Ok(val) => WireFrame::ok_response(id, val),
                         Err(err) => WireFrame::err_response(id, err),
@@ -922,7 +975,11 @@ pub async fn serve_connection_as<R, W>(
                     && !crate::methods::is_unordered_wait(&method)
                     && !dispatch_runs_command(&st, &method, &params).await
                 {
-                    if ordered_tx.send((id, method, params, permit)).await.is_err() {
+                    if ordered_tx
+                        .send((id, method, params, principal, permit))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 } else {
@@ -933,7 +990,8 @@ pub async fn serve_connection_as<R, W>(
                     let sess = sess.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
-                        let (res, post_fwd) = handle_request(&st, &sess, &method, params).await;
+                        let (res, post_fwd) =
+                            handle_request(&st, &sess, &method, params, principal).await;
                         let frame = match res {
                             Ok(val) => WireFrame::ok_response(id, val),
                             Err(err) => WireFrame::err_response(id, err),
@@ -953,7 +1011,14 @@ pub async fn serve_connection_as<R, W>(
         let frame_res = tokio::select! {
             biased;
             () = conn_shutdown.cancelled() => break,
-            res = read_frame_with_timeout(&mut reader, body_timeout) => res,
+            res = read_message_with_timeout(&mut reader, body_timeout) => res,
+        };
+        let (frame_res, principal) = match frame_res {
+            Ok(mut msg) => {
+                let principal = msg.principal.take();
+                (WireFrame::from_rpc_message(msg), principal)
+            }
+            Err(e) => (Err(e), None),
         };
 
         match frame_res {
@@ -964,18 +1029,28 @@ pub async fn serve_connection_as<R, W>(
                 handle_notification(&state, conn_id, &method, params);
             }
             Ok(WireFrame::Request { id, method, params }) => {
-                match request_tx.try_send((id, method, params)) {
+                match request_tx.try_send((id, method, params, principal)) {
                     Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full((id, _, _))) => {
+                    Err(mpsc::error::TrySendError::Full((id, _, _, _))) => {
+                        let message = format!(
+                            "too many requests waiting on this connection (limit {max_inflight} in flight plus {max_inflight} queued)"
+                        );
+                        let err = if session.speaks(OVERLOAD_VERSION) {
+                            RpcError::overloaded(
+                                message,
+                                json!({
+                                    "retry_after_ms": OVERLOAD_RETRY_AFTER_MS,
+                                    "max_inflight": max_inflight,
+                                    "max_queued": max_inflight,
+                                }),
+                            )
+                        } else {
+                            RpcError::internal(message)
+                        };
                         let _ = reliable_tx
                             .send(SequencedFrame {
                                 seq: 0,
-                                frame: WireFrame::err_response(
-                                    id,
-                                    RpcError::internal(format!(
-                                        "too many requests waiting on this connection (limit {max_inflight} in flight plus {max_inflight} queued)"
-                                    )),
-                                ),
+                                frame: WireFrame::err_response(id, err),
                             })
                             .await;
                     }
@@ -1054,11 +1129,12 @@ fn dispatch_line_text(payload: &Value) -> Option<String> {
     }
 }
 
-fn role_allows(role: PeerRole, method: &str, params: &Value) -> Result<(), RpcError> {
+fn role_allows(session: &ConnSession, method: &str, params: &Value) -> Result<(), RpcError> {
+    let role = session.role();
     if crate::methods::allows_role(role, method, params) {
         return Ok(());
     }
-    Err(RpcError::validation(format!(
+    let refused = RpcError::validation(format!(
         "method '{method}' is not permitted on a '{}' connection{}",
         role.as_str(),
         match role {
@@ -1068,7 +1144,132 @@ fn role_allows(role: PeerRole, method: &str, params: &Value) -> Result<(), RpcEr
                  plugins, hooks or configuration",
             PeerRole::Host => "",
         }
-    )))
+    ));
+    if session.speaks("0.16") {
+        return Err(RpcError::with_code(
+            ROLE_FORBIDDEN_CODE,
+            refused.message,
+            json!({ "method": method, "role": role.as_str() }),
+        ));
+    }
+    Err(refused)
+}
+
+async fn scope_allows(
+    state: &DaemonState,
+    session: &ConnSession,
+    spec: &crate::methods::MethodSpec,
+    params: &Value,
+) -> Result<(), RpcError> {
+    use crate::methods::ScopeTarget;
+    let Some(scope) = session.scope() else {
+        return Ok(());
+    };
+    let method = spec.name;
+    let refuse = |target: Value| {
+        RpcError::with_code(
+            OUT_OF_SCOPE_CODE,
+            format!("method '{method}' names a session outside this connection's scope"),
+            target,
+        )
+    };
+    let str_of = |name: &str| params.get(name).and_then(Value::as_str);
+    let present = |name: &str| params.get(name).is_some_and(|v| !v.is_null());
+    let mut instances: Vec<(&str, String)> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    match spec.scope {
+        ScopeTarget::Neutral | ScopeTarget::Filtered => return Ok(()),
+        ScopeTarget::Unscoped => return Err(refuse(json!({ "method": method }))),
+        ScopeTarget::Instances(fields) => {
+            for &field in fields {
+                let Some(canonical) = str_of(field) else {
+                    return Err(refuse(json!({ "method": method, "missing": field })));
+                };
+                instances.push((field, canonical.to_string()));
+            }
+        }
+        ScopeTarget::InstanceIfGiven => {}
+        ScopeTarget::TemplateKey => {
+            let (Some(template_id), Some(key)) = (str_of("template_id"), str_of("key")) else {
+                return Err(refuse(json!({ "method": method })));
+            };
+            let id = schedule_instance(template_id, key)
+                .map_err(|_| refuse(json!({ "method": method, "key": key })))?;
+            instances.push(("template_id", id.canonical()));
+        }
+        ScopeTarget::Key => {
+            let Some(key) = str_of("key") else {
+                return Err(refuse(json!({ "method": method })));
+            };
+            keys.push(key.to_string());
+        }
+        ScopeTarget::ArtifactOwner => {
+            let Some(artifact_id) = str_of("artifact_id") else {
+                return Err(refuse(json!({ "method": method })));
+            };
+            match state.runtime.load_artifact(artifact_id).await {
+                Ok(Some(art)) => instances.push(("artifact_id", art.instance_id)),
+                Ok(None) => {}
+                Err(e) => return Err(RpcError::internal(e.to_string())),
+            }
+        }
+    }
+    for &field in crate::methods::SESSION_NAMING_PARAMS {
+        if present(field) && !instances.iter().any(|(f, _)| *f == field) {
+            let Some(canonical) = str_of(field) else {
+                return Err(refuse(json!({ "method": method, field: params[field] })));
+            };
+            instances.push((field, canonical.to_string()));
+        }
+    }
+    let key_named = matches!(spec.scope, ScopeTarget::TemplateKey | ScopeTarget::Key);
+    if !key_named && present("key") {
+        let Some(key) = str_of("key") else {
+            return Err(refuse(json!({ "method": method })));
+        };
+        keys.push(key.to_string());
+    }
+    for (field, canonical) in instances {
+        let target = json!({ "method": method, field: canonical });
+        let Ok(id) = parse_instance_id(&canonical) else {
+            return Err(refuse(target));
+        };
+        let key = state
+            .runtime
+            .session_key(&id)
+            .await
+            .map_err(runtime_rpc_error)?;
+        if !scope.admits(&key) {
+            return Err(refuse(target));
+        }
+    }
+    for key in keys {
+        if !scope.admits(&key) {
+            return Err(refuse(json!({ "method": method, "key": key })));
+        }
+    }
+    Ok(())
+}
+
+fn consistent_session_params(params: &Value) -> Result<(), RpcError> {
+    let Some(canonical) = params.get("instance_id").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Ok(id) = parse_instance_id(canonical) else {
+        return Ok(());
+    };
+    let disagrees = |name: &str, value: &str| {
+        params
+            .get(name)
+            .and_then(Value::as_str)
+            .is_some_and(|given| given != value)
+    };
+    if disagrees("template_id", &id.template_id) || disagrees("key", &id.key) {
+        return Err(RpcError::invalid_params(format!(
+            "'instance_id' {canonical} disagrees with the 'template_id' or 'key' also given"
+        )));
+    }
+    Ok(())
 }
 
 fn handle_notification(state: &DaemonState, conn_id: u64, method: &str, params: Value) {
@@ -1090,6 +1291,7 @@ async fn handle_request(
     session: &ConnSession,
     method: &str,
     params: Value,
+    principal: Option<Value>,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
     if !session.hello_done.load(Ordering::Acquire) && !crate::methods::is_pre_hello_allowed(method)
     {
@@ -1101,7 +1303,12 @@ async fn handle_request(
         );
     }
 
-    if let Err(refused) = role_allows(session.role(), method, &params) {
+    let principal = match crate::wire::parse_principal(principal) {
+        Ok(principal) => principal,
+        Err(refused) => return (Err(refused), None),
+    };
+
+    if let Err(refused) = role_allows(session, method, &params) {
         return (Err(refused), None);
     }
 
@@ -1109,6 +1316,12 @@ async fn handle_request(
     let Some(spec) = crate::methods::method_spec(method) else {
         return (Err(RpcError::method_not_found(method)), None);
     };
+    if let Err(refused) = consistent_session_params(&params) {
+        return (Err(refused), None);
+    }
+    if let Err(refused) = scope_allows(state, session, spec, &params).await {
+        return (Err(refused), None);
+    }
     let _registry_write = if spec.registry_write {
         Some(state.registry_writes.lock().await)
     } else {
@@ -1136,21 +1349,18 @@ async fn handle_request(
         }
         Method::RegistryList => (handle_registry_list(state, params).await, None),
         Method::InstancePrewarm => (handle_prewarm(state, params).await, None),
-        Method::InstanceDispatch => handle_dispatch(state, session, params).await,
-        Method::InstanceSteer => (handle_steer(state, session, params).await, None),
-        Method::InstanceCancel => (handle_cancel(state, params).await, None),
-        Method::InstanceResume => handle_resume(state, session, params).await,
+        Method::InstanceDispatch => handle_dispatch(state, session, principal, params).await,
+        Method::InstanceSteer => (handle_steer(state, session, principal, params).await, None),
+        Method::InstanceCancel => (handle_cancel(state, session, params).await, None),
+        Method::InstanceResume => handle_resume(state, session, principal, params).await,
         Method::InstanceWatch => handle_watch(state, session, params).await,
-        Method::InstanceSubscribe => handle_subscribe(state, conn_id, params).await,
+        Method::InstanceSubscribe => handle_subscribe(state, session, params).await,
         Method::InstanceUnsubscribe => (handle_unsubscribe(state, conn_id, params).await, None),
         Method::InstanceFork => (handle_fork(state, params).await, None),
-        Method::InstanceEventsSince => (handle_events_since(state, params).await, None),
+        Method::InstanceEventsSince => (handle_events_since(state, session, params).await, None),
         Method::InstanceInspect => (handle_inspect(state, params).await, None),
-        Method::InstanceList => (handle_instance_list(state, params).await, None),
-        Method::InstanceHistory => (
-            handle_instance_history(state, session.role(), params).await,
-            None,
-        ),
+        Method::InstanceList => (handle_instance_list(state, session, params).await, None),
+        Method::InstanceHistory => (handle_instance_history(state, session, params).await, None),
         Method::TraceQuery => (handle_trace_query(state, params).await, None),
         Method::MetricsSummary => (handle_metrics_summary(state, params).await, None),
         Method::ArtifactGet => (handle_artifact_get(state, params).await, None),
@@ -1167,14 +1377,6 @@ async fn handle_request(
             (handle_set_permission_mode(state, params).await, None)
         }
         Method::InstancePermissionMode => (handle_permission_mode(state, params).await, None),
-        Method::InstanceClearTaint => (
-            handle_legacy_clear_taint_noop(
-                session.legacy_tool_permissions.load(Ordering::Acquire),
-                method,
-                params,
-            ),
-            None,
-        ),
         Method::InstanceAddPermissionRule => {
             (handle_add_permission_rule(state, params).await, None)
         }
@@ -1209,12 +1411,15 @@ async fn handle_request(
         Method::InstanceRedo => (handle_instance_redo(state, params).await, None),
         Method::InstanceCheckpoints => (handle_instance_checkpoints(state, params).await, None),
         Method::InstanceRestoreFiles => (handle_instance_restore_files(state, params).await, None),
-        Method::InstanceEdit => handle_instance_edit(state, conn_id, params).await,
+        Method::InstanceEdit => handle_instance_edit(state, session, params).await,
         Method::ProactiveCheck => (handle_proactive_check(state, params).await, None),
         Method::SandboxWorkspace => (handle_sandbox_workspace(state, params).await, None),
         Method::SubagentList => (handle_subagent_list(state, params).await, None),
         Method::SubagentResume => (handle_subagent_resume(state, params).await, None),
-        Method::SubagentAnswer => (handle_subagent_answer(state, params).await, None),
+        Method::SubagentAnswer => (
+            handle_subagent_answer(state, session, principal, params).await,
+            None,
+        ),
         Method::SubagentStop => (handle_subagent_stop(state, params).await, None),
         Method::SubagentDiscard => (handle_subagent_discard(state, params).await, None),
     }
@@ -1250,6 +1455,35 @@ struct HelloParams {
     proactive_cursors: HashMap<String, u64>,
     #[serde(default)]
     event_log: Option<String>,
+    #[serde(default)]
+    scope: Option<WireScope>,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct WireScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keys: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_prefix: Option<String>,
+}
+
+impl WireScope {
+    fn into_scope(self) -> Result<KeyScope, RpcError> {
+        match (self.keys, self.key_prefix) {
+            (Some(keys), None) if keys.is_empty() || keys.iter().any(String::is_empty) => Err(
+                RpcError::invalid_params("'scope.keys' must list at least one non-empty key"),
+            ),
+            (None, Some(prefix)) if prefix.is_empty() => Err(RpcError::invalid_params(
+                "'scope.key_prefix' must be non-empty",
+            )),
+            (Some(keys), None) => Ok(KeyScope::Keys(keys)),
+            (None, Some(prefix)) => Ok(KeyScope::KeyPrefix(prefix)),
+            _ => Err(RpcError::invalid_params(
+                "'scope' takes exactly one of 'keys' or 'key_prefix'",
+            )),
+        }
+    }
 }
 
 async fn handle_hello(
@@ -1257,6 +1491,12 @@ async fn handle_hello(
     session: &ConnSession,
     params: Value,
 ) -> Result<Value, RpcError> {
+    if session.hello_done.load(Ordering::Acquire) {
+        return Err(RpcError::invalid_request(
+            "'host.hello' was already completed on this connection; open a new connection \
+             to change role or scope",
+        ));
+    }
     let p: HelloParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
 
@@ -1265,6 +1505,16 @@ async fn handle_hello(
         p.min_protocol_version.as_deref(),
         p.max_protocol_version.as_deref(),
     )?;
+    let echoed_scope = p.scope.clone();
+    let scope = match p.scope {
+        Some(_) if !crate::wire::version_at_least(&negotiated, "0.16") => {
+            return Err(RpcError::invalid_params(format!(
+                "'scope' needs protocol 0.16; this connection negotiated {negotiated}"
+            )));
+        }
+        Some(scope) => Some(scope.into_scope()?),
+        None => None,
+    };
 
     let effective_role = match (p.role.as_deref(), p.observer) {
         (Some(r), _) => r,
@@ -1289,13 +1539,10 @@ async fn handle_hello(
             requested.as_str()
         )));
     }
-    let rich_events =
-        crate::wire::version_at_least(&negotiated, crate::methods::RICH_EVENTS_PROTOCOL);
-    if requested == PeerRole::Client && !rich_events {
-        return Err(RpcError::invalid_params(format!(
-            "the 'client' role needs protocol {} or later",
-            crate::methods::RICH_EVENTS_PROTOCOL
-        )));
+    if requested == PeerRole::Host && scope.is_some() {
+        return Err(RpcError::invalid_params(
+            "'scope' is for 'client' and 'observer' connections; a host serves every session",
+        ));
     }
     let role = match requested {
         PeerRole::Host => {
@@ -1328,14 +1575,11 @@ async fn handle_hello(
         other => other,
     };
     session.set_role(role);
-    session.rich_events.store(rich_events, Ordering::Release);
-    session.legacy_tool_permissions.store(
-        !crate::wire::version_at_least(
-            &negotiated,
-            crate::methods::LEGACY_TOOL_PERMISSIONS_PROTOCOL,
-        ),
-        Ordering::Release,
-    );
+    *session
+        .protocol_version
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = negotiated.clone();
+    *session.scope.lock().unwrap_or_else(|e| e.into_inner()) = scope;
     *session.label.lock().unwrap_or_else(|e| e.into_inner()) = p
         .label
         .map(|label| crate::agent_wire::clean_label(&label))
@@ -1345,8 +1589,13 @@ async fn handle_hello(
     session
         .ordered_requests
         .store(p.capabilities.ordered_requests, Ordering::Release);
-    let mut opt_out: HashSet<String> = p.capabilities.opt_out_notifications.into_iter().collect();
-    opt_out.extend(crate::methods::notifications_hidden_before(&negotiated));
+    negotiated.clone_into(
+        &mut session
+            .protocol_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    let opt_out: HashSet<String> = p.capabilities.opt_out_notifications.into_iter().collect();
     if !opt_out.is_empty() {
         state
             .hub
@@ -1355,7 +1604,7 @@ async fn handle_hello(
     }
     session.hello_done.store(true, Ordering::Release);
 
-    Ok(json!({
+    let mut reply = json!({
         "protocol_version": negotiated,
         "server_protocol_version": PROTOCOL_VERSION,
         "min_protocol_version": MIN_PROTOCOL_VERSION,
@@ -1365,6 +1614,7 @@ async fn handle_hello(
         "daemon_boot_id": state.runtime.boot_id(),
         "event_log": state.runtime.event_log_id().await.ok(),
         "reaped_orphans": state.reaped_orphans,
+        "max_inflight_requests": state.config.max_inflight_requests_per_conn.max(1),
         "capabilities": {
             "subscribe": true,
             "event_seq": true,
@@ -1378,10 +1628,18 @@ async fn handle_hello(
             "schedules": true,
             "proactive": true,
             "subagents": true,
-            "watch": rich_events,
+            "watch": true,
             "roles": ["host", "client", "observer"],
         },
-    }))
+    });
+    if session.speaks("0.16") {
+        reply["capabilities"]["principal"] = json!(true);
+        reply["capabilities"]["scope"] = json!(true);
+    }
+    if let Some(scope) = echoed_scope {
+        reply["scope"] = json!(scope);
+    }
+    Ok(reply)
 }
 
 async fn handle_daemon_stats(state: &DaemonState) -> Result<Value, RpcError> {
@@ -1413,6 +1671,7 @@ async fn handle_daemon_stats(state: &DaemonState) -> Result<Value, RpcError> {
         "active_turns": state.runtime.active_turn_count().await,
         "active_subagents": state.runtime.active_subagent_count(),
         "pending_host_callbacks": state.hub.pending_callback_count(),
+        "max_inflight_requests": state.config.max_inflight_requests_per_conn.max(1),
         "reaped_orphans": state.reaped_orphans,
         "active_hooks": active_hooks,
         "registered_counts": {
@@ -1786,7 +2045,6 @@ async fn handle_register_tool(
     let p: RegisterToolParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let conn_id = session.conn_id;
-    let legacy_tool_permissions = session.legacy_tool_permissions.load(Ordering::Acquire);
 
     let spec = ToolSpec {
         name: p.name.clone(),
@@ -1803,11 +2061,9 @@ async fn handle_register_tool(
     }
     tool.progress = Some(state.runtime.tool_progress_callback());
     let permission = match p.permission {
-        Some(Permission::Allow) if legacy_tool_permissions => Permission::AskIfMutating,
         Some(permission) => permission,
         None => match p.approval {
             Some(true) => Permission::Ask,
-            Some(false) if legacy_tool_permissions => Permission::AskIfMutating,
             Some(false) => Permission::Allow,
             None => Permission::default(),
         },
@@ -3142,11 +3398,86 @@ struct DispatchParams {
     #[serde(default)]
     stream_id: Option<String>,
     #[serde(default)]
+    deliver: Option<Deliver>,
+    #[serde(default)]
     parse_commands: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn session_rpc_error(session: &ConnSession, e: RuntimeError) -> RpcError {
+    if !session.speaks("0.16") {
+        return match e {
+            RuntimeError::AlreadyAnswered(_) | RuntimeError::InvalidResume { .. } => {
+                RpcError::validation(e.to_string())
+            }
+            other => runtime_rpc_error(other),
+        };
+    }
+    match &e {
+        RuntimeError::AlreadyAnswered(winner) => RpcError::with_code(
+            ALREADY_ANSWERED_CODE,
+            e.to_string(),
+            json!({
+                "interaction_id": winner.interaction_id,
+                "by": winner.by,
+                "principal": winner.principal,
+                "approved": winner.approved,
+                "decision": winner.decision,
+                "turn_id": winner.turn_id,
+            }),
+        ),
+        RuntimeError::InvalidResume {
+            interaction_id,
+            pending_interaction_id,
+            ..
+        } => RpcError::with_code(
+            INTERACTION_NOT_PENDING_CODE,
+            e.to_string(),
+            json!({
+                "interaction_id": interaction_id,
+                "pending_interaction_id": pending_interaction_id,
+            }),
+        ),
+        RuntimeError::Store(StoreError::IdempotencyConflict {
+            idempotency_key,
+            turn_id,
+            ..
+        }) => RpcError::with_code(
+            IDEMPOTENCY_CONFLICT_CODE,
+            e.to_string(),
+            json!({ "idempotency_key": idempotency_key, "turn_id": turn_id }),
+        ),
+        _ => runtime_rpc_error(e),
+    }
+}
+
+/// The protocol version from which a turn's events go only where `deliver` sends them.
+const DELIVERY_VERSION: &str = "0.16";
+
+/// Where the events of a turn a request starts are sent.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Deliver {
+    None,
+    Caller,
+}
+
+fn delivers_to_caller(
+    session: &ConnSession,
+    deliver: Option<Deliver>,
+    stream_id: Option<&str>,
+) -> bool {
+    if !session.speaks(DELIVERY_VERSION) {
+        return true;
+    }
+    match deliver {
+        Some(Deliver::Caller) => true,
+        Some(Deliver::None) => false,
+        None => stream_id.is_some(),
+    }
 }
 
 fn runtime_rpc_error(e: RuntimeError) -> RpcError {
@@ -3249,6 +3580,10 @@ struct CommandInvokeParams {
     name: String,
     #[serde(default)]
     args: Option<Value>,
+    #[serde(default, rename = "deliver")]
+    _deliver: Option<Deliver>,
+    #[serde(default, rename = "stream_id")]
+    _stream_id: Option<String>,
 }
 
 async fn handle_command_invoke(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
@@ -3266,6 +3601,7 @@ async fn handle_command_invoke(state: &DaemonState, params: Value) -> Result<Val
 async fn handle_dispatch(
     state: &Arc<DaemonState>,
     session: &ConnSession,
+    principal: Option<String>,
     params: Value,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
     let conn_id = session.conn_id;
@@ -3315,7 +3651,12 @@ async fn handle_dispatch(
         }
     }
 
-    let (fanout_rx, initial_durable_seq) = state.follow_with_durable_seq(&id).await;
+    let to_caller = delivers_to_caller(session, p.deliver, p.stream_id.as_deref());
+    let followed = if to_caller {
+        Some(state.follow_with_durable_seq(&id).await)
+    } else {
+        None
+    };
     let port_id = match p.port_id {
         Some(port) => port,
         None => state
@@ -3335,12 +3676,12 @@ async fn handle_dispatch(
             p.host_truth,
             p.idempotency_key.as_deref(),
             preamble,
-            session.answered_by(),
+            session.origin(principal),
         )
         .await
     {
         Ok(h) => h,
-        Err(e) => return (Err(runtime_rpc_error(e)), None),
+        Err(e) => return (Err(session_rpc_error(session, e)), None),
     };
 
     let reply = json!({
@@ -3349,6 +3690,9 @@ async fn handle_dispatch(
         "deduplicated": handle.deduplicated,
     });
 
+    let Some((fanout_rx, initial_durable_seq)) = followed else {
+        return (Ok(reply), None);
+    };
     if handle.deduplicated
         && let Some((ev_seq, terminal_ev)) = state
             .find_terminal_event_for_turn(&id, &handle.turn_id)
@@ -3601,20 +3945,26 @@ struct SubagentAnswerParams {
     decision: WireResumeDecision,
 }
 
-async fn handle_subagent_answer(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+async fn handle_subagent_answer(
+    state: &DaemonState,
+    session: &ConnSession,
+    principal: Option<String>,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: SubagentAnswerParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = schedule_instance(&p.template_id, &p.key)?;
     let result = state
         .runtime
-        .answer_subagent(
+        .answer_subagent_with(
             &id,
             &p.subagent_id,
             &p.interaction_id,
             p.decision.into_kernel(),
+            session.answerer(principal, None),
         )
         .await
-        .map_err(runtime_rpc_error)?;
+        .map_err(|e| session_rpc_error(session, e))?;
     Ok(result.to_tool_json())
 }
 
@@ -3691,22 +4041,6 @@ async fn handle_permission_mode(state: &DaemonState, params: Value) -> Result<Va
         .await
         .map_err(runtime_rpc_error)?;
     Ok(json!({ "mode": mode }))
-}
-
-/// Accepts the retired `instance.clear_taint` call from a pre-0.15 host without changing anything.
-///
-/// Approvals are per call since protocol 0.15 and no longer taint a session, but hosts built
-/// against older protocols still clear it after an approval. Current hosts get method-not-found.
-fn handle_legacy_clear_taint_noop(
-    legacy: bool,
-    method: &str,
-    params: Value,
-) -> Result<Value, RpcError> {
-    if !legacy {
-        return Err(RpcError::method_not_found(method));
-    }
-    InstanceKeyParams::parse(params)?;
-    Ok(json!({ "ok": true }))
 }
 
 #[derive(Deserialize)]
@@ -3973,16 +4307,12 @@ async fn handle_agent_delete(state: &DaemonState, params: Value) -> Result<Value
     if p.agent.is_empty() {
         return Err(RpcError::invalid_params("'agent' must be non-empty"));
     }
-    let result = state
+    let deleted = state
         .runtime
         .delete_agent(&p.agent)
         .await
         .map_err(runtime_rpc_error)?;
-    Ok(json!({
-        "agent": p.agent,
-        "deleted": result.deleted,
-        "skipped_ambiguous": result.skipped_ambiguous,
-    }))
+    Ok(json!({ "agent": p.agent, "deleted": deleted }))
 }
 
 #[derive(Deserialize)]
@@ -4051,21 +4381,26 @@ async fn handle_instance_export(state: &DaemonState, params: Value) -> Result<Va
 struct SteerParams {
     instance_id: String,
     content: String,
+    #[serde(default, rename = "deliver")]
+    _deliver: Option<Deliver>,
+    #[serde(default, rename = "stream_id")]
+    _stream_id: Option<String>,
 }
 
 async fn handle_steer(
     state: &DaemonState,
     session: &ConnSession,
+    principal: Option<String>,
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SteerParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
-    let applied = match session.answered_by() {
-        Some(by) => state.runtime.steer_as(&id, p.content, by).await,
-        None => state.runtime.steer(&id, p.content).await,
-    }
-    .map_err(|e| RpcError::internal(e.to_string()))?;
+    let applied = state
+        .runtime
+        .steer_from(&id, p.content, session.origin(principal))
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
     Ok(json!({
         "action": if applied { "queued" } else { "not_applied" },
         "applied": applied,
@@ -4183,11 +4518,13 @@ struct EditParams {
     subscribe_deltas: bool,
     #[serde(default)]
     stream_id: Option<String>,
+    #[serde(default)]
+    deliver: Option<Deliver>,
 }
 
 async fn handle_instance_edit(
     state: &Arc<DaemonState>,
-    conn_id: u64,
+    session: &ConnSession,
     params: Value,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
     let p: EditParams = match serde_json::from_value(params) {
@@ -4198,7 +4535,11 @@ async fn handle_instance_edit(
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e)), None),
     };
-    let (fanout_rx, initial_durable_seq) = state.follow_with_durable_seq(&id).await;
+    let followed = if delivers_to_caller(session, p.deliver, p.stream_id.as_deref()) {
+        Some(state.follow_with_durable_seq(&id).await)
+    } else {
+        None
+    };
     let handle = match state
         .runtime
         .edit(
@@ -4218,8 +4559,11 @@ async fn handle_instance_edit(
         "turn_id": handle.dispatch.turn_id,
         "undone": handle.undone,
     });
+    let Some((fanout_rx, initial_durable_seq)) = followed else {
+        return (Ok(reply), None);
+    };
     let fwd = PostReplyForward::live(
-        conn_id,
+        session.conn_id,
         p.stream_id,
         &id,
         Some(handle.dispatch.turn_id),
@@ -4235,13 +4579,19 @@ struct CancelParams {
     instance_id: String,
     #[serde(default = "default_cancel_scope")]
     scope: String,
+    #[serde(default)]
+    turn_id: Option<String>,
 }
 
 fn default_cancel_scope() -> String {
     "turn".into()
 }
 
-async fn handle_cancel(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+async fn handle_cancel(
+    state: &DaemonState,
+    session: &ConnSession,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: CancelParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
@@ -4249,6 +4599,37 @@ async fn handle_cancel(state: &DaemonState, params: Value) -> Result<Value, RpcE
         "tree" | "Tree" => CancelScope::Tree,
         _ => CancelScope::Turn,
     };
+    if session.speaks("0.16") {
+        let cancelled = match &p.turn_id {
+            Some(turn_id) => {
+                let cancelled = state
+                    .runtime
+                    .cancel_turn(&id, turn_id, scope)
+                    .await
+                    .map_err(runtime_rpc_error)?;
+                if cancelled {
+                    state.hub.cancel_instance_callbacks(&id.canonical());
+                }
+                return Ok(json!({ "cancelled": cancelled, "turn_id": turn_id }));
+            }
+            None => state
+                .runtime
+                .inspect(&id)
+                .await
+                .map_err(runtime_rpc_error)?
+                .and_then(|info| {
+                    info.active_turn
+                        .map(|turn| turn.turn_id)
+                        .or_else(|| info.suspended_interaction.is_some().then(String::new))
+                }),
+        };
+        state.hub.cancel_instance_callbacks(&id.canonical());
+        state.runtime.cancel(&id, scope).await;
+        return Ok(json!({
+            "cancelled": cancelled.is_some(),
+            "turn_id": cancelled.filter(|turn| !turn.is_empty()),
+        }));
+    }
     state.hub.cancel_instance_callbacks(&id.canonical());
     let was_resident = state.runtime.is_resident(&id).await;
     state.runtime.cancel(&id, scope).await;
@@ -4266,6 +4647,10 @@ struct ResumeParams {
     subscribe_deltas: bool,
     #[serde(default)]
     stream_id: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    deliver: Option<Deliver>,
 }
 
 #[derive(Deserialize)]
@@ -4317,10 +4702,10 @@ impl WireResumeDecision {
 async fn handle_resume(
     state: &Arc<DaemonState>,
     session: &ConnSession,
+    principal: Option<String>,
     params: Value,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
     let conn_id = session.conn_id;
-    let by = session.answered_by();
     let p: ResumeParams = match serde_json::from_value(params) {
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e.to_string())), None),
@@ -4329,6 +4714,7 @@ async fn handle_resume(
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e)), None),
     };
+    let answerer = session.answerer(principal, p.idempotency_key.clone());
     let plan_mode = match &p.decision {
         WireResumeDecision::ApprovePlan { mode } => Some(*mode),
         _ => None,
@@ -4339,49 +4725,35 @@ async fn handle_resume(
     };
     let decision = p.decision.into_kernel();
 
-    let (fanout_rx, initial_durable_seq) = state.follow_with_durable_seq(&id).await;
+    let followed = if delivers_to_caller(session, p.deliver, p.stream_id.as_deref()) {
+        Some(state.follow_with_durable_seq(&id).await)
+    } else {
+        None
+    };
 
-    let resumed = match (plan_mode, by) {
-        _ if answers.is_some() => {
-            let answers = answers.unwrap_or_default();
-            match session.answered_by() {
-                Some(by) => {
-                    state
-                        .runtime
-                        .answer_as(&id, p.interaction_id, answers, by)
-                        .await
-                }
-                None => state.runtime.answer(&id, p.interaction_id, answers).await,
-            }
-        }
-        (Some(mode), Some(by)) => {
+    let resumed = match (answers, plan_mode) {
+        (Some(answers), _) => {
             state
                 .runtime
-                .approve_plan_as(&id, p.interaction_id, mode, by)
+                .answer_with(&id, p.interaction_id, answers, answerer)
                 .await
         }
-        (Some(mode), None) => {
+        (None, Some(mode)) => {
             state
                 .runtime
-                .approve_plan(&id, p.interaction_id, mode)
-                .await
-        }
-        (None, Some(by)) => {
-            state
-                .runtime
-                .resume_as(&id, p.interaction_id, decision, by)
+                .approve_plan_with(&id, p.interaction_id, mode, answerer)
                 .await
         }
         (None, None) => {
             state
                 .runtime
-                .resume_with_meta(&id, p.interaction_id, decision)
+                .resume_with(&id, p.interaction_id, decision, answerer)
                 .await
         }
     };
     let handle = match resumed {
         Ok(h) => h,
-        Err(e) => return (Err(RpcError::validation(e.to_string())), None),
+        Err(e) => return (Err(session_rpc_error(session, e)), None),
     };
 
     let filter = if handle.turn_id.is_empty() {
@@ -4389,10 +4761,17 @@ async fn handle_resume(
     } else {
         Some(handle.turn_id.clone())
     };
-    let reply = json!({
-        "ok": true,
-        "turn_id": handle.turn_id,
-    });
+    let reply = if session.speaks("0.16") {
+        json!({ "turn_id": handle.turn_id, "replayed": handle.replayed })
+    } else {
+        json!({ "ok": true, "turn_id": handle.turn_id })
+    };
+    if handle.replayed {
+        return (Ok(reply), None);
+    }
+    let Some((fanout_rx, initial_durable_seq)) = followed else {
+        return (Ok(reply), None);
+    };
     let fwd = PostReplyForward::live(
         conn_id,
         p.stream_id,
@@ -4422,9 +4801,10 @@ struct SubscribeParams {
 
 async fn handle_subscribe(
     state: &Arc<DaemonState>,
-    conn_id: u64,
+    session: &ConnSession,
     params: Value,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
+    let conn_id = session.conn_id;
     let p: SubscribeParams = match serde_json::from_value(params) {
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e.to_string())), None),
@@ -4434,6 +4814,19 @@ async fn handle_subscribe(
         Err(e) => return (Err(RpcError::invalid_params(e)), None),
     };
 
+    let checked = session.speaks(CURSOR_VERSION);
+    let bounds = if checked {
+        let bounds = match CursorBounds::of(state, &id).await {
+            Ok(bounds) => bounds,
+            Err(e) => return (Err(e), None),
+        };
+        if let Err(e) = bounds.check(p.after_seq) {
+            return (Err(e), None);
+        }
+        Some(bounds)
+    } else {
+        None
+    };
     let (fanout_rx, info) = state.follow_and_inspect(&id).await;
     let latest_seq = info.latest_seq;
     let active_turn_id = info.active_turn_id;
@@ -4443,7 +4836,7 @@ async fn handle_subscribe(
         .register_subscription(conn_id, "sub", sub_cancel.clone())
         .await;
 
-    let reply = json!({
+    let mut reply = json!({
         "ok": true,
         "subscription_id": subscription_id,
         "instance_id": id.canonical(),
@@ -4451,6 +4844,14 @@ async fn handle_subscribe(
         "latest_seq": latest_seq,
         "active_turn_id": active_turn_id,
     });
+    if let Some(bounds) = bounds {
+        reply["latest_seq"] = json!(latest_seq.max(bounds.latest_seq));
+        reply["oldest_seq"] = json!(bounds.oldest_seq);
+        reply["active_turn"] = info
+            .active_turn
+            .as_ref()
+            .map_or(Value::Null, active_turn_snapshot);
+    }
 
     let fwd = PostReplyForward::Subscribe {
         conn_id,
@@ -4464,6 +4865,7 @@ async fn handle_subscribe(
         until_terminal: p.until_terminal,
         fanout_rx,
         sub_cancel,
+        check_cursor: checked,
     };
     (Ok(reply), Some(fwd))
 }
@@ -4504,15 +4906,6 @@ async fn handle_watch(
     session: &ConnSession,
     params: Value,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
-    if !session.rich_events.load(Ordering::Acquire) {
-        return (
-            Err(RpcError::invalid_params(format!(
-                "instance.watch needs protocol {} or later",
-                crate::methods::RICH_EVENTS_PROTOCOL
-            ))),
-            None,
-        );
-    }
     let p: WatchParams = match serde_json::from_value(params) {
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e.to_string())), None),
@@ -4541,6 +4934,7 @@ async fn handle_watch(
             instance_id: id.canonical(),
             fanout_rx,
             cancel,
+            previous_shapes: !session.speaks("0.16"),
         }),
     )
 }
@@ -4577,32 +4971,127 @@ fn default_events_limit() -> usize {
     100
 }
 
-async fn handle_events_since(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+/// The protocol version from which cursors are checked and replies report `oldest_seq`.
+const CURSOR_VERSION: &str = "0.16";
+
+/// Where an instance's stored events start and end, to check a cursor against.
+struct CursorBounds {
+    latest_seq: u64,
+    oldest_seq: u64,
+    first_seq: Option<u64>,
+}
+
+impl CursorBounds {
+    async fn of(state: &DaemonState, id: &InstanceId) -> Result<Self, RpcError> {
+        let info = state
+            .runtime
+            .inspect(id)
+            .await
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        Ok(match info {
+            Some(info) => Self {
+                latest_seq: info.latest_event_seq,
+                oldest_seq: info.oldest_event_seq.max(1),
+                first_seq: Some(info.first_event_seq.max(1)),
+            },
+            None => Self {
+                latest_seq: 0,
+                oldest_seq: 1,
+                first_seq: None,
+            },
+        })
+    }
+
+    fn check(&self, after_seq: u64) -> Result<(), RpcError> {
+        let data = json!({
+            "after_seq": after_seq,
+            "latest_seq": self.latest_seq,
+            "oldest_seq": self.oldest_seq,
+        });
+        let before_first = self.first_seq.is_none_or(|first| after_seq + 1 < first);
+        if after_seq > 0 && (before_first || after_seq + 1 < self.oldest_seq) {
+            return Err(RpcError::cursor_expired(
+                format!(
+                    "cursor {after_seq} is from events that are no longer stored; resync from history"
+                ),
+                data,
+            ));
+        }
+        if after_seq > self.latest_seq {
+            return Err(RpcError::cursor_invalid(
+                format!(
+                    "cursor {after_seq} is past the newest stored event {}",
+                    self.latest_seq
+                ),
+                data,
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn handle_events_since(
+    state: &DaemonState,
+    session: &ConnSession,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: EventsSinceParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
     let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
+    let checked = session.speaks(CURSOR_VERSION);
+    let bounds = if checked {
+        let bounds = CursorBounds::of(state, &id).await?;
+        bounds.check(p.after_seq)?;
+        Some(bounds)
+    } else {
+        None
+    };
     let events = state
         .runtime
         .events_since(&id, p.after_seq, limit)
         .await
         .map_err(|e| RpcError::internal(e.to_string()))?;
-    let latest_seq = events.last().map(|e| e.event_seq).unwrap_or(p.after_seq);
-    let events: Vec<Value> = events
-        .into_iter()
-        .map(|record| {
-            let proactive = is_proactive_host_event(&record.event);
-            let mut out = json!(record);
-            if proactive {
-                out["proactive"] = json!(true);
-            }
-            out
-        })
-        .collect();
-    Ok(json!({
-        "events": events,
-        "latest_seq": latest_seq,
-    }))
+    let bounds = match bounds {
+        Some(_) => {
+            let after_read = CursorBounds::of(state, &id).await?;
+            after_read.check(p.after_seq)?;
+            Some(after_read)
+        }
+        None => None,
+    };
+    let page_end = events.last().map(|e| e.event_seq).unwrap_or(p.after_seq);
+    let events: Vec<Value> = if bounds.is_some() {
+        let model_info = state.runtime.template_primary_model(&id.template_id).await;
+        events
+            .into_iter()
+            .map(|record| durable_record(record, model_info.as_ref(), state.runtime.pricing()))
+            .collect()
+    } else {
+        events
+            .into_iter()
+            .filter(|record| durable_kind(&record.event) != Some(DurableKind::Answer))
+            .map(|record| {
+                let proactive = is_proactive_host_event(&record.event);
+                let mut out = json!(record);
+                if proactive {
+                    out["proactive"] = json!(true);
+                }
+                out
+            })
+            .collect()
+    };
+    Ok(match bounds {
+        Some(bounds) => json!({
+            "events": events,
+            "latest_seq": bounds.latest_seq.max(page_end),
+            "oldest_seq": bounds.oldest_seq,
+        }),
+        None => json!({
+            "events": events,
+            "latest_seq": page_end,
+        }),
+    })
 }
 
 #[derive(Deserialize)]
@@ -4639,9 +5128,15 @@ struct InstanceListParams {
     limit: usize,
     #[serde(default)]
     offset: usize,
+    #[serde(default)]
+    key: Option<String>,
 }
 
-async fn handle_instance_list(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+async fn handle_instance_list(
+    state: &DaemonState,
+    session: &ConnSession,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: InstanceListParams = serde_json::from_value(params).unwrap_or_default();
     let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
     let rows = state
@@ -4652,6 +5147,8 @@ async fn handle_instance_list(state: &DaemonState, params: Value) -> Result<Valu
                 lifecycle: p.lifecycle,
                 limit,
                 offset: p.offset,
+                key: p.key,
+                scope: session.scope(),
             },
             p.resident_only,
         )
@@ -4671,9 +5168,10 @@ struct InstanceHistoryParams {
 
 async fn handle_instance_history(
     state: &DaemonState,
-    role: PeerRole,
+    session: &ConnSession,
     params: Value,
 ) -> Result<Value, RpcError> {
+    let role = session.role();
     let p: InstanceHistoryParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
@@ -4687,6 +5185,18 @@ async fn handle_instance_history(
         state.runtime.redact_user_messages(&mut entries);
     }
     let latest_seq = entries.last().map(|e| e.seq).unwrap_or(p.after_seq);
+    let mut entries =
+        serde_json::to_value(entries).map_err(|e| RpcError::internal(e.to_string()))?;
+    let current = session.speaks("0.16");
+    for entry in entries.as_array_mut().into_iter().flatten() {
+        if !current {
+            if let Some(metadata) = entry.get_mut("metadata").and_then(Value::as_object_mut) {
+                metadata.remove("principal");
+            }
+        } else if let Some(principal) = entry["metadata"].get("principal").cloned() {
+            entry["principal"] = principal;
+        }
+    }
     Ok(json!({
         "entries": entries,
         "latest_seq": latest_seq,
@@ -4714,7 +5224,8 @@ struct TraceQueryParams {
 }
 
 async fn handle_trace_query(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let p: TraceQueryParams = serde_json::from_value(params).unwrap_or_default();
+    let p: TraceQueryParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
     let traces = state
         .runtime
@@ -4754,7 +5265,8 @@ struct MetricsSummaryParams {
 }
 
 async fn handle_metrics_summary(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let p: MetricsSummaryParams = serde_json::from_value(params).unwrap_or_default();
+    let p: MetricsSummaryParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let summary = state
         .runtime
         .metrics_summary(&MetricsQuery {
@@ -5121,13 +5633,11 @@ fn spawn_instance_pump(
                 }
                 RawStreamItem::Host(h) => {
                     let ev_turn_id = host_event_turn_id(&h.event).to_string();
-                    let is_terminal = is_terminal_host_event(&h.event);
-                    let head_move = is_head_move_event(&h.event);
-                    if (is_terminal || head_move)
+                    if let Some(kind) = durable_kind(&h.event)
                         && let Some(ref id) = parsed_id
                         && let Ok(recs) = state.runtime.events_since(id, durable_seq, 32).await
                         && let Some(rec) = recs.into_iter().rev().find(|r| {
-                            r.turn_id == ev_turn_id && is_head_move_event(&r.event) == head_move
+                            r.turn_id == ev_turn_id && durable_kind(&r.event) == Some(kind)
                         })
                     {
                         durable_seq = rec.event_seq;
@@ -5237,12 +5747,14 @@ fn spawn_event_forwarder(
                 instance_id,
                 fanout_rx,
                 cancel,
+                previous_shapes,
             } => {
                 forward_rich_events(
                     &state,
                     conn_id,
                     &watch_id,
                     &instance_id,
+                    previous_shapes,
                     fanout_rx,
                     forwarding_cancelled(&conn_shutdown, &peer_closed, Some(&cancel)),
                 )
@@ -5267,7 +5779,7 @@ fn spawn_event_forwarder(
                     model_info.as_ref(),
                     state.runtime.pricing(),
                 );
-                peer.reliable(&state, method, payload).await;
+                peer.reliable(&state, method, payload, true).await;
             }
             PostReplyForward::Live {
                 conn_id,
@@ -5292,6 +5804,7 @@ fn spawn_event_forwarder(
                     conn_shutdown,
                     peer_closed,
                     None,
+                    false,
                 )
                 .await;
             }
@@ -5307,6 +5820,7 @@ fn spawn_event_forwarder(
                 until_terminal,
                 fanout_rx,
                 sub_cancel,
+                check_cursor,
             } => {
                 forward_fanout_to_peer(
                     state.clone(),
@@ -5321,6 +5835,7 @@ fn spawn_event_forwarder(
                     conn_shutdown,
                     peer_closed,
                     Some(sub_cancel),
+                    check_cursor,
                 )
                 .await;
 
@@ -5365,6 +5880,7 @@ async fn send_stream_gap(
             "skipped": skipped,
             "event_seq": event_seq,
         }),
+        false,
     )
     .await;
 }
@@ -5389,6 +5905,7 @@ async fn send_stream_lost(
             "resume_from_seq": event_seq,
             "event_seq": event_seq,
         }),
+        false,
     )
     .await;
 }
@@ -5431,6 +5948,7 @@ async fn forward_fanout_to_peer(
     conn_shutdown: CancellationToken,
     peer_closed: CancellationToken,
     sub_cancel: Option<CancellationToken>,
+    check_cursor: bool,
 ) {
     let model_info = state.runtime.template_primary_model(&template_id).await;
     let parsed_id = parse_instance_id(&instance_id).ok();
@@ -5454,18 +5972,22 @@ async fn forward_fanout_to_peer(
 
     if explicit_subscription {
         loop {
-            let Some(page) = replay_page_cancellable(
-                &replay,
-                &mut outbox_cursor,
-                stop_on_terminal || filter_turn_id.is_some(),
-                cancellation(),
-            )
-            .await
-            else {
-                return;
+            let page = tokio::select! {
+                biased;
+                () = cancellation() => return,
+                page = replay.checked_page(
+                    &mut outbox_cursor,
+                    stop_on_terminal || filter_turn_id.is_some(),
+                    check_cursor,
+                ) => page,
             };
             match page {
                 OutboxPage::Terminal => return,
+                OutboxPage::Expired => {
+                    send_stream_gap(&state, &peer, &instance_id, "", "events", 0, outbox_cursor)
+                        .await;
+                    return;
+                }
                 OutboxPage::More => {}
                 OutboxPage::Drained => break,
             }
@@ -5579,7 +6101,7 @@ async fn forward_fanout_to_peer(
                     continue;
                 }
                 let is_terminal = is_terminal_host_event(&event);
-                let is_durable = is_terminal || is_head_move_event(&event);
+                let is_durable = durable_kind(&event).is_some();
                 if is_durable && event_seq > 0 {
                     if explicit_subscription {
                         if event_seq > outbox_cursor.saturating_add(1) {
@@ -5629,7 +6151,8 @@ async fn forward_fanout_to_peer(
                     model_info.as_ref(),
                     state.runtime.pricing(),
                 );
-                peer.reliable(&state, method, payload).await;
+                peer.reliable(&state, method, payload, is_durable && event_seq > 0)
+                    .await;
                 if is_terminal {
                     saw_terminal = true;
                     if stop_on_terminal {
@@ -5666,7 +6189,7 @@ async fn forward_fanout_to_peer(
                 };
                 last_durable_seq = next_durable_seq;
                 match delivery {
-                    AgentDelivery::Reliable => peer.reliable(&state, method, payload).await,
+                    AgentDelivery::Reliable => peer.reliable(&state, method, payload, false).await,
                     AgentDelivery::Delta if !subscribe_deltas => {}
                     AgentDelivery::Delta | AgentDelivery::Ephemeral => {
                         match peer.ephemeral(&state, method, payload).await {
@@ -5802,6 +6325,7 @@ async fn forward_rich_events(
     conn_id: u64,
     watch_id: &str,
     instance_id: &str,
+    previous_shapes: bool,
     mut fanout_rx: broadcast::Receiver<FanoutEvent>,
     cancelled: impl std::future::Future<Output = ()>,
 ) {
@@ -5825,10 +6349,16 @@ async fn forward_rich_events(
                 },
             },
         };
+        let event = if previous_shapes {
+            crate::agent_wire::previous_agent_event(event)
+        } else {
+            event
+        };
         let payload = json!({
             "instance_id": instance_id,
             "watch_id": watch_id,
             "event": event,
+            "durable": false,
         });
         if !state
             .hub
@@ -5862,6 +6392,7 @@ enum OutboxPage {
     More,
     Drained,
     Terminal,
+    Expired,
 }
 
 struct StreamPeer {
@@ -5870,19 +6401,20 @@ struct StreamPeer {
 }
 
 impl StreamPeer {
-    fn tag(&self, mut payload: Value) -> Value {
-        if let Some(stream_id) = &self.stream_id
-            && let Some(fields) = payload.as_object_mut()
-        {
-            fields.insert("stream_id".into(), json!(stream_id));
+    fn tag(&self, mut payload: Value, durable: bool) -> Value {
+        if let Some(fields) = payload.as_object_mut() {
+            if let Some(stream_id) = &self.stream_id {
+                fields.insert("stream_id".into(), json!(stream_id));
+            }
+            fields.insert("durable".into(), json!(durable));
         }
         payload
     }
 
-    async fn reliable(&self, state: &DaemonState, method: &str, payload: Value) {
+    async fn reliable(&self, state: &DaemonState, method: &str, payload: Value, durable: bool) {
         state
             .hub
-            .notify_peer_reliable(self.conn_id, method, self.tag(payload))
+            .notify_peer_reliable(self.conn_id, method, self.tag(payload, durable))
             .await;
     }
 
@@ -5894,7 +6426,7 @@ impl StreamPeer {
     ) -> EphemeralSendStatus {
         state
             .hub
-            .notify_peer_ephemeral(self.conn_id, method, self.tag(payload))
+            .notify_peer_ephemeral(self.conn_id, method, self.tag(payload, false))
             .await
     }
 }
@@ -5910,6 +6442,15 @@ struct OutboxReplay<'a> {
 
 impl OutboxReplay<'_> {
     async fn page(&self, cursor: &mut u64, stop_on_terminal: bool) -> OutboxPage {
+        self.checked_page(cursor, stop_on_terminal, false).await
+    }
+
+    async fn checked_page(
+        &self,
+        cursor: &mut u64,
+        stop_on_terminal: bool,
+        check_cursor: bool,
+    ) -> OutboxPage {
         let Some(id) = self.parsed_id else {
             return OutboxPage::Drained;
         };
@@ -5921,6 +6462,15 @@ impl OutboxReplay<'_> {
         else {
             return OutboxPage::Drained;
         };
+        if check_cursor {
+            let still_stored = match CursorBounds::of(self.state, id).await {
+                Ok(bounds) => bounds.check(*cursor).is_ok(),
+                Err(_) => false,
+            };
+            if !still_stored {
+                return OutboxPage::Expired;
+            }
+        }
         let starting_seq = *cursor;
         let has_more = events.len() == OUTBOX_PAGE_SIZE;
         for record in events {
@@ -5943,7 +6493,7 @@ impl OutboxReplay<'_> {
                 self.model_info,
                 self.state.runtime.pricing(),
             );
-            self.peer.reliable(self.state, method, payload).await;
+            self.peer.reliable(self.state, method, payload, true).await;
             if terminal && stop_on_terminal {
                 return OutboxPage::Terminal;
             }
@@ -5957,6 +6507,47 @@ impl OutboxReplay<'_> {
     }
 }
 
+fn durable_record(
+    record: borril_runtime::DurableEventRecord,
+    model_info: Option<&(String, String)>,
+    pricing: &borril_providers::PricingRegistry,
+) -> Value {
+    let (kind, mut data) = format_host_event(
+        &record.instance_id,
+        record.event,
+        record.event_seq,
+        0,
+        model_info,
+        pricing,
+    );
+    if let Some(fields) = data.as_object_mut() {
+        for envelope in ["instance_id", "event_seq", "stream_seq"] {
+            fields.remove(envelope);
+        }
+        if kind != "interaction.answered" {
+            fields.remove("turn_id");
+        }
+    }
+    json!({
+        "type": kind,
+        "event_seq": record.event_seq,
+        "turn_id": record.turn_id,
+        "durable": true,
+        "created_at_ms": record.created_at_ms,
+        "data": data,
+    })
+}
+
+fn active_turn_snapshot(turn: &borril_runtime::LiveTurnStatus) -> Value {
+    json!({
+        "turn_id": turn.turn_id,
+        "state": turn.phase,
+        "tool": turn.tool.as_ref().map(|tool| json!({"call_id": tool.call_id, "name": tool.name})),
+        "text": turn.text,
+        "stream_seq": turn.text_stream_seq,
+    })
+}
+
 fn is_terminal_host_event(ev: &HostEvent) -> bool {
     matches!(
         ev,
@@ -5966,6 +6557,25 @@ fn is_terminal_host_event(ev: &HostEvent) -> bool {
 
 fn is_head_move_event(ev: &HostEvent) -> bool {
     matches!(ev, HostEvent::TurnsUndone(_) | HostEvent::TurnsRedone(_))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DurableKind {
+    Terminal,
+    HeadMove,
+    Answer,
+}
+
+fn durable_kind(ev: &HostEvent) -> Option<DurableKind> {
+    if is_terminal_host_event(ev) {
+        Some(DurableKind::Terminal)
+    } else if is_head_move_event(ev) {
+        Some(DurableKind::HeadMove)
+    } else if matches!(ev, HostEvent::InteractionAnswered { .. }) {
+        Some(DurableKind::Answer)
+    } else {
+        None
+    }
 }
 
 fn is_proactive_host_event(ev: &HostEvent) -> bool {
@@ -6130,6 +6740,29 @@ fn format_host_event_fields(
         HostEvent::TurnsRedone(report) => (
             Notification::TurnsRedone.name(),
             head_move_payload(instance_id, &report, event_seq, stream_seq),
+        ),
+        HostEvent::InteractionAnswered {
+            turn_id,
+            interaction_id,
+            approved,
+            decision,
+            by,
+            principal,
+            idempotency_key,
+        } => (
+            Notification::InteractionAnswered.name(),
+            json!({
+                "instance_id": instance_id,
+                "turn_id": turn_id,
+                "interaction_id": interaction_id,
+                "approved": approved,
+                "decision": decision,
+                "by": by,
+                "principal": principal,
+                "idempotency_key": idempotency_key,
+                "event_seq": event_seq,
+                "stream_seq": stream_seq,
+            }),
         ),
         HostEvent::ToolSettled {
             turn_id,
@@ -6660,6 +7293,7 @@ async fn proactive_notification(
     payload["template_id"] = json!(template_id);
     payload["key"] = json!(key);
     payload["event_seq"] = json!(record.event_seq);
+    payload["durable"] = json!(true);
     payload["cursor"] = json!(entry.cursor);
     payload["proactive"] = json!(!scheduled);
     payload["source"] = json!(if scheduled { "schedule" } else { "proactive" });
@@ -6677,6 +7311,7 @@ async fn forward_live_proactive_event(
     payload["template_id"] = json!(instance_id.template_id);
     payload["key"] = json!(instance_id.key);
     payload["proactive"] = json!(true);
+    payload["durable"] = json!(false);
     let Ok(peer) = state
         .hub
         .resolve_template_peer(&instance_id.template_id)
@@ -6724,6 +7359,7 @@ mod tests {
                 &host_session(conn_id),
                 "registry.register_tool",
                 params,
+                None,
             )
             .await
             .0

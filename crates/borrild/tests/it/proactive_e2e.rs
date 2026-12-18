@@ -127,7 +127,7 @@ async fn proactive_turns_and_failures_reach_the_host_that_registered_the_templat
     let hello = host
         .call(
             "host.hello",
-            json!({ "protocol_version": "0.3", "host_id": "pro-host", "role": "host" }),
+            json!({ "protocol_version": "0.15", "host_id": "pro-host", "role": "host" }),
         )
         .await
         .unwrap();
@@ -285,7 +285,7 @@ async fn connect_as(
         .call(
             "host.hello",
             json!({
-                "protocol_version": "0.3",
+                "protocol_version": "0.15",
                 "host_id": host_id,
                 "takeover": true,
                 "role": "host",

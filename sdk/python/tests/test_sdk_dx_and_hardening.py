@@ -600,12 +600,12 @@ class TestOfflineSessions(unittest.IsolatedAsyncioTestCase):
         ) as agent:
             session = agent.session("alice")
             fresh = await session.inspect()
-            self.assertFalse(fresh["found"])
-            self.assertEqual((await session.history())["entries"], [])
+            self.assertFalse(fresh.found)
+            self.assertEqual((await session.history()).entries, [])
             result = await session.run("Weather in Paris?")
             self.assertEqual(result.text, "Paris is sunny.")
             self.assertEqual(sessions, ["alice"])
-            self.assertTrue((await session.inspect())["found"])
+            self.assertTrue((await session.inspect()).found)
 
     async def test_stream_tool_results_carry_the_masked_result_the_model_saw(
         self,

@@ -357,14 +357,7 @@ async fn rich_client_events_reach_the_wire_and_only_durable_ones_replay() {
         "details reached the model"
     );
 
-    let mut old = Conn::open(&sock, "0.7", "observer").await;
-    old.rpc(
-        "instance.subscribe",
-        json!({"instance_id": "coder:u1", "after_seq": 0, "subscribe_deltas": true}),
-    )
-    .await
-    .unwrap();
-    let mut new = Conn::open(&sock, "0.8", "observer").await;
+    let mut new = Conn::open(&sock, "0.15", "observer").await;
     new.rpc(
         "instance.subscribe",
         json!({"instance_id": "coder:u1", "after_seq": 0, "subscribe_deltas": true}),
@@ -380,23 +373,8 @@ async fn rich_client_events_reach_the_wire_and_only_durable_ones_replay() {
         .unwrap();
     let second_id = second["turn_id"].as_str().unwrap().to_string();
     host.until_completed(&second_id).await;
-    old.until_completed(&second_id).await;
     new.until_completed(&second_id).await;
 
-    assert!(
-        old.of("turn.completed")
-            .iter()
-            .any(|p| p["turn_id"] == turn_id.as_str()),
-        "durable events replay after a reconnect"
-    );
-    for method in [
-        "model.usage",
-        "tool.args_delta",
-        "tool.progress",
-        "turn.retrying",
-    ] {
-        assert!(old.of(method).is_empty(), "a 0.7 client got {method}");
-    }
     let replayed_usage: Vec<_> = new
         .of("model.usage")
         .into_iter()

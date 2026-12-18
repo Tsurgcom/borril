@@ -16,7 +16,6 @@ from borril import (
     DialogAnswer,
     ProviderSpec,
     ResumeDecision,
-    Suspended,
     interaction_dialog,
 )
 
@@ -71,26 +70,6 @@ class TestDialogShape(unittest.TestCase):
                 self.assertEqual(
                     derived, Dialog.from_wire(expected), interaction["kind"]
                 )
-
-    def test_a_pre_0_15_tainted_approval_derives_the_tool_approval_dialog(self) -> None:
-        payload = {
-            "call_id": "c1",
-            "tool_name": "write_note",
-            "args": {"text": "hi"},
-        }
-        current = interaction_dialog("tool_approval", "approve_c1", "Approve?", payload)
-        legacy = interaction_dialog(
-            "tainted_tool_approval", "approve_c1", "Approve?", payload
-        )
-        self.assertIsNotNone(current)
-        self.assertEqual(legacy, current)
-        event = Suspended(
-            interaction_id="approve_c1",
-            kind="tainted_tool_approval",
-            prompt="Approve?",
-            payload=payload,
-        )
-        self.assertEqual(event.dialog, current)
 
     def test_an_answer_decision_goes_on_the_wire(self) -> None:
         decision = ResumeDecision.answer(

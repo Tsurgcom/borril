@@ -54,12 +54,11 @@ class TestModelSwitchingAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
                 reply = await session.run("Again.")
                 self.assertEqual(reply.text, "From opus.")
                 self.assertEqual(mock_llm.seen_bodies[-1]["model"], "claude-opus-4-5")
-                inspected = await session.inspect()
+                inspected = (await session.inspect()).instance
+                assert inspected is not None
+                self.assertEqual(inspected.raw["model"]["model"], "claude-opus-4-5")
                 self.assertEqual(
-                    inspected["instance"]["model"]["model"], "claude-opus-4-5"
-                )
-                self.assertEqual(
-                    inspected["instance"]["model_override"]["reasoning_effort"], "high"
+                    inspected.raw["model_override"]["reasoning_effort"], "high"
                 )
 
                 back = await session.reset_model()

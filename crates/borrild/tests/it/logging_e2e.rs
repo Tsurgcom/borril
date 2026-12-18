@@ -136,7 +136,7 @@ async fn wasm_plugin_log_lines_go_to_stderr_and_stdout_carries_only_frames() {
         }
     });
 
-    let hello = json!({"protocol_version": "0.3", "host_id": "log-host", "role": "host"});
+    let hello = json!({"protocol_version": "0.15", "host_id": "log-host", "role": "host"});
     rpc(&mut stdout, &mut stdin, 1, "host.hello", hello).await;
     rpc(
         &mut stdout,

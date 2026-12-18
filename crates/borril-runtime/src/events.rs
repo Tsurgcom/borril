@@ -47,10 +47,21 @@ impl ToolProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MessageSource {
-    /// The host or one of its clients, named by its label when it gave one.
+    /// The host, named by its label when it gave one.
     Host {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
+        /// The end user the request acted for, when it named one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        principal: Option<String>,
+    },
+    /// A client connection, named by its label when it gave one.
+    Client {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+        /// The end user the request acted for, when it named one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        principal: Option<String>,
     },
     /// A schedule of the instance fired.
     Schedule,
@@ -58,6 +69,40 @@ pub enum MessageSource {
     Proactive,
     /// Another agent sent it over the message bus.
     Agent { from: String },
+}
+
+impl MessageSource {
+    /// The source of a message that `origin` sent.
+    pub fn of(origin: &Origin) -> Self {
+        let by = origin.by.clone();
+        let principal = origin.principal.clone();
+        if origin.client {
+            Self::Client { by, principal }
+        } else {
+            Self::Host { by, principal }
+        }
+    }
+}
+
+/// Who sent a message or answered an interaction through the runtime.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Origin {
+    /// The sending connection's label, such as an attached terminal's.
+    pub by: Option<String>,
+    /// The end user the request acted for.
+    pub principal: Option<String>,
+    /// Whether a client connection sent it, rather than the host.
+    pub client: bool,
+}
+
+impl Origin {
+    /// An origin named only by a label.
+    pub fn by(by: impl Into<String>) -> Self {
+        Self {
+            by: Some(by.into()),
+            ..Self::default()
+        }
+    }
 }
 
 /// One attachment of a message, without its content.
@@ -260,6 +305,9 @@ pub enum AgentEvent {
         /// Who answered, when the answer named itself, such as an attached terminal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
+        /// The end user the answering request acted for, when it named one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        principal: Option<String>,
     },
     /// The session's permission mode changed: set by the host or a client, or left when a
     /// plan was approved. `mode` is the mode the session's next call is decided in.
@@ -397,6 +445,7 @@ impl AgentEvent {
                 details: None,
             }),
             HostEvent::StreamFlushBarrier { .. }
+            | HostEvent::InteractionAnswered { .. }
             | HostEvent::ToolStarted { .. }
             | HostEvent::ToolFinished { .. }
             | HostEvent::ProactiveCheckFailed { .. } => None,
@@ -425,6 +474,7 @@ pub fn host_event_turn_id(ev: &HostEvent) -> &str {
         | HostEvent::TurnSuspended { turn_id, .. }
         | HostEvent::TurnFinished { turn_id, .. }
         | HostEvent::ToolJudged { turn_id, .. }
+        | HostEvent::InteractionAnswered { turn_id, .. }
         | HostEvent::ProactiveCheckFailed {
             check_id: turn_id, ..
         } => turn_id.as_str(),

@@ -107,7 +107,7 @@ class TestProactive(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(declined["well_formed"])
                     history = await session.history()
                     self.assertEqual(
-                        sum(1 for e in history["entries"] if "UserInput" in e["kind"]),
+                        sum(1 for e in history.entries if "UserInput" in e["kind"]),
                         1,
                     )
 

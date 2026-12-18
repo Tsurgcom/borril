@@ -101,12 +101,42 @@ pub struct PeerConnection {
     pub next_stream_seq: Arc<AtomicU64>,
     pub closed: Arc<AtomicBool>,
     pub opt_out_notifications: Arc<RwLock<HashSet<String>>>,
+    pub protocol_version: Arc<StdMutex<String>>,
 }
 
 impl PeerConnection {
     pub fn next_seq(&self) -> u64 {
         self.next_stream_seq.fetch_add(1, Ordering::AcqRel)
     }
+
+    fn marks_durable(&self) -> bool {
+        crate::wire::version_at_least(
+            &self
+                .protocol_version
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            DURABLE_MARKER_VERSION,
+        )
+    }
+}
+
+/// The protocol version from which every event notification says whether it is durable.
+pub const DURABLE_MARKER_VERSION: &str = "0.16";
+
+/// Shapes an event notification for a peer: a peer that speaks [`DURABLE_MARKER_VERSION`]
+/// keeps `durable` and gets `event_seq` only on durable events; an older peer keeps
+/// `event_seq` and never sees `durable`.
+fn shape_event_for_peer(conn: &PeerConnection, mut params: Value) -> Value {
+    if let Some(fields) = params.as_object_mut()
+        && let Some(durable) = fields.get("durable").map(|d| d.as_bool() == Some(true))
+    {
+        if !conn.marks_durable() {
+            fields.remove("durable");
+        } else if !durable {
+            fields.remove("event_seq");
+        }
+    }
+    params
 }
 
 struct PendingCallback {
@@ -559,9 +589,13 @@ impl PeerRpcHub {
         let Some(conn) = peer else {
             return false;
         };
-        if conn.opt_out_notifications.read().await.contains(&method) {
+        if conn.opt_out_notifications.read().await.contains(&method)
+            || (method == crate::methods::Notification::InteractionAnswered.name()
+                && !conn.marks_durable())
+        {
             return true;
         }
+        let params = shape_event_for_peer(&conn, params);
         let seq = conn.next_seq();
         conn.reliable_tx
             .send(SequencedFrame {
@@ -586,6 +620,7 @@ impl PeerRpcHub {
         if conn.opt_out_notifications.read().await.contains(&method) {
             return EphemeralSendStatus::Sent;
         }
+        let params = shape_event_for_peer(&conn, params);
         let seq = conn.next_seq();
         match conn.ephemeral_tx.try_send(SequencedFrame {
             seq,
@@ -1619,6 +1654,7 @@ mod tests {
             next_stream_seq: Arc::new(AtomicU64::new(1)),
             closed: Arc::new(AtomicBool::new(false)),
             opt_out_notifications: Arc::new(RwLock::new(HashSet::new())),
+            protocol_version: Arc::new(StdMutex::new(crate::wire::PROTOCOL_VERSION.into())),
         }
     }
 

@@ -1,17 +1,5 @@
 //! The daemon's JSON-RPC and notification contract in one table.
 
-use crate::wire::version_at_least;
-
-/// Protocol version that introduced rich client events, the client role and `instance.watch`.
-pub const RICH_EVENTS_PROTOCOL: &str = "0.13";
-
-/// Protocol version from which tool permissions are sent explicitly instead of the legacy
-/// approval flag.
-pub const LEGACY_TOOL_PERMISSIONS_PROTOCOL: &str = "0.15";
-
-/// Protocol version that introduced the structured agent notifications.
-pub const STRUCTURED_NOTIFICATIONS_PROTOCOL: &str = "0.8";
-
 /// What a connection may do, from reading to registering the agent's tools.
 ///
 /// A listener caps the role its connections can take: the attach socket of a process that
@@ -109,7 +97,6 @@ pub enum Method {
     InstanceSetTimezone,
     InstanceSetPermissionMode,
     InstancePermissionMode,
-    InstanceClearTaint,
     InstanceAddPermissionRule,
     InstanceRemovePermissionRule,
     InstancePermissionRules,
@@ -143,6 +130,42 @@ pub enum Method {
     SubagentDiscard,
 }
 
+/// What a scoped connection's request is checked against.
+///
+/// Each variant names the exact params the handler builds its session from. On a scoped
+/// connection, every other session-naming param present (`instance_id`, any `*_instance_id`
+/// and `key`) is checked too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeTarget {
+    /// Names no session: allowed on every connection.
+    Neutral,
+    /// Names one session per listed field, each a canonical instance id; all are required.
+    Instances(&'static [&'static str]),
+    /// Names a session by `instance_id` when given; otherwise names none.
+    InstanceIfGiven,
+    /// Names a session by `template_id` and `key`.
+    TemplateKey,
+    /// Names every session of one user by `key`.
+    Key,
+    /// Acts on every session of a template or the whole registry: refused on a scoped
+    /// connection.
+    Unscoped,
+    /// Lists sessions; a scoped connection sees only its own.
+    Filtered,
+    /// Names an artifact, checked by the session that owns it.
+    ArtifactOwner,
+}
+
+pub const INSTANCE: ScopeTarget = ScopeTarget::Instances(&["instance_id"]);
+
+/// Params that name a session; a scoped connection has each one present checked.
+pub const SESSION_NAMING_PARAMS: &[&str] = &[
+    "instance_id",
+    "source_instance_id",
+    "target_instance_id",
+    "from_instance_id",
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct MethodSpec {
     pub method: Method,
@@ -153,6 +176,7 @@ pub struct MethodSpec {
     pub unordered_wait: bool,
     pub dispatch_runs_command: bool,
     pub conversation_scoped_client: bool,
+    pub scope: ScopeTarget,
 }
 
 const fn entry(method: Method, name: &'static str, roles: Roles) -> MethodSpec {
@@ -165,7 +189,13 @@ const fn entry(method: Method, name: &'static str, roles: Roles) -> MethodSpec {
         unordered_wait: false,
         dispatch_runs_command: false,
         conversation_scoped_client: false,
+        scope: INSTANCE,
     }
+}
+
+const fn scoped(mut spec: MethodSpec, scope: ScopeTarget) -> MethodSpec {
+    spec.scope = scope;
+    spec
 }
 
 const fn host(method: Method, name: &'static str) -> MethodSpec {
@@ -206,35 +236,77 @@ const fn conversation_scoped_client(mut spec: MethodSpec) -> MethodSpec {
 }
 
 pub const METHODS: &[MethodSpec] = &[
-    pre_hello(any(Method::HostHello, "host.hello")),
-    pre_hello(any(Method::DaemonHealth, "daemon.health")),
-    any(Method::DaemonStats, "daemon.stats"),
-    registry_write(host(
-        Method::RegistryRegisterProvider,
-        "registry.register_provider",
-    )),
-    host(Method::RegistryRegisterPricing, "registry.register_pricing"),
-    registry_write(host(
-        Method::RegistryRegisterSkill,
-        "registry.register_skill",
-    )),
-    registry_write(host(Method::RegistryRegisterTool, "registry.register_tool")),
-    registry_write(host(
-        Method::RegistryRegisterMount,
-        "registry.register_mount",
-    )),
-    registry_write(host(
-        Method::RegistryRegisterPlugin,
-        "registry.register_plugin",
-    )),
-    host(Method::RegistryLoadWasmPlugin, "registry.load_wasm_plugin"),
-    registry_write(host(
-        Method::RegistryRegisterTemplate,
-        "registry.register_template",
-    )),
-    registry_write(host(Method::TemplateUpsert, "template.upsert")),
-    host(Method::RegistryRegisterHooks, "registry.register_hooks"),
-    any(Method::RegistryList, "registry.list"),
+    scoped(
+        pre_hello(any(Method::HostHello, "host.hello")),
+        ScopeTarget::Neutral,
+    ),
+    scoped(
+        pre_hello(any(Method::DaemonHealth, "daemon.health")),
+        ScopeTarget::Neutral,
+    ),
+    scoped(
+        any(Method::DaemonStats, "daemon.stats"),
+        ScopeTarget::Neutral,
+    ),
+    scoped(
+        registry_write(host(
+            Method::RegistryRegisterProvider,
+            "registry.register_provider",
+        )),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        host(Method::RegistryRegisterPricing, "registry.register_pricing"),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        registry_write(host(
+            Method::RegistryRegisterSkill,
+            "registry.register_skill",
+        )),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        registry_write(host(Method::RegistryRegisterTool, "registry.register_tool")),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        registry_write(host(
+            Method::RegistryRegisterMount,
+            "registry.register_mount",
+        )),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        registry_write(host(
+            Method::RegistryRegisterPlugin,
+            "registry.register_plugin",
+        )),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        host(Method::RegistryLoadWasmPlugin, "registry.load_wasm_plugin"),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        registry_write(host(
+            Method::RegistryRegisterTemplate,
+            "registry.register_template",
+        )),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        registry_write(host(Method::TemplateUpsert, "template.upsert")),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        host(Method::RegistryRegisterHooks, "registry.register_hooks"),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        any(Method::RegistryList, "registry.list"),
+        ScopeTarget::Neutral,
+    ),
     client(Method::InstancePrewarm, "instance.prewarm"),
     mark_dispatch_runs_command(client(Method::InstanceDispatch, "instance.dispatch")),
     client(Method::InstanceSteer, "instance.steer"),
@@ -242,73 +314,186 @@ pub const METHODS: &[MethodSpec] = &[
     client(Method::InstanceResume, "instance.resume"),
     any(Method::InstanceWatch, "instance.watch"),
     any(Method::InstanceSubscribe, "instance.subscribe"),
-    any(Method::InstanceUnsubscribe, "instance.unsubscribe"),
-    host(Method::InstanceFork, "instance.fork"),
+    scoped(
+        any(Method::InstanceUnsubscribe, "instance.unsubscribe"),
+        ScopeTarget::Neutral,
+    ),
+    scoped(
+        host(Method::InstanceFork, "instance.fork"),
+        ScopeTarget::Instances(&["source_instance_id", "target_instance_id"]),
+    ),
     any(Method::InstanceEventsSince, "instance.events_since"),
     any(Method::InstanceInspect, "instance.inspect"),
-    any(Method::InstanceList, "instance.list"),
+    scoped(
+        any(Method::InstanceList, "instance.list"),
+        ScopeTarget::Filtered,
+    ),
     any(Method::InstanceHistory, "instance.history"),
     any(Method::TraceQuery, "trace.query"),
     any(Method::MetricsSummary, "metrics.summary"),
-    any(Method::ArtifactGet, "artifact.get"),
+    scoped(
+        any(Method::ArtifactGet, "artifact.get"),
+        ScopeTarget::ArtifactOwner,
+    ),
     any(Method::ArtifactList, "artifact.list"),
-    host(Method::BusSend, "bus.send"),
-    host(Method::VaultInsert, "vault.insert"),
+    scoped(
+        host(Method::BusSend, "bus.send"),
+        ScopeTarget::Instances(&["from_instance_id", "target_instance_id"]),
+    ),
+    scoped(
+        host(Method::VaultInsert, "vault.insert"),
+        ScopeTarget::Unscoped,
+    ),
     any(Method::VaultRecall, "vault.recall"),
-    host(Method::VaultRecordCitation, "vault.record_citation"),
-    host(Method::ScheduleCreate, "schedule.create"),
-    any(Method::ScheduleList, "schedule.list"),
-    host(Method::ScheduleCancel, "schedule.cancel"),
-    host(Method::InstanceSetTimezone, "instance.set_timezone"),
-    client(
-        Method::InstanceSetPermissionMode,
-        "instance.set_permission_mode",
+    scoped(
+        host(Method::VaultRecordCitation, "vault.record_citation"),
+        ScopeTarget::Unscoped,
     ),
-    any(Method::InstancePermissionMode, "instance.permission_mode"),
-    client(Method::InstanceClearTaint, "instance.clear_taint"),
-    conversation_scoped_client(client(
-        Method::InstanceAddPermissionRule,
-        "instance.add_permission_rule",
-    )),
-    host(
-        Method::InstanceRemovePermissionRule,
-        "instance.remove_permission_rule",
+    scoped(
+        host(Method::ScheduleCreate, "schedule.create"),
+        ScopeTarget::TemplateKey,
     ),
-    any(Method::InstancePermissionRules, "instance.permission_rules"),
-    client(Method::InstanceSuggestRule, "instance.suggest_rule"),
-    any(Method::InstanceModel, "instance.model"),
-    unordered_wait(client(Method::InstanceSwitchModel, "instance.switch_model")),
-    unordered_wait(client(
-        Method::InstanceSetReasoningEffort,
-        "instance.set_reasoning_effort",
-    )),
-    unordered_wait(client(Method::InstanceResetModel, "instance.reset_model")),
-    host(
-        Method::TemplateSetPermissionMode,
-        "template.set_permission_mode",
+    scoped(
+        any(Method::ScheduleList, "schedule.list"),
+        ScopeTarget::TemplateKey,
     ),
-    host(Method::TemplatePermissionMode, "template.permission_mode"),
-    host(Method::InstanceDelete, "instance.delete"),
-    host(Method::InstanceDeleteKey, "instance.delete_key"),
-    host(Method::AgentDelete, "agent.delete"),
-    any(Method::UserDailySpend, "user.daily_spend"),
-    host(Method::UserSetDailySpendCap, "user.set_daily_spend_cap"),
-    client(Method::InstanceExport, "instance.export"),
-    unordered_wait(client(Method::InstanceCompact, "instance.compact")),
-    any(Method::CommandList, "command.list"),
+    scoped(
+        host(Method::ScheduleCancel, "schedule.cancel"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(Method::InstanceSetTimezone, "instance.set_timezone"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        client(
+            Method::InstanceSetPermissionMode,
+            "instance.set_permission_mode",
+        ),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        any(Method::InstancePermissionMode, "instance.permission_mode"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        conversation_scoped_client(client(
+            Method::InstanceAddPermissionRule,
+            "instance.add_permission_rule",
+        )),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(
+            Method::InstanceRemovePermissionRule,
+            "instance.remove_permission_rule",
+        ),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        any(Method::InstancePermissionRules, "instance.permission_rules"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        client(Method::InstanceSuggestRule, "instance.suggest_rule"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        any(Method::InstanceModel, "instance.model"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        unordered_wait(client(Method::InstanceSwitchModel, "instance.switch_model")),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        unordered_wait(client(
+            Method::InstanceSetReasoningEffort,
+            "instance.set_reasoning_effort",
+        )),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        unordered_wait(client(Method::InstanceResetModel, "instance.reset_model")),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(
+            Method::TemplateSetPermissionMode,
+            "template.set_permission_mode",
+        ),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        host(Method::TemplatePermissionMode, "template.permission_mode"),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        host(Method::InstanceDelete, "instance.delete"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(Method::InstanceDeleteKey, "instance.delete_key"),
+        ScopeTarget::Key,
+    ),
+    scoped(
+        host(Method::AgentDelete, "agent.delete"),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        any(Method::UserDailySpend, "user.daily_spend"),
+        ScopeTarget::Key,
+    ),
+    scoped(
+        host(Method::UserSetDailySpendCap, "user.set_daily_spend_cap"),
+        ScopeTarget::Key,
+    ),
+    scoped(
+        client(Method::InstanceExport, "instance.export"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        unordered_wait(client(Method::InstanceCompact, "instance.compact")),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        any(Method::CommandList, "command.list"),
+        ScopeTarget::InstanceIfGiven,
+    ),
     unordered_wait(client(Method::CommandInvoke, "command.invoke")),
     client(Method::InstanceUndo, "instance.undo"),
     client(Method::InstanceRedo, "instance.redo"),
     any(Method::InstanceCheckpoints, "instance.checkpoints"),
     client(Method::InstanceRestoreFiles, "instance.restore_files"),
     client(Method::InstanceEdit, "instance.edit"),
-    host(Method::ProactiveCheck, "proactive.check"),
-    host(Method::SandboxWorkspace, "sandbox.workspace"),
-    any(Method::SubagentList, "subagent.list"),
-    host(Method::SubagentResume, "subagent.resume"),
-    client(Method::SubagentAnswer, "subagent.answer"),
-    host(Method::SubagentStop, "subagent.stop"),
-    host(Method::SubagentDiscard, "subagent.discard"),
+    scoped(
+        host(Method::ProactiveCheck, "proactive.check"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(Method::SandboxWorkspace, "sandbox.workspace"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        any(Method::SubagentList, "subagent.list"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(Method::SubagentResume, "subagent.resume"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        client(Method::SubagentAnswer, "subagent.answer"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(Method::SubagentStop, "subagent.stop"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(Method::SubagentDiscard, "subagent.discard"),
+        ScopeTarget::TemplateKey,
+    ),
 ];
 
 pub fn method_spec(method: &str) -> Option<&'static MethodSpec> {
@@ -389,76 +574,28 @@ pub enum Notification {
     ScheduleTurnFinished,
     HostCancel,
     HostCancelTool,
+    InteractionAnswered,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct NotificationSpec {
     pub notification: Notification,
     pub name: &'static str,
-    pub since: &'static str,
 }
 
 const fn notify(notification: Notification, name: &'static str) -> NotificationSpec {
-    NotificationSpec {
-        notification,
-        name,
-        since: crate::wire::MIN_PROTOCOL_VERSION,
-    }
-}
-
-const fn notify_since(
-    notification: Notification,
-    name: &'static str,
-    since: &'static str,
-) -> NotificationSpec {
-    NotificationSpec {
-        notification,
-        name,
-        since,
-    }
+    NotificationSpec { notification, name }
 }
 
 pub const NOTIFICATIONS: &[NotificationSpec] = &[
-    notify_since(
-        Notification::AgentEvent,
-        "agent.event",
-        RICH_EVENTS_PROTOCOL,
-    ),
-    notify_since(
-        Notification::ToolArgsDelta,
-        "tool.args_delta",
-        STRUCTURED_NOTIFICATIONS_PROTOCOL,
-    ),
-    notify_since(
-        Notification::ToolProgress,
-        "tool.progress",
-        STRUCTURED_NOTIFICATIONS_PROTOCOL,
-    ),
-    notify_since(
-        Notification::ModelUsage,
-        "model.usage",
-        STRUCTURED_NOTIFICATIONS_PROTOCOL,
-    ),
-    notify_since(
-        Notification::TurnRetrying,
-        "turn.retrying",
-        STRUCTURED_NOTIFICATIONS_PROTOCOL,
-    ),
-    notify_since(
-        Notification::CompactionStarted,
-        "compaction.started",
-        STRUCTURED_NOTIFICATIONS_PROTOCOL,
-    ),
-    notify_since(
-        Notification::CompactionFinished,
-        "compaction.finished",
-        STRUCTURED_NOTIFICATIONS_PROTOCOL,
-    ),
-    notify_since(
-        Notification::CompactionFailed,
-        "compaction.failed",
-        STRUCTURED_NOTIFICATIONS_PROTOCOL,
-    ),
+    notify(Notification::AgentEvent, "agent.event"),
+    notify(Notification::ToolArgsDelta, "tool.args_delta"),
+    notify(Notification::ToolProgress, "tool.progress"),
+    notify(Notification::ModelUsage, "model.usage"),
+    notify(Notification::TurnRetrying, "turn.retrying"),
+    notify(Notification::CompactionStarted, "compaction.started"),
+    notify(Notification::CompactionFinished, "compaction.finished"),
+    notify(Notification::CompactionFailed, "compaction.failed"),
     notify(Notification::TurnsUndone, "turns.undone"),
     notify(Notification::TurnsRedone, "turns.redone"),
     notify(Notification::ToolFinished, "tool.finished"),
@@ -497,6 +634,7 @@ pub const NOTIFICATIONS: &[NotificationSpec] = &[
     notify(Notification::ScheduleTurnFinished, "schedule.turn_finished"),
     notify(Notification::HostCancel, "host.cancel"),
     notify(Notification::HostCancelTool, "host.cancel_tool"),
+    notify(Notification::InteractionAnswered, "interaction.answered"),
 ];
 
 impl Notification {
@@ -510,12 +648,4 @@ impl Notification {
     pub fn name(self) -> &'static str {
         self.spec().name
     }
-}
-
-pub fn notifications_hidden_before(protocol_version: &str) -> Vec<String> {
-    NOTIFICATIONS
-        .iter()
-        .filter(|spec| !version_at_least(protocol_version, spec.since))
-        .map(|spec| spec.name.to_string())
-        .collect()
 }

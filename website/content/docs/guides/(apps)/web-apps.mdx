@@ -148,6 +148,29 @@ async for event in agent.client.dispatch_stream(session.instance_id, "chat", mes
 
 `agent.client.dispatch` starts a turn without reading it at all and returns its turn ID; `agent.client.wait_turn` waits for that turn to finish or suspend.
 
+### Follow a session from any request
+
+To let a browser reconnect mid-turn, or show a turn some other request started, keep one subscription per open page instead of one stream per message:
+
+```python
+async for event in agent.client.subscribe_stream(
+    session.instance_id, after_seq=cursor, snapshot=True
+):
+    if event.type == "instance.subscribed":
+        running = event.data.get("active_turn")
+        ...
+    elif event.durable:
+        cursor = event.event_seq
+```
+
+- **Resume by cursor.** Send the page `event_seq` of each stored event (`event.durable` is true); live events such as text deltas have none. On reconnect, pass the last one back as `after_seq` to replay what was missed, each event once and in order.
+- **Start with the snapshot.** With `snapshot=True` the first event carries `active_turn`: the running turn, its tool call and the text written so far, or `None` when idle.
+- **Handle a stale cursor.** A cursor past the end raises `BorrilRpcError` with `CURSOR_INVALID_CODE`; one into events that are gone, such as after the user's data was deleted, raises it with `CURSOR_EXPIRED_CODE`. Either way, reload the page from history and start again from `0`.
+- **A plain `dispatch` sends nothing back.** The subscription already shows the turn, so the reply holds only the turn ID. Pass `stream_id`, or `deliver="caller"`, only when the same connection should also stream that turn by itself.
+- **Back off on overload.** One connection runs at most `max_inflight_requests` requests (`borrild --max-inflight-requests`), with as many again queued. Beyond that a request raises `BorrilRpcError` with `OVERLOADED_CODE`; retry after `data["retry_after_ms"]`.
+
+`sdk/python/examples/gateway` in the repository is a complete HTTP gateway built this way.
+
 ## Run one host process
 
 A daemon accepts one host: the process that registered the agent's tools and runs them. A second process that starts the same `Agent` against the same daemon fails with:
@@ -202,6 +225,26 @@ async with BorrilClient.connect_uds("/run/borril/borril.sock", role="client") as
 
 The instance ID is the agent's name and the session key joined by a colon. `role="observer"` reads state and follows events without changing anything.
 
+## Serve many users through one connection
+
+An unscoped client connection sees and drives every user's session: anything that can open the socket can read, message, cancel and answer for every key. A backend that serves end users should connect scoped and say which user each request is for:
+
+```python
+client = BorrilClient.connect_uds(
+    "/run/borril/borril.sock", role="client", scope={"key_prefix": "u-"}
+)
+await client.connect()
+alice = client.acting_as("alice")
+await alice.dispatch("support:u-alice", "chat", "Any news on A-1042?")
+pending = await alice.list_instances(
+    template_id="support", lifecycle="suspended", key="u-alice"
+)
+```
+
+The daemon refuses every request that names a session outside the scope, and `list_instances` returns only sessions inside it. A scope is `{"keys": [...]}` or `{"key_prefix": "..."}`; the client refuses to connect when the daemon does not confirm it. The scope keeps the backend to its own keys; it does not keep one user from another, so derive each session key from the authenticated user, never from the request.
+
+`acting_as` names the end user, the principal, on every request it sends. The daemon stores it with the messages and approval answers that request sends, and shows it in events and history beside the connection's `label`. Give `resume` an `idempotency_key` so a retried answer whose reply was lost applies once, and `cancel` a `turn_id` to stop one turn and learn whether it did. [`examples/gateway`](https://github.com/Tsurgcom/borril/tree/master/sdk/python/examples/gateway) is a complete backend built this way.
+
 ## Attach to an app that owns its database
 
 An agent with a private daemon and a database file serves an attach socket beside it. Another process run by the same Unix user, such as an admin script or a terminal, joins it with `attach`:
@@ -211,7 +254,7 @@ from borril import attach
 
 async with attach("support.db", read_only=True) as observer:
     async for event in observer.watch("support:user-42"):
-        print(event["type"])
+        print(event.type)
 ```
 
 `watch` follows every event of a session, whatever started the turn: a web request, a schedule or another terminal. Without `read_only`, the attached client can also send messages, answer approvals and undo turns, but it never registers tools. From a shell, `borril repl` and `borril agent` attach the same way; see [Attach terminals](/docs/cli/attach).

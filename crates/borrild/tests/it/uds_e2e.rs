@@ -118,12 +118,12 @@ async fn uds_e2e_registration_streaming_host_tool_heartbeat_and_verifier_gate() 
         &mut reader,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.1", "host_id": "example-api" }),
+        json!({ "protocol_version": "0.15", "host_id": "example-api" }),
         &mut notes,
     )
     .await
     .expect("host.hello");
-    assert_eq!(hello["protocol_version"], "0.1");
+    assert_eq!(hello["protocol_version"], "0.15");
 
     let sk_ok = send_rpc(
         &mut writer,
@@ -680,7 +680,7 @@ async fn uds_e2e_observer_no_hijack_pricing_metrics_artifacts_and_stale_socket_g
         &mut h_reader,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.1", "host_id": "primary-host", "role": "host" }),
+        json!({ "protocol_version": "0.15", "host_id": "primary-host", "role": "host" }),
         &mut h_notes,
     )
     .await
@@ -754,7 +754,7 @@ async fn uds_e2e_observer_no_hijack_pricing_metrics_artifacts_and_stale_socket_g
         &mut o_reader,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.1", "host_id": "cli-observer", "role": "observer" }),
+        json!({ "protocol_version": "0.15", "host_id": "cli-observer", "role": "observer" }),
         &mut o_notes,
     )
     .await
@@ -1079,7 +1079,7 @@ async fn uds_e2e_register_hooks_and_host_invoke_hook() {
         &mut reader,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.1", "host_id": "hooks-host" }),
+        json!({ "protocol_version": "0.15", "host_id": "hooks-host" }),
         &mut notes,
     )
     .await

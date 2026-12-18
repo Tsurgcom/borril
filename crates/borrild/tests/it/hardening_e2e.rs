@@ -117,7 +117,7 @@ async fn p0_1_second_host_refused_and_ownership_routing_isolates_disconnect() {
         &mut a_r,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "host-a", "role": "host" }),
+        json!({ "protocol_version": "0.15", "host_id": "host-a", "role": "host" }),
         &mut a_notes,
     )
     .await
@@ -130,7 +130,7 @@ async fn p0_1_second_host_refused_and_ownership_routing_isolates_disconnect() {
         &mut b_r,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "host-b", "role": "host" }),
+        json!({ "protocol_version": "0.15", "host_id": "host-b", "role": "host" }),
         &mut b_notes,
     )
     .await
@@ -142,7 +142,7 @@ async fn p0_1_second_host_refused_and_ownership_routing_isolates_disconnect() {
         &mut b_r,
         2,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "host-b", "role": "host", "takeover": true }),
+        json!({ "protocol_version": "0.15", "host_id": "host-b", "role": "host", "takeover": true }),
         &mut b_notes,
     )
     .await
@@ -356,7 +356,7 @@ async fn p0_2_cross_connection_callback_reply_forgery_is_rejected() {
         &mut o_r,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "attacker-obs", "role": "observer" }),
+        json!({ "protocol_version": "0.15", "host_id": "attacker-obs", "role": "observer" }),
         &mut o_notes,
     )
     .await
@@ -531,7 +531,7 @@ async fn p0_3_before_tool_hook_fails_closed_on_error_malformed_and_timeout() {
         &mut c_r,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "policy-host" }),
+        json!({ "protocol_version": "0.15", "host_id": "policy-host" }),
         &mut notes,
     )
     .await
@@ -691,7 +691,7 @@ async fn p0_4_dedup_replay_works_with_more_than_500_durable_events() {
         &mut c_r,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "dedup-host" }),
+        json!({ "protocol_version": "0.15", "host_id": "dedup-host" }),
         &mut notes,
     )
     .await
@@ -853,7 +853,7 @@ async fn p0_4_subscriber_lag_emits_gap_and_delivers_terminal_via_outbox() {
         &mut c_r,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "lag-sub", "role": "observer" }),
+        json!({ "protocol_version": "0.15", "host_id": "lag-sub", "role": "observer" }),
         &mut notes,
     )
     .await
@@ -951,7 +951,7 @@ async fn subscription_catches_new_outbox_records_without_a_turn_pump() {
         &mut c_r,
         1,
         "host.hello",
-        json!({"protocol_version": "0.2", "host_id": "recovery-observer", "role": "observer"}),
+        json!({"protocol_version": "0.15", "host_id": "recovery-observer", "role": "observer"}),
         &mut notifications,
     )
     .await
@@ -1098,7 +1098,7 @@ async fn p1_subscribe_reattaches_live_turn_with_event_seq_and_replays_after_comp
         &mut h_r,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "sub-host" }),
+        json!({ "protocol_version": "0.15", "host_id": "sub-host" }),
         &mut h_notes,
     )
     .await
@@ -1161,7 +1161,7 @@ async fn p1_subscribe_reattaches_live_turn_with_event_seq_and_replays_after_comp
         &mut o_r,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "sub-obs", "role": "observer" }),
+        json!({ "protocol_version": "0.15", "host_id": "sub-obs", "role": "observer" }),
         &mut o_notes,
     )
     .await
@@ -1297,7 +1297,7 @@ async fn p1_api_key_env_allowlist_and_p2_hello_bad_json_ordered_requests() {
         2,
         "host.hello",
         json!({
-            "protocol_version": "0.1",
+            "protocol_version": "0.15",
             "host_id": "sec-host",
             "capabilities": { "ordered_requests": true }
         }),
@@ -1305,8 +1305,8 @@ async fn p1_api_key_env_allowlist_and_p2_hello_bad_json_ordered_requests() {
     )
     .await
     .unwrap();
-    assert_eq!(hello["protocol_version"], "0.1");
-    assert_eq!(hello["server_protocol_version"], "0.15");
+    assert_eq!(hello["protocol_version"], "0.15");
+    assert_eq!(hello["server_protocol_version"], "0.16");
     assert_eq!(hello["capabilities"]["subscribe"], true);
 
     let exfil1 = send_rpc(
@@ -1405,7 +1405,7 @@ async fn p1_oversized_response_returns_error_without_killing_connection() {
         &mut c_r,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "big-resp-host" }),
+        json!({ "protocol_version": "0.15", "host_id": "big-resp-host" }),
         &mut notes,
     )
     .await
@@ -1527,7 +1527,7 @@ async fn p1_hook_honors_cancel_and_shutdown_drains_inflight_turn() {
         &mut r,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "cancel-hook-host" }),
+        json!({ "protocol_version": "0.15", "host_id": "cancel-hook-host" }),
         &mut notes,
     )
     .await
@@ -1672,7 +1672,7 @@ async fn p1_graceful_shutdown_with_inflight_tool_sends_cancel_and_exits() {
         &mut r,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "sd-host" }),
+        json!({ "protocol_version": "0.15", "host_id": "sd-host" }),
         &mut notes,
     )
     .await
@@ -1769,12 +1769,12 @@ async fn transport_stdio_subprocess_e2e_exits_cleanly_on_stdin_eof() {
         &mut stdout,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "stdio-test" }),
+        json!({ "protocol_version": "0.15", "host_id": "stdio-test" }),
         &mut notes,
     )
     .await
     .expect("stdio hello");
-    assert_eq!(hello["protocol_version"], "0.2");
+    assert_eq!(hello["protocol_version"], "0.15");
     assert_eq!(hello["capabilities"]["stdio"], true);
 
     let stats = send_rpc(
@@ -1843,7 +1843,7 @@ async fn p0_3_and_p1_4_hook_and_gate_timeouts_fail_closed_and_send_host_cancel_p
         &mut c_r,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "timeout-host" }),
+        json!({ "protocol_version": "0.15", "host_id": "timeout-host" }),
         &mut notes,
     )
     .await
@@ -2002,7 +2002,7 @@ async fn a_daemon_that_loses_its_postgres_claim_exits() {
         &mut stdout,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "claim-test" }),
+        json!({ "protocol_version": "0.15", "host_id": "claim-test" }),
         &mut notes,
     )
     .await
@@ -2075,7 +2075,7 @@ async fn callback_responses_are_read_while_every_request_permit_waits_on_them() 
         &mut c_r,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.2", "host_id": "full-host" }),
+        json!({ "protocol_version": "0.15", "host_id": "full-host" }),
         &mut notes,
     )
     .await

@@ -10,8 +10,10 @@ import signal
 import socket
 import stat
 import struct
+import unicodedata
 import uuid
 from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
@@ -19,12 +21,12 @@ from pathlib import Path
 from typing import (
     Any,
     AsyncGenerator,
-    AsyncIterator,
     Awaitable,
     Callable,
     Mapping,
     Optional,
     Sequence,
+    cast,
 )
 
 from .commands import HANDLER_TOOL_PREFIX, Command, CommandInfo, CommandResult
@@ -48,18 +50,26 @@ from .subagents import Subagent, SubagentResult
 from .timekeeping import TimeSettings
 from .tools import Tool, ToolArgumentError, tool
 from .types import (
+    BorrilConnectionLost,
     BorrilEvent,
     BorrilRpcError,
+    CancelResult,
     CompactionReport,
     ContentPart,
     DailySpend,
+    EventPage,
+    EventRecord,
     GateContext,
     GateResult,
+    HistoryPage,
+    InstanceInspection,
+    InstanceState,
     ModelPricing,
     PermissionMode,
     ProviderSpec,
     ReasoningEffort,
     ResumeDecision,
+    ResumeResult,
     RuleScope,
     ScopedRule,
     StreamMode,
@@ -67,9 +77,11 @@ from .types import (
     Template,
     ToolContext,
     ToolResult,
+    WatchEvent,
     rpc_error,
 )
 from .wire import (
+    MAX_PRINCIPAL_CHARS,
     MIN_PROTOCOL_VERSION,
     PROTOCOL_VERSION,
     RPC_INTERNAL_ERROR,
@@ -276,6 +288,17 @@ def _verify_peer_uid(
         )
 
 
+def _route_turn_events(
+    params: dict[str, Any], stream_id: Optional[str], deliver: Optional[str]
+) -> None:
+    if stream_id is not None:
+        params["stream_id"] = stream_id
+    if deliver is not None:
+        params["deliver"] = deliver
+    elif stream_id is not None:
+        params["deliver"] = "caller"
+
+
 def _daemon_args(sandbox: Optional[Sandbox], extra: Sequence[str]) -> list[str]:
     if sandbox is not None and not isinstance(sandbox, Sandbox):
         raise TypeError("sandbox must be a borril.Sandbox")
@@ -352,6 +375,47 @@ class ToolGroup:
         return decorator(fn) if fn is not None else decorator
 
 
+_PRINCIPAL: ContextVar[Optional[str]] = ContextVar("borril_principal", default=None)
+
+
+class _ActingAs:
+    def __init__(self, client: "BorrilClient", principal: str) -> None:
+        self._client = client
+        self._principal = principal
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(self._client, name)
+        principal = self._principal
+        if inspect.iscoroutinefunction(target):
+
+            async def call(*args: Any, **kwargs: Any) -> Any:
+                token = _PRINCIPAL.set(principal)
+                try:
+                    return await target(*args, **kwargs)
+                finally:
+                    _PRINCIPAL.reset(token)
+
+            return call
+        if inspect.isasyncgenfunction(target):
+
+            async def stream(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+                token = _PRINCIPAL.set(principal)
+                try:
+                    async for item in target(*args, **kwargs):
+                        yield item
+                finally:
+                    _PRINCIPAL.reset(token)
+
+            return stream
+        return target
+
+
+class _Unsent(Exception):
+    def __init__(self, lost: BorrilConnectionLost) -> None:
+        super().__init__(str(lost))
+        self.lost = lost
+
+
 class BorrilClient:
     """A connection to a `borrild` daemon.
 
@@ -383,10 +447,15 @@ class BorrilClient:
         stream_idle_timeout: Optional[float] = 120.0,
         stream_queue_size: int = 512,
         auto_reconnect: bool = False,
-        max_reconnect_attempts: int = 5,
+        max_reconnect_attempts: Optional[int] = None,
+        reconnect_timeout: float = 30.0,
         label: Optional[str] = None,
         trusted_daemon_uid: Optional[int] = None,
+        scope: Optional[Mapping[str, Any]] = None,
     ) -> None:
+        self.scope: Optional[dict[str, Any]] = (
+            dict(scope) if scope is not None else None
+        )
         self.trusted_daemon_uid = trusted_daemon_uid
         self._explicit_socket: Optional[str] = socket
         self.label = label
@@ -402,7 +471,10 @@ class BorrilClient:
         self.stream_idle_timeout = stream_idle_timeout
         self.stream_queue_size = max(16, stream_queue_size)
         self.auto_reconnect = auto_reconnect
-        self.max_reconnect_attempts = max(1, max_reconnect_attempts)
+        self.max_reconnect_attempts: Optional[int] = (
+            None if max_reconnect_attempts is None else max(1, max_reconnect_attempts)
+        )
+        self.reconnect_timeout = reconnect_timeout
 
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
@@ -421,6 +493,8 @@ class BorrilClient:
         self._managed_proc: Optional[asyncio.subprocess.Process] = None
         self._pipe_fds: Optional[tuple[int, int]] = None
         self._reconnecting = False
+        self._lost = False
+        self._restore_lock = asyncio.Lock()
 
         self._next_rpc_id = 1
         self._pending: dict[Any, asyncio.Future[Any]] = {}
@@ -538,11 +612,15 @@ class BorrilClient:
         host_id: str = "borril-py",
         role: Optional[str] = None,
         takeover: bool = False,
+        label: Optional[str] = None,
         auto_reconnect: bool = True,
+        max_reconnect_attempts: Optional[int] = None,
+        reconnect_timeout: float = 30.0,
         rpc_timeout: float = 30.0,
         stream_idle_timeout: Optional[float] = 120.0,
         ordered_requests: bool = False,
         trusted_daemon_uid: Optional[int] = None,
+        scope: Optional[Mapping[str, Any]] = None,
     ) -> "BorrilClient":
         """Creates a client that connects to a running `borrild` Unix socket.
 
@@ -559,9 +637,17 @@ class BorrilClient:
                 to the client, else `"observer"`.
             takeover: Replace another active host connection instead of
                 failing the handshake.
-            auto_reconnect: Reconnect after a lost socket while the client is a
-                host or has subscribers or callbacks registered; a host
-                registers its definitions again on the new connection.
+            label: The name the daemon shows other terminals for this
+                connection, such as the `by` of an answer it sends.
+            auto_reconnect: Reconnect after a lost socket. A host, or a client
+                with subscribers or callbacks, reconnects at once; any other
+                client reconnects on its next request. A host registers its
+                definitions again on the new connection.
+            max_reconnect_attempts: Most connection attempts per reconnect,
+                or `None` to keep trying until `reconnect_timeout`.
+            reconnect_timeout: Seconds one reconnect keeps trying, long
+                enough by default for a service manager to restart the
+                daemon. After it, the request raises `BorrilConnectionLost`.
             rpc_timeout: Seconds to wait for each daemon reply.
             stream_idle_timeout: Seconds a turn stream may stay silent before
                 checking whether its turn is still running or queued.
@@ -570,6 +656,10 @@ class BorrilClient:
                 belong to, for a daemon that runs as another user and lets
                 this one connect with `--allow-uid`. `None` trusts only the
                 current effective uid.
+            scope: The sessions this connection may reach, as
+                `{"keys": [...]}` or `{"key_prefix": "..."}`. The daemon
+                refuses every request that names a session outside it and
+                lists only sessions inside it. `None` reaches every session.
 
         Returns:
             A client that is not connected yet.
@@ -585,12 +675,46 @@ class BorrilClient:
             host_id=host_id,
             role=role,
             takeover=takeover,
+            label=label,
             auto_reconnect=auto_reconnect,
+            max_reconnect_attempts=max_reconnect_attempts,
+            reconnect_timeout=reconnect_timeout,
             rpc_timeout=rpc_timeout,
             stream_idle_timeout=stream_idle_timeout,
             ordered_requests=ordered_requests,
             trusted_daemon_uid=trusted_daemon_uid,
+            scope=scope,
         )
+
+    def acting_as(self, principal: str) -> "BorrilClient":
+        """Returns a view of this client whose requests act for `principal`.
+
+        The view shares this connection. Every request made through it
+        carries `principal`, the end user a backend acts for, and the daemon
+        stores it with the messages and answers it sends and shows it in
+        events and history.
+
+        Args:
+            principal: The end user, a non-empty string of at most 256
+                characters with no control characters.
+
+        Returns:
+            A view with the same methods as this client.
+
+        Raises:
+            ValueError: `principal` is empty, too long or holds a control
+                character.
+        """
+        if (
+            not principal
+            or len(principal) > MAX_PRINCIPAL_CHARS
+            or any(unicodedata.category(c) == "Cc" for c in principal)
+        ):
+            raise ValueError(
+                f"principal must be a non-empty string of at most "
+                f"{MAX_PRINCIPAL_CHARS} characters with no control characters"
+            )
+        return cast("BorrilClient", _ActingAs(self, principal))
 
     def tool_group(self, prefix: str) -> ToolGroup:
         """Returns a group that registers tools under a shared name prefix.
@@ -1062,10 +1186,17 @@ class BorrilClient:
         }
         if self.label is not None:
             hello_params["label"] = self.label
+        if self.scope is not None:
+            hello_params["scope"] = self.scope
         if self.role == "host" and self._proactive_cursors:
             hello_params["proactive_cursors"] = dict(self._proactive_cursors)
             hello_params["event_log"] = self._event_log
         hello = await self._rpc("host.hello", hello_params)
+        if self.scope is not None and hello.get("scope") != self.scope:
+            raise ConnectionError(
+                f"borrild did not confirm the scope {self.scope!r}; refusing to "
+                "connect without it"
+            )
 
         if self.role == "host":
             self._plugins_sent.clear()
@@ -1124,6 +1255,7 @@ class BorrilClient:
                 self._validate_template_gates(tpl)
 
         self._closing = False
+        self._lost = False
         await self._open_transport()
         self._reader_task = asyncio.create_task(self._reader_loop())
 
@@ -1148,12 +1280,22 @@ class BorrilClient:
                         pass
                     self._writer = None
             self._reader = None
-            self._fail_pending(ConnectionError("UDS connection lost; reconnecting"))
+            self._fail_pending(BorrilConnectionLost("borrild connection lost"))
 
             self._reload_from_disk()
             backoff = 0.05
-            for attempt in range(1, self.max_reconnect_attempts + 1):
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self.reconnect_timeout
+            attempt = 0
+            while True:
+                attempt += 1
                 if self._closing:
+                    return False
+                if (
+                    self.max_reconnect_attempts is not None
+                    and attempt > self.max_reconnect_attempts
+                ) or (attempt > 1 and loop.time() >= deadline):
+                    self._lost = True
                     return False
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 1.0)
@@ -1166,14 +1308,10 @@ class BorrilClient:
                     self._adopt_event_log(hello.get("event_log"))
                     await self._resubscribe()
                     self._apply_hello(hello)
+                    self._lost = False
                     return True
                 except Exception as exc:
-                    _logger.warning(
-                        "reconnect attempt %d/%d failed: %s",
-                        attempt,
-                        self.max_reconnect_attempts,
-                        exc,
-                    )
+                    _logger.warning("reconnect attempt %d failed: %s", attempt, exc)
                     if (
                         reader_task is not None
                         and reader_task is not asyncio.current_task()
@@ -1193,7 +1331,6 @@ class BorrilClient:
                                 pass
                             self._writer = None
                     self._reader = None
-            return False
         finally:
             self._reconnecting = False
 
@@ -1271,6 +1408,7 @@ class BorrilClient:
         """
         async with self._close_lock:
             self._closing = True
+            self._lost = False
 
             inflight: list[asyncio.Task[None]] = list(
                 set(self._active_tools.values())
@@ -1955,8 +2093,9 @@ class BorrilClient:
             `profile`, `version`, `protocol_version`, `daemon_boot_id`, `pid`,
             `uptime_ms`, `connected_peers`, `callback_peer_id`,
             `resident_instances`, `active_turns`, `active_subagents`,
-            `pending_host_callbacks`, `reaped_orphans`, `active_hooks` and
-            `registered_counts`.
+            `pending_host_callbacks`, `max_inflight_requests` (the
+            per-connection request limit), `reaped_orphans`, `active_hooks`
+            and `registered_counts`.
 
         Raises:
             BorrilRpcError: The daemon rejected the request.
@@ -1993,8 +2132,11 @@ class BorrilClient:
         resident_only: bool = False,
         limit: int = 100,
         offset: int = 0,
-    ) -> list[dict[str, Any]]:
+        key: Optional[str] = None,
+    ) -> list[InstanceState]:
         """Lists stored sessions, most recently active first.
+
+        A scoped connection lists only the sessions in its scope.
 
         Args:
             template_id: Only sessions of this template.
@@ -2003,10 +2145,11 @@ class BorrilClient:
             resident_only: Only sessions currently loaded in memory.
             limit: Most sessions to return.
             offset: Number of sessions to skip.
+            key: Only sessions with exactly this key, such as one user's
+                pending approvals with `lifecycle="suspended"`.
 
         Returns:
-            Each session's inspection dictionary, as `inspect` reports under
-            `instance`.
+            Each session's state, as `inspect` reports it in `instance`.
 
         Raises:
             BorrilRpcError: The daemon rejected the request.
@@ -2020,8 +2163,10 @@ class BorrilClient:
             params["template_id"] = template_id
         if lifecycle is not None:
             params["lifecycle"] = lifecycle
+        if key is not None:
+            params["key"] = key
         res = await self._rpc("instance.list", params)
-        return list(res.get("instances", []))
+        return [InstanceState.from_wire(i) for i in res.get("instances", [])]
 
     async def instance_history(
         self,
@@ -2029,7 +2174,7 @@ class BorrilClient:
         *,
         after_seq: int = 0,
         limit: int = 100,
-    ) -> dict[str, Any]:
+    ) -> HistoryPage:
         """Returns a session's stored history entries after a position.
 
         Clients and observers receive user messages and steers with
@@ -2041,16 +2186,17 @@ class BorrilClient:
             limit: Most entries to return.
 
         Returns:
-            `{"entries": [...], "latest_seq": int}`.
+            The entries and the position to read the next page after.
 
         Raises:
             BorrilRpcError: The daemon rejected the request, for example an
                 invalid instance id.
         """
-        return await self._rpc(
+        res = await self._rpc(
             "instance.history",
             {"instance_id": instance_id, "after_seq": after_seq, "limit": limit},
         )
+        return HistoryPage.from_wire(res)
 
     async def query_traces(
         self,
@@ -2230,6 +2376,7 @@ class BorrilClient:
         idempotency_key: Optional[str] = None,
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
+        deliver: Optional[str] = None,
     ) -> str:
         """Queues a message for a session's input port and returns its turn id.
 
@@ -2244,9 +2391,11 @@ class BorrilClient:
             host_truth: Host-provided facts the model should treat as true.
             idempotency_key: Deduplicates retries of the same message.
             subscribe_deltas: Also forward text and reasoning deltas.
-            stream_id: Send the turn's events to this stream id, or `None` to
-                deliver them to all of this client's subscribers for the
-                instance.
+            stream_id: Tag the turn's events with this stream id.
+            deliver: `"caller"` sends the turn's events to this connection,
+                tagged with `stream_id` when one is given; `"none"` sends
+                none. Defaults to `"caller"` with a `stream_id` and `"none"`
+                without one, so a subscription sees each event once.
 
         Returns:
             The new turn's id.
@@ -2263,8 +2412,7 @@ class BorrilClient:
             "payload": payload,
             "subscribe_deltas": subscribe_deltas,
         }
-        if stream_id is not None:
-            params["stream_id"] = stream_id
+        _route_turn_events(params, stream_id, deliver)
         if attachments:
             params["attachments"] = [a.to_wire() for a in attachments]
         if host_truth is not None:
@@ -2283,6 +2431,7 @@ class BorrilClient:
         idempotency_key: Optional[str] = None,
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
+        deliver: Optional[str] = None,
     ) -> dict[str, Any]:
         """Sends a line a user typed, running it as a command if it is one.
 
@@ -2296,7 +2445,11 @@ class BorrilClient:
             text: The line as the user typed it.
             idempotency_key: Deduplicates retries of the same line.
             subscribe_deltas: Also stream text and reasoning deltas.
-            stream_id: Stream that receives the turn's events.
+            stream_id: Tag the turn's events with this stream id.
+            deliver: `"caller"` sends the turn's events to this connection,
+                tagged with `stream_id` when one is given; `"none"` sends
+                none. Defaults to `"caller"` with a `stream_id` and `"none"`
+                without one, so a subscription sees each event once.
 
         Returns:
             `{"turn_id": ...}` when the line started a turn, or
@@ -2314,8 +2467,7 @@ class BorrilClient:
             "subscribe_deltas": subscribe_deltas,
             "parse_commands": True,
         }
-        if stream_id is not None:
-            params["stream_id"] = stream_id
+        _route_turn_events(params, stream_id, deliver)
         if idempotency_key is not None:
             params["idempotency_key"] = idempotency_key
         return await self._rpc("instance.dispatch", params, wait=True)
@@ -2462,6 +2614,7 @@ class BorrilClient:
         host_truth: Optional[dict[str, Any]] = None,
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
+        deliver: Optional[str] = None,
     ) -> dict[str, Any]:
         """Replaces the user message of an earlier turn and starts the new turn.
 
@@ -2473,7 +2626,11 @@ class BorrilClient:
             attachments: Files or images sent with the message.
             host_truth: The host's current state for the model.
             subscribe_deltas: Also forward text and reasoning deltas.
-            stream_id: Forward the new turn's events to this stream.
+            stream_id: Tag the new turn's events with this stream id.
+            deliver: `"caller"` sends the turn's events to this connection,
+                tagged with `stream_id` when one is given; `"none"` sends
+                none. Defaults to `"caller"` with a `stream_id` and `"none"`
+                without one, so a subscription sees each event once.
 
         Returns:
             `turn_id` of the new turn and `undone`, the report `undo` returns.
@@ -2488,8 +2645,7 @@ class BorrilClient:
             "payload": payload,
             "subscribe_deltas": subscribe_deltas,
         }
-        if stream_id is not None:
-            params["stream_id"] = stream_id
+        _route_turn_events(params, stream_id, deliver)
         if attachments:
             params["attachments"] = [a.to_wire() for a in attachments]
         if host_truth is not None:
@@ -2523,7 +2679,14 @@ class BorrilClient:
 
         Returns:
             The daemon's reply, with `subscription_id`, `instance_id`,
-            `after_seq`, `latest_seq` and `active_turn_id`.
+            `after_seq`, `latest_seq`, `oldest_seq`, `active_turn_id` and
+            `active_turn`, the running turn's state, tool and text, or `None`
+            when the session is idle.
+
+        Raises:
+            BorrilRpcError: `CURSOR_EXPIRED_CODE` when `after_seq` points into
+                events that are no longer stored, such as those of an erased
+                session; `CURSOR_INVALID_CODE` when it is past `latest_seq`.
 
         Raises:
             BorrilRpcError: The daemon rejected the request or the instance
@@ -2541,22 +2704,22 @@ class BorrilClient:
             params["stream_id"] = stream_id
         return await self._rpc("instance.subscribe", params)
 
-    async def watch(self, instance_id: str) -> AsyncIterator[dict[str, Any]]:
+    async def watch(self, instance_id: str) -> AsyncGenerator[WatchEvent, None]:
         """Follows every event of an instance, whatever started the work.
 
         Turns started by any client, scheduled and proactive turns, compaction, answers to
-        approvals and permission mode changes all arrive, as the runtime's event objects
-        with a ``type`` such as ``"message_delta"`` or ``"interaction_answered"``. Needs a
-        daemon that speaks protocol 0.13.
+        approvals and permission mode changes all arrive, as the runtime's events
+        with a ``type`` such as ``"message_delta"`` or ``"interaction_answered"``.
 
         Args:
             instance_id: The instance to follow, as ``"template:key"``.
 
         Returns:
-            An async iterator of event dictionaries that ends when the connection closes.
+            An async generator of events that ends when the connection closes;
+            ``aclose()`` stops watching.
 
         Raises:
-            BorrilRpcError: If the daemon refuses, such as when it is older than 0.13.
+            BorrilRpcError: If the daemon refuses, such as when the instance id is malformed.
         """
         watch = _WatchSlot(queue=asyncio.Queue())
         self._watches.setdefault(instance_id, []).append(watch)
@@ -2568,7 +2731,7 @@ class BorrilClient:
                 if isinstance(event, _StreamClosed):
                     watch.watch_id = None
                     return
-                yield event
+                yield WatchEvent.from_wire(event)
         finally:
             watches = self._watches.get(instance_id, [])
             if watch in watches:
@@ -2607,7 +2770,8 @@ class BorrilClient:
         subscribe_deltas: bool = True,
         until_terminal: bool = False,
         idle_timeout: Optional[float] = None,
-    ) -> AsyncIterator[BorrilEvent]:
+        snapshot: bool = False,
+    ) -> AsyncGenerator[BorrilEvent, None]:
         """Yields an instance's stored and live events, oldest first.
 
         Most hosts want `Agent.on_reply` instead, which delivers the replies of
@@ -2625,11 +2789,18 @@ class BorrilClient:
                 subscription for one turn or `until_terminal` defaults to the
                 client's `stream_idle_timeout`; one that waits for any number of
                 future turns never times out unless this is set.
+            snapshot: First yield an `instance.subscribed` event whose `data` is
+                the daemon's subscribe reply, with `latest_seq`, `oldest_seq`
+                and `active_turn`, as soon as the subscription is in place.
+                Text deltas that `active_turn.text` already holds are not
+                yielded again.
 
         Yields:
             Each event.
 
         Raises:
+            BorrilRpcError: The daemon refused the cursor, as `subscribe`
+                describes.
             TimeoutError: The subscription was idle for `idle_timeout`.
             ConnectionError: The connection closed and could not be restored.
         """
@@ -2659,12 +2830,31 @@ class BorrilClient:
             sub_id = res.get("subscription_id")
             if sub_id is not None and slot.subscription_id is None:
                 slot.subscription_id = str(sub_id)
+            shown_turn = ""
+            shown_seq = 0
+            if snapshot:
+                active = res.get("active_turn") or {}
+                shown_turn = str(active.get("turn_id") or "")
+                shown_seq = int(active.get("stream_seq") or 0)
+                yield BorrilEvent(
+                    type="instance.subscribed",
+                    instance_id=instance_id,
+                    turn_id=shown_turn,
+                    data=dict(res),
+                )
             async for item in self._consume_stream(
                 slot,
                 instance_id,
                 idle_timeout=effective_timeout,
                 close_message="connection closed before stream completed",
             ):
+                if (
+                    shown_seq
+                    and item.type == "stream.delta"
+                    and item.turn_id == shown_turn
+                    and int(item.data.get("stream_seq") or 0) <= shown_seq
+                ):
+                    continue
                 yield item
         finally:
             await self._teardown_slot(instance_id, slot)
@@ -2709,7 +2899,7 @@ class BorrilClient:
         idempotency_key: Optional[str] = None,
         subscribe_deltas: bool = True,
         idle_timeout: Optional[float] = None,
-    ) -> AsyncIterator[BorrilEvent]:
+    ) -> AsyncGenerator[BorrilEvent, None]:
         """Dispatches a message and yields the events of its turn.
 
         Registers a temporary subscription, dispatches with
@@ -2779,11 +2969,12 @@ class BorrilClient:
         after_seq: int = 0,
         poll_interval: float = 0.2,
         timeout: float = 120.0,
-    ) -> dict[str, Any]:
+    ) -> EventRecord:
         """Waits for a turn to finish or suspend by polling its stored events.
 
         Polls `events_since` from `after_seq` until it finds a stored
-        `TurnFinished` or `TurnSuspended` event for `turn_id`.
+        `turn.completed`, `turn.failed`, `turn.gate_failed` or
+        `turn.suspended` record for `turn_id`.
 
         Args:
             instance_id: Instance as `template_id:key`.
@@ -2805,15 +2996,11 @@ class BorrilClient:
         deadline = loop.time() + timeout
         cursor = after_seq
         while True:
-            res = await self.events_since(instance_id, after_seq=cursor, limit=500)
-            for rec in res.get("events", []):
-                seq = int(rec.get("event_seq", cursor))
-                if seq > cursor:
-                    cursor = seq
-                if rec.get("turn_id") == turn_id:
-                    ev = rec.get("event") or {}
-                    if "TurnFinished" in ev or "TurnSuspended" in ev:
-                        return rec
+            page = await self.events_since(instance_id, after_seq=cursor, limit=500)
+            for rec in page.events:
+                cursor = max(cursor, rec.event_seq)
+                if rec.turn_id == turn_id and rec.ends_turn:
+                    return rec
             if loop.time() >= deadline:
                 raise TimeoutError(
                     f"timed out waiting for terminal event on turn '{turn_id}'"
@@ -2841,8 +3028,14 @@ class BorrilClient:
             {"instance_id": instance_id, "content": content},
         )
 
-    async def cancel(self, instance_id: str, *, scope: str = "tree") -> dict[str, Any]:
-        """Cancels a session's running turn.
+    async def cancel(
+        self,
+        instance_id: str,
+        *,
+        scope: str = "tree",
+        turn_id: Optional[str] = None,
+    ) -> CancelResult:
+        """Cancels a session's running or suspended turn, or a queued one.
 
         Also cancels pending host callbacks for the instance.
 
@@ -2850,18 +3043,20 @@ class BorrilClient:
             instance_id: Instance as `template_id:key`.
             scope: `"tree"` cancels the current turn and the subagents it
                 spawned; `"turn"` cancels only the current turn.
+            turn_id: Cancel only this turn: running, suspended or queued.
+                Any other turn, such as one that already finished, is left
+                alone, and so is the session's running turn.
 
         Returns:
-            The daemon's reply, with `status` set to `"cancelling"` when the
-            session was resident or `"idle"` otherwise.
+            Whether a turn was cancelled, and which.
 
         Raises:
             BorrilRpcError: The daemon rejected the request.
         """
-        return await self._rpc(
-            "instance.cancel",
-            {"instance_id": instance_id, "scope": scope},
-        )
+        params: dict[str, Any] = {"instance_id": instance_id, "scope": scope}
+        if turn_id is not None:
+            params["turn_id"] = turn_id
+        return CancelResult.from_wire(await self._rpc("instance.cancel", params))
 
     async def resume(
         self,
@@ -2871,8 +3066,15 @@ class BorrilClient:
         *,
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
-    ) -> dict[str, Any]:
+        deliver: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> ResumeResult:
         """Answers a suspended interaction and lets the turn continue.
+
+        The first answer wins and is stored with who gave it. A retry with
+        the winning answer's `idempotency_key` and the same decision returns
+        its turn again, however long ago it won, so a request whose reply was
+        lost can be sent again safely.
 
         Args:
             instance_id: Instance as `template_id:key`.
@@ -2880,16 +3082,24 @@ class BorrilClient:
             decision: What to do, built with `ResumeDecision.approve()`,
                 `.reject()`, `.edit()`, `.answer()` or `.approve_plan()`.
             subscribe_deltas: Also forward text and reasoning deltas.
-            stream_id: Send the resumed turn's events to this stream id, or
-                `None` to deliver them to all of this client's subscribers
-                for the instance.
+            stream_id: Tag the resumed turn's events with this stream id.
+            deliver: `"caller"` sends the turn's events to this connection,
+                tagged with `stream_id` when one is given; `"none"` sends
+                none. Defaults to `"caller"` with a `stream_id` and `"none"`
+                without one, so a subscription sees each event once.
+            idempotency_key: A key that makes a retried answer apply once.
 
         Returns:
-            The daemon's reply, with `ok` and the resumed turn's `turn_id`.
+            The resumed turn, and whether this was a retry of the winning
+            answer.
 
         Raises:
-            BorrilRpcError: The interaction is unknown or the decision does
-                not fit it.
+            BorrilRpcError: The interaction was already answered
+                (`ALREADY_ANSWERED_CODE`, with the winning answer in `data`),
+                is not pending (`INTERACTION_NOT_PENDING_CODE`), was won
+                with this `idempotency_key` and a different decision
+                (`IDEMPOTENCY_CONFLICT_CODE`, with `idempotency_key` and
+                `turn_id` in `data`), or the decision does not fit it.
         """
         params: dict[str, Any] = {
             "instance_id": instance_id,
@@ -2897,9 +3107,10 @@ class BorrilClient:
             "decision": decision.to_wire(),
             "subscribe_deltas": subscribe_deltas,
         }
-        if stream_id is not None:
-            params["stream_id"] = stream_id
-        return await self._rpc("instance.resume", params)
+        _route_turn_events(params, stream_id, deliver)
+        if idempotency_key is not None:
+            params["idempotency_key"] = idempotency_key
+        return ResumeResult.from_wire(await self._rpc("instance.resume", params))
 
     async def resume_stream(
         self,
@@ -2909,7 +3120,7 @@ class BorrilClient:
         *,
         subscribe_deltas: bool = True,
         idle_timeout: Optional[float] = None,
-    ) -> AsyncIterator[BorrilEvent]:
+    ) -> AsyncGenerator[BorrilEvent, None]:
         """Resumes a suspended turn and yields the events of its resumed turn.
 
         Registers a temporary subscription, calls `resume` and yields the
@@ -2955,8 +3166,7 @@ class BorrilClient:
                 subscribe_deltas=subscribe_deltas,
                 stream_id=slot.stream_id,
             )
-            resumed_turn_id = str(res.get("turn_id") or "")
-            slot.turn_id = resumed_turn_id or None
+            slot.turn_id = res.turn_id or None
             async for item in self._consume_stream(
                 slot,
                 instance_id,
@@ -2998,11 +3208,11 @@ class BorrilClient:
         instance_id: str,
         after_seq: int = 0,
         limit: int = 100,
-    ) -> dict[str, Any]:
+    ) -> EventPage:
         """Returns a session's durable events after a sequence number.
 
-        Durable events include turn endings, suspensions, undo/redo and
-        failed proactive checks.
+        Durable events include turn endings, suspensions, answers to them,
+        undo/redo and failed proactive checks.
 
         Args:
             instance_id: Instance as `template_id:key`.
@@ -3010,50 +3220,54 @@ class BorrilClient:
             limit: Most events to return.
 
         Returns:
-            `{"events": [...], "latest_seq": int}`. Each record has
-            `instance_id`, `event_seq`, `turn_id`, `event` and
-            `created_at_ms`; failed proactive checks are marked
-            `"proactive": True`.
+            The events, each in the notification vocabulary, with
+            `latest_seq`, the newest stored seq, and `oldest_seq`, the oldest
+            one still stored. Page with `next_cursor`, the last event's
+            `event_seq`, not `latest_seq`.
 
         Raises:
-            BorrilRpcError: The daemon rejected the request.
+            BorrilRpcError: `CURSOR_EXPIRED_CODE` when `after_seq` points into
+                events that are no longer stored, `CURSOR_INVALID_CODE` when it
+                is past `latest_seq`, or another refusal.
         """
-        return await self._rpc(
+        res = await self._rpc(
             "instance.events_since",
             {"instance_id": instance_id, "after_seq": after_seq, "limit": limit},
         )
+        return EventPage.from_wire(res)
 
-    async def inspect(self, instance_id: str) -> dict[str, Any]:
+    async def inspect(self, instance_id: str) -> InstanceInspection:
         """Reads a session's state without loading it into memory.
 
         Args:
             instance_id: Instance as `template_id:key`.
 
         Returns:
-            `{"found": bool, "instance": {...}, "active_subagents": int}`.
-            `instance` is `None` when nothing is stored; otherwise it holds
-            the session's lifecycle, residency, active turn, suspended
-            interaction, usage, context, model and other state fields.
+            Whether anything is stored, the session's state when it is, and
+            how many of its subagents run now.
 
         Raises:
             BorrilRpcError: The daemon rejected the request, for example an
                 invalid instance id.
         """
-        return await self._rpc("instance.inspect", {"instance_id": instance_id})
+        res = await self._rpc("instance.inspect", {"instance_id": instance_id})
+        return InstanceInspection.from_wire(res)
 
     async def _turn_in_progress(self, instance_id: str) -> bool:
         try:
             res = await self.inspect(instance_id)
         except BorrilRpcError:
             return False
-        inst = res.get("instance") or {}
-        if inst.get("lifecycle") == "suspended" or inst.get("suspended_interaction"):
+        if res.instance is None:
             return False
-        if inst.get("active_turn"):
+        inst = res.instance
+        if inst.lifecycle == "suspended" or inst.suspended_interaction:
+            return False
+        if inst.active_turn:
             return True
         return (
-            int(inst.get("mailbox_queued") or 0) > 0
-            or int(inst.get("mailbox_claimed") or 0) > 0
+            int(inst.raw.get("mailbox_queued") or 0) > 0
+            or int(inst.raw.get("mailbox_claimed") or 0) > 0
         )
 
     async def _next_stream_item(
@@ -3699,8 +3913,7 @@ class BorrilClient:
         Returns:
             `agent`; `deleted`, one deletion report, as returned by
             `instance_delete`, for each session that had data stored, ordered
-            by instance id; and `skipped_ambiguous`, the instance ids left
-            alone because they may belong to another agent.
+            by instance id.
 
         Raises:
             BorrilRpcError: A deletion failed. Its `data["deleted"]` lists the
@@ -4118,8 +4331,9 @@ class BorrilClient:
 
     def _enqueue_subscriber_event(self, slot: _SubscriberSlot, ev: BorrilEvent) -> None:
         q = slot.queue
-        if ev.event_seq > slot.after_seq:
-            slot.after_seq = ev.event_seq
+        seq = ev.event_seq
+        if seq is not None and seq > slot.after_seq:
+            slot.after_seq = seq
         is_ephemeral = ev.type in _EPHEMERAL_EVENT_TYPES
 
         if slot.dropped_ephemeral > 0 and not q.full():
@@ -4132,7 +4346,7 @@ class BorrilClient:
                     "turn_id": ev.turn_id,
                     "kind": "client_queue_full",
                     "skipped": slot.dropped_ephemeral,
-                    "event_seq": ev.event_seq,
+                    "durable": False,
                 },
             )
             try:
@@ -4197,7 +4411,36 @@ class BorrilClient:
         timeout: Optional[float] = None,
         wait: bool = False,
     ) -> Any:
+        if self._lost and not self._reconnecting:
+            await self._restore_connection()
+        try:
+            return await self._send_request(method, params, timeout, wait)
+        except _Unsent as unsent:
+            if self._reconnecting:
+                raise unsent.lost from unsent.__cause__
+        await self._restore_connection()
+        try:
+            return await self._send_request(method, params, timeout, wait)
+        except _Unsent as unsent:
+            raise unsent.lost from unsent.__cause__
+
+    async def _restore_connection(self) -> None:
+        if self.auto_reconnect and not self._managed_stdio and not self._closing:
+            async with self._restore_lock:
+                if not self._lost or await self._reconnect_and_resubscribe():
+                    return
+        raise BorrilConnectionLost("borrild connection lost")
+
+    async def _send_request(
+        self,
+        method: str,
+        params: dict[str, Any],
+        timeout: Optional[float],
+        wait: bool,
+    ) -> Any:
         if self._writer is None:
+            if self._lost:
+                raise BorrilConnectionLost("borrild connection lost")
             raise ConnectionError(
                 "BorrilClient is not connected; call `await client.connect()`"
             )
@@ -4211,11 +4454,22 @@ class BorrilClient:
         )
 
         try:
-            await write_frame(
-                self._writer,
-                self._write_lock,
-                {"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params},
-            )
+            try:
+                frame: dict[str, Any] = {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "method": method,
+                    "params": params,
+                }
+                principal = _PRINCIPAL.get()
+                if principal is not None:
+                    frame["principal"] = principal
+                await write_frame(self._writer, self._write_lock, frame)
+            except OSError as exc:
+                self._lost = True
+                raise _Unsent(
+                    BorrilConnectionLost(f"borrild connection lost: {exc}")
+                ) from exc
             if effective_timeout is None:
                 return await fut
             return await asyncio.wait_for(fut, timeout=effective_timeout)
@@ -4294,7 +4548,7 @@ class BorrilClient:
 
     async def _reader_loop(self) -> None:
         assert self._reader is not None
-        close_error: BaseException = ConnectionError("borrild closed connection")
+        close_error: BaseException = BorrilConnectionLost("borrild closed connection")
         reconnected = False
         try:
             while True:
@@ -4409,6 +4663,9 @@ class BorrilClient:
             raise
         except Exception as exc:
             close_error = exc
+            if isinstance(exc, OSError):
+                close_error = BorrilConnectionLost(f"borrild connection lost: {exc}")
+                close_error.__cause__ = exc
         finally:
             if self._reconnecting:
                 self._fail_pending(close_error)
@@ -4427,6 +4684,8 @@ class BorrilClient:
                 ):
                     reconnected = await self._reconnect_and_resubscribe()
                 if not reconnected:
+                    if not self._closing:
+                        self._lost = True
                     self._fail_pending_and_close_subscribers(close_error)
 
     async def _handle_invoke_tool(self, rpc_id: Any, params: dict[str, Any]) -> None:

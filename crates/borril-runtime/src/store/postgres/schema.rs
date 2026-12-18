@@ -238,6 +238,13 @@ ALTER TABLE instances DROP COLUMN IF EXISTS tainted;
 ALTER TABLE instances DROP COLUMN IF EXISTS taint_cleared_through_seq;
 "#;
 
+const SCHEMA_V20: &str = r#"
+ALTER TABLE instances ADD COLUMN IF NOT EXISTS first_event_seq BIGINT NOT NULL DEFAULT 1;
+CREATE INDEX IF NOT EXISTS idx_events_answered
+    ON durable_events (instance_id, ((event_json::jsonb) #>> '{InteractionAnswered,interaction_id}'))
+    WHERE substr(event_json, 1, 23) = '{"InteractionAnswered":';
+"#;
+
 pub(super) enum Migration<'a> {
     NewOnly,
     Upgrade { injected_step: Option<&'a str> },
@@ -425,6 +432,9 @@ pub(super) async fn migrate(
                 .map_err(map_pg_err)?;
             }
         }
+    }
+    if current < 20 {
+        tx.batch_execute(SCHEMA_V20).await.map_err(map_pg_err)?;
     }
     if let Some(step) = injected_step
         && current < SCHEMA_VERSION

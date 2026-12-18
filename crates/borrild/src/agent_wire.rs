@@ -35,6 +35,7 @@ pub fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
             approved,
             answers,
             by,
+            principal,
         } => Some(AgentEvent::InteractionAnswered {
             turn_id,
             interaction_id,
@@ -50,6 +51,7 @@ pub fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
                     .collect()
             }),
             by: by.map(|by| clean_label(&by)),
+            principal: principal.map(|p| strip_controls(&p, false)),
         }),
         AgentEvent::UserMessage {
             turn_id,
@@ -69,8 +71,13 @@ pub fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
                 })
                 .collect(),
             source: match source {
-                MessageSource::Host { by } => MessageSource::Host {
+                MessageSource::Host { by, principal } => MessageSource::Host {
                     by: by.map(|by| clean_label(&by)),
+                    principal: principal.map(|p| strip_controls(&p, false)),
+                },
+                MessageSource::Client { by, principal } => MessageSource::Client {
+                    by: by.map(|by| clean_label(&by)),
+                    principal: principal.map(|p| strip_controls(&p, false)),
                 },
                 MessageSource::Agent { from } => MessageSource::Agent {
                     from: clean_label(&from),
@@ -102,6 +109,50 @@ pub fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
         | AgentEvent::TurnsUndone { .. }
         | AgentEvent::TurnsRedone { .. }
         | AgentEvent::PermissionModeChanged { .. }) => Some(event),
+    }
+}
+
+/// Returns the event as a 0.15 connection saw it: no principal, and every message from a
+/// connection sourced as the host.
+pub(crate) fn previous_agent_event(event: AgentEvent) -> AgentEvent {
+    match event {
+        AgentEvent::UserMessage {
+            turn_id,
+            text,
+            attachments,
+            source,
+            steer,
+        } => AgentEvent::UserMessage {
+            turn_id,
+            text,
+            attachments,
+            source: match source {
+                MessageSource::Host { by, .. } | MessageSource::Client { by, .. } => {
+                    MessageSource::Host {
+                        by,
+                        principal: None,
+                    }
+                }
+                other => other,
+            },
+            steer,
+        },
+        AgentEvent::InteractionAnswered {
+            turn_id,
+            interaction_id,
+            approved,
+            answers,
+            by,
+            ..
+        } => AgentEvent::InteractionAnswered {
+            turn_id,
+            interaction_id,
+            approved,
+            answers,
+            by,
+            principal: None,
+        },
+        other => other,
     }
 }
 
@@ -558,6 +609,7 @@ mod tests {
                     approved: true,
                     answers: None,
                     by: Some("left terminal".into()),
+                    principal: Some("alice".into()),
                 },
             ),
             (
@@ -570,6 +622,7 @@ mod tests {
                         DialogAnswer::choose("db", ["postgres"]).with_text("on port 5433"),
                     ]),
                     by: Some("left terminal".into()),
+                    principal: None,
                 },
             ),
             (
@@ -652,7 +705,10 @@ mod tests {
                     turn_id: t(),
                     text: "Hi".into(),
                     attachments: vec![],
-                    source: MessageSource::Host { by: None },
+                    source: MessageSource::Host {
+                        by: None,
+                        principal: None,
+                    },
                     steer: false,
                 },
             ),
@@ -672,8 +728,9 @@ mod tests {
                         media_type: Some("image/png".into()),
                         filename: Some("shot.png".into()),
                     }],
-                    source: MessageSource::Host {
+                    source: MessageSource::Client {
                         by: Some("left terminal".into()),
+                        principal: Some("alice".into()),
                     },
                     steer: false,
                 },
@@ -828,6 +885,7 @@ mod tests {
                 approved: true,
                 answers: None,
                 by: Some(label.clone()),
+                principal: None,
             })
         else {
             panic!("relayed");

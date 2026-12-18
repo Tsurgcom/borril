@@ -12,7 +12,7 @@ use super::{
 };
 use crate::store::{
     DurableEventRecord, ExportedInstanceState, ExportedMessage, ExportedSubagent, InstanceDeletion,
-    InstanceExport, StoreError, StoredInstanceId, SubagentRecord,
+    InstanceExport, StoreError, SubagentRecord,
 };
 
 const INSTANCE_IDS_WITH_KEY: &str = "SELECT id FROM (
@@ -29,12 +29,7 @@ const INSTANCE_IDS_WITH_KEY: &str = "SELECT id FROM (
      WHERE strpos(id, ':') > 1 AND substr(id, strpos(id, ':') + 1) = $1
      ORDER BY id COLLATE \"C\"";
 
-const TEMPLATES_WITH_COLON_FOR_KEY: &str = "SELECT template_id FROM instances
-     WHERE strpos(template_id, ':') > 0 AND instance_id = template_id || ':' || $1
-     ORDER BY template_id";
-
-const INSTANCES_OF_TEMPLATE: &str =
-    "SELECT id, template_id FROM (SELECT DISTINCT u.id AS id, i.template_id AS template_id FROM (
+const INSTANCES_OF_TEMPLATE: &str = "SELECT id FROM (SELECT DISTINCT u.id AS id FROM (
          SELECT instance_id AS id FROM instances
          UNION SELECT instance_id FROM mailbox
          UNION SELECT instance_id FROM schedules
@@ -47,7 +42,6 @@ const INSTANCES_OF_TEMPLATE: &str =
          UNION SELECT root_id FROM subagents
          UNION SELECT substr(namespace, 7) FROM vault_entries WHERE namespace LIKE 'vault:%'
      ) u
-     LEFT JOIN instances i ON i.instance_id = u.id
      WHERE length(u.id) > length($1::text) + 1
        AND substr(u.id, 1, length($1::text) + 1) = $1::text || ':'
        AND u.id NOT IN (SELECT s.instance_id FROM subagents s
@@ -55,9 +49,6 @@ const INSTANCES_OF_TEMPLATE: &str =
                         WHERE r.template_id = $1::text)
      ) c
      ORDER BY id COLLATE \"C\"";
-
-const KNOWN_TEMPLATES: &str = "SELECT template_id FROM instances
-     UNION SELECT template_id FROM subagents";
 
 fn vault_namespace(instance_id: &str) -> String {
     format!("vault:{instance_id}")
@@ -245,42 +236,18 @@ pub(super) async fn instances_with_key<C: GenericClient>(
     client: &C,
     key: &str,
 ) -> Result<Vec<InstanceId>, StoreError> {
-    let mut ids = parse_ids(strings(client, INSTANCE_IDS_WITH_KEY, key).await?);
-    for template_id in strings(client, TEMPLATES_WITH_COLON_FOR_KEY, key).await? {
-        let id = InstanceId::new(template_id, key);
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    Ok(ids)
+    Ok(parse_ids(
+        strings(client, INSTANCE_IDS_WITH_KEY, key).await?,
+    ))
 }
 
 pub(super) async fn instances_with_template<C: GenericClient>(
     client: &C,
     template_id: &str,
-) -> Result<Vec<StoredInstanceId>, StoreError> {
-    Ok(client
-        .query(INSTANCES_OF_TEMPLATE, &[&template_id])
-        .await
-        .map_err(map_pg_err)?
-        .iter()
-        .map(|row| StoredInstanceId {
-            instance_id: row.get(0),
-            template_id: row.get(1),
-        })
-        .collect())
-}
-
-pub(super) async fn known_templates<C: GenericClient>(
-    client: &C,
-) -> Result<Vec<String>, StoreError> {
-    Ok(client
-        .query(KNOWN_TEMPLATES, &[])
-        .await
-        .map_err(map_pg_err)?
-        .iter()
-        .map(|row| row.get(0))
-        .collect())
+) -> Result<Vec<InstanceId>, StoreError> {
+    Ok(parse_ids(
+        strings(client, INSTANCES_OF_TEMPLATE, template_id).await?,
+    ))
 }
 
 pub(super) async fn instance_exists<C: GenericClient>(

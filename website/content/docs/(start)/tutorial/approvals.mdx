@@ -111,8 +111,8 @@ When the program starts again, it should offer the waiting approval first. `sess
 
 ```python title="support.py"
 async def waiting_approval(session: Session) -> Suspended | None:
-    state = await session.inspect()
-    waiting = state["instance"].get("suspended_interaction") if state["found"] else None
+    state = (await session.inspect()).instance
+    waiting = state.suspended_interaction if state is not None else None
     if waiting is None:
         return None
     return Suspended(
@@ -308,8 +308,8 @@ async def reply(session: Session, message: str) -> None:
 
 
 async def waiting_approval(session: Session) -> Suspended | None:
-    state = await session.inspect()
-    waiting = state["instance"].get("suspended_interaction") if state["found"] else None
+    state = (await session.inspect()).instance
+    waiting = state.suspended_interaction if state is not None else None
     if waiting is None:
         return None
     return Suspended(

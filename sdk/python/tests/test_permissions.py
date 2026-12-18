@@ -134,8 +134,9 @@ class TestPermissionModesAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
                 )
 
                 await session.run("Read the page.")
-                inspected = await session.inspect()
-                self.assertNotIn("tainted", inspected["instance"])
+                inspected = (await session.inspect()).instance
+                assert inspected is not None
+                self.assertNotIn("tainted", inspected.raw)
 
                 await session.set_permission_mode(PermissionMode.ALLOW_ALL)
                 reply = await session.run("Write a note.")

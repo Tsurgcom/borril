@@ -334,9 +334,9 @@ class Repl:
         after_seq = 0
         while True:
             page = await self.session.history(after_seq=after_seq, limit=100)
-            batch = [e for e in page.get("entries") or [] if isinstance(e, dict)]
+            batch = [e for e in page.entries if isinstance(e, dict)]
             entries.extend(batch)
-            latest = int(page.get("latest_seq") or after_seq)
+            latest = page.latest_seq or after_seq
             if len(batch) < 100 or latest <= after_seq:
                 break
             after_seq = latest

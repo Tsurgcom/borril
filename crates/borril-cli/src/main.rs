@@ -1720,7 +1720,6 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
             .ok(),
         None => None,
     };
-    let mut skipped: Vec<String> = Vec::new();
     let (deleted, failure): (Vec<Value>, Option<String>) = if let Some(remote) = remote {
         let Some(user) = &user else {
             return refuse(
@@ -1813,10 +1812,7 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
                 Err(e) => (Vec::new(), Some(e.to_string())),
             },
             None => match runtime.delete_agent(&template).await {
-                Ok(result) => {
-                    skipped = result.skipped_ambiguous;
-                    (to_json(result.deleted), None)
-                }
+                Ok(deleted) => (to_json(deleted), None),
                 Err(borril_runtime::RuntimeError::AgentDeletionIncomplete {
                     deleted,
                     source,
@@ -1836,7 +1832,6 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
             "agent": template,
             "user": user,
             "deleted": deleted,
-            "skipped_ambiguous": skipped,
             "sandbox_root": cleaned,
             "left_behind": kept,
         });
@@ -1854,13 +1849,6 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
         }
         if deleted.is_empty() && failure.is_none() {
             println!("nothing stored for {whom} in {}", db.display());
-        }
-        for id in &skipped {
-            println!(
-                "skipped {}: it may belong to another agent whose name starts with {}:",
-                clean_line(id),
-                clean_line(&template)
-            );
         }
         if let Some(root) = cleaned.filter(|_| !deleted.is_empty()) {
             println!("removed their sandbox workspaces under {}", root.display());

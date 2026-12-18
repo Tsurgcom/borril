@@ -489,6 +489,7 @@ enum ChildInput {
     Answer {
         interaction_id: String,
         decision: ResumeDecision,
+        answerer: borril_kernel::Answerer,
     },
 }
 
@@ -1071,6 +1072,7 @@ impl RuntimeInner {
         subagent_id: &str,
         interaction_id: &str,
         decision: ResumeDecision,
+        answerer: borril_kernel::Answerer,
     ) -> Result<SubagentResult, RuntimeError> {
         let owner = parent.canonical();
         let record = match self.store.subagent(subagent_id).await? {
@@ -1091,6 +1093,7 @@ impl RuntimeInner {
             return Err(RuntimeError::InvalidResume {
                 instance_id: record.instance_id().canonical(),
                 interaction_id: interaction_id.to_string(),
+                pending_interaction_id: None,
             });
         }
         if self.is_subagent_live(&record.instance_id()) {
@@ -1105,6 +1108,7 @@ impl RuntimeInner {
         let input = ChildInput::Answer {
             interaction_id: interaction_id.to_string(),
             decision,
+            answerer,
         };
         let run = self.child_run(record, input, entry, driver, None).await?;
         let mut results = self
@@ -1333,8 +1337,32 @@ impl BorrilRuntime {
         interaction_id: &str,
         decision: ResumeDecision,
     ) -> Result<SubagentResult, RuntimeError> {
+        self.answer_subagent_with(
+            parent,
+            subagent_id,
+            interaction_id,
+            decision,
+            borril_kernel::Answerer::default(),
+        )
+        .await
+    }
+
+    /// Answers a waiting subagent as [`answer_subagent`](Self::answer_subagent) does, naming
+    /// who answered; the answer is stored with the subagent's durable events.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`answer_subagent`](Self::answer_subagent).
+    pub async fn answer_subagent_with(
+        &self,
+        parent: &InstanceId,
+        subagent_id: &str,
+        interaction_id: &str,
+        decision: ResumeDecision,
+        answerer: borril_kernel::Answerer,
+    ) -> Result<SubagentResult, RuntimeError> {
         self.inner()
-            .answer_subagent_internal(parent, subagent_id, interaction_id, decision)
+            .answer_subagent_internal(parent, subagent_id, interaction_id, decision, answerer)
             .await
     }
 
@@ -1693,6 +1721,7 @@ impl ChildLoop {
             ChildInput::Answer {
                 interaction_id,
                 decision,
+                answerer,
             } => {
                 return match state.suspended.as_ref() {
                     Some(snapshot) if snapshot.interaction.interaction_id == interaction_id => {
@@ -1712,6 +1741,7 @@ impl ChildLoop {
                                     interaction_id,
                                     decision,
                                     now_ms: now_epoch_ms(),
+                                    answerer,
                                 },
                             )
                             .await;
@@ -1950,6 +1980,7 @@ impl ChildLoop {
                     interaction_id: interaction.interaction_id,
                     decision,
                     now_ms: now_epoch_ms(),
+                    answerer: Default::default(),
                 },
             )
             .await)
@@ -2236,11 +2267,13 @@ impl ChildLoop {
                         Err(result) => return Flow::Done(*result),
                     }
                 }
-                Effect::ClearSuspension { fence } => {
+                Effect::ClearSuspension { fence, answered } => {
+                    let answered: Vec<HostEvent> = answered.into_iter().collect();
                     let res = retry_store_op(|| {
                         self.rt.store.clear_suspension_fenced(
                             &self.instance_id,
                             fence,
+                            &answered,
                             now_epoch_ms(),
                         )
                     })

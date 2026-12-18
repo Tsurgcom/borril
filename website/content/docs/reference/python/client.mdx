@@ -23,9 +23,11 @@ BorrilClient(
     stream_idle_timeout: Optional[float] = 120.0,
     stream_queue_size: int = 512,
     auto_reconnect: bool = False,
-    max_reconnect_attempts: int = 5,
+    max_reconnect_attempts: Optional[int] = None,
+    reconnect_timeout: float = 30.0,
     label: Optional[str] = None,
     trusted_daemon_uid: Optional[int] = None,
+    scope: Optional[Mapping[str, Any]] = None,
 )
 ```
 
@@ -44,15 +46,33 @@ Most applications use `Agent`, which starts or shares a client and registers its
 | `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply. |
 | `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may stay silent before the client checks whether its turn is still running or queued. |
 | `stream_queue_size` | `int` | `512` | Size of each subscriber's event queue. Values below 16 are raised to 16. |
-| `auto_reconnect` | `bool` | `False` | Reconnect after a lost socket while the client is a host or has subscribers or callbacks registered; a host registers its definitions again on the new connection. |
-| `max_reconnect_attempts` | `int` | `5` | Reconnect attempts before giving up. Values below 1 are raised to 1. |
+| `auto_reconnect` | `bool` | `False` | Reconnect after a lost socket. A host, or a client with subscribers or callbacks, reconnects at once; any other client reconnects on its next request. A host registers its definitions again on the new connection. When the connection cannot be restored, requests raise `BorrilConnectionLost`. |
+| `max_reconnect_attempts` | `Optional[int]` | `None` | Most connection attempts per reconnect, or `None` to keep trying until `reconnect_timeout`. Values below 1 are raised to 1. |
+| `reconnect_timeout` | `float` | `30.0` | Seconds one reconnect keeps trying, long enough by default for a service manager to restart the daemon. |
 | `label` | `Optional[str]` | `None` | The name other terminals see when this client answers an approval. |
 | `trusted_daemon_uid` | `Optional[int]` | `None` | The uid the socket and the daemon process must belong to, for a daemon that runs as another user and lets this one connect with `--allow-uid`. `None` trusts only the current effective uid. |
+| `scope` | `Optional[Mapping[str, Any]]` | `None` | The sessions this connection may reach, `{"keys": [...]}` or `{"key_prefix": "..."}`. The daemon refuses requests that name a session outside it, and the client refuses to connect when the daemon does not confirm it. `None` reaches every user's sessions. |
 
 ```python
 async with BorrilClient.local() as client:
     stats = await client.daemon_stats()
 ```
+
+### BorrilClient.acting_as()
+
+```python
+BorrilClient.acting_as(principal: str) -> BorrilClient
+```
+
+Returns a view of this client whose requests act for `principal`.
+
+The view shares this connection. Every request made through it carries `principal`, the end user a backend acts for, and the daemon stores it with the messages and answers it sends and shows it in events and history.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `principal` | `str` | required | The end user, a non-empty string of at most 256 characters with no control characters. |
+
+Raises `ValueError` when `principal` is empty, too long or holds a control character.
 
 ### BorrilClient.add_mcp_server()
 
@@ -215,10 +235,11 @@ async def BorrilClient.cancel(
     instance_id: str,
     *,
     scope: str = 'tree',
-) -> dict[str, Any]
+    turn_id: Optional[str] = None,
+) -> CancelResult
 ```
 
-Cancels a session's running turn.
+Cancels a session's running or suspended turn, or a queued one.
 
 Also cancels pending host callbacks for the instance.
 
@@ -226,8 +247,9 @@ Also cancels pending host callbacks for the instance.
 | --- | --- | --- | --- |
 | `instance_id` | `str` | required | Instance as `template_id:key`. |
 | `scope` | `str` | `'tree'` | `"tree"` cancels the current turn and the subagents it spawned; `"turn"` cancels only the current turn. |
+| `turn_id` | `Optional[str]` | `None` | Cancel only this turn: running, suspended or queued. Any other turn, such as one that already finished, is left alone, and so is the session's running turn. |
 
-**Returns:** The daemon's reply, with `status` set to `"cancelling"` when the session was resident or `"idle"` otherwise.
+**Returns:** Whether a turn was cancelled, and which, as a [`CancelResult`](/docs/reference/python/types#cancelresult).
 
 **Raises:**
 
@@ -322,7 +344,7 @@ async def BorrilClient.connect() -> dict[str, Any]
 
 Connects to the daemon and registers this client's queued definitions.
 
-Closes any existing connection first, starts a private `borrild` when the client was created with `local()`, or connects to the Unix socket. It then performs the protocol handshake and, when the role is `"host"`, registers added providers, pricing, skills, tools, plugins, MCP servers, templates and hooks. Handshake details are stored on `daemon_boot_id`, `conn_id`, `reaped_orphans`, `server_capabilities` and `negotiated_protocol_version`.
+Closes any existing connection first, starts a private `borrild` when the client was created with `local()`, or connects to the Unix socket. It then performs the protocol handshake and, when the role is `"host"`, registers added providers, pricing, skills, tools, plugins, MCP servers, templates and hooks. Handshake details are stored on `daemon_boot_id`, `conn_id`, `reaped_orphans`, `server_capabilities` and `negotiated_protocol_version`. This SDK needs protocol `0.16`, so a `borrild` from the same release; an older daemon refuses the handshake.
 
 **Returns:** The daemon's handshake reply, with the negotiated `protocol_version`, `host_id`, `role`, `conn_id`, `daemon_boot_id`, `event_log`, `reaped_orphans` and `capabilities`.
 
@@ -344,11 +366,15 @@ BorrilClient.connect_uds(
     host_id: str = 'borril-py',
     role: Optional[str] = None,
     takeover: bool = False,
+    label: Optional[str] = None,
     auto_reconnect: bool = True,
+    max_reconnect_attempts: Optional[int] = None,
+    reconnect_timeout: float = 30.0,
     rpc_timeout: float = 30.0,
     stream_idle_timeout: Optional[float] = 120.0,
     ordered_requests: bool = False,
     trusted_daemon_uid: Optional[int] = None,
+    scope: Optional[Mapping[str, Any]] = None,
 ) -> BorrilClient
 ```
 
@@ -362,11 +388,15 @@ The client is not connected until `await connect()` or `async with`. With `socke
 | `host_id` | `str` | `'borril-py'` | Name the client gives the daemon. |
 | `role` | `Optional[str]` | `None` | `"host"`, `"client"` or `"observer"`; `None` picks `"host"` when tools, templates, hooks or other definitions were added to the client, else `"observer"`. |
 | `takeover` | `bool` | `False` | Replace another active host connection instead of failing the handshake. |
-| `auto_reconnect` | `bool` | `True` | Reconnect after a lost socket while the client is a host or has subscribers or callbacks registered; a host registers its definitions again on the new connection. |
+| `label` | `Optional[str]` | `None` | The name the daemon shows other terminals for this connection, such as the `by` of an answer it sends. |
+| `auto_reconnect` | `bool` | `True` | Reconnect after a lost socket. A host, or a client with subscribers or callbacks, reconnects at once; any other client reconnects on its next request. A host registers its definitions again on the new connection. When the connection cannot be restored, requests raise `BorrilConnectionLost`. |
+| `max_reconnect_attempts` | `Optional[int]` | `None` | Most connection attempts per reconnect, or `None` to keep trying until `reconnect_timeout`. |
+| `reconnect_timeout` | `float` | `30.0` | Seconds one reconnect keeps trying, long enough by default for a service manager to restart the daemon. After it, the request raises `BorrilConnectionLost`. |
 | `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply. |
 | `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may stay silent before checking whether its turn is still running or queued. |
 | `ordered_requests` | `bool` | `False` | Handle daemon requests one at a time, in order. |
 | `trusted_daemon_uid` | `Optional[int]` | `None` | The uid the socket and the daemon process must belong to, for a daemon that runs as another user and lets this one connect with `--allow-uid`. `None` trusts only the current effective uid. |
+| `scope` | `Optional[Mapping[str, Any]]` | `None` | The sessions this connection may reach, as `{"keys": [...]}` or `{"key_prefix": "..."}`. The daemon refuses every request that names a session outside it and lists only sessions inside it. `None` reaches every session. |
 
 **Returns:** A client that is not connected yet.
 
@@ -383,7 +413,7 @@ async def BorrilClient.daemon_stats() -> dict[str, Any]
 
 Returns runtime statistics of the connected daemon.
 
-**Returns:** The daemon's reply, with `status` (`"ok"` or `"draining"`), `profile`, `version`, `protocol_version`, `daemon_boot_id`, `pid`, `uptime_ms`, `connected_peers`, `callback_peer_id`, `resident_instances`, `active_turns`, `active_subagents`, `pending_host_callbacks`, `reaped_orphans`, `active_hooks` and `registered_counts`.
+**Returns:** The daemon's reply, with `status` (`"ok"` or `"draining"`), `profile`, `version`, `protocol_version`, `daemon_boot_id`, `pid`, `uptime_ms`, `connected_peers`, `callback_peer_id`, `resident_instances`, `active_turns`, `active_subagents`, `pending_host_callbacks`, `max_inflight_requests` (the per-connection request limit), `reaped_orphans`, `active_hooks` and `registered_counts`.
 
 **Raises:**
 
@@ -402,6 +432,7 @@ async def BorrilClient.dispatch(
     idempotency_key: Optional[str] = None,
     subscribe_deltas: bool = True,
     stream_id: Optional[str] = None,
+    deliver: Optional[str] = None,
 ) -> str
 ```
 
@@ -418,7 +449,8 @@ The turn runs asynchronously. Follow its events with a subscription, `dispatch_s
 | `host_truth` | `Optional[dict[str, Any]]` | `None` | Host-provided facts the model should treat as true. |
 | `idempotency_key` | `Optional[str]` | `None` | Deduplicates retries of the same message. |
 | `subscribe_deltas` | `bool` | `True` | Also forward text and reasoning deltas. |
-| `stream_id` | `Optional[str]` | `None` | Send the turn's events to this stream id, or `None` to deliver them to all of this client's subscribers for the instance. |
+| `stream_id` | `Optional[str]` | `None` | Tag the turn's events with this stream id. |
+| `deliver` | `Optional[str]` | `None` | `"caller"` sends the turn's events to this connection, tagged with `stream_id` when one is given; `"none"` sends none. Defaults to `"caller"` with a `stream_id` and `"none"` without one, so a subscription sees each event once. |
 
 **Returns:** The new turn's id.
 
@@ -438,6 +470,7 @@ async def BorrilClient.dispatch_line(
     idempotency_key: Optional[str] = None,
     subscribe_deltas: bool = True,
     stream_id: Optional[str] = None,
+    deliver: Optional[str] = None,
 ) -> dict[str, Any]
 ```
 
@@ -452,7 +485,8 @@ Only lines sent this way are read as commands. Text that reaches the session any
 | `text` | `str` | required | The line as the user typed it. |
 | `idempotency_key` | `Optional[str]` | `None` | Deduplicates retries of the same line. |
 | `subscribe_deltas` | `bool` | `True` | Also stream text and reasoning deltas. |
-| `stream_id` | `Optional[str]` | `None` | Stream that receives the turn's events. |
+| `stream_id` | `Optional[str]` | `None` | Tag the turn's events with this stream id. |
+| `deliver` | `Optional[str]` | `None` | As for `dispatch`. |
 
 **Returns:** `{"turn_id": ...}` when the line started a turn, or `{"turn_id": None, "command": CommandResult}` when it ran a session, handler or UI command.
 
@@ -473,7 +507,7 @@ async def BorrilClient.dispatch_stream(
     idempotency_key: Optional[str] = None,
     subscribe_deltas: bool = True,
     idle_timeout: Optional[float] = None,
-) -> AsyncIterator[BorrilEvent]
+) -> AsyncGenerator[BorrilEvent, None]
 ```
 
 Dispatches a message and yields the events of its turn.
@@ -513,6 +547,7 @@ async def BorrilClient.edit(
     host_truth: Optional[dict[str, Any]] = None,
     subscribe_deltas: bool = True,
     stream_id: Optional[str] = None,
+    deliver: Optional[str] = None,
 ) -> dict[str, Any]
 ```
 
@@ -527,7 +562,8 @@ Replaces the user message of an earlier turn and starts the new turn.
 | `attachments` | `Optional[list[ContentPart]]` | `None` | Files or images sent with the message. |
 | `host_truth` | `Optional[dict[str, Any]]` | `None` | The host's current state for the model. |
 | `subscribe_deltas` | `bool` | `True` | Also forward text and reasoning deltas. |
-| `stream_id` | `Optional[str]` | `None` | Forward the new turn's events to this stream. |
+| `stream_id` | `Optional[str]` | `None` | Tag the new turn's events with this stream id. |
+| `deliver` | `Optional[str]` | `None` | As for `dispatch`. |
 
 **Returns:** `turn_id` of the new turn and `undone`, the report `undo` returns.
 
@@ -542,12 +578,12 @@ async def BorrilClient.events_since(
     instance_id: str,
     after_seq: int = 0,
     limit: int = 100,
-) -> dict[str, Any]
+) -> EventPage
 ```
 
 Returns a session's durable events after a sequence number.
 
-Durable events include turn endings, suspensions, undo/redo and failed proactive checks.
+Durable events include turn endings, suspensions, answers to them, undo/redo and failed proactive checks.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -555,11 +591,11 @@ Durable events include turn endings, suspensions, undo/redo and failed proactive
 | `after_seq` | `int` | `0` | Return events with a sequence number greater than this. |
 | `limit` | `int` | `100` | Most events to return. |
 
-**Returns:** `{"events": [...], "latest_seq": int}`. Each record has `instance_id`, `event_seq`, `turn_id`, `event` and `created_at_ms`; failed proactive checks are marked `"proactive": True`.
+**Returns:** An [`EventPage`](/docs/reference/python/types#eventpage): the events, each in the notification vocabulary, with `latest_seq`, the newest stored seq, and `oldest_seq`, the oldest one still stored. Page with `next_cursor`, the last event's `event_seq`, not `latest_seq`.
 
 **Raises:**
 
-- `BorrilRpcError`: The daemon rejected the request.
+- `BorrilRpcError`: `CURSOR_EXPIRED_CODE` when `after_seq` points into events that are no longer stored, `CURSOR_INVALID_CODE` when it is past `latest_seq`, or another refusal.
 
 ### BorrilClient.fork()
 
@@ -658,7 +694,7 @@ Use it as a decorator on a function taking one hook input dictionary. The handle
 ### BorrilClient.inspect()
 
 ```python
-async def BorrilClient.inspect(instance_id: str) -> dict[str, Any]
+async def BorrilClient.inspect(instance_id: str) -> InstanceInspection
 ```
 
 Reads a session's state without loading it into memory.
@@ -667,7 +703,7 @@ Reads a session's state without loading it into memory.
 | --- | --- | --- | --- |
 | `instance_id` | `str` | required | Instance as `template_id:key`. |
 
-**Returns:** `{"found": bool, "instance": {...}, "active_subagents": int}`. `instance` is `None` when nothing is stored; otherwise it holds the session's lifecycle, residency, active turn, suspended interaction, usage, context, model and other state fields.
+**Returns:** An [`InstanceInspection`](/docs/reference/python/types#instanceinspection): whether anything is stored, the session's state when it is, and how many of its subagents run now.
 
 **Raises:**
 
@@ -753,7 +789,7 @@ This is destructive and cannot be undone. Each of the agent's sessions is delete
 | --- | --- | --- | --- |
 | `agent` | `str` | required | The agent's template id, such as `support`. |
 
-**Returns:** `agent`; `deleted`, one deletion report, as returned by `instance_delete`, for each session that had data stored, ordered by instance id; and `skipped_ambiguous`, the instance ids left alone because they may belong to another agent.
+**Returns:** `agent`; `deleted`, one deletion report, as returned by `instance_delete`, for each session that had data stored, ordered by instance id.
 
 **Raises:**
 
@@ -785,7 +821,7 @@ async def BorrilClient.instance_history(
     *,
     after_seq: int = 0,
     limit: int = 100,
-) -> dict[str, Any]
+) -> HistoryPage
 ```
 
 Returns a session's stored history entries after a position.
@@ -798,7 +834,7 @@ Clients and observers receive user messages and steers with credentials masked.
 | `after_seq` | `int` | `0` | Return entries after this history position. |
 | `limit` | `int` | `100` | Most entries to return. |
 
-**Returns:** `{"entries": [...], "latest_seq": int}`.
+**Returns:** A [`HistoryPage`](/docs/reference/python/types#historypage): the entries and the position to read the next page after.
 
 **Raises:**
 
@@ -839,10 +875,13 @@ async def BorrilClient.list_instances(
     resident_only: bool = False,
     limit: int = 100,
     offset: int = 0,
-) -> list[dict[str, Any]]
+    key: Optional[str] = None,
+) -> list[InstanceState]
 ```
 
 Lists stored sessions, most recently active first.
+
+A scoped connection lists only the sessions in its scope.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -851,8 +890,9 @@ Lists stored sessions, most recently active first.
 | `resident_only` | `bool` | `False` | Only sessions currently loaded in memory. |
 | `limit` | `int` | `100` | Most sessions to return. |
 | `offset` | `int` | `0` | Number of sessions to skip. |
+| `key` | `Optional[str]` | `None` | Only sessions with exactly this key, such as one user's pending approvals with `lifecycle="suspended"`. |
 
-**Returns:** Each session's inspection dictionary, as `inspect` reports under `instance`.
+**Returns:** Each session's [`InstanceState`](/docs/reference/python/types#instancestate), as `inspect` reports it in `instance`.
 
 **Raises:**
 
@@ -1418,10 +1458,14 @@ async def BorrilClient.resume(
     *,
     subscribe_deltas: bool = True,
     stream_id: Optional[str] = None,
-) -> dict[str, Any]
+    deliver: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+) -> ResumeResult
 ```
 
 Answers a suspended interaction and lets the turn continue.
+
+The first answer wins and is stored with who gave it. A retry with the winning answer's `idempotency_key` returns its turn again, so a request whose reply was lost can be sent again safely.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -1429,13 +1473,15 @@ Answers a suspended interaction and lets the turn continue.
 | `interaction_id` | `str` | required | The interaction the session is suspended on. |
 | `decision` | `ResumeDecision` | required | What to do, built with `ResumeDecision.approve()`, `.reject()`, `.edit()`, `.answer()` or `.approve_plan()`. |
 | `subscribe_deltas` | `bool` | `True` | Also forward text and reasoning deltas. |
-| `stream_id` | `Optional[str]` | `None` | Send the resumed turn's events to this stream id, or `None` to deliver them to all of this client's subscribers for the instance. |
+| `stream_id` | `Optional[str]` | `None` | Tag the resumed turn's events with this stream id. |
+| `deliver` | `Optional[str]` | `None` | As for `dispatch`. |
+| `idempotency_key` | `Optional[str]` | `None` | A key that makes a retried answer apply once. |
 
-**Returns:** The daemon's reply, with `ok` and the resumed turn's `turn_id`.
+**Returns:** A [`ResumeResult`](/docs/reference/python/types#resumeresult): the resumed turn, and whether this was a retry of the winning answer.
 
 **Raises:**
 
-- `BorrilRpcError`: The interaction is unknown or the decision does not fit it.
+- `BorrilRpcError`: The interaction was already answered (`ALREADY_ANSWERED_CODE`, with the winning answer in `data`), is not pending (`INTERACTION_NOT_PENDING_CODE`), or the decision does not fit it.
 
 ### BorrilClient.resume_stream()
 
@@ -1447,7 +1493,7 @@ async def BorrilClient.resume_stream(
     *,
     subscribe_deltas: bool = True,
     idle_timeout: Optional[float] = None,
-) -> AsyncIterator[BorrilEvent]
+) -> AsyncGenerator[BorrilEvent, None]
 ```
 
 Resumes a suspended turn and yields the events of its resumed turn.
@@ -1824,11 +1870,11 @@ Creates a daemon subscription whose events are forwarded on this connection, opt
 | `until_terminal` | `bool` | `False` | Stop after the first turn ends or suspends. |
 | `stream_id` | `Optional[str]` | `None` | Stream that receives the events, or `None`. |
 
-**Returns:** The daemon's reply, with `subscription_id`, `instance_id`, `after_seq`, `latest_seq` and `active_turn_id`.
+**Returns:** The daemon's reply, with `subscription_id`, `instance_id`, `after_seq`, `latest_seq`, `oldest_seq`, `active_turn_id` and `active_turn`, the running turn as `{"turn_id", "state", "tool", "text"}` or `None` when idle.
 
 **Raises:**
 
-- `BorrilRpcError`: The daemon rejected the request or the instance id is invalid.
+- `BorrilRpcError`: `CURSOR_EXPIRED_CODE` or `CURSOR_INVALID_CODE` for a cursor that cannot be served, as for `events_since`; otherwise the daemon rejected the request or the instance id is invalid.
 
 ### BorrilClient.subscribe_stream()
 
@@ -1841,7 +1887,8 @@ async def BorrilClient.subscribe_stream(
     subscribe_deltas: bool = True,
     until_terminal: bool = False,
     idle_timeout: Optional[float] = None,
-) -> AsyncIterator[BorrilEvent]
+    snapshot: bool = False,
+) -> AsyncGenerator[BorrilEvent, None]
 ```
 
 Yields an instance's stored and live events, oldest first.
@@ -1856,11 +1903,13 @@ Most hosts want `Agent.on_reply` instead, which delivers the replies of turns th
 | `subscribe_deltas` | `bool` | `True` | Also yield text and reasoning deltas. |
 | `until_terminal` | `bool` | `False` | Stop after the first turn ends or suspends. |
 | `idle_timeout` | `Optional[float]` | `None` | Seconds without an event, while no turn runs or waits in the queue, before giving up with `TimeoutError`. A subscription for one turn or `until_terminal` defaults to the client's `stream_idle_timeout`; one that waits for any number of future turns never times out unless this is set. |
+| `snapshot` | `bool` | `False` | First yield an `instance.subscribed` event whose `data` is the daemon's subscribe reply, with `latest_seq`, `oldest_seq` and `active_turn`, as soon as the subscription is in place. |
 
-**Yields:** Each event.
+**Yields:** Each event. A stored one has `durable` true and an `event_seq` to resume from; a live one has neither.
 
 **Raises:**
 
+- `BorrilRpcError`: The cursor cannot be served (`CURSOR_EXPIRED_CODE` or `CURSOR_INVALID_CODE`).
 - `TimeoutError`: The subscription was idle for `idle_timeout`.
 - `ConnectionError`: The connection closed and could not be restored.
 
@@ -2227,12 +2276,12 @@ async def BorrilClient.wait_turn(
     after_seq: int = 0,
     poll_interval: float = 0.2,
     timeout: float = 120.0,
-) -> dict[str, Any]
+) -> EventRecord
 ```
 
 Waits for a turn to finish or suspend by polling its stored events.
 
-Polls `events_since` from `after_seq` until it finds a stored `TurnFinished` or `TurnSuspended` event for `turn_id`.
+Polls `events_since` from `after_seq` until it finds a stored `turn.completed`, `turn.failed`, `turn.gate_failed` or `turn.suspended` record for `turn_id`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -2252,22 +2301,22 @@ Polls `events_since` from `after_seq` until it finds a stored `TurnFinished` or 
 ### BorrilClient.watch()
 
 ```python
-async def BorrilClient.watch(instance_id: str) -> AsyncIterator[dict[str, Any]]
+async def BorrilClient.watch(instance_id: str) -> AsyncGenerator[WatchEvent, None]
 ```
 
 Follows every event of an instance, whatever started the work.
 
-Turns started by any client, scheduled and proactive turns, compaction, answers to approvals and permission mode changes all arrive, as the runtime's event objects with a `type` such as `"message_delta"` or `"interaction_answered"`. Needs a daemon that speaks protocol 0.13.
+Turns started by any client, scheduled and proactive turns, compaction, answers to approvals and permission mode changes all arrive, as the runtime's events with a `type` such as `"message_delta"` or `"interaction_answered"`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `instance_id` | `str` | required | The instance to follow, as `"template:key"`. |
 
-**Returns:** An async iterator of event dictionaries that ends when the connection closes.
+**Returns:** An async generator of [`WatchEvent`](/docs/reference/python/types#watchevent)s that ends when the connection closes; `aclose()` stops watching.
 
 **Raises:**
 
-- `BorrilRpcError`: If the daemon refuses, such as when it is older than 0.13.
+- `BorrilRpcError`: If the daemon refuses, such as when the instance id is malformed.
 
 ## attach()
 

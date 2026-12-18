@@ -58,9 +58,12 @@ from .types import (
     BorrilEvent,
     BorrilSuspendedError,
     BorrilTurnError,
+    CancelResult,
     CompactionReport,
     ContentPart,
     DailySpend,
+    HistoryPage,
+    InstanceInspection,
     PermissionMode,
     ProviderSpec,
     ReasoningEffort,
@@ -188,14 +191,14 @@ class TurnStream:
                 self._resume_interaction_id is not None
                 and self._resume_decision is not None
             ):
-                res = await self._client.resume(
+                resumed = await self._client.resume(
                     self._instance_id,
                     self._resume_interaction_id,
                     self._resume_decision,
                     subscribe_deltas=self._subscribe_deltas,
                     stream_id=slot.stream_id,
                 )
-                self.turn_id = str(res.get("turn_id") or "") or None
+                self.turn_id = resumed.turn_id or None
             elif self._parse_commands:
                 res = await self._client.dispatch_line(
                     self._instance_id,
@@ -1207,7 +1210,7 @@ class Session:
             self.template_id, self.key, instructions=instructions
         )
 
-    async def cancel(self, *, scope: str = "tree") -> dict[str, Any]:
+    async def cancel(self, *, scope: str = "tree") -> CancelResult:
         """Cancels the session's running turn, if any.
 
         Args:
@@ -1215,27 +1218,28 @@ class Session:
                 spawned; `"turn"` cancels only the current turn.
 
         Returns:
-            The daemon's cancel result.
+            Whether a turn was cancelled, and which.
 
         Raises:
             BorrilRpcError: The daemon rejected the request.
         """
         return await self._agent.client.cancel(self.instance_id, scope=scope)
 
-    async def inspect(self) -> dict[str, Any]:
+    async def inspect(self) -> InstanceInspection:
         """Reads the session's state without loading it.
 
         Returns:
-            `{"found": bool, "instance": {...}}`. The instance holds `lifecycle`,
-            `active_turn`, `usage_summary` and `last_turn_usage` (tokens in and
-            out, `tokens_cached` and `tokens_cache_write`, `total_cost_usd`),
-            `context` (`tokens`, `compaction_threshold`, `context_window`; `None`
-            while the session is not loaded), `idle_compaction_due_at_ms`,
-            `last_model_call_at_ms` and `prompt_cache_expires_at_ms`.
+            Whether anything is stored and, in `instance`, the session's
+            `lifecycle`, `active_turn`, `usage_summary` and `last_turn_usage`
+            (tokens in and out, `tokens_cached` and `tokens_cache_write`,
+            `total_cost_usd`), `context` (`tokens`, `compaction_threshold`,
+            `context_window`; `None` while the session is not loaded),
+            `idle_compaction_due_at_ms`, `last_model_call_at_ms` and
+            `prompt_cache_expires_at_ms`.
         """
         return await self._agent.client.inspect(self.instance_id)
 
-    async def history(self, *, after_seq: int = 0, limit: int = 100) -> dict[str, Any]:
+    async def history(self, *, after_seq: int = 0, limit: int = 100) -> HistoryPage:
         """Returns the session's stored history entries after a position.
 
         A tool result's entry keeps the details its tool attached for user
@@ -1247,7 +1251,7 @@ class Session:
             limit: The most entries to return.
 
         Returns:
-            `{"entries": [...], "latest_seq": int}`.
+            The entries and the position to read the next page after.
         """
         return await self._agent.client.instance_history(
             self.instance_id, after_seq=after_seq, limit=limit
@@ -1624,6 +1628,7 @@ class Agent:
         otel_file: Optional[str | Path] = None,
         client: Optional[BorrilClient] = None,
         rpc_timeout: float = 30.0,
+        reconnect_timeout: float = 30.0,
         stream_idle_timeout: Optional[float] = 120.0,
         host_id: str = "borril-agent",
         time: Optional[TimeSettings] = None,
@@ -1773,6 +1778,9 @@ class Agent:
             client: An existing `BorrilClient` to use instead of starting a
                 daemon, for sharing one connection between agents.
             rpc_timeout: Seconds to wait for an ordinary daemon reply.
+            reconnect_timeout: Seconds to keep reconnecting to `socket` after
+                the daemon goes away, such as during a service restart, before
+                requests raise `BorrilConnectionLost`.
             stream_idle_timeout: Seconds a turn stream may stay silent before the
                 daemon is asked whether the turn is still running or queued. The
                 stream gives up only if it is not.
@@ -1963,6 +1971,7 @@ class Agent:
                 socket,
                 host_id=host_id,
                 role="host",
+                reconnect_timeout=reconnect_timeout,
                 rpc_timeout=rpc_timeout,
                 stream_idle_timeout=stream_idle_timeout,
                 trusted_daemon_uid=trusted_daemon_uid,
@@ -2258,10 +2267,8 @@ class Agent:
         starts a new, empty conversation.
 
         Returns:
-            `deleted`, one deletion report for each session that had data
-            stored, ordered by instance id, and `skipped_ambiguous`, instance
-            ids left alone because they may belong to another agent whose name
-            extends this one with a colon.
+            `agent` and `deleted`, one deletion report for each session that
+            had data stored, ordered by instance id.
 
         Raises:
             BorrilRpcError: A deletion failed. Retrying is safe.
