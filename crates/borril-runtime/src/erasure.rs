@@ -478,10 +478,12 @@ impl BorrilRuntime {
     /// the deletion starts a new, empty conversation. Per-user daily spend caps are kept,
     /// since they span agents, but the deleted traces no longer count toward them.
     ///
-    /// Running turns are cancelled without a result, as with `delete_instance`. While the
-    /// deletion runs, dispatches, resumes and schedule firings for any instance of the agent,
-    /// including users it has never met, fail with [`RuntimeError::Deleting`], so no new
-    /// session slips in behind the sweep.
+    /// Running turns are cancelled without a result, as with `delete_instance`. From the
+    /// start of the deletion until it returns, dispatches, resumes and schedule firings for
+    /// any instance of the agent in this runtime, including users it has never met, fail
+    /// with [`RuntimeError::Deleting`]. Instances that appear while it runs, such as from a
+    /// dispatch admitted just before it started, are listed again and deleted too. Another
+    /// process sharing the store is not held back, so stop other hosts of the agent first.
     ///
     /// Returns the deletions of the instances that had data stored, ordered by instance ID.
     ///

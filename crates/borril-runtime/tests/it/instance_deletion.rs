@@ -806,6 +806,71 @@ async fn delete_agent_removes_an_agent_that_is_no_longer_registered() {
     let _ = std::fs::remove_file(&path);
 }
 
+struct Stall {
+    entered: StdMutex<std::sync::mpsc::Sender<()>>,
+    release: StdMutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Plugin for Stall {
+    fn name(&self) -> &str {
+        "stall"
+    }
+
+    fn register(&self, _: &mut PluginRegistrar) {}
+
+    fn on_instance_deleted(
+        &self,
+        _: &InstanceId,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _ = self.entered.lock().unwrap().send(());
+        let _ = self.release.lock().unwrap().recv();
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_session_of_an_agent_being_deleted_is_refused_until_the_deletion_ends() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let rt = BorrilRuntime::builder()
+        .store(Arc::new(SqliteStore::open_in_memory().unwrap()))
+        .provider(Router::new(script))
+        .plugin(Stall {
+            entered: StdMutex::new(entered_tx),
+            release: StdMutex::new(release_rx),
+        })
+        .agent(
+            AgentDef::new("notes")
+                .model("mock/m1")
+                .instructions("NOTES"),
+        )
+        .build()
+        .await
+        .unwrap();
+    rt.session("notes", "old").run("hi").await.unwrap();
+
+    let deleting = tokio::spawn({
+        let rt = rt.clone();
+        async move { rt.delete_agent("notes").await }
+    });
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+    let refused = rt.session("notes", "newcomer").run("hello").await;
+    assert!(
+        matches!(&refused, Err(RuntimeError::Deleting(id)) if id == "notes:newcomer"),
+        "{refused:?}"
+    );
+    release_tx.send(()).unwrap();
+    let deleted = deleting.await.unwrap().unwrap();
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0].instance_id, "notes:old");
+
+    let after = rt.session("notes", "newcomer").run("hello").await.unwrap();
+    assert!(matches!(after.outcome, TurnOutcome::Completed { .. }));
+    rt.shutdown().await;
+}
+
 async fn wait_until_deleted(rt: &BorrilRuntime, instance: &InstanceId) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while rt.export_instance(instance).await.unwrap().is_some() {
