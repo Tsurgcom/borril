@@ -2379,8 +2379,8 @@ fn drop_provider_keys(command: &Command) {
     }
     eprintln!(
         "borril: warning: could not restart without the provider keys ({}); {} stay in this \
-         process's environment, though borril still ignores them and keeps them from the \
-         programs it runs",
+         process's environment and reach the programs it runs, such as bash and hooks. \
+         borril itself still ignores them; unset them to keep them from those programs",
         errors.join("; "),
         names.join(", ")
     );
