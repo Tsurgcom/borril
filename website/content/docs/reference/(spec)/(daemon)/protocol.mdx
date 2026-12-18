@@ -3,7 +3,7 @@ title: Wire protocol
 description: The framing, handshake, methods, notifications, host callbacks and error codes that borrild speaks, for writing a client in any language.
 ---
 
-`borrild` speaks JSON-RPC 2.0 over a byte stream: its standard input and output under `--stdio`, or a Unix socket. The Python SDK is one client of this protocol, and this page covers what you need to write another in any language. The current protocol version is `0.15`, and the daemon accepts clients from `0.1` to `0.15`. For how the daemon fits into Borril, see [The daemon](/docs/internals/daemon).
+`borrild` speaks JSON-RPC 2.0 over a byte stream: its standard input and output under `--stdio`, or a Unix socket. The Python SDK is one client of this protocol, and this page covers what you need to write another in any language. The current protocol version is `0.16`, and the daemon accepts clients from `0.15` to `0.16`. For how the daemon fits into Borril, see [The daemon](/docs/internals/daemon).
 
 Both sides send requests, responses and notifications. Your client calls methods. The daemon calls the host back to run tools, gates and hooks. A session (one durable conversation between an agent and a user) is called an instance on the wire.
 
@@ -72,7 +72,7 @@ The first request on a connection must be `host.hello`. Before it, only `daemon.
   "method": "host.hello",
   "params": {
     "protocol_version": "0.16",
-    "min_protocol_version": "0.1",
+    "min_protocol_version": "0.15",
     "max_protocol_version": "0.16",
     "host_id": "support-desk",
     "role": "host",
@@ -102,7 +102,7 @@ The first request on a connection must be `host.hello`. Before it, only `daemon.
 {
   "protocol_version": "0.16",
   "server_protocol_version": "0.16",
-  "min_protocol_version": "0.1",
+  "min_protocol_version": "0.15",
   "host_id": "support-desk",
   "role": "host",
   "conn_id": 1,
@@ -137,7 +137,7 @@ A version mismatch fails `host.hello` with `-32002`. See [Versioning](#versionin
 A connection's role decides which methods it may call. An unknown `role` fails `host.hello` with `-32602`. A method refused by role fails with `-32002` ("method '…' is not permitted on a '…' connection").
 
 - **host**: registers agents, tools, hooks and providers, and runs tool calls. One host connection is live at a time. A second `host.hello` with role `host` fails with `-32005` ("another host connection is already active") unless it passes `takeover: true`.
-- **client**: talks to agents the host registered. It sends, steers and cancels, answers approvals, undoes and redoes, switches the model and permission mode and runs commands. It can't change tools, templates, plugins, hooks or configuration. Needs protocol `0.13` or later.
+- **client**: talks to agents the host registered. It sends, steers and cancels, answers approvals, undoes and redoes, switches the model and permission mode and runs commands. It can't change tools, templates, plugins, hooks or configuration.
 - **observer**: reads state, history and events, and changes nothing.
 
 A host can call every method, and a client every observer method. The [attach socket](/docs/reference/borrild#attach-socket) accepts only `client` and `observer`. Asking it for `host` fails with `-32004`.
@@ -205,7 +205,6 @@ The table lists all 72 methods with the least role that may call them. "Before h
 | [`instance.set_timezone`](#instanceset_timezone) | host | Set a session's time zone. |
 | [`instance.set_permission_mode`](#instanceset_permission_mode) | client | Set a session's permission mode. |
 | [`instance.permission_mode`](#instancepermission_mode) | observer | Read a session's permission mode. |
-| [`instance.clear_taint`](#instanceclear_taint) | client | Accepted for compatibility; changes nothing. |
 | [`instance.add_permission_rule`](#instanceadd_permission_rule) | client | Add a permission rule. |
 | [`instance.remove_permission_rule`](#instanceremove_permission_rule) | host | Remove a permission rule. |
 | [`instance.permission_rules`](#instancepermission_rules) | observer | List a session's permission rules. |
@@ -324,7 +323,7 @@ Registers a tool whose calls the daemon sends to this host as [`host.invoke_tool
 | `timeout_ms` | number | `60000` | Time without a heartbeat before the call fails. |
 | `max_wall_ms` | number | `600000`, or `timeout_ms` if larger | A hard ceiling on the call, heartbeats or not. |
 | `permission` | string | `"ask_if_mutating"` | `"allow"`, `"ask_if_mutating"` or `"ask"`. |
-| `approval` | boolean | — | Older form of `permission`, used when `permission` is absent: `true` means `"ask"`, `false` means `"allow"`. Below protocol `0.15`, `false` and `permission: "allow"` both mean `"ask_if_mutating"`. |
+| `approval` | boolean | — | Older form of `permission`, used when `permission` is absent: `true` means `"ask"`, `false` means `"allow"`. |
 
 Result: `{"ok": true, "name": "…"}`.
 
@@ -481,7 +480,7 @@ Param `instance_id`. Loads the session into memory. Result: `{"status": "ready"}
 
 ### instance.watch
 
-Param `instance_id`. Needs protocol `0.13`. Streams every [`agent.event`](#agentevent) of the session to this connection until it closes. Result: `{"watch_id", "instance_id", "latest_seq", "active_turn_id", "suspended_interaction"}`.
+Param `instance_id`. Streams every [`agent.event`](#agentevent) of the session to this connection until it closes. Result: `{"watch_id", "instance_id", "latest_seq", "active_turn_id", "suspended_interaction"}`.
 
 ### instance.subscribe
 
@@ -622,10 +621,6 @@ Params `template_id` and `key`. Result: `{"rules": […]}`.
 ### instance.suggest_rule
 
 Params `template_id`, `key`, `tool_name` and `args`. Result: `{"rule"}`, a rule that would allow such calls, or `null`.
-
-### instance.clear_taint
-
-Params `template_id` and `key`. Kept for older clients. Result: `{"ok": true}`.
 
 ## Models
 
@@ -775,7 +770,7 @@ The host connection receives these for turns nobody dispatched. Each carries `in
 
 ### agent.event
 
-Sent to connections that called `instance.watch`, from protocol `0.13`. Params: `{"instance_id", "watch_id", "event"}`. `event` is one agent event with a `type`. Events that would show a judge's internal wait are not sent. Message text, labels and attachment names that another connection wrote have control characters removed, and labels and names are cut to 64 characters.
+Sent to connections that called `instance.watch`. Params: `{"instance_id", "watch_id", "event"}`. `event` is one agent event with a `type`. Events that would show a judge's internal wait are not sent. Message text, labels and attachment names that another connection wrote have control characters removed, and labels and names are cut to 64 characters.
 
 | `type` | Example |
 | --- | --- |
@@ -886,16 +881,8 @@ Some `-32002` errors carry `data`: `{"refusal"}` from `instance.undo` and `insta
 
 ## Versioning
 
-The current protocol version is `0.15`. The daemon takes your range (`min_protocol_version` to `max_protocol_version`) and its own (`0.1` to `0.15`). The majors must match. The result is the newest minor version in both ranges. A range with no overlap, a minimum above the maximum or a malformed version fails with `-32002`:
+The current protocol version is `0.16`. The daemon takes your range (`min_protocol_version` to `max_protocol_version`) and its own (`0.15` to `0.16`). The majors must match. The result is the newest minor version in both ranges. A range with no overlap, a minimum above the maximum or a malformed version fails with `-32002`:
 
 ```json
-{"jsonrpc": "2.0", "id": 1, "error": {"code": -32002, "message": "unsupported protocol_version '1.0'; daemon supports '0.1'..='0.15'"}}
+{"jsonrpc": "2.0", "id": 1, "error": {"code": -32002, "message": "unsupported protocol_version '1.0'; daemon supports '0.15'..='0.16'"}}
 ```
-
-The negotiated version changes what you receive:
-
-| Negotiated version below | Effect |
-| --- | --- |
-| `0.8` | `tool.args_delta`, `tool.progress`, `model.usage`, `turn.retrying` and the `compaction.*` notifications are not sent. |
-| `0.13` | `agent.event` is not sent, `instance.watch` is unavailable (`capabilities.watch` is `false`), and asking for the `client` role fails with `-32602`. |
-| `0.15` | `registry.register_tool` treats `permission: "allow"` and `approval: false` as `"ask_if_mutating"`. |

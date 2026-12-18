@@ -2257,7 +2257,7 @@ async def BorrilClient.watch(instance_id: str) -> AsyncIterator[dict[str, Any]]
 
 Follows every event of an instance, whatever started the work.
 
-Turns started by any client, scheduled and proactive turns, compaction, answers to approvals and permission mode changes all arrive, as the runtime's event objects with a `type` such as `"message_delta"` or `"interaction_answered"`. Needs a daemon that speaks protocol 0.13.
+Turns started by any client, scheduled and proactive turns, compaction, answers to approvals and permission mode changes all arrive, as the runtime's event objects with a `type` such as `"message_delta"` or `"interaction_answered"`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -2267,7 +2267,7 @@ Turns started by any client, scheduled and proactive turns, compaction, answers 
 
 **Raises:**
 
-- `BorrilRpcError`: If the daemon refuses, such as when it is older than 0.13.
+- `BorrilRpcError`: If the daemon refuses, such as when the instance id is malformed.
 
 ## attach()
 

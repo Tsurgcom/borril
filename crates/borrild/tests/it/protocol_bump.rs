@@ -276,7 +276,6 @@ async fn a_client_on_the_previous_protocol_connects_and_dispatches() {
 }
 
 #[tokio::test]
-#[ignore = "MIN_PROTOCOL_VERSION: protocol bump"]
 async fn a_hello_below_0_15_is_refused() {
     let (sock, shutdown, _host) = daemon(vec![]).await;
     let (_, reply) = Conn::hello(&sock, json!({"protocol_version": "0.14"})).await;

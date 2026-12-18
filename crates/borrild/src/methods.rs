@@ -1,17 +1,5 @@
 //! The daemon's JSON-RPC and notification contract in one table.
 
-use crate::wire::version_at_least;
-
-/// Protocol version that introduced rich client events, the client role and `instance.watch`.
-pub const RICH_EVENTS_PROTOCOL: &str = "0.13";
-
-/// Protocol version from which tool permissions are sent explicitly instead of the legacy
-/// approval flag.
-pub const LEGACY_TOOL_PERMISSIONS_PROTOCOL: &str = "0.15";
-
-/// Protocol version that introduced the structured agent notifications.
-pub const STRUCTURED_NOTIFICATIONS_PROTOCOL: &str = "0.8";
-
 /// What a connection may do, from reading to registering the agent's tools.
 ///
 /// A listener caps the role its connections can take: the attach socket of a process that
@@ -109,7 +97,6 @@ pub enum Method {
     InstanceSetTimezone,
     InstanceSetPermissionMode,
     InstancePermissionMode,
-    InstanceClearTaint,
     InstanceAddPermissionRule,
     InstanceRemovePermissionRule,
     InstancePermissionRules,
@@ -265,7 +252,6 @@ pub const METHODS: &[MethodSpec] = &[
         "instance.set_permission_mode",
     ),
     any(Method::InstancePermissionMode, "instance.permission_mode"),
-    client(Method::InstanceClearTaint, "instance.clear_taint"),
     conversation_scoped_client(client(
         Method::InstanceAddPermissionRule,
         "instance.add_permission_rule",
@@ -395,70 +381,21 @@ pub enum Notification {
 pub struct NotificationSpec {
     pub notification: Notification,
     pub name: &'static str,
-    pub since: &'static str,
 }
 
 const fn notify(notification: Notification, name: &'static str) -> NotificationSpec {
-    NotificationSpec {
-        notification,
-        name,
-        since: crate::wire::MIN_PROTOCOL_VERSION,
-    }
-}
-
-const fn notify_since(
-    notification: Notification,
-    name: &'static str,
-    since: &'static str,
-) -> NotificationSpec {
-    NotificationSpec {
-        notification,
-        name,
-        since,
-    }
+    NotificationSpec { notification, name }
 }
 
 pub const NOTIFICATIONS: &[NotificationSpec] = &[
-    notify_since(
-        Notification::AgentEvent,
-        "agent.event",
-        RICH_EVENTS_PROTOCOL,
-    ),
-    notify_since(
-        Notification::ToolArgsDelta,
-        "tool.args_delta",
-        STRUCTURED_NOTIFICATIONS_PROTOCOL,
-    ),
-    notify_since(
-        Notification::ToolProgress,
-        "tool.progress",
-        STRUCTURED_NOTIFICATIONS_PROTOCOL,
-    ),
-    notify_since(
-        Notification::ModelUsage,
-        "model.usage",
-        STRUCTURED_NOTIFICATIONS_PROTOCOL,
-    ),
-    notify_since(
-        Notification::TurnRetrying,
-        "turn.retrying",
-        STRUCTURED_NOTIFICATIONS_PROTOCOL,
-    ),
-    notify_since(
-        Notification::CompactionStarted,
-        "compaction.started",
-        STRUCTURED_NOTIFICATIONS_PROTOCOL,
-    ),
-    notify_since(
-        Notification::CompactionFinished,
-        "compaction.finished",
-        STRUCTURED_NOTIFICATIONS_PROTOCOL,
-    ),
-    notify_since(
-        Notification::CompactionFailed,
-        "compaction.failed",
-        STRUCTURED_NOTIFICATIONS_PROTOCOL,
-    ),
+    notify(Notification::AgentEvent, "agent.event"),
+    notify(Notification::ToolArgsDelta, "tool.args_delta"),
+    notify(Notification::ToolProgress, "tool.progress"),
+    notify(Notification::ModelUsage, "model.usage"),
+    notify(Notification::TurnRetrying, "turn.retrying"),
+    notify(Notification::CompactionStarted, "compaction.started"),
+    notify(Notification::CompactionFinished, "compaction.finished"),
+    notify(Notification::CompactionFailed, "compaction.failed"),
     notify(Notification::TurnsUndone, "turns.undone"),
     notify(Notification::TurnsRedone, "turns.redone"),
     notify(Notification::ToolFinished, "tool.finished"),
@@ -510,12 +447,4 @@ impl Notification {
     pub fn name(self) -> &'static str {
         self.spec().name
     }
-}
-
-pub fn notifications_hidden_before(protocol_version: &str) -> Vec<String> {
-    NOTIFICATIONS
-        .iter()
-        .filter(|spec| !version_at_least(protocol_version, spec.since))
-        .map(|spec| spec.name.to_string())
-        .collect()
 }

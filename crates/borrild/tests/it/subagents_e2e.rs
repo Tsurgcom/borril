@@ -123,7 +123,7 @@ async fn subagent_wire_methods_list_resume_stop_and_discard() {
     let hello = client
         .call(
             "host.hello",
-            json!({ "protocol_version": "0.3", "host_id": "sub-host", "role": "host" }),
+            json!({ "protocol_version": "0.15", "host_id": "sub-host", "role": "host" }),
         )
         .await
         .unwrap();

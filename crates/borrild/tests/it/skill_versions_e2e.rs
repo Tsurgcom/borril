@@ -235,7 +235,7 @@ async fn start(scripted: Arc<ScriptedProvider>, gate: Arc<Gate>) -> (BorrilRunti
     };
     conn.rpc(
         "host.hello",
-        json!({"protocol_version": "0.3", "host_id": "skill-host", "role": "host"}),
+        json!({"protocol_version": "0.15", "host_id": "skill-host", "role": "host"}),
     )
     .await
     .unwrap();

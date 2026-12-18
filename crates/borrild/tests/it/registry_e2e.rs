@@ -543,54 +543,6 @@ async fn a_plugin_is_a_new_version_when_its_tools_approval_changes() {
 }
 
 #[tokio::test]
-async fn pre_0_15_allow_and_approval_false_review_mutating_calls() {
-    let provider = Arc::new(ScriptedProvider::new(
-        "scripted",
-        vec![
-            tool_call("c1", "act"),
-            tool_call("c2", "act"),
-            tool_call("c3", "act"),
-        ],
-    ));
-    let (mut conn, shutdown, sock) = start_at(provider, "0.14").await;
-    conn.rpc("registry.register_tool", guarded(false))
-        .await
-        .unwrap();
-    conn.rpc(
-        "template.upsert",
-        json!({"id": "guard", "model": "scripted/m1", "tools": ["act"], "permission_mode": "ask"}),
-    )
-    .await
-    .unwrap();
-
-    tokio::time::timeout(Duration::from_secs(10), async {
-        dispatch(&mut conn, "guard:alice").await;
-        let asked = conn.asks_before_running().await;
-        assert_eq!(asked["payload"]["tool_name"], "act");
-
-        let mut legacy = guarded(false);
-        legacy.as_object_mut().unwrap().remove("permission");
-        legacy["approval"] = json!(false);
-        conn.rpc("registry.register_tool", legacy).await.unwrap();
-        dispatch(&mut conn, "guard:bob").await;
-        let asked = conn.asks_before_running().await;
-        assert_eq!(asked["payload"]["tool_name"], "act");
-
-        let mut unset = guarded(false);
-        unset.as_object_mut().unwrap().remove("permission");
-        conn.rpc("registry.register_tool", unset).await.unwrap();
-        dispatch(&mut conn, "guard:carol").await;
-        let asked = conn.asks_before_running().await;
-        assert_eq!(asked["payload"]["tool_name"], "act");
-    })
-    .await
-    .expect("pre-0.15 clients review mutating calls");
-
-    shutdown.cancel();
-    let _ = std::fs::remove_file(&sock);
-}
-
-#[tokio::test]
 async fn runtime_managed_builtin_tools_are_rejected_by_name() {
     let provider = Arc::new(ScriptedProvider::new("scripted", vec![]));
     let (mut conn, shutdown, sock) = start(provider).await;
@@ -645,27 +597,6 @@ async fn runtime_managed_builtin_tools_are_rejected_by_name() {
             register.message
         );
     }
-    shutdown.cancel();
-    let _ = std::fs::remove_file(&sock);
-}
-
-#[tokio::test]
-async fn legacy_clear_taint_is_a_harmless_noop() {
-    let provider = Arc::new(ScriptedProvider::new("scripted", vec![]));
-    let (mut conn, shutdown, sock) = start_at(provider, "0.14").await;
-    let result = conn
-        .rpc(
-            "instance.clear_taint",
-            json!({"template_id": "guard", "key": "alice"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(result, json!({"ok": true}));
-    assert!(
-        conn.rpc("instance.clear_taint", json!({"template_id": "guard"}))
-            .await
-            .is_err()
-    );
     shutdown.cancel();
     let _ = std::fs::remove_file(&sock);
 }

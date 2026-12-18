@@ -597,9 +597,7 @@ struct ConnSession {
     role: std::sync::atomic::AtomicU8,
     ceiling: PeerRole,
     label: StdMutex<Option<String>>,
-    rich_events: AtomicBool,
     ordered_requests: AtomicBool,
-    legacy_tool_permissions: AtomicBool,
 }
 
 impl ConnSession {
@@ -610,9 +608,7 @@ impl ConnSession {
             role: std::sync::atomic::AtomicU8::new(PeerRole::Observer as u8),
             ceiling,
             label: StdMutex::new(None),
-            rich_events: AtomicBool::new(false),
             ordered_requests: AtomicBool::new(false),
-            legacy_tool_permissions: AtomicBool::new(false),
         }
     }
 
@@ -1167,14 +1163,6 @@ async fn handle_request(
             (handle_set_permission_mode(state, params).await, None)
         }
         Method::InstancePermissionMode => (handle_permission_mode(state, params).await, None),
-        Method::InstanceClearTaint => (
-            handle_legacy_clear_taint_noop(
-                session.legacy_tool_permissions.load(Ordering::Acquire),
-                method,
-                params,
-            ),
-            None,
-        ),
         Method::InstanceAddPermissionRule => {
             (handle_add_permission_rule(state, params).await, None)
         }
@@ -1289,14 +1277,6 @@ async fn handle_hello(
             requested.as_str()
         )));
     }
-    let rich_events =
-        crate::wire::version_at_least(&negotiated, crate::methods::RICH_EVENTS_PROTOCOL);
-    if requested == PeerRole::Client && !rich_events {
-        return Err(RpcError::invalid_params(format!(
-            "the 'client' role needs protocol {} or later",
-            crate::methods::RICH_EVENTS_PROTOCOL
-        )));
-    }
     let role = match requested {
         PeerRole::Host => {
             let rewinds =
@@ -1328,14 +1308,6 @@ async fn handle_hello(
         other => other,
     };
     session.set_role(role);
-    session.rich_events.store(rich_events, Ordering::Release);
-    session.legacy_tool_permissions.store(
-        !crate::wire::version_at_least(
-            &negotiated,
-            crate::methods::LEGACY_TOOL_PERMISSIONS_PROTOCOL,
-        ),
-        Ordering::Release,
-    );
     *session.label.lock().unwrap_or_else(|e| e.into_inner()) = p
         .label
         .map(|label| crate::agent_wire::clean_label(&label))
@@ -1345,8 +1317,7 @@ async fn handle_hello(
     session
         .ordered_requests
         .store(p.capabilities.ordered_requests, Ordering::Release);
-    let mut opt_out: HashSet<String> = p.capabilities.opt_out_notifications.into_iter().collect();
-    opt_out.extend(crate::methods::notifications_hidden_before(&negotiated));
+    let opt_out: HashSet<String> = p.capabilities.opt_out_notifications.into_iter().collect();
     if !opt_out.is_empty() {
         state
             .hub
@@ -1378,7 +1349,7 @@ async fn handle_hello(
             "schedules": true,
             "proactive": true,
             "subagents": true,
-            "watch": rich_events,
+            "watch": true,
             "roles": ["host", "client", "observer"],
         },
     }))
@@ -1786,7 +1757,6 @@ async fn handle_register_tool(
     let p: RegisterToolParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let conn_id = session.conn_id;
-    let legacy_tool_permissions = session.legacy_tool_permissions.load(Ordering::Acquire);
 
     let spec = ToolSpec {
         name: p.name.clone(),
@@ -1803,11 +1773,9 @@ async fn handle_register_tool(
     }
     tool.progress = Some(state.runtime.tool_progress_callback());
     let permission = match p.permission {
-        Some(Permission::Allow) if legacy_tool_permissions => Permission::AskIfMutating,
         Some(permission) => permission,
         None => match p.approval {
             Some(true) => Permission::Ask,
-            Some(false) if legacy_tool_permissions => Permission::AskIfMutating,
             Some(false) => Permission::Allow,
             None => Permission::default(),
         },
@@ -3697,22 +3665,6 @@ async fn handle_permission_mode(state: &DaemonState, params: Value) -> Result<Va
     Ok(json!({ "mode": mode }))
 }
 
-/// Accepts the retired `instance.clear_taint` call from a pre-0.15 host without changing anything.
-///
-/// Approvals are per call since protocol 0.15 and no longer taint a session, but hosts built
-/// against older protocols still clear it after an approval. Current hosts get method-not-found.
-fn handle_legacy_clear_taint_noop(
-    legacy: bool,
-    method: &str,
-    params: Value,
-) -> Result<Value, RpcError> {
-    if !legacy {
-        return Err(RpcError::method_not_found(method));
-    }
-    InstanceKeyParams::parse(params)?;
-    Ok(json!({ "ok": true }))
-}
-
 #[derive(Deserialize)]
 struct PermissionRuleParams {
     template_id: String,
@@ -4508,15 +4460,6 @@ async fn handle_watch(
     session: &ConnSession,
     params: Value,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
-    if !session.rich_events.load(Ordering::Acquire) {
-        return (
-            Err(RpcError::invalid_params(format!(
-                "instance.watch needs protocol {} or later",
-                crate::methods::RICH_EVENTS_PROTOCOL
-            ))),
-            None,
-        );
-    }
     let p: WatchParams = match serde_json::from_value(params) {
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e.to_string())), None),

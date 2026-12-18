@@ -102,7 +102,7 @@ async fn start_daemon(
     client
         .call(
             "host.hello",
-            json!({ "protocol_version": "0.3", "host_id": "models-host", "role": "host" }),
+            json!({ "protocol_version": "0.15", "host_id": "models-host", "role": "host" }),
         )
         .await
         .unwrap();

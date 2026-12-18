@@ -36,7 +36,7 @@ async fn rpc<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 fn hello() -> Value {
-    json!({"protocol_version": "0.2", "host_id": "wasm-host", "role": "host"})
+    json!({"protocol_version": "0.15", "host_id": "wasm-host", "role": "host"})
 }
 
 fn spin_module(dir: &Path) -> PathBuf {

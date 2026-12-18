@@ -677,7 +677,7 @@ async fn an_attached_client_talks_to_agents_but_never_configures_them() {
 }
 
 #[tokio::test]
-async fn a_stale_socket_is_replaced_and_attach_needs_protocol_0_13() {
+async fn a_stale_socket_is_replaced_and_attach_needs_protocol_0_15() {
     let dir = std::env::temp_dir().join(format!("borrild_attach_{}", Uuid::new_v4().simple()));
     let run = dir.join("run");
     attach::prepare_dir(&run).unwrap();
@@ -697,11 +697,11 @@ async fn a_stale_socket_is_replaced_and_attach_needs_protocol_0_13() {
     let refused = old
         .rpc(
             "host.hello",
-            json!({"protocol_version": "0.12", "host_id": "old", "role": "client"}),
+            json!({"protocol_version": "0.14", "host_id": "old", "role": "client"}),
         )
         .await
         .unwrap_err();
-    assert!(refused.message.contains("0.13"), "{}", refused.message);
+    assert!(refused.message.contains("0.15"), "{}", refused.message);
     owner.stop().await;
 }
 

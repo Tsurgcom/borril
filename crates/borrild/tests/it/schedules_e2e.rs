@@ -67,10 +67,10 @@ async fn schedule_wire_methods_create_list_cancel_and_fire() {
 
     let (id, m, p) = call(
         "host.hello",
-        json!({ "protocol_version": "0.3", "host_id": "sched-host", "role": "host" }),
+        json!({ "protocol_version": "0.15", "host_id": "sched-host", "role": "host" }),
     );
     let hello = send_rpc(&mut w, &mut r, id, m, p).await.unwrap();
-    assert_eq!(hello["protocol_version"], "0.3");
+    assert_eq!(hello["protocol_version"], "0.15");
     assert_eq!(hello["capabilities"]["schedules"], true);
 
     let (id, m, p) = call(

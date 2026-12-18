@@ -28,7 +28,7 @@ impl Client {
         client
             .call(
                 "host.hello",
-                json!({ "protocol_version": "0.3", "host_id": format!("erasure-{role}"), "role": role }),
+                json!({ "protocol_version": "0.15", "host_id": format!("erasure-{role}"), "role": role }),
             )
             .await
             .unwrap();
@@ -336,7 +336,7 @@ async fn the_daemon_deletes_right_after_a_crash_without_waiting_out_the_dead_lea
         &mut stdout,
         1,
         "host.hello",
-        json!({ "protocol_version": "0.3", "host_id": "erasure-crash", "role": "host" }),
+        json!({ "protocol_version": "0.15", "host_id": "erasure-crash", "role": "host" }),
     )
     .await;
     let key = json!({ "template_id": "boss", "key": "alice" });

@@ -7,7 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_VERSION: &str = "0.16";
 
-pub const MIN_PROTOCOL_VERSION: &str = "0.1";
+pub const MIN_PROTOCOL_VERSION: &str = "0.15";
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -203,16 +203,6 @@ pub fn parse_protocol_version(v: &str) -> Result<(u32, u32), RpcError> {
         ))
     })?;
     Ok((major, minor))
-}
-
-pub fn version_at_least(version: &str, floor: &str) -> bool {
-    match (
-        parse_protocol_version(version),
-        parse_protocol_version(floor),
-    ) {
-        (Ok(v), Ok(f)) => v >= f,
-        _ => false,
-    }
 }
 
 pub fn negotiate_protocol_version(
@@ -627,19 +617,20 @@ mod tests {
     #[test]
     fn protocol_version_negotiation_handles_compatible_minors() {
         assert_eq!(
-            negotiate_protocol_version("0.1", None, None).unwrap(),
-            "0.1"
+            negotiate_protocol_version("0.15", None, None).unwrap(),
+            "0.15"
         );
         assert_eq!(
-            negotiate_protocol_version("0.2", None, None).unwrap(),
-            "0.2"
+            negotiate_protocol_version("0.16", None, None).unwrap(),
+            "0.16"
         );
         assert_eq!(
-            negotiate_protocol_version("0.2", Some("0.1"), Some("0.5")).unwrap(),
-            "0.5"
+            negotiate_protocol_version("0.15", Some("0.1"), Some("0.20")).unwrap(),
+            "0.16"
         );
+        assert!(negotiate_protocol_version("0.14", None, None).is_err());
         assert!(negotiate_protocol_version("1.0", None, None).is_err());
-        assert!(negotiate_protocol_version("0.16", None, None).is_err());
+        assert!(negotiate_protocol_version("0.17", None, None).is_err());
         assert!(negotiate_protocol_version("bad", None, None).is_err());
     }
 

@@ -11,7 +11,6 @@ multiple-choice questions and the turn suspends until a person answers with
 `Session.answer` or declines."""
 ASK_USER_KIND = "ask_user"
 TOOL_APPROVAL_KIND = "tool_approval"
-_LEGACY_TOOL_APPROVAL_KIND = "tainted_tool_approval"
 PLAN_APPROVAL_KIND = "plan_approval"
 """The `kind` of a suspension asking a person to approve a plan. Its payload
 holds the `plan` text."""
@@ -224,16 +223,13 @@ def _truncate(text: str, limit: int) -> str:
 def is_tool_approval(kind: str) -> bool:
     """Returns whether an interaction kind asks for tool approval.
 
-    Accepts the pre-0.15 `tainted_tool_approval` kind from older daemons as
-    well as `tool_approval`.
-
     Args:
         kind: The interaction's kind.
 
     Returns:
         Whether the kind is a tool approval.
     """
-    return kind in (TOOL_APPROVAL_KIND, _LEGACY_TOOL_APPROVAL_KIND)
+    return kind == TOOL_APPROVAL_KIND
 
 
 def interaction_dialog(

@@ -929,9 +929,9 @@ fn daemon_run(db: &Path, turns: usize, width: usize) -> Res<Value> {
         host.call(
             "host.hello",
             json!({
-                "protocol_version": "0.3",
-                "min_protocol_version": "0.1",
-                "max_protocol_version": "0.3",
+                "protocol_version": "0.15",
+                "min_protocol_version": "0.15",
+                "max_protocol_version": "0.15",
                 "host_id": "scale-sweep",
                 "role": "host",
             }),

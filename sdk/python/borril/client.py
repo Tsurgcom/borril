@@ -2546,8 +2546,7 @@ class BorrilClient:
 
         Turns started by any client, scheduled and proactive turns, compaction, answers to
         approvals and permission mode changes all arrive, as the runtime's event objects
-        with a ``type`` such as ``"message_delta"`` or ``"interaction_answered"``. Needs a
-        daemon that speaks protocol 0.13.
+        with a ``type`` such as ``"message_delta"`` or ``"interaction_answered"``.
 
         Args:
             instance_id: The instance to follow, as ``"template:key"``.
@@ -2556,7 +2555,7 @@ class BorrilClient:
             An async iterator of event dictionaries that ends when the connection closes.
 
         Raises:
-            BorrilRpcError: If the daemon refuses, such as when it is older than 0.13.
+            BorrilRpcError: If the daemon refuses, such as when the instance id is malformed.
         """
         watch = _WatchSlot(queue=asyncio.Queue())
         self._watches.setdefault(instance_id, []).append(watch)

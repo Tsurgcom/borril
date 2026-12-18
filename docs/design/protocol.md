@@ -20,6 +20,16 @@ A coding agent keeps one conversation per user per project, in a database under 
 
 **Code.** [crates/borrild/src/wire.rs](../../crates/borrild/src/wire.rs), [crates/borrild/src/methods.rs](../../crates/borrild/src/methods.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [sdk/python/borril/wire.py](../../sdk/python/borril/wire.py)
 
+## Old protocol versions are dropped, not emulated
+
+**Decision.** The daemon keeps a minimum protocol version and refuses a hello below it with the ordinary version error. When the minimum rises, the code that served the older versions is deleted: their methods, their notification floors and their reinterpretation of request fields.
+
+**Why.** Borril is not yet in production use, and every compatibility branch is a second behaviour the tests have to cover and a reader has to keep in mind. A client that is refused learns exactly why from the error, which names the supported range; a client that is silently served a legacy shape learns nothing.
+
+**Consequences.** Raising the minimum breaks hosts built against older SDKs; they upgrade. Features of the versions between the minimum and the current one stay negotiated per connection.
+
+**Code.** [crates/borrild/src/wire.rs](../../crates/borrild/src/wire.rs), [sdk/python/borril/wire.py](../../sdk/python/borril/wire.py)
+
 ## SDKs share defaults, except the default port name
 
 **Decision.** An operation that both SDKs offer behaves the same by default: cancelling a session or a turn stream cancels the turn and the subagents it spawned in Rust and in Python. The one default that differs is the name of an agent's input port: an agent defined in Rust gets `DEFAULT_PORT_ID`, and one defined through the daemon's template upsert, which the Python SDK uses, gets `chat`. Each SDK keeps its own.
