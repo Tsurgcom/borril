@@ -41,7 +41,7 @@ fn usage_error(message: &str) -> ExitCode {
 }
 
 fn turn_error(output: Output, message: &str) -> ExitCode {
-    if output == Output::Jsonl {
+    if output != Output::Text {
         let _ = jsonl::write_line(&mut std::io::stdout(), &jsonl::error_line(message));
     }
     usage_error(message)

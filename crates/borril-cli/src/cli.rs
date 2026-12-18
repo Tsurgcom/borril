@@ -283,7 +283,11 @@ fn jsonl_long_help() -> String {
 #[derive(Debug, Args)]
 pub struct TurnArgs {
     /// Print the result as one JSON object
-    #[arg(long)]
+    #[arg(
+        long,
+        long_help = "Print the result as one JSON object. A run that fails before its turn \
+                     prints {\"type\":\"error\",\"message\":...} instead, with the usual exit status."
+    )]
     pub json: bool,
     /// Stream the turn as JSON lines
     #[arg(long, conflicts_with = "json", long_help = jsonl_long_help())]

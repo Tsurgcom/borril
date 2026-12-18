@@ -453,6 +453,17 @@ class TestRun(unittest.TestCase):
         self.assertEqual(line["type"], "error")
         self.assertIn("pass --write", line["message"])
 
+    def test_json_reports_an_error_before_the_turn_as_one_object(self) -> None:
+        refused = self._run(None, "-m", "hi", "--user", "bob", "--json", USER="ada")
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("pass --write", refused.stderr)
+        error = json.loads(refused.stdout)
+        self.assertEqual(error["type"], "error")
+        self.assertIn("pass --write", error["message"])
+        jsonl = self._run(None, "-m", "hi", "--user", "bob", "--jsonl", USER="ada")
+        (line,) = self._lines(jsonl)
+        self.assertEqual(error, line)
+
     def test_suspended_turn_exits_three_until_resolved(self) -> None:
         mock = self._mock(
             [
