@@ -256,12 +256,13 @@ No params. `daemon.stats` returns the same.
   "status": "ok", "profile": "development", "version": "0.3.0", "protocol_version": "0.16",
   "daemon_boot_id": "d43423c4-…", "pid": 412932, "uptime_ms": 1,
   "connected_peers": 1, "callback_peer_id": 1, "resident_instances": 0, "active_turns": 0,
-  "active_subagents": 0, "pending_host_callbacks": 0, "reaped_orphans": [], "active_hooks": [],
+  "active_subagents": 0, "pending_host_callbacks": 0, "max_inflight_requests": 64,
+  "reaped_orphans": [], "active_hooks": [],
   "registered_counts": { "providers": 0, "skills": 0, "tools": 0, "mounts": 0, "templates": 0, "pricing": 123, "hooks": 0 }
 }
 ```
 
-`status` is `"ok"`, or `"draining"` while the daemon shuts down.
+`status` is `"ok"`, or `"draining"` while the daemon shuts down. `max_inflight_requests` is the per-connection request limit.
 
 ### daemon.stats
 
@@ -514,7 +515,7 @@ On 0.16 each record uses the [turn notification](#turn-notifications) vocabulary
  "data": {"output": "Done.", "usage": {…}, "cost": {…}}}
 ```
 
-`type` is the notification's method and `data` its fields, less `instance_id`, `turn_id`, `event_seq` and `stream_seq`. Stored types are `turn.completed`, `turn.failed`, `turn.gate_failed`, `turn.suspended`, `turns.undone`, `turns.redone`, `proactive_check.failed` and `interaction.answered`.
+`type` is the notification's method and `data` its fields, less `instance_id`, `event_seq` and `stream_seq`, and less `turn_id` except in `interaction.answered`. Stored types are `turn.completed`, `turn.failed`, `turn.gate_failed`, `turn.suspended`, `turns.undone`, `turns.redone`, `proactive_check.failed` and `interaction.answered`.
 
 A cursor that cannot be served is refused on 0.16, never echoed back. A non-zero `after_seq` into events that are gone (pruned, or from a session deleted and created again) fails with `-32016`; one past `latest_seq` fails with `-32015`. Both carry `data` `{"after_seq", "latest_seq", "oldest_seq"}`. Expiry is checked first.
 

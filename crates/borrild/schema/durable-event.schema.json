@@ -1,8 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://borril.dev/schema/durable-event.schema.json",
   "title": "Durable event",
-  "description": "A stored event as instance.events_since returns it from protocol 0.16, and as its notification names it. data holds the notification's fields less instance_id, turn_id, event_seq and stream_seq.",
+  "description": "A stored event as instance.events_since returns it from protocol 0.16, and as its notification names it. data holds the notification's fields less instance_id, event_seq and stream_seq, and less turn_id except in interaction.answered.",
   "type": "object",
   "required": ["type", "event_seq", "turn_id", "durable", "data"],
   "properties": {
@@ -68,7 +67,7 @@
       "properties": {
         "type": { "const": "interaction.answered" },
         "data": {
-          "required": ["interaction_id", "approved", "decision", "by", "principal", "idempotency_key"]
+          "required": ["interaction_id", "approved", "decision", "by", "principal", "idempotency_key", "turn_id"]
         }
       }
     }

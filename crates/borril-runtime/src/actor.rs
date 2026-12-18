@@ -649,7 +649,6 @@ pub struct ResidentEntry {
 
 pub(crate) type ContextUsageSlot = Arc<StdMutex<Option<borril_kernel::state::ContextUsage>>>;
 
-/// The visible text of the latest model step, with the turn it belongs to.
 pub(crate) type LiveTextSlot = Arc<StdMutex<Option<(String, Arc<StdMutex<String>>)>>>;
 
 impl ResidentEntry {

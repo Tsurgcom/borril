@@ -6121,8 +6121,6 @@ impl OutboxReplay<'_> {
     }
 }
 
-/// A stored event in the notification vocabulary: its notification's name as `type`, and the
-/// notification's fields, less the ones every record has, as `data`.
 fn durable_record(
     record: borril_runtime::DurableEventRecord,
     model_info: Option<&(String, String)>,
@@ -6137,8 +6135,11 @@ fn durable_record(
         pricing,
     );
     if let Some(fields) = data.as_object_mut() {
-        for envelope in ["instance_id", "turn_id", "event_seq", "stream_seq"] {
+        for envelope in ["instance_id", "event_seq", "stream_seq"] {
             fields.remove(envelope);
+        }
+        if kind != "interaction.answered" {
+            fields.remove("turn_id");
         }
     }
     json!({

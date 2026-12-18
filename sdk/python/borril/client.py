@@ -2010,8 +2010,9 @@ class BorrilClient:
             `profile`, `version`, `protocol_version`, `daemon_boot_id`, `pid`,
             `uptime_ms`, `connected_peers`, `callback_peer_id`,
             `resident_instances`, `active_turns`, `active_subagents`,
-            `pending_host_callbacks`, `reaped_orphans`, `active_hooks` and
-            `registered_counts`.
+            `pending_host_callbacks`, `max_inflight_requests` (the
+            per-connection request limit), `reaped_orphans`, `active_hooks`
+            and `registered_counts`.
 
         Raises:
             BorrilRpcError: The daemon rejected the request.

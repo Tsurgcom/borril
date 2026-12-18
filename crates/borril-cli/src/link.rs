@@ -846,8 +846,6 @@ pub async fn check_attached(
         })
 }
 
-/// The outcome of a turn ending from a stored event record, in the notification vocabulary
-/// `instance.events_since` uses.
 fn finished_turn(record: &Value) -> Option<(String, TurnOutcome)> {
     let data = record.get("data")?;
     let usage = data.get("usage").cloned().unwrap_or(Value::Null);
@@ -880,6 +878,67 @@ fn finished_turn(record: &Value) -> Option<(String, TurnOutcome)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use borril_kernel::{FailureCode, TokenUsage};
+
+    #[test]
+    fn a_stored_turn_ending_reads_back_as_its_outcome() {
+        let usage = TokenUsage {
+            input_tokens: 12,
+            output_tokens: 3,
+            ..TokenUsage::default()
+        };
+        let cases = [
+            (
+                "turn.completed",
+                TurnOutcome::Completed {
+                    output: json!("done"),
+                    usage,
+                },
+            ),
+            (
+                "turn.completed",
+                TurnOutcome::BudgetExhausted {
+                    output: json!("out of budget"),
+                    usage,
+                },
+            ),
+            (
+                "turn.failed",
+                TurnOutcome::Failed {
+                    code: FailureCode::ModelFatal,
+                    detail: "boom".into(),
+                    usage,
+                },
+            ),
+            (
+                "turn.gate_failed",
+                TurnOutcome::GateFailed {
+                    last_draft: json!({"draft": 1}),
+                    diagnostics: "bad".into(),
+                    usage,
+                },
+            ),
+        ];
+        for (kind, outcome) in cases {
+            let tagged = serde_json::to_value(&outcome).unwrap();
+            let (tag, fields) = tagged.as_object().unwrap().iter().next().unwrap();
+            let mut data = fields.clone();
+            data["cost"] = json!({"total_microdollars": 0});
+            if tag == "BudgetExhausted" {
+                data["stop"] = json!("budget_exhausted");
+            }
+            let record = json!({
+                "type": kind,
+                "event_seq": 4,
+                "turn_id": "t1",
+                "durable": true,
+                "data": data,
+            });
+            assert_eq!(finished_turn(&record), Some(("t1".to_string(), outcome)));
+        }
+        let other = json!({"type": "turns.undone", "turn_id": "op", "data": {}});
+        assert_eq!(finished_turn(&other), None);
+    }
 
     #[test]
     fn a_long_or_escaped_user_still_fits_the_label_the_owner_shows() {

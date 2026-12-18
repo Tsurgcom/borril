@@ -514,10 +514,7 @@ async fn a_reused_idempotency_key_is_its_own_error() {
     shutdown.cancel();
 }
 
-#[tokio::test]
-async fn overload_has_its_own_retryable_code() {
-    let (sock, shutdown, _host) = daemon(vec![answer("x"); 400]).await;
-    let gw = Conn::open(&sock, json!({})).await;
+async fn flood(gw: Conn) -> Vec<RpcError> {
     let Conn {
         mut reader,
         mut writer,
@@ -542,24 +539,69 @@ async fn overload_has_its_own_retryable_code() {
         writer.flush().await.unwrap();
         tokio::time::sleep(Duration::from_secs(60)).await;
     });
-    let mut overloaded = 0;
+    let mut errors = Vec::new();
     let mut replies = 0;
     while replies < total {
-        match read_frame(&mut reader).await.unwrap() {
-            WireFrame::Response { result, .. } => {
-                replies += 1;
-                if let Err(err) = result {
-                    assert_eq!(err.code, OVERLOADED_CODE, "{err:?}");
-                    let data = err.data.unwrap();
-                    assert!(data["retry_after_ms"].as_u64().unwrap() > 0);
-                    assert!(data["max_inflight"].as_u64().is_some());
-                    overloaded += 1;
-                }
+        if let WireFrame::Response { result, .. } = read_frame(&mut reader).await.unwrap() {
+            replies += 1;
+            if let Err(err) = result {
+                errors.push(err);
             }
-            _ => continue,
         }
     }
-    assert!(overloaded > 0);
+    errors
+}
+
+#[tokio::test]
+async fn overload_has_its_own_retryable_code() {
+    let (sock, shutdown, _host) = daemon(vec![answer("x"); 400]).await;
+    let errors = flood(Conn::open(&sock, json!({})).await).await;
+    assert!(!errors.is_empty());
+    for err in errors {
+        assert_eq!(err.code, OVERLOADED_CODE, "{err:?}");
+        let data = err.data.unwrap();
+        assert!(data["retry_after_ms"].as_u64().unwrap() > 0);
+        assert!(data["max_inflight"].as_u64().is_some());
+        assert!(data["max_queued"].as_u64().is_some());
+    }
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_0_15_client_keeps_the_previous_shapes_and_codes() {
+    let (sock, shutdown, _host) = daemon(
+        std::iter::once(answer("hi"))
+            .chain(std::iter::repeat_n(answer("x"), 400))
+            .collect(),
+    )
+    .await;
+    let mut old = Conn::open(&sock, json!({"protocol_version": "0.15"})).await;
+    let turn = dispatch(&mut old, "old", "hello").await;
+    let done = old.until("turn.completed", &turn).await;
+    assert!(done.get("durable").is_none(), "{done}");
+    assert!(done["event_seq"].as_u64().unwrap() > 0);
+    let started = old.until("turn.started", &turn).await;
+    assert!(started.get("durable").is_none(), "{started}");
+    assert!(started.get("event_seq").is_some(), "{started}");
+    let page = old
+        .rpc("instance.events_since", json!({"instance_id": inst("old")}))
+        .await
+        .unwrap();
+    let record = &page["events"][0];
+    assert!(record["event"].get("TurnFinished").is_some(), "{record}");
+    assert!(record.get("type").is_none());
+    let past = old
+        .rpc(
+            "instance.events_since",
+            json!({"instance_id": inst("old"), "after_seq": 1_000_000}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(past["latest_seq"], 1_000_000);
+    assert!(past.get("oldest_seq").is_none());
+    let errors = flood(Conn::open(&sock, json!({"protocol_version": "0.15"})).await).await;
+    assert!(!errors.is_empty());
+    assert!(errors.iter().all(|e| e.code == -32603), "{errors:?}");
     shutdown.cancel();
 }
 
