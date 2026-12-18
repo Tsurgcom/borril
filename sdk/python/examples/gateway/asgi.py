@@ -10,8 +10,8 @@ Routes, each answered only for an authenticated principal:
     GET  /v1/answers               answers the gateway recorded
     POST /v1/cancel                cancels the running turn
 
-Serve it with any ASGI server, such as `uvicorn examples.gateway.asgi:app`
-after setting `app.gateway` and `app.authenticate`.
+Serve `GatewayApp(Gateway(socket, agent=...), authenticate=...)` with any ASGI
+server; without an authenticator it refuses every request.
 """
 
 from __future__ import annotations

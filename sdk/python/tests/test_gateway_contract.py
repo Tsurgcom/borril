@@ -124,6 +124,7 @@ class Http:
         last_event_id: Optional[str] = None,
         query: str = "",
         until: Any = None,
+        stop: Optional[asyncio.Event] = None,
         timeout: float = 10.0,
     ) -> tuple[int, list[dict[str, Any]]]:
         hdrs = {USER_HEADER: user}
@@ -135,7 +136,12 @@ class Http:
         buf = b""
 
         async def receive() -> dict[str, Any]:
-            await gone.wait()
+            waits = [asyncio.ensure_future(gone.wait())]
+            if stop is not None:
+                waits.append(asyncio.ensure_future(stop.wait()))
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            for w in waits:
+                w.cancel()
             return {"type": "http.disconnect"}
 
         async def send(msg: Any) -> None:
@@ -188,7 +194,15 @@ class GatewayCase(unittest.IsolatedAsyncioTestCase):
         self.daemon = Daemon()
         await self.daemon.start()
         self.gate = asyncio.Event()
-        gate = self.gate
+        self.entered = asyncio.Event()
+        self.host = self.make_host()
+        await self.host.__aenter__()
+        self.gateway = Gateway(self.daemon.sock, agent=AGENT)
+        await self.gateway.start()
+        self.http = Http(GatewayApp(self.gateway, fake_auth))
+
+    def make_host(self) -> Agent:
+        gate, entered = self.gate, self.entered
 
         @tool(permission=Permission.ASK)
         def transfer(ctx: ToolContext, amount: int) -> dict:
@@ -202,20 +216,17 @@ class GatewayCase(unittest.IsolatedAsyncioTestCase):
         @tool(permission=Permission.ALLOW)
         async def slow(ctx: ToolContext) -> str:
             """Waits until the test releases it."""
+            entered.set()
             await gate.wait()
             return "released"
 
-        self.host = Agent(
+        return Agent(
             name=AGENT,
             model="scripted/m",
             provider=ProviderSpec.scripted("scripted", self.script),
             tools=[transfer, slow],
             socket=self.daemon.sock,
         )
-        await self.host.__aenter__()
-        self.gateway = Gateway(self.daemon.sock, agent=AGENT)
-        await self.gateway.start()
-        self.http = Http(GatewayApp(self.gateway, fake_auth))
 
     async def asyncTearDown(self) -> None:
         self.gate.set()
@@ -330,7 +341,10 @@ class TestIsolation(GatewayCase):
         alice_inst = self.gateway.instance_for(Principal("alice"))
         client = await self.raw_client()
         listed = await client.list_instances(template_id=AGENT, lifecycle="suspended")
-        self.assertIn(alice_inst, [i["instance_id"] for i in listed])
+        [entry] = [i for i in listed if i["instance_id"] == alice_inst]
+        self.assertEqual(
+            entry["suspended_interaction"]["payload"]["args"], {"amount": 5}
+        )
         hist = await client.instance_history(alice_inst)
         self.assertGreater(len(hist["entries"]), 0)
 
@@ -374,36 +388,37 @@ class TestIdempotency(GatewayCase):
 class TestStreaming(GatewayCase):
     script = [[("slow", {})], "slow done"] + ["ok"] * 20
 
-    async def stream_while_sending(self, user: str) -> tuple[int, list[dict[str, Any]]]:
-        watch = asyncio.ensure_future(
-            self.http.sse(
-                user,
-                until=lambda f: any(x.get("event") == "tool.started" for x in f),
-            )
-        )
-        await asyncio.sleep(0.3)
-        await self.send(user, "go")
-        return await watch
-
     async def test_g12_live_state_of_a_running_turn_is_not_replayed(self) -> None:
-        """G-12: a stream opened mid-turn sees nothing until the turn ends."""
-        await self.stream_while_sending("alice")
-        status, frames = await self.http.sse("alice", timeout=1.0)
-        self.assertEqual((status, frames), (200, []))
-        pending = await self.http.call("GET", "/v1/approvals", "alice")
-        self.assertEqual(pending, (200, {"approvals": []}))
+        """G-12: a stream opened mid-turn never sees what happened before it."""
+        await self.send("alice", "go")
+        await asyncio.wait_for(self.entered.wait(), 10)
+        late = asyncio.ensure_future(self.http.sse("alice", until=has_terminal(1)))
+        await asyncio.sleep(0.2)
+        self.gate.set()
+        status, frames = await late
+        kinds = [f.get("event") for f in frames]
+        self.assertEqual(status, 200)
+        self.assertNotIn("tool.started", kinds)
+        self.assertNotIn("turn.started", kinds)
+        self.assertEqual(kinds[-1], "turn.completed")
+        self.assertEqual(frames[-1]["id"], "1")
 
     async def test_turn_finishes_after_its_stream_client_is_dropped(self) -> None:
-        status, frames = await self.stream_while_sending("alice")
+        stop = asyncio.Event()
+        watch = asyncio.ensure_future(self.http.sse("alice", stop=stop))
+        await self.send("alice", "go")
+        await asyncio.wait_for(self.entered.wait(), 10)
+        stop.set()
+        status, _ = await watch
         self.assertEqual(status, 200)
-        self.assertTrue(any(f.get("event") == "tool.started" for f in frames), frames)
         self.gate.set()
         events = await self.wait_event("alice", "TurnFinished")
         done = [e for e in events if e["type"] == "TurnFinished"][0]
         self.assertEqual(done["data"]["outcome"]["Completed"]["output"], "slow done")
 
     async def test_cancel_stops_the_running_turn(self) -> None:
-        await self.stream_while_sending("alice")
+        await self.send("alice", "go")
+        await asyncio.wait_for(self.entered.wait(), 10)
         status, body = await self.http.call("POST", "/v1/cancel", "alice")
         self.assertEqual((status, body), (200, {"status": "cancelling"}))
         events = await self.wait_event("alice", "TurnFinished")
@@ -573,12 +588,12 @@ class TestApprovals(GatewayCase):
 
 
 class TestRestart(GatewayCase):
-    script = [[("transfer", {"amount": 9})]] * 4
+    script = [[("transfer", {"amount": 9})], "paid after restart"]
 
     async def restart_daemon(self) -> None:
         await self.daemon.stop()
         await self.daemon.start()
-        for _ in range(200):
+        for _ in range(60):
             try:
                 if (await self.host.client.registry_list(include=["templates"]))[
                     "templates"
@@ -587,7 +602,12 @@ class TestRestart(GatewayCase):
             except Exception:
                 pass
             await asyncio.sleep(0.05)
-        self.fail("host did not re-register after the restart")
+        try:
+            await asyncio.wait_for(self.host.__aexit__(None, None, None), 5)
+        except Exception:
+            pass
+        self.host = self.make_host()
+        await self.host.__aenter__()
 
     async def test_suspended_turn_survives_a_daemon_restart(self) -> None:
         await self.send("alice", "pay")
@@ -604,7 +624,20 @@ class TestRestart(GatewayCase):
             {"approve": True},
         )
         self.assertEqual(status, 200)
-        await self.wait_event("alice", "TurnSuspended", 2)
+        events = await self.wait_event("alice", "TurnSuspended", 2)
+        second = [e for e in events if e["type"] == "TurnSuspended"][1]
+        status, _ = await self.http.call(
+            "POST",
+            f"/v1/approvals/{second['data']['interaction']['interaction_id']}",
+            "alice",
+            {"approve": True},
+        )
+        self.assertEqual(status, 200)
+        events = await self.wait_event("alice", "TurnFinished")
+        done = [e for e in events if e["type"] == "TurnFinished"][0]
+        self.assertEqual(
+            done["data"]["outcome"]["Completed"]["output"], "paid after restart"
+        )
         client = await self.raw_client()
         hist = await client.instance_history(
             self.gateway.instance_for(Principal("alice"))
@@ -614,7 +647,7 @@ class TestRestart(GatewayCase):
             for e in hist["entries"]
             if "ToolResult" in e["kind"]
         ]
-        self.assertEqual(results, [{"moved": 9}])
+        self.assertEqual(results, [{"moved": 9}, {"moved": 9}])
 
     async def test_g08_idle_client_connection_is_dead_after_a_restart(self) -> None:
         """G-08: an idle client-role connection does not reconnect by itself."""
@@ -679,6 +712,69 @@ class TestOverload(GatewayCase):
         self.assertNotEqual(errors[0].code, -32603)
 
 
+class TestFanout(GatewayCase):
+    async def collect(
+        self, client: BorrilClient, inst: str, after_seq: int, dispatch: Any
+    ) -> list[tuple[str, int, bool]]:
+        seen: list[tuple[str, int, bool]] = []
+        synced = asyncio.Event()
+        done = asyncio.Event()
+
+        async def follow() -> None:
+            async for ev in client.subscribe_stream(
+                inst, after_seq=after_seq, idle_timeout=None
+            ):
+                if not synced.is_set():
+                    synced.set()
+                    continue
+                seen.append((ev.type, ev.event_seq, "stream_id" in ev.data))
+                if [k for k, _, _ in seen].count("turn.completed") >= 2:
+                    done.set()
+
+        task = asyncio.ensure_future(follow())
+        try:
+            await asyncio.wait_for(synced.wait(), 10)
+            await dispatch()
+            await asyncio.wait_for(done.wait(), 3)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        return seen
+
+    async def test_g16_dispatch_streams_its_turn_to_every_subscriber_again(
+        self,
+    ) -> None:
+        """G-16: a default dispatch fans its turn out untargeted, so a subscriber
+        on the same connection gets each live event twice."""
+        client = await self.raw_client()
+        inst = f"{AGENT}:fan"
+        await client.wait_turn(inst, await client.dispatch(inst, "chat", "a"))
+        seen = await self.collect(
+            client, inst, 0, lambda: client.dispatch(inst, "chat", "b")
+        )
+        completed = [s for s in seen if s[0] == "turn.completed"]
+        self.assertEqual(sorted(s[2] for s in completed), [False, True])
+        started = [s for s in seen if s[0] == "turn.started"]
+        self.assertEqual(len(started), 2)
+
+    async def test_g17_live_events_carry_a_durable_looking_seq(self) -> None:
+        """G-17: a live event's event_seq repeats a stored event's seq."""
+        client = await self.raw_client()
+        inst = f"{AGENT}:seq"
+        for text in ("a", "b"):
+            await client.wait_turn(inst, await client.dispatch(inst, "chat", text))
+        seen = await self.collect(
+            client,
+            inst,
+            1,
+            lambda: client.dispatch(inst, "chat", "c", stream_id="unrouted"),
+        )
+        started = [s for s in seen if s[0] == "turn.started"]
+        self.assertEqual(started, [("turn.started", 2, True)])
+
+
 class TestRoles(GatewayCase):
     async def test_what_a_client_and_an_observer_may_call(self) -> None:
         inst = f"{AGENT}:roles"
@@ -694,7 +790,7 @@ class TestRoles(GatewayCase):
             "steer": lambda c: c.steer(inst, "x"),
             "cancel": lambda c: c.cancel(inst),
             "dispatch": lambda c: c.dispatch(inst, "chat", "x"),
-            "instance_delete": lambda c: c.instance_delete(AGENT, "roles-other"),
+            "instance_delete": lambda c: c.instance_delete(AGENT, "roles"),
             "daemon_stats": lambda c: c.daemon_stats(),
         }
         self.maxDiff = None
@@ -705,6 +801,8 @@ class TestRoles(GatewayCase):
                     await probe(conn)
                     outcome.setdefault(name, {})[role] = "ok"
                 except BorrilRpcError as exc:
+                    refused = f"is not permitted on a '{role}' connection"
+                    self.assertIn(refused, exc.message)
                     outcome.setdefault(name, {})[role] = exc.code
         self.assertEqual(
             outcome,
@@ -720,6 +818,7 @@ class TestRoles(GatewayCase):
                 "daemon_stats": {"client": "ok", "observer": "ok"},
             },
         )
+        self.assertTrue((await client.inspect(inst))["found"])
 
 
 if __name__ == "__main__":

@@ -12,6 +12,8 @@ from borril import BorrilClient, BorrilEvent, BorrilRpcError, ResumeDecision
 
 T = TypeVar("T")
 
+_NO_STREAM = "gateway-unrouted"
+
 
 @dataclass(frozen=True)
 class Principal:
@@ -59,6 +61,13 @@ class CursorInvalid(GatewayError):
 
     status = 409
     reason = "cursor_invalid"
+
+
+class ConnectionLost(GatewayError):
+    """The connection dropped while a non-idempotent request was in flight."""
+
+    status = 503
+    reason = "connection_lost"
 
 
 class Overloaded(GatewayError):
@@ -159,11 +168,15 @@ class _Link:
             except Exception:
                 pass
 
-    async def call(self, op: Callable[[BorrilClient], Awaitable[T]]) -> T:
+    async def call(
+        self, op: Callable[[BorrilClient], Awaitable[T]], *, retry: bool = True
+    ) -> T:
         try:
             return await op(await self.get())
-        except (ConnectionError, OSError):
+        except (ConnectionError, OSError) as exc:
             await self.reset()
+            if not retry:
+                raise ConnectionLost(f"daemon connection lost: {exc}") from exc
             return await op(await self.get())
 
 
@@ -252,9 +265,11 @@ class Gateway:
         digest = hashlib.sha256(principal.user_id.encode("utf-8")).hexdigest()
         return f"{self.agent}:u-{digest[:40]}"
 
-    async def _call(self, op: Callable[[BorrilClient], Awaitable[T]]) -> T:
+    async def _call(
+        self, op: Callable[[BorrilClient], Awaitable[T]], *, retry: bool = True
+    ) -> T:
         try:
-            return await self._link.call(op)
+            return await self._link.call(op, retry=retry)
         except BorrilRpcError as exc:
             raise _translate(exc) from exc
 
@@ -281,7 +296,13 @@ class Gateway:
             raise BadRequest("text and idempotency_key are required")
         inst = self.instance_for(principal)
         turn_id = await self._call(
-            lambda c: c.dispatch(inst, self.port, text, idempotency_key=idempotency_key)
+            lambda c: c.dispatch(
+                inst,
+                self.port,
+                text,
+                idempotency_key=idempotency_key,
+                stream_id=_NO_STREAM,
+            )
         )
         return SendResult(turn_id=turn_id)
 
@@ -435,6 +456,8 @@ class Gateway:
         Raises:
             Conflict: The approval is not pending in this principal's session,
                 because it is stale, already answered or someone else's.
+            ConnectionLost: The connection dropped before the daemon replied,
+                so whether the answer was applied is unknown.
         """
         inst = self.instance_for(principal)
         decision = (
@@ -442,7 +465,10 @@ class Gateway:
             if approve
             else ResumeDecision.reject(reason or "rejected")
         )
-        res = await self._call(lambda c: c.resume(inst, interaction_id, decision))
+        res = await self._call(
+            lambda c: c.resume(inst, interaction_id, decision, stream_id=_NO_STREAM),
+            retry=False,
+        )
         record = AnswerRecord(
             interaction_id=interaction_id,
             approved=approve,
@@ -479,9 +505,8 @@ class Gateway:
 
 
 def _event(ev: BorrilEvent) -> Event:
-    seq = ev.event_seq
     return Event(
-        seq=seq if seq > 0 else None,
+        seq=ev.event_seq if ev.is_terminal else None,
         type=ev.type,
         turn_id=ev.turn_id,
         data=dict(ev.data),
