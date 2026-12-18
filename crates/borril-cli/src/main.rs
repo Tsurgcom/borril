@@ -1640,8 +1640,8 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
             "Delete the {whom} in {}? This cannot be undone.",
             db.display()
         )) {
-            eprintln!("kept the agent");
-            return ExitCode::from(EXIT_FAILED);
+            eprintln!("nothing deleted");
+            return ExitCode::SUCCESS;
         }
     }
     let db_arg = db.to_string_lossy().into_owned();
@@ -1652,7 +1652,8 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
             .ok(),
         None => None,
     };
-    let deleted: Result<Vec<Value>, String> = if let Some(remote) = remote {
+    let mut skipped: Vec<String> = Vec::new();
+    let (deleted, failure): (Vec<Value>, Option<String>) = if let Some(remote) = remote {
         let Some(user) = &user else {
             return refuse(
                 EXIT_USAGE,
@@ -1672,25 +1673,29 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
             .invoke_command("delete", json!({ "confirm": true }))
             .await
         {
-            Ok(borril_cli::link::Submitted::Command(outcome)) if !outcome.is_error => {
-                Ok(vec![outcome.result]
+            Ok(borril_cli::link::Submitted::Command(outcome)) if !outcome.is_error => (
+                vec![outcome.result]
                     .into_iter()
                     .filter(|d| d["existed"] == true)
-                    .collect())
+                    .collect(),
+                None,
+            ),
+            Ok(borril_cli::link::Submitted::Command(outcome)) => {
+                (Vec::new(), Some(outcome.result.to_string()))
             }
-            Ok(borril_cli::link::Submitted::Command(outcome)) => Err(outcome.result.to_string()),
-            Ok(_) => Err("the process holding the database did not delete the agent".into()),
-            Err(e) => Err(e),
+            Ok(_) => (
+                Vec::new(),
+                Some("the process holding the database did not delete the agent".into()),
+            ),
+            Err(e) => (Vec::new(), Some(e)),
         }
     } else {
-        let default_root = {
-            let mut root = db.clone().into_os_string();
-            root.push(".sandbox");
-            PathBuf::from(root)
+        let location = match borrild::StoreLocation::parse(&db_arg) {
+            Ok(location) => location,
+            Err(e) => return refuse(EXIT_FAILED, &e),
         };
-        let had_default_root = default_root.is_dir();
-        let launched = match open_local(Some(db_arg.clone()), LocalMode::Plain).await {
-            Ok(launched) => launched,
+        let opened = match location.open(borril_runtime::UpgradePolicy::Explicit).await {
+            Ok(opened) => opened,
             Err(e) if e.downcast_ref::<borrild::DatabaseHeld>().is_some() => {
                 return refuse(
                     EXIT_USAGE,
@@ -1704,62 +1709,73 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
             Err(e) => return refuse(EXIT_FAILED, &e.to_string()),
         };
         kept = left_behind(&db, &template);
-        let sandbox = launched
-            .config
-            .sandbox_root
-            .clone()
-            .filter(|_| !launched.temporary_sandbox);
-        let stray = sandbox
-            .clone()
-            .filter(|root| *root == default_root && !had_default_root);
-        if stray.is_none() && sandbox.as_ref().is_some_and(|root| root.is_dir()) {
-            cleaned = sandbox.clone();
+        let sandbox_root = {
+            let mut root = db.clone().into_os_string();
+            root.push(".sandbox");
+            PathBuf::from(root)
+        };
+        let mut builder = BorrilRuntime::builder()
+            .store(opened.store.clone())
+            .exclusive_store(true)
+            .maintenance(false);
+        if sandbox_root.is_dir() {
+            builder = builder.plugin(borril_plugins::SandboxPlugin::new(&sandbox_root));
+            cleaned = Some(sandbox_root);
         }
-        let runtime = launched.runtime.clone();
-        let result = match &user {
-            Some(user) => runtime
+        let runtime = match builder.build().await {
+            Ok(runtime) => runtime,
+            Err(e) => return refuse(EXIT_FAILED, &e.to_string()),
+        };
+        let to_json = |deletions: Vec<borril_runtime::InstanceDeletion>| -> Vec<Value> {
+            deletions
+                .into_iter()
+                .filter(|d| d.existed)
+                .map(|d| serde_json::to_value(d).unwrap_or_default())
+                .collect()
+        };
+        let outcome = match &user {
+            Some(user) => match runtime
                 .delete_instance(&borril_kernel::InstanceId::new(
                     template.clone(),
                     user.clone(),
                 ))
                 .await
-                .map(|deletion| vec![deletion]),
-            None => runtime.delete_agent(&template).await,
+            {
+                Ok(deletion) => (to_json(vec![deletion]), None),
+                Err(e) => (Vec::new(), Some(e.to_string())),
+            },
+            None => match runtime.delete_agent(&template).await {
+                Ok(result) => {
+                    skipped = result.skipped_ambiguous;
+                    (to_json(result.deleted), None)
+                }
+                Err(borril_runtime::RuntimeError::AgentDeletionIncomplete {
+                    deleted,
+                    source,
+                    ..
+                }) => (to_json(deleted), Some(source.to_string())),
+                Err(e) => (Vec::new(), Some(e.to_string())),
+            },
         };
         let _ = runtime
             .shutdown_with_timeout(std::time::Duration::from_secs(5))
             .await;
-        if launched.temporary_sandbox {
-            let _ = std::fs::remove_dir_all(&launched.sandbox_root);
-        }
-        if let Some(root) = &stray {
-            let _ = std::fs::remove_dir(root);
-        }
-        result
-            .map(|deletions| {
-                deletions
-                    .into_iter()
-                    .filter(|d| d.existed)
-                    .map(|d| serde_json::to_value(d).unwrap_or_default())
-                    .collect()
-            })
-            .map_err(|e| e.to_string())
-    };
-    let deleted = match deleted {
-        Ok(deleted) => deleted,
-        Err(e) => return refuse(EXIT_FAILED, &e),
+        drop(opened);
+        outcome
     };
     if agent.source.json {
-        println!(
-            "{}",
-            json!({
-                "agent": template,
-                "user": user,
-                "deleted": deleted,
-                "sandbox_root": cleaned,
-                "left_behind": kept,
-            })
-        );
+        let mut report = json!({
+            "agent": template,
+            "user": user,
+            "deleted": deleted,
+            "skipped_ambiguous": skipped,
+            "sandbox_root": cleaned,
+            "left_behind": kept,
+        });
+        if let Some(error) = &failure {
+            report["error"] = json!(error);
+        }
+        println!("{report}");
     } else {
         for deletion in &deleted {
             println!(
@@ -1768,8 +1784,15 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
                 deletion["history_entries"]
             );
         }
-        if deleted.is_empty() {
+        if deleted.is_empty() && failure.is_none() {
             println!("nothing stored for {whom} in {}", db.display());
+        }
+        for id in &skipped {
+            println!(
+                "skipped {}: it may belong to another agent whose name starts with {}:",
+                clean_line(id),
+                clean_line(&template)
+            );
         }
         if let Some(root) = cleaned.filter(|_| !deleted.is_empty()) {
             println!("removed their sandbox workspaces under {}", root.display());
@@ -1778,7 +1801,16 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
             println!("left behind: {line}");
         }
     }
-    ExitCode::SUCCESS
+    match failure {
+        Some(error) => refuse(
+            EXIT_FAILED,
+            &format!(
+                "{error}; {} deleted before it stopped, run the command again to finish",
+                deleted.len()
+            ),
+        ),
+        None => ExitCode::SUCCESS,
+    }
 }
 
 fn config_rules(
