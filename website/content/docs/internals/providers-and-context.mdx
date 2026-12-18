@@ -3,30 +3,21 @@ title: Providers and context
 description: How Borril streams from model providers, retries failures, counts context tokens, compacts long conversations and keeps prompt caches warm.
 ---
 
-`borril-providers` turns a projected request into a provider's wire format and the provider's stream back into events. `borril-runtime` decides when context is too large and writes the summary that replaces it. This page covers both halves and the cache rules that shape them.
+`borril-providers` translates requests into each provider’s wire format and converts its response stream into events. `borril-runtime` decides when to summarize a long conversation.
 
 ## The model
 
 Providers, models, capabilities and prices are data, read from a JSON catalog (`borril-providers/data/models.default.json`) that users can layer and override. Only the wire adapters are code: one for Anthropic, one for OpenAI-compatible chat completions and one for the OpenAI Responses API. New models appear every week, and adding one, or pointing at a local server, needs no release.
 
-```text
-  kernel: Effect::CallModel { ProjectedRequest }
-                     |
-                     v
-  runtime: reserve worst-case spend, open provider session
-                     |
-                     v
-  adapter: render body (system, tools, messages, cache markers)
-           POST, read SSE  --> SseParser --> dialect handler
-                     |
-                     v
-  ProviderEvent: TextDelta, ReasoningDelta, ReasoningBlock,
-                 ToolCallStarted, ToolCallArgsDelta, ToolCallReady,
-                 Usage, Completed, Error
-                     |
-                     v
-  runtime: live AgentEvents + KernelEvent::ModelCompleted / ModelFailed
-```
+<Flow>
+
+1. **Kernel** `Effect::CallModel` carries the `ProjectedRequest`.
+2. **Runtime** Reserve the worst-case spend and open a provider session.
+3. **Adapter** Render system instructions, tools, messages and cache markers. POST the request and pass the event stream through `SseParser` and the dialect handler.
+4. **Provider events** Emit text and reasoning deltas, reasoning blocks, tool calls and argument deltas, usage, completion or errors.
+5. **Runtime** Forward live agent events and return `ModelCompleted` or `ModelFailed` to the kernel.
+
+</Flow>
 
 ## Streaming
 
@@ -78,17 +69,12 @@ A conversation usually crosses the threshold at the start of a turn, after the u
 
 ### How the summary is written
 
-```text
-                     cache probably warm?
-                     /                 \
-                   yes                  no (or overflow,
-                    |                    or warm attempt failed)
-                    v                    v
-   resend the conversation's own   summarize a transcript capped
-   request on the same cache key,  to a token budget, on the
-   with one instruction appended   utility model (the serving
-   (serving model)                 model if the utility fails)
-```
+<Branches>
+
+- **Likely cache hit** Reuse the conversation’s request and cache key on the serving model. Append a single summary instruction.
+- **Cold cache, overflow or failed attempt** Cap the transcript to a token budget. Ask the utility model for a summary and fall back to the serving model if needed.
+
+</Branches>
 
 With a warm cache the history is read at the cache price, so a summary costs about two ordinary turns and sees every message verbatim. With a cold cache, resending would pay full price for the whole history, so a capped transcript is cheaper. `borril-runtime/src/compaction.rs` caps each transcript entry and the whole prompt, scaled to the model's window. If no summary can be written at all, a deterministic digest of the cut entries is used.
 

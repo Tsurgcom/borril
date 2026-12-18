@@ -1,6 +1,7 @@
 ---
 title: Rust crates
 description: Which Borril crates to depend on, what their cargo features turn on, and what the runtime prelude imports.
+sidebarTitle: Overview
 ---
 
 Borril ships as a set of Rust crates. A Rust host embeds the runtime directly in its own process, with no daemon. These reference pages cover every item an embedder uses. For the full list of items in each crate, see the API documentation on docs.rs.
@@ -29,7 +30,7 @@ cargo add serde_json schemars
 The runtime runs on Tokio. Typed tools derive `serde::Deserialize` and `schemars::JsonSchema` for their arguments, so a host that writes tools also depends on `serde` and `schemars` (version 1).
 
 <Callout type="info">
-Borril follows Cargo's rules for `0.x` versions: a change in the minor version, such as `0.3` to `0.4`, may break the API. Depend on `"0.3"` to get compatible fixes only. See [Versions and stability](/docs/versioning).
+Borril follows Cargo's rules for `0.x` versions: a change in the minor version, such as `0.3` to `0.4`, may break the API. Depend on `"0.3"` to get compatible fixes only. See [Versions and stability](/docs/reference/versioning).
 </Callout>
 
 ## Cargo features

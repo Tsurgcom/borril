@@ -1,0 +1,196 @@
+---
+title: Extensions
+description: Give borril agent your own slash commands, skills and hooks, per user or per project, and decide which project hooks may run.
+---
+
+`borril agent` loads extensions from two places: your own config folder and the project's `.borril` folder. Commands and skills are text the agent reads. Hooks are shell commands that run on your machine, so a project's hooks run only after you trust them. A project can tighten permissions but never loosen them.
+
+## Where extensions live
+
+| | Your own | The project's |
+| --- | --- | --- |
+| Folder | `~/.config/borril` (`$XDG_CONFIG_HOME/borril`) | `.borril` at the project root |
+| Commands | `commands/**/*.md` | `.borril/commands/**/*.md` |
+| Skills | `skills/NAME/SKILL.md` | `.borril/skills/NAME/SKILL.md` |
+| Hooks | `[[agent.hooks]]` in your [config file](/docs/cli/configuration) | `[[agent.hooks]]` in `.borril/borril.toml` |
+| Rules | `[development.permissions]` in your config file | `[permissions]` in `.borril/borril.toml` |
+| Trusted | always | commands, skills and rules load; hooks need your trust |
+
+<Files>
+  <Folder name="support-desk" defaultOpen>
+    <Folder name=".borril" defaultOpen>
+      <Folder name="commands" defaultOpen>
+        <File name="review.md" />
+        <Folder name="git" defaultOpen>
+          <File name="commit.md" />
+        </Folder>
+      </Folder>
+      <Folder name="skills" defaultOpen>
+        <Folder name="release-notes" defaultOpen>
+          <File name="SKILL.md" />
+        </Folder>
+      </Folder>
+      <File name="borril.toml" />
+    </Folder>
+    <File name="AGENTS.md" />
+  </Folder>
+</Files>
+
+`borril doctor` lists the config file and every extension folder it found, and the problems it met reading them. A problem with one command or skill folder is a warning in the banner, and the agent still starts. A problem in `.borril/borril.toml` stops the agent, because it would otherwise run without the rules the file sets.
+
+## Commands
+
+A command is a Markdown file whose text becomes your message when you type its name after `/`.
+
+```md title=".borril/commands/git/commit.md"
+---
+description: Commit the staged changes
+argument-hint: [summary]
+---
+Look at the staged changes with git diff --cached and commit them.
+Use this summary as the first line of the message: $ARGUMENTS
+```
+
+Typing `/git:commit Fix the refund window` sends the text with `$ARGUMENTS` replaced by `Fix the refund window`.
+
+- **Name.** The path under `commands/` without `.md`, with `:` between folders: `review.md` is `/review` and `git/commit.md` is `/git:commit`. Names are lowercased and may hold letters, digits, `-`, `_` and `.`. A file with another name is skipped with a warning. Folders nest up to three levels.
+- **Arguments.** `$ARGUMENTS` is the whole rest of the line. `$1`, `$2` and so on are its words, where a word in double quotes may hold spaces. A missing word becomes empty. When the text uses neither, the rest of the line is added after it as `ARGUMENTS: ...`.
+- **Frontmatter** is optional. `description` is the line shown in the command menu. Without it, the menu shows the first line of the text. `argument-hint` is the placeholder shown after the name. `allowed-tools` and `model` are ignored with a warning. A command never changes what needs approval, and `/model` switches models.
+
+The menu tags each command `(user)` or `(project)`. A project command replaces your own command of the same name. Neither may take the name of a built-in command such as `/undo` or `/plan`. One that tries is skipped with a warning. Every terminal attached to the agent lists and runs the same commands.
+
+Files over 64 KiB are skipped, and at most 500 command files are read from each folder.
+
+## Skills
+
+A skill is a folder with a `SKILL.md`: instructions the model loads when a task calls for them, plus optional resource files it can read.
+
+```md title=".borril/skills/release-notes/SKILL.md"
+---
+name: release-notes
+description: Write release notes for the shop's changelog from the git log since the last tag.
+---
+1. Find the last tag with git describe --tags --abbrev=0.
+2. Read git log from that tag to HEAD.
+3. Group the changes under Added, Changed and Fixed, one line each, in the past tense.
+```
+
+`name` must match the folder name and be lowercase words joined by `-`, at most 64 characters. `description` (1 to 1024 characters) is what the model sees before it loads the skill, so say when to use it. The body holds the instructions.
+
+The model loads a skill when its description fits the task. You can also load it yourself: each skill is a command, so `/release-notes for 2.3.0` loads the skill and sends the rest of the line.
+
+A project skill replaces your own skill of the same name. When one skill in a folder fails to parse, the agent skips that folder's skills and says why. [Skills, commands and hooks](/docs/guides/skills) covers the skill format and resources in full.
+
+## Links
+
+Commands and skill folders may be symbolic links, so you can share them between projects.
+
+- In your own config folder, a link may point anywhere.
+- In a project's `.borril` folder, a link must resolve inside that project. One that leaves it is skipped with a warning.
+- A link that resolves to a secret file, such as a `.env` file, a key or anything under `~/.ssh`, is skipped wherever it is. The secret files are the defaults plus your `[agent] secret_paths`.
+
+A command is named by the link's own path, not by where it points.
+
+## Hooks
+
+A hook is a shell command that runs before a tool call, after a tool call or after a turn.
+
+```toml title="~/.config/borril/borril.toml"
+[[agent.hooks]]
+event = "before_tool"
+matcher = "bash"
+command = "~/.config/borril/hooks/no-prod.sh"
+
+[[agent.hooks]]
+event = "after_tool"
+matcher = "write|edit|multi_edit"
+command = "cargo fmt"
+timeout = 30
+
+[[agent.hooks]]
+event = "after_turn"
+command = "notify-send 'borril agent' 'Turn finished'"
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `event` | yes | `before_tool`, `after_tool` or `after_turn`. |
+| `command` | yes | The shell command, run with `sh -c` in the project root. |
+| `matcher` | no | The tool names it runs for: `*` matches any characters and `\|` separates alternatives, as in `bash\|mcp__*`. Every tool when left out. Only tool events take one. |
+| `timeout` | no | Seconds the hook may run before it is stopped. Default `60`. |
+
+A hook runs as you, with your environment, outside the `bash` sandbox. It gets the event as one JSON object on standard input:
+
+```json
+{
+  "event": "before_tool",
+  "project": "/srv/support-desk",
+  "instance_id": "agent:ada",
+  "turn_id": "t12",
+  "call_id": "c3",
+  "tool": "bash",
+  "args": { "command": "psql $PROD_DATABASE_URL" }
+}
+```
+
+An `after_tool` event adds `result`: `{"ok": true, "content": ...}` or `{"ok": false, "error": "..."}`. An `after_turn` event has `outcome` instead of `call_id`, `tool` and `args`.
+
+What the exit status does:
+
+| Exit | `before_tool` | `after_tool` | `after_turn` |
+| --- | --- | --- | --- |
+| `0` | The call goes on. | Standard output, if any, is added to the result the model sees. | Nothing. |
+| `2` | The call is refused, with standard error as the reason the model sees. | Standard error is added to the result as an objection. | A warning. |
+| other, a timeout or a failure to start | A warning to you. The call goes on. | A warning. | A warning. |
+
+This hook refuses any command that mentions the production database:
+
+```sh title="~/.config/borril/hooks/no-prod.sh"
+#!/bin/sh
+if grep -q PROD_DATABASE_URL; then
+  echo "Use the staging database; production is off limits." >&2
+  exit 2
+fi
+```
+
+A hook can refuse a call or add to its result, but it can never approve one. The [permission mode](/docs/cli/coding-agent#permission-modes), the rules, the shell floor, the secret checks and plan mode still decide every call a hook lets through. Your hooks run first, then the project's.
+
+## Project hooks and trust
+
+A project's `.borril/borril.toml` was written by whoever published the project, and a hook in it runs as you. So the first time you open a project with hooks, the terminal lists each hook's event, matcher and command and asks:
+
+- **Skip them** (the recommended answer): the hooks never run.
+- **Trust and run them**: the hooks run in this project.
+
+Either answer is remembered in `trusted-hooks.json` in your data folder (`$BORRIL_HOME`, else `$XDG_DATA_HOME/borril`, else `~/.local/share/borril`), keyed by the project's path. The answer covers exactly the hooks you saw and the project files their commands name, such as the script in `sh .borril/hooks/check.sh`. When a hook or a named file is added, changed or removed, the next start asks again. A declined answer stays declined until then. To be asked sooner, remove the project's entry from `trusted-hooks.json`.
+
+The check runs again before every hook event. When a script changes while the agent runs, for example because the agent edited it, the project's hooks stop at once with one warning. They stay stopped until you restart the agent and trust them again.
+
+<Callout type="warn">
+Trust covers the commands and the files they name, not what those files run in turn. A hook that runs `make check` is trusted together with nothing in the `Makefile`, package manifests or the scripts they call. Read those before you trust a hook that runs them.
+</Callout>
+
+Only the terminal that runs the agent asks. A one-turn run (`-m`, `--json`) and an attached terminal skip untrusted project hooks and say so in one line. Your own hooks are always trusted.
+
+## Project rules
+
+A project's `.borril/borril.toml` may hold permission rules that deny or ask:
+
+```toml title=".borril/borril.toml"
+[permissions]
+rules = [
+  "bash(terraform apply*)=deny",
+  "bash(npm publish*)=ask",
+  "edit(migrations/**)=ask",
+]
+```
+
+Project rules are tried before yours, so a project's `ask` wins over your `allow` for the same call. An `allow` rule in a project file is ignored, with a warning that says to put it in your own config. Only your own allow rules can let a [floor command](/docs/cli/coding-agent#permission-modes) run without asking.
+
+`.borril/borril.toml` may set only `[agent] hooks` and `[permissions] rules`. Any other key, such as a model, a mode or an MCP server, stops the agent with a message naming it. Those belong in your own config.
+
+## Next steps
+
+- [borril agent](/docs/cli/coding-agent): modes, the sandbox and checkpoints.
+- [Configuration](/docs/cli/configuration): your config file and data folders.
+- [Permissions](/docs/concepts/permissions): how rules and modes decide a call.

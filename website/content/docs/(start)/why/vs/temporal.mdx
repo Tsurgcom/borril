@@ -1,0 +1,58 @@
+---
+title: Borril vs Temporal
+sidebarTitle: Temporal
+description: Temporal makes any code durable, agents included. Borril is a durable runtime made only for agents. Here is how they differ, and how they work together.
+---
+
+Temporal is a durable execution platform. You write workflows and activities in one of its eight SDKs, and Temporal records each step in an event history so the code survives crashes. Agents built on it run each model call and tool call as an activity. Borril is narrower: a runtime made only for agent conversations, with sessions, approvals, permissions and model providers built in.
+
+<FeatureMatrix only={["temporal"]} />
+
+## Recovery after a crash
+
+Temporal retries an activity whose worker crashed: it detects the loss through the activity's Start-To-Close timeout, then retries under its retry policy. An activity can therefore run twice, and activities should be idempotent.
+
+Borril never runs an interrupted tool call again. The turn ends with `RecoveryRequired` and your app checks. Temporal finishes the work automatically. Borril leaves the decision to you.
+
+## What you build yourself
+
+Temporal gives you durability for any code. The agent on top is yours to write: the loop, the model calls, approvals as signals, permissions, spend limits, sessions per user and secret handling. Temporal's AI cookbook has recipes for this, including one for the OpenAI Agents SDK.
+
+Borril ships those pieces. In exchange it only runs agents. It can't run your order pipeline, your billing job or any other workflow.
+
+## What you run
+
+A Temporal deployment needs a Temporal Service, self-hosted or Temporal Cloud, plus your workers. Borril needs its daemon, or the Rust crate, and a SQLite file or Postgres.
+
+## Platform
+
+Temporal has SDKs for .NET, Go, Java, PHP, Python, Ruby, Rust and TypeScript, a managed cloud, and years of production use. Borril has Python and Rust SDKs, runs on Linux only and has no hosted option.
+
+## What Temporal does that Borril can't yet
+
+- Make any code durable, not only agents.
+- Retry interrupted steps automatically, under retry policies you set.
+- Run in .NET, Go, Java, PHP, Python, Ruby, Rust and TypeScript.
+- Run as a managed service, Temporal Cloud, with years of production use behind it.
+
+## Use them together
+
+They solve different problems, and a product can use both. Temporal can run your business workflows, such as fulfilling an order, while Borril runs each customer's conversation with the support agent. A Borril tool can start or signal a Temporal workflow, and a workflow step can send a message to a Borril session.
+
+## Which to choose
+
+Choose Temporal when:
+
+- the agent is one step in larger business workflows that need durability anyway;
+- you want automatic retries and already design for idempotent steps;
+- you need a language other than Python or Rust, or a managed service.
+
+Choose Borril when:
+
+- the product is the conversation: one long-lived agent per user;
+- you want approvals, permissions, spend limits and model providers without building them on top of a workflow engine;
+- you'd rather run one daemon and a database than a workflow cluster.
+
+## Sources
+
+Read in December 2026: [What is Temporal](https://docs.temporal.io/temporal), [Activity execution](https://docs.temporal.io/activity-execution), [SDKs](https://docs.temporal.io/develop), [AI cookbook](https://docs.temporal.io/ai-cookbook), [What is durable execution](https://temporal.io/blog/what-is-durable-execution).

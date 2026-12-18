@@ -1,0 +1,16 @@
+{
+  "title": "Build agents",
+  "icon": "Bot",
+  "pages": [
+    "writing-agents",
+    "tools",
+    "approvals",
+    "subagents",
+    "schedules",
+    "skills",
+    "plugins",
+    "wasm-plugins",
+    "models-and-providers",
+    "secrets"
+  ]
+}

@@ -1,0 +1,53 @@
+---
+title: Borril vs DBOS
+sidebarTitle: DBOS
+description: DBOS is a library that makes workflows durable with only Postgres, and agent frameworks can run on it. Here is how it differs from Borril.
+---
+
+DBOS is a durable workflow library. It checkpoints each step of a workflow in Postgres, so a workflow survives crashes with no separate server to run. Agent frameworks such as the OpenAI Agents SDK, Pydantic AI and the Vercel AI SDK can run on it. Borril is a runtime made only for agent conversations, with sessions, approvals, permissions and model providers built in.
+
+<FeatureMatrix only={["dbos"]} />
+
+## Recovery after a crash
+
+DBOS resumes a workflow from its last completed step. Its steps are "tried at least once", so a step that was running during the crash can run again and should be safe to repeat. Borril never runs an interrupted tool call again. The turn ends with `RecoveryRequired` and your app checks.
+
+## Waiting for a person
+
+A DBOS workflow can wait for a message. Waiting without holding a process (`recv` with `suspend=True`) needs DBOS's Enterprise Extensions. A Borril approval always suspends the turn in its database, and the session leaves memory until the answer arrives.
+
+## What you build yourself
+
+DBOS makes your code durable, but the agent comes from you or a framework: model calls, the tool loop, approvals, permissions and spend limits. Borril ships those pieces, and only runs agents.
+
+## What you run
+
+The two are closest here. DBOS is a library plus Postgres, with an optional control plane, DBOS Conductor. Borril is a daemon or Rust crate plus SQLite or Postgres.
+
+## Platform
+
+DBOS has libraries for Python, TypeScript, Go, Java and Rust. Borril has Python and Rust SDKs and runs on Linux only.
+
+## What DBOS does that Borril can't yet
+
+- Make any workflow durable, not only agents, including agents built with other frameworks.
+- Resume a workflow from its last completed step automatically.
+- Run in Python, TypeScript, Go, Java and Rust.
+
+## Which to choose
+
+Choose DBOS when:
+
+- you want durable workflows across your backend, with only Postgres to run;
+- you already use an agent framework and want to make it durable;
+- automatic retries suit your tools.
+
+Choose Borril when:
+
+- the product is the conversation, with one long-lived agent per user;
+- an interrupted tool call must never repeat;
+- you want approvals that wait without a process, plus permissions and spend limits, built in.
+
+## Sources
+
+Read in December 2026: [Architecture](https://docs.dbos.dev/architecture), [Workflows](https://docs.dbos.dev/python/tutorials/workflow-tutorial), [Pydantic AI integration](https://docs.dbos.dev/integrations/pydantic-ai).

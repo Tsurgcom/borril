@@ -1,0 +1,54 @@
+---
+title: Borril vs Restate
+sidebarTitle: Restate
+description: Restate is a durable execution runtime that agent frameworks can run on. Borril is a durable runtime made only for agents. Here is how they differ.
+---
+
+Restate is a durable execution runtime. Your service code, an agent included, records each step in a journal kept by the Restate server, a single binary you run yourself or use as Restate Cloud. Agent frameworks such as the Vercel AI SDK, the OpenAI Agents SDK and Pydantic AI can run on it. Borril is narrower: a runtime made only for agent conversations, with sessions, approvals, permissions and model providers built in.
+
+<FeatureMatrix only={["restate"]} />
+
+## Recovery after a crash
+
+After a crash, Restate replays the journal, skipping completed steps and resuming where the code left off. A step that hadn't finished has no result in the journal, so it runs again, and steps should be safe to repeat. Borril never runs an interrupted tool call again. The turn ends with `RecoveryRequired` and your app checks. Restate finishes the work automatically. Borril leaves the decision to you.
+
+## Waiting for a person
+
+Both wait without holding a process. A Restate handler suspends while it waits for a person's answer. A Borril approval suspends the turn in its database, and the session leaves memory until the answer arrives.
+
+## What you build yourself
+
+Restate makes your code durable, but the agent around it comes from you or from a framework: model calls, the tool loop, approval logic, permissions and spend limits. Borril ships those pieces. In exchange it only runs agents, while Restate can run any backend service.
+
+## What you run
+
+Restate needs its server beside your services. Borril needs its daemon, or the Rust crate, and a SQLite file or Postgres.
+
+## Platform
+
+Restate has SDKs for TypeScript, Java, Kotlin, Python, Go, Rust and Ruby, and a managed cloud. Borril has Python and Rust SDKs, runs on Linux only and has no hosted option.
+
+## What Restate does that Borril can't yet
+
+- Make any service durable, not only agents, including agents built with other frameworks.
+- Retry interrupted steps automatically.
+- Run in TypeScript, Java, Kotlin, Python, Go, Rust and Ruby.
+- Run as a managed service, Restate Cloud.
+
+## Which to choose
+
+Choose Restate when:
+
+- you want durability for services beyond your agent, or for an agent framework you already use;
+- automatic retries suit your tools;
+- you need another language, or a managed service.
+
+Choose Borril when:
+
+- the product is the conversation, with one long-lived agent per user;
+- an interrupted tool call must never repeat;
+- you want approvals, permissions and spend limits without building them.
+
+## Sources
+
+Read in December 2026: [Key concepts](https://docs.restate.dev/foundations/key-concepts), [AI agents](https://docs.restate.dev/ai).

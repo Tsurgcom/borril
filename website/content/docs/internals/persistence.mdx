@@ -3,7 +3,7 @@ title: Persistence
 description: How Borril stores conversations, fences every write with a lease, keeps one store contract across SQLite and Postgres, and upgrades schemas safely.
 ---
 
-Every guarantee Borril makes about crashes and restarts rests on the store. The store keeps an append-only log per instance (the stored state behind a session) and accepts a write only from the process that holds the instance's current lease. This page covers what the store promises, how SQLite and Postgres keep those promises, and how the log stays unrewritten.
+The store keeps an append-only log for each session. Only the process holding the current lease can commit a change.
 
 ## The model
 
@@ -20,30 +20,24 @@ The kernel doesn't emit `ExecuteToolBatch` until the store has acknowledged `Per
 
 That flag decides what recovery does with an interrupted turn:
 
-```text
-  turn claimed --> model call --> tool calls stored --> tools run --> commit
-       |               |                 |                  |
-     crash           crash             crash              crash
-       v               v                 v                  v
-   redeliver       redeliver       RecoveryRequired   RecoveryRequired
-   (run again)     (run again)     (never re-run)     (never re-run)
-```
+<Branches>
+
+- **Before tool calls are stored** A crash after claim or during the model call allows redelivery. The model request may run again.
+- **After tool calls are stored** An interrupted batch ends with `RecoveryRequired`. Verify external effects before retrying.
+
+</Branches>
 
 A turn cut off before any tool call was recorded runs again from the start. The worst case is a repeated model call. A turn cut off after is dead-lettered and ends as `Failed` with `RecoveryRequired` and the detail "An interrupted turn may already have run tools. Verify external outcomes before retrying." Borril cannot know whether an external action happened, so it never runs the tool a second time. A message whose turn keeps crashing the process is dead-lettered after five attempts, and the turn fails with `PoisonMessage`.
 
 ## Leases and fencing
 
-```text
-  process A                     store                     process B
-  ---------                     -----                     ---------
-  claim  ------------------>  fence 7, lease A
-  write(fence 7) ---------->  ok
-  (stalls past expiry)
-                              lease expired  <---------  claim
-                              fence 8, lease B
-  write(fence 7) ---------->  FenceLost(7, 8)
-  AbortOnFenceLost                                       write(fence 8): ok
-```
+<Flow>
+
+1. **Process A claims the instance** The store accepts writes with fence 7 until A stalls and its lease expires.
+2. **Process B takes over** The store assigns fence 8 to B and accepts its writes.
+3. **Process A resumes** The store rejects its stale write with `FenceLost(7, 8)`. A handles `AbortOnFenceLost` and stops.
+
+</Flow>
 
 `claim_and_hydrate` increments the fence each time an instance changes owner. Every fenced method (`append_frame_fenced`, `pop_mailbox_fenced`, `renew_lease_fenced`, `release_lease_fenced` and the rest) checks the fence inside its transaction. A mismatch returns `StoreError::FenceLost`, the runtime feeds `FenceLost` to the kernel, and the kernel evicts the instance with `AbortOnFenceLost` and no further effects.
 

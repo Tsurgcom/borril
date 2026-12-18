@@ -1,0 +1,468 @@
+---
+title: Plugins
+description: Share tools, skills and instructions between agents, enable the built-in plugins, write your own and mount MCP servers.
+---
+
+A plugin bundles tools, skills and an instruction fragment under one name. Several agents enable it with one line instead of each wiring the same parts. Borril ships four plugins (`coding`, `sandbox`, `python` and `web`), and you can write your own in Python or Rust, compile one to WebAssembly, or mount an MCP server as one.
+
+```python
+from borril import Agent, Plugin, tool
+
+
+@tool
+def order_status(order_id: str) -> dict:
+    """Look up one of the customer's orders.
+
+    Args:
+        order_id: The order number, such as "A-1042".
+    """
+    return {"order_id": order_id, "status": "shipped"}
+
+
+orders = Plugin(
+    "orders",
+    tools=[order_status],
+    instructions="Look orders up before you answer questions about them.",
+)
+
+agent = Agent(
+    name="support",
+    model="anthropic/claude-sonnet-5-5",
+    plugins=[orders, "python"],
+)
+```
+
+## When to use a plugin
+
+Give a tool straight to an agent with `tools=[...]` when only that agent needs it. Use a plugin when several agents share a capability, or when tools come with skills and instructions that only make sense together.
+
+- **Registered once.** A Python host registers a plugin with the daemon once per connection, however many agents enable it. A Rust host registers it once with the builder. Every agent that enables it shares the same copy, so memory doesn't grow with the number of agents or sessions.
+- **Instructions join the agent's.** The plugin's instructions are appended to the instructions of every agent that enables it, below the agent's own.
+- **Skills join the agent's skills.** The model loads them on demand, like the agent's own. See [Skills, commands and hooks](/docs/guides/skills).
+- **Tools run like the agent's own.** A Python plugin's tools run in your process. They are part of the agent's cached prompt, so the set doesn't change during a conversation.
+
+A plugin never changes in place. Registering a changed plugin under the same name adds a new version, which agents started afterwards enable. Sessions in memory keep their version until they hibernate, so a running turn never switches version midway. Registration fails when a plugin's tool or skill has the name of a different tool or skill the agent already has, or when two plugins the agent enables provide a tool of the same name.
+
+### How permissions review plugin tools
+
+A plugin tool goes through the same [permission](/docs/concepts/permissions) checks as any other tool. What it declares decides how it is reviewed:
+
+- **Effect.** A read-only tool with the default permission runs without review. A plain `@tool` or `tool_fn` is read-only. A mutating tool is reviewed by the agent's permission mode, which may ask a person or the judge.
+- **Rule subject.** Rules match the tool's name, such as `order_status=ask` or `mcp__github__*=ask`. Built-in tools also declare the argument rules match, such as a path for `edit` or the host for `web_fetch`.
+- **Trust.** Output from an untrusted tool, such as a fetched page, reaches the model marked as untrusted data, and the judge never sees it.
+- **Sends data.** A tool that sends data off the machine, such as `web_fetch` or an MCP tool, asks a person whenever a call carries a secret the conversation read. See [Secrets](/docs/guides/secrets).
+
+A Rust plugin can also add guidance for its tools to the judge's instructions with `PluginRegistrar::judge_guidance`.
+
+## Built-in plugins
+
+| Plugin | Tools | Use it for |
+| --- | --- | --- |
+| `coding` | `read`, `write`, `edit`, `multi_edit`, `glob`, `grep`, `list`, `bash`, `bash_output`, `bash_stop` | A coding agent on a project on the host |
+| `sandbox` | `bash`, `read_file`, `write_file`, `edit_file`, `list_files` | A private Linux workspace per session, offline |
+| `sandbox-net` | the same as `sandbox` | The same workspace with network access |
+| `python` | `python` | Calculations and short scripts, with no files or network |
+| `web` | `web_fetch` | Reading web pages as text |
+
+From Python, enable a built-in plugin by name: `plugins=["sandbox"]`. The daemon always registers `python` and `web`. It registers `sandbox` unless started with `--no-sandbox`, `sandbox-net` only with `--sandbox-network`, and `coding` only with `--coding-root DIR`. An agent that starts its own daemon passes these flags with `daemon_args=[...]`, or with `sandbox=Sandbox(...)` for the sandbox settings. `borrild --help` lists every flag, and [borrild](/docs/reference/borrild) explains them.
+
+From Rust, register each plugin's builder from `borril_plugins` and enable it on the agent by name:
+
+```rust
+use borril_plugins::{PythonPlugin, SandboxPlugin, WebPlugin};
+use borril_runtime::prelude::*;
+
+let runtime = BorrilRuntime::builder()
+    .providers_from_catalog()
+    .plugin(SandboxPlugin::new("/var/lib/support/sandbox"))
+    .plugin(PythonPlugin::new())
+    .plugin(WebPlugin::new())
+    .agent(
+        AgentDef::new("analyst")
+            .model("anthropic/claude-sonnet-5-5")
+            .plugin("sandbox")
+            .plugin("python")
+            .plugin("web"),
+    )
+    .build()
+    .await?;
+```
+
+### coding
+
+`coding` gives an agent tools for a project on the host: file tools that respect `.gitignore`, and `bash` with timeouts and background commands. Each tool declares its path or command, so rules such as `edit(src/**)` or `bash(cargo test*)` match it. Writes outside the project root ask a person, paths through symbolic links that leave the root are refused, and file contents and command output are untrusted.
+
+Tools that touch the host's files are never on by default. The operator names the project:
+
+<Tabs items={["Python", "Rust"]}>
+<Tab value="Python">
+
+```python
+agent = Agent(
+    name="coder",
+    model="anthropic/claude-sonnet-5-5",
+    plugins=["coding"],
+    daemon_args=["--coding-root", "/srv/app", "--coding-sandbox"],
+)
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+use borril_plugins::{CodingPlugin, OsSandbox};
+
+let builder = BorrilRuntime::builder()
+    .plugin(CodingPlugin::new("/srv/app").os_sandbox(OsSandbox::new()))
+    .agent(AgentDef::new("coder").model("anthropic/claude-sonnet-5-5").plugin("coding"));
+```
+
+</Tab>
+</Tabs>
+
+`--coding-sandbox`, or `OsSandbox` in Rust, runs `bash` in bubblewrap as a second layer behind the permission rules. The plugin also loads `AGENTS.md` files and keeps checkpoints so files can be restored after an undo. [Build a coding agent](/docs/guides/coding-agents) covers all of it.
+
+### sandbox
+
+`sandbox` gives each session a private workspace and a `bash` that runs inside [bubblewrap](https://github.com/containers/bubblewrap). The workspace is a directory under the sandbox root, named by a hash of the session's instance ID, and mounted read-write at `/workspace`. The file tools can't reach outside it through `..`, absolute paths or symbolic links. Because all they can change is the session's own workspace, the tools run without review.
+
+<Tabs items={["Python", "Rust"]}>
+<Tab value="Python">
+
+```python
+from borril import Agent, Sandbox
+
+agent = Agent(
+    name="analyst",
+    model="anthropic/claude-sonnet-5-5",
+    plugins=["sandbox"],
+    sandbox=Sandbox(cpu_secs=30, memory_mib=512, quota_mib=500),
+    db="analyst.db",
+)
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+use borril_plugins::{SandboxLimits, SandboxPlugin};
+use std::time::Duration;
+
+let sandbox = SandboxPlugin::new("/var/lib/analyst/sandbox")
+    .limits(SandboxLimits {
+        cpu_time: Some(Duration::from_secs(30)),
+        ..SandboxLimits::default()
+    })
+    .workspace_quota(500 * 1024 * 1024);
+```
+
+</Tab>
+</Tabs>
+
+`bash` runs `bash -lc` with the system directories read-only, a fresh `/tmp`, an empty environment and its own user, PID, IPC, UTS, cgroup and network namespaces. A command stops after 25 seconds by default, and the model sees at most 32 KiB of its output, keeping the start and the end. It is killed when the turn is cancelled.
+
+**Requirements.** The sandbox needs `bwrap` installed and unprivileged user namespaces. If either is missing, `bash` fails with an error that says what to fix. It never runs a command unsandboxed.
+
+**Resource limits.** Each command runs under these limits, set with `ulimit` before it starts:
+
+| Limit | Default | `Sandbox` field | `borrild` flag |
+| --- | --- | --- | --- |
+| CPU time per process | 60 s | `cpu_secs` | `--sandbox-cpu-secs` |
+| Memory per process | 1 GiB | `memory_mib` | `--sandbox-memory-mib` |
+| Processes | 256 | `max_procs` | `--sandbox-max-procs` |
+| Largest file | 100 MiB | `max_file_mib` | `--sandbox-max-file-mib` |
+| Open files per process | 1024 | `max_open_files` | `--sandbox-max-open-files` |
+
+`0` turns a limit off. When a result looks like a limit was hit, it carries a `limits` list, and the model reads the same message. These limits apply to each process separately. For caps on the command as a whole, give the sandbox a delegated cgroup v2 directory with `Sandbox(cgroup=...)`, `--sandbox-cgroup` or `SandboxPlugin::cgroup`. Each command then runs in its own child cgroup, and one that uses too much memory is killed as a whole. The directory must be writable by the daemon's user, hold no processes and enable the `memory` and `pids` controllers. A systemd service with `Delegate=yes` can create one.
+
+**Quota.** A workspace holds at most 1 GiB by default (`quota_mib`, `--sandbox-quota-mib`). `write_file` and `edit_file` refuse a write that would go over. `bash` can't be stopped partway, so a result over the quota says so, and the file tools refuse writes until the model deletes files.
+
+**Expiry and cleanup.** Workspaces are kept between turns and across restarts. One left unused for 7 days (`expire_days`, `--sandbox-expire-days`) is removed: `borrild` sweeps hourly, and a Rust host calls `SandboxPlugin::sweep_expired_workspaces` on its own schedule. A sweep never removes a workspace in use. Deleting a session's data removes its workspace too. With a database file, `borrild` keeps workspaces in `<db>.sandbox`; the production profile needs `--sandbox-root DIR` or `--no-sandbox`.
+
+**Files in and out.** `Sandbox(read_only_paths=[...])` mounts host directories read-only inside the sandbox. `await session.workspace()` returns the workspace directory on the host, to hand the agent files or read what it made.
+
+#### sandbox-net
+
+`sandbox` never has the network. Only the operator who starts the daemon decides whether agents may: `--sandbox-network`, or `Sandbox(network=True)` in Python, also registers `sandbox-net`, the same sandbox with the network on. Each agent then chooses one or the other. Without the flag, an agent that enables `sandbox-net` is rejected with an error naming the flag, and no host plugin may take that name.
+
+```python
+agent = Agent(
+    name="researcher",
+    model="anthropic/claude-sonnet-5-5",
+    plugins=["sandbox-net"],
+    sandbox=Sandbox(network=True),
+)
+```
+
+With the network on, a command can bring in text from anywhere. So `bash` output is marked untrusted, and `bash` is reviewed like any other mutating tool. Both variants share the same workspaces. In Rust, register a second `SandboxPlugin` with `.named("sandbox-net").network(true)`.
+
+### python
+
+`python` runs code in [Monty](https://github.com/pydantic/monty), a Python interpreter written in Rust and linked into the daemon. It needs no installed Python, no bubblewrap and no container, and starts in microseconds. Use it for calculations, data processing and short scripts.
+
+Each call starts fresh, with no filesystem, environment or network. Imports outside a built-in subset of the standard library fail. The subset includes `math`, `statistics`, `decimal`, `json`, `re`, `datetime`, `collections`, `itertools`, `csv` and `random`. Sleeps return at once. The tool takes `code` and returns `{"result": ..., "output": ...}`: the value of the last expression, and everything `print` wrote. An exception or a limit comes back as a tool error with the traceback. The output is trusted, since it depends only on the code and the clock.
+
+| Limit | Default | `borrild` flag | Accepted range |
+| --- | --- | --- | --- |
+| Time per call | 5 s | `--python-timeout-secs` | 100 ms to 10 min |
+| Recursion depth | 200 | `--python-max-recursion` | 1 to 1000 |
+| Code size | 64 KiB | `--python-max-code-bytes` | 1 B to 1 MiB |
+| Output size | 32 KiB | `--python-max-output-bytes` | 1 B to 8 MiB |
+| Calls at once | 4 | `--python-max-concurrency` | 1 to 256 |
+
+<Tabs items={["Python", "Rust"]}>
+<Tab value="Python">
+
+```python
+agent = Agent(
+    name="analyst",
+    model="anthropic/claude-sonnet-5-5",
+    plugins=["python"],
+    daemon_args=["--python-timeout-secs", "2"],
+)
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+use borril_plugins::{PythonLimits, PythonPlugin};
+use std::time::Duration;
+
+let python = PythonPlugin::new().limits(PythonLimits {
+    timeout: Duration::from_secs(2),
+    ..PythonLimits::default()
+});
+```
+
+</Tab>
+</Tabs>
+
+The interpreter runs inside the daemon, so a call's memory has no limit of its own. In a multi-tenant deployment, put the daemon under a memory limit with a cgroup, systemd or a container. Use `sandbox` when code needs files, packages or process limits.
+
+### web
+
+`web` gives the agent `web_fetch`, which reads a page over `http` or `https` as text. HTML becomes markdown with headings, lists and absolute links. Plain text, JSON and XML come back as they are. With the optional `prompt` argument, the paragraphs that match it are kept first when the page is cut.
+
+| Setting | Default | Rust builder |
+| --- | --- | --- |
+| Bytes read from a response | 2 MiB | `max_bytes` |
+| Characters of text returned | 100,000 | `max_chars` |
+| Time per fetch, redirects included | 20 s | `timeout` |
+| Redirects followed | 5 | `max_redirects` |
+
+`borrild` registers it with these defaults. In Rust, change them on `WebPlugin::new()`, for example `WebPlugin::new().timeout(Duration::from_secs(10))`.
+
+**Untrusted output.** Page content is untrusted: the model sees it marked as data, and the judge never sees it.
+
+**Private addresses.** A request to a loopback, private, link-local or otherwise internal address asks a person first, in every permission mode, because a page can steer the model into reaching a service on your network. The address is checked after DNS resolution and again on every redirect, and the connection goes to the address that was checked. Only a developer rule naming the address itself, such as `web_fetch(127.0.0.1)`, skips the question.
+
+**Rules by host.** Rules match the URL's host, so `web_fetch(docs.rs)` allows a site and `web_fetch(evil.example)=deny` blocks one. A deny rule applies to a redirect's host too.
+
+Requests use the same HTTP settings as the model providers, including proxy environment variables.
+
+## Write your own plugin
+
+### In Python
+
+Build a plugin in code with `Plugin(...)`, as at the top of this page. It takes `tools`, `skills`, `pinned_skills`, `instructions` and a one-line `description`. The name is 1 to 64 lowercase letters, digits, `-` or `_`.
+
+To keep a plugin in its own folder, load it with `Plugin.from_path`:
+
+<Files>
+  <Folder name="plugins" defaultOpen>
+    <Folder name="orders" defaultOpen>
+      <File name="plugin.py" />
+      <File name="INSTRUCTIONS.md" />
+      <Folder name="skills" defaultOpen>
+        <Folder name="order-lookup" defaultOpen>
+          <File name="SKILL.md" />
+        </Folder>
+      </Folder>
+    </Folder>
+  </Folder>
+</Files>
+
+```python title="plugins/orders/plugin.py"
+"""Looks up orders in the shop's database."""
+
+from borril import tool
+
+
+@tool
+def order_status(order_id: str) -> dict:
+    """Look up one of the customer's orders.
+
+    Args:
+        order_id: The order number, such as "A-1042".
+    """
+    return {"order_id": order_id, "status": "shipped"}
+```
+
+```python title="app.py"
+from borril import Agent, Plugin
+
+agent = Agent(
+    name="support",
+    model="anthropic/claude-sonnet-5-5",
+    plugins=[Plugin.from_path("./plugins/orders")],
+)
+```
+
+The folder name is the plugin's name, and every file is optional:
+
+- `plugin.py`: every module-level tool becomes a plugin tool, and the module docstring's first paragraph becomes the description. If the module defines a `Plugin` called `plugin`, that object is used as it is and nothing else is read.
+- `INSTRUCTIONS.md`: the plugin's instructions.
+- `skills/`: skill directories, each with a `SKILL.md`.
+
+A path string such as `plugins=["./plugins/orders"]` loads the folder the same way. The plugin remembers its folder: an agent reloads it when it starts, and a client when it reconnects, so edits are registered as a new version.
+
+<Callout type="warn">
+`plugin.py` is imported as ordinary Python and runs with your app's permissions. Load only plugins you trust.
+</Callout>
+
+### In Rust
+
+Implement the `Plugin` trait: give it a name, and add what it provides in `register`. Tools are ordinary `tool_fn` values, so the doc comments on the argument type become the descriptions the model sees.
+
+```rust
+use borril_runtime::prelude::*;
+
+/// Look up one of the customer's orders.
+#[derive(serde::Deserialize, JsonSchema)]
+struct OrderArgs {
+    /// The order number, such as "A-1042".
+    order_id: String,
+}
+
+async fn order_status(args: OrderArgs, _cx: ToolCx) -> Result<serde_json::Value, ToolError> {
+    Ok(json!({ "order_id": args.order_id, "status": "shipped" }))
+}
+
+struct Orders;
+
+impl Plugin for Orders {
+    fn name(&self) -> &str {
+        "orders"
+    }
+
+    fn description(&self) -> &str {
+        "Order lookups."
+    }
+
+    fn register(&self, plugin: &mut PluginRegistrar) {
+        plugin
+            .tool(tool_fn("order_status", order_status))
+            .instructions("Look orders up before you answer questions about them.");
+    }
+}
+
+let runtime = BorrilRuntime::builder()
+    .providers_from_catalog()
+    .plugin(Orders)
+    .agent(AgentDef::new("support").model("anthropic/claude-sonnet-5-5").plugin("orders"))
+    .build()
+    .await?;
+```
+
+`PluginRegistrar` takes more than tools:
+
+- `tool` for typed tools, and `raw_tool` for tools whose JSON schema is known only when the plugin loads.
+- `skill`, `pinned_skill`, `skill_resources` and `file_skills` for skills, including `SKILL.md` directories with reference files.
+- `instructions`, appended to the instructions of every agent that enables the plugin, and `judge_guidance` for the judge.
+- `hooks`, which run only for sessions whose agent enables the plugin, and `command` for slash commands.
+
+Keep a plugin free of per-session state. Everything it registers is shared by all agents that enable it. A tool that needs per-session data derives it on each call from `cx.instance_id`, the way the sandbox names its workspaces. A plugin that keeps data outside the store implements `on_instance_deleted`, which the runtime calls when a session's data is deleted. A running runtime adds a plugin with `BorrilRuntime::register_plugin`. The [Rust plugins reference](/docs/reference/rust/plugins) has every method.
+
+### In WebAssembly
+
+A WebAssembly plugin is one `.wasm` file holding a manifest and tools. It runs in an interpreter inside the daemon with no files, network or WASI, under limits on instructions, memory, time and output. The only things it can reach are a log line and the clock. Because it can't reach anything else, its output is trusted and its tools run without review.
+
+Choose WebAssembly when the plugin is pure computation, such as conversions, parsers or validators, or when it comes from someone you don't fully trust: it can't touch anything but its arguments. Choose a native Python or Rust plugin when tools need your app's database, files, network or state. [WebAssembly plugins](/docs/guides/wasm-plugins) shows how to write, load and limit one.
+
+## MCP servers
+
+`McpServer` connects the daemon to a [Model Context Protocol](https://modelcontextprotocol.io) server and offers the tools you list to the agent, as a plugin:
+
+<Tabs items={["Python", "Rust"]}>
+<Tab value="Python">
+
+```python
+import os
+
+from borril import Agent, McpServer
+
+github = McpServer(
+    "github",
+    url="https://api.githubcopilot.com/mcp/",
+    headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}"},
+    tools={"search_issues": "read", "create_issue": "ask"},
+)
+
+agent = Agent(name="triage", model="anthropic/claude-sonnet-5-5", plugins=[github])
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+use borril_runtime::prelude::*;
+use borril_runtime::{McpClient, McpServerConfig, McpToolPolicy};
+
+let github = McpClient::connect(
+    McpServerConfig::http("github", "https://api.githubcopilot.com/mcp/")
+        .header("Authorization", format!("Bearer {}", std::env::var("GITHUB_TOKEN")?))
+        .allow_tool("search_issues", McpToolPolicy::read_only())
+        .allow_tool("create_issue", McpToolPolicy::default()),
+)
+.await?;
+
+let runtime = BorrilRuntime::builder()
+    .providers_from_catalog()
+    .plugin(github)
+    .agent(AgentDef::new("triage").model("anthropic/claude-sonnet-5-5").plugin("mcp-github"))
+    .build()
+    .await?;
+```
+
+</Tab>
+</Tabs>
+
+Give `url` for a streamable HTTP server, or `command` with `args`, `env` and `cwd` for a stdio server that the daemon starts as a subprocess. A stdio server gets only the environment you pass in `env`. Redirects from an HTTP server are not followed, so its headers never reach another host. In Rust, use `McpServerConfig::stdio(name, program)` with `.arg`, `.env` and `.current_dir`.
+
+**Only listed tools.** The server's tools are offered only when you list them, so a server that adds a tool later can't hand the agent something nobody reviewed. Mark each `"read"` for a tool that only reads and runs without approval, or `"ask"` for one that changes something and asks first. In Rust, these are `McpToolPolicy::read_only()` and `McpToolPolicy::default()`.
+
+**Names.** The tools are named `mcp__NAME__TOOL`, so rules such as `"mcp__github__*=ask"` match them. The plugin is named `mcp-NAME`. `Agent(plugins=[McpServer(...)])` registers and enables it, and other agents enable it by that name.
+
+**Untrusted output.** MCP servers return data written by other people, so their output is untrusted: the model sees it marked as data and the judge never sees it. Pass `trusted=True`, or `.trusted(true)` in Rust, only for a server you control. Every MCP tool counts as sending data off the machine.
+
+**Failures.** A server that goes away is reconnected on the next call. Until it is back, its tools return an error the model reads. Each request times out after 15 seconds unless you set `timeout=` (`request_timeout` in Rust).
+
+### From a config file
+
+A config file can list servers for the daemon to connect at startup, in `[mcp.NAME]` tables. `${VAR}` in `url`, `headers`, `args` and `env` is read from the environment:
+
+```toml title="borril.toml"
+[mcp.github]
+url = "https://api.githubcopilot.com/mcp/"
+headers = { Authorization = "Bearer ${GITHUB_TOKEN}" }
+tools = { search_issues = "read", create_issue = "ask" }
+
+[mcp.files]
+command = "mcp-files"
+args = ["--root", "/srv/data"]
+tools = { read_file = "read" }
+trusted = true
+required = false
+```
+
+Pass the file with `borrild --config borril.toml`, or name it in `BORRIL_CONFIG`. A Rust host passes a loaded `ConfigFile` to `RuntimeBuilder::config_file`. A server that can't be reached stops startup, unless it has `required = false`: then it is skipped with a warning and its plugin has no tools. `[development.mcp.NAME]` and `[production.mcp.NAME]` replace a shared server of the same name in one profile. See [Configuration](/docs/reference/configuration).
+
+## Next steps
+
+<Cards>
+  <Card title="Build a coding agent" href="/docs/guides/coding-agents" />
+  <Card title="WebAssembly plugins" href="/docs/guides/wasm-plugins" />
+  <Card title="Permissions" href="/docs/concepts/permissions" />
+  <Card title="Rust plugins reference" href="/docs/reference/rust/plugins" />
+</Cards>

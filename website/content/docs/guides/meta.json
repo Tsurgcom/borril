@@ -1,26 +1,7 @@
 {
   "title": "Guides",
-  "pages": [
-    "---Build with Borril---",
-    "writing-agents",
-    "tools",
-    "approvals",
-    "streaming",
-    "web-apps",
-    "schedules",
-    "subagents",
-    "skills-and-plugins",
-    "coding-agents",
-    "secrets",
-    "models-and-providers",
-    "testing",
-    "---Run in production---",
-    "deployment",
-    "production",
-    "postgres",
-    "upgrades-and-backups",
-    "data-and-privacy",
-    "observability",
-    "troubleshooting"
-  ]
+  "description": "Build agents and run them in production",
+  "icon": "BookOpen",
+  "root": true,
+  "pages": ["index", "(build)", "(apps)", "(production)"]
 }

@@ -1,0 +1,194 @@
+.flow,
+.branches,
+.frame,
+.architecture,
+.lifecycle {
+  font-size: 1rem;
+  line-height: 1.48;
+  margin-block: 1.8rem;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+  --ink: var(--color-fd-primary);
+  --rule: color-mix(in srgb, var(--ink) 52%, transparent);
+  --dots: radial-gradient(var(--rule) 0.8px, transparent 1px) 0 0 / 4px 4px;
+}
+
+.flow {
+  font-size: 0.875rem;
+}
+
+.flow code,
+.branches code,
+.frame code {
+  font-size: 0.86em;
+  color: var(--ink);
+}
+
+.flow ol,
+.branches ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.branches li {
+  border-top: 2px solid var(--ink);
+  padding-top: 0.7rem;
+}
+
+.flow :where(ul > li) + li {
+  margin-top: 0.4rem;
+}
+
+.lifecycle {
+  max-width: 28rem;
+  margin-inline: auto;
+}
+
+.lifecycle svg {
+  width: 100%;
+  color: var(--ink);
+}
+
+.flow ol > li {
+  position: relative;
+  padding: 0 0 1rem 1.75rem;
+}
+
+.flow ol > li:last-child {
+  padding-bottom: 0;
+}
+
+.flow ol > li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 0.8rem;
+  bottom: -0.8rem;
+  left: 0.35rem;
+  width: 0.32rem;
+  background: var(--dots);
+}
+
+.flow ol > li::before {
+  content: "";
+  position: absolute;
+  top: 0.33rem;
+  left: 0.125rem;
+  width: 0.75rem;
+  height: 0.75rem;
+  border: 2px solid var(--ink);
+  border-radius: 50%;
+  background: var(--color-fd-background);
+  z-index: 1;
+}
+
+.flow ol > li:last-child::before {
+  background: var(--ink);
+}
+
+.flow strong,
+.branches strong,
+.architecture strong,
+.frame strong {
+  display: block;
+  font-size: 1.1em;
+  font-weight: 600;
+  color: var(--color-fd-foreground);
+}
+
+.flow ul {
+  margin: 0.6rem 0 0;
+  padding-left: 1rem;
+  border-left: 1px solid var(--rule);
+}
+
+.branches ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: 1.3rem;
+}
+
+.branches strong {
+  margin-bottom: 0.35rem;
+}
+
+.frame {
+  display: grid;
+  grid-template-columns: 1fr 3fr;
+  font-variant-numeric: tabular-nums;
+}
+
+.frame.packed {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.frame > div {
+  display: grid;
+  gap: 0.35rem;
+  padding: 1rem;
+  border-block: 1px solid var(--rule);
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+}
+.frame > div:first-child {
+  min-width: 7.5rem;
+  border-right: 1px solid var(--rule);
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
+}
+
+.architecture {
+  text-align: center;
+}
+
+.pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.8rem;
+}
+
+.architecture span {
+  display: block;
+  color: var(--color-fd-muted-foreground);
+}
+
+.architecture svg:where(:not(:last-child)) {
+  width: 100%;
+  height: 2.7rem;
+  color: var(--ink);
+}
+
+.core {
+  position: relative;
+  border-block: 1px solid var(--rule);
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+  padding: 1rem 0.5rem;
+}
+
+.core::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--dots);
+  mask-image: linear-gradient(90deg, #000, transparent 25% 75%, #000);
+  opacity: 0.6;
+}
+
+.core strong {
+  font: 400 2rem / 1 var(--font-jersey);
+  color: var(--ink);
+  margin-bottom: 0.4rem;
+}
+
+.architecture svg:last-child {
+  width: 100%;
+  max-height: 5rem;
+  color: var(--ink);
+}
+
+@container (width < 26rem) {
+  .pair {
+    font-size: 0.9rem;
+  }
+  .core::before {
+    opacity: 0.2;
+  }
+}

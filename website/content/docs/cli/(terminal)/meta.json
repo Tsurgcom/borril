@@ -1,0 +1,5 @@
+{
+  "title": "Terminal",
+  "icon": "Monitor",
+  "pages": ["terminal", "attach"]
+}

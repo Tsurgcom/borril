@@ -1,0 +1,13 @@
+{
+  "title": "Run in production",
+  "icon": "Server",
+  "pages": [
+    "production",
+    "deployment",
+    "postgres",
+    "upgrades-and-backups",
+    "data-and-privacy",
+    "observability",
+    "troubleshooting"
+  ]
+}

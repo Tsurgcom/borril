@@ -1,38 +1,22 @@
 ---
 title: Internals
 description: How Borril is built, which crate owns which decision, and the principles that hold the design together.
+sidebarTitle: Overview
 ---
 
-These pages explain how Borril works inside, for engineers who need to reason about its guarantees or change its code. They describe the shipped design and the reason for each decision. For how to use Borril, start at [How Borril works](/docs/concepts/how-borril-works).
+The Rust workspace separates turn decisions, I/O and host integrations. For the application developer’s view, see [How Borril works](/docs/concepts/how-borril-works).
 
 ## The crates
 
-Borril is a Rust workspace. Each crate depends only on crates above it in this graph:
+<Flow>
 
-```text
-  borril-kernel        pure state machine, no I/O
-        |
-        v
-  borril-providers     ModelProvider, SSE adapters, catalog
-        |
-        v
-  borril-runtime       actors, stores, tools, plugins, compaction
-        |
-        +------------> borril-eval      replay and regression gates
-        |
-        v
-  borril-plugins       coding, sandbox, WebAssembly, Python, web
-        |
-        +------------> borrild          daemon: JSON-RPC over stdio
-        |                                or a Unix socket
-        v
-  borril-agent         the coding agent behind `borril agent`
-        |
-        v
-  borril               the CLI; links borrild and borril-agent
+1. **Kernel and providers** `borril-kernel` defines the state machine. `borril-providers` adapts model APIs.
+2. **Runtime** `borril-runtime` drives actors and stores their state. The evaluation harness runs against this layer.
+3. **Plugins and hosts** `borril-plugins` supplies tools to the coding agent and the daemon.
+   - The CLI links `borril-agent` and `borrild`.
+   - The Python SDK reaches `borrild` over length-prefixed JSON-RPC.
 
-  Python SDK  ---- length-prefixed JSON-RPC ---->  borrild
-```
+</Flow>
 
 | Crate | Owns |
 | --- | --- |

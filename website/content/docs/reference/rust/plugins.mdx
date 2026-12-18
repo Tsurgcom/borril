@@ -3,7 +3,7 @@ title: Plugins and evaluation
 description: The built-in plugins in borril-plugins, writing WebAssembly plugins with borril-plugin-guest, and the borril-eval testing API.
 ---
 
-This page covers three crates. `borril-plugins` holds the built-in plugins: coding tools, a sandbox, a Python interpreter, web fetching and a WebAssembly plugin loader. `borril-plugin-guest` writes WebAssembly plugins in Rust. `borril-eval` replays agent runs deterministically and grades them in CI. For guides, see [Skills, plugins and commands](/docs/guides/skills-and-plugins) and [Test agents without a model](/docs/guides/testing).
+This page covers three crates. `borril-plugins` holds the built-in plugins: coding tools, a sandbox, a Python interpreter, web fetching and a WebAssembly plugin loader. `borril-plugin-guest` writes WebAssembly plugins in Rust. `borril-eval` replays agent runs deterministically and grades them in CI. For guides, see [Plugins](/docs/guides/plugins), [WebAssembly plugins](/docs/guides/wasm-plugins) and [Test agents without a model](/docs/guides/testing).
 
 ## borril-plugins
 
@@ -65,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `WebPlugin` | `web` | `web_fetch` |
 | `WasmPlugin` | from its manifest | from its manifest |
 
-For a walkthrough, see [Build a coding agent](/docs/guides/coding-agents) and [Skills and plugins](/docs/guides/skills-and-plugins).
+For a walkthrough, see [Build a coding agent](/docs/guides/coding-agents) and [Plugins](/docs/guides/plugins).
 
 ### CodingPlugin
 

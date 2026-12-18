@@ -1,0 +1,112 @@
+---
+title: CLI quickstart
+sidebarTitle: Quickstart
+description: Try Borril from the terminal without writing code, then run your own agent file with the same command.
+---
+
+The `borril` command runs Borril agents from a terminal. It contains its own runtime, so you need nothing but the binary and an API key. This page tours the three commands you start with: `borril chat`, `borril agent` and `borril run`.
+
+## Before you start
+
+[Install the binaries](/docs/installation#install-the-binaries) and set a key for your model's provider:
+
+```sh
+export ANTHROPIC_API_KEY=sk-ant-...
+```
+
+The CLI uses `anthropic/claude-sonnet-5-5` unless you pass `--model` or set `BORRIL_MODEL`. Run `borril doctor` to confirm the provider shows `ready`.
+
+## Chat with the built-in agent
+
+`borril chat` opens a personal assistant that needs no agent file:
+
+```sh
+borril chat
+```
+
+Type a message and press Enter. Quit, come back tomorrow and run `borril chat` again: the conversation continues where you left it. Each user has one continuous conversation, kept in `~/.local/share/borril/chat.db` (or `$BORRIL_HOME/chat.db` when `BORRIL_HOME` is set, or `$XDG_DATA_HOME/borril/chat.db` when `XDG_DATA_HOME` is set). Type `/clear` to start over.
+
+Pass `-m` to send one message and exit, which is useful in scripts:
+
+```sh
+borril chat -m "Remind me what we planned for the release."
+```
+
+Add `--temp` to keep nothing, `--json` to print the result as one JSON object, or `--model openai/gpt-6-luna` to switch the model. [borril chat](/docs/cli/chat) lists every option.
+
+## Run the coding agent
+
+`borril agent` is a coding agent for the project you run it in: the top of the current git work tree, or the current directory.
+
+```sh
+cd ~/projects/support-desk
+borril agent
+```
+
+By default it reads and searches the project freely and asks before it edits a file or runs a command. Its shell commands run in a bubblewrap sandbox that can write only inside the project. Each user has one conversation per project, so running `borril agent` in the same project later continues it. [The coding agent](/docs/cli/coding-agent) covers permission modes, plan mode and checkpoints.
+
+## Run your own agent from a file
+
+`borril run` runs one turn of an agent defined in a file and streams it. The simplest file is JSON, which needs no Python:
+
+```json title="release-notes.json"
+{
+  "name": "release-notes",
+  "model": "anthropic/claude-sonnet-5-5",
+  "instructions": "Turn the commit messages you are given into short release notes for users. Group them under Added, Changed and Fixed."
+}
+```
+
+Pipe in the message, or pass it with `-m`:
+
+```sh
+git log --oneline v0.2..HEAD | borril run release-notes.json
+```
+
+The first run creates `release-notes.borril.db` beside the file to keep the conversation, and tells you so. Add a `*.borril.db*` line to `.gitignore`. To chat with the same agent instead of running one turn, use `borril repl release-notes.json`.
+
+A JSON agent can also name `purpose`, `skills`, `plugins`, `switchable_models` and `max_steps`. [Agent file](/docs/reference/agent-file) describes every field.
+
+### Python agent files
+
+`borril run` and `borril repl` also load an `Agent` from a Python file. The agent's tools then run in Python, while the terminal stays native. Take `support.py` from the [quickstart](/docs/quickstart):
+
+```sh
+borril run support.py -m "Is order 1043 shipped yet?"
+```
+
+The CLI runs the file with the interpreter from `--python`, `BORRIL_PYTHON`, the active virtual environment or `python3`, in that order, and that interpreter must be able to import `borril`. With a uv project, run `source .venv/bin/activate` first, or pass `--python .venv/bin/python`. Because `support.py` names its own database, `borril run` uses `support.db`.
+
+The CLI acts as your login name, so the turn above goes to your own session. To continue another user's conversation, name them and pass `--write`:
+
+```sh
+borril run support.py --user customer-ana --write -m "Can you change the delivery address?"
+```
+
+Without `--write`, another user's session is read-only. That protects a real customer's conversation from a stray command.
+
+## Inspect what a database holds
+
+`borril agents` reads a database without changing it, even while another process serves it:
+
+```sh
+borril agents list support.py
+```
+
+```text
+AGENT    USER          STATUS      LAST ACTIVE  ENTRIES  COST     WAITING FOR
+support  customer-ana  hibernated  just now     8        $0.0000  -
+support  sam           hibernated  2m ago       4        $0.0000  -
+```
+
+Each row is one user's session: `customer-ana` from the quickstart and the `--write` run, and `sam`, the login name the first `borril run` used. `borril agents history` prints a session's recent exchanges, and `borril agents show` prints its status, usage and any approval it waits for. [borril agents](/docs/cli/agents) explains the columns.
+
+## Exit status
+
+`borril run`, and `borril chat` with a message, exit with `0` when the turn completes and a non-zero status otherwise. Status `3` means the turn is waiting for a person. [Exit status](/docs/cli#exit-status) lists every code.
+
+## Next steps
+
+- [The borril command](/docs/cli): every subcommand, users and where data lives.
+- [Run and repl](/docs/cli/run-and-repl): one-turn options, JSON output and approvals from the command line.
+- [Quickstart](/docs/quickstart): define an agent with tools in Python or Rust.

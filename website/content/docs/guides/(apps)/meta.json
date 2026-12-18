@@ -1,0 +1,5 @@
+{
+  "title": "Build applications",
+  "icon": "AppWindow",
+  "pages": ["streaming", "web-apps", "coding-agents", "testing"]
+}

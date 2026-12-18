@@ -1,6 +1,7 @@
 ---
 title: The borril command
 description: What each borril subcommand does, how it picks the user and the database, and what its exit status means.
+sidebarTitle: Overview
 ---
 
 `borril` is one native binary for working with Borril agents from a terminal. It runs agents defined in Python or JSON files, opens a built-in personal agent and a coding agent, inspects the agents a database holds, and checks your setup. It links the Borril [runtime](/docs/internals/runtime) directly, so it needs no separate daemon.
@@ -70,23 +71,15 @@ The CLI has no numbered sessions. The runtime's `/new` and `/fork` are hidden, a
 
 ## Where data lives
 
-Each kind of agent has a default database. `--db PATH` overrides it on every command that takes it.
+Each kind of agent has a default database. `--db PATH` overrides it on every command that takes it, and `--temp` keeps nothing at all.
 
 | Agent | Default database |
 | --- | --- |
-| `borril chat` | `$BORRIL_HOME/chat.db`, else `$XDG_DATA_HOME/borril/chat.db`, else `~/.local/share/borril/chat.db` |
+| `borril chat` | `chat.db` in the data folder |
 | A file agent (`run`, `repl`) | The database the agent names itself, else `STEM.borril.db` beside the file, or `$BORRIL_HOME/STEM.borril.db` when `BORRIL_HOME` is set |
-| `borril agent` | One database per project under `$BORRIL_HOME/projects`, else `$XDG_DATA_HOME/borril/projects`, else `~/.local/share/borril/projects` |
+| `borril agent` | One database per project, under `projects` in the data folder |
 
-Borril creates these directories private to your user. A SQLite database has a `.lock` file and WAL files beside it.
-
-The first run of a file agent prints where it created the database:
-
-```text
-borril: created support.borril.db to keep the users of support.py; keep it out of git with a `*.borril.db*` line in .gitignore
-```
-
-Set `BORRIL_HOME` to keep all CLI state in one directory, for example on a read-only checkout or in CI. The [configuration page](/docs/cli/configuration) lists every environment variable the CLI reads.
+The data folder is `$BORRIL_HOME`, else `$XDG_DATA_HOME/borril`, else `~/.local/share/borril`. [Where data lives](/docs/cli/configuration#where-data-lives) shows its layout and how to keep a throwaway setup apart from your real one.
 
 ## One owner, many terminals
 

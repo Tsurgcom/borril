@@ -1,0 +1,311 @@
+---
+title: WebAssembly plugins
+description: Write tools in Rust, compile them to one sandboxed .wasm file and load it into any agent.
+---
+
+A WebAssembly plugin is a single `.wasm` file that holds a set of tools and the instructions that go with them. Borril compiles the module once and runs every tool call in a fresh, sandboxed instance. The module cannot open files or reach the network. It can compute, write log lines and read the clock, and nothing else.
+
+Because a call's result depends only on its arguments and the clock, Borril treats these tools as trusted and runs them without asking for approval. Permission rules you write still apply: a deny or ask rule that names one of its tools wins. That makes WebAssembly a good fit for pure computation: unit conversions, parsers, validators, scoring and text statistics.
+
+## Choose WebAssembly or a native plugin
+
+| You need | Use |
+| --- | --- |
+| Pure computation that runs without approval, from Python or Rust, with hard limits on CPU, memory and time | A WebAssembly plugin |
+| Files, network, databases, your app's own state, or async I/O | A [native plugin](/docs/guides/plugins) or [plain tools](/docs/guides/tools) |
+| A tool written in Python | A [native plugin](/docs/guides/plugins) or [plain tools](/docs/guides/tools) |
+
+A WebAssembly plugin keeps no state between calls. Each call starts from a fresh instance, so a value one call computes is gone when the next call starts.
+
+## Write a plugin in Rust
+
+The `borril-plugin-guest` crate turns plain Rust functions into a plugin. Start a library crate and build it as a `cdylib`:
+
+```toml title="Cargo.toml"
+[package]
+name = "text-stats"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+borril-plugin-guest = "0.3"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+```
+
+Each tool is a function that takes one argument struct and returns a `Result`. Export the plugin with `export!`:
+
+```rust title="src/lib.rs"
+use borril_plugin_guest::{Level, PluginDef, log, now_ms};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Count the words, sentences and characters in a text.
+#[derive(Deserialize, JsonSchema)]
+struct StatsArgs {
+    /// The text to measure.
+    text: String,
+}
+
+#[derive(Serialize)]
+struct Stats {
+    words: usize,
+    sentences: usize,
+    characters: usize,
+}
+
+fn text_stats(args: StatsArgs) -> Result<Stats, String> {
+    if args.text.trim().is_empty() {
+        log!(Level::Warn, "text_stats called with an empty text");
+        return Err("the text is empty".into());
+    }
+    let stats = Stats {
+        words: args.text.split_whitespace().count(),
+        sentences: args.text.matches(['.', '!', '?']).count().max(1),
+        characters: args.text.chars().count(),
+    };
+    log!("measured {} words", stats.words);
+    Ok(stats)
+}
+
+/// Estimate how long a text takes to read aloud and when the reading would end.
+#[derive(Deserialize, JsonSchema)]
+struct ReadingTimeArgs {
+    /// The text to be read.
+    text: String,
+    /// Reading speed in words per minute. Defaults to 150.
+    words_per_minute: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct ReadingTime {
+    seconds: u64,
+    ends_at_ms: i64,
+}
+
+fn reading_time(args: ReadingTimeArgs) -> Result<ReadingTime, String> {
+    let wpm = u64::from(args.words_per_minute.unwrap_or(150).max(1));
+    let words = args.text.split_whitespace().count() as u64;
+    let seconds = words * 60 / wpm;
+    Ok(ReadingTime {
+        seconds,
+        ends_at_ms: now_ms() + (seconds as i64) * 1000,
+    })
+}
+
+fn plugin() -> PluginDef {
+    PluginDef::new("text-stats", "0.1.0")
+        .description("Counts words and estimates reading time.")
+        .instructions("Use text_stats when the user asks how long a text is. Never count words yourself.")
+        .tool("text_stats", text_stats)
+        .tool("reading_time", reading_time)
+}
+
+borril_plugin_guest::export!(plugin);
+```
+
+What each part does:
+
+- **Plugin name.** `PluginDef::new("text-stats", ...)` names the plugin. Agents enable it by this name. A name is 1 to 64 lowercase ASCII letters, digits, `-` and `_`.
+- **Descriptions.** The `///` comment on an argument struct is the tool description the model reads. The `///` comment on each field describes that parameter. An `Option` field is optional.
+- **Instructions.** The text in `.instructions(...)` is appended to the instructions of every agent that enables the plugin.
+- **Results.** A tool returns any `Serialize` value. An `Err` becomes a tool error, and the model reads its text. Arguments that don't match the struct fail with `invalid arguments: ...` before your function runs.
+- **Panics.** A panic becomes a tool error that carries the panic message and its source location.
+- **Read-only by default.** Tools added with `.tool(...)` are read-only, so the runtime may run several calls at once. For a tool that must never run in parallel with others, build it with `Tool::new("name", f).mutating()` and add it with `.with_tool(...)`.
+- **Logs and clock.** `log!` writes a line to the host's log, at `Info` unless you pass a `Level`. The model never sees log lines. `now_ms()` returns the host's wall clock in milliseconds since the Unix epoch.
+
+`examples/wasm-plugins/unit-convert` in the Borril repository is another complete plugin, with two tools that convert units.
+
+## Build it
+
+Add the WebAssembly target once, then build in release mode:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --release --target wasm32-unknown-unknown
+```
+
+The module lands in `target/wasm32-unknown-unknown/release/text_stats.wasm`. Cargo names the file after the crate, with `-` replaced by `_`. Borril names the plugin after its manifest, `text-stats`, wherever the file lives.
+
+Build for `wasm32-unknown-unknown`, not a WASI target. A module that imports anything except Borril's two host functions fails to load.
+
+## Load it
+
+<Tabs items={["Python", "Rust"]}>
+<Tab value="Python">
+
+Any path that ends in `.wasm` in `plugins=` loads a WebAssembly plugin under the daemon's default limits:
+
+```python title="editor.py"
+from borril import Agent
+
+agent = Agent(
+    name="editor",
+    model="anthropic/claude-sonnet-5-5",
+    instructions="Help the user edit their writing.",
+    plugins=["./plugins/text_stats.wasm"],
+)
+
+print(agent.ask("How long will this take to read aloud? 'The cat sat. It purred.'"))
+```
+
+To set the limits a call runs under, create a `WasmPlugin`:
+
+```python
+from borril import Agent, WasmPlugin
+
+stats = WasmPlugin("./plugins/text_stats.wasm", fuel=50_000_000, timeout=2, memory_mb=16)
+
+agent = Agent(
+    name="editor",
+    model="anthropic/claude-sonnet-5-5",
+    instructions="Help the user edit their writing.",
+    plugins=[stats],
+)
+```
+
+`WasmPlugin` resolves the path to an absolute path, because the daemon may run in another directory. `timeout` takes seconds or a `timedelta`. A limit you leave out takes the daemon's default. After the agent starts, `stats.name` holds the name from the manifest. `BorrilClient.load_wasm_plugin(...)` loads a module into a client you manage yourself. The [extensions reference](/docs/reference/python/extensions) has the full signatures.
+
+</Tab>
+<Tab value="Rust">
+
+`WasmPlugin` from `borril-plugins` loads the module. Register it like any plugin and enable it by its manifest name:
+
+```rust title="src/main.rs"
+use borril_plugins::{WasmLimits, WasmPlugin};
+use borril_runtime::prelude::*;
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let stats = WasmPlugin::from_file("plugins/text_stats.wasm")?.limits(WasmLimits {
+        fuel: 50_000_000,
+        timeout: Duration::from_secs(2),
+        ..WasmLimits::default()
+    });
+
+    let runtime = BorrilRuntime::builder()
+        .providers_from_catalog()
+        .plugin(stats)
+        .agent(
+            AgentDef::new("editor")
+                .model("anthropic/claude-sonnet-5-5")
+                .instructions("Help the user edit their writing.")
+                .plugin("text-stats"),
+        )
+        .build()
+        .await?;
+    Ok(())
+}
+```
+
+`from_file` compiles the module and runs it once to read the manifest, so it blocks. At startup that is fine. Later, inside async code, call it from `tokio::task::spawn_blocking`. `from_bytes` and `from_bytes_with_limits` load a module you already hold in memory.
+
+`call_blocking` runs one tool outside any agent and returns what the model would see. Use it in unit tests:
+
+```rust
+let reply = stats.call_blocking("text_stats", &serde_json::json!({"text": "Hi there."}));
+assert_eq!(reply.unwrap()["words"], 2);
+```
+
+The [plugins reference](/docs/reference/rust/plugins) has the full API.
+
+</Tab>
+</Tabs>
+
+### Load it into borrild
+
+If you run the [daemon](/docs/reference/borrild) yourself, `--plugin` loads a module at startup. Repeat it for several modules. The `--wasm-*` flags set the default limits for every module the daemon loads:
+
+```sh
+borrild --socket /run/borril/borrild.sock \
+  --plugin /opt/plugins/text_stats.wasm \
+  --wasm-timeout-ms 2000 --wasm-memory-mb 16
+```
+
+A module that fails to load stops the daemon at startup with an error that names the file.
+
+When the agent starts its own daemon, pass the same flags with `daemon_args`, such as `Agent(..., daemon_args=["--wasm-timeout-ms", "2000"])`.
+
+## Limits
+
+Every call runs under five limits. They cover the whole call, including the module's start function if it has one.
+
+| Limit | Default | Accepted range | Python `WasmPlugin` | `borrild` flag |
+| --- | --- | --- | --- | --- |
+| Fuel, roughly one unit per WebAssembly instruction | 10⁹ | 1 to 10¹² | `fuel=` | `--wasm-fuel N` |
+| Linear memory | 64 MiB | 64 KiB to 4 GiB | `memory_mb=` | `--wasm-memory-mb N` |
+| Wall time | 10 s | 1 ms to 10 min | `timeout=` (seconds or `timedelta`) | `--wasm-timeout-ms N` |
+| Result size, in bytes of JSON | 1 MiB | 1 B to 8 MiB | `max_output_bytes=` | `--wasm-max-output-bytes N` |
+| Calls of the plugin running at once, across all agents | 4 | 1 to 256 | `max_concurrency=` | `--wasm-max-concurrency N` |
+
+Further calls wait for a free slot when the concurrency limit is reached. So one plugin never holds more than `max_concurrency × memory` at once, however many agents use it. Between calls it holds only its compiled code.
+
+The daemon checks limits against the accepted range and rejects a module or flag outside it, for example `invalid WASM plugin limits: the timeout must be between 1 ms and 600 s`. Python's `WasmPlugin` raises `ValueError` for a limit that is not positive. Rust hosts set `WasmLimits` directly, and Borril does not check those values, so tests and trusted hosts can raise them past the range.
+
+### When a limit trips
+
+A call that hits a limit stops, and the model receives a tool error. The turn goes on, and the model can retry or answer without the tool. The messages name the plugin and the tool:
+
+| Cause | Tool error the model sees |
+| --- | --- |
+| Fuel used up | `WASM plugin 'text-stats' tool 'text_stats' ran out of fuel after 50000000 units and was stopped; it may loop forever or need more work than its limit allows` |
+| Timeout | `WASM plugin 'text-stats' tool 'text_stats' was stopped after 2s` |
+| Memory | `WASM plugin 'text-stats' tool 'text_stats' exceeded its memory limit of 16777216 bytes` |
+| Result too large | `WASM plugin 'text-stats' tool 'text_stats' returned 2000000 bytes, more than the 1048576 byte limit` |
+| Panic | `WASM plugin 'text-stats' tool 'text_stats' panicked: <message> (at src/lib.rs:21)` |
+| Cancelled turn | `WASM plugin 'text-stats' tool 'text_stats' was cancelled` |
+
+Your own `Err` reaches the model as its text alone, such as `the text is empty`.
+
+Loading runs the module once under the same limits to read its manifest. A module whose start function or initial memory doesn't fit fails to load, instead of failing every call.
+
+## Versions
+
+A loaded plugin never changes. When you load a module again, the daemon compares its SHA-256 and its limits with the version it already holds under the same manifest name:
+
+- **Same module, same limits.** Nothing changes, whatever path you load it from.
+- **Different module, or the same module with other limits.** It becomes the new current version. Agents started afterwards use it. Agents already running, and their sessions, keep the version they started with, so a turn never switches plugin version midway. Borril frees an old version when nothing uses it any more.
+- **A name that belongs to a built-in or host plugin.** Loading fails. A module only replaces an earlier WebAssembly version of itself.
+
+The Python SDK sends the module again every time an agent starts. To ship a fix, rebuild the `.wasm` file and restart the agent. The daemon's reply to `registry.load_wasm_plugin` reports the plugin's `name`, `digest`, `abi_version`, the `limits` in effect and whether the load `changed` anything.
+
+## Logs
+
+`log!` lines become log events in the host, tagged with the plugin and tool. They never reach the model. The host keeps at most 1 KiB of a line, 100 lines per call and 100 lines per second for each plugin. It drops the rest and logs one warning per call that counts the dropped lines.
+
+- **Python.** The SDK passes the daemon's log lines to the `borril.daemon` logger at their own level. Python shows only warnings until you configure logging, so turn on info lines with `logging.basicConfig(level=logging.INFO)`:
+
+  ```text
+  INFO:borril.daemon:borril_plugins::wasm: measured 5 words plugin=text-stats tool=text_stats
+  ```
+
+- **Rust.** The lines are `tracing` events with target `borril_plugins::wasm` and `plugin` and `tool` fields. Your own `tracing` subscriber records them.
+- **borrild.** The daemon writes them to stderr. By default it logs plugin lines at info and above. `--log-level warn,borril_plugins::wasm=debug` also shows debug lines.
+
+## Troubleshooting
+
+These are the load errors you are most likely to see. In Python they arrive as `BorrilRpcError` with the file path in front, and in Rust as a `WasmPluginError`.
+
+| Message | Cause and fix |
+| --- | --- |
+| `invalid WASM plugin: the module imports 'wasi_snapshot_preview1.fd_write', but WASM plugins may import only borril.borril_log(i32, i32, i32) and borril.borril_now_ms() -> i64, and no WASI; build it for wasm32-unknown-unknown` | The module was built for a WASI target, or a dependency pulls in imports. Build with `--target wasm32-unknown-unknown`. |
+| `invalid WASM plugin: the module does not export the function 'borril_call'; is it a Borril plugin? Rust plugins use borril_plugin_guest::export!` | `export!` is missing, or the crate is not a `cdylib`. |
+| `invalid WASM plugin: the module exports no memory named 'memory'` | The file is not a plugin, or it was built without a memory export. |
+| `WASM plugin uses plugin ABI version 3, but this Borril supports versions 1 to 2; rebuild it against a matching borril-plugin-guest` | The plugin was built with a newer `borril-plugin-guest` than the Borril that loads it. Use matching versions. |
+| `invalid WASM plugin manifest: plugin name 'Text Stats' must be 1-64 lowercase letters, digits, '-' or '_'` | Rename the plugin in `PluginDef::new`. Tool names follow the same rule, except that capitals are allowed. |
+| `invalid WASM plugin manifest: tool 'text_stats' is declared twice` | Two tools share a name. |
+| `WASM plugin failed while loading: ran out of fuel after 10 units ...` | The limits are too small for the module to start. Raise `fuel` or `memory`. |
+| `... bytes is more than the 67108864 byte limit for a WASM plugin` | Modules are capped at 64 MiB. Build in release mode, and strip debug information if it is still too large. |
+
+If your plugin's log lines don't show in Python, configure the `logging` module as shown in [Logs](#logs).
+
+## Next steps
+
+- [Plugins](/docs/guides/plugins): native plugins for tools that need files, the network or your app's state.
+- [WebAssembly plugin ABI](/docs/reference/wasm-abi): write a plugin in another language, or check what the host expects.
+- [Define tools](/docs/guides/tools): plain tools registered in your app.
+- [Testing](/docs/guides/testing): run agents offline with a scripted model.

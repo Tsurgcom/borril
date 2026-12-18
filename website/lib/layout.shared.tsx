@@ -1,11 +1,9 @@
 import type { BaseLayoutProps } from "fumadocs-ui/layouts/shared";
 import { appName, githubUrl } from "./shared";
 
-export function Logo() {
+function Logo() {
   return (
-    <span className="flex items-center gap-2 font-semibold tracking-tight">
-      {/* biome-ignore lint/performance/noImgElement: static SVG mark */}
-      <img src="/logo.svg" alt="" width={22} height={22} />
+    <span className="font-display text-4xl leading-none text-fd-foreground">
       {appName}
     </span>
   );

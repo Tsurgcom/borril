@@ -3,23 +3,16 @@ title: Daemon
 description: How borrild frames JSON-RPC, assigns roles to connections, forwards tool calls to the host and lets other terminals attach to a running agent.
 ---
 
-`borrild` is the runtime as a separate process. Python and any other language drive Borril through it, and the `borril` CLI links the same server in-process. This page covers the wire framing, connection roles, how a tool call travels to the host and back, and how attach sockets are secured. For the daemon's options, see [borrild](/docs/reference/borrild). For every method and message, see the [protocol reference](/docs/reference/protocol).
+`borrild` runs Borril in a separate process for Python and other hosts. The CLI embeds the same server. See the [daemon options](/docs/reference/borrild) and [protocol reference](/docs/reference/protocol).
 
 ## The model
 
-```text
-   host process (Python app)                 borrild
-   +----------------------+   stdio or    +-----------------------------+
-   | Agent, tools, hooks  |<------------->| server.rs  (connections,    |
-   +----------------------+  Unix socket  |             roles, methods) |
-                                          | bridge.rs  (host callbacks) |
-   other terminals                        |      |                      |
-   +----------------------+  attach       |      v                      |
-   | borril attach / repl |<------------->| BorrilRuntime --> store     |
-   +----------------------+  socket       +-----------------------------+
-                             (client or
-                              observer)
-```
+<Branches>
+
+- **Host connection** The Python SDK registers agents, tools and hooks over stdio or a Unix socket. The daemon calls back through `bridge.rs`.
+- **Attach connection** A terminal joins as a client or observer through a separate socket. Both connections reach the same runtime and store.
+
+</Branches>
 
 The runtime is written once, in Rust. Rewriting it per language would multiply bugs, so other languages get one protocol and a thin client with no runtime logic. Stdio and owner-only Unix sockets need no ports and no passwords. The host is the only peer that defines agents, and attached clients share its OS user, which socket permissions and the peer's UID prove.
 
@@ -27,11 +20,7 @@ The runtime is written once, in Rust. Rewriting it per language would multiply b
 
 Each message is a JSON-RPC 2.0 object preceded by its length (`borrild/src/wire.rs`):
 
-```text
-  +----------------+---------------------------------------+
-  | length: u32 BE | JSON body (length bytes, UTF-8)       |
-  +----------------+---------------------------------------+
-```
+<WireFrame />
 
 - A frame is at most 16 MiB (`MAX_FRAME_BYTES`). A longer length is rejected before any memory is allocated for the body.
 - A zero length is an error.
@@ -61,19 +50,14 @@ Each listener also has a ceiling. The daemon's main socket and stdio accept a ho
 
 A tool defined in Python runs in the Python process, but the turn that calls it runs in the daemon. `borrild/src/bridge.rs` connects the two.
 
-```text
-  actor (in borrild)          bridge                    host (Python)
-  ------------------          ------                    -------------
-  ExecuteToolBatch
-    HostTool::call  ---->  host.invoke_tool  -------->  run the function
-                           {call_id, instance_id,
-                            turn_id, tool_name,
-                            args, approved,
-                            timeout_ms, ...}
-                     <----  host.tool_heartbeat <-----  progress (optional)
-                     <----  result or error  <--------  return / raise
-  ToolCallFinished
-```
+<Flow>
+
+1. **Actor** The runtime receives `ExecuteToolBatch` and calls `HostTool::call`.
+2. **Bridge** `host.invoke_tool` carries the call, instance and turn IDs, tool name, arguments, approval and timeout.
+3. **Python host** The host runs the function. It can send `host.tool_heartbeat` while it works.
+4. **Actor** The bridge forwards the result or error. The runtime emits `ToolCallFinished`.
+
+</Flow>
 
 The daemon sends a JSON-RPC request to the host peer that registered the tool and waits on a pending-callback entry keyed by a fresh request ID. Two deadlines bound the wait:
 

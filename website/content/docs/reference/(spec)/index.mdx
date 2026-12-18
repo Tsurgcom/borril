@@ -1,0 +1,37 @@
+---
+title: Reference
+description: The daemon, the files that configure Borril, the wire protocol and the release policy.
+sidebarTitle: Overview
+---
+
+These pages list exact flags, keys, formats and messages. They describe what Borril accepts, not how to use it: for that, see the [Guides](/docs/guides). The Python and Rust APIs have their own sections.
+
+## APIs
+
+<Cards>
+  <Card title="Python SDK" href="/docs/reference/python" description="The borril package: agents, sessions, tools, events and the low-level client." />
+  <Card title="WebAssembly plugin ABI" href="/docs/reference/wasm-abi" description="Module exports, host imports, memory layout and the plugin manifest." />
+  <Card title="Rust" href="/docs/reference/rust" description="The crates to depend on, their features and the runtime's embedding API." />
+</Cards>
+
+## Daemon
+
+<Cards>
+  <Card title="borrild" href="/docs/reference/borrild" description="Every flag and subcommand of the daemon, where it listens and its exit codes." />
+  <Card title="Wire protocol" href="/docs/reference/protocol" description="Framing, handshake, methods, notifications and errors, for a client in any language." />
+</Cards>
+
+## Configuration
+
+<Cards>
+  <Card title="Configuration file" href="/docs/reference/configuration" description="Every key of the config file, with its type, range and default in each profile." />
+  <Card title="Environment variables" href="/docs/reference/environment" description="Every variable that borril, borrild, the runtime and the SDK read." />
+  <Card title="Agent file" href="/docs/reference/agent-file" description="The JSON format that defines an agent without any Python." />
+  <Card title="Model catalog" href="/docs/reference/model-catalog" description="The catalog format, and every built-in provider and model." />
+</Cards>
+
+## Releases
+
+<Cards>
+  <Card title="Versioning" href="/docs/reference/versioning" description="What stays stable within 0.3, and how mixed versions work together." />
+</Cards>

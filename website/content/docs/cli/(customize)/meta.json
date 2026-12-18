@@ -1,0 +1,5 @@
+{
+  "title": "Customize",
+  "icon": "SlidersHorizontal",
+  "pages": ["extensions", "configuration"]
+}

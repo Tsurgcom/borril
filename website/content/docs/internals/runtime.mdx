@@ -9,26 +9,13 @@ description: How borril-runtime runs one actor per instance, executes the kernel
 
 An instance is the stored state behind one [session](/docs/concepts/agents-and-sessions). It is named by an `InstanceId`, a template ID (the agent's name) and a key (`support:user-42`). Each instance is a virtual actor: it exists in the store whether or not it is in memory. The runtime loads it when something needs it and unloads it when it goes idle.
 
-```text
-                         BorrilRuntime
-   dispatch / steer /    +----------------------------------------------+
-   resume / cancel  ---> | residents: InstanceId -> actor handle        |
-                         |                                              |
-                         |   +-------------------+   +----------------+ |
-                         |   | actor             |   | actor          | |
-                         |   | support:user-42   |   | support:user-7 | |
-                         |   |  InstanceState    |   |  ...           | |
-                         |   |  command channel  |   +----------------+ |
-                         |   |  lease timer      |                      |
-                         |   +---------+---------+                      |
-                         |             |                                |
-                         |  background sweepers: recovery (1 s),        |
-                         |  schedules (1 s), idle compaction (5 s)      |
-                         +-------------|--------------------------------+
-                                       v
-                                  BorrilStore
-              (instances, frame log, mailbox, schedules, events, ...)
-```
+<Flow>
+
+1. **Route a command** `BorrilRuntime` looks up the actor handle by `InstanceId` for dispatch, steer, resume and cancel.
+2. **Run one actor per loaded instance** Each has its own `InstanceState`, command channel and lease timer. Background sweepers check recovery, schedules and idle compaction.
+3. **Store durable state** Actors share a `BorrilStore` for instances, frames, mailboxes, schedules and events.
+
+</Flow>
 
 Most agents are idle most of the time, so idle cost decides how many one deployment can hold. A hibernated instance costs no memory and no writes. Chats, approvals, long waits and subagents all use one mechanism, suspend, persist and resume, instead of separate engines that could disagree about state.
 
@@ -60,19 +47,13 @@ Each resident instance runs one Tokio task (`borril-runtime/src/actor.rs`). It o
 
 Every input becomes a `KernelEvent`. The actor calls `step`, then runs `drive_effects` over the returned list:
 
-```text
-  event --> step(state, event) --> [effects]
-                                       |
-               +-----------------------+
-               v
-         for each effect:
-           fenced store write ----> Ok: ack event --> step --> more effects
-                               \--> FenceLost   --> step --> AbortOnFenceLost
-           model call ----------> spawn stream; events arrive later
-           tool batch ----------> spawn tools;  events arrive later
-           host event ----------> broadcast to subscribers
-           evict ---------------> release lease, drop the actor
-```
+| Effect from `step` | Runtime action | What follows |
+| --- | --- | --- |
+| Store write | Check the fence and write | Feed the acknowledgement to `step`. A lost fence leads to `AbortOnFenceLost`. |
+| Model call | Spawn a stream | Model events arrive asynchronously. |
+| Tool batch | Spawn tools | Results arrive asynchronously. |
+| Host event | Broadcast to subscribers | Clients receive the event. |
+| Eviction | Release the lease | Drop the actor. |
 
 Store writes are awaited inline and their acknowledgement is fed straight back to `step`, so the kernel never runs ahead of what is durable. Model calls and tool batches run as spawned tasks under the turn's cancellation token, and their results come back on the internal channel. Store errors are retried with backoff. A persistent error fails the turn.
 

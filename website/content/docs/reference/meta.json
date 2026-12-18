@@ -1,13 +1,4 @@
 {
   "title": "Reference",
-  "pages": [
-    "python",
-    "rust",
-    "borrild",
-    "configuration",
-    "environment",
-    "protocol",
-    "model-catalog",
-    "agent-file"
-  ]
+  "pages": ["python", "rust", "(spec)"]
 }

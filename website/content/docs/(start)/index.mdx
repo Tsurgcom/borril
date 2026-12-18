@@ -1,0 +1,37 @@
+---
+title: Introduction
+description: Run durable agents in Python and Rust, connect tools and keep sessions across restarts.
+---
+
+Borril runs AI agents inside your application. You choose the model, instructions and tools. Borril calls the model, runs the tools it requests and saves each step in your database.
+
+[Build your first agent in Python or Rust](/docs/quickstart) or [try the CLI](/docs/cli/quickstart).
+
+## How it fits together
+
+The Python SDK starts a local daemon called `borrild`. Rust applications link the runtime directly. In both cases, your app controls access to tools and user data.
+
+<ArchitectureDiagram />
+
+[Follow a message through the runtime](/docs/concepts/how-borril-works) or [compare Borril with other frameworks](/docs/why/alternatives).
+
+## What survives a restart?
+
+With SQLite or Postgres, a session keeps its history, scheduled work and pending approvals. A tool call needs special care because the tool may have changed something outside your app.
+
+<Branches>
+
+- **Before Borril stores the call** The tool hasn’t run. Borril can repeat the model request.
+- **If the tool was interrupted** Borril reports `RecoveryRequired`. Check the external result before retrying.
+
+</Branches>
+
+See [Durability](/docs/concepts/durability) for the recovery rules and [Approvals](/docs/guides/approvals) for pausing a turn before a tool runs.
+
+## One agent, many sessions
+
+A session key identifies a conversation. Use a user ID for a personal assistant or a task ID for a background job. Idle sessions release their memory until work arrives.
+
+<SessionLifecycleDiagram />
+
+[Manage sessions](/docs/concepts/agents-and-sessions) or [schedule a follow-up](/docs/guides/schedules).

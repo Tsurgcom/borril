@@ -1,129 +1,292 @@
 import { DynamicCodeBlock } from "fumadocs-ui/components/dynamic-codeblock";
+import { Tab, Tabs } from "fumadocs-ui/components/tabs";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { appVersion, githubUrl } from "@/lib/shared";
+import styles from "./home.module.css";
+import {
+  FleetAnimation,
+  SessionComparison,
+  WorkflowAnimation,
+} from "./home-animations";
 
 export const metadata: Metadata = {
   title: { absolute: "Borril: durable agents for your product" },
 };
 
-const quickstart = `import asyncio
-from borril import Agent, tool
+const python = `from borril import Agent
 
+agent = Agent(
+    name="release",
+    model="anthropic/claude-sonnet-5-5",
+    db="release.db",
+)
 
-@tool
-def order_status(order_id: str) -> str:
-    """Look up the shipping status of an order."""
-    return "Shipped on 12 December, arriving Friday."
+if __name__ == "__main__":
+    agent.ask(
+        "Build 728 failed in the API tests.",
+        session="build-728",
+        stream=True,
+    )`;
 
+const rust = `use borril_runtime::prelude::*;
 
-async def main() -> None:
-    async with Agent(
-        name="support",
-        model="anthropic/claude-sonnet-5-5",
-        tools=[order_status],
-        db="support.db",
-    ) as agent:
-        session = agent.session("user-42")
-        reply = await session.run("Where is order 1182?")
-        print(reply.text)
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = BorrilRuntime::builder()
+        .providers_from_catalog()
+        .sqlite_file("release.db")
+        .agent(AgentDef::new("release")
+            .model("anthropic/claude-sonnet-5-5"))
+        .build().await?;
 
+    let session = runtime.session("release", "build-728");
+    let reply = session.run("Build 728 failed in the API tests.").await?;
+    println!("{}", reply.text);
+    runtime.shutdown().await;
+    Ok(())
+}`;
 
-asyncio.run(main())
-`;
-
-const capabilities = [
+const footerLinks = [
   {
-    title: "Turns survive restarts",
-    body: "Borril stores every tool call before it runs and fences each commit with a lease. After a crash or a deploy, a turn waiting on a person resumes where it stopped, and no tool call runs twice.",
+    title: "Start here",
+    links: [
+      ["Installation", "/docs/installation"],
+      ["Quickstart", "/docs/quickstart"],
+      ["Tutorial", "/docs/tutorial"],
+      ["How Borril works", "/docs/concepts/how-borril-works"],
+    ],
   },
   {
-    title: "Idle agents hibernate",
-    body: "Give every user a persistent agent. Agents that are not working drop out of memory and wake on their next message or a scheduled time.",
+    title: "Reference",
+    links: [
+      ["Python SDK", "/docs/reference/python"],
+      ["Rust runtime", "/docs/reference/rust"],
+      ["Command line", "/docs/cli"],
+      ["Model providers", "/docs/concepts/models"],
+    ],
   },
   {
-    title: "People stay in control",
-    body: "Permission modes decide which tools run unasked. A call that needs approval suspends the turn until someone answers, minutes or days later.",
-  },
-  {
-    title: "Typed tools in Python and Rust",
-    body: "Tools are plain functions. Borril builds each schema from Python type hints or Rust JsonSchema structs, and any provider in the model catalog can run the agent.",
+    title: "Project",
+    links: [
+      ["Source code", githubUrl],
+      ["Issues", `${githubUrl}/issues`],
+      ["Releases", `${githubUrl}/releases`],
+      ["Apache 2.0 license", `${githubUrl}/blob/master/LICENSE`],
+    ],
   },
 ];
 
+const heading = `font-display text-[clamp(2.625rem,4vw,3.75rem)] leading-[0.95] text-balance`;
+const row =
+  "grid items-start gap-8 py-16 md:py-28 lg:grid-cols-[4fr_5fr] lg:gap-20";
+const action =
+  "font-medium text-fd-primary underline underline-offset-4 decoration-fd-primary/40 hover:decoration-current";
+
 export default function HomePage() {
   return (
-    <main className="mx-auto w-full max-w-6xl px-6 py-16 md:py-24">
-      <section className="grid items-start gap-12 lg:grid-cols-[1fr_1.1fr]">
-        <div className="flex flex-col gap-6">
-          <p className="font-mono text-xs uppercase tracking-widest text-fd-muted-foreground">
-            Borril <span className="text-fd-primary">{appVersion}</span> ·
-            Python and Rust
-          </p>
-          <h1 className="text-4xl font-semibold leading-tight tracking-tight md:text-5xl">
-            Durable agents you embed in your own product.
+    <div className="text-lg tabular-nums">
+      <section id="top" className={styles.hero}>
+        <div className="mx-auto max-w-6xl px-6">
+          <h1
+            className={`font-display text-[clamp(6rem,11vw,10rem)] leading-[0.8]`}
+          >
+            Borril
           </h1>
-          <p className="max-w-xl text-lg text-fd-muted-foreground">
-            Register agents, tools and models in your code. Borril runs each
-            turn so it survives restarts, keeps idle agents at zero memory and
-            works with any model provider.
+          <p className="mt-6 max-w-2xl text-balance text-2xl leading-snug md:text-[1.7rem]">
+            A runtime for durable AI agents in Python and Rust.
           </p>
-          <div className="flex flex-wrap gap-3">
-            <Link
-              href="/docs"
-              className="rounded-md bg-fd-primary px-4 py-2 text-sm font-medium text-fd-primary-foreground hover:opacity-90"
-            >
-              Get started
-            </Link>
+          <p className="mt-4 max-w-xl text-pretty leading-relaxed">
+            Borril is the infrastructure behind AI agents in production. It
+            gives you the toolkit to deploy capable agents to every one of your
+            users without compromising on quality.
+          </p>
+          <p className="mt-3 max-w-xl text-pretty leading-relaxed">
+            The same runtime can power a conversation, a chain of tasks or a
+            workflow with several agents working in parallel. When a session
+            goes idle, Borril frees its memory and keeps its progress in your
+            database.
+          </p>
+          <div className="mt-7 flex flex-wrap items-center gap-6">
             <Link
               href="/docs/quickstart"
-              className="rounded-md border px-4 py-2 text-sm font-medium hover:bg-fd-accent"
+              className="rounded-sm bg-fd-primary px-4 py-2 font-medium text-fd-primary-foreground hover:opacity-90"
             >
               Quickstart
             </Link>
-            <a
-              href={githubUrl}
-              className="px-2 py-2 text-sm font-medium text-fd-muted-foreground hover:text-fd-foreground"
-            >
-              GitHub
-            </a>
+            <Link href="/docs" className={action}>
+              Documentation
+            </Link>
           </div>
         </div>
-        <div className="min-w-0">
-          <p className="mb-2 font-mono text-xs text-fd-muted-foreground">
-            support.py
-          </p>
-          <DynamicCodeBlock lang="python" code={quickstart} />
-        </div>
       </section>
-
-      <section className="mt-20 grid gap-px overflow-hidden rounded-lg border bg-fd-border sm:grid-cols-2">
-        {capabilities.map((item) => (
-          <div key={item.title} className="bg-fd-background p-6">
-            <h2 className="mb-2 font-medium">
-              <span className="mr-2 font-mono text-fd-primary">/</span>
-              {item.title}
-            </h2>
-            <p className="text-sm leading-relaxed text-fd-muted-foreground">
-              {item.body}
+      <div className="mx-auto w-full max-w-6xl px-6">
+        <section className={row}>
+          <div className="space-y-5">
+            <h2 className={heading}>What does Borril do?</h2>
+            <p className="leading-relaxed">
+              Borril runs AI agents inside your application. It sends messages
+              to the model, calls your tools when the model requests them and
+              feeds the results back until the agent has an answer.
+            </p>
+            <p className="leading-relaxed">
+              A single runtime can do that for many agents at once. Each session
+              has its own history in your database, so a long-running task can
+              pick up where it left off after a deploy.
+            </p>
+            <Link href="/docs/concepts/how-borril-works" className={action}>
+              How Borril works
+            </Link>
+          </div>
+          <FleetAnimation />
+        </section>
+        <section className={`border-t ${row}`}>
+          <div className="space-y-5 leading-relaxed">
+            <h2 className={heading}>One runtime, 100 users</h2>
+            <p>
+              A team of 100 engineers can share one agent runtime. Each engineer
+              has a separate session with its own history.
+            </p>
+            <p>
+              With an always-on sandbox per engineer, all 100 environments take
+              up memory overnight. Borril lets idle sessions hibernate. Their
+              state stays in the database and the runtime releases their memory.
+            </p>
+            <p>
+              Sessions keep conversations separate. A tool that runs untrusted
+              code can still use a sandbox for isolation.
+            </p>
+            <Link href="/docs/concepts/agents-and-sessions" className={action}>
+              How sessions hibernate
+            </Link>
+          </div>
+          <SessionComparison />
+        </section>
+        <section className={`border-t ${row}`}>
+          <div className="space-y-5 leading-relaxed">
+            <h2 className={heading}>For workflows, too</h2>
+            <p>
+              The same agents can run as part of an automated workflow. A build
+              finishing can start a release review, for instance.
+            </p>
+            <p>
+              One agent reviews the code changes, another reads the test results
+              and a third checks dependencies. They work in parallel, then a
+              lead agent combines their findings into a single report.
+            </p>
+            <Link href="/docs/guides/subagents" className={action}>
+              Delegate work to subagents
+            </Link>
+          </div>
+          <WorkflowAnimation />
+        </section>
+        <section className={`border-t ${row}`}>
+          <div className="space-y-5">
+            <h2 className={heading}>Resume a conversation</h2>
+            <p className="leading-relaxed text-fd-muted-foreground">
+              Run this example with your provider key set. Then restart it with
+              the same database and session key, and change the message to
+              “Which tests failed?”
+            </p>
+            <p className="leading-relaxed text-fd-muted-foreground">
+              The agent can answer from the conversation Borril saved in SQLite.
+            </p>
+            <Link className={action} href="/docs/quickstart">
+              Follow the quickstart
+            </Link>
+          </div>
+          <div className="min-w-0">
+            <Tabs items={["Python", "Rust"]}>
+              <Tab value="Python">
+                <DynamicCodeBlock lang="python" code={python} />
+              </Tab>
+              <Tab value="Rust">
+                <DynamicCodeBlock lang="rust" code={rust} />
+              </Tab>
+            </Tabs>
+          </div>
+        </section>
+      </div>
+      <div className={styles.signal} aria-hidden="true" />
+      <div className="mx-auto w-full max-w-6xl px-6">
+        <section className={row}>
+          <h2 className={heading}>What wakes an agent?</h2>
+          <div className="space-y-5 leading-relaxed">
+            <p>
+              A new message resumes the conversation. An{" "}
+              <Link href="/docs/guides/approvals" className={action}>
+                approval
+              </Link>{" "}
+              lets a waiting tool call proceed, even if the process that
+              requested it has stopped.
+            </p>
+            <p>
+              A{" "}
+              <Link href="/docs/guides/schedules" className={action}>
+                scheduled wake
+              </Link>{" "}
+              starts a turn at a time your app or the agent chose. Borril stores
+              the schedule alongside the session, so there’s no need to keep a
+              timer running for each user.
             </p>
           </div>
-        ))}
-      </section>
-
-      <section className="mt-16 flex flex-col gap-2 border-t pt-8 text-sm text-fd-muted-foreground md:flex-row md:justify-between">
-        <p>
-          A pure kernel decides every turn. A thin async runtime does the I/O.
-          Python hosts talk to the{" "}
-          <code className="font-mono text-fd-foreground">borrild</code> daemon.
-        </p>
-        <Link
-          href="/docs/concepts/how-borril-works"
-          className="text-fd-primary hover:underline"
-        >
-          How it works
-        </Link>
-      </section>
-    </main>
+        </section>
+        <section className={`border-t ${row}`}>
+          <div className="space-y-5">
+            <h2 className={heading}>Run it locally</h2>
+            <p className="leading-relaxed text-fd-muted-foreground">
+              Save the Python example as <code>release.py</code>. Use the Borril
+              CLI to check your setup, chat with the agent and inspect its
+              database.
+            </p>
+            <Link href="/docs/cli" className={action}>
+              Explore the CLI
+            </Link>
+          </div>
+          <div className="min-w-0">
+            <DynamicCodeBlock
+              lang="sh"
+              code={`borril doctor
+borril repl release.py
+borril agents list release.py`}
+            />
+          </div>
+        </section>
+      </div>
+      <footer className={styles.footer}>
+        <div className="mx-auto grid max-w-6xl grid-cols-2 gap-x-5 gap-y-10 px-6 md:grid-cols-[1.4fr_1fr_1fr_1fr]">
+          <div>
+            <a
+              href="#top"
+              className={`font-display block w-fit text-6xl leading-none`}
+            >
+              Borril
+            </a>
+            <p className="mt-2 text-base text-fd-muted-foreground">
+              {appVersion}
+            </p>
+          </div>
+          {footerLinks.map(({ title, links }) => (
+            <nav key={title} aria-label={title}>
+              <h2 className={`font-display mb-4 text-3xl leading-none`}>
+                {title}
+              </h2>
+              <ul className="space-y-2 text-base">
+                {links.map(([name, href]) => (
+                  <li key={href}>
+                    <Link
+                      href={href}
+                      className="hover:text-fd-primary hover:underline underline-offset-4"
+                    >
+                      {name}
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            </nav>
+          ))}
+        </div>
+      </footer>
+    </div>
   );
 }

@@ -1,0 +1,43 @@
+---
+title: Guides
+description: Task-by-task instructions for building agents with Borril and running them in production.
+sidebarTitle: Overview
+---
+
+Each guide solves one task, starting from a working agent. Most guides show their code in both Python and Rust. If you haven't built an agent yet, start with the [Quickstart](/docs/quickstart) or the [Tutorial](/docs/tutorial).
+
+## Build agents
+
+<Cards>
+  <Card title="Write agents that work well" href="/docs/guides/writing-agents" description="Purpose, instructions, prompt layers, skills and tools that steer the model." />
+  <Card title="Define tools" href="/docs/guides/tools" description="Typed functions the model calls, and how each call runs, reports progress and fails." />
+  <Card title="Ask a person before acting" href="/docs/guides/approvals" description="Pause a turn for an approval, a question or a plan, and resume it after a restart." />
+  <Card title="Delegate to subagents" href="/docs/guides/subagents" description="Hand a scoped task to another agent and wait for its result." />
+  <Card title="Schedules and proactive wakes" href="/docs/guides/schedules" description="Send messages later, let the agent set reminders and speak up on its own." />
+  <Card title="Skills, commands and hooks" href="/docs/guides/skills" description="Skill folders, slash commands and hooks that review tool calls." />
+  <Card title="Plugins" href="/docs/guides/plugins" description="Built-in plugins, your own plugins and MCP servers." />
+  <Card title="WebAssembly plugins" href="/docs/guides/wasm-plugins" description="Sandboxed tools compiled to WebAssembly." />
+  <Card title="Choose and configure models" href="/docs/guides/models-and-providers" description="Provider keys, local models, fallback, judge and switchable models." />
+  <Card title="Keep credentials out of the model's context" href="/docs/guides/secrets" description="How Borril masks secrets in tool output, and where masking stops." />
+</Cards>
+
+## Build applications
+
+<Cards>
+  <Card title="Stream a turn" href="/docs/guides/streaming" description="Show text, reasoning and tool calls as they happen, and steer or cancel a turn." />
+  <Card title="Serve an agent from a web app" href="/docs/guides/web-apps" description="One durable conversation per user of a web application." />
+  <Card title="Build a coding agent" href="/docs/guides/coding-agents" description="File, search and shell tools on a project, with a sandbox and undo." />
+  <Card title="Test agents without a model" href="/docs/guides/testing" description="Scripted models, assertions on tool calls and outcomes, and replay in CI." />
+</Cards>
+
+## Run in production
+
+<Cards>
+  <Card title="Run Borril in production" href="/docs/guides/production" description="The production profile, limits, spend caps and startup checks." />
+  <Card title="Deploy borrild" href="/docs/guides/deployment" description="The daemon as a system service or a container, reached over a Unix socket." />
+  <Card title="Use Postgres" href="/docs/guides/postgres" description="Store sessions in PostgreSQL instead of a SQLite file." />
+  <Card title="Upgrades and backups" href="/docs/guides/upgrades-and-backups" description="Upgrade Borril and its database, back up first and roll back." />
+  <Card title="Data and privacy" href="/docs/guides/data-and-privacy" description="What Borril stores, and how to export, erase and prune it." />
+  <Card title="Observability" href="/docs/guides/observability" description="Logs, OpenTelemetry spans, and cost per turn and per user." />
+  <Card title="Troubleshooting" href="/docs/guides/troubleshooting" description="Error messages, what causes them and how to fix them." />
+</Cards>

@@ -3,7 +3,7 @@ title: Permissions and safety
 description: How the kernel decides whether a tool call runs, how the judge reviews calls, and how Borril keeps credentials and untrusted text from steering an agent.
 ---
 
-An agent reads text it did not write and calls tools that change the world. This page explains the controls between the two: the permission decision, the judge, the shell classifier and its floor, credential masking, the secret-flow check, sandboxing and the handling of untrusted output. For configuring them, see [Permissions](/docs/concepts/permissions) and [Secrets](/docs/guides/secrets).
+The kernel checks each tool call against the session’s permissions. The runtime handles approval, isolation and output filtering. For configuration, see [Permissions](/docs/concepts/permissions) and [Secrets](/docs/guides/secrets).
 
 ## The model
 
@@ -15,26 +15,21 @@ Prompt injection arrives through files in the user's project, dependency READMEs
 
 Each tool declares a permission: `allow`, `ask_if_mutating` (the default) or `ask`, and whether it is mutating. The session has one of four modes: `ask`, `auto` (the default), `allow_all` or `plan`. `decide` in `borril-kernel/src/permissions.rs` evaluates a call in this order:
 
-```text
-  1. deny rule matches ..................................... Deny
-  2. shell reads a file a read rule denies ................. Deny
-  3. call sends a recorded secret off the machine .......... Ask (every mode)
-  4. plan mode and mutating:
-       tool not plan-safe .................................. PlanRefused
-       else ask rule or read rule asks ..................... Ask, else Run
-  5. already approved by a person .......................... Run
-  6. shell reads a file a read rule asks about ............. Ask
-  7. shell command hits the floor (not allow_all,
-     no developer allow rule) .............................. Ask
-  8. allow rule matches .................................... Run
-     ask rule matches ...................................... Ask
-  9. shell command classified safe ......................... Run
- 10. path outside the tool's root ........................... Ask (Run in allow_all)
- 11. tool needs no approval (allow, or read-only call) ...... Run
- 12. session grant for the tool ............................ Run
- 13. mode: allow_all -> Run;  tool is `ask` -> Ask;
-           auto -> Judge;     ask / plan -> Ask
-```
+| Order | First matching condition | Decision |
+| --- | --- | --- |
+| 1 | Deny rule matches | Deny |
+| 2 | A shell read hits a deny rule | Deny |
+| 3 | A recorded secret would leave the machine | Ask in every mode |
+| 4 | Mutating call in plan mode | `PlanRefused` unless plan-safe. For plan-safe calls, ask if an ask or read rule requires it, otherwise run. |
+| 5 | A person already approved | Run |
+| 6 | A shell read hits an ask rule | Ask |
+| 7 | Shell floor applies without `allow_all` or a developer allow rule | Ask |
+| 8 | An allow or ask rule matches | Run or ask, respectively |
+| 9 | Shell classifier marks the command safe | Run |
+| 10 | Path outside the tool root | Ask, or run in `allow_all` |
+| 11 | Tool requires no approval | Run |
+| 12 | Session grant covers the tool | Run |
+| 13 | Remaining calls | Run in `allow_all`. An `ask` tool always asks next. Otherwise judge in `auto` and ask in `ask` or `plan`. |
 
 Before `decide` runs, a host's `before_tool` hook sees each call in the step, one at a time, before the mode decides any of them. A denial or suspension from the hook wins without the judge being asked, the decision applies to the arguments as the hook left them, and the hook does not run again when the call executes.
 
@@ -58,19 +53,16 @@ A shell command is split at `&&`, `||`, `;`, `|`, `&` and newlines, and every pa
 
 In `auto` mode a call that needs approval goes to a model instead of a person. Asking a person about every risky call trains people to approve without reading. Never asking lets injected text act. The judge reads the call against what the user asked for.
 
-```text
-  kernel: Decision::Judge
-     |  PersistSuspension (judge wait, not shown to the host)
-     v
-  runtime: JudgeToolCall --> judge model (borril-runtime/src/judge.rs)
-     |                          sees: <user_requests>, <tool_call>
-     |                          never: tool output, reasoning
-     v
-  JudgeVerdictReady { approve | deny | escalate }
-     |  stored with the suspension before the call runs
-     v
-  approve -> run    deny -> error result    escalate -> ask a person
-```
+<Flow>
+
+1. **Suspend** For `Decision::Judge`, the kernel emits `PersistSuspension`. The host sees no approval prompt yet.
+2. **Judge** `JudgeToolCall` sends the user requests and proposed call to the judge model. Tool output and reasoning stay out.
+3. **Record** The runtime stores `JudgeVerdictReady` with the suspension before execution.
+   - Approve runs the tool.
+   - Deny returns an error.
+   - Escalate asks a person.
+
+</Flow>
 
 - **What it sees.** The user's requests the host actually sent, and the tool's name, description and arguments, each in a delimited block its instructions call data. Briefs from a parent agent appear in their own `<parent_agent_requests>` block, not as the user's words. It never sees tool output or the model's reasoning, which would expose it to the injection it guards against. It is not told what the conversation read, so every call gets the same scrutiny.
 - **Which model.** The template's utility model unless it names a judge model. The judge's output is capped at 128 tokens. Its tokens count in usage, cost and the turn's spend cap.
@@ -96,20 +88,14 @@ The floor is a set of patterns rather than a model's judgement because injected 
 
 The runtime masks at one choke point, its output hygiene (`OutputHygiene` in `borril-runtime/src/tools.rs`):
 
-```text
-  tool result / error / detail / progress / notice
-                       |
-                       v
-                 OutputHygiene
-     1. replace known values: credentials in the host's
-        environment, values tools recorded from secret files
-     2. mask what the function finds: token shapes, URL
-        passwords, private keys, NAME=value in capitals
-                       |
-         +-------------+-------------+--------------+
-         v             v             v              v
-       model         store        events       attached terminals
-```
+<Flow>
+
+1. **Collect** Tool results, errors, details, progress and notices pass through `OutputHygiene`.
+2. **Replace known values** Mask host environment credentials and values recorded from secret files.
+3. **Detect patterns** Mask tokens, URL passwords, private keys and uppercase `NAME=value` pairs.
+4. **Deliver** The model, store, events and attached terminals receive the filtered output.
+
+</Flow>
 
 Every tool result passes through it before any consumer sees it, so masking covers tools Borril did not write, such as MCP servers and host tools, and no value reaches the database where history is kept. Messages, steers and attachments are masked before they are queued. Source code keeps lowercase names as written, because the model edits it by exact text.
 

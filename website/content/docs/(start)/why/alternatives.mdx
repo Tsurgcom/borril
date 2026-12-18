@@ -1,0 +1,146 @@
+---
+title: Compared to alternatives
+description: How Borril differs from agent frameworks, agent platforms and durable workflow engines, where it is weaker, and when to choose something else.
+---
+
+Compare how agent frameworks, runtimes and workflow engines handle persistence, approvals and recovery. The [sources](#sources) are from December 2026. “Not documented” means the project’s docs didn’t cover that feature.
+
+## At a glance
+
+<FeatureMatrix />
+
+<FeatureMatrix more />
+
+[Read the individual comparisons](#one-page-per-tool).
+
+## Where durability comes from
+
+| Kind | Examples | What you get | Where durability comes from |
+| --- | --- | --- | --- |
+| Agent frameworks | LangGraph, OpenAI Agents SDK, Claude Agent SDK, Pydantic AI, CrewAI, Microsoft Agent Framework, Mastra, Vercel AI SDK | A library for the agent loop, tool calling and orchestration | Optional: a checkpointer, a session store, or a durable engine you add |
+| Durable agent runtimes | eve | An agent loop with sessions, approvals and limits that survive restarts | Built in |
+| Agent platforms | Letta | Stateful agents served by a platform you call over an API | The platform |
+| Durable execution engines | Temporal, Restate, DBOS | Crash-proof execution of any code, agents included | The engine. You write the agent loop as workflows and steps |
+| Borril | | A runtime that runs the agent loop and stores it, for one conversation per user | Built in. Every step is stored before the next one starts |
+
+Borril is closest to an agent framework with durability built in. It doesn't offer a general workflow engine, and it isn't a hosted platform.
+
+## A tool call cut off by a crash
+
+The biggest difference between these tools is what happens to a tool call that was running when the process died. There are two honest answers. Run it again, and the refund may be issued twice. Or never run it again, and someone has to check whether it went through.
+
+| Tool | What its docs say happens |
+| --- | --- |
+| Borril | The call is stored before it runs, so it is never run a second time. The turn ends with `RecoveryRequired`, and your app checks the outcome. |
+| eve | "A call that the step already started doesn't run again. The model reads that the call may have taken effect and decides whether to repeat it." The docs list cases where a call can still run twice. |
+| Temporal | A worker crash during an activity is detected by its Start-To-Close timeout, and the activity is retried under its retry policy. It can run twice, so activities should be idempotent. |
+| Pydantic AI, with a durable engine | "A restarted run replays the completed ones from the journal and retries the one in flight." |
+| DBOS | "Once a step has completed, it will never be re-executed." A step that was running when the process died may run again. |
+| Restate | The journal is replayed, skipping completed steps. A step that hadn't finished runs again. |
+| LangGraph | State is checkpointed at each super-step, and the node is the unit of recovery. A node that hadn't finished runs again from its start. |
+| OpenAI Agents SDK | No durable execution is built in. After a cancellation or timeout during a tool call, the next run "may be missing a tool call and its output". The docs advise checking the payment service before retrying a refund. |
+| Microsoft Agent Framework | A workflow resumes from its last checkpoint, taken at the end of each superstep. What happens to a tool call inside an unfinished superstep isn't documented. |
+| Claude Agent SDK, CrewAI, Mastra, Letta | Not documented. |
+| Vercel AI SDK | Not applicable: the SDK keeps no state of its own. |
+
+eve takes a middle path: it doesn't rerun the call itself, and lets the model decide. Neither main answer is free:
+
+- **Run it again (at least once).** Used by Temporal, DBOS, Restate and Pydantic AI's durable engines. Work finishes without a person. The cost is that every tool must be safe to repeat, or it can act twice.
+- **Never run it again (at most once).** Used by Borril. Nothing repeats silently. The cost is that an interrupted turn needs your app, or a person, to check what happened. Borril has no setting that retries an interrupted tool automatically, even one that is safe to repeat.
+
+A model call cut off by a crash is a different case: Borril repeats it, and you pay for it twice. [Durability](/docs/concepts/durability) lists what survives a crash and what can run twice.
+
+## Waiting for a person
+
+An approval can take a minute or a week. The question is whether a process has to stay alive while it waits.
+
+| Tool | How a run waits for approval |
+| --- | --- |
+| Borril | The turn suspends in the database and its session leaves memory. The answer resumes it in any process that opens the same database. |
+| eve | The turn "parks and holds no compute until the input arrives". The wait survives restarts. |
+| LangGraph | The graph "waits indefinitely until you resume execution", from a checkpoint. On resume, the node restarts from its beginning, so code before the interrupt runs again. |
+| OpenAI Agents SDK | A paused run's state can be saved to a database and restored later, in another process. |
+| Microsoft Agent Framework | Workflow checkpoints include pending requests and responses. |
+| Mastra | A suspended workflow is stored as a snapshot that persists across application restarts. |
+| Pydantic AI | A tool that needs approval ends the run. Your app stores the history and starts a new run from it. Inside a durable engine it depends on the engine. |
+| Vercel AI SDK | The model call returns an approval request. Your app adds the response to the messages and calls again, so your app stores the pending approval. |
+| Claude Agent SDK | Permission prompts and questions are answered inside the running call, which stays open while it waits. |
+| Letta | A tool marked `requires_approval` pauses the agent on the Letta server until the approval arrives. |
+| CrewAI | `@human_feedback` pauses a flow to collect feedback. Asynchronous feedback providers are covered separately. |
+| Temporal | A workflow can wait for a signal, such as an approval. Its progress lives in the event history, not in the worker. |
+| Restate | A handler suspends while it waits for a person's answer. |
+| DBOS | A workflow can wait for a message. Waiting without holding a process needs DBOS's Enterprise Extensions. |
+
+## Safety controls
+
+| Control | Borril | Other tools with a documented equivalent |
+| --- | --- | --- |
+| Allow, ask and deny rules for tool calls | Yes, by tool and argument, with a judge model | eve (policy functions and an `auto()` decision model), Claude Agent SDK (rules and a classifier mode), Microsoft Agent Framework (auto-approval rules in its Harness Agent), LangChain middleware for LangGraph (decisions per tool) |
+| Approval before a tool runs | Yes | eve, LangGraph, OpenAI Agents SDK, Claude Agent SDK, Pydantic AI, Microsoft Agent Framework, Mastra, Letta, Vercel AI SDK |
+| Spend limits | In money, per turn and per user per day | eve (tokens or cost per session), Claude Agent SDK (budget per run), Pydantic AI (tokens, requests and cost per run). Others limit turns, steps or calls |
+| Sandboxed shell and file tools | Yes, with bubblewrap on Linux | eve (Vercel Sandbox microVM or Docker), Claude Agent SDK (Bash tool), Mastra (opt-in bubblewrap or Seatbelt), LangChain middleware (Docker), OpenAI Agents SDK (hosted code interpreter) |
+| Credentials masked in tool output | On by default | LangChain middleware (PII redaction, opt-in for tool results) |
+
+eve is the closest tool to Borril overall: durable sessions, approvals that hold no compute, and safety controls, in TypeScript. The Claude Agent SDK is close on safety controls, but its sessions are files on one machine unless you add a session store adapter, and its approvals wait inside a live call.
+
+## Where Borril is weaker
+
+- **Linux only.** Release binaries exist for Linux on amd64 and arm64, and Borril is tested only on Linux. The sandbox needs bubblewrap.
+- **Python and Rust only.** There is no TypeScript or JavaScript SDK. Other languages have to implement the [wire protocol](/docs/reference/protocol) themselves.
+- **A young project.** 0.3 is the first stable release. Compared with LangGraph or the OpenAI Agents SDK, there are fewer integrations, examples and answers online, and fewer people running Borril in production.
+- **Nothing hosted.** You run `borrild` and its database yourself. No managed option exists.
+- **No workflow language.** Borril runs one agent loop per session, with subagents for delegation. It doesn't model branching business processes the way a LangGraph graph or a Temporal workflow does.
+- **Manual recovery.** An interrupted tool call is never retried, so your app has to handle `RecoveryRequired` (see [above](#a-tool-call-cut-off-by-a-crash)).
+- **No channels or HTTP API.** `borrild` speaks only over stdio or a local Unix socket. Slack, web chat, an HTTP endpoint or an MCP server for your agent are yours to build. eve ships all of these.
+- **Simpler schedules and memory.** Schedules fire once or at a fixed interval, with no cron expressions. Memory belongs to one session, with no memory provider integrations.
+- **No independent benchmarks.** Borril's durability rests on its design and its own test suite. No third party has audited it, and no comparative benchmark of memory use or throughput has been published.
+
+## When to choose something else
+
+| If you need | Consider |
+| --- | --- |
+| macOS or Windows as a production platform | Any of the frameworks above |
+| A TypeScript or JavaScript backend | eve, which is closest to Borril, or Mastra, the Vercel AI SDK, or the OpenAI Agents SDK for TypeScript |
+| Graph-shaped orchestration with branches, cycles and many cooperating agents | LangGraph, CrewAI or Microsoft Agent Framework |
+| Durable business workflows, of which an agent is one step | Temporal, Restate or DBOS |
+| Interrupted steps retried automatically | A durable execution engine, with idempotent steps |
+| A hosted service with no infrastructure to run | A hosted agent platform such as Letta |
+| The largest ecosystem of integrations and examples | LangGraph or the OpenAI Agents SDK |
+
+Borril fits best when your product gives each user a long-lived agent: support assistants, personal agents, coding agents. That works when approvals and side effects matter, you can run a Linux service, and you write your backend in Python or Rust.
+
+## One page per tool
+
+<Cards>
+  <Card title="eve" href="/docs/why/vs/eve" description="A durable agent framework in TypeScript. The closest to Borril." />
+  <Card title="LangGraph" href="/docs/why/vs/langgraph" description="Graphs of nodes with checkpointed state." />
+  <Card title="OpenAI Agents SDK" href="/docs/why/vs/openai-agents-sdk" description="A light library for agents, handoffs and approvals." />
+  <Card title="Claude Agent SDK" href="/docs/why/vs/claude-agent-sdk" description="Claude Code's agent loop, tools and permissions." />
+  <Card title="Pydantic AI" href="/docs/why/vs/pydantic-ai" description="A typed Python framework with pluggable durable engines." />
+  <Card title="CrewAI" href="/docs/why/vs/crewai" description="Crews of agents and event-driven flows." />
+  <Card title="Microsoft Agent Framework" href="/docs/why/vs/microsoft-agent-framework" description="The successor to AutoGen and Semantic Kernel." />
+  <Card title="Mastra" href="/docs/why/vs/mastra" description="A TypeScript framework for agents and workflows." />
+  <Card title="Letta" href="/docs/why/vs/letta" description="A platform for stateful agents." />
+  <Card title="Vercel AI SDK" href="/docs/why/vs/vercel-ai-sdk" description="A TypeScript toolkit for model calls, tools and UI." />
+  <Card title="Temporal" href="/docs/why/vs/temporal" description="Durable execution for any code, agents included." />
+  <Card title="Restate" href="/docs/why/vs/restate" description="A durable runtime for agents and backends." />
+  <Card title="DBOS" href="/docs/why/vs/dbos" description="Durable workflows as a library." />
+</Cards>
+
+## Sources
+
+Read in December 2026.
+
+- LangGraph: [Checkpointers](https://docs.langchain.com/oss/python/langgraph/checkpointers), [Persistence](https://docs.langchain.com/oss/python/langgraph/persistence), [Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts)
+- OpenAI Agents SDK: [Sessions](https://openai.github.io/openai-agents-python/sessions/), [Human in the loop](https://openai.github.io/openai-agents-python/human_in_the_loop/)
+- Claude Agent SDK: [Sessions](https://code.claude.com/docs/en/agent-sdk/sessions), [Permissions](https://code.claude.com/docs/en/agent-sdk/permissions)
+- Pydantic AI: [Durable execution](https://pydantic.dev/docs/ai/integrations/durable_execution/overview/)
+- CrewAI: [Flows](https://docs.crewai.com/en/concepts/flows)
+- Microsoft Agent Framework: [Overview](https://learn.microsoft.com/en-us/agent-framework/overview/), [Checkpoints](https://learn.microsoft.com/en-us/agent-framework/workflows/checkpoints)
+- Mastra: [Suspend and resume](https://mastra.ai/docs/workflows/suspend-and-resume)
+- Letta: [Overview](https://docs.letta.com/overview), [Human in the loop](https://docs.letta.com/guides/agents/human-in-the-loop)
+- eve: [Execution model and durability](https://eve.dev/docs/concepts/execution-model-and-durability), [Human in the loop](https://eve.dev/docs/human-in-the-loop), [Tools](https://eve.dev/docs/tools)
+- Vercel AI SDK: [Tools and tool calling](https://ai-sdk.dev/docs/ai-sdk-core/tools-and-tool-calling)
+- Temporal: [What is durable execution](https://temporal.io/blog/what-is-durable-execution), [Activity execution](https://docs.temporal.io/activity-execution), [Workflow message passing](https://docs.temporal.io/encyclopedia/workflow-message-passing)
+- Restate: [AI agents](https://docs.restate.dev/ai)
+- DBOS: [Workflows](https://docs.dbos.dev/python/tutorials/workflow-tutorial)

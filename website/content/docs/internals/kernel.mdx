@@ -15,21 +15,7 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect>
 
 The runtime drives a loop around it:
 
-```text
-            +------------------------------------------+
-            |               borril-runtime             |
-            |                                          |
- mailbox -->|  KernelEvent                    Effect   |--> store (fenced write)
- provider ->|      |                            ^      |--> model call
- tools  --->|      v                            |      |--> tool batch
- host   --->|  +---------------------------------+     |--> host event
-            |  | borril-kernel::step(state, ev)  |     |--> timer
-            |  +---------------------------------+     |
-            |      ^                                   |
-            |      +---- ack events (persisted, -------+
-            |            finished, failed, ...)        |
-            +------------------------------------------+
-```
+<DecisionSplitDiagram />
 
 Each effect the runtime performs produces another event. A store write yields `ToolCallsPersisted` or `FenceLost`, a model stream yields `ModelCompleted` or `ModelFailed`, a tool yields `ToolCallFinished`. The runtime appends the effects of that event to its queue and keeps going.
 
@@ -74,35 +60,18 @@ Events that don't match the current phase, such as a `ModelCompleted` for an old
 
 ## The turn loop
 
-```text
-  MailboxPop
-      |
-      v
-  Preparing --(over threshold)--> Compacting --+
-      |                                         |
-      v                                         |
-  CallingModel <--------------------------------+
-      |       \--(transient error)--> BackoffWait --> CallingModel
-      |
-      +--(text only)--> CheckingPortGate? --> CommittingTurn --> TurnCommitted
-      |
-      +--(tool calls)--> PersistingToolCalls
-                              |  ToolCallsPersisted
-                              v
-                        ReviewingToolCalls (before_tool hooks)
-                              |  ToolCallsReviewed
-                              v
-                     decide() per call: run / deny / ask / judge
-                        |                         |
-                        v                         v
-                  ExecutingTools          PersistingSuspension
-                        |  ToolCallFinished       |  SuspensionPersisted
-                        v                         v
-                    Preparing             SuspendAndEvict (turn waits)
-                  (next step)                     |  HostResume / JudgeVerdictReady
-                                                  v
-                                            ExecutingTools
-```
+<Flow>
+
+1. **Prepare** `MailboxPop` starts `Preparing`. Above the context threshold, `Compacting` runs first.
+2. **Call the model** `CallingModel` retries transient errors through `BackoffWait`.
+   - Text only passes through the optional `CheckingPortGate`, then `CommittingTurn` and `TurnCommitted`.
+   - Tool requests move to `PersistingToolCalls`.
+3. **Review** `ToolCallsPersisted` starts `ReviewingToolCalls`. After the hooks return `ToolCallsReviewed`, `decide()` selects run, deny, ask or judge.
+   - Allowed calls enter `ExecutingTools`. Denied calls return errors.
+   - A wait enters `PersistingSuspension`. On `SuspensionPersisted`, the runtime handles `SuspendAndEvict`.
+4. **Continue** `HostResume` or `JudgeVerdictReady` resolves a wait. Approved calls run. `ToolCallFinished` leads back to `Preparing` for the next step.
+
+</Flow>
 
 A step is one pass from `CallingModel` back to `Preparing`. The turn ends when the model answers without calling a tool, when it fails, or when it is cancelled.
 

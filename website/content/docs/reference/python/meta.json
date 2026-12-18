@@ -1,5 +1,8 @@
 {
   "title": "Python SDK",
+  "description": "The borril package",
+  "icon": "Braces",
+  "root": true,
   "pages": [
     "index",
     "agent",

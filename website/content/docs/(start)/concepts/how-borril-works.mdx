@@ -1,0 +1,64 @@
+---
+title: How Borril works
+description: The parts of Borril, how they fit together, and what happens between sending a message and getting an answer.
+---
+
+Your app defines the agents and tools. Borril handles model calls, tool execution and storage for each session.
+
+## The parts
+
+<ArchitectureDiagram />
+
+| Part | What it does |
+| --- | --- |
+| Host | Your application. It defines agents and tools, knows who each user is, and decides which session a message goes to. Tools run in the host. |
+| Python SDK | The `borril` package. A thin client, standard library only, that starts or connects to `borrild` and runs your Python tools when the daemon asks. |
+| Daemon | `borrild`, the runtime as its own process. Python and other languages talk to it over stdio or a private Unix socket. |
+| Runtime | `BorrilRuntime`, the Rust engine that runs turns. Rust hosts link it directly; `borrild` wraps it. |
+| Kernel | The part of the runtime that decides every transition in a turn. It does no I/O at all. |
+| Store | Where sessions live: SQLite by default, or Postgres. |
+| Providers | Adapters for model APIs. Models are data in a catalog, named `provider/model`, such as `anthropic/claude-sonnet-5-5`. |
+
+A Python app starts a private `borrild` over stdio by default, so you install the binary and the package and nothing else. Several processes can share one daemon over a socket. See [Deploy borrild](/docs/guides/deployment).
+
+## Decisions are separate from I/O
+
+The kernel is a pure function. It receives an event, such as "the model finished with two tool calls" or "the tool returned", updates the session's state and returns a list of effects: store these calls, run these tools, call the model, end the turn. It never touches the network, the disk or the clock. The runtime carries out the effects and feeds each result back as the next event.
+
+<DecisionSplitDiagram />
+
+Two guarantees follow from this split:
+
+- **Every rule is in one place.** What happens when a stream fails halfway through a tool batch, when a [steer](/docs/concepts/turns#messages-while-a-turn-runs) arrives during compaction or when a limit is reached is decided by one function, and tested without mocks.
+- **A crashed turn can be rebuilt.** The runtime stores the effects that matter before acting on them, so a new process can load the state and continue from the last decision. See [Durability](/docs/concepts/durability).
+
+## The life of a turn
+
+Here is what happens when your app sends `"Where is order A-1001?"` to the session `user-42`:
+
+1. **The message is queued.** The runtime writes it to the session's mailbox in the store. From here on, a crash can't lose it.
+2. **The session loads.** If it was hibernating, the runtime reads it from the store and takes a lease on it, so no other process runs its turns at the same time.
+3. **The turn starts.** The runtime emits `TurnStarted` and builds the request: the agent's layered system prompt, the conversation so far, and the new message.
+4. **The model is called.** The provider streams text back, and the runtime forwards it to you as text deltas.
+5. **The model asks for a tool.** The runtime stores the call, checks it against the agent's [permissions](/docs/concepts/permissions), then asks the host to run `order_status`. In Python, the daemon sends the call to the SDK, which runs your function and returns the result.
+6. **The loop continues.** The runtime appends the result to the conversation and calls the model again. This time the model answers with text and no tool calls.
+7. **The turn commits.** The runtime stores the answer and the turn's usage and cost, and emits the outcome, `TurnFinished` with `Completed`. `session.run` returns.
+8. **The session goes idle.** After 30 seconds with nothing to do, it hibernates and leaves memory. Its next message loads it again.
+
+If a tool needs approval at step 5, the turn suspends instead: its state is stored, the host gets a `Suspended` event, and the turn continues from step 5 when someone answers. See [Turns](/docs/concepts/turns) for every way a turn can go.
+
+## What Borril leaves to you
+
+Borril is a component inside your product, not a product. It has no user accounts, login or HTTP API of its own. Your app already knows who the user is, what they may do and which data is authoritative, so it:
+
+- chooses the session key for each user,
+- registers the agents and tools, and is the only process allowed to,
+- passes facts it owns to the model as [host truth](/docs/concepts/prompts-and-context#host-truth), which the model can read but never change,
+- exposes the agent to users through its own web server, CLI or chat integration.
+
+## Next steps
+
+- [Agents and sessions](/docs/concepts/agents-and-sessions): agent names, keys, hibernation and attaching.
+- [Turns](/docs/concepts/turns): steps, outcomes, steering, cancel and undo.
+- [Durability](/docs/concepts/durability): what survives a crash.
+- [Kernel internals](/docs/internals/kernel): the state machine in detail.

@@ -84,7 +84,7 @@ Only call a real model when the user asks and a key is set.
 
 - Quickstart: https://borril.com/docs/quickstart
 - Tools: https://borril.com/docs/guides/tools · Approvals: https://borril.com/docs/guides/approvals · Streaming: https://borril.com/docs/guides/streaming
-- Web apps: https://borril.com/docs/guides/web-apps · Schedules: https://borril.com/docs/guides/schedules · Skills and plugins: https://borril.com/docs/guides/skills-and-plugins
+- Web apps: https://borril.com/docs/guides/web-apps · Schedules: https://borril.com/docs/guides/schedules · Skills: https://borril.com/docs/guides/skills · Plugins: https://borril.com/docs/guides/plugins
 - Testing: https://borril.com/docs/guides/testing · Writing agents: https://borril.com/docs/guides/writing-agents
 - Production: https://borril.com/docs/guides/production · Deployment: https://borril.com/docs/guides/deployment · Troubleshooting: https://borril.com/docs/guides/troubleshooting
 - Python reference: https://borril.com/docs/reference/python · Rust reference: https://borril.com/docs/reference/rust

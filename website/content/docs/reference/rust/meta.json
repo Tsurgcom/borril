@@ -1,5 +1,8 @@
 {
-  "title": "Rust crates",
+  "title": "Rust",
+  "description": "Embed the runtime",
+  "icon": "Cog",
+  "root": true,
   "pages": [
     "index",
     "runtime",

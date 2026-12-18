@@ -1,0 +1,19 @@
+{
+  "title": "Borril vs",
+  "icon": "GitCompareArrows",
+  "pages": [
+    "eve",
+    "langgraph",
+    "openai-agents-sdk",
+    "claude-agent-sdk",
+    "pydantic-ai",
+    "crewai",
+    "microsoft-agent-framework",
+    "mastra",
+    "letta",
+    "vercel-ai-sdk",
+    "temporal",
+    "restate",
+    "dbos"
+  ]
+}

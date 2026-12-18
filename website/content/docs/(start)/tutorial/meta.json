@@ -1,0 +1,13 @@
+{
+  "title": "Tutorial",
+  "pages": [
+    "first-agent",
+    "tools",
+    "sessions",
+    "approvals",
+    "web",
+    "schedules",
+    "production"
+  ],
+  "icon": "GraduationCap"
+}

@@ -1,0 +1,51 @@
+---
+title: Borril vs Vercel AI SDK
+sidebarTitle: Vercel AI SDK
+description: The Vercel AI SDK is a TypeScript toolkit for model calls, tool loops and chat interfaces. Borril is a durable agent runtime for Python and Rust. Here is how they differ.
+---
+
+The Vercel AI SDK is a TypeScript toolkit for calling models, running tool loops and building chat interfaces, with official packages for many model providers and more from the community. Your app keeps the conversation and sends it back with each call, and for durable agents its docs point to [eve](/docs/why/vs/eve), a framework built on it. Borril is a runtime that keeps every session and turn in a database, for Python and Rust programs.
+
+<FeatureMatrix only={["vercel-ai-sdk"]} />
+
+## State
+
+An AI SDK agent runs inside a call from your app. Your app saves the messages and sends them back with the next call, and an approval works the same way: the call returns the request, and your app adds the answer to the messages. Durable execution isn't part of the SDK. Borril stores every step of a turn, so a turn survives a crash and resumes in any process. See [Durability](/docs/concepts/durability).
+
+## Approvals and limits
+
+The AI SDK can require approval before a tool runs (`toolApproval`), and can stop a loop after a number of steps. Borril adds [permission rules](/docs/concepts/permissions) by tool and argument with a judge model, spend limits in money per turn and per user per day, a sandbox for shell and file tools, and [credential masking](/docs/guides/secrets).
+
+## User interface
+
+The AI SDK includes UI hooks for React and other frameworks that stream a chat into a web page. Borril has no front-end library. It streams [events](/docs/concepts/events) that your server forwards to the browser, as the [web apps guide](/docs/guides/web-apps) shows.
+
+## Platform
+
+The AI SDK runs anywhere JavaScript runs. Borril has Python and Rust SDKs and runs on Linux only.
+
+## What the Vercel AI SDK does that Borril can't yet
+
+- Run in TypeScript, in any JavaScript runtime it supports.
+- Stream a chat into a web page with ready-made UI hooks.
+- Reach models through official packages for many providers and more from the community.
+
+## Which to choose
+
+Choose the Vercel AI SDK when:
+
+- your app is TypeScript, especially a Next.js web app;
+- each request is self-contained, and your app already stores the conversation;
+- you want ready-made chat UI hooks.
+
+Choose Borril when:
+
+- your backend is Python or Rust;
+- agent turns must survive crashes and long waits for approval;
+- you want the runtime to own sessions, permissions and spend limits.
+
+If you want the AI SDK with durable sessions, compare [eve](/docs/why/vs/eve).
+
+## Sources
+
+Read in December 2026: [Agents](https://ai-sdk.dev/docs/agents/overview), [Tools and tool calling](https://ai-sdk.dev/docs/ai-sdk-core/tools-and-tool-calling), [Providers and models](https://ai-sdk.dev/docs/foundations/providers-and-models), [AI SDK UI](https://ai-sdk.dev/docs/ai-sdk-ui/overview).

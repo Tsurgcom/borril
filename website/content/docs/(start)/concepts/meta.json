@@ -1,0 +1,16 @@
+{
+  "title": "Concepts",
+  "pages": [
+    "how-borril-works",
+    "agents-and-sessions",
+    "turns",
+    "durability",
+    "events",
+    "tools",
+    "permissions",
+    "prompts-and-context",
+    "models",
+    "glossary"
+  ],
+  "icon": "Lightbulb"
+}

@@ -1,10 +1,20 @@
 import { RootProvider } from "fumadocs-ui/provider/next";
 import type { Metadata } from "next";
-import { Inter, JetBrains_Mono } from "next/font/google";
+import { Finlandica_Text, Jersey_10, JetBrains_Mono } from "next/font/google";
 import { appName, siteDescription, siteUrl } from "@/lib/shared";
 import "./global.css";
 
-const sans = Inter({ subsets: ["latin"], variable: "--font-inter" });
+const sans = Finlandica_Text({
+  subsets: ["latin"],
+  variable: "--font-finlandica",
+  adjustFontFallback: false,
+  fallback: ["Arial", "sans-serif"],
+});
+const display = Jersey_10({
+  subsets: ["latin"],
+  weight: "400",
+  variable: "--font-jersey",
+});
 const mono = JetBrains_Mono({
   subsets: ["latin"],
   variable: "--font-jetbrains",
@@ -30,7 +40,7 @@ export default function Layout({ children }: LayoutProps<"/">) {
   return (
     <html
       lang="en"
-      className={`${sans.variable} ${mono.variable}`}
+      className={`${sans.variable} ${display.variable} ${mono.variable}`}
       suppressHydrationWarning
     >
       <body className="flex flex-col min-h-screen">

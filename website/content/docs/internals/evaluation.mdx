@@ -3,24 +3,20 @@ title: Evaluation
 description: How Borril gates behaviour with deterministic replay, grades recorded runs with borril-eval, and measures fleet capacity with the scale sweep.
 ---
 
-Borril's behaviour is tested without live models. Scripted provider streams replay the same responses every time, `borril-eval` grades what the runtime did with them, and a regression suite built from those pieces gates every change. A separate example measures what a fleet of agents costs in memory, CPU and disk writes.
+`borril-eval` replays scripted model responses and grades the runtime’s behaviour. A separate [scale sweep](#the-scale-sweep) measures memory, CPU and disk writes.
 
 ## The model
 
 Live models are slow, costly and nondeterministic. A gate built on them either flakes or gets ignored. Because every turn decision lives in the pure [kernel](/docs/internals/kernel), the only nondeterministic input to a turn is the provider stream. Replace that with a script and a run becomes reproducible: the same events go in, the same effects come out, and a regression fails the same way every time.
 
-```text
-   scripted turns  --->  RecordingProvider  --->  BorrilRuntime (real actor,
-   (ProviderEvents)        |   records every        real store, real tools)
-                           |   request it sees            |
-                           v                              v
-                   wire + prefix checks             AgentEvents, history
-                           \                              /
-                            +-----------> RunRecord <----+
-                                             |
-                                             v
-                               grade_record(EvalExpects) --> CaseReport
-```
+<Flow>
+
+1. **Scripted turns** A `RecordingProvider` replays provider events and records every request for wire and prefix checks.
+2. **Runtime** Real actors, tools and storage produce agent events and conversation history.
+3. **RunRecord** The harness combines the captured requests, events and history.
+4. **CaseReport** `grade_record` compares the record with `EvalExpects`.
+
+</Flow>
 
 Live models are used for comparison runs, never as a gate.
 

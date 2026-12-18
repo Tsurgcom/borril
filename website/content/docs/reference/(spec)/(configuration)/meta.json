@@ -1,0 +1,5 @@
+{
+  "title": "Configuration",
+  "icon": "FileCog",
+  "pages": ["configuration", "environment", "agent-file", "model-catalog"]
+}

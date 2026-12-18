@@ -1,0 +1,50 @@
+---
+title: Borril vs Mastra
+sidebarTitle: Mastra
+description: Mastra is a TypeScript framework for agents and workflows, with suspend and resume, tool approval and sandboxes. Here is how it differs from Borril.
+---
+
+Mastra is a TypeScript framework for agents and workflows. It routes to models from many providers, can suspend a workflow and resume it later, and offers tool approval, sandboxes and a managed platform. Borril is a runtime for one durable agent conversation per user, in Python and Rust. For a TypeScript team, Mastra is the closer fit. Borril has no TypeScript SDK.
+
+<FeatureMatrix only={["mastra"]} />
+
+## Durability
+
+Mastra stores a suspended workflow as a snapshot in your configured storage, and with persistent storage it survives application restarts. Its docs don't describe what happens to a tool call that was running during a crash. Borril stores each tool call before it runs and never repeats one after a crash. See [Durability](/docs/concepts/durability).
+
+## Waiting for a person
+
+Both can wait for approval across restarts. Mastra's `requireApproval` and `requireToolApproval` suspend a run, which survives a restart when storage is persistent. A Borril approval suspends the turn in its database, and the session leaves memory until the answer arrives.
+
+## Safety controls
+
+Mastra decides approval with a function per call, and offers a local sandbox with opt-in bubblewrap or Seatbelt isolation, plus remote sandbox providers. Borril's [permission rules](/docs/concepts/permissions) match tools and arguments and can consult a judge model. Its sandbox uses bubblewrap on Linux. Borril also has spend limits in money per turn and per user per day, and [credential masking](/docs/guides/secrets), which we didn't find in Mastra's docs.
+
+## Platform
+
+Mastra runs anywhere Node.js runs: self-hosted on a server, container or platform as a service, or on the managed Mastra platform. Borril runs on Linux only and has no hosted option.
+
+## What Mastra does that Borril can't yet
+
+- Run in TypeScript, and on macOS and Windows.
+- Build workflows and agents in one framework.
+- Sandbox commands with Seatbelt on macOS, or in remote sandbox providers.
+- Deploy to a managed service, the Mastra platform.
+
+## Which to choose
+
+Choose Mastra when:
+
+- your backend is TypeScript;
+- you want workflows and agents in one framework, or a managed platform;
+- you need macOS or Windows.
+
+Choose Borril when:
+
+- your backend is Python or Rust;
+- each user has a long-lived agent, and tool calls must never repeat after a crash;
+- you want spend limits and credential masking built in.
+
+## Sources
+
+Read in December 2026: [Suspend and resume](https://mastra.ai/docs/workflows/suspend-and-resume), [Agent approval](https://mastra.ai/docs/agents/agent-approval), [Sandbox](https://mastra.ai/docs/workspace/sandbox), [Agents](https://mastra.ai/docs/agents/overview), [Deployment](https://mastra.ai/docs/deployment/overview).

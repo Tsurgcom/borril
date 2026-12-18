@@ -1,0 +1,51 @@
+---
+title: Use Borril with AI coding agents
+description: Give Claude Code, Codex and other coding agents the Borril skill and plain-text docs so they write correct Borril code.
+---
+
+Coding agents write better Borril code when they can read Borril's API instead of guessing it. Borril publishes an agent skill and a plain-text copy of these docs for that purpose.
+
+## Install the Borril skill
+
+The Borril skill is a folder in the [Agent Skills](https://agentskills.io) format: a `SKILL.md` file with short instructions, plus reference files for the Python SDK, the Rust runtime, the CLI, deployment and troubleshooting. The agent reads `SKILL.md` when a task involves Borril and opens a reference file only when it needs one.
+
+The skill lives in the Borril repository at [`skills/borril/`](https://github.com/Tsurgcom/borril/tree/master/skills/borril). Copy that folder into your project:
+
+```sh
+git clone --depth 1 https://github.com/Tsurgcom/borril /tmp/borril
+mkdir -p .claude/skills
+cp -r /tmp/borril/skills/borril .claude/skills/
+```
+
+Where the folder goes depends on the tool:
+
+| Tool | Folder |
+| --- | --- |
+| Claude Code | `.claude/skills/borril/` in the project, or `~/.claude/skills/borril/` for all projects |
+| Other tools that read `.agents/skills` | `.agents/skills/borril/` |
+
+Commit the folder so everyone on the project gets the same version. When you upgrade Borril, copy the skill again from the matching release.
+
+The entry file is also served at [`https://borril.com/skills/borril/SKILL.md`](https://borril.com/skills/borril/SKILL.md), so an agent can read it without a local copy.
+
+## Point an agent at the docs
+
+Every docs page has a Markdown version. Add `.md` to the page URL:
+
+```text
+https://borril.com/docs/quickstart.md
+```
+
+The site also serves two files in the [llms.txt](https://llmstxt.org) format:
+
+| URL | Contains |
+| --- | --- |
+| [`/llms.txt`](https://borril.com/llms.txt) | An index of every page with its title, description and URL, grouped by section. Each section links its own full-text file, such as `/docs/guides/llms-full.txt`. |
+| [`/llms-full.txt`](https://borril.com/llms-full.txt) | The full text of every page in one file. |
+
+Give an agent `llms.txt` when it can fetch pages on demand, and `llms-full.txt` when you want to load all of the docs into its context at once. The copy button at the top of each page puts that page's Markdown on your clipboard.
+
+## Next steps
+
+- [Installation](/docs/installation): install the binaries, the Python SDK or the Rust crates.
+- [Quickstart](/docs/quickstart): build a first agent with a tool and a durable session.

@@ -1,6 +1,5 @@
 import {
   DocsBody,
-  DocsDescription,
   DocsPage,
   DocsTitle,
   MarkdownCopyButton,
@@ -19,21 +18,23 @@ export default async function Page(props: PageProps<"/docs/[[...slug]]">) {
   if (!page) notFound();
 
   const { body: MDX, toc } = await page.data.load();
+  const intro = page.slugs.length === 0;
   const markdownUrl = `${page.url}.md`;
 
   return (
-    <DocsPage toc={toc} full={page.data.full}>
-      <DocsTitle>{page.data.title}</DocsTitle>
-      <DocsDescription className="mb-0">
-        {page.data.description}
-      </DocsDescription>
-      <div className="flex flex-row gap-2 items-center border-b pb-6">
-        <MarkdownCopyButton markdownUrl={markdownUrl} />
-        <ViewOptionsPopover
-          markdownUrl={markdownUrl}
-          githubUrl={`https://github.com/${gitConfig.user}/${gitConfig.repo}/blob/${gitConfig.branch}/content/docs/${encodeURI(page.path)}`}
-        />
-      </div>
+    <DocsPage toc={toc} full={page.data.full} breadcrumb={{ enabled: !intro }}>
+      <header className={intro ? "docs-intro" : "border-b pb-5"}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <DocsTitle>{page.data.title}</DocsTitle>
+          <div className="flex items-center gap-2">
+            <MarkdownCopyButton markdownUrl={markdownUrl} />
+            <ViewOptionsPopover
+              markdownUrl={markdownUrl}
+              githubUrl={`https://github.com/${gitConfig.user}/${gitConfig.repo}/blob/${gitConfig.branch}/website/content/docs/${encodeURI(page.path)}`}
+            />
+          </div>
+        </div>
+      </header>
       <DocsBody>
         <MDX
           components={getMDXComponents({

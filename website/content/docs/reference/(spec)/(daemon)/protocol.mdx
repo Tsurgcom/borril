@@ -1,0 +1,896 @@
+---
+title: Wire protocol
+description: The framing, handshake, methods, notifications, host callbacks and error codes that borrild speaks, for writing a client in any language.
+---
+
+`borrild` speaks JSON-RPC 2.0 over a byte stream: its standard input and output under `--stdio`, or a Unix socket. The Python SDK is one client of this protocol, and this page covers what you need to write another in any language. The current protocol version is `0.15`, and the daemon accepts clients from `0.1` to `0.15`. For how the daemon fits into Borril, see [The daemon](/docs/internals/daemon).
+
+Both sides send requests, responses and notifications. Your client calls methods. The daemon calls the host back to run tools, gates and hooks. A session (one durable conversation between an agent and a user) is called an instance on the wire.
+
+## Framing
+
+Each message is one frame: a 4-byte unsigned big-endian length, then that many bytes of UTF-8 JSON. The length counts only the JSON body, not the 4 header bytes. Each frame holds exactly one JSON-RPC object. Batches (JSON arrays) are not supported.
+
+<WireFrame />
+
+- The largest frame is 16 MiB (16,777,216 bytes). A longer length header closes the connection.
+- A zero length is an error and closes the connection.
+- Once the first byte of a header arrives, the rest of the frame must arrive within 30 seconds.
+- A frame whose body is not valid JSON gets an error response with `id: null` and code `-32700`. A message with neither `method` nor `id` gets `-32600`. The connection stays open in both cases.
+- `"jsonrpc": "2.0"` may be left out of incoming messages. `params` defaults to `{}`.
+- When a response the daemon writes would exceed 16 MiB, it sends error `-32003` instead. An oversized notification is replaced by one with the same method that carries only `instance_id`, `turn_id`, `event_seq` and `stream_seq` (where present), `"truncated": true`, `original_bytes` and an `error` text. Fetch the data with `instance.events_since` or `artifact.get`.
+
+This Python program speaks the protocol without the SDK:
+
+```python title="hello.py"
+import json
+import struct
+import subprocess
+
+daemon = subprocess.Popen(
+    ["borrild", "--stdio", "--db", ":memory:", "--no-sandbox"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+)
+
+
+def send(message):
+    body = json.dumps(message).encode()
+    daemon.stdin.write(struct.pack(">I", len(body)) + body)
+    daemon.stdin.flush()
+
+
+def receive():
+    (length,) = struct.unpack(">I", daemon.stdout.read(4))
+    return json.loads(daemon.stdout.read(length))
+
+
+send({"jsonrpc": "2.0", "id": 1, "method": "host.hello",
+      "params": {"protocol_version": "0.15", "host_id": "support-desk"}})
+print(receive()["result"]["role"])
+
+send({"jsonrpc": "2.0", "id": 2, "method": "daemon.health", "params": {}})
+print(receive()["result"]["status"])
+
+daemon.stdin.close()
+daemon.wait()
+```
+
+```text
+host
+ok
+```
+
+## Handshake
+
+The first request on a connection must be `host.hello`. Before it, only `daemon.health` is allowed. Any other method gets `-32004` ("must complete 'host.hello' handshake before calling …").
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "host.hello",
+  "params": {
+    "protocol_version": "0.15",
+    "min_protocol_version": "0.1",
+    "max_protocol_version": "0.15",
+    "host_id": "support-desk",
+    "role": "host",
+    "capabilities": { "ordered_requests": false, "opt_out_notifications": [] }
+  }
+}
+```
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `protocol_version` | string | required | The version you speak, as `MAJOR.MINOR`. |
+| `min_protocol_version` | string | `protocol_version` | The oldest version you accept. |
+| `max_protocol_version` | string | `protocol_version` | The newest version you accept. |
+| `host_id` | string | required | A name for your process. It is echoed in the result. |
+| `role` | string | `"host"` | `host`, `client` or `observer`. See [Roles](#roles). |
+| `observer` | boolean | — | Older form of `role`: `true` means `observer`. `role` wins. |
+| `label` | string | — | A name other clients see for your answers and messages, such as `"left terminal"`. Control characters are removed and it is cut to 64 characters. |
+| `takeover` | boolean | `false` | Replace a live host connection instead of failing with `-32005`. |
+| `capabilities.ordered_requests` | boolean | `false` | Handle your requests one at a time, in the order sent. |
+| `capabilities.opt_out_notifications` | list of strings | `[]` | Notification methods you never want. |
+| `proactive_cursors` | object | `{}` | For a host: per agent name, the last proactive or scheduled notification `cursor` you handled, to replay later ones. |
+| `event_log` | string | — | For a host: the `event_log` from a previous handshake. Cursors are honoured only when it matches. |
+
+### Result
+
+```json
+{
+  "protocol_version": "0.15",
+  "server_protocol_version": "0.15",
+  "min_protocol_version": "0.1",
+  "host_id": "support-desk",
+  "role": "host",
+  "conn_id": 1,
+  "daemon_boot_id": "d43423c4-3a4f-4bfc-89ad-aba80414aa6a",
+  "event_log": "b7515b302317dc4718ad7cf2afba281a",
+  "reaped_orphans": [],
+  "capabilities": {
+    "subscribe": true, "event_seq": true, "host_cancel": true, "ordered_requests": true,
+    "opt_out_notifications": true, "template_upsert": true, "fail_closed_hooks": true,
+    "ownership_routing": true, "stdio": true, "schedules": true, "proactive": true,
+    "subagents": true, "watch": true, "roles": ["host", "client", "observer"]
+  }
+}
+```
+
+| Field | Description |
+| --- | --- |
+| `protocol_version` | The negotiated version. |
+| `server_protocol_version`, `min_protocol_version` | The daemon's range. |
+| `host_id` | Your `host_id`, echoed. |
+| `role` | The role you got. |
+| `conn_id` | This connection's number. |
+| `daemon_boot_id` | Changes every time the daemon starts. |
+| `event_log` | Identifies the database's event log, or `null` if the store couldn't report it. Keep it to send back with `proactive_cursors`. |
+| `reaped_orphans` | Turns a previous daemon left unfinished and this one recovered. |
+| `capabilities` | Features of this daemon. |
+
+A version mismatch fails `host.hello` with `-32002`. See [Versioning](#versioning) for how the version is chosen and what it changes.
+
+## Roles
+
+A connection's role decides which methods it may call. An unknown `role` fails `host.hello` with `-32602`. A method refused by role fails with `-32002` ("method '…' is not permitted on a '…' connection").
+
+- **host**: registers agents, tools, hooks and providers, and runs tool calls. One host connection is live at a time. A second `host.hello` with role `host` fails with `-32005` ("another host connection is already active") unless it passes `takeover: true`.
+- **client**: talks to agents the host registered. It sends, steers and cancels, answers approvals, undoes and redoes, switches the model and permission mode and runs commands. It can't change tools, templates, plugins, hooks or configuration. Needs protocol `0.13` or later.
+- **observer**: reads state, history and events, and changes nothing.
+
+A host can call every method, and a client every observer method. The [attach socket](/docs/reference/borrild#attach-socket) accepts only `client` and `observer`. Asking it for `host` fails with `-32004`.
+
+## Requests and ordering
+
+The daemon handles a connection's requests concurrently, up to 64 at a time, so responses can arrive out of order. Match them by `id`.
+
+- With `capabilities.ordered_requests`, requests run one at a time in the order sent. These still run alongside, because they can wait on a turn: `instance.compact`, `command.invoke`, `instance.switch_model`, `instance.set_reasoning_effort`, `instance.reset_model`, and an `instance.dispatch` with `parse_commands: true` whose text runs a command.
+- Responses to the daemon's [host callbacks](#host-callbacks), and notifications such as `host.tool_heartbeat`, are never held behind your queued requests.
+- `host.hello` is handled before the next frame is read.
+- When 64 requests are in flight, the daemon stops reading the connection, callback responses included, until one finishes. A host whose requests wait on its own callbacks should keep fewer than 64 outstanding.
+
+## Identifiers
+
+- An **instance ID** names one session as `AGENT:KEY`, the agent's name and the session key, such as `support:user-42`. Methods take it as `instance_id`, or as separate `template_id` (the agent's name) and `key`.
+- `event_seq` numbers an instance's durable events. It only grows. Use it with `instance.events_since` and `instance.subscribe` to catch up.
+- `stream_seq` numbers the notifications sent on one connection.
+- `turn_id` names one turn.
+
+## Methods
+
+The table lists all 72 methods with the least role that may call them. "Before hello" marks methods allowed before the handshake.
+
+| Method | Least role | Purpose |
+| --- | --- | --- |
+| [`host.hello`](#hosthello) | observer (before hello) | Open the connection: negotiate the version and take a role. |
+| [`daemon.health`](#daemonhealth) | observer (before hello) | The daemon's status and counters. |
+| [`daemon.stats`](#daemonstats) | observer | The same as `daemon.health`. |
+| [`registry.register_provider`](#registryregister_provider) | host | Register a model provider. |
+| [`registry.register_pricing`](#registryregister_pricing) | host | Set the price of models matching a pattern. |
+| [`registry.register_skill`](#registryregister_skill) | host | Register a skill. |
+| [`registry.register_tool`](#registryregister_tool) | host | Register a tool the host runs. |
+| [`registry.register_mount`](#registryregister_mount) | host | Connect an MCP server as a plugin. |
+| [`registry.register_plugin`](#registryregister_plugin) | host | Group host tools and skills into a plugin. |
+| [`registry.load_wasm_plugin`](#registryload_wasm_plugin) | host | Load a WebAssembly plugin from a file. |
+| [`registry.register_template`](#registryregister_template) | host | Register an agent from a full template. |
+| [`template.upsert`](#templateupsert) | host | Register or replace an agent. |
+| [`registry.register_hooks`](#registryregister_hooks) | host | Choose the hooks the daemon calls this host for. |
+| [`registry.list`](#registrylist) | observer | List what is registered. |
+| [`instance.prewarm`](#instanceprewarm) | client | Load a session into memory. |
+| [`instance.dispatch`](#instancedispatch) | client | Send a message and start a turn. |
+| [`instance.steer`](#instancesteer) | client | Add a message to the running turn. |
+| [`instance.cancel`](#instancecancel) | client | Cancel the running turn. |
+| [`instance.resume`](#instanceresume) | client | Answer the question a suspended turn waits on. |
+| [`instance.watch`](#instancewatch) | observer | Stream a session's `agent.event` notifications. |
+| [`instance.subscribe`](#instancesubscribe) | observer | Stream a session's turn notifications from a sequence number. |
+| [`instance.unsubscribe`](#instanceunsubscribe) | observer | Stop a subscription. |
+| [`instance.fork`](#instancefork) | host | Copy one session into another. |
+| [`instance.events_since`](#instanceevents_since) | observer | Read durable events after a sequence number. |
+| [`instance.inspect`](#instanceinspect) | observer | A session's state. |
+| [`instance.list`](#instancelist) | observer | List sessions. |
+| [`instance.history`](#instancehistory) | observer | Read a session's conversation entries. |
+| [`trace.query`](#tracequery) | observer | Read trace records. |
+| [`metrics.summary`](#metricssummary) | observer | Token, cost and latency totals. |
+| [`artifact.get`](#artifactget) | observer | Read an artifact, in chunks. |
+| [`artifact.list`](#artifactlist) | observer | List a session's artifacts. |
+| [`bus.send`](#bussend) | host | Send a message from one session to another. |
+| [`vault.insert`](#vaultinsert) | host | Store a memory entry. |
+| [`vault.recall`](#vaultrecall) | observer | Search memory entries. |
+| [`vault.record_citation`](#vaultrecord_citation) | host | Count a citation of a memory entry. |
+| [`schedule.create`](#schedulecreate) | host | Schedule a message. |
+| [`schedule.list`](#schedulelist) | observer | List a session's schedules. |
+| [`schedule.cancel`](#schedulecancel) | host | Cancel a schedule. |
+| [`instance.set_timezone`](#instanceset_timezone) | host | Set a session's time zone. |
+| [`instance.set_permission_mode`](#instanceset_permission_mode) | client | Set a session's permission mode. |
+| [`instance.permission_mode`](#instancepermission_mode) | observer | Read a session's permission mode. |
+| [`instance.clear_taint`](#instanceclear_taint) | client | Accepted for compatibility; changes nothing. |
+| [`instance.add_permission_rule`](#instanceadd_permission_rule) | client | Add a permission rule. |
+| [`instance.remove_permission_rule`](#instanceremove_permission_rule) | host | Remove a permission rule. |
+| [`instance.permission_rules`](#instancepermission_rules) | observer | List a session's permission rules. |
+| [`instance.suggest_rule`](#instancesuggest_rule) | client | Suggest a rule that would allow a call. |
+| [`instance.model`](#instancemodel) | observer | Read a session's model and the models it may use. |
+| [`instance.switch_model`](#instanceswitch_model) | client | Switch a session to another model. |
+| [`instance.set_reasoning_effort`](#instanceset_reasoning_effort) | client | Set a session's reasoning effort. |
+| [`instance.reset_model`](#instancereset_model) | client | Return a session to the agent's model. |
+| [`template.set_permission_mode`](#templateset_permission_mode) | host | Set an agent's default permission mode. |
+| [`template.permission_mode`](#templatepermission_mode) | host | Read an agent's default permission mode. |
+| [`instance.delete`](#instancedelete) | host | Delete a session and everything stored for it. |
+| [`instance.delete_key`](#instancedelete_key) | host | Delete every session of one key. |
+| [`user.daily_spend`](#userdaily_spend) | observer | A user's spend in the last 24 hours. |
+| [`user.set_daily_spend_cap`](#userset_daily_spend_cap) | host | Set one user's daily spend cap. |
+| [`instance.export`](#instanceexport) | client | Export a session's stored data. |
+| [`instance.compact`](#instancecompact) | client | Compact a session's context now. |
+| [`command.list`](#commandlist) | observer | List an agent's commands. |
+| [`command.invoke`](#commandinvoke) | client | Run a command. |
+| [`instance.undo`](#instanceundo) | client | Undo the latest turns. |
+| [`instance.redo`](#instanceredo) | client | Redo undone turns. |
+| [`instance.checkpoints`](#instancecheckpoints) | observer | List file checkpoints. |
+| [`instance.restore_files`](#instancerestore_files) | client | Restore files to a checkpoint. |
+| [`instance.edit`](#instanceedit) | client | Replace a past message and run the turn again. |
+| [`proactive.check`](#proactivecheck) | host | Run a proactive check now. |
+| [`sandbox.workspace`](#sandboxworkspace) | host | The sandbox workspace path of a session. |
+| [`subagent.list`](#subagentlist) | observer | List a session's subagents. |
+| [`subagent.resume`](#subagentresume) | host | Send a stopped subagent more work. |
+| [`subagent.answer`](#subagentanswer) | client | Answer a question a subagent waits on. |
+| [`subagent.stop`](#subagentstop) | host | Stop a running subagent. |
+| [`subagent.discard`](#subagentdiscard) | host | Discard a subagent. |
+
+Unless a method says otherwise, parameters with a default are optional, and unknown parameters are ignored. Methods marked "strict" reject unknown parameters with `-32602`.
+
+## Connection and daemon methods
+
+### host.hello
+
+See [Handshake](#handshake).
+
+### daemon.health
+
+No params. `daemon.stats` returns the same.
+
+```json
+{
+  "status": "ok", "profile": "development", "version": "0.3.0", "protocol_version": "0.15",
+  "daemon_boot_id": "d43423c4-…", "pid": 412932, "uptime_ms": 1,
+  "connected_peers": 1, "callback_peer_id": 1, "resident_instances": 0, "active_turns": 0,
+  "active_subagents": 0, "pending_host_callbacks": 0, "reaped_orphans": [], "active_hooks": [],
+  "registered_counts": { "providers": 0, "skills": 0, "tools": 0, "mounts": 0, "templates": 0, "pricing": 123, "hooks": 0 }
+}
+```
+
+`status` is `"ok"`, or `"draining"` while the daemon shuts down.
+
+### daemon.stats
+
+As `daemon.health`.
+
+## Registry
+
+Registry writes from all connections run one at a time. Methods that return `changed` report `false` when the same content was already registered, and change nothing.
+
+### registry.register_provider
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `id` | string | required | The provider ID used in `provider/model`. |
+| `kind` | string | required | `anthropic`, `openai` (or `openai_responses`), `openai_chat`, `gemini`, `deepseek`, `openrouter`, `llama_cpp`, `ollama`, `openai_compat` or `scripted`. |
+| `base_url` | string | the kind's own | The API's base URL. |
+| `api_key` | string | — | The key itself. |
+| `api_key_env` | string | — | A variable in the daemon's environment to read the key from. It must be on the daemon's allow-list (`--allow-api-key-env`), and `base_url`, when given, must be an allowed origin (`--allow-api-key-base-url`). `openai_compat` with `api_key_env` needs `base_url`. |
+| `max_tokens` | number | — | Output tokens to request. |
+| `extra_headers` | list of `[name, value]` | `[]` | Headers on every request. |
+| `extra_body` | object | `{}` | Fields added to every request body. |
+| `pricing` | object | `{}` | Prices by model pattern, each as in `registry.register_pricing`. |
+| `replies` | list | `[]` | For `scripted`: the replies, in order. Each is `{"text": "…"}` or `{"tool_calls": [{"name": "…", "args": {…}}]}`. At least one. |
+
+`anthropic` and `openai` need a key. Result: `{"ok": true, "id": "…", "kind": "…"}`.
+
+### registry.register_pricing
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `model_pattern` | string | required | A model ID, `provider:model`, or a prefix. The longest matching prefix wins. |
+| `pricing` | object | required | `input` and `output` (required), `cache_read`, `cache_write` and `reasoning`, in dollars per million tokens. The long names `input_per_mtok_usd` and so on are also accepted. |
+
+Result: `{"ok": true, "model_pattern": "…"}`.
+
+### registry.register_skill
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `id` | string | required | The skill's name. |
+| `version` | string | required | Its version. |
+| `summary` | string | required | One line the model sees in the skill list. |
+| `body_md` | string | required | The full instructions, in Markdown. |
+| `sha256` | string | — | The hex SHA-256 of `body_md`. A mismatch is an error. |
+| `resources` | object | `{}` | Extra files by relative path, as text. |
+
+Result: `{"ok": true, "id", "sha256", "digest", "changed"}`.
+
+### registry.register_tool
+
+Registers a tool whose calls the daemon sends to this host as [`host.invoke_tool`](#hostinvoke_tool).
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `name` | string | required | The tool's name. |
+| `description` | string | required | What the model reads about it. |
+| `params_schema` | object | `{"type": "object"}` | JSON Schema of the arguments. |
+| `concurrency` | string or object | required | `"read_only_parallel"`, `"exclusive"`, or `{"resource_keyed": "ARG"}` to serialise calls that share the value of argument `ARG`. |
+| `trust` | string | required | `"trusted"` or `"untrusted_external"` for output that comes from outside, such as web pages. |
+| `deferred` | boolean | `false` | Leave it out of the prompt until the model looks it up. |
+| `timeout_ms` | number | `60000` | Time without a heartbeat before the call fails. |
+| `max_wall_ms` | number | `600000`, or `timeout_ms` if larger | A hard ceiling on the call, heartbeats or not. |
+| `permission` | string | `"ask_if_mutating"` | `"allow"`, `"ask_if_mutating"` or `"ask"`. |
+| `approval` | boolean | — | Older form of `permission`, used when `permission` is absent: `true` means `"ask"`, `false` means `"allow"`. Below protocol `0.15`, `false` and `permission: "allow"` both mean `"ask_if_mutating"`. |
+
+Result: `{"ok": true, "name": "…"}`.
+
+### registry.register_mount
+
+Strict. Connects an MCP server and registers it as plugin `ID`.
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `id` | string | required | The server's name. |
+| `transport` | string | required | `"stdio"` or `"http"`. |
+| `command`, `args`, `env`, `cwd` |  | — | For `stdio`: the program, its arguments, its whole environment and its directory. |
+| `url`, `headers` |  | — | For `http`: the endpoint and request headers. |
+| `tools` | object | `{}` | Allowed tools, each `"read"` or `"ask"`. |
+| `trust` | string | required | `"trusted"` or `"untrusted_external"`. |
+| `timeout_secs` | number | — | Seconds per request. |
+
+Result: `{"ok": true, "id", "changed", "tools"}`. `tools` lists the server's tools and is present when `changed` is `true`.
+
+### registry.register_plugin
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `name` | string | required | The plugin's name. |
+| `description` | string | `""` | What it offers. |
+| `tools` | list | `[]` | Names of host tools already registered. |
+| `skills` | list | `[]` | Names of skills already registered. |
+| `pinned_skills` | list | `[]` | Skills always in the prompt. |
+| `instructions` | string | `""` | Text added to the system prompt of agents that enable the plugin. |
+
+Result: `{"ok": true, "name", "changed"}`. The name `sandbox-net` is reserved.
+
+### registry.load_wasm_plugin
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `path` | string | required | The `.wasm` file, as the daemon sees it. |
+| `limits` | object | — | Strict: `fuel`, `memory_bytes`, `timeout_ms`, `max_output_bytes`, `max_concurrent_calls`. Unset ones take the daemon's `--wasm-*` defaults. |
+
+Result: `{"ok": true, "name", "version", "description", "tools", "digest", "abi_version", "limits", "changed"}`.
+
+### template.upsert
+
+Strict. Registers an agent, or replaces it, from a flat description. This is what the Python SDK sends for `Agent`.
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `id` | string | required | The agent's name. |
+| `model` | string | required | `provider/model`. |
+| `instructions` | string | `""` | The system instructions. |
+| `tools` | list | `[]` | Tool names. |
+| `pinned_skills`, `available_skills` | list | `[]` | Skills always in the prompt, and skills the model can load. |
+| `fallback_model` | string | — | Used when the main model fails. |
+| `switchable_models` | list | `[]` | Models a session may be switched to. |
+| `reasoning_effort` | string | — | `none`, `low`, `medium`, `high`, `max` or `adaptive`. |
+| `port_id` | string | `"chat"` | The input port. |
+| `stream_mode` | string | `"LiveText"` | `LiveText`, `BufferedGated` or `LiveWithRollback`. |
+| `output_schema` | object | — | JSON Schema the final answer must match. |
+| `max_steps_per_turn`, `max_turn_model_calls`, `wrap_up_warning_permille`, `wrap_up_steps` | limit | unset | A number, `"unlimited"` or `null` for the runtime's value. |
+| `max_turn_spend_microdollars`, `wrap_up_allowance_microdollars` | limit | unset | Micro-dollars, `"unlimited"` or `null`. |
+| `wrap_up_notice_amounts` | boolean | — | See the limit of the same name. |
+| `max_subagent_depth` | limit | unset | 0 to 8. |
+| `max_context_tokens` | number | — | Caps the context below the model's window. |
+| `idle_evict_ms` | number | — | Unload an idle session after this long. |
+| `version` | string | `"0.1.0"` | The agent's version. |
+| `plugins` | list | `[]` | Plugins to enable. |
+| `time` | object | — | Strict: `scheduling` (default `false`), `timestamps` (default `true`), `timezone`, `turn_budget_ms`, `proactive` (`every_ms`, `instructions` (required), `active_hours` `{"start", "end"}`, `max_per_day`). |
+| `subagents` | list | `[]` | Agents this one may start as subagents. |
+| `manage_subagents` | boolean | `false` | Give the agent tools to manage its subagents. |
+| `permission_mode` | string | — | `allow_all`, `auto`, `ask` or `plan`. |
+| `judge_model` | string | — | The model that reviews calls under `auto`. |
+| `commands` | list | `[]` | Commands: `name`, `description`, `kind` (`ui`, `session`, `prompt`, `skill` or `handler`), and `prompt`, `tool`, `skill`, `args_schema`, `arg_hint` as the kind needs. |
+| `disabled_commands` | list | `[]` | Built-in commands to turn off. |
+| `base_prompt`, `purpose`, `project_instructions`, `environment`, `surface` |  | — | Prompt settings. `purpose` is one line on who the agent serves. |
+
+Result: `{"ok": true, "id", "port_id", "provider", "model"}`.
+
+### registry.register_template
+
+Strict. Registers an agent from the runtime's full template structure: `id`, `version`, `persona`, `model_policy`, `ports` (required) and `pinned_skills`, `available_skills`, `allowed_tools`, `allowed_mounts`, `allowed_subagents`, `max_subagent_depth`, `manage_subagents`, `core_profile_schema`, `budget_policy`, `gate_timeout_ms` (default `30000`), `auto_recall_vault`, `auto_recall_limit` (default `5`), `background_review`, `time`, `plugins`, plus the permission, command and prompt fields of `template.upsert`. Prefer `template.upsert`. Result: `{"ok": true, "id"}`.
+
+### registry.register_hooks
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `hooks` | list | `[]` | Hooks to receive: `before_provider_request`, `before_tool`, `after_tool`, `on_yield`, `before_compact`, `after_compact`. |
+| `timeout_ms` | number | `15000` | Time the host has to answer. |
+| `hook_timeouts_ms` | object | `{}` | Per-hook timeouts. |
+| `on_error` | object | `{}` | Per hook, `"deny"` (fail closed) or `"allow"` when the host fails or times out. |
+
+Result: `{"ok": true, "hooks", "timeout_ms"}`. See [`host.invoke_hook`](#hostinvoke_hook).
+
+### registry.list
+
+Param `include`: a list of sections to return, out of `providers`, `skills`, `tools`, `mounts`, `templates`, `plugins`, `hooks` and `catalog`. Unset, all of them. The result has one key per section.
+
+## Turns
+
+### instance.dispatch
+
+Sends a message to a session and starts a turn, or queues it behind the running one.
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | string | required | `AGENT:KEY`. |
+| `port_id` | string | the agent's port | The input port. |
+| `payload` | any | required | The message, usually a string or `{"message": "…"}`. |
+| `attachments` | list | `[]` | Content parts such as images. |
+| `host_truth` | any | — | Facts from the host, given to the model with the message. |
+| `idempotency_key` | string | — | A repeat with the same key returns the first turn with `deduplicated: true`. |
+| `subscribe_deltas` | boolean | `true` | Also stream text deltas. |
+| `stream_id` | string | — | Added to every notification of this turn, to tell streams apart. |
+| `parse_commands` | boolean | `false` | Treat a leading `/name` as a command. |
+
+Result: `{"turn_id", "queued_position", "deduplicated"}`. A command returns `{"turn_id": null, "command": {…}}` instead. After the response, the turn's [notifications](#turn-notifications) arrive on this connection. A user over their daily spend cap gets `-32007` with `data` `{"key", "spent_microdollars", "cap_microdollars", "resets_in_ms"}`.
+
+### instance.steer
+
+Params `instance_id` and `content` (string). Adds the text to the running turn. Result: `{"action": "queued" | "not_applied", "applied"}`.
+
+### instance.cancel
+
+Params `instance_id` and `scope`: `"turn"` (default) cancels the turn, `"tree"` also cancels its subagents. Result: `{"status": "cancelling" | "idle"}`.
+
+### instance.resume
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | string | required |  |
+| `interaction_id` | string | required | The interaction the turn waits on. |
+| `decision` | object | required | See below. |
+| `subscribe_deltas` | boolean | `true` |  |
+| `stream_id` | string | — |  |
+
+`decision` has a `kind`:
+
+- `{"kind": "approve"}`
+- `{"kind": "approve_plan", "mode": "auto"}`, with an optional permission mode to continue in.
+- `{"kind": "edit", "edited_args": {…}}` to run the call with other arguments.
+- `{"kind": "reject", "reason": "…", "source": "user"}`. `source` defaults to `"user"`.
+- `{"kind": "answer", "answers": [{"question_id": "…", "selected": ["…"], "text": "…"}]}` for a dialog.
+
+Result: `{"ok": true, "turn_id"}`, then the turn's notifications.
+
+### instance.edit
+
+Replaces the message of an earlier turn and runs from there. Params: `instance_id`, `turn_id`, `port_id`, `payload` (all required), `attachments`, `host_truth`, `subscribe_deltas` (default `true`), `stream_id`. Result: `{"turn_id", "undone"}`.
+
+### instance.prewarm
+
+Param `instance_id`. Loads the session into memory. Result: `{"status": "ready"}`.
+
+## Events and state
+
+### instance.watch
+
+Param `instance_id`. Needs protocol `0.13`. Streams every [`agent.event`](#agentevent) of the session to this connection until it closes. Result: `{"watch_id", "instance_id", "latest_seq", "active_turn_id", "suspended_interaction"}`.
+
+### instance.subscribe
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | string | required |  |
+| `after_seq` | number | `0` | Replay durable events after this `event_seq`, then go live. |
+| `turn_id` | string | — | Only this turn. |
+| `subscribe_deltas` | boolean | `true` | Include text deltas. |
+| `until_terminal` | boolean | `false` | End after the turn's outcome. |
+| `stream_id` | string | — | Added to each notification. |
+
+Result: `{"ok": true, "subscription_id", "instance_id", "after_seq", "latest_seq", "active_turn_id"}`.
+
+### instance.unsubscribe
+
+Param `subscription_id`. Result: `{"ok": true, "removed"}`.
+
+### instance.events_since
+
+Params `instance_id`, `after_seq` (default `0`), `limit` (default `100`, at most 1000). Result: `{"events": […], "latest_seq"}`.
+
+### instance.history
+
+Params `instance_id`, `after_seq` (default `0`), `limit` (default `100`, at most 1000). Result: `{"entries": […], "latest_seq"}`. On client and observer connections, the text of user messages is redacted.
+
+### instance.inspect
+
+Param `instance_id`. Result: `{"found", "instance", "active_subagents"}`.
+
+### instance.list
+
+Params `template_id`, `lifecycle`, `resident_only` (default `false`), `limit` (default `100`, at most 1000) and `offset` (default `0`), all optional. Result: `{"instances": […]}`.
+
+### instance.fork
+
+Params `source_instance_id` and `target_instance_id`. Result: `{"ok": true}`.
+
+### instance.export
+
+Params `template_id` and `key`. Result: `{"instance_id", "export"}`, everything stored for the session.
+
+### trace.query
+
+All optional: `instance_id`, `root_turn_id`, `turn_id`, `event_type`, `since_ms`, `until_ms`, `after_id` and `limit` (default `100`). Result: `{"traces": […], "next_after_id"}`.
+
+### metrics.summary
+
+All optional: `instance_id`, `template_id`, `root_turn_id`, `since_ms`, `until_ms`, `group_by`. Result: `{"total_calls", "tokens_in", "tokens_cached", "tokens_cache_write", "tokens_out", "tokens_reasoning", "cache_hit_rate", "avg_latency_ms", "cost_microdollars", "total_cost_usd", "groups"}`. `groups` appears with `group_by`.
+
+### artifact.get
+
+Params `artifact_id`, `byte_offset` (default `0`) and `max_bytes` (default 1 MiB, from 4 bytes to 4 MiB). Result: `{"found", "artifact"}`, where `artifact` has `artifact_id`, `instance_id`, `turn_id`, `bookmark_key`, `content_type`, `byte_len`, `sha256`, `content`, `byte_offset`, `truncated`, `next_offset` and `created_at_ms`. Chunks end on character boundaries.
+
+### artifact.list
+
+Params `instance_id`, `turn_id` and `limit` (default `100`). Result: `{"artifacts": […]}`.
+
+## Memory and messages
+
+### bus.send
+
+Params `from_instance_id`, `target_instance_id`, `port_id` and `payload`. Starts a turn in the target. Result: `{"turn_id"}`.
+
+### vault.insert
+
+Params are one entry: `id`, `namespace`, `category`, `content`, `source_turn_id`, `confidence`, `citation_count`, `last_cited_at_ms` (or `null`) and `created_at_ms`, all required. Result: `{"ok": true, "id"}`.
+
+### vault.recall
+
+Params `instance_id`, `query` and `limit` (default `10`). Result: `{"entries": […]}`.
+
+### vault.record_citation
+
+Param `entry_id`. Result: `{"ok": true}`.
+
+## Schedules and proactive turns
+
+### schedule.create
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id`, `key` | string | required | The session. |
+| `at_ms` | number | — | Fire once at this Unix time in milliseconds. |
+| `delay_ms` | number | — | Fire once after this delay. |
+| `every_ms` | number | — | Fire repeatedly at this interval. |
+| `port_id` | string | — | The input port. |
+| `message` | any | required | The message to send. |
+
+Result: `{"schedule_id", "next_fire_at_ms", "schedule"}`.
+
+### schedule.list
+
+Params `template_id` and `key`. Result: `{"schedules": […]}`.
+
+### schedule.cancel
+
+Params `template_id`, `key` and `schedule_id`. Result: `{"schedule_id", "cancelled"}`.
+
+### proactive.check
+
+Strict. Params `template_id`, `key`, `context` (text for the check) and `force` (default `false`, run even outside active hours or over the daily count). Result: the outcome with `instance_id` added. `outcome` is `skipped` (with `reason`), `declined` (with `usage`, `well_formed`), `acted` (with `turn_id`, `message`, `usage`) or `failed` (with `error`).
+
+### instance.set_timezone
+
+Params `template_id`, `key` and `timezone` (an IANA name, or `null` to clear). Result: `{"ok": true, "timezone"}`.
+
+## Permissions
+
+### instance.set_permission_mode
+
+Params `template_id`, `key` and `mode` (`allow_all`, `auto`, `ask`, `plan`, or `null` for the agent's default). Result: `{"ok": true, "mode"}`.
+
+### instance.permission_mode
+
+Params `template_id` and `key`. Result: `{"mode"}`.
+
+### template.set_permission_mode
+
+Params `template_id`, `mode` and `judge_model`. Result: `{"ok": true, "mode"}`.
+
+### template.permission_mode
+
+Param `template_id`. Result: `{"mode", "judge_model"}`.
+
+### instance.add_permission_rule
+
+Params `template_id`, `key`, `scope` (`conversation` or `developer`) and `rule`, such as `"bash(git status*)=allow"`. A client may only add `conversation` rules. Result: `{"ok": true, "added", "rule"}`.
+
+### instance.remove_permission_rule
+
+The same params. Result: `{"ok": true, "removed"}`.
+
+### instance.permission_rules
+
+Params `template_id` and `key`. Result: `{"rules": […]}`.
+
+### instance.suggest_rule
+
+Params `template_id`, `key`, `tool_name` and `args`. Result: `{"rule"}`, a rule that would allow such calls, or `null`.
+
+### instance.clear_taint
+
+Params `template_id` and `key`. Kept for older clients. Result: `{"ok": true}`.
+
+## Models
+
+### instance.model
+
+Params `template_id` and `key`. Result: `{"current", "definition", "overridden", "allowed"}`, where models are `{"provider", "model"}`.
+
+### instance.switch_model
+
+Strict. Params `template_id`, `key`, `model` (`provider/model`), `effort` and `confirm`. When the context is large (see `switch_confirm_context_tokens`), the call fails with `-32008` and `data` `{"dialog", "confirm_option"}`. Show the dialog, then call again with `confirm: {"dialog_id", "option"}`. Result: `{"previous", "current", "overridden", "compacts_before_next_turn"}`, plus `context`, `cold_prefix_tokens` and `cold_prefix_cost_microdollars` when known.
+
+### instance.set_reasoning_effort
+
+Strict. Params `template_id`, `key` and `effort`. Result as `instance.switch_model`.
+
+### instance.reset_model
+
+Strict. Params `template_id`, `key` and `confirm`. Result as `instance.switch_model`.
+
+## Conversation control
+
+### instance.compact
+
+Params `template_id`, `key` and `instructions` (optional guidance for the summary). Result: `{"status", "joined", "checkpoint_seq", "detail"}`.
+
+### instance.undo
+
+Params `instance_id` and `turns` (default `1`). Result: `{"op_id", "marker_seq", "from_seq", "to_seq", "turn_ids", "side_effects"}`. A refused undo fails with `-32002` and `data` `{"refusal": …}`.
+
+### instance.redo
+
+Param `instance_id`. Result as `instance.undo`.
+
+### instance.checkpoints
+
+Param `instance_id`. Result: `{"checkpoints": […]}`. Errors carry `data` `{"checkpoint": "unavailable" | "not_found" | "failed" | "busy"}`.
+
+### instance.restore_files
+
+Params `instance_id`, `to` (`{"turn_id", "side": "before" | "after"}`), `dry_run` (default `false`) and `force` (paths to overwrite despite conflicts). Result: `{"target", "changes", "conflicts", "skipped", "applied"}`.
+
+### command.list
+
+Params `template_id` or `instance_id`. Result: `{"commands": […]}`.
+
+### command.invoke
+
+Params `instance_id`, `name` and `args`. Result: `{"name", "kind", "result", "switch_to", "is_error"}`.
+
+## Users and data
+
+### instance.delete
+
+Params `template_id` and `key`. Deletes the session and everything stored for it. Result: `{"instance_id", "existed", "history_entries", "messages", "events", "vault_entries", "artifacts", "traces", "schedules", "subagents"}`: whether it existed, the number of rows removed of each kind, and `subagents`, the IDs of the subagent sessions deleted with it.
+
+### instance.delete_key
+
+Param `key`. Deletes the key's sessions of every agent. Result: `{"key", "deleted"}`.
+
+### user.daily_spend
+
+Param `key`. Result: `{"key", "spent_microdollars", "cap_microdollars", "cap_source", "limit_reached", "resets_in_ms"}`.
+
+### user.set_daily_spend_cap
+
+Params `key` and `cap_microdollars` (a number, `"unlimited"`, or `null` to use the runtime's limit). Result as `user.daily_spend`.
+
+## Subagents and sandbox
+
+### subagent.list
+
+Params `template_id` and `key`. Result: `{"subagents": […]}`.
+
+### subagent.resume
+
+Params `template_id`, `key`, `subagent_id` and `message`. Result: the subagent's result as its tool returns it.
+
+### subagent.answer
+
+Params `template_id`, `key`, `subagent_id`, `interaction_id` and `decision` (as in `instance.resume`). Result as `subagent.resume`.
+
+### subagent.stop
+
+Params `template_id`, `key` and `subagent_id`. Result: `{"subagent_id", "stopped"}`.
+
+### subagent.discard
+
+The same params. Result: `{"subagent_id", "discarded"}`.
+
+### sandbox.workspace
+
+Params `template_id` and `key`. Creates the session's sandbox workspace if needed. Result: `{"path"}`. Fails when the daemon has no sandbox or the agent doesn't use it.
+
+## Notifications
+
+The daemon sends notifications (no `id`). Every one carries `instance_id` and, for live turn streams, `event_seq` and `stream_seq`. Notifications of a stream opened with `stream_id` carry it too. Opt out of any with `capabilities.opt_out_notifications`.
+
+Text deltas, reasoning deltas, `tool.args_delta` and `tool.progress` may be dropped when a connection falls behind. Everything else is delivered in order. A drop is reported with `stream.gap`.
+
+### Turn notifications
+
+These follow `instance.dispatch`, `instance.resume`, `instance.edit` and `instance.subscribe`.
+
+| Method | Fields | Since |
+| --- | --- | --- |
+| `turn.started` | `turn_id`, `port_id` | 0.1 |
+| `stream.delta` | `turn_id`, `stream_gen`, `text_delta` | 0.1 |
+| `stream.reasoning_delta` | `turn_id`, `stream_gen`, `reasoning_delta` | 0.1 |
+| `stream.reset` | `turn_id`, `stream_gen`, `reason`. Discard text of earlier generations. | 0.1 |
+| `stream.flush_barrier` | `turn_id`, `stream_gen` | 0.1 |
+| `stream.gap` | `turn_id`, `kind`, `skipped`. Deltas were dropped. | 0.1 |
+| `tool.started` | `turn_id`, `call_id`, `tool_name` | 0.1 |
+| `tool.args_delta` | `turn_id`, `call_id`, `tool_name`, `index`, `stream_gen`, `args_delta` | 0.8 |
+| `tool.progress` | `turn_id`, `call_id`, `tool_name`, `message`, `data` | 0.8 |
+| `tool.finished` | `turn_id`, `call_id`, `tool_name`, `status` (`ok` or `error`), `is_error`, `details` | 0.1 |
+| `tool.judged` | `turn_id`, `call_id`, `tool_name`, `verdict`, `reason` | 0.1 |
+| `model.usage` | `turn_id`, `step_index`, `provider`, `model`, `usage`, `cost`, `turn_spend`, `context` | 0.8 |
+| `turn.retrying` | `turn_id`, `attempt`, `delay_ms`, `reason` | 0.8 |
+| `compaction.started` | `turn_id`, `reason` | 0.8 |
+| `compaction.finished` | `turn_id`, `reason`, `new_checkpoint_seq`, `degraded`, `summary_chars` | 0.8 |
+| `compaction.failed` | `turn_id`, `reason`, `detail` | 0.8 |
+| `subagent.progress` | `turn_id`, `subagent_id`, `status` | 0.1 |
+| `gate.retrying` | `turn_id`, `attempt`, `diagnostics` | 0.1 |
+| `turns.undone`, `turns.redone` | the undo report, with `turn_id` set to its `op_id` | 0.1 |
+| `turn.suspended` | `turn_id`, `interaction`, and `usage`, `cost` when the turn ended on it | 0.1 |
+| `turn.completed` | `turn_id`, `output`, `usage`, `cost`, and `stop: "budget_exhausted"` when a limit ended it | 0.1 |
+| `turn.gate_failed` | `turn_id`, `last_draft`, `diagnostics`, `usage`, `cost` | 0.1 |
+| `turn.failed` | `turn_id`, `code`, `detail`, `usage`, `cost`. With `code: "stream_lost"` and `resume_from_seq`, the stream closed early: catch up with `instance.subscribe`. | 0.1 |
+| `proactive_check.failed` | `check_id`, `error` | 0.1 |
+
+Notifications of a proactive turn carry `proactive: true`.
+
+### Proactive and scheduled turns
+
+The host connection receives these for turns nobody dispatched. Each carries `instance_id`, `template_id`, `key`, `event_seq`, `cursor`, `proactive` and `source` (`"proactive"` or `"schedule"`). Send the last `cursor` you handled back in `host.hello` to replay what you missed.
+
+| Method | Fields |
+| --- | --- |
+| `proactive.turn_started` | `turn_id` |
+| `proactive.check_failed` | `error`, and `check_id` |
+| `proactive.turn_suspended`, `schedule.turn_suspended` | `turn_id`, `interaction` |
+| `proactive.turn_finished`, `schedule.turn_finished` | the `turn.*` outcome fields and `outcome` (`completed`, `suspended`, `gate_failed` or `failed`) |
+
+### agent.event
+
+Sent to connections that called `instance.watch`, from protocol `0.13`. Params: `{"instance_id", "watch_id", "event"}`. `event` is one agent event with a `type`. Events that would show a judge's internal wait are not sent. Message text, labels and attachment names that another connection wrote have control characters removed, and labels and names are cut to 64 characters.
+
+| `type` | Example |
+| --- | --- |
+| `compaction` | `{"degraded":false,"new_checkpoint_seq":7,"reason":"manual","summary_chars":120,"turn_id":"t1","type":"compaction"}` |
+| `compaction_failed` | `{"detail":"declined","reason":"idle","turn_id":"","type":"compaction_failed"}` |
+| `compaction_started` | `{"reason":"threshold","turn_id":"t1","type":"compaction_started"}` |
+| `gap` | `{"channel":"events","missed":3,"type":"gap"}` |
+| `interaction_answered` | `{"approved":true,"by":"left terminal","interaction_id":"i1","turn_id":"t1","type":"interaction_answered"}` |
+| `message_delta` | `{"delta":"Hel","item_id":"m1","stream_gen":0,"turn_id":"t1","type":"message_delta"}` |
+| `message_end` | `{"item_id":"m1","stream_gen":0,"text":"Hello","turn_id":"t1","type":"message_end"}` |
+| `message_start` | `{"item_id":"m1","stream_gen":0,"turn_id":"t1","type":"message_start"}` |
+| `permission_mode_changed` | `{"mode":"plan","type":"permission_mode_changed"}` |
+| `reasoning_delta` | `{"delta":"Think","item_id":"r1","stream_gen":0,"turn_id":"t1","type":"reasoning_delta"}` |
+| `retrying` | `{"attempt":1,"delay_ms":500,"reason":"overloaded","turn_id":"t1","type":"retrying"}` |
+| `stream_reset` | `{"reason":"retry","stream_gen":1,"turn_id":"t1","type":"stream_reset"}` |
+| `subagent_progress` | `{"status":"running","subagent_id":"s1","turn_id":"t1","type":"subagent_progress"}` |
+| `suspended` | `{"interaction":{"interaction_id":"i1","kind":"approval","on_steer":"Keep","payload":{"call_id":"c1"},"prompt":"May I?"},"turn_id":"t1","type":"suspended"}` |
+| `tool_call_args_delta` | `{"call_id":"c1","delta":"{\"pa","index":0,"stream_gen":0,"tool_name":"read","turn_id":"t1","type":"tool_call_args_delta"}` |
+| `tool_call_finished` | `{"call_id":"c1","details":[{"kind":"file","path":"a.txt"}],"duration_ms":12,"is_error":false,"item_id":"tool_c1","result":"contents","tool_name":"read","turn_id":"t1","type":"tool_call_finished"}` |
+| `tool_call_progress` | `{"call_id":"c1","item_id":"tool_c1","progress":{"data":null,"message":"half way"},"tool_name":"read","turn_id":"t1","type":"tool_call_progress"}` |
+| `tool_call_started` | `{"args":{"path":"a.txt"},"call_id":"c1","item_id":"tool_c1","tool_name":"read","turn_id":"t1","type":"tool_call_started"}` |
+| `tool_judged` | `{"call_id":"c1","decision":{"host_attached":true,"reason":"the user asked for it","verdict":"approve"},"tool_name":"write","turn_id":"t1","type":"tool_judged"}` |
+| `turn_finished` | `{"outcome":{"Completed":{"output":"Hello","usage":{"cache_write_tokens":0,"cached_read_tokens":0,"input_tokens":10,"output_tokens":5,"reasoning_tokens":0}}},"turn_id":"t1","type":"turn_finished"}` |
+| `turn_started` | `{"port_id":"chat","turn_id":"t1","type":"turn_started"}` |
+| `turns_redone` | `{"report":{"from_seq":3,"marker_seq":9,"op_id":"op1","side_effects":[],"to_seq":8,"turn_ids":["t1"]},"type":"turns_redone"}` |
+| `turns_undone` | `{"report":{"from_seq":3,"marker_seq":9,"op_id":"op1","side_effects":[],"to_seq":8,"turn_ids":["t1"]},"type":"turns_undone"}` |
+| `usage` | `{"context":{"compaction_threshold":800,"context_window":1000,"tokens":100},"cost_usd":0.5,"model":"model","provider":"scripted","step_index":0,"turn_id":"t1","turn_spend":{"allowance_microdollars":0,"cap_microdollars":null,"ceiling_microdollars":null,"reserved_microdollars":0,"spent_microdollars":0,"wrapping_up":false},"type":"usage","usage":{"cache_write_tokens":0,"cached_read_tokens":0,"input_tokens":10,"output_tokens":5,"reasoning_tokens":0}}` |
+| `user_message` | `{"attachments":[{"filename":"shot.png","kind":"image","media_type":"image/png"}],"source":{"by":"left terminal","kind":"host"},"steer":false,"text":"Fix the bug","turn_id":"t1","type":"user_message"}` |
+
+`turn_finished` carries `outcome` as an object with one key: `Completed` (`output`, `usage`), `BudgetExhausted` (`output`, `usage`), `Suspended` (`interaction`, `usage`), `GateFailed` (`diagnostics`, `last_draft`, `usage`) or `Failed` (`code`, `detail`, `usage`). `user_message.source.kind` is `host` (with `by`: the sending connection's `label`, or `client N` for an unlabelled client), `agent` (with `from`, the sending session), `schedule` or `proactive`. `interaction_answered` for a dialog carries `answers` in the `instance.resume` format. `gap` means `missed` events were dropped on `channel`. Re-read with `instance.events_since`. The Python SDK parses these with `parse_wire_event`. See [Events](/docs/concepts/events).
+
+## Host callbacks
+
+The daemon sends requests to the host connection (the one with role `host`) and waits for the response. The `id` of these requests is a string. Answer each with a normal JSON-RPC response with the same `id`. An error response fails the call with its `message`.
+
+### host.invoke_tool
+
+Runs one call of a tool registered with `registry.register_tool`. The daemon stores the call before it sends this request.
+
+```json
+{
+  "call_id": "support:user-42::t1::c1",
+  "instance_id": "support:user-42",
+  "session_id": "support:user-42",
+  "turn_id": "t1",
+  "root_turn_id": "t1",
+  "depth": 0,
+  "tool_name": "lookup_order",
+  "args": { "order_id": "A-1001" },
+  "approved": false,
+  "timeout_ms": 60000,
+  "model_call_id": "c1"
+}
+```
+
+`session_id` is the root session when the call comes from a subagent, and `depth` its nesting. `approved` says a person approved the call. Reply with a `kind`:
+
+- `{"kind": "ok", "content": …, "details": …, "profile_patch": …}`. `content` is what the model sees. `details` is structured data for the UI.
+- `{"kind": "error", "message": "…"}`.
+- `{"kind": "suspend", "interaction": {"interaction_id", "kind", "prompt", "payload", "on_steer"}}` to pause the turn for a person. `on_steer` is `"Keep"` (default) or `"Cancel"`.
+
+The call fails when `timeout_ms` passes without a response or heartbeat, or when `max_wall_ms` passes. While a long call runs, send the notification `host.tool_heartbeat` with `{"call_id", "progress_text"}` to reset the timeout. `progress_text` is optional and becomes a `tool.progress` notification.
+
+### host.invoke_gate
+
+Checks a draft answer of an agent whose port has a gate. Params: `gate_id`, `instance_id`, `turn_id`, `port_id`, `draft_output`, `attempt`. Reply `{"verdict": "pass", "normalized_output": …}` (`normalized_output` optional) or `{"verdict": "fail", "diagnostics": "…", "retryable": true}`. A retryable failure gives the model the diagnostics and another attempt.
+
+### host.invoke_hook
+
+Calls a hook registered with `registry.register_hooks`. Params: `{"hook": NAME, "input": {…}}`. A `null` result means "no change".
+
+| Hook | `input` | Result |
+| --- | --- | --- |
+| `before_provider_request` | `instance_id`, `turn_id`, `step_index`, `provider`, `model` | `{"extra_body", "extra_headers", "reasoning_effort", "max_output_tokens"}`, each optional. |
+| `before_tool` | `instance_id`, `turn_id`, `call_id`, `tool_name`, `args`, `approved` | `{"action": "allow"}`, `{"action": "edit_args", "args"}`, `{"action": "deny", "reason"}` or `{"action": "suspend", "interaction"}`. |
+| `after_tool` | the `before_tool` fields without `approved`, plus `outcome` in the `host.invoke_tool` reply format | A replacement outcome in the same format. |
+| `on_yield` | `instance_id`, `turn_id`, `output`, `yield_count` | `{"action": "finish"}` or `{"action": "continue", "message"}`. |
+| `before_compact` | `instance_id`, `turn_id`, `reason`, `entries_count`, `new_checkpoint_seq`, `previous_summary` | `{"action": "proceed"}`, `{"action": "decline"}` or `{"action": "custom_summary", "summary"}`. |
+| `after_compact` | `instance_id`, `turn_id`, `reason`, `new_checkpoint_seq`, `summary_chars` | Ignored. |
+
+When the host fails or doesn't answer in time, `on_error` decides: `deny` refuses the tool call, `allow` lets it run. A malformed `before_tool` reply counts as a failure.
+
+### host.cancel and host.cancel_tool
+
+When a callback is no longer wanted (the turn was cancelled or timed out), the daemon sends the notification `host.cancel` with `{"rpc_id"}`, and for a tool also `host.cancel_tool` with `{"call_id", "rpc_id"}`. Stop the work. A tool reply that arrives within a short grace period is still used.
+
+If the host connection closes while callbacks are pending, they fail with `-32001`.
+
+## Error codes
+
+| Code | Name | When |
+| --- | --- | --- |
+| `-32700` | Parse error | A frame is not valid JSON. |
+| `-32600` | Invalid request | A message has neither `method` nor `id`. |
+| `-32601` | Method not found | Unknown method. |
+| `-32602` | Invalid params | Params are missing, mistyped, or unknown on a strict method. |
+| `-32603` | Internal error | The runtime or the store failed. |
+| `-32001` | Host disconnected | The host connection closed before it answered a callback, or there is no host. |
+| `-32002` | Validation | The request is understood but refused: a bad value, an unknown agent, a role that may not call the method, or an unsupported version. |
+| `-32003` | Response too large | The response would exceed 16 MiB. |
+| `-32004` | Unauthorized | A method before `host.hello`, or a role above what the socket allows. |
+| `-32005` | Conflict | Another host is live and `takeover` was not set. |
+| `-32006` | Timeout | A callback to the host timed out. |
+| `-32007` | Daily spend limit | The user reached their daily spend cap. `data` holds the spend. |
+| `-32008` | Confirmation required | A model switch needs a person's confirmation. `data` holds the dialog. |
+
+Some `-32002` errors carry `data`: `{"refusal"}` from `instance.undo` and `instance.redo`, and `{"checkpoint"}` from checkpoint methods.
+
+## Versioning
+
+The current protocol version is `0.15`. The daemon takes your range (`min_protocol_version` to `max_protocol_version`) and its own (`0.1` to `0.15`). The majors must match. The result is the newest minor version in both ranges. A range with no overlap, a minimum above the maximum or a malformed version fails with `-32002`:
+
+```json
+{"jsonrpc": "2.0", "id": 1, "error": {"code": -32002, "message": "unsupported protocol_version '1.0'; daemon supports '0.1'..='0.15'"}}
+```
+
+The negotiated version changes what you receive:
+
+| Negotiated version below | Effect |
+| --- | --- |
+| `0.8` | `tool.args_delta`, `tool.progress`, `model.usage`, `turn.retrying` and the `compaction.*` notifications are not sent. |
+| `0.13` | `agent.event` is not sent, `instance.watch` is unavailable (`capabilities.watch` is `false`), and asking for the `client` role fails with `-32602`. |
+| `0.15` | `registry.register_tool` treats `permission: "allow"` and `approval: false` as `"ask_if_mutating"`. |
