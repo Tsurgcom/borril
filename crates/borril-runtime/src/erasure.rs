@@ -473,7 +473,8 @@ impl BorrilRuntime {
     /// store holds data for, whether or not the agent is registered in this runtime. Each
     /// takes its subagents with it, whatever agent they run as, and forks made under this
     /// agent's name are instances of it and go too. Subagents that another agent's session
-    /// spawned from this agent's definition belong to that session and are kept. The agent's
+    /// spawned from this agent's definition are deleted as well, and that session keeps its
+    /// own history and stays usable, without the subagent. The agent's
     /// definition is not touched: a registered agent stays registered, and a dispatch after
     /// the deletion starts a new, empty conversation. Per-user daily spend caps are kept,
     /// since they span agents, but the deleted traces no longer count toward them.

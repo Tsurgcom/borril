@@ -1255,8 +1255,9 @@ pub trait BorrilStore: Send + Sync {
 
     /// Lists the instances of a template that the store holds data for, ordered by key.
     ///
-    /// Subagent instances are left out: they are listed by
-    /// [`subagent_tree`](Self::subagent_tree) under the instance that spawned them.
+    /// Subagent instances of the template are listed when their root session belongs to
+    /// another template. Those whose root is of this template are left out, since
+    /// [`subagent_tree`](Self::subagent_tree) lists them under that root.
     ///
     /// # Errors
     ///

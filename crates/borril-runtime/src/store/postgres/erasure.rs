@@ -49,7 +49,9 @@ const INSTANCE_KEYS_OF_TEMPLATE: &str =
      ) ids
      WHERE length(id) > length($1::text) + 1
        AND substr(id, 1, length($1::text) + 1) = $1::text || ':'
-       AND id NOT IN (SELECT instance_id FROM subagents)
+       AND id NOT IN (SELECT s.instance_id FROM subagents s
+                      JOIN instances r ON r.instance_id = s.root_id
+                      WHERE r.template_id = $1::text)
        AND NOT EXISTS (SELECT 1 FROM instances i
                        WHERE i.instance_id = ids.id AND i.template_id <> $1::text)
      ) keys

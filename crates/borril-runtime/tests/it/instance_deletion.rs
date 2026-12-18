@@ -806,6 +806,48 @@ async fn delete_agent_removes_an_agent_that_is_no_longer_registered() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[tokio::test]
+async fn delete_agent_removes_its_subagents_under_other_agents_and_keeps_the_parent() {
+    let path = temp_db();
+    let rt = runtime(
+        Arc::new(SqliteStore::open_file(&path).unwrap()),
+        Janitor::default(),
+    )
+    .await;
+    let alice = rt.session("boss", "alice");
+    let subagent_id = leave_a_waiting_subagent(&alice).await;
+
+    let deleted = rt.delete_agent("helper").await.unwrap();
+    let ids: Vec<_> = deleted.iter().map(|d| d.instance_id.clone()).collect();
+    assert_eq!(ids, [format!("helper:{subagent_id}")]);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for table in TABLES {
+        let column = if table == "vault_entries" {
+            "namespace"
+        } else {
+            "instance_id"
+        };
+        let left: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE {column} LIKE '%helper:%'"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "{table} still names the deleted agent");
+    }
+    assert!(alice.subagents().await.unwrap().is_empty());
+    assert!(
+        rt.export_instance(alice.instance_id())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    alice.run("again").await.unwrap();
+    rt.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
 struct Stall {
     entered: StdMutex<std::sync::mpsc::Sender<()>>,
     release: StdMutex<std::sync::mpsc::Receiver<()>>,

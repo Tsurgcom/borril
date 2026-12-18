@@ -49,7 +49,9 @@ const INSTANCE_KEYS_OF_TEMPLATE: &str = "SELECT DISTINCT substr(id, length(?1) +
      )
      WHERE length(id) > length(?1) + 1
        AND substr(id, 1, length(?1) + 1) = ?1 || ':'
-       AND id NOT IN (SELECT instance_id FROM subagents)
+       AND id NOT IN (SELECT s.instance_id FROM subagents s
+                      JOIN instances r ON r.instance_id = s.root_id
+                      WHERE r.template_id = ?1)
        AND NOT EXISTS (SELECT 1 FROM instances i
                        WHERE i.instance_id = id AND i.template_id <> ?1)
      ORDER BY 1";

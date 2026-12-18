@@ -74,7 +74,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         schedules_rearm_and_count_uses_per_period,
         a_deleted_instance_leaves_nothing_behind,
         a_subagent_is_not_recorded_once_its_parent_is_deleted,
-        instances_are_listed_per_template_without_their_subagents,
+        instances_are_listed_per_template_with_subagents_of_other_templates,
         turn_writes_land_only_while_their_turn_exists_and_is_not_being_deleted,
         deletion_waits_out_a_live_foreign_lease_and_takes_over_an_expired_one,
         an_exclusive_owner_takes_over_leases_of_dead_boots_at_once,
@@ -1005,7 +1005,9 @@ async fn schedules_rearm_and_count_uses_per_period<B: ConformanceBackend>(
     );
 }
 
-async fn instances_are_listed_per_template_without_their_subagents<B: ConformanceBackend>(
+async fn instances_are_listed_per_template_with_subagents_of_other_templates<
+    B: ConformanceBackend,
+>(
     _backend: &B,
     store: B::Store,
     _location: &B::Location,
@@ -1038,18 +1040,15 @@ async fn instances_are_listed_per_template_without_their_subagents<B: Conformanc
         vec![ada.clone(), bob, queued]
     );
     assert_eq!(
+        store.instances_with_template("helper").await.unwrap(),
+        vec![InstanceId::new("helper", "sub_helper")]
+    );
+    assert_eq!(
         store
             .instances_with_template("assistant:pro")
             .await
             .unwrap(),
         vec![sibling]
-    );
-    assert!(
-        store
-            .instances_with_template("helper")
-            .await
-            .unwrap()
-            .is_empty()
     );
     assert!(
         store

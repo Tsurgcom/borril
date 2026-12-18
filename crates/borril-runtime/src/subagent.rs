@@ -872,6 +872,15 @@ impl RuntimeInner {
         if let Some(deleting) = owners.into_iter().find(|id| self.deleting_canonical(id)) {
             return Err(RuntimeError::Deleting(deleting));
         }
+        if let Some(deleting) = [
+            run.record.instance_id(),
+            run.driver.root_instance_id.clone(),
+        ]
+        .into_iter()
+        .find(|id| self.is_deleting(id))
+        {
+            return Err(RuntimeError::Deleting(deleting.canonical()));
+        }
         map.insert(
             key.clone(),
             ActiveSubagentEntry {
