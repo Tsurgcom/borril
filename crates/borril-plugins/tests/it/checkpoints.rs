@@ -747,3 +747,30 @@ async fn nested_repositories_are_reported_as_not_restored() {
     assert_eq!(dir.get("lib/c.txt").unwrap(), "c1\n");
     agent.rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_relative_checkpoint_directory_is_resolved_against_the_working_directory() {
+    let dir = TempDir::new();
+    let relative = PathBuf::from(format!("borril-test-checkpoints-{}", uuid::Uuid::new_v4()));
+    let store = TempDir(std::env::current_dir().unwrap().join(&relative));
+    let agent = Agent::new(
+        CodingPlugin::new(dir.proj()).checkpoints(Checkpoints::new(&relative)),
+        vec![vec![("w", "write", json!({ "path": "a.txt", "content": "one\n" }))]],
+    )
+    .await;
+    agent.turn().await;
+    let listed = agent.session.checkpoints().await.unwrap();
+    assert_eq!(listed[0].changed, ["a.txt"]);
+    assert!(store.0.is_dir());
+    let entries: Vec<_> = std::fs::read_dir(dir.proj())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, ["a.txt"]);
+    agent.session.undo(1).await.unwrap();
+    let plan = agent.restore(&[]).await;
+    assert_eq!(plan.changes, [change("a.txt", FileChangeKind::Delete)]);
+    assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    assert!(dir.get("a.txt").is_none());
+    agent.rt.shutdown().await;
+}

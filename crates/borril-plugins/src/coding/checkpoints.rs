@@ -40,7 +40,8 @@ pub struct Checkpoints {
 
 impl Checkpoints {
     /// Keeps checkpoints under `dir`, in a subdirectory named after a hash of the project
-    /// root. Keeps the last 100 turns, up to 2 GiB, and skips files over 10 MiB.
+    /// root. Keeps the last 100 turns, up to 2 GiB, and skips files over 10 MiB. A relative
+    /// `dir` is resolved against the process's working directory, not the project root.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
@@ -187,19 +188,20 @@ fn exclude_pattern(path: &str) -> Option<String> {
     Some(out)
 }
 
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn relative_prefix(root: &Path, path: &Path) -> Option<String> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::path::absolute(path).ok()?
-    };
+    let absolute = absolute(path);
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let real = match (absolute.parent(), absolute.file_name()) {
         (Some(parent), Some(name)) => std::fs::canonicalize(parent)
             .map(|p| p.join(name))
             .unwrap_or(absolute.clone()),
         _ => absolute,
     };
-    let rel = real.strip_prefix(root).ok()?;
+    let rel = real.strip_prefix(&root).ok()?;
     let text = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -227,7 +229,9 @@ fn safe_relative(path: &str) -> bool {
 }
 
 impl Store {
-    pub(crate) fn new(settings: Checkpoints, root: &Path) -> Self {
+    pub(crate) fn new(mut settings: Checkpoints, root: &Path) -> Self {
+        settings.dir = absolute(&settings.dir);
+        settings.exclude = settings.exclude.iter().map(|p| absolute(p)).collect();
         let repo = settings
             .dir
             .join(hash16(root.as_os_str().as_encoded_bytes()));
