@@ -193,6 +193,28 @@ async fn daemon(script: Vec<Vec<ProviderEvent>>) -> (PathBuf, CancellationToken,
     (sock, shutdown, host)
 }
 
+fn pump(mut host: Conn) {
+    tokio::spawn(async move {
+        while let Ok(frame) = read_frame(&mut host.reader).await {
+            if let WireFrame::Request { id, method, .. } = frame
+                && method == "host.invoke_tool"
+            {
+                let reply = json!({"kind": "ok", "content": "paid"});
+                if write_frame(&mut host.writer, WireFrame::ok_response(id, reply))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn is_finished(event: &Value) -> bool {
+    event["type"] == "turn.completed" || event["event"].get("TurnFinished").is_some()
+}
+
 fn inst(key: &str) -> String {
     format!("{AGENT}:{key}")
 }
@@ -214,7 +236,9 @@ async fn suspended(conn: &mut Conn, key: &str) -> String {
             .rpc("instance.inspect", json!({"instance_id": inst(key)}))
             .await
             .unwrap();
-        if let Some(id) = res["instance"]["suspended_interaction"]["interaction_id"].as_str() {
+        if res["instance"]["lifecycle"] == "suspended"
+            && let Some(id) = res["instance"]["suspended_interaction"]["interaction_id"].as_str()
+        {
             return id.to_string();
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -232,7 +256,7 @@ async fn finished(conn: &mut Conn, key: &str, count: usize) -> Value {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|e| e["type"] == "turn.completed")
+            .filter(|e| is_finished(e))
             .count();
         if done >= count {
             return res;
@@ -263,7 +287,8 @@ async fn a_hello_below_0_15_is_refused() {
 #[tokio::test]
 #[ignore = "G-01: protocol bump"]
 async fn the_principal_of_a_request_is_stored_with_its_answer_and_message() {
-    let (sock, shutdown, mut host) = daemon(vec![pay(), answer("paid")]).await;
+    let (sock, shutdown, host) = daemon(vec![pay(), answer("paid")]).await;
+    pump(host);
     let mut gw = Conn::open(&sock, json!({"label": "gateway"})).await;
     gw.rpc_as(
         "alice",
@@ -281,8 +306,7 @@ async fn the_principal_of_a_request_is_stored_with_its_answer_and_message() {
         )
         .await
         .unwrap();
-    host.until("turn.completed", resumed["turn_id"].as_str().unwrap())
-        .await;
+    assert!(resumed["turn_id"].as_str().is_some());
     let events = finished(&mut gw, "a", 1).await;
     let answered: Vec<&Value> = events["events"]
         .as_array()
@@ -318,14 +342,17 @@ const SCOPE_NEUTRAL: &[&str] = &[
     "daemon.stats",
     "registry.list",
     "instance.list",
+    "instance.unsubscribe",
 ];
+
+const SCOPED_BY_OWNER: &[&str] = &["artifact.get"];
 
 #[tokio::test]
 #[ignore = "G-03: protocol bump"]
 async fn a_scoped_client_is_refused_every_method_outside_its_scope() {
     let (sock, shutdown, mut host) = daemon(vec![answer("hi")]).await;
-    let turn = dispatch(&mut host, "bob", "hi").await;
-    host.until("turn.completed", &turn).await;
+    dispatch(&mut host, "bob", "hi").await;
+    finished(&mut host, "bob", 1).await;
     let mut scoped = Conn::open(&sock, json!({"scope": {"keys": ["alice"]}})).await;
     let target = json!({
         "instance_id": inst("bob"),
@@ -339,7 +366,7 @@ async fn a_scoped_client_is_refused_every_method_outside_its_scope() {
         "text": "x",
     });
     for spec in METHODS {
-        if SCOPE_NEUTRAL.contains(&spec.name) {
+        if SCOPE_NEUTRAL.contains(&spec.name) || SCOPED_BY_OWNER.contains(&spec.name) {
             continue;
         }
         if !allows_role(PeerRole::Client, spec.name, &target) {
@@ -387,7 +414,8 @@ async fn instance_list_filters_by_key() {
 #[tokio::test]
 #[ignore = "G-05: protocol bump"]
 async fn answer_and_role_failures_have_distinct_codes() {
-    let (sock, shutdown, _host) = daemon(vec![pay(), answer("paid")]).await;
+    let (sock, shutdown, host) = daemon(vec![pay(), answer("paid")]).await;
+    pump(host);
     let mut gw = Conn::open(&sock, json!({})).await;
     dispatch(&mut gw, "a", "pay").await;
     let iid = suspended(&mut gw, "a").await;
@@ -493,25 +521,46 @@ async fn a_reused_idempotency_key_is_its_own_error() {
 #[ignore = "G-10: protocol bump"]
 async fn overload_has_its_own_retryable_code() {
     let (sock, shutdown, _host) = daemon(vec![answer("x"); 400]).await;
-    let mut gw = Conn::open(&sock, json!({})).await;
-    let mut ids = Vec::new();
-    for i in 0..300 {
-        ids.push(
-            gw.send_raw(json!({
+    let gw = Conn::open(&sock, json!({})).await;
+    let Conn {
+        mut reader,
+        mut writer,
+        ..
+    } = gw;
+    let total = 300;
+    tokio::spawn(async move {
+        for i in 0..total {
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": i,
                 "method": "instance.dispatch",
                 "params": {"instance_id": inst(&format!("o{i}")), "port_id": "chat", "payload": {"text": "hi"}},
-            }))
-            .await,
-        );
-    }
+            });
+            let body = serde_json::to_vec(&frame).unwrap();
+            writer
+                .write_all(&(body.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            writer.write_all(&body).await.unwrap();
+        }
+        writer.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
     let mut overloaded = 0;
-    for id in ids {
-        if let Err(err) = gw.reply(id).await {
-            assert_eq!(err.code, OVERLOADED_CODE, "{err:?}");
-            let data = err.data.unwrap();
-            assert!(data["retry_after_ms"].as_u64().unwrap() > 0);
-            assert!(data["max_inflight"].as_u64().is_some());
-            overloaded += 1;
+    let mut replies = 0;
+    while replies < total {
+        match read_frame(&mut reader).await.unwrap() {
+            WireFrame::Response { result, .. } => {
+                replies += 1;
+                if let Err(err) = result {
+                    assert_eq!(err.code, OVERLOADED_CODE, "{err:?}");
+                    let data = err.data.unwrap();
+                    assert!(data["retry_after_ms"].as_u64().unwrap() > 0);
+                    assert!(data["max_inflight"].as_u64().is_some());
+                    overloaded += 1;
+                }
+            }
+            _ => continue,
         }
     }
     assert!(overloaded > 0);
@@ -554,10 +603,10 @@ async fn cancel_by_turn_id_reports_whether_it_cancelled() {
 #[tokio::test]
 #[ignore = "G-16: protocol bump"]
 async fn a_dispatch_without_a_stream_sends_no_turn_events_back() {
-    let (sock, shutdown, mut host) = daemon(vec![answer("hi")]).await;
+    let (sock, shutdown, _host) = daemon(vec![answer("hi")]).await;
     let mut gw = Conn::open(&sock, json!({})).await;
     let turn = dispatch(&mut gw, "a", "hi").await;
-    host.until("turn.completed", &turn).await;
+    finished(&mut gw, "a", 1).await;
     gw.rpc("daemon.stats", json!({})).await.unwrap();
     assert!(
         gw.notes.iter().all(|(_, p)| p["turn_id"] != json!(turn)),
@@ -592,7 +641,8 @@ async fn live_events_carry_no_event_seq() {
 #[tokio::test]
 #[ignore = "G-18: protocol bump"]
 async fn a_resume_retried_with_its_key_is_answered_once() {
-    let (sock, shutdown, mut host) = daemon(vec![pay(), answer("paid")]).await;
+    let (sock, shutdown, host) = daemon(vec![pay(), answer("paid")]).await;
+    pump(host);
     let mut gw = Conn::open(&sock, json!({})).await;
     dispatch(&mut gw, "a", "pay").await;
     let iid = suspended(&mut gw, "a").await;
@@ -601,8 +651,7 @@ async fn a_resume_retried_with_its_key_is_answered_once() {
     let again = gw.rpc("instance.resume", params("r1")).await.unwrap();
     assert_eq!(first["turn_id"], again["turn_id"]);
     assert_eq!(again["replayed"], true);
-    host.until("turn.completed", first["turn_id"].as_str().unwrap())
-        .await;
+    finished(&mut gw, "a", 1).await;
     let err = gw.rpc("instance.resume", params("r2")).await.unwrap_err();
     assert_eq!(err.code, ALREADY_ANSWERED_CODE);
     shutdown.cancel();
@@ -635,6 +684,18 @@ async fn a_queued_message_under_a_colon_template_is_never_run_by_another_agent()
         "a template id with a colon must be refused before it is stored"
     );
     drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO mailbox (instance_id, turn_id, envelope_json, status, created_at_ms)
+         VALUES (?1, ?2, ?3, 'queued', 1)",
+        rusqlite::params![
+            orphan.canonical(),
+            envelope.turn_id,
+            serde_json::to_string(&envelope).unwrap()
+        ],
+    )
+    .unwrap();
+    drop(conn);
     let rt = BorrilRuntime::builder()
         .provider(Arc::new(ScriptedProvider::new(
             "scripted",

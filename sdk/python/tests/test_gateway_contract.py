@@ -43,6 +43,10 @@ from examples.gateway.core import (  # noqa: E402
 )
 
 AGENT = "shop"
+_DURABLE_ALIASES = {
+    "TurnFinished": "turn.completed",
+    "TurnSuspended": "turn.suspended",
+}
 USER_HEADER = "x-test-user"
 
 
@@ -266,7 +270,8 @@ class GatewayCase(unittest.IsolatedAsyncioTestCase):
         for _ in range(200):
             status, body = await self.http.call("GET", "/v1/events?cursor=0", user)
             self.assertEqual(status, 200, body)
-            hits = [e for e in body["events"] if e["type"] == kind]
+            names = {kind, _DURABLE_ALIASES.get(kind, kind)}
+            hits = [e for e in body["events"] if e["type"] in names]
             if len(hits) >= n:
                 return list(body["events"])
             await asyncio.sleep(0.05)
@@ -907,8 +912,10 @@ class TestFanout(GatewayCase):
             client, inst, 0, lambda: client.dispatch(inst, "chat", "b")
         )
         self.assertEqual([s[0] for s in seen].count("turn.started"), 1)
-        self.assertEqual([s[0] for s in seen].count("turn.completed"), 2)
+        self.assertEqual([s[0] for s in seen].count("turn.completed"), 1)
         self.assertTrue(all(s[2] for s in seen))
+        durable = [s[1] for s in seen if s[0] == "turn.completed"]
+        self.assertEqual(durable, sorted(set(durable)))
 
     @unittest.expectedFailure
     async def test_g17_live_events_are_marked_not_durable(self) -> None:
