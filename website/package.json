@@ -7,7 +7,7 @@
   "scripts": {
     "build": "vite build",
     "dev": "vite dev",
-    "start": "vite preview",
+    "start": "bun .output/server/index.mjs",
     "preview": "vite preview",
     "types:check": "tsc --noEmit",
     "lint": "biome check",

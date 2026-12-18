@@ -13,19 +13,19 @@ bun run lint
 
 ## Layout
 
-| Path                                                            | What it holds                                                                                                           |
-| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `content/docs/`                                                 | The documentation pages, as MDX. See [Sections](#sections).                                                             |
-| `src/routes/index.tsx`                                          | The landing page at `/`.                                                                                                |
-| `src/routes/docs/`                                              | The documentation layout and page renderer.                                                                             |
-| `src/routes/llms[.]txt.ts`, `llms-full[.]txt.ts`, `{$}[.]md.ts` | Plain-text versions of the docs for language models. Any page is also available as Markdown by adding `.md` to its URL. |
-| `src/routes/skills/$.ts`                                        | Serves the agent skills in the repository's `skills/` folder at `/skills/...`.                                          |
-| `src/routes/og/docs/$.ts`                                       | Open Graph images for each page, generated with [Takumi](https://takumi.kane.tw).                                       |
-| `src/routes/api/search.ts`, `src/routes/robots.txt.ts`, etc.    | Search, sitemap and robots endpoints.                                                                                   |
-| `src/lib/`                                                      | Shared site metadata, the Fumadocs source and layout options.                                                           |
-| `src/components/`                                               | Homepage animations, diagrams and MDX components.                                                                       |
-| [`DESIGN.md`](DESIGN.md)                                        | The visual guide for typography, colour, artwork, diagrams and motion.                                                  |
-| `WRITING.md`                                                    | The style guide. Read it before writing or editing a page.                                                              |
+| Path                                                              | What it holds                                                                                                           |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `content/docs/`                                                   | The documentation pages, as MDX. See [Sections](#sections).                                                             |
+| `src/routes/index.tsx`                                            | The landing page at `/`.                                                                                                |
+| `src/routes/docs/`                                                | The documentation layout and page renderer.                                                                             |
+| `src/routes/llms[.]txt.ts`, `llms-full[.]txt.ts`, `{$}[.]md.ts`   | Plain-text versions of the docs for language models. Any page is also available as Markdown by adding `.md` to its URL. |
+| `src/routes/skills/$.ts`                                          | Serves the agent skills in the repository's `skills/` folder at `/skills/...`.                                          |
+| `src/routes/og/docs/$.ts`                                         | Open Graph images for each page, generated with [Takumi](https://takumi.kane.tw).                                       |
+| `src/routes/api/search.ts`, `robots[.]txt.ts`, `sitemap[.]xml.ts` | Search, sitemap and robots endpoints.                                                                                   |
+| `src/lib/`                                                        | Shared site metadata, the Fumadocs source and layout options.                                                           |
+| `src/components/`                                                 | Homepage animations, diagrams and MDX components.                                                                       |
+| [`DESIGN.md`](DESIGN.md)                                          | The visual guide for typography, colour, artwork, diagrams and motion.                                                  |
+| `WRITING.md`                                                      | The style guide. Read it before writing or editing a page.                                                              |
 
 ## Sections
 
@@ -49,6 +49,6 @@ Follow [`WRITING.md`](WRITING.md). Every code example must run against the curre
 
 ## Deploying
 
-The site is a TanStack Start server app built with Vite and Nitro: the search API, the Markdown negotiation in `src/start.ts`, the `.md` routes, the OG image generator and the `/skills` route need a Node-compatible host such as Vercel, or it can be built and served behind a reverse proxy. Build it from this folder inside the repository, because `/skills` bundles `../skills` at build time.
+The site is a TanStack Start server app built with Vite and Nitro: the search API, the Markdown negotiation in `src/start.ts`, the `.md` routes, the OG image generator and the `/skills` route need a server. Nitro picks its output from the build environment: on Vercel it writes a Vercel deployment, elsewhere a Node server that `bun run start` serves behind a reverse proxy. Build it from this folder inside the repository, because `/skills` bundles `../skills` at build time.
 
 Production runs at `https://borril.com`. The URL is set in `src/lib/shared.ts` and used for metadata, the sitemap and `robots.txt`.

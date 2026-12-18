@@ -25,7 +25,8 @@ const requestMiddleware = createMiddleware().server(
     }
 
     if (
-      url.pathname.startsWith(docsRoute) &&
+      (url.pathname === docsRoute ||
+        url.pathname.startsWith(`${docsRoute}/`)) &&
       !/\.(md|txt)$/.test(url.pathname) &&
       isMarkdownPreferred(request)
     ) {
