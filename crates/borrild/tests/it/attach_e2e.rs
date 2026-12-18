@@ -387,7 +387,7 @@ async fn an_attached_client_sees_every_event_of_a_turn_it_did_not_start() {
     assert!(
         asked
             .iter()
-            .all(|e| e["source"] == json!({"kind": "client", "by": "terminal B"}))
+            .all(|e| e["source"] == json!({"kind": "host", "by": "terminal B"}))
     );
     let started = b.until_event("compaction_started").await;
     assert_eq!(started["reason"], "threshold");
