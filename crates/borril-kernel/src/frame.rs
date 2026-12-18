@@ -49,6 +49,10 @@ pub struct EntryMetadata {
     /// the model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_details: Option<Value>,
+    /// The end user a client acted for when it sent this message or answered the approval
+    /// whose result this is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
 }
 
 /// A notice Borril adds to a turn as it nears or reaches a limit.

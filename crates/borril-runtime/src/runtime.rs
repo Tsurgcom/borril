@@ -32,9 +32,9 @@ use crate::tools::{
 };
 use crate::typed_tool::{Permission, Tool, ToolRegistrationMeta, TypedToolAdapter};
 use borril_kernel::{
-    CALL_TOOL_NAME, CancelReason, CancelScope, ContentPart, Envelope, FrameEntry, InstanceId,
-    ModelRef, PermissionMode, PermissionRule, ResumeDecision, SEARCH_TOOLS_NAME, SenderRef,
-    SteerMessage, TemplateSpec, ToolSpec, TurnOutcome,
+    CALL_TOOL_NAME, CancelReason, CancelScope, ContentPart, Envelope, FrameEntry, HostEvent,
+    InstanceId, ModelRef, PermissionMode, PermissionRule, ResumeDecision, SEARCH_TOOLS_NAME,
+    SenderRef, SteerMessage, TemplateSpec, ToolSpec, TurnOutcome,
 };
 use borril_providers::{
     ModelCatalog, ModelPricing, ModelProvider, PricingEntry, PricingRegistry, ProviderCapabilities,
@@ -163,7 +163,12 @@ pub enum RuntimeError {
     InvalidResume {
         instance_id: String,
         interaction_id: String,
+        /// The interaction the instance is suspended on instead, if any.
+        pending_interaction_id: Option<String>,
     },
+    /// Another answer already resumed the interaction; it carries the winning answer.
+    #[error("interaction '{}' was already answered", .0.interaction_id)]
+    AlreadyAnswered(Box<AnswerRecord>),
     #[error("instance '{0}' is being deleted")]
     Deleting(String),
     #[error("instance '{0}' has nothing stored")]
@@ -259,6 +264,21 @@ impl DispatchHandle {
 pub struct ResumeHandle {
     pub turn_id: String,
     pub events: EventSubscription,
+    /// Whether this was a retry with the winning answer's idempotency key, which changed
+    /// nothing.
+    pub replayed: bool,
+}
+
+/// The answer that resumed an interaction: who gave it and what it decided.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerRecord {
+    pub interaction_id: String,
+    pub turn_id: String,
+    pub approved: bool,
+    pub decision: ResumeDecision,
+    pub by: Option<String>,
+    pub principal: Option<String>,
+    pub idempotency_key: Option<String>,
 }
 
 pub(crate) fn validate_plan_exit_mode(mode: Option<PermissionMode>) -> Result<(), RuntimeError> {
@@ -273,6 +293,7 @@ pub(crate) fn validate_plan_exit_mode(mode: Option<PermissionMode>) -> Result<()
 enum Answered {
     Proxied { turn_id: String },
     Suspended { turn_id: String },
+    Replayed { turn_id: String },
 }
 
 impl ResumeHandle {
@@ -303,7 +324,7 @@ pub(crate) struct RuntimeInner {
     pub(crate) plugins: RwLock<HashMap<String, Arc<LoadedPlugin>>>,
     pub(crate) residents: Arc<RwLock<HashMap<String, ResidentEntry>>>,
     pub(crate) buses: crate::watch::InstanceBuses,
-    answers: StdMutex<HashMap<String, String>>,
+    answers: StdMutex<HashMap<String, AnswerRecord>>,
     instance_locks: RwLock<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     pub(crate) active_subagents: Arc<StdMutex<HashMap<String, ActiveSubagentEntry>>>,
     pub(crate) proxied_interactions: ProxiedInteractionMap,
@@ -358,17 +379,30 @@ impl RuntimeInner {
         self.prune_instance_lock(instance_id).await;
     }
 
-    fn claim_answer(&self, instance: &InstanceId, interaction_id: &str) -> bool {
+    fn answer_of(&self, instance: &InstanceId, interaction_id: &str) -> Option<AnswerRecord> {
+        self.answers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&instance.canonical())
+            .filter(|answered| answered.interaction_id == interaction_id)
+            .cloned()
+    }
+
+    fn claim_answer(
+        &self,
+        instance: &InstanceId,
+        record: AnswerRecord,
+    ) -> Result<(), Box<AnswerRecord>> {
         let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
         let key = instance.canonical();
-        if answers
+        if let Some(answered) = answers
             .get(&key)
-            .is_some_and(|answered| answered == interaction_id)
+            .filter(|answered| answered.interaction_id == record.interaction_id)
         {
-            return false;
+            return Err(Box::new(answered.clone()));
         }
-        answers.insert(key, interaction_id.to_string());
-        true
+        answers.insert(key, record);
+        Ok(())
     }
 
     fn release_answer(&self, instance: &InstanceId, interaction_id: &str) {
@@ -376,7 +410,7 @@ impl RuntimeInner {
         let key = instance.canonical();
         if answers
             .get(&key)
-            .is_some_and(|answered| answered == interaction_id)
+            .is_some_and(|answered| answered.interaction_id == interaction_id)
         {
             answers.remove(&key);
         }
@@ -389,7 +423,7 @@ impl RuntimeInner {
         interaction_id: &str,
         approved: bool,
         answers: Option<Vec<borril_kernel::DialogAnswer>>,
-        by: Option<String>,
+        answerer: &borril_kernel::Answerer,
     ) {
         self.buses.emit_agent_event(
             instance,
@@ -398,7 +432,8 @@ impl RuntimeInner {
                 interaction_id: interaction_id.to_string(),
                 approved,
                 answers,
-                by,
+                by: answerer.by.clone(),
+                principal: answerer.principal.clone(),
             },
         );
     }
@@ -2601,7 +2636,7 @@ impl BorrilRuntime {
             host_truth,
             idempotency_key,
             Vec::new(),
-            None,
+            crate::events::Origin::default(),
         )
         .await
     }
@@ -2627,7 +2662,7 @@ impl BorrilRuntime {
         host_truth: Option<Value>,
         idempotency_key: Option<&str>,
         preamble: Vec<borril_kernel::InputPreamble>,
-        by: Option<String>,
+        origin: crate::events::Origin,
     ) -> Result<DispatchHandle, RuntimeError> {
         self.dispatch_inner(
             instance_id,
@@ -2637,7 +2672,7 @@ impl BorrilRuntime {
             host_truth,
             idempotency_key,
             preamble,
-            by,
+            origin,
         )
         .await
         .map(|(handle, _)| handle)
@@ -2653,7 +2688,7 @@ impl BorrilRuntime {
         host_truth: Option<Value>,
         idempotency_key: Option<&str>,
         preamble: Vec<borril_kernel::InputPreamble>,
-        by: Option<String>,
+        origin: crate::events::Origin,
     ) -> Result<(DispatchHandle, AgentEventSubscription), RuntimeError> {
         let (tx, guard, events, agent_events) = self
             .inner
@@ -2669,7 +2704,9 @@ impl BorrilRuntime {
             timestamp_ms: now_epoch_ms(),
             preamble,
             provenance: borril_kernel::Provenance {
-                by,
+                by: origin.by,
+                principal: origin.principal,
+                client: origin.client,
                 ..Default::default()
             },
         };
@@ -2770,7 +2807,7 @@ impl BorrilRuntime {
         host_truth: Option<Value>,
         idempotency_key: Option<&str>,
         preamble: Vec<borril_kernel::InputPreamble>,
-        by: Option<String>,
+        origin: crate::events::Origin,
     ) -> Result<(String, AgentEventSubscription), RuntimeError> {
         let (handle, agent_events) = self
             .dispatch_inner(
@@ -2781,7 +2818,7 @@ impl BorrilRuntime {
                 host_truth,
                 idempotency_key,
                 preamble,
-                by,
+                origin,
             )
             .await?;
         Ok((handle.turn_id, agent_events))
@@ -2793,10 +2830,16 @@ impl BorrilRuntime {
         interaction_id: impl Into<String>,
         decision: ResumeDecision,
         plan_exit: Option<Option<PermissionMode>>,
-        by: Option<String>,
+        answerer: borril_kernel::Answerer,
     ) -> Result<(String, AgentEventSubscription), RuntimeError> {
-        let (turn_id, _, agent_events) = self
-            .resume_events_inner(instance_id, interaction_id.into(), decision, plan_exit, by)
+        let (turn_id, _, agent_events, _) = self
+            .resume_events_inner(
+                instance_id,
+                interaction_id.into(),
+                decision,
+                plan_exit,
+                answerer,
+            )
             .await?;
         Ok((turn_id, agent_events))
     }
@@ -2807,12 +2850,32 @@ impl BorrilRuntime {
         interaction_id: String,
         decision: ResumeDecision,
         plan_exit: Option<Option<PermissionMode>>,
-        by: Option<String>,
-    ) -> Result<(String, EventSubscription, AgentEventSubscription), RuntimeError> {
+        answerer: borril_kernel::Answerer,
+    ) -> Result<(String, EventSubscription, AgentEventSubscription, bool), RuntimeError> {
         let turn_id = match self
-            .answer_interaction(instance_id, &interaction_id, &decision, plan_exit, by)
+            .answer_interaction(
+                instance_id,
+                &interaction_id,
+                &decision,
+                plan_exit,
+                answerer.clone(),
+            )
             .await?
         {
+            Answered::Replayed { turn_id } => {
+                let map = self.inner.residents.read().await;
+                let (events, agent_events) = match map.get(&instance_id.canonical()) {
+                    Some(entry) => (
+                        entry.events.subscribe(),
+                        entry.events.subscribe_agent_events(),
+                    ),
+                    None => {
+                        let bus = EventBus::new();
+                        (bus.subscribe(), bus.subscribe_agent_events())
+                    }
+                };
+                return Ok((turn_id, events, agent_events, true));
+            }
             Answered::Proxied { turn_id } => {
                 let map = self.inner.residents.read().await;
                 let (events, agent_events) = match map.get(&instance_id.canonical()) {
@@ -2825,7 +2888,7 @@ impl BorrilRuntime {
                         (bus.subscribe(), bus.subscribe_agent_events())
                     }
                 };
-                return Ok((turn_id, events, agent_events));
+                return Ok((turn_id, events, agent_events, false));
             }
             Answered::Suspended { turn_id } => turn_id,
         };
@@ -2835,11 +2898,12 @@ impl BorrilRuntime {
             .send_command_with_agent_events(instance_id, move |guard| ActorCommand::Resume {
                 interaction_id: iid_clone.clone(),
                 decision: decision.clone(),
+                answerer: answerer.clone(),
                 _residency_guard: guard,
             })
             .await
         {
-            Ok((events, agent_events)) => Ok((turn_id, events, agent_events)),
+            Ok((events, agent_events)) => Ok((turn_id, events, agent_events, false)),
             Err(error) => {
                 self.inner.release_answer(instance_id, &interaction_id);
                 Err(error)
@@ -2853,7 +2917,7 @@ impl BorrilRuntime {
         interaction_id: &str,
         decision: &ResumeDecision,
         plan_exit: Option<Option<PermissionMode>>,
-        by: Option<String>,
+        answerer: borril_kernel::Answerer,
     ) -> Result<Answered, RuntimeError> {
         let approved = matches!(
             decision,
@@ -2884,13 +2948,25 @@ impl BorrilRuntime {
             }
         };
         if let Some(entry) = proxied_entry {
+            let _ = self.inner.claim_answer(
+                instance_id,
+                AnswerRecord {
+                    interaction_id: interaction_id.to_string(),
+                    turn_id: entry.parent_turn_id.clone(),
+                    approved,
+                    decision: decision.clone(),
+                    by: answerer.by.clone(),
+                    principal: answerer.principal.clone(),
+                    idempotency_key: answerer.idempotency_key.clone(),
+                },
+            );
             self.inner.announce_answer(
                 instance_id,
                 &entry.parent_turn_id,
                 interaction_id,
                 approved,
                 answers,
-                by,
+                &answerer,
             );
             let _ = entry.sender.send(decision.clone());
             return Ok(Answered::Proxied {
@@ -2898,34 +2974,39 @@ impl BorrilRuntime {
             });
         }
 
-        let invalid = || RuntimeError::InvalidResume {
-            instance_id: instance_id.canonical(),
-            interaction_id: interaction_id.to_string(),
+        let settled = |winner: AnswerRecord| {
+            if winner.idempotency_key.is_some()
+                && winner.idempotency_key == answerer.idempotency_key
+            {
+                Ok(Answered::Replayed {
+                    turn_id: winner.turn_id,
+                })
+            } else {
+                Err(RuntimeError::AlreadyAnswered(Box::new(winner)))
+            }
         };
-        let info = self
-            .inner
-            .store
-            .inspect_instance(instance_id)
-            .await?
-            .ok_or_else(invalid)?;
-        let Some(interaction) = info
-            .suspended_interaction
+        if let Some(winner) = self.inner.answer_of(instance_id, interaction_id) {
+            return settled(winner);
+        }
+        let info = self.inner.store.inspect_instance(instance_id).await?;
+        let pending = info
             .as_ref()
-            .filter(|i| i.interaction_id == interaction_id)
+            .and_then(|info| info.suspended_interaction.as_ref());
+        let Some((info, interaction)) = info
+            .as_ref()
+            .zip(pending)
+            .filter(|(_, i)| i.interaction_id == interaction_id)
         else {
-            return Err(invalid());
+            if let Some(winner) = self.stored_answer(instance_id, interaction_id).await? {
+                return settled(winner);
+            }
+            return Err(RuntimeError::InvalidResume {
+                instance_id: instance_id.canonical(),
+                interaction_id: interaction_id.to_string(),
+                pending_interaction_id: pending.map(|i| i.interaction_id.clone()),
+            });
         };
         borril_kernel::check_resume(interaction, decision).map_err(refused)?;
-        if !self.inner.claim_answer(instance_id, interaction_id) {
-            return Err(invalid());
-        }
-        if let Err(error) = self
-            .settle_plan_approval(instance_id, &info, decision, plan_exit)
-            .await
-        {
-            self.inner.release_answer(instance_id, interaction_id);
-            return Err(error);
-        }
         let turn_id = self
             .inner
             .store
@@ -2934,9 +3015,74 @@ impl BorrilRuntime {
             .ok()
             .and_then(|evs| evs.into_iter().last().map(|e| e.turn_id))
             .unwrap_or_default();
-        self.inner
-            .announce_answer(instance_id, &turn_id, interaction_id, approved, answers, by);
+        let record = AnswerRecord {
+            interaction_id: interaction_id.to_string(),
+            turn_id: turn_id.clone(),
+            approved,
+            decision: decision.clone(),
+            by: answerer.by.clone(),
+            principal: answerer.principal.clone(),
+            idempotency_key: answerer.idempotency_key.clone(),
+        };
+        if let Err(winner) = self.inner.claim_answer(instance_id, record) {
+            return settled(*winner);
+        }
+        if let Err(error) = self
+            .settle_plan_approval(instance_id, info, decision, plan_exit)
+            .await
+        {
+            self.inner.release_answer(instance_id, interaction_id);
+            return Err(error);
+        }
+        self.inner.announce_answer(
+            instance_id,
+            &turn_id,
+            interaction_id,
+            approved,
+            answers,
+            &answerer,
+        );
         Ok(Answered::Suspended { turn_id })
+    }
+
+    async fn stored_answer(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: &str,
+    ) -> Result<Option<AnswerRecord>, RuntimeError> {
+        const SCAN: usize = 500;
+        let Some(info) = self.inner.store.inspect_instance(instance_id).await? else {
+            return Ok(None);
+        };
+        let events = self
+            .inner
+            .store
+            .events_since(
+                instance_id,
+                info.latest_event_seq.saturating_sub(SCAN as u64),
+                SCAN,
+            )
+            .await?;
+        Ok(events.into_iter().rev().find_map(|rec| match rec.event {
+            HostEvent::InteractionAnswered {
+                turn_id,
+                interaction_id: answered,
+                approved,
+                decision,
+                by,
+                principal,
+                idempotency_key,
+            } if answered == interaction_id => Some(AnswerRecord {
+                interaction_id: answered,
+                turn_id,
+                approved,
+                decision,
+                by,
+                principal,
+                idempotency_key,
+            }),
+            _ => None,
+        }))
     }
 
     /// Adds a message to the running turn, returning `true` when the model will read it there.
@@ -2955,7 +3101,12 @@ impl BorrilRuntime {
         instance_id: &InstanceId,
         content: impl Into<String>,
     ) -> Result<bool, RuntimeError> {
-        self.steer_inner(instance_id, content.into(), None).await
+        self.steer_inner(
+            instance_id,
+            content.into(),
+            crate::events::Origin::default(),
+        )
+        .await
     }
 
     /// Steers the running turn as [`steer`](Self::steer) does, naming the client that sent
@@ -2971,15 +3122,31 @@ impl BorrilRuntime {
         content: impl Into<String>,
         by: impl Into<String>,
     ) -> Result<bool, RuntimeError> {
-        self.steer_inner(instance_id, content.into(), Some(by.into()))
+        self.steer_from(instance_id, content, crate::events::Origin::by(by))
             .await
+    }
+
+    /// Steers the running turn as [`steer`](Self::steer) does, from `origin`: the label,
+    /// end user and kind of connection that sent it, which every client sees in the
+    /// [`AgentEvent::UserMessage`](crate::AgentEvent::UserMessage).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the instance cannot be loaded.
+    pub async fn steer_from(
+        &self,
+        instance_id: &InstanceId,
+        content: impl Into<String>,
+        origin: crate::events::Origin,
+    ) -> Result<bool, RuntimeError> {
+        self.steer_inner(instance_id, content.into(), origin).await
     }
 
     async fn steer_inner(
         &self,
         instance_id: &InstanceId,
         content: String,
-        by: Option<String>,
+        origin: crate::events::Origin,
     ) -> Result<bool, RuntimeError> {
         let content = self.inner.hygiene.mask_str(&content);
         let ts = now_epoch_ms();
@@ -2993,7 +3160,7 @@ impl BorrilRuntime {
                     timestamp_ms: ts,
                     seq: 0,
                 },
-                by: by.clone(),
+                origin: origin.clone(),
                 reply: reply.clone(),
                 _residency_guard: guard,
             })
@@ -3268,6 +3435,46 @@ impl BorrilRuntime {
         Ok(checkpoints.restore(instance_id, request).await?)
     }
 
+    /// Cancels `turn_id` when it is running, suspended or queued, and returns whether it was.
+    ///
+    /// A running or suspended turn is cancelled as [`cancel`](Self::cancel) cancels it; a
+    /// queued one is removed before it starts. Any other turn, such as one that already
+    /// finished, is left alone and the instance's running turn is not touched.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be read or written.
+    pub async fn cancel_turn(
+        &self,
+        instance_id: &InstanceId,
+        turn_id: &str,
+        scope: CancelScope,
+    ) -> Result<bool, RuntimeError> {
+        if let Some(info) = self.inspect(instance_id).await? {
+            let running = info
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.turn_id == turn_id);
+            let suspended = info.suspended_interaction.is_some()
+                && self
+                    .inner
+                    .store
+                    .events_since(instance_id, info.latest_event_seq.saturating_sub(1), 4)
+                    .await?
+                    .last()
+                    .is_some_and(|ev| ev.turn_id == turn_id);
+            if running || suspended {
+                self.cancel(instance_id, scope).await;
+                return Ok(true);
+            }
+        }
+        Ok(self
+            .inner
+            .store
+            .remove_queued_turn(instance_id, turn_id)
+            .await?)
+    }
+
     pub async fn cancel(&self, instance_id: &InstanceId, scope: CancelScope) {
         if scope == CancelScope::Tree {
             self.inner.cancel_children_of(instance_id);
@@ -3311,8 +3518,14 @@ impl BorrilRuntime {
         interaction_id: impl Into<String>,
         decision: ResumeDecision,
     ) -> Result<ResumeHandle, RuntimeError> {
-        self.resume_inner(instance_id, interaction_id.into(), decision, None, None)
-            .await
+        self.resume_inner(
+            instance_id,
+            interaction_id.into(),
+            decision,
+            None,
+            borril_kernel::Answerer::default(),
+        )
+        .await
     }
 
     /// Answers a suspended turn as [`resume_with_meta`](Self::resume_with_meta) does, naming
@@ -3333,14 +3546,39 @@ impl BorrilRuntime {
         decision: ResumeDecision,
         by: impl Into<String>,
     ) -> Result<ResumeHandle, RuntimeError> {
-        self.resume_inner(
+        self.resume_with(
             instance_id,
-            interaction_id.into(),
+            interaction_id,
             decision,
-            None,
-            Some(by.into()),
+            borril_kernel::Answerer {
+                by: Some(by.into()),
+                ..Default::default()
+            },
         )
         .await
+    }
+
+    /// Answers a suspended turn as [`resume_as`](Self::resume_as) does, naming who answered
+    /// with `answerer`: its label, the end user it acted for and an idempotency key.
+    ///
+    /// The answer is stored with the instance's durable events. A retry that carries the
+    /// winning answer's idempotency key returns its turn with
+    /// [`ResumeHandle::replayed`] set and changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::AlreadyAnswered`] with the winning answer when another answer
+    /// already resumed the interaction, and [`RuntimeError::InvalidResume`] when the turn is
+    /// not waiting on it.
+    pub async fn resume_with(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: impl Into<String>,
+        decision: ResumeDecision,
+        answerer: borril_kernel::Answerer,
+    ) -> Result<ResumeHandle, RuntimeError> {
+        self.resume_inner(instance_id, interaction_id.into(), decision, None, answerer)
+            .await
     }
 
     /// Answers the dialog a suspended turn waits on, and lets the turn go on.
@@ -3365,8 +3603,13 @@ impl BorrilRuntime {
         interaction_id: impl Into<String>,
         answers: Vec<borril_kernel::DialogAnswer>,
     ) -> Result<ResumeHandle, RuntimeError> {
-        self.answer_inner(instance_id, interaction_id.into(), answers, None)
-            .await
+        self.answer_inner(
+            instance_id,
+            interaction_id.into(),
+            answers,
+            borril_kernel::Answerer::default(),
+        )
+        .await
     }
 
     /// Answers a dialog as [`answer`](Self::answer) does, naming who answered as
@@ -3382,7 +3625,32 @@ impl BorrilRuntime {
         answers: Vec<borril_kernel::DialogAnswer>,
         by: impl Into<String>,
     ) -> Result<ResumeHandle, RuntimeError> {
-        self.answer_inner(instance_id, interaction_id.into(), answers, Some(by.into()))
+        self.answer_with(
+            instance_id,
+            interaction_id,
+            answers,
+            borril_kernel::Answerer {
+                by: Some(by.into()),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Answers a dialog as [`answer`](Self::answer) does, naming who answered as
+    /// [`resume_with`](Self::resume_with) does.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`answer`](Self::answer) and [`resume_with`](Self::resume_with) return.
+    pub async fn answer_with(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: impl Into<String>,
+        answers: Vec<borril_kernel::DialogAnswer>,
+        answerer: borril_kernel::Answerer,
+    ) -> Result<ResumeHandle, RuntimeError> {
+        self.answer_inner(instance_id, interaction_id.into(), answers, answerer)
             .await
     }
 
@@ -3391,12 +3659,17 @@ impl BorrilRuntime {
         instance_id: &InstanceId,
         interaction_id: String,
         answers: Vec<borril_kernel::DialogAnswer>,
-        by: Option<String>,
+        answerer: borril_kernel::Answerer,
     ) -> Result<ResumeHandle, RuntimeError> {
+        if let Some(winner) = self.inner.answer_of(instance_id, &interaction_id) {
+            return self
+                .resume_inner(instance_id, interaction_id, winner.decision, None, answerer)
+                .await;
+        }
         let decision = self
             .dialog_decision(instance_id, &interaction_id, answers)
             .await?;
-        self.resume_inner(instance_id, interaction_id, decision, None, by)
+        self.resume_inner(instance_id, interaction_id, decision, None, answerer)
             .await
     }
 
@@ -3427,6 +3700,7 @@ impl BorrilRuntime {
                 .ok_or_else(|| RuntimeError::InvalidResume {
                     instance_id: instance_id.canonical(),
                     interaction_id: interaction_id.to_string(),
+                    pending_interaction_id: None,
                 })?,
         };
         if !borril_kernel::is_approval_kind(&interaction.kind) {
@@ -3469,13 +3743,39 @@ impl BorrilRuntime {
         mode: Option<PermissionMode>,
         by: impl Into<String>,
     ) -> Result<ResumeHandle, RuntimeError> {
+        self.approve_plan_with(
+            instance_id,
+            interaction_id,
+            mode,
+            borril_kernel::Answerer {
+                by: Some(by.into()),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Approves a plan as [`approve_plan`](Self::approve_plan) does, naming who answered as
+    /// [`resume_with`](Self::resume_with) does.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`approve_plan`](Self::approve_plan) and
+    /// [`resume_with`](Self::resume_with) return.
+    pub async fn approve_plan_with(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: impl Into<String>,
+        mode: Option<PermissionMode>,
+        answerer: borril_kernel::Answerer,
+    ) -> Result<ResumeHandle, RuntimeError> {
         validate_plan_exit_mode(mode)?;
         self.resume_inner(
             instance_id,
             interaction_id.into(),
             ResumeDecision::Approve,
             Some(mode),
-            Some(by.into()),
+            answerer,
         )
         .await
     }
@@ -3506,7 +3806,7 @@ impl BorrilRuntime {
             interaction_id.into(),
             ResumeDecision::Approve,
             Some(mode),
-            None,
+            borril_kernel::Answerer::default(),
         )
         .await
     }
@@ -3527,6 +3827,7 @@ impl BorrilRuntime {
             return Err(RuntimeError::InvalidResume {
                 instance_id: instance_id.canonical(),
                 interaction_id: interaction.interaction_id.clone(),
+                pending_interaction_id: Some(interaction.interaction_id.clone()),
             });
         }
         if plan_approval
@@ -3564,12 +3865,16 @@ impl BorrilRuntime {
         interaction_id: String,
         decision: ResumeDecision,
         plan_exit: Option<Option<PermissionMode>>,
-        by: Option<String>,
+        answerer: borril_kernel::Answerer,
     ) -> Result<ResumeHandle, RuntimeError> {
-        let (turn_id, events, _) = self
-            .resume_events_inner(instance_id, interaction_id, decision, plan_exit, by)
+        let (turn_id, events, _, replayed) = self
+            .resume_events_inner(instance_id, interaction_id, decision, plan_exit, answerer)
             .await?;
-        Ok(ResumeHandle { turn_id, events })
+        Ok(ResumeHandle {
+            turn_id,
+            events,
+            replayed,
+        })
     }
 
     pub async fn resume(
@@ -3659,6 +3964,7 @@ impl BorrilRuntime {
                             .template_id
                             .as_ref()
                             .is_some_and(|filter| filter != tpl)
+                            || !query.admits_key(key)
                         {
                             return None;
                         }
@@ -3723,6 +4029,22 @@ impl BorrilRuntime {
         for row in rows.iter_mut() {
             self.fill_model_and_cache_expiry(row).await;
         }
+    }
+
+    /// Returns the key of the session `instance_id` belongs to: its own key, or for a
+    /// subagent's instance the key of the root session that spawned it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be read.
+    pub async fn session_key(&self, instance_id: &InstanceId) -> Result<String, RuntimeError> {
+        if let Some(record) = self.inner.store.subagent(&instance_id.key).await?
+            && record.template_id == instance_id.template_id
+            && let Some((_, key)) = record.root_id.split_once(':')
+        {
+            return Ok(key.to_string());
+        }
+        Ok(instance_id.key.clone())
     }
 
     pub async fn list_frame_entries(

@@ -387,7 +387,7 @@ async fn an_attached_client_sees_every_event_of_a_turn_it_did_not_start() {
     assert!(
         asked
             .iter()
-            .all(|e| e["source"] == json!({"kind": "host", "by": "terminal B"}))
+            .all(|e| e["source"] == json!({"kind": "client", "by": "terminal B"}))
     );
     let started = b.until_event("compaction_started").await;
     assert_eq!(started["reason"], "threshold");
@@ -580,12 +580,7 @@ async fn the_first_answer_wins_and_a_late_one_is_refused() {
         )
         .await
         .unwrap_err();
-    assert!(
-        late.message
-            .contains(&format!("is not suspended on interaction '{interaction}'")),
-        "{}",
-        late.message
-    );
+    assert!(late.message.contains("was already answered"), "{late:?}");
 
     owner.host.until_event("turn_finished").await;
     let finished = b.until_event("turn_finished").await;

@@ -550,7 +550,7 @@ async fn a_live_lease_excludes_others_and_a_stale_fence_cannot_write<B: Conforma
         "suspend",
     );
     lost(
-        store.clear_suspension_fenced(&id, stale, 2_002).await,
+        store.clear_suspension_fenced(&id, stale, &[], 2_002).await,
         "clear suspension",
     );
     lost(
@@ -643,8 +643,17 @@ async fn mailbox_dedupes_by_idempotency_key_across_restarts<B: ConformanceBacken
     retry.payload = json!({"text": "something else"});
     assert!(matches!(
         store.enqueue_mailbox(&id, &retry, Some("k1")).await,
-        Err(StoreError::IdempotencyConflict { .. })
+        Err(StoreError::IdempotencyConflict { ref turn_id, ref idempotency_key, .. })
+            if turn_id == "t1" && idempotency_key == "k1"
     ));
+    assert!(!store.remove_queued_turn(&id, "t-missing").await.unwrap());
+    let queued = store
+        .enqueue_mailbox(&id, &sample_envelope("t-queued", 4), None)
+        .await
+        .unwrap();
+    assert_eq!(queued.turn_id, "t-queued");
+    assert!(store.remove_queued_turn(&id, "t-queued").await.unwrap());
+    assert!(!store.remove_queued_turn(&id, "t-queued").await.unwrap());
     let other = InstanceId::new("assistant", "dedupe-other");
     assert!(
         !store
@@ -1853,7 +1862,7 @@ async fn a_judge_wait_keeps_the_lease_and_survives_a_crash<B: ConformanceBackend
         Some(interaction)
     );
     store
-        .clear_suspension_fenced(&id, recovered.fence, 120_001)
+        .clear_suspension_fenced(&id, recovered.fence, &[], 120_001)
         .await
         .unwrap();
     assert!(
@@ -1970,6 +1979,7 @@ async fn artifacts_and_traces_are_listed_per_instance<B: ConformanceBackend>(
             lifecycle: None,
             limit: 10,
             offset: 0,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -1983,6 +1993,7 @@ async fn artifacts_and_traces_are_listed_per_instance<B: ConformanceBackend>(
             lifecycle: Some("active".into()),
             limit: 2,
             offset: 2,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2244,7 +2255,7 @@ async fn approval_snapshot_survives_interruption_until_cleared<B: ConformanceBac
         .await
         .unwrap();
     store
-        .clear_suspension_fenced(&id, after_approval.fence, 1_006)
+        .clear_suspension_fenced(&id, after_approval.fence, &[], 1_006)
         .await
         .unwrap();
     for (boot, exclusive) in [("boot-2", false), ("boot-1", true)] {

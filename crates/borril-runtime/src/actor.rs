@@ -544,7 +544,7 @@ pub enum ActorCommand {
     },
     Steer {
         steer: SteerMessage,
-        by: Option<String>,
+        origin: crate::events::Origin,
         reply: SteerReply,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
@@ -566,6 +566,7 @@ pub enum ActorCommand {
     Resume {
         interaction_id: String,
         decision: ResumeDecision,
+        answerer: borril_kernel::Answerer,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
     Cancel {
@@ -1432,7 +1433,10 @@ impl<'a> ActorDriver<'a> {
                 false
             }
             ActorCommand::Steer {
-                steer, by, reply, ..
+                steer,
+                origin,
+                reply,
+                ..
             } => {
                 if let Some(stream_task) = self.exec.active_stream.as_ref()
                     && stream_task.output_emitted.load(Ordering::Acquire)
@@ -1484,7 +1488,7 @@ impl<'a> ActorDriver<'a> {
                         turn_id,
                         text: self.handles.hygiene.mask_str(&steer.content),
                         attachments: Vec::new(),
-                        source: MessageSource::Host { by },
+                        source: MessageSource::of(&origin),
                         steer: true,
                     });
                 let effects = if applied || !state.accepts_steer() {
@@ -1695,6 +1699,7 @@ impl<'a> ActorDriver<'a> {
             ActorCommand::Resume {
                 interaction_id,
                 decision,
+                answerer,
                 ..
             } => {
                 self.exec.cancel_background_review();
@@ -1718,6 +1723,7 @@ impl<'a> ActorDriver<'a> {
                         interaction_id,
                         decision,
                         now_ms: now_epoch_ms(),
+                        answerer,
                     },
                 );
                 sync_live_turn(state, &self.handles.live_turn, self.exec.turn_started_ms);
@@ -2617,11 +2623,15 @@ impl<'a> ActorDriver<'a> {
                     }
                 }
             }
-            Effect::ClearSuspension { fence } => {
+            Effect::ClearSuspension { fence, answered } => {
+                let answered: Vec<HostEvent> = answered.into_iter().collect();
                 let res = retry_store_op(|| {
-                    self.handles
-                        .store
-                        .clear_suspension_fenced(&state.id, fence, now_epoch_ms())
+                    self.handles.store.clear_suspension_fenced(
+                        &state.id,
+                        fence,
+                        &answered,
+                        now_epoch_ms(),
+                    )
                 })
                 .await;
                 if let Err(err) = res {
@@ -5721,9 +5731,11 @@ fn user_message_event(envelope: &borril_kernel::Envelope, hygiene: &OutputHygien
             MessageSource::Proactive
         }
         borril_kernel::SenderRef::Host if envelope.provenance.wake => MessageSource::Schedule,
-        borril_kernel::SenderRef::Host => MessageSource::Host {
+        borril_kernel::SenderRef::Host => MessageSource::of(&crate::events::Origin {
             by: envelope.provenance.by.clone(),
-        },
+            principal: envelope.provenance.principal.clone(),
+            client: envelope.provenance.client,
+        }),
     };
     AgentEvent::UserMessage {
         turn_id: envelope.turn_id.clone(),

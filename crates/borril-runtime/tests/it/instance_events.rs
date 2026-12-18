@@ -199,7 +199,7 @@ async fn the_first_answer_wins_and_every_subscriber_learns_who_gave_it() {
     let late = owner
         .resume(interaction.interaction_id.clone(), ResumeDecision::Approve)
         .await;
-    assert!(matches!(late, Err(RuntimeError::InvalidResume { .. })));
+    assert!(matches!(late, Err(RuntimeError::AlreadyAnswered(_))));
 
     let answered = until(&mut events, |e| {
         matches!(e, AgentEvent::InteractionAnswered { .. })
@@ -292,7 +292,8 @@ async fn every_subscriber_sees_what_was_asked_and_by_whom_with_secrets_redacted(
             text: "my password is ***".into(),
             attachments: Vec::new(),
             source: MessageSource::Host {
-                by: Some("terminal A".into())
+                by: Some("terminal A".into()),
+                principal: None,
             },
             steer: false,
         }
@@ -315,7 +316,8 @@ async fn every_subscriber_sees_what_was_asked_and_by_whom_with_secrets_redacted(
             text: "and *** again".into(),
             attachments: Vec::new(),
             source: MessageSource::Host {
-                by: Some("terminal B".into())
+                by: Some("terminal B".into()),
+                principal: None,
             },
             steer: true,
         }

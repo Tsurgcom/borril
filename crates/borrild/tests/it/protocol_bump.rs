@@ -1,7 +1,9 @@
 use borril_kernel::{Envelope, InstanceId, SenderRef, StopReason, TokenUsage};
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
-use borril_runtime::{BorrilStore, SqliteStore};
+use borril_runtime::{
+    ArtifactRecord, BorrilStore, SqliteStore, SubagentRecord, SubagentSeed, SubagentStatus,
+};
 use borrild::methods::{METHODS, PeerRole, allows_role};
 use borrild::wire::{
     ALREADY_ANSWERED_CODE, CURSOR_EXPIRED_CODE, CURSOR_INVALID_CODE, IDEMPOTENCY_CONFLICT_CODE,
@@ -154,7 +156,15 @@ fn pay() -> Vec<ProviderEvent> {
 }
 
 async fn daemon(script: Vec<Vec<ProviderEvent>>) -> (PathBuf, CancellationToken, Conn) {
+    daemon_on(Arc::new(SqliteStore::open_in_memory().unwrap()), script).await
+}
+
+async fn daemon_on(
+    store: Arc<SqliteStore>,
+    script: Vec<Vec<ProviderEvent>>,
+) -> (PathBuf, CancellationToken, Conn) {
     let rt = BorrilRuntime::builder()
+        .store(store)
         .provider(Arc::new(ScriptedProvider::new("scripted", script)))
         .build()
         .await
@@ -284,7 +294,7 @@ async fn a_hello_below_0_15_is_refused() {
 }
 
 #[tokio::test]
-#[ignore = "G-01: protocol bump"]
+#[ignore = "G-01: needs stream B events_since shape"]
 async fn the_principal_of_a_request_is_stored_with_its_answer_and_message() {
     let (sock, shutdown, host) = daemon(vec![pay(), answer("paid")]).await;
     pump(host);
@@ -326,7 +336,6 @@ async fn the_principal_of_a_request_is_stored_with_its_answer_and_message() {
 }
 
 #[tokio::test]
-#[ignore = "G-01: protocol bump"]
 async fn a_principal_is_refused_when_empty_or_not_a_string() {
     let (sock, shutdown, _host) = daemon(vec![]).await;
     let mut gw = Conn::open(&sock, json!({})).await;
@@ -347,7 +356,6 @@ const SCOPE_NEUTRAL: &[&str] = &[
 const SCOPED_BY_OWNER: &[&str] = &["artifact.get"];
 
 #[tokio::test]
-#[ignore = "G-03: protocol bump"]
 async fn a_scoped_client_is_refused_every_method_outside_its_scope() {
     let (sock, shutdown, mut host) = daemon(vec![answer("hi")]).await;
     dispatch(&mut host, "bob", "hi").await;
@@ -385,7 +393,147 @@ async fn a_scoped_client_is_refused_every_method_outside_its_scope() {
 }
 
 #[tokio::test]
-#[ignore = "G-04: protocol bump"]
+async fn a_subagent_resolves_to_its_root_sessions_key_for_scope() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    for (subagent_id, root) in [("sub_alice", "alice"), ("sub_bob", "bob")] {
+        store
+            .claim_and_hydrate(&InstanceId::new(AGENT, root), "boot", 1, 1)
+            .await
+            .unwrap();
+        store
+            .create_subagent(
+                &SubagentRecord {
+                    subagent_id: subagent_id.into(),
+                    template_id: AGENT.into(),
+                    parent_id: inst(root),
+                    root_id: inst(root),
+                    parent_turn_id: "t1".into(),
+                    parent_call_id: Some("c1".into()),
+                    depth: 1,
+                    port_id: "chat".into(),
+                    task: json!("dig"),
+                    warm_fork: false,
+                    allowed_tools: None,
+                    max_steps: 4,
+                    max_depth: 3,
+                    prompt_cache_key: format!("{AGENT}:{subagent_id}"),
+                    seed_seq: 0,
+                    status: SubagentStatus::Stopped,
+                    outcome: None,
+                    runs: 0,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+                &SubagentSeed::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let (sock, shutdown, _host) = daemon_on(store, vec![]).await;
+    let mut alice = Conn::open(&sock, json!({"scope": {"keys": ["alice"]}})).await;
+    alice
+        .rpc(
+            "instance.inspect",
+            json!({"instance_id": inst("sub_alice")}),
+        )
+        .await
+        .unwrap();
+    let err = alice
+        .rpc("instance.inspect", json!({"instance_id": inst("sub_bob")}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, OUT_OF_SCOPE_CODE);
+    assert_eq!(err.data.unwrap()["instance_id"], inst("sub_bob"));
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn artifact_get_is_refused_for_another_keys_artifact() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    for (artifact_id, key) in [("art_alice", "alice"), ("art_bob", "bob")] {
+        store
+            .store_artifact(&ArtifactRecord {
+                artifact_id: artifact_id.into(),
+                instance_id: inst(key),
+                turn_id: "t1".into(),
+                bookmark_key: None,
+                content_type: "application/json".into(),
+                byte_len: 2,
+                sha256: "x".into(),
+                content: "{}".into(),
+                created_at_ms: 1,
+                trusted: true,
+            })
+            .await
+            .unwrap();
+    }
+    let (sock, shutdown, _host) = daemon_on(store, vec![]).await;
+    let mut alice = Conn::open(&sock, json!({"scope": {"key_prefix": "ali"}})).await;
+    let mine = alice
+        .rpc("artifact.get", json!({"artifact_id": "art_alice"}))
+        .await
+        .unwrap();
+    assert_eq!(mine["found"], true);
+    let err = alice
+        .rpc("artifact.get", json!({"artifact_id": "art_bob"}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, OUT_OF_SCOPE_CODE);
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_scope_is_refused_below_0_16_and_echoed_from_it() {
+    let (sock, shutdown, _host) = daemon(vec![]).await;
+    let (_, old) = Conn::hello(
+        &sock,
+        json!({"protocol_version": "0.15", "scope": {"keys": ["a"]}}),
+    )
+    .await;
+    assert_eq!(old.unwrap_err().code, -32602);
+    let (_, new) = Conn::hello(&sock, json!({"scope": {"key_prefix": "u-"}})).await;
+    assert_eq!(new.unwrap()["scope"], json!({"key_prefix": "u-"}));
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn the_answer_and_message_store_their_principal() {
+    let (sock, shutdown, host) = daemon(vec![pay(), answer("paid")]).await;
+    pump(host);
+    let mut gw = Conn::open(&sock, json!({"label": "gateway"})).await;
+    gw.rpc_as(
+        "alice",
+        "instance.dispatch",
+        json!({"instance_id": inst("a"), "port_id": "chat", "payload": {"text": "pay"}}),
+    )
+    .await
+    .unwrap();
+    let iid = suspended(&mut gw, "a").await;
+    gw.rpc_as(
+        "alice",
+        "instance.resume",
+        json!({"instance_id": inst("a"), "interaction_id": iid, "decision": {"kind": "approve"}}),
+    )
+    .await
+    .unwrap();
+    let events = finished(&mut gw, "a", 1).await.to_string();
+    assert!(events.contains("InteractionAnswered"), "{events}");
+    assert!(events.contains("\"principal\":\"alice\""), "{events}");
+    let history = gw
+        .rpc("instance.history", json!({"instance_id": inst("a")}))
+        .await
+        .unwrap();
+    let principals: Vec<&Value> = history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get("principal"))
+        .collect();
+    assert_eq!(principals, [&json!("alice"), &json!("alice")]);
+    shutdown.cancel();
+}
+
+#[tokio::test]
 async fn instance_list_filters_by_key() {
     let (sock, shutdown, _host) = daemon(vec![pay(), pay()]).await;
     let mut gw = Conn::open(&sock, json!({})).await;
@@ -411,7 +559,6 @@ async fn instance_list_filters_by_key() {
 }
 
 #[tokio::test]
-#[ignore = "G-05: protocol bump"]
 async fn answer_and_role_failures_have_distinct_codes() {
     let (sock, shutdown, host) = daemon(vec![pay(), answer("paid")]).await;
     pump(host);
@@ -504,7 +651,6 @@ async fn seqs_stay_monotonic_across_erasure_and_old_cursors_expire() {
 }
 
 #[tokio::test]
-#[ignore = "G-09: protocol bump"]
 async fn a_reused_idempotency_key_is_its_own_error() {
     let (sock, shutdown, _host) = daemon(vec![answer("a"), answer("b")]).await;
     let mut gw = Conn::open(&sock, json!({})).await;
@@ -581,7 +727,6 @@ async fn durable_events_use_the_notification_vocabulary() {
 }
 
 #[tokio::test]
-#[ignore = "G-15: protocol bump"]
 async fn cancel_by_turn_id_reports_whether_it_cancelled() {
     let (sock, shutdown, _host) = daemon(vec![answer("hi")]).await;
     let mut gw = Conn::open(&sock, json!({})).await;
@@ -638,7 +783,6 @@ async fn live_events_carry_no_event_seq() {
 }
 
 #[tokio::test]
-#[ignore = "G-18: protocol bump"]
 async fn a_resume_retried_with_its_key_is_answered_once() {
     let (sock, shutdown, host) = daemon(vec![pay(), answer("paid")]).await;
     pump(host);

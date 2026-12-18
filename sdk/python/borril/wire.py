@@ -25,6 +25,7 @@ ROLE_FORBIDDEN_CODE = -32013
 OUT_OF_SCOPE_CODE = -32014
 CURSOR_INVALID_CODE = -32015
 CURSOR_EXPIRED_CODE = -32016
+MAX_PRINCIPAL_CHARS = 256
 _HEADER_STRUCT = struct.Struct(">I")
 
 
@@ -154,3 +155,13 @@ async def write_frame(
     async with lock:
         writer.write(encoded)
         await writer.drain()
+
+
+def version_at_least(version: str, minimum: str) -> bool:
+    """Returns whether a negotiated protocol `version` is `minimum` or later."""
+    try:
+        have = tuple(int(part) for part in version.split("."))
+        need = tuple(int(part) for part in minimum.split("."))
+    except ValueError:
+        return False
+    return have >= need

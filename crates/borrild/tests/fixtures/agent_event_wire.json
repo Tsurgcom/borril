@@ -27,6 +27,7 @@
     "approved": true,
     "by": "left terminal",
     "interaction_id": "i1",
+    "principal": "alice",
     "turn_id": "t1",
     "type": "interaction_answered"
   },
@@ -325,7 +326,8 @@
     ],
     "source": {
       "by": "left terminal",
-      "kind": "host"
+      "kind": "client",
+      "principal": "alice"
     },
     "steer": false,
     "text": "Fix the bug",

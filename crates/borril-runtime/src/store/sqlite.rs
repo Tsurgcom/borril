@@ -3,7 +3,7 @@ mod erasure;
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
-    InstanceExport, InstanceInspection, InstanceListQuery, MetricsGroup, MetricsQuery,
+    InstanceExport, InstanceInspection, InstanceListQuery, KeyScope, MetricsGroup, MetricsQuery,
     MetricsSummary, ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule,
     ScheduleCreator, ScheduleKind, SpendBucket, SqliteOptions, SqliteSynchronous, StoreError,
     SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, UpgradePolicy,
@@ -389,7 +389,11 @@ impl SqliteStore {
                     || prior.attachments != retry.attachments
                     || prior.host_truth != retry.host_truth
                 {
-                    return Err(StoreError::IdempotencyConflict { instance_id: id_str });
+                    return Err(StoreError::IdempotencyConflict {
+                        instance_id: id_str,
+                        idempotency_key: key.clone(),
+                        turn_id: if existing_turn.is_empty() { prior.turn_id } else { existing_turn },
+                    });
                 }
                 let resolved_turn = if existing_turn.is_empty() { prior.turn_id } else { existing_turn };
                 (existing_id, resolved_turn, true)
@@ -2136,6 +2140,26 @@ impl BorrilStore for SqliteStore {
             .await
     }
 
+    async fn remove_queued_turn(
+        &self,
+        instance_id: &InstanceId,
+        turn_id: &str,
+    ) -> Result<bool, StoreError> {
+        let id_str = instance_id.canonical();
+        let turn_id = turn_id.to_string();
+        self.run_blocking(move |conn| {
+            let removed = conn
+                .execute(
+                    "DELETE FROM mailbox
+                     WHERE instance_id = ?1 AND turn_id = ?2 AND status = 'queued'",
+                    params![id_str, turn_id],
+                )
+                .map_err(map_sql_err)?;
+            Ok(removed > 0)
+        })
+        .await
+    }
+
     async fn apply_head_move_fenced(
         &self,
         instance_id: &InstanceId,
@@ -2299,14 +2323,24 @@ impl BorrilStore for SqliteStore {
         &self,
         instance_id: &InstanceId,
         expected_fence: u64,
+        events: &[HostEvent],
         now_ms: u64,
     ) -> Result<(), StoreError> {
         let id_str = instance_id.canonical();
+        let events = events.to_vec();
         self.run_blocking(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
-            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
+            let (mut next_event_seq, _) = verify_active_fence(&tx, &id_str, expected_fence)?;
+            if !events.is_empty() {
+                insert_outbox_events(&tx, &id_str, &mut next_event_seq, &events, now_ms)?;
+                tx.execute(
+                    "UPDATE instances SET next_event_seq = ?2 WHERE instance_id = ?1",
+                    params![id_str, next_event_seq as i64],
+                )
+                .map_err(map_sql_err)?;
+            }
             tx.execute(
                 "UPDATE instances
                  SET suspended_state_json = NULL,
@@ -3205,6 +3239,31 @@ impl BorrilStore for SqliteStore {
             if let Some(ref lc) = q.lifecycle {
                 vals.push(SqlVal::Text(lc.clone()));
                 sql.push_str(&format!(" AND lifecycle = ?{}", vals.len()));
+            }
+            const KEY: &str = "substr(instance_id, length(template_id) + 2)";
+            if let Some(ref key) = q.key {
+                vals.push(SqlVal::Text(key.clone()));
+                sql.push_str(&format!(" AND {KEY} = ?{}", vals.len()));
+            }
+            match q.scope {
+                Some(KeyScope::Keys(ref keys)) => {
+                    let mut marks = Vec::with_capacity(keys.len());
+                    for key in keys {
+                        vals.push(SqlVal::Text(key.clone()));
+                        marks.push(format!("?{}", vals.len()));
+                    }
+                    if marks.is_empty() {
+                        sql.push_str(" AND 0");
+                    } else {
+                        sql.push_str(&format!(" AND {KEY} IN ({})", marks.join(", ")));
+                    }
+                }
+                Some(KeyScope::KeyPrefix(ref prefix)) => {
+                    vals.push(SqlVal::Text(prefix.clone()));
+                    let n = vals.len();
+                    sql.push_str(&format!(" AND substr({KEY}, 1, length(?{n})) = ?{n}"));
+                }
+                None => {}
             }
             vals.push(SqlVal::Integer(lim));
             sql.push_str(&format!(
@@ -4992,6 +5051,7 @@ mod tests {
                 lifecycle: None,
                 limit: 10,
                 offset: 0,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -5067,7 +5127,7 @@ mod tests {
         for changed in variants {
             assert!(
                 matches!(store.enqueue_mailbox(&id, &changed, Some("request-1")).await,
-                Err(StoreError::IdempotencyConflict { instance_id }) if instance_id == id.canonical())
+                Err(StoreError::IdempotencyConflict { instance_id, .. }) if instance_id == id.canonical())
             );
         }
         let repeated = store

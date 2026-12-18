@@ -78,7 +78,8 @@ pub use config_file::{
 };
 pub use context::ActorContext;
 pub use events::{
-    AgentEvent, AttachmentSummary, GapChannel, MessageSource, SequencedAgentEvent, ToolProgress,
+    AgentEvent, AttachmentSummary, GapChannel, MessageSource, Origin, SequencedAgentEvent,
+    ToolProgress,
 };
 pub use fn_tool::{FnTool, tool_fn};
 pub use hooks::{
@@ -122,7 +123,7 @@ pub use store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DueIdleCompaction, DueSchedule,
     DurableEventRecord, EnqueueResult, ExportedInstanceState, ExportedMessage, ExportedSubagent,
     GcStats, HydratedInstance, InstanceDeletion, InstanceExport, InstanceInspection,
-    InstanceListQuery, LiveTurnStatus, MetricsGroup, MetricsQuery, MetricsSummary,
+    InstanceListQuery, KeyScope, LiveTurnStatus, MetricsGroup, MetricsQuery, MetricsSummary,
     ProactiveEventRecord, RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind, SqliteOptions,
     SqliteSynchronous, StoreError, SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery,
     TraceRecord, TurnSpend, UpgradePolicy, VaultEntry,

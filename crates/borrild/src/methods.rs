@@ -130,6 +130,22 @@ pub enum Method {
     SubagentDiscard,
 }
 
+/// What a scoped connection's request is checked against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeTarget {
+    /// Names no session: allowed on every connection.
+    Neutral,
+    /// Names a session by `instance_id`, by `template_id` with `key`, or by `key`; refused
+    /// on a scoped connection when it names none.
+    Named,
+    /// Named when it gives an `instance_id`, neutral otherwise.
+    NamedIfGiven,
+    /// Lists sessions; a scoped connection sees only its own.
+    Filtered,
+    /// Names an artifact, checked by the session that owns it.
+    ArtifactOwner,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct MethodSpec {
     pub method: Method,
@@ -140,6 +156,7 @@ pub struct MethodSpec {
     pub unordered_wait: bool,
     pub dispatch_runs_command: bool,
     pub conversation_scoped_client: bool,
+    pub scope: ScopeTarget,
 }
 
 const fn entry(method: Method, name: &'static str, roles: Roles) -> MethodSpec {
@@ -152,7 +169,13 @@ const fn entry(method: Method, name: &'static str, roles: Roles) -> MethodSpec {
         unordered_wait: false,
         dispatch_runs_command: false,
         conversation_scoped_client: false,
+        scope: ScopeTarget::Named,
     }
+}
+
+const fn scoped(mut spec: MethodSpec, scope: ScopeTarget) -> MethodSpec {
+    spec.scope = scope;
+    spec
 }
 
 const fn host(method: Method, name: &'static str) -> MethodSpec {
@@ -193,9 +216,18 @@ const fn conversation_scoped_client(mut spec: MethodSpec) -> MethodSpec {
 }
 
 pub const METHODS: &[MethodSpec] = &[
-    pre_hello(any(Method::HostHello, "host.hello")),
-    pre_hello(any(Method::DaemonHealth, "daemon.health")),
-    any(Method::DaemonStats, "daemon.stats"),
+    scoped(
+        pre_hello(any(Method::HostHello, "host.hello")),
+        ScopeTarget::Neutral,
+    ),
+    scoped(
+        pre_hello(any(Method::DaemonHealth, "daemon.health")),
+        ScopeTarget::Neutral,
+    ),
+    scoped(
+        any(Method::DaemonStats, "daemon.stats"),
+        ScopeTarget::Neutral,
+    ),
     registry_write(host(
         Method::RegistryRegisterProvider,
         "registry.register_provider",
@@ -221,7 +253,10 @@ pub const METHODS: &[MethodSpec] = &[
     )),
     registry_write(host(Method::TemplateUpsert, "template.upsert")),
     host(Method::RegistryRegisterHooks, "registry.register_hooks"),
-    any(Method::RegistryList, "registry.list"),
+    scoped(
+        any(Method::RegistryList, "registry.list"),
+        ScopeTarget::Neutral,
+    ),
     client(Method::InstancePrewarm, "instance.prewarm"),
     mark_dispatch_runs_command(client(Method::InstanceDispatch, "instance.dispatch")),
     client(Method::InstanceSteer, "instance.steer"),
@@ -229,15 +264,24 @@ pub const METHODS: &[MethodSpec] = &[
     client(Method::InstanceResume, "instance.resume"),
     any(Method::InstanceWatch, "instance.watch"),
     any(Method::InstanceSubscribe, "instance.subscribe"),
-    any(Method::InstanceUnsubscribe, "instance.unsubscribe"),
+    scoped(
+        any(Method::InstanceUnsubscribe, "instance.unsubscribe"),
+        ScopeTarget::Neutral,
+    ),
     host(Method::InstanceFork, "instance.fork"),
     any(Method::InstanceEventsSince, "instance.events_since"),
     any(Method::InstanceInspect, "instance.inspect"),
-    any(Method::InstanceList, "instance.list"),
+    scoped(
+        any(Method::InstanceList, "instance.list"),
+        ScopeTarget::Filtered,
+    ),
     any(Method::InstanceHistory, "instance.history"),
     any(Method::TraceQuery, "trace.query"),
     any(Method::MetricsSummary, "metrics.summary"),
-    any(Method::ArtifactGet, "artifact.get"),
+    scoped(
+        any(Method::ArtifactGet, "artifact.get"),
+        ScopeTarget::ArtifactOwner,
+    ),
     any(Method::ArtifactList, "artifact.list"),
     host(Method::BusSend, "bus.send"),
     host(Method::VaultInsert, "vault.insert"),
@@ -281,7 +325,10 @@ pub const METHODS: &[MethodSpec] = &[
     host(Method::UserSetDailySpendCap, "user.set_daily_spend_cap"),
     client(Method::InstanceExport, "instance.export"),
     unordered_wait(client(Method::InstanceCompact, "instance.compact")),
-    any(Method::CommandList, "command.list"),
+    scoped(
+        any(Method::CommandList, "command.list"),
+        ScopeTarget::NamedIfGiven,
+    ),
     unordered_wait(client(Method::CommandInvoke, "command.invoke")),
     client(Method::InstanceUndo, "instance.undo"),
     client(Method::InstanceRedo, "instance.redo"),
@@ -375,6 +422,7 @@ pub enum Notification {
     ScheduleTurnFinished,
     HostCancel,
     HostCancelTool,
+    InteractionAnswered,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -434,6 +482,7 @@ pub const NOTIFICATIONS: &[NotificationSpec] = &[
     notify(Notification::ScheduleTurnFinished, "schedule.turn_finished"),
     notify(Notification::HostCancel, "host.cancel"),
     notify(Notification::HostCancelTool, "host.cancel_tool"),
+    notify(Notification::InteractionAnswered, "interaction.answered"),
 ];
 
 impl Notification {

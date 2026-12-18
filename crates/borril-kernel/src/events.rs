@@ -100,6 +100,19 @@ pub struct ToolCallReview {
     pub verdict: HookVerdict,
 }
 
+/// Who answered an interaction: the connection's label, the end user a request acted for,
+/// and the key that makes a retried answer apply once.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Answerer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostEvent {
     TurnStarted {
@@ -172,6 +185,19 @@ pub enum HostEvent {
         tool_name: String,
         decision: JudgeDecision,
     },
+    /// A person or client answered the interaction a turn was suspended on.
+    InteractionAnswered {
+        turn_id: String,
+        interaction_id: String,
+        approved: bool,
+        decision: ResumeDecision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        principal: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,6 +227,8 @@ pub enum KernelEvent {
         interaction_id: String,
         decision: ResumeDecision,
         now_ms: u64,
+        /// Who answered. The kernel stores it with the answer.
+        answerer: Answerer,
     },
     CancelRequested {
         reason: CancelReason,
@@ -351,6 +379,8 @@ pub enum Effect {
     },
     ClearSuspension {
         fence: u64,
+        /// The answer that cleared it, stored as a durable event in the same write.
+        answered: Option<HostEvent>,
     },
     CommitTurn {
         fence: u64,

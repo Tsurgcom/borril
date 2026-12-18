@@ -481,6 +481,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                             interaction_id: iid,
                             decision,
                             now_ms,
+                            answerer: Default::default(),
                         }
                     }
                 }

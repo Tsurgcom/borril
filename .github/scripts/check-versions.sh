@@ -98,6 +98,7 @@ check_wire_number() {
 check_wire_string PROTOCOL_VERSION
 check_wire_string MIN_PROTOCOL_VERSION
 check_wire_number MAX_FRAME_BYTES
+check_wire_number MAX_PRINCIPAL_CHARS
 
 duration_seconds() {
 	local expr=${1//[[:space:]]/}

@@ -12,6 +12,7 @@ import stat
 import struct
 import uuid
 from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
@@ -25,6 +26,7 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    cast,
 )
 
 from .commands import HANDLER_TOOL_PREFIX, Command, CommandInfo, CommandResult
@@ -71,12 +73,14 @@ from .types import (
     rpc_error,
 )
 from .wire import (
+    MAX_PRINCIPAL_CHARS,
     MIN_PROTOCOL_VERSION,
     PROTOCOL_VERSION,
     RPC_INTERNAL_ERROR,
     RPC_METHOD_NOT_FOUND,
     RPC_SERVER_ERROR,
     read_frame,
+    version_at_least,
     write_frame,
 )
 
@@ -353,6 +357,41 @@ class ToolGroup:
         return decorator(fn) if fn is not None else decorator
 
 
+_PRINCIPAL: ContextVar[Optional[str]] = ContextVar("borril_principal", default=None)
+
+
+class _ActingAs:
+    def __init__(self, client: "BorrilClient", principal: str) -> None:
+        self._client = client
+        self._principal = principal
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(self._client, name)
+        principal = self._principal
+        if inspect.iscoroutinefunction(target):
+
+            async def call(*args: Any, **kwargs: Any) -> Any:
+                token = _PRINCIPAL.set(principal)
+                try:
+                    return await target(*args, **kwargs)
+                finally:
+                    _PRINCIPAL.reset(token)
+
+            return call
+        if inspect.isasyncgenfunction(target):
+
+            async def stream(*args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+                token = _PRINCIPAL.set(principal)
+                try:
+                    async for item in target(*args, **kwargs):
+                        yield item
+                finally:
+                    _PRINCIPAL.reset(token)
+
+            return stream
+        return target
+
+
 class _Unsent(Exception):
     def __init__(self, lost: BorrilConnectionLost) -> None:
         super().__init__(str(lost))
@@ -394,7 +433,11 @@ class BorrilClient:
         reconnect_timeout: float = 30.0,
         label: Optional[str] = None,
         trusted_daemon_uid: Optional[int] = None,
+        scope: Optional[Mapping[str, Any]] = None,
     ) -> None:
+        self.scope: Optional[dict[str, Any]] = (
+            dict(scope) if scope is not None else None
+        )
         self.trusted_daemon_uid = trusted_daemon_uid
         self._explicit_socket: Optional[str] = socket
         self.label = label
@@ -559,6 +602,7 @@ class BorrilClient:
         stream_idle_timeout: Optional[float] = 120.0,
         ordered_requests: bool = False,
         trusted_daemon_uid: Optional[int] = None,
+        scope: Optional[Mapping[str, Any]] = None,
     ) -> "BorrilClient":
         """Creates a client that connects to a running `borrild` Unix socket.
 
@@ -594,6 +638,10 @@ class BorrilClient:
                 belong to, for a daemon that runs as another user and lets
                 this one connect with `--allow-uid`. `None` trusts only the
                 current effective uid.
+            scope: The sessions this connection may reach, as
+                `{"keys": [...]}` or `{"key_prefix": "..."}`. The daemon
+                refuses every request that names a session outside it and
+                lists only sessions inside it. `None` reaches every session.
 
         Returns:
             A client that is not connected yet.
@@ -617,7 +665,39 @@ class BorrilClient:
             stream_idle_timeout=stream_idle_timeout,
             ordered_requests=ordered_requests,
             trusted_daemon_uid=trusted_daemon_uid,
+            scope=scope,
         )
+
+    def acting_as(self, principal: str) -> "BorrilClient":
+        """Returns a view of this client whose requests act for `principal`.
+
+        The view shares this connection. Every request made through it
+        carries `principal`, the end user a backend acts for, and the daemon
+        stores it with the messages and answers it sends and shows it in
+        events and history.
+
+        Args:
+            principal: The end user, a non-empty string of at most 256
+                characters.
+
+        Returns:
+            A view with the same methods as this client.
+
+        Raises:
+            ValueError: `principal` is empty or too long, or the connection
+                negotiated a protocol older than 0.16.
+        """
+        if not principal or len(principal) > MAX_PRINCIPAL_CHARS:
+            raise ValueError(
+                f"principal must be a non-empty string of at most "
+                f"{MAX_PRINCIPAL_CHARS} characters"
+            )
+        negotiated = self.negotiated_protocol_version
+        if negotiated is not None and not version_at_least(negotiated, "0.16"):
+            raise ValueError(
+                f"acting_as needs protocol 0.16; this connection negotiated {negotiated}"
+            )
+        return cast("BorrilClient", _ActingAs(self, principal))
 
     def tool_group(self, prefix: str) -> ToolGroup:
         """Returns a group that registers tools under a shared name prefix.
@@ -1089,10 +1169,17 @@ class BorrilClient:
         }
         if self.label is not None:
             hello_params["label"] = self.label
+        if self.scope is not None:
+            hello_params["scope"] = self.scope
         if self.role == "host" and self._proactive_cursors:
             hello_params["proactive_cursors"] = dict(self._proactive_cursors)
             hello_params["event_log"] = self._event_log
         hello = await self._rpc("host.hello", hello_params)
+        if self.scope is not None and hello.get("scope") != self.scope:
+            raise ConnectionError(
+                f"borrild did not confirm the scope {self.scope!r}; refusing to "
+                "connect without it"
+            )
 
         if self.role == "host":
             self._plugins_sent.clear()
@@ -2027,8 +2114,11 @@ class BorrilClient:
         resident_only: bool = False,
         limit: int = 100,
         offset: int = 0,
+        key: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         """Lists stored sessions, most recently active first.
+
+        A scoped connection lists only the sessions in its scope.
 
         Args:
             template_id: Only sessions of this template.
@@ -2037,6 +2127,8 @@ class BorrilClient:
             resident_only: Only sessions currently loaded in memory.
             limit: Most sessions to return.
             offset: Number of sessions to skip.
+            key: Only sessions with exactly this key, such as one user's
+                pending approvals with `lifecycle="suspended"`.
 
         Returns:
             Each session's inspection dictionary, as `inspect` reports under
@@ -2054,6 +2146,8 @@ class BorrilClient:
             params["template_id"] = template_id
         if lifecycle is not None:
             params["lifecycle"] = lifecycle
+        if key is not None:
+            params["key"] = key
         res = await self._rpc("instance.list", params)
         return list(res.get("instances", []))
 
@@ -2874,8 +2968,14 @@ class BorrilClient:
             {"instance_id": instance_id, "content": content},
         )
 
-    async def cancel(self, instance_id: str, *, scope: str = "tree") -> dict[str, Any]:
-        """Cancels a session's running turn.
+    async def cancel(
+        self,
+        instance_id: str,
+        *,
+        scope: str = "tree",
+        turn_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Cancels a session's running or suspended turn, or a queued one.
 
         Also cancels pending host callbacks for the instance.
 
@@ -2883,18 +2983,21 @@ class BorrilClient:
             instance_id: Instance as `template_id:key`.
             scope: `"tree"` cancels the current turn and the subagents it
                 spawned; `"turn"` cancels only the current turn.
+            turn_id: Cancel only this turn: running, suspended or queued.
+                Any other turn, such as one that already finished, is left
+                alone, and so is the session's running turn.
 
         Returns:
-            The daemon's reply, with `status` set to `"cancelling"` when the
-            session was resident or `"idle"` otherwise.
+            The daemon's reply: `cancelled`, whether a turn was cancelled,
+            and its `turn_id`, or `None` when nothing was.
 
         Raises:
             BorrilRpcError: The daemon rejected the request.
         """
-        return await self._rpc(
-            "instance.cancel",
-            {"instance_id": instance_id, "scope": scope},
-        )
+        params: dict[str, Any] = {"instance_id": instance_id, "scope": scope}
+        if turn_id is not None:
+            params["turn_id"] = turn_id
+        return await self._rpc("instance.cancel", params)
 
     async def resume(
         self,
@@ -2904,8 +3007,13 @@ class BorrilClient:
         *,
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """Answers a suspended interaction and lets the turn continue.
+
+        The first answer wins and is stored with who gave it. A retry with
+        the winning answer's `idempotency_key` returns its turn again, so a
+        request whose reply was lost can be sent again safely.
 
         Args:
             instance_id: Instance as `template_id:key`.
@@ -2916,13 +3024,17 @@ class BorrilClient:
             stream_id: Send the resumed turn's events to this stream id, or
                 `None` to deliver them to all of this client's subscribers
                 for the instance.
+            idempotency_key: A key that makes a retried answer apply once.
 
         Returns:
-            The daemon's reply, with `ok` and the resumed turn's `turn_id`.
+            The daemon's reply: the resumed turn's `turn_id`, and
+            `replayed`, true when this was a retry of the winning answer.
 
         Raises:
-            BorrilRpcError: The interaction is unknown or the decision does
-                not fit it.
+            BorrilRpcError: The interaction was already answered
+                (`ALREADY_ANSWERED_CODE`, with the winning answer in `data`),
+                is not pending (`INTERACTION_NOT_PENDING_CODE`), or the
+                decision does not fit it.
         """
         params: dict[str, Any] = {
             "instance_id": instance_id,
@@ -2932,6 +3044,8 @@ class BorrilClient:
         }
         if stream_id is not None:
             params["stream_id"] = stream_id
+        if idempotency_key is not None:
+            params["idempotency_key"] = idempotency_key
         return await self._rpc("instance.resume", params)
 
     async def resume_stream(
@@ -4273,16 +4387,16 @@ class BorrilClient:
 
         try:
             try:
-                await write_frame(
-                    self._writer,
-                    self._write_lock,
-                    {
-                        "jsonrpc": "2.0",
-                        "id": rpc_id,
-                        "method": method,
-                        "params": params,
-                    },
-                )
+                frame: dict[str, Any] = {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "method": method,
+                    "params": params,
+                }
+                principal = _PRINCIPAL.get()
+                if principal is not None:
+                    frame["principal"] = principal
+                await write_frame(self._writer, self._write_lock, frame)
             except OSError as exc:
                 self._lost = True
                 raise _Unsent(

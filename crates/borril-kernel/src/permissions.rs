@@ -404,4 +404,10 @@ pub struct Provenance {
     /// The client that sent the message, such as an attached terminal, when it named itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// The end user the sending connection acted for, as the request asserted it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
+    /// Whether a client connection sent it, rather than the host.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub client: bool,
 }

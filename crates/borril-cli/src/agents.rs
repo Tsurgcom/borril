@@ -43,6 +43,7 @@ pub async fn list(
                 lifecycle: None,
                 limit: PAGE,
                 offset: rows.len(),
+                ..Default::default()
             })
             .await
             .map_err(|e| e.to_string())?;

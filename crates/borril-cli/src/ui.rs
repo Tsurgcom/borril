@@ -2224,6 +2224,7 @@ impl<W: Write> Ui<W> {
                 approved,
                 answers,
                 by,
+                ..
             } => {
                 if matches!(&self.mode, Mode::Approve(i, _) if i.interaction_id == interaction_id) {
                     self.mode = Mode::Normal;
@@ -2256,13 +2257,16 @@ impl<W: Write> Ui<W> {
                 ..
             } => {
                 let who = match source {
-                    MessageSource::Host { by: Some(by) }
+                    MessageSource::Host { by: Some(by), .. }
+                    | MessageSource::Client { by: Some(by), .. }
                         if Some(by.as_str()) == self.own_label() =>
                     {
                         return;
                     }
-                    MessageSource::Host { by: Some(by) } => by,
-                    MessageSource::Host { by: None } => "the host".into(),
+                    MessageSource::Host { by: Some(by), .. }
+                    | MessageSource::Client { by: Some(by), .. } => by,
+                    MessageSource::Host { by: None, .. } => "the host".into(),
+                    MessageSource::Client { by: None, .. } => "a client".into(),
                     MessageSource::Schedule => "a schedule".into(),
                     MessageSource::Proactive => "a proactive check".into(),
                     MessageSource::Agent { from } => from,

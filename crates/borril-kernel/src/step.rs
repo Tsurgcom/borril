@@ -2,8 +2,8 @@ use crate::budget::{BudgetReservation, SpendLimit, TreeRole};
 use crate::dialog::JUDGE_INTERACTION_KIND;
 use crate::dialog::TOOL_APPROVAL_KIND;
 use crate::events::{
-    Effect, ExecutableToolCall, GateVerdict, HookVerdict, HostEvent, KernelEvent, ModelError,
-    ModelResponse, ToolCallReview, ToolExecutionOutcome,
+    Answerer, Effect, ExecutableToolCall, GateVerdict, HookVerdict, HostEvent, KernelEvent,
+    ModelError, ModelResponse, ToolCallReview, ToolExecutionOutcome,
 };
 use crate::frame::{
     BudgetNotice, EntryMetadata, FrameEntry, FrameEntryKind, ProjectedBlock, ProjectedMessage,
@@ -71,7 +71,8 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             interaction_id,
             decision,
             now_ms,
-        } => handle_host_resume(state, interaction_id, decision, now_ms),
+            answerer,
+        } => handle_host_resume(state, interaction_id, decision, now_ms, answerer),
         KernelEvent::CancelRequested { reason } => handle_cancel(state, reason),
 
         KernelEvent::ModelOutputStarted { request_id } => {
@@ -387,6 +388,7 @@ fn start_turn(
                 stamp,
                 previous_message_at_ms,
                 origin,
+                principal: env.provenance.principal.clone(),
                 ..Default::default()
             },
         );
@@ -1121,6 +1123,12 @@ fn push_tool_result(
     interrupted: bool,
 ) -> FrameEntry {
     let tool_details = res.details.take();
+    let principal = state
+        .active_turn
+        .as_ref()
+        .and_then(|turn| turn.answered_by.as_ref())
+        .filter(|(call_id, _)| *call_id == res.call_id)
+        .map(|(_, principal)| principal.clone());
     let stamp = state.turn_budget_ms().and_then(|budget| {
         state
             .active_turn
@@ -1134,6 +1142,7 @@ fn push_tool_result(
             interrupted,
             stamp,
             tool_details,
+            principal,
             ..Default::default()
         },
     );
@@ -3081,7 +3090,7 @@ fn apply_judge_decision(state: &mut InstanceState, now_ms: u64) -> Vec<Effect> {
             reason: UNATTENDED_DENIAL.into(),
         },
     };
-    resume_suspended(state, interaction_id, resume, false, now_ms)
+    resume_suspended(state, interaction_id, resume, None, now_ms)
 }
 
 fn handle_host_resume(
@@ -3089,6 +3098,7 @@ fn handle_host_resume(
     interaction_id: String,
     decision: ResumeDecision,
     now_ms: u64,
+    answerer: Answerer,
 ) -> Vec<Effect> {
     if state
         .suspended
@@ -3097,16 +3107,17 @@ fn handle_host_resume(
     {
         return Vec::new();
     }
-    resume_suspended(state, interaction_id, decision, true, now_ms)
+    resume_suspended(state, interaction_id, decision, Some(answerer), now_ms)
 }
 
 fn resume_suspended(
     state: &mut InstanceState,
     interaction_id: String,
     decision: ResumeDecision,
-    by_person: bool,
+    answerer: Option<Answerer>,
     now_ms: u64,
 ) -> Vec<Effect> {
+    let by_person = answerer.is_some();
     if state.lifecycle != LifecycleState::Suspended || state.active_turn.is_some() {
         return Vec::new();
     }
@@ -3223,9 +3234,27 @@ fn resume_suspended(
         }
     }
 
+    if let Some(principal) = answerer.as_ref().and_then(|a| a.principal.clone()) {
+        turn.answered_by = Some((call_id.clone(), principal));
+    }
     state.active_turn = Some(turn);
 
-    let mut effects = vec![Effect::ClearSuspension { fence: state.fence }];
+    let answered_event = answerer.map(|answerer| HostEvent::InteractionAnswered {
+        turn_id: snapshot.turn_id.clone(),
+        interaction_id: interaction_id.clone(),
+        approved: matches!(
+            decision,
+            ResumeDecision::Approve | ResumeDecision::Edit { .. }
+        ),
+        decision: decision.clone(),
+        by: answerer.by,
+        principal: answerer.principal,
+        idempotency_key: answerer.idempotency_key,
+    });
+    let mut effects = vec![Effect::ClearSuspension {
+        fence: state.fence,
+        answered: answered_event,
+    }];
     effects.extend(answered.map(Effect::EmitHostEvent));
     if let Some(exec_call) = resume_call {
         effects.push(Effect::EmitHostEvent(HostEvent::ToolStarted {
@@ -3797,7 +3826,10 @@ fn cancel_suspended_turn(state: &mut InstanceState, detail: impl Into<String>) -
             entries,
         });
     }
-    effects.push(Effect::ClearSuspension { fence: state.fence });
+    effects.push(Effect::ClearSuspension {
+        fence: state.fence,
+        answered: None,
+    });
     effects.extend(fail_active_turn(state, FailureCode::Cancelled, detail));
     effects
 }
@@ -3924,7 +3956,10 @@ fn handle_cancel(state: &mut InstanceState, reason: CancelReason) -> Vec<Effect>
                     entries,
                 });
             }
-            effects.push(Effect::ClearSuspension { fence: state.fence });
+            effects.push(Effect::ClearSuspension {
+                fence: state.fence,
+                answered: None,
+            });
         }
         _ => {}
     }

@@ -6,15 +6,17 @@ use crate::bridge::{
 pub use crate::methods::PeerRole;
 use crate::methods::{Method, Notification};
 use crate::wire::{
-    DEFAULT_FRAME_BODY_TIMEOUT, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, RpcError,
-    WireError, WireFrame, negotiate_protocol_version, parse_instance_id, read_frame_with_timeout,
-    write_frame,
+    ALREADY_ANSWERED_CODE, DEFAULT_FRAME_BODY_TIMEOUT, IDEMPOTENCY_CONFLICT_CODE,
+    INTERACTION_NOT_PENDING_CODE, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, OUT_OF_SCOPE_CODE,
+    PROTOCOL_VERSION, ROLE_FORBIDDEN_CODE, RpcError, WireError, WireFrame,
+    negotiate_protocol_version, parse_instance_id, read_message_with_timeout, write_frame,
 };
 use borril_kernel::{
-    ActiveHours, BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart, CoreProfileSchema,
-    DenialSource, DialogAnswer, HostEvent, InstanceId, Limit, ModelPolicy, ModelRef,
-    PermissionRule, PortSpec, ProactiveSettings, ReasoningEffort, ResumeDecision, RuleScope,
-    SkillSummary, StreamMode, TemplateSpec, TimeSettings, ToolSpec, TrustLevel, TurnOutcome,
+    ActiveHours, Answerer, BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart,
+    CoreProfileSchema, DenialSource, DialogAnswer, HostEvent, InstanceId, Limit, ModelPolicy,
+    ModelRef, PermissionRule, PortSpec, ProactiveSettings, ReasoningEffort, ResumeDecision,
+    RuleScope, SkillSummary, StreamMode, TemplateSpec, TimeSettings, ToolSpec, TrustLevel,
+    TurnOutcome,
 };
 use borril_providers::{
     AnthropicConfig, AnthropicMessagesProvider, ModelCatalog, ModelPricing, ModelProvider,
@@ -28,13 +30,13 @@ use borril_runtime::skills::{
 };
 use borril_runtime::{
     AgentEvent, BorrilRuntime, Command, CommandKind, CommandSet, Confirmation, EventSubscription,
-    InstanceListQuery, MetricsQuery, NewSchedule, ParsedInput, Permission, PermissionMode, Plugin,
-    PluginRegistrar, ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, PromptSettings,
-    RuntimeError, SequencedAgentEvent, SequencedHostEvent, StoreError, TextDeltaEvent, ToolHandler,
-    TraceQuery, VaultEntry, canonical_timezone, is_proactive_turn, is_scheduled_turn,
-    scheduling_tool_specs, subagent_tool_specs,
+    InstanceListQuery, KeyScope, MetricsQuery, NewSchedule, Origin, ParsedInput, Permission,
+    PermissionMode, Plugin, PluginRegistrar, ProactiveEvent, ProactiveEventRecord,
+    ProactiveOutcome, PromptSettings, RuntimeError, SequencedAgentEvent, SequencedHostEvent,
+    StoreError, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry, canonical_timezone,
+    is_proactive_turn, is_scheduled_turn, scheduling_tool_specs, subagent_tool_specs,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -598,6 +600,8 @@ struct ConnSession {
     ceiling: PeerRole,
     label: StdMutex<Option<String>>,
     ordered_requests: AtomicBool,
+    protocol_version: StdMutex<String>,
+    scope: StdMutex<Option<KeyScope>>,
 }
 
 impl ConnSession {
@@ -609,6 +613,38 @@ impl ConnSession {
             ceiling,
             label: StdMutex::new(None),
             ordered_requests: AtomicBool::new(false),
+            protocol_version: StdMutex::new(MIN_PROTOCOL_VERSION.to_string()),
+            scope: StdMutex::new(None),
+        }
+    }
+
+    fn version_at_least(&self, minimum: &str) -> bool {
+        crate::wire::version_at_least(
+            &self
+                .protocol_version
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            minimum,
+        )
+    }
+
+    fn scope(&self) -> Option<KeyScope> {
+        self.scope.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn origin(&self, principal: Option<String>) -> Origin {
+        Origin {
+            by: self.answered_by(),
+            principal,
+            client: self.role() == PeerRole::Client,
+        }
+    }
+
+    fn answerer(&self, principal: Option<String>, idempotency_key: Option<String>) -> Answerer {
+        Answerer {
+            by: self.answered_by(),
+            principal,
+            idempotency_key,
         }
     }
 
@@ -858,8 +894,13 @@ pub async fn serve_connection_as<R, W>(
     let req_sem = Arc::new(Semaphore::new(max_inflight));
     let body_timeout = Some(state.config.frame_body_timeout);
 
-    let (ordered_tx, mut ordered_rx) =
-        mpsc::channel::<(Value, String, Value, tokio::sync::OwnedSemaphorePermit)>(max_inflight);
+    let (ordered_tx, mut ordered_rx) = mpsc::channel::<(
+        Value,
+        String,
+        Value,
+        Option<Value>,
+        tokio::sync::OwnedSemaphorePermit,
+    )>(max_inflight);
     let ordered_worker = {
         let st = state.clone();
         let reply_tx = reliable_tx.clone();
@@ -867,8 +908,8 @@ pub async fn serve_connection_as<R, W>(
         let fwd_peer_closed = peer_closed.clone();
         let sess = session.clone();
         tokio::spawn(async move {
-            while let Some((id, method, params, _permit)) = ordered_rx.recv().await {
-                let (res, post_fwd) = handle_request(&st, &sess, &method, params).await;
+            while let Some((id, method, params, principal, _permit)) = ordered_rx.recv().await {
+                let (res, post_fwd) = handle_request(&st, &sess, &method, params, principal).await;
                 let frame = match res {
                     Ok(val) => WireFrame::ok_response(id, val),
                     Err(err) => WireFrame::err_response(id, err),
@@ -886,7 +927,8 @@ pub async fn serve_connection_as<R, W>(
         })
     };
 
-    let (request_tx, mut request_rx) = mpsc::channel::<(Value, String, Value)>(max_inflight);
+    let (request_tx, mut request_rx) =
+        mpsc::channel::<(Value, String, Value, Option<Value>)>(max_inflight);
     let dispatcher = {
         let st = state.clone();
         let reply_tx = reliable_tx.clone();
@@ -896,9 +938,9 @@ pub async fn serve_connection_as<R, W>(
         let tasks = req_tasks.clone();
         let sem = req_sem.clone();
         tokio::spawn(async move {
-            while let Some((id, method, params)) = request_rx.recv().await {
+            while let Some((id, method, params, principal)) = request_rx.recv().await {
                 if method == crate::methods::method_spec_by_id(Method::HostHello).name {
-                    let (res, _) = handle_request(&st, &sess, &method, params).await;
+                    let (res, _) = handle_request(&st, &sess, &method, params, principal).await;
                     let frame = match res {
                         Ok(val) => WireFrame::ok_response(id, val),
                         Err(err) => WireFrame::err_response(id, err),
@@ -918,7 +960,11 @@ pub async fn serve_connection_as<R, W>(
                     && !crate::methods::is_unordered_wait(&method)
                     && !dispatch_runs_command(&st, &method, &params).await
                 {
-                    if ordered_tx.send((id, method, params, permit)).await.is_err() {
+                    if ordered_tx
+                        .send((id, method, params, principal, permit))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 } else {
@@ -929,7 +975,8 @@ pub async fn serve_connection_as<R, W>(
                     let sess = sess.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
-                        let (res, post_fwd) = handle_request(&st, &sess, &method, params).await;
+                        let (res, post_fwd) =
+                            handle_request(&st, &sess, &method, params, principal).await;
                         let frame = match res {
                             Ok(val) => WireFrame::ok_response(id, val),
                             Err(err) => WireFrame::err_response(id, err),
@@ -949,7 +996,14 @@ pub async fn serve_connection_as<R, W>(
         let frame_res = tokio::select! {
             biased;
             () = conn_shutdown.cancelled() => break,
-            res = read_frame_with_timeout(&mut reader, body_timeout) => res,
+            res = read_message_with_timeout(&mut reader, body_timeout) => res,
+        };
+        let (frame_res, principal) = match frame_res {
+            Ok(mut msg) => {
+                let principal = msg.principal.take();
+                (WireFrame::from_rpc_message(msg), principal)
+            }
+            Err(e) => (Err(e), None),
         };
 
         match frame_res {
@@ -960,9 +1014,9 @@ pub async fn serve_connection_as<R, W>(
                 handle_notification(&state, conn_id, &method, params);
             }
             Ok(WireFrame::Request { id, method, params }) => {
-                match request_tx.try_send((id, method, params)) {
+                match request_tx.try_send((id, method, params, principal)) {
                     Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full((id, _, _))) => {
+                    Err(mpsc::error::TrySendError::Full((id, _, _, _))) => {
                         let _ = reliable_tx
                             .send(SequencedFrame {
                                 seq: 0,
@@ -1050,11 +1104,12 @@ fn dispatch_line_text(payload: &Value) -> Option<String> {
     }
 }
 
-fn role_allows(role: PeerRole, method: &str, params: &Value) -> Result<(), RpcError> {
+fn role_allows(session: &ConnSession, method: &str, params: &Value) -> Result<(), RpcError> {
+    let role = session.role();
     if crate::methods::allows_role(role, method, params) {
         return Ok(());
     }
-    Err(RpcError::validation(format!(
+    let refused = RpcError::validation(format!(
         "method '{method}' is not permitted on a '{}' connection{}",
         role.as_str(),
         match role {
@@ -1064,7 +1119,78 @@ fn role_allows(role: PeerRole, method: &str, params: &Value) -> Result<(), RpcEr
                  plugins, hooks or configuration",
             PeerRole::Host => "",
         }
-    )))
+    ));
+    if session.version_at_least("0.16") {
+        return Err(RpcError::with_code(
+            ROLE_FORBIDDEN_CODE,
+            refused.message,
+            json!({ "method": method, "role": role.as_str() }),
+        ));
+    }
+    Err(refused)
+}
+
+async fn scope_allows(
+    state: &DaemonState,
+    session: &ConnSession,
+    spec: &crate::methods::MethodSpec,
+    params: &Value,
+) -> Result<(), RpcError> {
+    use crate::methods::ScopeTarget;
+    let Some(scope) = session.scope() else {
+        return Ok(());
+    };
+    let method = spec.name;
+    let refuse = |target: Value| {
+        RpcError::with_code(
+            OUT_OF_SCOPE_CODE,
+            format!("method '{method}' names a session outside this connection's scope"),
+            target,
+        )
+    };
+    let str_of = |name: &str| params.get(name).and_then(Value::as_str);
+    let instance = match spec.scope {
+        ScopeTarget::Neutral | ScopeTarget::Filtered => return Ok(()),
+        ScopeTarget::NamedIfGiven if str_of("instance_id").is_none() => return Ok(()),
+        ScopeTarget::ArtifactOwner => {
+            let Some(artifact_id) = str_of("artifact_id") else {
+                return Err(refuse(json!({ "method": method })));
+            };
+            match state.runtime.load_artifact(artifact_id).await {
+                Ok(Some(art)) => Some(art.instance_id),
+                _ => return Ok(()),
+            }
+        }
+        _ => str_of("instance_id").map(str::to_string).or_else(|| {
+            str_of("template_id")
+                .zip(str_of("key"))
+                .map(|(t, k)| format!("{t}:{k}"))
+        }),
+    };
+    let (target, key) = match instance {
+        Some(canonical) => {
+            let Ok(id) = parse_instance_id(&canonical) else {
+                return Err(refuse(
+                    json!({ "method": method, "instance_id": canonical }),
+                ));
+            };
+            let key = state
+                .runtime
+                .session_key(&id)
+                .await
+                .map_err(runtime_rpc_error)?;
+            (json!({ "method": method, "instance_id": canonical }), key)
+        }
+        None => match str_of("key") {
+            Some(key) => (json!({ "method": method, "key": key }), key.to_string()),
+            None => return Err(refuse(json!({ "method": method }))),
+        },
+    };
+    if scope.admits(&key) {
+        Ok(())
+    } else {
+        Err(refuse(target))
+    }
 }
 
 fn handle_notification(state: &DaemonState, conn_id: u64, method: &str, params: Value) {
@@ -1086,6 +1212,7 @@ async fn handle_request(
     session: &ConnSession,
     method: &str,
     params: Value,
+    principal: Option<Value>,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
     if !session.hello_done.load(Ordering::Acquire) && !crate::methods::is_pre_hello_allowed(method)
     {
@@ -1097,7 +1224,12 @@ async fn handle_request(
         );
     }
 
-    if let Err(refused) = role_allows(session.role(), method, &params) {
+    let principal = match crate::wire::parse_principal(principal) {
+        Ok(principal) => principal,
+        Err(refused) => return (Err(refused), None),
+    };
+
+    if let Err(refused) = role_allows(session, method, &params) {
         return (Err(refused), None);
     }
 
@@ -1105,6 +1237,9 @@ async fn handle_request(
     let Some(spec) = crate::methods::method_spec(method) else {
         return (Err(RpcError::method_not_found(method)), None);
     };
+    if let Err(refused) = scope_allows(state, session, spec, &params).await {
+        return (Err(refused), None);
+    }
     let _registry_write = if spec.registry_write {
         Some(state.registry_writes.lock().await)
     } else {
@@ -1132,21 +1267,18 @@ async fn handle_request(
         }
         Method::RegistryList => (handle_registry_list(state, params).await, None),
         Method::InstancePrewarm => (handle_prewarm(state, params).await, None),
-        Method::InstanceDispatch => handle_dispatch(state, session, params).await,
-        Method::InstanceSteer => (handle_steer(state, session, params).await, None),
-        Method::InstanceCancel => (handle_cancel(state, params).await, None),
-        Method::InstanceResume => handle_resume(state, session, params).await,
+        Method::InstanceDispatch => handle_dispatch(state, session, principal, params).await,
+        Method::InstanceSteer => (handle_steer(state, session, principal, params).await, None),
+        Method::InstanceCancel => (handle_cancel(state, session, params).await, None),
+        Method::InstanceResume => handle_resume(state, session, principal, params).await,
         Method::InstanceWatch => handle_watch(state, session, params).await,
         Method::InstanceSubscribe => handle_subscribe(state, conn_id, params).await,
         Method::InstanceUnsubscribe => (handle_unsubscribe(state, conn_id, params).await, None),
         Method::InstanceFork => (handle_fork(state, params).await, None),
         Method::InstanceEventsSince => (handle_events_since(state, params).await, None),
         Method::InstanceInspect => (handle_inspect(state, params).await, None),
-        Method::InstanceList => (handle_instance_list(state, params).await, None),
-        Method::InstanceHistory => (
-            handle_instance_history(state, session.role(), params).await,
-            None,
-        ),
+        Method::InstanceList => (handle_instance_list(state, session, params).await, None),
+        Method::InstanceHistory => (handle_instance_history(state, session, params).await, None),
         Method::TraceQuery => (handle_trace_query(state, params).await, None),
         Method::MetricsSummary => (handle_metrics_summary(state, params).await, None),
         Method::ArtifactGet => (handle_artifact_get(state, params).await, None),
@@ -1202,7 +1334,10 @@ async fn handle_request(
         Method::SandboxWorkspace => (handle_sandbox_workspace(state, params).await, None),
         Method::SubagentList => (handle_subagent_list(state, params).await, None),
         Method::SubagentResume => (handle_subagent_resume(state, params).await, None),
-        Method::SubagentAnswer => (handle_subagent_answer(state, params).await, None),
+        Method::SubagentAnswer => (
+            handle_subagent_answer(state, session, principal, params).await,
+            None,
+        ),
         Method::SubagentStop => (handle_subagent_stop(state, params).await, None),
         Method::SubagentDiscard => (handle_subagent_discard(state, params).await, None),
     }
@@ -1238,6 +1373,29 @@ struct HelloParams {
     proactive_cursors: HashMap<String, u64>,
     #[serde(default)]
     event_log: Option<String>,
+    #[serde(default)]
+    scope: Option<WireScope>,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct WireScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keys: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_prefix: Option<String>,
+}
+
+impl WireScope {
+    fn into_scope(self) -> Result<KeyScope, RpcError> {
+        match (self.keys, self.key_prefix) {
+            (Some(keys), None) => Ok(KeyScope::Keys(keys)),
+            (None, Some(prefix)) => Ok(KeyScope::KeyPrefix(prefix)),
+            _ => Err(RpcError::invalid_params(
+                "'scope' takes exactly one of 'keys' or 'key_prefix'",
+            )),
+        }
+    }
 }
 
 async fn handle_hello(
@@ -1253,6 +1411,16 @@ async fn handle_hello(
         p.min_protocol_version.as_deref(),
         p.max_protocol_version.as_deref(),
     )?;
+    let echoed_scope = p.scope.clone();
+    let scope = match p.scope {
+        Some(_) if !crate::wire::version_at_least(&negotiated, "0.16") => {
+            return Err(RpcError::invalid_params(format!(
+                "'scope' needs protocol 0.16; this connection negotiated {negotiated}"
+            )));
+        }
+        Some(scope) => Some(scope.into_scope()?),
+        None => None,
+    };
 
     let effective_role = match (p.role.as_deref(), p.observer) {
         (Some(r), _) => r,
@@ -1308,6 +1476,11 @@ async fn handle_hello(
         other => other,
     };
     session.set_role(role);
+    *session
+        .protocol_version
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = negotiated.clone();
+    *session.scope.lock().unwrap_or_else(|e| e.into_inner()) = scope;
     *session.label.lock().unwrap_or_else(|e| e.into_inner()) = p
         .label
         .map(|label| crate::agent_wire::clean_label(&label))
@@ -1326,7 +1499,7 @@ async fn handle_hello(
     }
     session.hello_done.store(true, Ordering::Release);
 
-    Ok(json!({
+    let mut reply = json!({
         "protocol_version": negotiated,
         "server_protocol_version": PROTOCOL_VERSION,
         "min_protocol_version": MIN_PROTOCOL_VERSION,
@@ -1351,8 +1524,14 @@ async fn handle_hello(
             "subagents": true,
             "watch": true,
             "roles": ["host", "client", "observer"],
+            "principal": true,
+            "scope": true,
         },
-    }))
+    });
+    if let Some(scope) = echoed_scope {
+        reply["scope"] = json!(scope);
+    }
+    Ok(reply)
 }
 
 async fn handle_daemon_stats(state: &DaemonState) -> Result<Value, RpcError> {
@@ -3117,6 +3296,53 @@ fn default_true() -> bool {
     true
 }
 
+fn session_rpc_error(session: &ConnSession, e: RuntimeError) -> RpcError {
+    if !session.version_at_least("0.16") {
+        return match e {
+            RuntimeError::AlreadyAnswered(_) | RuntimeError::InvalidResume { .. } => {
+                RpcError::validation(e.to_string())
+            }
+            other => runtime_rpc_error(other),
+        };
+    }
+    match &e {
+        RuntimeError::AlreadyAnswered(winner) => RpcError::with_code(
+            ALREADY_ANSWERED_CODE,
+            e.to_string(),
+            json!({
+                "interaction_id": winner.interaction_id,
+                "by": winner.by,
+                "principal": winner.principal,
+                "approved": winner.approved,
+                "decision": winner.decision,
+                "turn_id": winner.turn_id,
+            }),
+        ),
+        RuntimeError::InvalidResume {
+            interaction_id,
+            pending_interaction_id,
+            ..
+        } => RpcError::with_code(
+            INTERACTION_NOT_PENDING_CODE,
+            e.to_string(),
+            json!({
+                "interaction_id": interaction_id,
+                "pending_interaction_id": pending_interaction_id,
+            }),
+        ),
+        RuntimeError::Store(StoreError::IdempotencyConflict {
+            idempotency_key,
+            turn_id,
+            ..
+        }) => RpcError::with_code(
+            IDEMPOTENCY_CONFLICT_CODE,
+            e.to_string(),
+            json!({ "idempotency_key": idempotency_key, "turn_id": turn_id }),
+        ),
+        _ => runtime_rpc_error(e),
+    }
+}
+
 fn runtime_rpc_error(e: RuntimeError) -> RpcError {
     match &e {
         RuntimeError::DailySpendLimitReached {
@@ -3234,6 +3460,7 @@ async fn handle_command_invoke(state: &DaemonState, params: Value) -> Result<Val
 async fn handle_dispatch(
     state: &Arc<DaemonState>,
     session: &ConnSession,
+    principal: Option<String>,
     params: Value,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
     let conn_id = session.conn_id;
@@ -3303,12 +3530,12 @@ async fn handle_dispatch(
             p.host_truth,
             p.idempotency_key.as_deref(),
             preamble,
-            session.answered_by(),
+            session.origin(principal),
         )
         .await
     {
         Ok(h) => h,
-        Err(e) => return (Err(runtime_rpc_error(e)), None),
+        Err(e) => return (Err(session_rpc_error(session, e)), None),
     };
 
     let reply = json!({
@@ -3569,20 +3796,26 @@ struct SubagentAnswerParams {
     decision: WireResumeDecision,
 }
 
-async fn handle_subagent_answer(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+async fn handle_subagent_answer(
+    state: &DaemonState,
+    session: &ConnSession,
+    principal: Option<String>,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: SubagentAnswerParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = schedule_instance(&p.template_id, &p.key)?;
     let result = state
         .runtime
-        .answer_subagent(
+        .answer_subagent_with(
             &id,
             &p.subagent_id,
             &p.interaction_id,
             p.decision.into_kernel(),
+            session.answerer(principal, None),
         )
         .await
-        .map_err(runtime_rpc_error)?;
+        .map_err(|e| session_rpc_error(session, e))?;
     Ok(result.to_tool_json())
 }
 
@@ -4004,16 +4237,17 @@ struct SteerParams {
 async fn handle_steer(
     state: &DaemonState,
     session: &ConnSession,
+    principal: Option<String>,
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: SteerParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
-    let applied = match session.answered_by() {
-        Some(by) => state.runtime.steer_as(&id, p.content, by).await,
-        None => state.runtime.steer(&id, p.content).await,
-    }
-    .map_err(|e| RpcError::internal(e.to_string()))?;
+    let applied = state
+        .runtime
+        .steer_from(&id, p.content, session.origin(principal))
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
     Ok(json!({
         "action": if applied { "queued" } else { "not_applied" },
         "applied": applied,
@@ -4183,13 +4417,19 @@ struct CancelParams {
     instance_id: String,
     #[serde(default = "default_cancel_scope")]
     scope: String,
+    #[serde(default)]
+    turn_id: Option<String>,
 }
 
 fn default_cancel_scope() -> String {
     "turn".into()
 }
 
-async fn handle_cancel(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+async fn handle_cancel(
+    state: &DaemonState,
+    session: &ConnSession,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: CancelParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
@@ -4197,6 +4437,37 @@ async fn handle_cancel(state: &DaemonState, params: Value) -> Result<Value, RpcE
         "tree" | "Tree" => CancelScope::Tree,
         _ => CancelScope::Turn,
     };
+    if session.version_at_least("0.16") {
+        let cancelled = match &p.turn_id {
+            Some(turn_id) => {
+                let cancelled = state
+                    .runtime
+                    .cancel_turn(&id, turn_id, scope)
+                    .await
+                    .map_err(runtime_rpc_error)?;
+                if cancelled {
+                    state.hub.cancel_instance_callbacks(&id.canonical());
+                }
+                return Ok(json!({ "cancelled": cancelled, "turn_id": turn_id }));
+            }
+            None => state
+                .runtime
+                .inspect(&id)
+                .await
+                .map_err(runtime_rpc_error)?
+                .and_then(|info| {
+                    info.active_turn
+                        .map(|turn| turn.turn_id)
+                        .or_else(|| info.suspended_interaction.is_some().then(String::new))
+                }),
+        };
+        state.hub.cancel_instance_callbacks(&id.canonical());
+        state.runtime.cancel(&id, scope).await;
+        return Ok(json!({
+            "cancelled": cancelled.is_some(),
+            "turn_id": cancelled.filter(|turn| !turn.is_empty()),
+        }));
+    }
     state.hub.cancel_instance_callbacks(&id.canonical());
     let was_resident = state.runtime.is_resident(&id).await;
     state.runtime.cancel(&id, scope).await;
@@ -4214,6 +4485,8 @@ struct ResumeParams {
     subscribe_deltas: bool,
     #[serde(default)]
     stream_id: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -4265,10 +4538,10 @@ impl WireResumeDecision {
 async fn handle_resume(
     state: &Arc<DaemonState>,
     session: &ConnSession,
+    principal: Option<String>,
     params: Value,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
     let conn_id = session.conn_id;
-    let by = session.answered_by();
     let p: ResumeParams = match serde_json::from_value(params) {
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e.to_string())), None),
@@ -4277,6 +4550,7 @@ async fn handle_resume(
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e)), None),
     };
+    let answerer = session.answerer(principal, p.idempotency_key.clone());
     let plan_mode = match &p.decision {
         WireResumeDecision::ApprovePlan { mode } => Some(*mode),
         _ => None,
@@ -4289,47 +4563,29 @@ async fn handle_resume(
 
     let (fanout_rx, initial_durable_seq) = state.follow_with_durable_seq(&id).await;
 
-    let resumed = match (plan_mode, by) {
-        _ if answers.is_some() => {
-            let answers = answers.unwrap_or_default();
-            match session.answered_by() {
-                Some(by) => {
-                    state
-                        .runtime
-                        .answer_as(&id, p.interaction_id, answers, by)
-                        .await
-                }
-                None => state.runtime.answer(&id, p.interaction_id, answers).await,
-            }
-        }
-        (Some(mode), Some(by)) => {
+    let resumed = match (answers, plan_mode) {
+        (Some(answers), _) => {
             state
                 .runtime
-                .approve_plan_as(&id, p.interaction_id, mode, by)
+                .answer_with(&id, p.interaction_id, answers, answerer)
                 .await
         }
-        (Some(mode), None) => {
+        (None, Some(mode)) => {
             state
                 .runtime
-                .approve_plan(&id, p.interaction_id, mode)
-                .await
-        }
-        (None, Some(by)) => {
-            state
-                .runtime
-                .resume_as(&id, p.interaction_id, decision, by)
+                .approve_plan_with(&id, p.interaction_id, mode, answerer)
                 .await
         }
         (None, None) => {
             state
                 .runtime
-                .resume_with_meta(&id, p.interaction_id, decision)
+                .resume_with(&id, p.interaction_id, decision, answerer)
                 .await
         }
     };
     let handle = match resumed {
         Ok(h) => h,
-        Err(e) => return (Err(RpcError::validation(e.to_string())), None),
+        Err(e) => return (Err(session_rpc_error(session, e)), None),
     };
 
     let filter = if handle.turn_id.is_empty() {
@@ -4337,10 +4593,14 @@ async fn handle_resume(
     } else {
         Some(handle.turn_id.clone())
     };
-    let reply = json!({
-        "ok": true,
-        "turn_id": handle.turn_id,
-    });
+    let reply = if session.version_at_least("0.16") {
+        json!({ "turn_id": handle.turn_id, "replayed": handle.replayed })
+    } else {
+        json!({ "ok": true, "turn_id": handle.turn_id })
+    };
+    if handle.replayed {
+        return (Ok(reply), None);
+    }
     let fwd = PostReplyForward::live(
         conn_id,
         p.stream_id,
@@ -4578,9 +4838,15 @@ struct InstanceListParams {
     limit: usize,
     #[serde(default)]
     offset: usize,
+    #[serde(default)]
+    key: Option<String>,
 }
 
-async fn handle_instance_list(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+async fn handle_instance_list(
+    state: &DaemonState,
+    session: &ConnSession,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: InstanceListParams = serde_json::from_value(params).unwrap_or_default();
     let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
     let rows = state
@@ -4591,6 +4857,8 @@ async fn handle_instance_list(state: &DaemonState, params: Value) -> Result<Valu
                 lifecycle: p.lifecycle,
                 limit,
                 offset: p.offset,
+                key: p.key,
+                scope: session.scope(),
             },
             p.resident_only,
         )
@@ -4610,9 +4878,10 @@ struct InstanceHistoryParams {
 
 async fn handle_instance_history(
     state: &DaemonState,
-    role: PeerRole,
+    session: &ConnSession,
     params: Value,
 ) -> Result<Value, RpcError> {
+    let role = session.role();
     let p: InstanceHistoryParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
@@ -4626,6 +4895,17 @@ async fn handle_instance_history(
         state.runtime.redact_user_messages(&mut entries);
     }
     let latest_seq = entries.last().map(|e| e.seq).unwrap_or(p.after_seq);
+    let mut entries =
+        serde_json::to_value(entries).map_err(|e| RpcError::internal(e.to_string()))?;
+    if session.version_at_least("0.16")
+        && let Some(entries) = entries.as_array_mut()
+    {
+        for entry in entries {
+            if let Some(principal) = entry["metadata"].get("principal").cloned() {
+                entry["principal"] = principal;
+            }
+        }
+    }
     Ok(json!({
         "entries": entries,
         "latest_seq": latest_seq,
@@ -6070,6 +6350,29 @@ fn format_host_event_fields(
             Notification::TurnsRedone.name(),
             head_move_payload(instance_id, &report, event_seq, stream_seq),
         ),
+        HostEvent::InteractionAnswered {
+            turn_id,
+            interaction_id,
+            approved,
+            decision,
+            by,
+            principal,
+            idempotency_key,
+        } => (
+            Notification::InteractionAnswered.name(),
+            json!({
+                "instance_id": instance_id,
+                "turn_id": turn_id,
+                "interaction_id": interaction_id,
+                "approved": approved,
+                "decision": decision,
+                "by": by,
+                "principal": principal,
+                "idempotency_key": idempotency_key,
+                "event_seq": event_seq,
+                "stream_seq": stream_seq,
+            }),
+        ),
         HostEvent::ToolSettled {
             turn_id,
             call_id,
@@ -6663,6 +6966,7 @@ mod tests {
                 &host_session(conn_id),
                 "registry.register_tool",
                 params,
+                None,
             )
             .await
             .0

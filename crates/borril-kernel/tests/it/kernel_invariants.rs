@@ -539,8 +539,30 @@ fn invariant_6_mid_batch_suspension_evicts_and_resumes_only_suspended_tool() {
             interaction_id: "int_1".into(),
             decision: ResumeDecision::Approve,
             now_ms: 500_000,
+            answerer: borril_kernel::Answerer {
+                by: Some("gateway".into()),
+                principal: Some("alice".into()),
+                idempotency_key: Some("k1".into()),
+            },
         },
     );
+    let answered = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::ClearSuspension {
+                answered: Some(ev), ..
+            } => Some(ev.clone()),
+            _ => None,
+        })
+        .expect("the answer is stored with the cleared suspension");
+    assert!(matches!(
+        answered,
+        HostEvent::InteractionAnswered { ref interaction_id, approved: true, ref principal, ref by, ref idempotency_key, .. }
+            if interaction_id == "int_1"
+                && principal.as_deref() == Some("alice")
+                && by.as_deref() == Some("gateway")
+                && idempotency_key.as_deref() == Some("k1")
+    ));
     let resumed_calls = effects
         .iter()
         .find_map(|e| match e {
@@ -577,6 +599,14 @@ fn invariant_6_mid_batch_suspension_evicts_and_resumes_only_suspended_tool() {
         })
         .collect();
     assert_eq!(persisted_ids, vec!["c1", "c2"]);
+    let principals: Vec<Option<&str>> = state
+        .frame
+        .entries()
+        .iter()
+        .filter(|e| matches!(e.kind, FrameEntryKind::ToolResult(_)))
+        .map(|e| e.metadata.principal.as_deref())
+        .collect();
+    assert_eq!(principals, vec![None, Some("alice")]);
     assert!(
         effects
             .iter()
@@ -2048,6 +2078,7 @@ fn regression_c1_cancel_during_persisting_suspension_never_resurrects() {
             interaction_id: "i1".into(),
             decision: ResumeDecision::Approve,
             now_ms: 9,
+            answerer: Default::default(),
         },
     );
     assert!(resume_effects.is_empty());
@@ -2706,6 +2737,7 @@ fn regression_h7_resume_restores_full_turn_state_and_serde_roundtrips() {
             interaction_id: "i_h7".into(),
             decision: ResumeDecision::Approve,
             now_ms: 500,
+            answerer: Default::default(),
         },
     );
     let turn = s.active_turn.as_ref().unwrap();
@@ -3450,6 +3482,7 @@ fn invariant_tool_bridge_approval_names_the_deferred_tool_and_edit_rewraps_args(
                 new_args: json!({"id": 7, "stage": "lost"}),
             },
             now_ms: 10_000,
+            answerer: Default::default(),
         },
     );
     let calls = executed_calls(&e);
@@ -4561,6 +4594,7 @@ fn invariant_18c_suspension_pauses_the_turn_budget() {
             interaction_id: "approve".into(),
             decision: ResumeDecision::Approve,
             now_ms: resumed_at,
+            answerer: Default::default(),
         },
     );
     let effects = step(
@@ -6441,6 +6475,7 @@ fn resume_with(state: &mut InstanceState, decision: ResumeDecision) -> Vec<Effec
             interaction_id: "ask_c1".into(),
             decision,
             now_ms: 2_000,
+            answerer: Default::default(),
         },
     )
 }

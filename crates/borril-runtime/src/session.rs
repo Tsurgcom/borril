@@ -388,7 +388,10 @@ impl Session {
                 input.host_truth,
                 idempotency_key,
                 preamble,
-                self.label.clone(),
+                crate::events::Origin {
+                    by: self.label.clone(),
+                    ..Default::default()
+                },
             )
             .await?;
         Ok(TurnStream::new(
@@ -714,7 +717,10 @@ impl Session {
                 interaction_id,
                 decision,
                 None,
-                self.label.clone(),
+                borril_kernel::Answerer {
+                    by: self.label.clone(),
+                    ..Default::default()
+                },
             )
             .await?;
         Ok(TurnStream::new(
@@ -826,7 +832,10 @@ impl Session {
                 interaction_id,
                 ResumeDecision::Approve,
                 Some(mode),
-                self.label.clone(),
+                borril_kernel::Answerer {
+                    by: self.label.clone(),
+                    ..Default::default()
+                },
             )
             .await?;
         Ok(TurnStream::new(

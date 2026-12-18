@@ -35,6 +35,7 @@ pub fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
             approved,
             answers,
             by,
+            principal,
         } => Some(AgentEvent::InteractionAnswered {
             turn_id,
             interaction_id,
@@ -50,6 +51,7 @@ pub fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
                     .collect()
             }),
             by: by.map(|by| clean_label(&by)),
+            principal: principal.map(|p| strip_controls(&p, false)),
         }),
         AgentEvent::UserMessage {
             turn_id,
@@ -69,8 +71,13 @@ pub fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
                 })
                 .collect(),
             source: match source {
-                MessageSource::Host { by } => MessageSource::Host {
+                MessageSource::Host { by, principal } => MessageSource::Host {
                     by: by.map(|by| clean_label(&by)),
+                    principal: principal.map(|p| strip_controls(&p, false)),
+                },
+                MessageSource::Client { by, principal } => MessageSource::Client {
+                    by: by.map(|by| clean_label(&by)),
+                    principal: principal.map(|p| strip_controls(&p, false)),
                 },
                 MessageSource::Agent { from } => MessageSource::Agent {
                     from: clean_label(&from),
@@ -558,6 +565,7 @@ mod tests {
                     approved: true,
                     answers: None,
                     by: Some("left terminal".into()),
+                    principal: Some("alice".into()),
                 },
             ),
             (
@@ -570,6 +578,7 @@ mod tests {
                         DialogAnswer::choose("db", ["postgres"]).with_text("on port 5433"),
                     ]),
                     by: Some("left terminal".into()),
+                    principal: None,
                 },
             ),
             (
@@ -652,7 +661,10 @@ mod tests {
                     turn_id: t(),
                     text: "Hi".into(),
                     attachments: vec![],
-                    source: MessageSource::Host { by: None },
+                    source: MessageSource::Host {
+                        by: None,
+                        principal: None,
+                    },
                     steer: false,
                 },
             ),
@@ -672,8 +684,9 @@ mod tests {
                         media_type: Some("image/png".into()),
                         filename: Some("shot.png".into()),
                     }],
-                    source: MessageSource::Host {
+                    source: MessageSource::Client {
                         by: Some("left terminal".into()),
+                        principal: Some("alice".into()),
                     },
                     steer: false,
                 },
@@ -828,6 +841,7 @@ mod tests {
                 approved: true,
                 answers: None,
                 by: Some(label.clone()),
+                principal: None,
             })
         else {
             panic!("relayed");

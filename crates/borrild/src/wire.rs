@@ -177,6 +177,14 @@ impl RpcError {
         }
     }
 
+    pub fn with_code(code: i32, msg: impl Into<String>, data: Value) -> Self {
+        Self {
+            code,
+            message: msg.into(),
+            data: Some(data),
+        }
+    }
+
     pub fn timeout(msg: impl Into<String>) -> Self {
         Self {
             code: -32006,
@@ -203,6 +211,34 @@ pub fn parse_protocol_version(v: &str) -> Result<(u32, u32), RpcError> {
         ))
     })?;
     Ok((major, minor))
+}
+
+/// Returns whether a negotiated `version` is `minimum` or later. A version that does not parse
+/// is treated as older than every minimum.
+pub fn version_at_least(version: &str, minimum: &str) -> bool {
+    match (
+        parse_protocol_version(version),
+        parse_protocol_version(minimum),
+    ) {
+        (Ok(have), Ok(need)) => have >= need,
+        _ => false,
+    }
+}
+
+pub const MAX_PRINCIPAL_CHARS: usize = 256;
+
+/// Checks a request's `principal` member: absent, or a non-empty string of at most 256
+/// characters.
+pub fn parse_principal(principal: Option<Value>) -> Result<Option<String>, RpcError> {
+    match principal {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(p)) if !p.is_empty() && p.chars().count() <= MAX_PRINCIPAL_CHARS => {
+            Ok(Some(p))
+        }
+        Some(_) => Err(RpcError::invalid_params(format!(
+            "'principal' must be a non-empty string of at most {MAX_PRINCIPAL_CHARS} characters"
+        ))),
+    }
 }
 
 pub fn negotiate_protocol_version(
@@ -267,6 +303,8 @@ pub struct RpcMessage {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Value>,
 }
 
 fn default_jsonrpc() -> String {
@@ -329,6 +367,7 @@ impl WireFrame {
                 params: Some(params),
                 result: None,
                 error: None,
+                principal: None,
             },
             Self::Response { id, result } => match result {
                 Ok(val) => RpcMessage {
@@ -338,6 +377,7 @@ impl WireFrame {
                     params: None,
                     result: Some(val),
                     error: None,
+                    principal: None,
                 },
                 Err(err) => RpcMessage {
                     jsonrpc: "2.0".into(),
@@ -346,6 +386,7 @@ impl WireFrame {
                     params: None,
                     result: None,
                     error: Some(err),
+                    principal: None,
                 },
             },
             Self::Notification { method, params } => RpcMessage {
@@ -355,6 +396,7 @@ impl WireFrame {
                 params: Some(params),
                 result: None,
                 error: None,
+                principal: None,
             },
         }
     }
@@ -407,6 +449,13 @@ pub async fn read_frame_with_timeout<R: AsyncRead + Unpin>(
     reader: &mut R,
     body_timeout: Option<Duration>,
 ) -> Result<WireFrame, WireError> {
+    WireFrame::from_rpc_message(read_message_with_timeout(reader, body_timeout).await?)
+}
+
+pub async fn read_message_with_timeout<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    body_timeout: Option<Duration>,
+) -> Result<RpcMessage, WireError> {
     let mut len_buf = [0u8; 4];
 
     let first = reader.read(&mut len_buf[..1]).await?;
@@ -450,8 +499,7 @@ pub async fn read_frame_with_timeout<R: AsyncRead + Unpin>(
         None => read_rest.await?,
     };
 
-    let msg: RpcMessage = serde_json::from_slice(&body)?;
-    WireFrame::from_rpc_message(msg)
+    Ok(serde_json::from_slice(&body)?)
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(

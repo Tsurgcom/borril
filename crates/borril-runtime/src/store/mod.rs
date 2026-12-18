@@ -31,7 +31,12 @@ pub enum StoreError {
     #[error("instance '{instance_id}' is currently leased by another active owner")]
     AlreadyLeased { instance_id: String },
     #[error("idempotency key for instance '{instance_id}' already belongs to a different request")]
-    IdempotencyConflict { instance_id: String },
+    IdempotencyConflict {
+        instance_id: String,
+        idempotency_key: String,
+        /// The turn the key already started.
+        turn_id: String,
+    },
     #[error("instance '{instance_id}' already has {limit} active schedules")]
     ScheduleLimit { instance_id: String, limit: usize },
     #[error("instance '{instance_id}' has {pending} messages waiting to run")]
@@ -745,6 +750,40 @@ pub struct InstanceListQuery {
     pub lifecycle: Option<String>,
     pub limit: usize,
     pub offset: usize,
+    /// Only the instance with this exact key, under any template the other filters allow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Only instances whose key the scope admits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<KeyScope>,
+}
+
+impl InstanceListQuery {
+    /// Returns whether the `key` and `scope` filters admit an instance with this key.
+    pub fn admits_key(&self, key: &str) -> bool {
+        self.key.as_deref().is_none_or(|k| k == key)
+            && self.scope.as_ref().is_none_or(|scope| scope.admits(key))
+    }
+}
+
+/// The keys a scoped connection may reach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyScope {
+    /// Exactly these keys.
+    Keys(Vec<String>),
+    /// Every key that starts with this prefix.
+    KeyPrefix(String),
+}
+
+impl KeyScope {
+    /// Returns whether the scope admits `key`.
+    pub fn admits(&self, key: &str) -> bool {
+        match self {
+            Self::Keys(keys) => keys.iter().any(|k| k == key),
+            Self::KeyPrefix(prefix) => key.starts_with(prefix.as_str()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -842,10 +881,13 @@ pub trait BorrilStore: Send + Sync {
         now_ms: u64,
     ) -> Result<(), StoreError>;
 
+    /// Clears the instance's suspension and stores `events`, such as the answer that cleared
+    /// it, as durable events in the same write.
     async fn clear_suspension_fenced(
         &self,
         instance_id: &InstanceId,
         expected_fence: u64,
+        events: &[HostEvent],
         now_ms: u64,
     ) -> Result<(), StoreError>;
 
@@ -953,6 +995,18 @@ pub trait BorrilStore: Send + Sync {
     ///
     /// Returns [`StoreError`] when the store cannot be read.
     async fn pending_mailbox_count(&self, instance_id: &InstanceId) -> Result<u64, StoreError>;
+
+    /// Removes the queued message that would start `turn_id`, returning whether one was
+    /// queued. A message already claimed by a running turn is left alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be written.
+    async fn remove_queued_turn(
+        &self,
+        instance_id: &InstanceId,
+        turn_id: &str,
+    ) -> Result<bool, StoreError>;
 
     /// Records an undo, redo or edit in one transaction: the marker entries, the host event,
     /// the restored last-message time and, for an edit, the queued replacement message.

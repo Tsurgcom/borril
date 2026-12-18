@@ -363,6 +363,8 @@ pub struct TurnState {
     pub started_at_ms: u64,
     pub clock_ms: u64,
     pub time_used_before_ms: u64,
+    /// The call a person's answer resumed, with the principal that answered it.
+    pub answered_by: Option<(String, String)>,
 }
 
 impl TurnState {
@@ -389,6 +391,7 @@ impl TurnState {
             started_at_ms: 0,
             clock_ms: 0,
             time_used_before_ms: 0,
+            answered_by: None,
         }
     }
 
@@ -433,6 +436,7 @@ impl TurnState {
             started_at_ms: 0,
             clock_ms: 0,
             time_used_before_ms: snapshot.time_used_ms,
+            answered_by: None,
         }
     }
 }

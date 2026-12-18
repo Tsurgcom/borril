@@ -28,8 +28,8 @@ pub use dialog::{
     is_approval_kind,
 };
 pub use events::{
-    Effect, ExecutableToolCall, GateVerdict, HookVerdict, HostEvent, KernelEvent, ModelError,
-    ModelResponse, ToolCallReview, ToolExecutionOutcome,
+    Answerer, Effect, ExecutableToolCall, GateVerdict, HookVerdict, HostEvent, KernelEvent,
+    ModelError, ModelResponse, ToolCallReview, ToolExecutionOutcome,
 };
 pub use frame::{
     BudgetNotice, EntryMetadata, FrameEntry, FrameEntryKind, FrameLog, HiddenRanges,
