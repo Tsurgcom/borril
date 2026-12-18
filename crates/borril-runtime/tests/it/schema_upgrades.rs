@@ -166,6 +166,7 @@ async fn fixture_runtime(store: Arc<dyn BorrilStore>) -> BorrilRuntime {
     let rt = BorrilRuntime::builder()
         .store(store)
         .lease_duration(Duration::from_secs(1))
+        .schedule_sweep_interval(Duration::from_secs(3600))
         .provider(Arc::new(ScriptedProvider::new(
             "pa",
             vec![say("noted"), say("still here"), say("bob three")],
