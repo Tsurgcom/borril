@@ -76,7 +76,7 @@ ANTHROPIC_API_KEY=... uv run --project sdk/python sdk/python/examples/04_custom_
 
 ## A shared daemon with your own models
 
-`05_shared_daemon.py` connects to a `borrild` you start yourself over a Unix socket and opens a REPL on the `local_vllm/qwen3-coder-32b` model. `borril.models.example.json` adds a vLLM server on localhost to the daemon's model catalog; set `VLLM_URL` in the daemon's environment to point elsewhere.
+`05_shared_daemon.py` connects to a `borrild` you start yourself over a Unix socket and opens a REPL on the `local_vllm/qwen3-coder-32b` model. `borril.models.example.json` adds a vLLM server on localhost to the daemon's model catalog; set `VLLM_URL` in the daemon's environment to point elsewhere. The daemon accepts one host connection at a time: extra agents in that host process share its connection with `client=`, and other processes connect with `role="client"` or as observers.
 
 ```sh
 mkdir -p ~/.cache/borril

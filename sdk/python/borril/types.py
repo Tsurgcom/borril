@@ -1293,8 +1293,8 @@ class ResumeDecision:
 class ToolContext:
     """What a tool knows about the call it is running for.
 
-    A tool receives it by taking a parameter annotated `ToolContext`, which the
-    model does not see.
+    A tool receives it through its first parameter when that parameter is named
+    `ctx` or `context`; the model does not see that parameter.
 
     Attributes:
         call_id: ID of the tool call.

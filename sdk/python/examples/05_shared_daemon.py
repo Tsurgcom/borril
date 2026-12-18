@@ -1,10 +1,13 @@
 """A host that connects to a daemon you run yourself, with your own models.
 
-Any number of host processes can share one `borrild` over its Unix socket.
-The daemon's `--models` file adds providers and models to the built-in
-catalog; `borril.models.example.json` adds a vLLM server on localhost, and
-`VLLM_URL` in the daemon's environment points it elsewhere. The daemon owns
-the database, so conversations outlive every host that connects.
+The daemon accepts one host connection at a time: extra agents in that host
+process share its connection with `client=`, and other processes connect as
+`role="client"` or as observers. A second host connection is refused unless it
+passes `takeover: true`. The daemon's `--models` file adds providers and
+models to the built-in catalog; `borril.models.example.json` adds a vLLM
+server on localhost, and `VLLM_URL` in the daemon's environment points it
+elsewhere. The daemon owns the database, so conversations outlive every client
+that connects.
 
     mkdir -p ~/.cache/borril
     target/debug/borrild --socket ~/.cache/borril/borril.sock --db borril.db \\
