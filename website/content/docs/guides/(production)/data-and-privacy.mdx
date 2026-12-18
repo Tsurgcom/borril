@@ -125,16 +125,16 @@ let now_ms = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)?
     .as_millis() as u64;
 let stats = runtime
-    .gc(&RetentionPolicy::all_older_than(now_ms - THIRTY_DAYS_MS))
+    .gc(&RetentionPolicy::all_created_before(now_ms - THIRTY_DAYS_MS))
     .await?;
 println!("{} traces, {} events pruned", stats.traces_deleted, stats.durable_events_deleted);
 ```
 
-`older_than_ms` is a cut-off time in milliseconds since the Unix epoch. `gc` prunes rows older than it. `RetentionPolicy::all_older_than` turns on every kind except compacted frames. Set the fields yourself for finer control:
+`created_before_ms` is a cut-off time in milliseconds since the Unix epoch. `gc` prunes rows created before it. It is not an age: subtract the age from the current time. `RetentionPolicy::all_created_before` turns on every kind except compacted frames. Set the fields yourself for finer control:
 
 | Field | Prunes |
 | --- | --- |
-| `older_than_ms` | only rows older than this time; `None` prunes regardless of age |
+| `created_before_ms` | only rows older than this time; `None` prunes regardless of age |
 | `instance_id` | only this session's rows, as `agent:key`; `None` for all |
 | `prune_artifacts` | artifacts |
 | `prune_traces` | traces of model and tool calls |

@@ -4820,7 +4820,7 @@ impl BorrilStore for SqliteStore {
                     sql.push_str(" AND ");
                     sql.push_str(cond);
                 }
-                if let Some(cutoff) = p.older_than_ms {
+                if let Some(cutoff) = p.created_before_ms {
                     vals.push(SqlVal::Integer(cutoff as i64));
                     sql.push_str(&format!(" AND created_at_ms < ?{}", vals.len()));
                 }
@@ -4890,7 +4890,7 @@ impl BorrilStore for SqliteStore {
                      )",
                 );
                 let mut vals: Vec<SqlVal> = Vec::new();
-                if let Some(cutoff) = p.older_than_ms {
+                if let Some(cutoff) = p.created_before_ms {
                     vals.push(SqlVal::Integer(cutoff as i64));
                     sql.push_str(&format!(" AND created_at_ms < ?{}", vals.len()));
                 }
@@ -5407,13 +5407,13 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].dispatch_id, "sched:sch_1:1");
         let stats = store
-            .gc(&RetentionPolicy::all_older_than(1_000_000))
+            .gc(&RetentionPolicy::all_created_before(1_000_000))
             .await
             .unwrap();
         assert_eq!(stats.schedules_deleted, 0);
         assert!(store.cancel_schedule(&id, "sch_1", None, 2).await.unwrap());
         let stats = store
-            .gc(&RetentionPolicy::all_older_than(1_000_000))
+            .gc(&RetentionPolicy::all_created_before(1_000_000))
             .await
             .unwrap();
         assert_eq!(stats.schedules_deleted, 1);

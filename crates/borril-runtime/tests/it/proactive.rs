@@ -1178,7 +1178,7 @@ async fn gc_keeps_a_fired_one_off_schedule_until_its_turn_leaves_the_mailbox() {
         .await
         .unwrap();
     let policy = RetentionPolicy {
-        older_than_ms: Some(now),
+        created_before_ms: Some(now),
         instance_id: None,
         prune_artifacts: false,
         prune_traces: false,
@@ -1238,7 +1238,7 @@ async fn on_demand_settings_arm_no_wakes_and_drop_an_existing_interval() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(provider.seen_requests().len(), 1);
         let policy = RetentionPolicy {
-            older_than_ms: Some(now_ms() + DAY_MS),
+            created_before_ms: Some(now_ms() + DAY_MS),
             instance_id: None,
             prune_artifacts: false,
             prune_traces: false,
