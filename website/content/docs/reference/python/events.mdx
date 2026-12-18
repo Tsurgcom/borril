@@ -187,7 +187,7 @@ A tool may return a `ToolResult` to attach display details to its content.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `content` | `Any` | `None` | The result the model reads. |
+| `content` | `Any` | `None` | The result your tool returned, as the model reads it. `None` when the call failed and for tools that run inside the daemon. |
 | `profile_patch` | `Optional[dict[str, Any]]` | `None` | A change to the session's core profile. It is kept only when the call was approved (by the judge in auto mode or a person in ask mode), ran under an allow rule or session grant, or ran in allow_all; otherwise the daemon refuses it and the call's result says so. A tool that writes memory is declared mutating with an `EXCLUSIVE` or `resource_keyed` concurrency and keeps a permission that reviews it. |
 | `name` | `str` | `''` | Name of the tool. |
 | `call_id` | `str` | `''` | ID of the call. |

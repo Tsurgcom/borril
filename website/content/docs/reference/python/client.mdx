@@ -676,7 +676,7 @@ async def BorrilClient.instance_compact(
     key: str,
     *,
     instructions: Optional[str] = None,
-) -> dict[str, Any]
+) -> CompactionReport
 ```
 
 Replaces a session's older history with a summary now.
@@ -689,7 +689,7 @@ Waits for a running turn to end first. If a summary is already being written, wa
 | `key` | `str` | required | Key of the session. |
 | `instructions` | `Optional[str]` | `None` | Added to the summary prompt, for example what to keep. |
 
-**Returns:** The report: `status` (`"compacted"`, `"nothing_to_compact"` or `"failed"`), `joined` (`True` when it waited for a summary already running, whose instructions were used instead), `checkpoint_seq`, and `detail` when it failed.
+**Returns:** A [`CompactionReport`](/docs/reference/python/types#compactionreport): `status` (`"compacted"`, `"nothing_to_compact"` or `"failed"`), `joined` (`True` when it waited for a summary already running, whose instructions were used instead), `checkpoint_seq`, and `detail` when it failed.
 
 **Raises:**
 
@@ -1269,7 +1269,7 @@ async def BorrilClient.register_tool(
 
 Registers a host tool on the connected daemon.
 
-Adds the tool to the client as `add_tool` does, then sends its definition so the daemon can invoke it on this connection.
+Sends the tool's definition so the daemon can invoke it on this connection, then adds the tool to the client as `add_tool` does.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -1985,9 +1985,9 @@ async def BorrilClient.upsert_template(
     id: str,
     model: str,
     instructions: str = '',
-    tools: Optional[list[str | Tool | Callable[..., Any]]] = None,
-    skills: Optional[list[str | Skill]] = None,
-    pinned_skills: Optional[list[str | Skill]] = None,
+    tools: Optional[Sequence[str | Tool | Callable[..., Any]]] = None,
+    skills: Optional[Sequence[str | Skill]] = None,
+    pinned_skills: Optional[Sequence[str | Skill]] = None,
     fallback_model: Optional[str] = None,
     switchable_models: Optional[list[str]] = None,
     reasoning_effort: Optional[ReasoningEffort] = None,
@@ -2006,7 +2006,7 @@ async def BorrilClient.upsert_template(
     idle_evict_ms: Optional[int] = None,
     version: str = '0.1.0',
     time: Optional[TimeSettings] = None,
-    plugins: Optional[list[str | Plugin | WasmPlugin]] = None,
+    plugins: Optional[Sequence[str | Plugin | WasmPlugin]] = None,
     subagents: Optional[list[str]] = None,
     manage_subagents: bool = False,
     commands: Optional[list[Command]] = None,
@@ -2030,9 +2030,9 @@ Tools and skills given as objects are registered first if needed.
 | `id` | `str` | required | Template id that sessions are created from. |
 | `model` | `str` | required | Model as `provider/model`. |
 | `instructions` | `str` | `''` | System instructions. |
-| `tools` | `Optional[list[str \| Tool \| Callable[..., Any]]]` | `None` | Tools by name or object. |
-| `skills` | `Optional[list[str \| Skill]]` | `None` | Skills the model loads on demand, by name or object. |
-| `pinned_skills` | `Optional[list[str \| Skill]]` | `None` | Skills always included in the prompt. |
+| `tools` | `Optional[Sequence[str \| Tool \| Callable[..., Any]]]` | `None` | Tools by name or object. |
+| `skills` | `Optional[Sequence[str \| Skill]]` | `None` | Skills the model loads on demand, by name or object. |
+| `pinned_skills` | `Optional[Sequence[str \| Skill]]` | `None` | Skills always included in the prompt. |
 | `fallback_model` | `Optional[str]` | `None` | Model used when the primary model fails. |
 | `switchable_models` | `Optional[list[str]]` | `None` | Models, as `provider/model`, that the host or the user may switch a session to with `switch_model`. The primary and fallback models are always allowed. |
 | `reasoning_effort` | `Optional[ReasoningEffort]` | `None` | Reasoning effort for models that support it. |
@@ -2051,7 +2051,7 @@ Tools and skills given as objects are registered first if needed.
 | `idle_evict_ms` | `Optional[int]` | `None` | Idle time before an instance hibernates. |
 | `version` | `str` | `'0.1.0'` | Template version. |
 | `time` | `Optional[TimeSettings]` | `None` | Scheduling tools, message stamps, the default time zone, a turn budget and proactive wakes. `None` keeps the defaults: stamps on, UTC, no scheduling tools. |
-| `plugins` | `Optional[list[str \| Plugin \| WasmPlugin]]` | `None` | Plugins to enable, by name for plugins built into the daemon or already loaded, or as `Plugin` or `WasmPlugin` objects, which are registered or loaded first if needed. |
+| `plugins` | `Optional[Sequence[str \| Plugin \| WasmPlugin]]` | `None` | Plugins to enable, by name for plugins built into the daemon or already loaded, or as `Plugin` or `WasmPlugin` objects, which are registered or loaded first if needed. |
 | `subagents` | `Optional[list[str]]` | `None` | Template ids the model may delegate to with the built-in `spawn_subagent` tool. |
 | `manage_subagents` | `bool` | `False` | Also give the model `list_subagents`, `resume_subagent` and `discard_subagent` for the subagents it spawned. Needs `subagents`. Spawning, resuming and discarding are mutating calls, so they are judged in `auto` and ask a person in `ask`. |
 | `commands` | `Optional[list[Command]]` | `None` | Slash commands for the template. One with the name of a built-in, skill or plugin command replaces it. Handler commands are registered first if needed. |
