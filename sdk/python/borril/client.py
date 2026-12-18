@@ -437,7 +437,6 @@ class BorrilClient:
 
         self._tool_args_cache: dict[str, dict[str, Any]] = {}
         self._tool_args_events: dict[str, asyncio.Event] = {}
-        self._tool_results_cache: dict[str, Any] = {}
 
         self._providers: dict[str, ProviderSpec] = {}
         self._pricing: dict[str, ModelPricing] = {}
@@ -4248,15 +4247,6 @@ class BorrilClient:
         except asyncio.TimeoutError:
             self._tool_args_events.pop(call_id, None)
 
-    def _cache_tool_result(
-        self, call_id: str, model_call_id: Optional[str], result: Any
-    ) -> None:
-        if len(self._tool_results_cache) > 512:
-            self._tool_results_cache.clear()
-        self._tool_results_cache[call_id] = result
-        if model_call_id:
-            self._tool_results_cache[model_call_id] = result
-
     async def _reader_loop(self) -> None:
         assert self._reader is not None
         close_error: BaseException = ConnectionError("borrild closed connection")
@@ -4435,10 +4425,8 @@ class BorrilClient:
             if isinstance(raw, SuspendResult):
                 await self._reply_ok(rpc_id, raw.to_wire())
             elif isinstance(raw, ToolResult):
-                self._cache_tool_result(call_id, model_call_str, raw.content)
                 await self._reply_ok(rpc_id, raw.to_wire())
             else:
-                self._cache_tool_result(call_id, model_call_str, raw)
                 await self._reply_ok(rpc_id, {"kind": "ok", "content": raw})
             replied = True
         except asyncio.CancelledError:

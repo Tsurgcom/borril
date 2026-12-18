@@ -363,7 +363,6 @@ class TurnStream:
                 item.turn_id,
                 item.data,
                 tool_args_by_call=self._client._tool_args_cache,
-                tool_results_by_call=self._client._tool_results_cache,
             )
             if item.is_terminal:
                 self._terminal_seen = True

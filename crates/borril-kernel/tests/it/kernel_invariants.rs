@@ -5821,6 +5821,22 @@ fn finished_details(effects: &[Effect]) -> Option<serde_json::Value> {
 }
 
 #[test]
+fn tool_finished_carries_the_settled_result_to_the_host() {
+    let mut s = new_instance(100, false);
+    let e = finish_call_with_details(&mut s, None);
+    let result = e
+        .iter()
+        .find_map(|e| match e {
+            Effect::EmitHostEvent(HostEvent::ToolFinished {
+                result, is_error, ..
+            }) => Some((result.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("expected HostEvent::ToolFinished");
+    assert_eq!(result, (json!("x = 2"), false));
+}
+
+#[test]
 fn invariant_19_tool_details_reach_the_host_and_history_but_never_the_model() {
     let details = json!([
         ToolDetail::Diff {

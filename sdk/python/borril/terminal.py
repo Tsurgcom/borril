@@ -67,6 +67,8 @@ def _json(value: Any) -> str:
 
 
 def _short(value: Any, limit: int) -> str:
+    if value is None:
+        return ""
     text = value if isinstance(value, str) else _json(value)
     text = " ".join(strip_controls(text).split())
     if len(text) > limit:
@@ -226,7 +228,7 @@ class TerminalPrinter:
             if self.tools:
                 if event.is_error:
                     mark = self.style("  ✗ ", _RED)
-                    body = self.style(_short(event.content, 160), _RED)
+                    body = self.style(_short(event.content, 160) or "failed", _RED)
                 else:
                     mark = self.style("  ← ", _GREEN)
                     body = self.style(_short(event.content, 160), _DIM)
@@ -348,7 +350,7 @@ def print_history(printer: TerminalPrinter, entries: list[dict[str, Any]]) -> No
             if body.get("is_error"):
                 printer.line(
                     printer.style("  ✗ ", _RED)
-                    + printer.style(_short(body.get("content"), 160), _RED)
+                    + printer.style(_short(body.get("content"), 160) or "failed", _RED)
                 )
             else:
                 printer.line(

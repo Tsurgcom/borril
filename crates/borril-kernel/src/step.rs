@@ -2392,6 +2392,7 @@ fn handle_tool_call_finished(
             guardrail_advisory = report.advisory;
             guardrail_halt = report.halt_reason;
 
+            let shown = content.clone();
             let mut final_content = match report.stub {
                 ResultStubDecision::KeepFull => content,
                 ResultStubDecision::StubWithReference { prior_call_id } => json!({
@@ -2431,6 +2432,7 @@ fn handle_tool_call_finished(
                 call_id: call.call_id,
                 tool_name: effective_name,
                 is_error: false,
+                result: shown,
                 details,
             }));
         }
@@ -2451,6 +2453,7 @@ fn handle_tool_call_finished(
             guardrail_advisory = report.advisory;
             guardrail_halt = report.halt_reason;
 
+            let shown = result.content.clone();
             if let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase {
                 slots[slot_idx] = ToolCallSlot::Settled(result);
             }
@@ -2459,6 +2462,7 @@ fn handle_tool_call_finished(
                 call_id: call.call_id,
                 tool_name: effective_name,
                 is_error: true,
+                result: shown,
                 details: None,
             }));
         }
@@ -2520,6 +2524,7 @@ fn handle_time_budget_elapsed(
                     call_id: call.call_id.clone(),
                     tool_name,
                     is_error: true,
+                    result: json!(TIME_BUDGET_TOOL_STOPPED),
                     details: None,
                 }));
                 (call, TIME_BUDGET_TOOL_STOPPED)

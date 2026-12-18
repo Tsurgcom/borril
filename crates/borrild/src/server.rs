@@ -6102,7 +6102,7 @@ fn format_host_event_fields(
             turn_id,
             call_id,
             tool_name,
-            result: _,
+            result,
             is_error,
         } => (
             Notification::ToolFinished.name(),
@@ -6113,6 +6113,7 @@ fn format_host_event_fields(
                 "tool_name": tool_name,
                 "status": if is_error { "error" } else { "ok" },
                 "is_error": is_error,
+                "result": result,
                 "event_seq": event_seq,
                 "stream_seq": stream_seq,
             }),
@@ -6203,6 +6204,7 @@ fn format_host_event_fields(
             call_id,
             tool_name,
             is_error,
+            result,
             details,
         } => {
             let mut payload = json!({
@@ -6212,6 +6214,7 @@ fn format_host_event_fields(
                 "tool_name": tool_name,
                 "status": if is_error { "error" } else { "ok" },
                 "is_error": is_error,
+                "result": result,
                 "event_seq": event_seq,
                 "stream_seq": stream_seq,
             });
