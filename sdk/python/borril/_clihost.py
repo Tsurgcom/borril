@@ -309,7 +309,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         argv: Arguments without the program name.
 
     Returns:
-        The exit status: 0 after a clean disconnect, 2 when the agent cannot be loaded.
+        The exit status: 0 after a clean disconnect or when the interface closes the connection, 2 when the agent cannot be loaded.
     """
     parser = argparse.ArgumentParser(prog="borril._clihost")
     parser.add_argument("target")
@@ -346,7 +346,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
     try:
         asyncio.run(serve(loaded.agent, read_fd, write_fd))
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ConnectionError):
         return 0
     except Exception as err:
         sys.stderr.write(f"borril: {type(err).__name__}: {err}\n")
